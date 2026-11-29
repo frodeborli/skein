@@ -203,6 +203,11 @@ struct Walk {
 			if (oa[0] != 0) return refuse(x, "its first operand is not batched");
 			axis[x] = 0;
 			return true;
+		case SKOP_CONV2D: case SKOP_GROUP_NORM:   /* per sample: x carries the batch as its leading axis; the weight and the bias are shared */
+			if (oa[0] != 0) return refuse(x, "the batch is not the leading axis of x");
+			for (uint32_t j = 1; j < x->n; j++) if (oa[j] >= 0) return refuse(x, "a batched weight");
+			axis[x] = 0;
+			return true;
 		case SKOP_RESULT:
 			axis[x] = oa[0];
 			return true;

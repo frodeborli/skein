@@ -1197,3 +1197,37 @@ final class Topk extends Operation
 {
     public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x, int $k, int $axis = -1, bool $largest = true) {}
 }
+
+/**
+ * The 2-d convolution (cross-correlation, as torch.nn.functional.conv2d) of x [N, C, H, W] with weight [O, C / groups, KH, KW], plus bias [O]:
+ * [N, O, Ho, Wo], Ho = (H + 2 pad_h - dilation_h (KH - 1) - 1) / stride_h + 1; zero padding on both sides; the result in the dtype x and the
+ * weight promote to. Its products are matrix products at the matmul precision in force (matmul's levels and tolerances: a kernel may round its
+ * operands as that level allows and sums in Float32); with a Float16 or BFloat16 weight, as matmul's product of such a weight (the activation
+ * may be rounded to the weight's dtype).
+ *
+ * One operation: $e->op is Op::Conv2d; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
+ * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x, weight).
+ * Numerics: float: as matmul at the same precision, over the sums of C / groups KH KW terms
+ * Gradient: the gradient of its decomposition
+ * @param int $groups the channels in this many groups, each convolved on its own
+ */
+final class Conv2d extends Operation
+{
+    public function __construct(\Buffers\TensorAggregate|string|null $x, \Buffers\TensorAggregate|string|null $weight, \Buffers\TensorAggregate|null $bias = null, array|int $stride = 1, array|int $padding = 0, array|int $dilation = 1, int $groups = 1) {}
+}
+
+/**
+ * Group normalisation of x [N, C, ...] (torch.nn.functional.group_norm): the channels in groups, each sample's group (x - mean) * rsqrt(var +
+ * eps) with its own mean and (biased) variance, times weight [C], plus bias [C]; statistics in Float32 (Float64 for Float64), the result in
+ * the dtype of x.
+ *
+ * One operation: $e->op is Op::GroupNorm; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
+ * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
+ * Numerics: float: relative 1e-5 of the Float32 statistics (a sum of many values: its order is the kernel's)
+ * Gradient: the gradient of its decomposition
+ * @param int $groups the number of groups (divides C)
+ */
+final class GroupNorm extends Operation
+{
+    public function __construct(\Buffers\TensorAggregate|string|null $x, int $groups, \Buffers\TensorAggregate|null $weight = null, \Buffers\TensorAggregate|null $bias = null, float $eps = 1.0E-5) {}
+}

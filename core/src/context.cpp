@@ -193,6 +193,14 @@ std::vector<OpDef> &defs()
 				{ P("operands", "any", true, true) }, { A("nout", SK_ATTR_INT, "results") }, { "results" }, "the binding's code", "", "" },
 			{ "topk", SK_OP_NAMED, "the k largest (or smallest) along an axis, best first, and their indices (Int64); ties by the lower index; NaN greater than every number. One node of two results, computed with one sort",
 				{ P("x", "integer|float") }, { A("k", SK_ATTR_INT, ""), A("axis", SK_ATTR_INT, "", true, -1), A("largest", SK_ATTR_BOOL, "", true, 1) }, { "values", "indices" }, exact, "TopK", "chlo.top_k" },
+			{ "conv2d", SK_OP_NAMED, "the 2-d convolution (cross-correlation, as torch.nn.functional.conv2d) of x [N, C, H, W] with weight [O, C / groups, KH, KW], plus bias [O]: [N, O, Ho, Wo], Ho = (H + 2 pad_h - dilation_h (KH - 1) - 1) / stride_h + 1; zero padding on both sides; the result in the dtype x and the weight promote to. Its products are matrix products at the matmul precision in force (matmul's levels and tolerances: a kernel may round its operands as that level allows and sums in Float32); with a Float16 or BFloat16 weight, as matmul's product of such a weight (the activation may be rounded to the weight's dtype)",
+				{ P("x", "float"), P("weight", "float"), P("bias", "float", true) },
+				{ A("stride_h", SK_ATTR_INT, "", true, 1), A("stride_w", SK_ATTR_INT, "", true, 1), A("pad_h", SK_ATTR_INT, "zeros before and after along H", true, 0), A("pad_w", SK_ATTR_INT, "", true, 0),
+				  A("dilation_h", SK_ATTR_INT, "", true, 1), A("dilation_w", SK_ATTR_INT, "", true, 1), A("groups", SK_ATTR_INT, "the channels in this many groups, each convolved on its own", true, 1) }, { "y" },
+				"float: as matmul at the same precision, over the sums of C / groups KH KW terms", "Conv", "stablehlo.convolution" },
+			{ "group_norm", SK_OP_NAMED, "group normalisation of x [N, C, ...] (torch.nn.functional.group_norm): the channels in groups, each sample's group (x - mean) * rsqrt(var + eps) with its own mean and (biased) variance, times weight [C], plus bias [C]; statistics in Float32 (Float64 for Float64), the result in the dtype of x",
+				{ P("x", "float"), P("weight", "float", true), P("bias", "float", true) }, { A("groups", SK_ATTR_INT, "the number of groups (divides C)"), AF("eps", "", 1e-5) }, { "y" },
+				"float: relative 1e-5 of the Float32 statistics (a sum of many values: its order is the kernel's)", "GroupNormalization", "(decomposition)" },
 			{ "tensor", SK_OP_PSEUDO, "a captured tensor (sk_constant)", {}, {}, { "y" }, "", "", "" },
 		};
 	});

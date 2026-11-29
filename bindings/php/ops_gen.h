@@ -82,6 +82,8 @@ ZEND_FUNCTION(Skein_cond);
 ZEND_FUNCTION(Skein_custom_vjp);
 ZEND_FUNCTION(Skein_clamp);
 ZEND_FUNCTION(Skein_topk);
+ZEND_FUNCTION(Skein_conv2d);
+ZEND_FUNCTION(Skein_group_norm);
 ZEND_METHOD(Skein_Reshape, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 0); }
 ZEND_METHOD(Skein_Permute, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 1); }
 ZEND_METHOD(Skein_BroadcastTo, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 2); }
@@ -163,6 +165,8 @@ ZEND_METHOD(Skein_Cond, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_P
 ZEND_METHOD(Skein_CustomVjp, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 78); }
 ZEND_METHOD(Skein_Clamp, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 79); }
 ZEND_METHOD(Skein_Topk, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 80); }
+ZEND_METHOD(Skein_Conv2d, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 81); }
+ZEND_METHOD(Skein_GroupNorm, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 82); }
 
 #include "ops_arginfo.h"
 
@@ -260,6 +264,8 @@ const ps_op_class ps_op_classes[] = {
 	{ "Skein\\CustomVjp", PS_OP_CustomVjp, zif_Skein_custom_vjp, 0x0u, class_Skein_CustomVjp_methods, NULL, ps_groups_CustomVjp },
 	{ "Skein\\Clamp", PS_OP_Clamp, zif_Skein_clamp, 0x1u, class_Skein_Clamp_methods, NULL, NULL },
 	{ "Skein\\Topk", PS_OP_Topk, zif_Skein_topk, 0x1u, class_Skein_Topk_methods, ps_results_Topk, NULL },
+	{ "Skein\\Conv2d", PS_OP_Conv2d, zif_Skein_conv2d, 0x3u, class_Skein_Conv2d_methods, NULL, NULL },
+	{ "Skein\\GroupNorm", PS_OP_GroupNorm, zif_Skein_group_norm, 0x1u, class_Skein_GroupNorm_methods, NULL, NULL },
 };
 const size_t ps_nop_classes = sizeof ps_op_classes / sizeof *ps_op_classes;
 

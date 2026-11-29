@@ -53,7 +53,8 @@ function diffops_build(string $op, array $I, array $a): array
         'attention' => [new Attention($I['q'], $I['k'], $I['v'], null, null, $a['causal'])],
         'rope' => [new Rope($I['x'], $I['p'], $a['theta'], $a['rd'], $a['il'])],
         'conv1d' => [new Conv1d($I['x'], $I['w'], $I['b'] ?? null, $a['stride'], $a['padding'], $a['dilation'])],
-        'conv2d' => [new Conv2d($I['x'], $I['w'], $I['b'] ?? null, $a['stride'], $a['padding'], $a['dilation'])],
+        'conv2d' => [new Conv2d($I['x'], $I['w'], $I['b'] ?? null, $a['stride'], $a['padding'], $a['dilation'], $a['groups'] ?? 1)],
+        'group_norm' => [new \Skein\GroupNorm($I['x'], $a['groups'], $I['w'] ?? null, $I['b'] ?? null, $a['eps'])],
         'embedding' => [new Embedding($I['i'], $I['x'])],
         'repeat_interleave' => [new RepeatInterleave($I['x'], $a['times'], $a['axis'])],
         'greater', 'less_equal', 'greater_equal', 'not_equal', 'logical_and', 'logical_or' => [diffops_new('', $op, $I['a'], $I['b'])],
@@ -288,6 +289,11 @@ function diffops_cases(): array
         $add('conv1d', ['x' => $in('Float32', $sx), 'w' => $in('Float32', $sw)] + ($b ? ['b' => $in('Float32', [$sw[0]])] : []), ['stride' => $st, 'padding' => $p, 'dilation' => $d]);
     foreach ([[[1, 2, 6, 7], [3, 2, 3, 3], 1, 1, 1, true], [[2, 1, 5, 5], [2, 1, 2, 2], 2, 0, 1, false], [[1, 2, 7, 6], [2, 2, 3, 2], [1, 2], [1, 0], [2, 1], true]] as [$sx, $sw, $st, $p, $d, $b])
         $add('conv2d', ['x' => $in('Float32', $sx), 'w' => $in('Float32', $sw)] + ($b ? ['b' => $in('Float32', [$sw[0]])] : []), ['stride' => $st, 'padding' => $p, 'dilation' => $d]);
+    /* (the named operation: groups, a depthwise convolution, 1x1, a stride that leaves a remainder) */
+    foreach ([[[2, 4, 6, 5], [6, 2, 3, 3], 1, 1, 1, 2, true], [[1, 6, 7, 7], [6, 1, 3, 3], 2, 1, 1, 6, false], [[2, 8, 4, 4], [5, 8, 1, 1], 1, 0, 1, 1, true], [[1, 3, 8, 9], [4, 3, 3, 3], 3, 0, 1, 1, true]] as [$sx, $sw, $st, $p, $d, $gr, $b])
+        $add('conv2d', ['x' => $in('Float32', $sx), 'w' => $in('Float32', $sw)] + ($b ? ['b' => $in('Float32', [$sw[0]])] : []), ['stride' => $st, 'padding' => $p, 'dilation' => $d, 'groups' => $gr]);
+    foreach ([[[2, 6, 4, 5], 3, true, 1e-5], [[1, 8, 3, 3], 8, true, 1e-6], [[3, 4, 7], 1, false, 1e-5], [[2, 6], 2, true, 1e-5]] as [$s, $gr, $w, $eps])
+        $add('group_norm', ['x' => $in('Float32', $s)] + ($w ? ['w' => $in('Float32', [$s[1]]), 'b' => $in('Float32', [$s[1]])] : []), ['groups' => $gr, 'eps' => $eps]);
     foreach ([[[3, 4], 2, 0], [[2, 3, 2], 3, 1], [[5], 2, -1]] as [$s, $t, $ax]) $add('repeat_interleave', ['x' => $in('Float32', $s)], ['times' => $t, 'axis' => $ax]);
 
     /* compositions of skein-std (round 38: the gaps against torch and jax) */

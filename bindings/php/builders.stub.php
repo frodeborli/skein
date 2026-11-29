@@ -114,6 +114,17 @@ function constant(int|float|bool $value): Expression {}
 function rms_norm(\Buffers\TensorAggregate $x, \Buffers\TensorAggregate|null $weight = null, float $eps = 1e-6, bool $offset = false, bool $castBeforeScale = false): Expression {}
 /** layer normalisation over the last axis, statistics in Float32 */
 function layer_norm(\Buffers\TensorAggregate $x, \Buffers\TensorAggregate|null $weight = null, \Buffers\TensorAggregate|null $bias = null, float $eps = 1e-5): Expression {}
+/**
+ * The 2-d convolution of $x [N, C, H, W] with $weight [O, C / $groups, KH, KW], plus $bias [O] (torch.nn.functional.conv2d: a cross-correlation,
+ * zeros as padding on both sides): [N, O, Ho, Wo]. $stride, $padding and $dilation: one int for both axes, or [height, width]. Its products
+ * are matrix products at the matmul precision in force (Project's matmulPrecision): a kernel may round its operands as that level allows
+ */
+function conv2d(\Buffers\TensorAggregate $x, \Buffers\TensorAggregate $weight, \Buffers\TensorAggregate|null $bias = null, array|int $stride = 1, array|int $padding = 0, array|int $dilation = 1, int $groups = 1): Expression {}
+/**
+ * Group normalisation of $x [N, C, ...] (torch.nn.functional.group_norm): the channels in $groups groups, each sample's group normalised with its
+ * own mean and variance (no running statistics), times $weight, plus $bias ([C] each); statistics in Float32, the result in the dtype of x
+ */
+function group_norm(\Buffers\TensorAggregate $x, int $groups, \Buffers\TensorAggregate|null $weight = null, \Buffers\TensorAggregate|null $bias = null, float $eps = 1e-5): Expression {}
 /** softmax along $axis, in Float32 (Float64 for Float64), the result in the dtype of x */
 function softmax(\Buffers\TensorAggregate $x, int $axis = -1): Expression {}
 /**

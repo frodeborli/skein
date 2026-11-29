@@ -95,6 +95,9 @@ typedef enum sk_program_op {
 	                                       * in parts around it and calls it between them, on the binding's thread; its results are RESULT steps */
 	SKOP_TOPK,                            /* the k largest (smallest) along an axis and their indices (attributes k, axis, largest): one node of two results;
 	                                       * its decomposition is TOPK_VALUES and TOPK_INDICES over the operand, which a backend computes with one sort */
+	SKOP_CONV2D,                          /* x [N, C, H, W] convolved with w [O, C / groups, KH, KW] (+ bias [O]): attributes stride_h, stride_w, pad_h, pad_w,
+	                                       * dilation_h, dilation_w, groups; its products at the step's matmul precision (sk_step_precision) */
+	SKOP_GROUP_NORM,                      /* x [N, C, ...] normalised per sample over each of `groups` groups of channels (+ weight [C], bias [C]); attribute eps */
 	SKOP_COUNT
 } sk_program_op;
 #define SKOP_FIRST_NAMED SKOP_RMS_NORM
