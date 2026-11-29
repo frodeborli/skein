@@ -763,6 +763,7 @@ extern "C" void skein_host_unmap(const void *p, size_t n);
 #endif
 struct Plan {
 	int dev = -1;
+	int quant_heads = 0;                    /* argmaxes of a product read through a 4-bit copy of its weight (Tr::quant_head()): backend_info's quant_heads */
 	int joined = 0;                         /* products joined into others' (Tr::join_products()): backend_info's joined_products */
 	int threads = 0;                        /* ggml-cpu: the threads of a run (option threads=N; default: half the hardware threads) */
 	bool host_results = false;              /* option host_results: results without a destination in host memory (a pipeline stage's hand-overs) */
@@ -802,6 +803,8 @@ struct Plan {
 	bool own_ops = false;                   /* the graph has nodes the plugin runs itself (own_op) */
 	std::unordered_map<const ggml_tensor *, uint32_t> made;   /* the graph's tensors: the place of the step that made them in the order the program was written (sk_step.made) */
 	bool host_mem = false;                  /* the device computes in host memory (ggml-cpu): it reads a host input where it is */
+	bool quant_head = true;                 /* (round 98) Tr::quant_head(); option quant_head=off: the argmax of a product with a large dense weight reads the dense weight whole */
+	float quant_head_sigmas = 6.0f;         /* option quant_head_sigmas=<x>: the candidates' bound, in standard deviations of the 4-bit copy's error */
 	bool add_norm = true;                   /* (round 96) Tr::add_norm(); option add_norm=off: the add and the norm apart */
 	bool map_lookups = false;               /* (round 96) tables only looked up in are read where they are in host memory, mapped for the device (ggml-cuda) */
 	ggml_context *mctx = nullptr;           /* those tables' tensors, their buffers (the host's memory) and the ranges mapped for them */
@@ -945,6 +948,9 @@ int skein_capture_end(ggml_backend_t be, bool ok, void **exec);
 int skein_graph_launch(ggml_backend_t be, void *exec);
 void skein_graph_free(void *exec);
 int skein_argmax(ggml_backend_t be, const float *x, float *out, int64_t n, int64_t rows);
+size_t skein_qhead_bytes(int64_t K, int64_t N);
+double skein_qhead_quant(const uint16_t *w, int bf16, uint8_t *dst, int64_t K, int64_t N, int64_t r0, int64_t r1);
+int skein_qhead_argmax(ggml_backend_t be, const void *wq, const void *wf, int bf16, const float *x, float *out, int64_t K, int64_t N, int64_t rows, float sigmas);
 int skein_add_rms_norm(ggml_backend_t be, const float *a, const float *b, const float *w, float *sum, float *dst, int64_t ncols, int64_t rows, float eps);
 int skein_gather_rows(ggml_backend_t be, const float *x, const int32_t *idx, float *dst, int64_t len, int64_t k, int64_t rows);
 int skein_select(ggml_backend_t be, const float *c, const float *a, const float *b, float *dst, int64_t n, int c1, int a1, int b1);
@@ -976,6 +982,9 @@ char gdn_slots_own;
 char conv_slots_own[2];   /* (userdata &conv_slots_own[silu]: y through ggml's silu) */
 /* the own operation of argmax (gdn_slots.cu, skein_argmax): src x [n, rows] (Float32, contiguous); the result [rows, 3] (Tr::argmax) */
 char argmax_own_op;
+/* (round 98) the own operation of the argmax of a product with a large dense weight (qhead.cu, skein_qhead_argmax; Tr::quant_head): src x [K, rows]
+ * (Float32), the weight's 4-bit copy, the dense weight (Float16: &quant_head_own[0], BFloat16: [1]); the result [rows, 3] as argmax_own_op's */
+char quant_head_own[2];
 static_assert(sizeof(ggml_custom_op_params) <= 56 && GGML_MAX_OP_PARAMS >= 60, "add_norm_own's eps after ggml's custom parameters");
 char select_own;   /* (round 96) srcs c, a, b (Float32, each n values or one): [n], c != 0 ? a : b (where() on ggml-cuda, from 65536 values) */
 char gather_own;   /* (round 96) srcs x [len, rows] (Float32), idx [k, rows] (Int32): [1, k, rows], x's values at idx per row (topk()'s values on ggml-cuda) */
@@ -1979,6 +1988,7 @@ struct Tr {
 		return c = { host_weight(gt_, ne, std::move(h), key), to == SK_BOOL ? SK_BOOL : held(to) };
 	}
 	bool argmax(uint32_t i);
+	ggml_tensor *quant_head(int32_t base, int64_t n, int64_t rows, int32_t reader = -1);
 	/* (round 96) rms_norm(a + b) * w where the sum is a Float32 add of two values of one shape read nowhere yet: one own kernel makes the sum (still
 	 * read by what follows: a transformer's residual stream) and the norm (Plan::add_norm_own). A rule of the graph, for every model with the pattern */
 	bool add_norm(uint32_t i, const sk_step &s, ggml_tensor *wv)
@@ -2047,6 +2057,61 @@ ggml_tensor *permute(Tr &tr, ggml_tensor *x, int nd, const int64_t *axes, const 
 /* argmax as skein_std writes it (the first index of the largest): cast(-max(-where(equal(x, max(x, a)), iota, n), a)) over the last axis. ggml_argmax
  * returns an index of the largest but not always the first: its value m = x[argmax(x)] is exact, and the first index of m is the unique largest of
  * (x == m) * (n - iota), which ggml_argmax then finds exactly. */
+/* (round 98) the argmax over the rows of y = matmul(x, permute(W)), W [n, K] a dense Float16 or BFloat16 weight of a vocabulary's size that nothing
+ * but the argmax reads the product of (a model's output head under greedy decoding): the own operation of qhead.cu, which reads a 4-bit copy of W
+ * (made once, when the plan's weights are; 4.625 bits a weight) and the dense rows of the few candidates only (docs/design/quant-head.md). Its
+ * contract: the dense product's argmax in Float32 sums, except where a row's value is further below the largest than quant_head_sigmas standard
+ * deviations of the copy's error in the copy's product; so not under numerics 'llama.cpp' or 'exact', nor at a matmul precision above what a
+ * narrow weight's product takes. reader: the one step that reads the product (topk() of 1); none: the steps of skein-std's Argmax. nullptr: not this */
+ggml_tensor *Tr::quant_head(int32_t base, int64_t n, int64_t rows, int32_t reader)
+{
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	if (!cuda || check || !pl->quant_head || p->numerics == SK_NUMERICS_LLAMACPP || p->numerics == SK_NUMERICS_EXACT || !q4k_mma_dev()) return nullptr;
+	auto is = [&](int32_t k, int op) { return p->steps[k].kind == SK_STEP_OP && p->steps[k].op == op; };
+	for (uint32_t r = 0; r < p->nsteps; r++) for (uint32_t j = 0; j < p->steps[r].noperands; j++)
+		if (p->steps[r].operands[j] == base && (reader >= 0 ? (int32_t)r != reader : !is((int32_t)r, SKOP_MAX) && !is((int32_t)r, SKOP_EQUAL))) return nullptr;
+	int32_t k = base;
+	while (is(k, SKOP_CAST) || is(k, SKOP_RESHAPE)) { k = p->steps[k].operands[0]; if (uses[k] != 1) return nullptr; }
+	if (!is(k, SKOP_MATMUL)) return nullptr;
+	const sk_step &m = p->steps[k], &bs = p->steps[m.operands[1]];
+	if (!is(m.operands[1], SKOP_PERMUTE_DIMS) || bs.ndim != 2 || bs.iv[0] != 1 || bs.iv[1] != 0) return nullptr;
+	int32_t q = bs.operands[0];
+	if (is(q, SKOP_CAST)) q = p->steps[q].operands[0];
+	const sk_step &ws = p->steps[q];
+	if (ws.kind != SK_STEP_PARAM || ws.ndim != 2 || (ws.dtype != SK_FLOAT16 && ws.dtype != SK_BFLOAT16)) return nullptr;
+	const int64_t N = ws.dims[0], K = ws.dims[1];
+	const bool bf16 = ws.dtype == SK_BFLOAT16;
+	if (N != n || N < 32768 || K % 32 != 0 || sk_step_precision(p, &m) > (bf16 ? SK_PRECISION_MEDIUM : SK_PRECISION_HIGH)) return nullptr;
+	const uint8_t *pb = param_bytes(p, q);
+	ggml_tensor *t = v[base].t, *wf = v[q].t;
+	if (!pb || !t || !wf || wf->type != (bf16 ? GGML_TYPE_BF16 : GGML_TYPE_F16)) return nullptr;
+	while ((t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW || t->op == GGML_OP_CONT || t->op == GGML_OP_CPY) && t->src[0] && ggml_nelements(t->src[0]) == ggml_nelements(t)) t = t->src[0];
+	if (t->op != GGML_OP_MUL_MAT || t->src[0] != wf) return nullptr;   /* (the product as the dense weight's own, of the activation as it is) */
+	ggml_tensor *xa = t->src[1];
+	if (xa->type != GGML_TYPE_F32 || ggml_nelements(xa) != K * rows) return nullptr;
+	xa = ggml_reshape_2d(g, cont(xa), K, rows);
+	const int64_t Np = skein_awq_rows(K, N);
+	const size_t tail = skein_qhead_bytes(K, N) - 256;
+	HostFill fill = [pb, bf16, K, N, Np, tail](uint8_t *d) {
+		std::mutex mu;
+		double worst = 0;
+		par_for(Np, 1, [&](int64_t lo, int64_t hi) { double w = skein_qhead_quant((const uint16_t *)pb, bf16, d, K, N, lo, hi); std::lock_guard<std::mutex> lk(mu); worst = std::max(worst, w); });
+		memset(d + tail, 0, 256);
+		float f = (float)worst;
+		memcpy(d + tail, &f, 4);
+	};
+	int64_t wne[4] = { (int64_t)skein_qhead_bytes(K, N), 1, 1, 1 };
+	char key[48]; snprintf(key, sizeof key, "qhead:%p", (const void *)pb);
+	ggml_tensor *wq = host_weight(GGML_TYPE_I8, wne, std::move(fill), key);
+	ggml_tensor *args[3] = { xa, wq, wf };
+	pl->own_ops = true;
+	pl->quant_heads++;
+	return ggml_custom_4d(g, GGML_TYPE_F32, rows, 3, 1, 1, args, 3, own_op_cpu, 1, &quant_head_own[bf16 ? 1 : 0]);
+#else
+	return nullptr;
+#endif
+}
+
 bool Tr::argmax(uint32_t i)
 {
 	auto at = [&](int32_t k) -> const sk_step & { return p->steps[k]; };
@@ -2092,6 +2157,7 @@ bool Tr::argmax(uint32_t i)
 			}
 		}
 		ggml_tensor *&res3 = argmax_own[base];
+		if (!res3) res3 = quant_head(base, n, rows);
 		if (!res3) {
 			ggml_tensor *tb = base == x ? t : ggml_reshape_2d(g, f32(cont(v[base].t)), n, rows);
 			ggml_tensor *args[1] = { tb };
@@ -3330,6 +3396,18 @@ bool Tr::step(uint32_t i)
 		int64_t k = s.iv[0], ax = s.iv[1];
 		if (ax < 0) ax += x.ndim;
 		if (x.ndim > 4 || ax < 0 || ax >= x.ndim) return no("topk() of 5 dimensions or of an axis out of range");
+		if (s.op == SKOP_TOPK_INDICES && k == 1 && s.iv[2] && ax == x.ndim - 1 && x.dims[ax] > 0) {   /* (round 98) the largest of a product with a vocabulary-sized dense weight: Tr::quant_head() */
+			int64_t len = x.dims[ax], rows = 1;
+			for (int a = 0; a < ax; a++) rows *= x.dims[a];
+			if (ggml_tensor *res3 = rows > 0 ? quant_head(s.operands[0], len, rows, (int32_t)i) : nullptr) {
+				ggml_tensor *a0 = ggml_cont(g, ggml_view_1d(g, res3, rows, 0));   /* (len for a row with a NaN: flagged as below, and kept within the row for what reads it in the graph) */
+				if (!no_nan(s.operands[0]))
+					bad.push_back({ ggml_sum(g, ggml_step(g, ggml_scale_bias(g, a0, 1.0f, 0.5f - (float)len))), "topk(): NaN in what it orders (ggml's sort cannot place it; the reference orders it the largest)", true });
+				r = ggml_reshape_2d(g, ggml_cast(g, ggml_clamp(g, ggml_cont(g, a0), 0.0f, (float)(len - 1)), GGML_TYPE_I32), 1, rows);
+				dt = SK_INT32;
+				break;
+			}
+		}
 		/* another axis than the last: moved last, and the result back; the smallest: the largest of -x */
 		int64_t perm[4], inv[4];
 		for (int a = 0, j = 0; a < x.ndim; a++) if (a != ax) perm[j++] = a;
@@ -4931,6 +5009,15 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 			return GGML_STATUS_FAILED;
 #endif
 		}
+		if (const void *ud = ((const ggml_custom_op_params *)t->op_params)->userdata; ud == &quant_head_own[0] || ud == &quant_head_own[1]) {
+#ifdef SKEIN_GGML_CUDA_KERNELS
+			if (skein_qhead_argmax(pl->be, t->src[1]->data, t->src[2]->data, ud == &quant_head_own[1], (const float *)t->src[0]->data, (float *)t->data, t->src[0]->ne[0],
+			                       t->src[2]->ne[1], t->ne[0], pl->quant_head_sigmas) != 0) return GGML_STATUS_FAILED;
+			continue;
+#else
+			return GGML_STATUS_FAILED;
+#endif
+		}
 		if (((const ggml_custom_op_params *)t->op_params)->userdata == &argmax_own_op) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			if (skein_argmax(pl->be, (const float *)t->src[0]->data, (float *)t->data, t->src[0]->ne[0], t->ne[0]) != 0) return GGML_STATUS_FAILED;
@@ -5941,6 +6028,19 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
 		pl->conv_slots = !(v == "off" || v == "false" || v == "0");
 	}
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "quant_head=", 11)) {
+		std::string v = options[i] + 11;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		pl->quant_head = !(v == "off" || v == "false" || v == "0");
+	}
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "quant_head_sigmas=", 18)) {
+		std::string v = options[i] + 18;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		char *end = nullptr;
+		double r = strtod(v.c_str(), &end);
+		if (!end || *end || !(r > 0) || r > 1000) return fail(SK_E_VALUE, "ggml: quant_head_sigmas is a number above 0, not '%s'", v.c_str());
+		pl->quant_head_sigmas = (float)r;
+	}
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "add_norm=", 9)) {
 		std::string v = options[i] + 9;
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
@@ -6184,7 +6284,7 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 		if (!o && !no_op(t) && !in) parts++;
 		if (o) in = false; else if (!no_op(t)) in = true;
 	}
-	snprintf(buf, n, "{\"nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld}", nodes, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, (long long)pl->pass_rows,
+	snprintf(buf, n, "{\"nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld}", nodes, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, pl->quant_heads, (long long)pl->pass_rows,
 		(long long)pl->rg_captures, (long long)pl->rg_replays);
 }
 
