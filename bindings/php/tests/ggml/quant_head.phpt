@@ -1,5 +1,5 @@
 --TEST--
-ggml: the argmax of a product with a vocabulary-sized Float16 or BFloat16 weight (a model's head under greedy decoding) reads a 4-bit copy of the weight and the dense rows of the candidates on ggml-cuda (round 98, qhead.cu): the reference's argmax for 1, 3, 16 and 20 rows (20: the product is made in parts of 16 rows, read whole), where the 4-bit copy alone would choose another row, equal rows (the lowest index), a row of NaN; topk() of 1 the same way (the MTP round's greedy token); the same with quant_head=off; not under numerics 'exact' or matmul precision 'highest'
+ggml: the argmax of a product with a vocabulary-sized Float16 or BFloat16 weight (a model's head under greedy decoding) reads a 4-bit copy of the weight and the dense rows of the candidates on ggml-cuda (round 98, qhead.cu): the reference's argmax for 1, 3, 16 and 20 rows, where the 4-bit copy alone would choose another row, equal rows (the lowest index), a row of NaN; topk() of 1 the same way (the MTP round's greedy token); the same with quant_head=off; not under numerics 'exact' or matmul precision 'highest'
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin'); ?>
 --INI--
@@ -64,7 +64,7 @@ foreach ([DType::Float16, DType::BFloat16] as $dt) {
                         $bad[] = "$label: row $j is {$got[$j]}, the reference's $i";
                     }
                     $n = array_sum(array_column(array_column($p->stats($g)['plans'], 'backend_info'), 'quant_heads'));
-                    if ($n !== ($cuda && $quant && $rows <= 16 ? 1 : 0)) $bad[] = "$label: $n argmaxes through a 4-bit copy";
+                    if ($n !== ($cuda && $quant ? 1 : 0)) $bad[] = "$label: $n argmaxes through a 4-bit copy";
                 }
                 if ($what === 'plain') {   // topk() of 1: the same index (a row with a NaN is an error there)
                     $gt = new Graph(['i' => new Reshape((new Topk($lin($x), 1, -1))->indices, [$rows])]);
@@ -73,7 +73,7 @@ foreach ([DType::Float16, DType::BFloat16] as $dt) {
                     foreach ($want as $j => $i) if ($got[$j] !== $i && in_array($j, [0, 2], true)) $bad[]   // (row 1's equal values: topk()'s order of them is the device's)
                         = "$dev $dt->name $rows rows, topk: row $j is {$got[$j]}, the reference's $i";
                     $n = array_sum(array_column(array_column($p->stats($gt)['plans'], 'backend_info'), 'quant_heads'));
-                    if ($n !== ($cuda && $rows <= 16 ? 1 : 0)) $bad[] = "$dev $dt->name $rows rows, topk: $n argmaxes through a 4-bit copy";
+                    if ($n !== ($cuda ? 1 : 0)) $bad[] = "$dev $dt->name $rows rows, topk: $n argmaxes through a 4-bit copy";
                 }
             }
         }

@@ -2083,13 +2083,9 @@ ggml_tensor *Tr::quant_head(int32_t base, int64_t n, int64_t rows, int32_t reade
 	const bool bf16 = ws.dtype == SK_BFLOAT16;
 	if (N != n || N < 32768 || K % 32 != 0 || sk_step_precision(p, &m) > (bf16 ? SK_PRECISION_MEDIUM : SK_PRECISION_HIGH)) return nullptr;
 	const uint8_t *pb = param_bytes(p, q);
-	ggml_tensor *t = v[base].t, *wf = v[q].t;
-	if (!pb || !t || !wf || wf->type != (bf16 ? GGML_TYPE_BF16 : GGML_TYPE_F16)) return nullptr;
-	while ((t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW || t->op == GGML_OP_CONT || t->op == GGML_OP_CPY) && t->src[0] && ggml_nelements(t->src[0]) == ggml_nelements(t)) t = t->src[0];
-	if (t->op != GGML_OP_MUL_MAT || t->src[0] != wf) return nullptr;   /* (the product as the dense weight's own, of the activation as it is) */
-	ggml_tensor *xa = t->src[1];
-	if (xa->type != GGML_TYPE_F32 || ggml_nelements(xa) != K * rows) return nullptr;
-	xa = ggml_reshape_2d(g, cont(xa), K, rows);
+	ggml_tensor *wf = v[q].t, *xa = v[m.operands[0]].t;   /* (the activation as the product's operand: any number of rows, the 4-bit product 16 at a time) */
+	if (!pb || !wf || !xa || wf->type != (bf16 ? GGML_TYPE_BF16 : GGML_TYPE_F16) || ggml_nelements(xa) != K * rows) return nullptr;
+	xa = ggml_reshape_2d(g, f32(cont(xa)), K, rows);
 	const int64_t Np = skein_awq_rows(K, N);
 	const size_t tail = skein_qhead_bytes(K, N) - 256;
 	HostFill fill = [pb, bf16, K, N, Np, tail](uint8_t *d) {

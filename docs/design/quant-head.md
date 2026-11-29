@@ -50,7 +50,6 @@ Plan options: `quant_head=off`, `quant_head_sigmas=<x>`. `backend_info`'s `quant
 
 ## Not done
 
-- More than 16 rows (the product is then made in parts of 16 rows, which the rule does not see).
 - Sampling: the candidates' exact values with the approximate tail would be a different contract (the tail's probabilities move by the
   copy's error); not built.
 - The dense head in host memory (only the candidates' rows are read: the mapped-table path of round 96 would do), which would give back
