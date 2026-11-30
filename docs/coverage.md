@@ -37,7 +37,7 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 | concat | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
 | contiguous | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 |
 | conv1d | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 |
-| conv2d | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 |
+| conv2d | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 |
 | conv_transpose2d | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 |
 | cos | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 |
 | cosh | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
@@ -69,6 +69,7 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 | glu | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 |
 | greater | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · |
 | greater_equal | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · |
+| group_norm | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 |
 | hardsigmoid | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
 | hardswish | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
 | hardtanh | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 |

@@ -59,6 +59,11 @@ t('placement memory: the estimate is an upper bound of what the compiled stages 
     $in = ['x' => Buffers\Buffer::fromString(pack('g*', ...array_map(fn($i) => sin($i), range(1, 2 * 8 * 96 * 96))))->view(DType::Float32, [2, 8, 96, 96])];
     $pb->compute($g, $in);
     $plans['two convolutions, forward'] = $pb->placement($g, $in);
+    /* (0.1.0-beta2) and at the default precision on ggml's CPU, which stages every convolution's columns (im2col): those are in the estimate
+     * too (the memory gate's UNet on ggml-cpu held 3.4 times its estimate once conv2d was a named operation) */
+    $pc = new Skein\Project(backend: 'auto', options: ['devices' => ['ggml:ggml-cpu:0']]);
+    $pc->compute($g, $in);
+    $plans['two convolutions, forward, on the CPU at the default precision'] = $pc->placement($g, $in);
     foreach ($plans as $what => $p) {
         foreach ($p['beyond_estimate'] as $dev => $b) check($b === 0, "$what: $dev needed $b bytes more than estimated");
         foreach (estimate_and_measured($p) as $dev => $x) check($x['held'] + $x['shared'] <= $x['est'], sprintf('%s on %s: %d bytes measured, %d estimated', $what, $dev, $x['held'] + $x['shared'], $x['est']));

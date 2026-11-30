@@ -3,7 +3,7 @@ ggml: nearest upsampling by an integer (reshape, broadcast_to, reshape: one kern
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) echo 'skip no ggml plugin'; ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../vision.inc';
 use Buffers\DType;
 use Skein\{Add, BroadcastTo, Graph, Input, Reshape};

@@ -731,14 +731,18 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 		 * columns (results x C / groups x KH x KW values, Float32) times the weight, a Float32 product as matmul's above (emulated: three times
 		 * the columns and the weight and five times the result more). A project at the prefer 'accuracy' held 292 MB more than the estimate for a
 		 * small UNet (the compiled stage's need was learned as the device's workspace, 907 MB against 615) */
+		/* (0.1.0-beta2) and at every precision: a backend that claims a conv2d stages its columns (ggml's im2col; ggml-cpu always), so they are
+		 * counted wherever it is claimed (the memory gate's UNet on ggml-cpu held 3.4 times the estimate once conv2d was a named operation) */
 		uint64_t conv_extra = 0, conv_emul = 0;
-		if (s.op == SKOP_CONV2D && s.noperands >= 2 && s.ndim == 4 && p->steps[s.operands[0]].dtype == SK_FLOAT32 && p->steps[s.operands[1]].dtype == SK_FLOAT32
-			&& p->steps[s.operands[1]].ndim == 4 && sk_step_precision(p, &s) > SK_PRECISION_MEDIUM) {
+		if (s.op == SKOP_CONV2D && s.noperands >= 2 && s.ndim == 4 && p->steps[s.operands[1]].ndim == 4) {
 			auto dm = [&](int32_t k, int a) { int64_t v = dmax[(size_t)k * SK_MAX_NDIM + a]; return (uint64_t)(v > 0 ? v : 1); };
 			const int32_t w = s.operands[1];
-			const uint64_t res = 4 * dm((int32_t)i, 0) * dm((int32_t)i, 1) * dm((int32_t)i, 2) * dm((int32_t)i, 3), wsz = 4 * dm(w, 0) * dm(w, 1) * dm(w, 2) * dm(w, 3);
-			conv_extra = 4 * dm((int32_t)i, 0) * dm((int32_t)i, 2) * dm((int32_t)i, 3) * dm(w, 1) * dm(w, 2) * dm(w, 3);
-			conv_emul = 3 * (conv_extra + wsz) + 5 * res;
+			const uint64_t es = std::max<uint64_t>(1, sk_dtype_bytes((sk_dtype)p->steps[s.operands[0]].dtype, 1));
+			conv_extra = es * dm((int32_t)i, 0) * dm((int32_t)i, 2) * dm((int32_t)i, 3) * dm(w, 1) * dm(w, 2) * dm(w, 3);
+			if (p->steps[s.operands[0]].dtype == SK_FLOAT32 && p->steps[w].dtype == SK_FLOAT32 && sk_step_precision(p, &s) > SK_PRECISION_MEDIUM) {
+				const uint64_t res = 4 * dm((int32_t)i, 0) * dm((int32_t)i, 1) * dm((int32_t)i, 2) * dm((int32_t)i, 3), wsz = 4 * dm(w, 0) * dm(w, 1) * dm(w, 2) * dm(w, 3);
+				conv_emul = 3 * (conv_extra + wsz) + 5 * res;
+			}
 		}
 		BackendRec *had = nullptr;
 		for (size_t d = 0; d < nd; d++) {

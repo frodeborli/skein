@@ -3,7 +3,7 @@ ggml-cuda: GEGLU of a Float16 weight's product of many rows, f = x @ W^T + b, f[
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [])) echo 'skip no ggml-cuda'; ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../vision.inc';
 use Buffers\DType;
 use Skein\{Gelu, Graph, Input, MatMul, Permute, Slice, Sum};

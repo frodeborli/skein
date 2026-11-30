@@ -3,7 +3,7 @@ ggml-cuda: a Float16 weight's product of many rows (128 or more: vision.cu's sta
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [])) echo 'skip no ggml-cuda'; ?>
 --FILE--
-<?php
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../vision.inc';
 use Buffers\DType;
 use Skein\{Add, Graph, Input, MatMul, Maximum, Neg, Permute};
