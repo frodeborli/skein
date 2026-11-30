@@ -264,11 +264,14 @@ struct sk_project {
 	std::map<const sk_graph *, Member> members;
 	uint64_t member_seq = 0;
 	std::map<std::string, double> hints;       /* runs per round, per model name (setRunsPerRound) */
-	std::map<std::pair<std::string, int>, std::deque<std::chrono::steady_clock::time_point>> run_times;   /* each model's leases in the last 30 s */
+	/* (round 99) the arrangement's window is the project's last ARR_WINDOW leases, counted by lease number, not seconds: what it decides
+	 * depends on which models ran, never on how fast the machine was (a loaded machine let a 30 s window drop the early leases) */
+	static constexpr uint64_t ARR_WINDOW = 256;
+	std::map<std::pair<std::string, int>, std::deque<uint64_t>> run_times;   /* each model's leases (their numbers) among the last ARR_WINDOW */
 	struct Arr { std::map<std::string, uint64_t> caps; std::string why; double score = 0; bool hinted = false, costed = false;
 		std::string swap_on; };   /* swap_on: the device it was arranged to be swapped onto ("": none); explain() says what came of it */
 	std::map<std::pair<std::string, int>, uint64_t> pushed;   /* per model: how often models were moved off to make room for it */
-	std::map<std::pair<std::string, int>, std::deque<std::chrono::steady_clock::time_point>> switch_times;   /* a model's leases that followed another model's on its device */
+	std::map<std::pair<std::string, int>, std::deque<uint64_t>> switch_times;   /* a model's leases that followed another model's on its device */
 	std::map<std::string, std::pair<std::string, int>> last_on;   /* "": the model whose lease was granted last */
 	struct Measured { double secs = 0; uint64_t n = 0; };
 	std::map<std::pair<std::string, int>, Measured> run_s;   /* a model's seconds per run under the arrangement in force (cleared when it changes) */
@@ -988,16 +991,16 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 		p->leases++;
 		if (sched) {
 			auto &q = p->run_times[{ h.name, h.rank }];
-			auto nowr = std::chrono::steady_clock::now();
+			uint64_t nowr = p->leases;
 			q.push_back(nowr);
-			while (!q.empty() && (nowr - q.front() > std::chrono::seconds(30) || q.size() > 4096)) q.pop_front();
+			while (!q.empty() && nowr - q.front() >= sk_project::ARR_WINDOW) q.pop_front();
 			{   /* a lease that follows another model's (anywhere in the project: models that take turns would swap at each) */
 				auto lo = p->last_on.find("");
 				std::pair<std::string, int> me_k{ h.name, h.rank };
 				if (lo != p->last_on.end() && lo->second != me_k) {
 					auto &w = p->switch_times[me_k];
 					w.push_back(nowr);
-					while (!w.empty() && (nowr - w.front() > std::chrono::seconds(30) || w.size() > 4096)) w.pop_front();
+					while (!w.empty() && nowr - w.front() >= sk_project::ARR_WINDOW) w.pop_front();
 				}
 				p->last_on[""] = me_k;
 			}
@@ -1191,7 +1194,7 @@ static std::vector<sk_project::Target> placed_targets(const sk_graph *g)
 static std::string secs_words(double s) { char b[32]; snprintf(b, sizeof b, s < 0.01 ? "%.1f ms" : s < 1 ? "%.0f ms" : "%.1f s", s < 1 ? s * 1e3 : s); return b; }
 
 /* step 8, p->mu held: the placed models of p arranged on the fast devices (not the host). Order: how often they run (runs per round where
- * given, else the leases of the last 30 s; a model keeps its place until another runs half as often again; then the higher rank, then the one
+ * given, else its leases among the project's last 256 (ARR_WINDOW); a model keeps its place until another runs half as often again; then the higher rank, then the one
  * attached first). In that order each model gets what is left of a device's budget. One that does not fit costs something either way, and the
  * cheaper is chosen: on the slower devices (and what is left of the fast one), its runs take longer (the placement's estimate of a run either
  * way, its transfers included, scaled by the model's measured run time where it has run), times its runs per round; swapping, it gets the
@@ -1201,9 +1204,13 @@ static void arrange(sk_project *p)
 {
 	struct M { std::pair<std::string, int> k; uint64_t size = 0, moved = 0, seq = 0; double score = 0, runs = 0, swaps = 0; bool hinted = false, measured = false, ran_any = false; std::vector<sk_project::Target> ts; const sk_project::Member *mem = nullptr; std::shared_ptr<Prog> ran; };
 	std::map<std::pair<std::string, int>, M> ms;
-	auto now = std::chrono::steady_clock::now();
+	uint64_t now = p->leases;
 	bool any_hint = false;
-	auto recent = [&](const std::deque<std::chrono::steady_clock::time_point> *q) { double n = 0; if (q) for (auto &t : *q) if (now - t <= std::chrono::seconds(30)) n++; return n; };
+	/* (round 99) SKEIN_ARRANGE_MEASURED=0: the arrangement decides by the placement's estimates alone, never by measured run times or
+	 * restore rates (a test whose decision must not depend on the machine's load: a busy CPU measured 30 times its quiet run time) */
+	const char *am = getenv("SKEIN_ARRANGE_MEASURED");
+	bool use_measured = !(am && !strcmp(am, "0"));
+	auto recent = [&](const std::deque<uint64_t> *q) { double n = 0; if (q) for (uint64_t t : *q) if (now - t < sk_project::ARR_WINDOW) n++; return n; };
 	for (auto &e : p->members) {
 		auto k = std::make_pair(e.second.name, e.second.rank);
 		M &m = ms[k];
@@ -1229,7 +1236,7 @@ static void arrange(sk_project *p)
 		m.runs = recent(rq == p->run_times.end() ? nullptr : &rq->second);
 		m.swaps = recent(sq == p->switch_times.end() ? nullptr : &sq->second);
 		auto ms_ = p->run_s.find(k);
-		m.measured = ms_ != p->run_s.end() && ms_->second.n >= 8;
+		m.measured = ms_ != p->run_s.end() && ms_->second.n >= 8;   /* (also without SKEIN_ARRANGE_MEASURED: arranged again then, by the estimates) */
 		m.ran_any = ms_ != p->run_s.end() && ms_->second.n > 0;
 		if (p->hints.count(k.first)) { m.score = p->hints[k.first]; m.runs = m.score; m.swaps = 1; m.hinted = true; any_hint = true; }
 		else m.score = m.runs;
@@ -1278,7 +1285,7 @@ static void arrange(sk_project *p)
 		left[t.phys] = cap_of[t.phys] = c;
 		label[t.phys] = t.name.find(':') != std::string::npos ? t.name.substr(t.name.find(':') + 1) : t.name;
 	}
-	const char *per = any_hint ? "per round" : "per 30 s";
+	const char *per = any_hint ? "per round" : "per 256 runs of the project";
 	for (M *m : v) {
 		sk_project::Arr a;
 		a.score = m->score; a.hinted = m->hinted;
@@ -1355,7 +1362,7 @@ static void arrange(sk_project *p)
 				auto ms_ = p->run_s.find(m->k);
 				/* measured: its runs under the arrangement in force give the time of that arrangement; the other is scaled by the estimates' ratio
 				 * (a ratio holds better than the estimates themselves: a model's runs are of several sizes, a prompt's and a token's) */
-				if (m->measured && o != old.end() && t_split > 0 && t_full > 0) {
+				if (use_measured && m->measured && o != old.end() && t_split > 0 && t_full > 0) {
 					double meas = ms_->second.secs;
 					auto oc = o->second.caps.find(t.phys);
 					bool was_full = oc != o->second.caps.end() && oc->second >= cap_of[t.phys];
@@ -1365,7 +1372,7 @@ static void arrange(sk_project *p)
 				}
 				clear_error();
 			}
-			auto rt = p->rate.find(t.phys + "|host");
+			auto rt = use_measured ? p->rate.find(t.phys + "|host") : p->rate.end();
 			double rate = rt != p->rate.end() ? rt->second : links.count(t.phys) && links[t.phys] > 0 ? links[t.phys] : 3e9;
 			bool rate_measured = rt != p->rate.end();
 			/* what a swap moves: its weights and state, and those of the models before it that it pushes off (at most what they have) */
@@ -1449,7 +1456,10 @@ std::string project_caps(const sk_graph *g)
 			m.name = graph_name(g); m.rank = g->proj_rank; m.ts = ts; m.seq = p->member_seq++; m.est = est;
 			it = p->members.emplace(g, m).first;
 		} else if (est > it->second.est) it->second.est = est;
-		if (prog && (!it->second.prog || est >= it->second.est)) { it->second.prog = prog; it->second.scalars = scalars; it->second.opts = g->options; }
+		if (prog && (!it->second.prog || est >= it->second.est)) { it->second.prog = prog; it->second.scalars = scalars; it->second.opts = g->options;
+			/* (round 99) the project's own cache with it: the arrangement's estimates read the device profile its placements read (they read
+			 * the default one: a project's profile left out of the choice) */
+			if (!p->cache_dir.empty()) it->second.opts.push_back("project_cache=\"" + p->cache_dir + "\""); }
 		arrange(p);
 		auto a = p->arr.find({ it->second.name, it->second.rank });
 		if (a != p->arr.end() && p->arr.size() > 1) {   /* (one model alone: nothing to arrange; its placement has the devices and the budgets, as in
@@ -2284,16 +2294,16 @@ SK_API sk_status sk_project_explain(sk_project *p, const sk_graph *recipe, char 
 	if (!p->arr.empty()) {
 		s += "\nArranged (graphs placed over several devices; the fast devices go to the models that run most, then to the higher rank)\n";
 		uint64_t all = 0;
-		auto nowx = std::chrono::steady_clock::now();
+		uint64_t nowx = p->leases;
 		std::map<std::pair<std::string, int>, uint64_t> recent;
-		for (auto &k : p->arr_order) { auto q = p->run_times.find(k); uint64_t n = 0; if (q != p->run_times.end()) for (auto &t : q->second) if (nowx - t <= std::chrono::seconds(30)) n++; recent[k] = n; all += n; }
+		for (auto &k : p->arr_order) { auto q = p->run_times.find(k); uint64_t n = 0; if (q != p->run_times.end()) for (uint64_t t : q->second) if (nowx - t < sk_project::ARR_WINDOW) n++; recent[k] = n; all += n; }
 		for (auto &k : p->arr_order) {
 			auto a = p->arr.find(k);
 			if (a == p->arr.end()) continue;
 			char sc[96];
 			auto hi = p->hints.find(k.first);
 			if (hi != p->hints.end()) snprintf(sc, sizeof sc, "%g run%s per round (given)", hi->second, hi->second == 1 ? "" : "s");
-			else snprintf(sc, sizeof sc, "%" PRIu64 " of the %" PRIu64 " runs of the last 30 s", recent[k], all);
+			else snprintf(sc, sizeof sc, "%" PRIu64 " of the %" PRIu64 " runs among the project's last 256", recent[k], all);
 			/* where its placement then put it, when that is not the devices it was given room on: within the room, the placement goes where
 			 * it runs fastest (a small graph: often the CPU) */
 			std::map<std::string, uint64_t> on;

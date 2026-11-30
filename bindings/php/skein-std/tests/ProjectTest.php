@@ -531,18 +531,37 @@ t('project: two real models placed over the 3090 and the CPU, over the card\'s b
     $prompt = [9707, 11, 1879];
     $alone = [];
     foreach ($dirs as $n => $d) $alone[$n] = project_tokens(new Skein\models\Generator(load($d, project: P()), 512, ['backend' => 'ggml', 'device' => $gpu[0]]), $prompt, 6);
-    $p = new Project([$gpu[0] => ['budget' => '3200M'], 'ggml:ggml-cpu:0'], prefer: 'accuracy');   // either fits, not both (2.8 GB and 1.8 GB of weights)
+    // (round 99) a choice that does not depend on the machine's load: on a loaded machine (load 34 to 45 from other work) the CPU runs
+    // measured 30 times their quiet time and the arrangement rightly chose swapping. So the arrangement decides by the estimates alone
+    // (SKEIN_ARRANGE_MEASURED=0), from a fixed device profile in the project's own cache (a quiet host's: the 3090 of the quick profile; the
+    // CPU at 60 GB/s, which puts the estimate of the background model's runs there at 116 ms, where its quiet runs measured 99 ms); the
+    // window it counts runs in is the project's last 256 leases (not 30 s), so a slow machine no longer drops the early ones either
+    $cache = sys_get_temp_dir() . '/skein-arrange-' . getmypid();
+    @mkdir($cache);
+    $dev = fn(string $kind, float $bw, float $f32, float $over, float $link, bool $unified) => ['kind' => $kind, 'unified' => $unified, 'run_overhead_us' => $over,
+        'op_latency_us' => $unified ? 9.0 : 1.9, 'bw_gbps' => $bw, 'matmul_gflops' => ['f32' => $f32, 'f16' => $f32, 'i8' => $f32], 'link_gbps' => $link] + ($unified ? [] : ['hop_latency_us' => 20.0]);
+    file_put_contents("$cache/profile.json", json_encode(['version' => 1, 'mode' => 'quick', 'devices' => [
+        "ggml:$gpu[0]" => $dev('ggml-cuda', 842.2, 25632.9, 35.6, 2.19, false), 'ggml:ggml-cpu:0' => $dev('ggml-cpu', 60.0, 480.2, 40.0, 0.0, true),
+        'reference:cpu' => $dev('reference', 15.0, 3.0, 3.0, 0.0, true)]], JSON_PRETTY_PRINT));
+    $p = new Project([$gpu[0] => ['budget' => '3200M'], 'ggml:ggml-cpu:0'], prefer: 'accuracy', cache: $cache);   // either fits, not both (2.8 GB and 1.8 GB of weights)
     $placed = ['backend' => 'auto', 'devices' => ["ggml:$gpu[0]", 'ggml:ggml-cpu:0']];
-    $g = ['chat' => new Skein\models\Generator($p->load($dirs['chat'], 'chat', 'interactive'), 512, $placed),
-          'batch' => new Skein\models\Generator($p->load($dirs['batch'], 'batch', 'background'), 512, $placed)];
-    for ($round = 0; $round < 3; $round++) foreach ($g as $n => $x) check(project_tokens($x, $prompt, 6) === $alone[$n], "round $round: $n gave other tokens");
-    $x = $p->explain();
-    explain_consistent($p, $x, __LINE__ . '');
-    echo preg_replace('/^/m', '     | ', rtrim($x)), "\n";
-    check(str_contains($x, 'weights moved off a device 0 times'), "models were moved on and off:\n$x");
-    check(preg_match("/'chat' \\(interactive, [^\\n]*\\): all of it \\([^)]*\\) on $gpu[0]/", $x) === 1, "the chat is not all on the card:\n$x");
-    check(preg_match("/'batch' \\(background, [^\\n]*the rest \\([^)]*\\) on ggml-cpu:0[^\\n]*On ggml-cpu:0: about [^\\n]*Swapping: about [^\\n]*Chose ggml-cpu:0/", $x) === 1, "the background job is not on the CPU, with the numbers:\n$x");
-    check($p->memory()['refused'] === 0, 'refused');
+    putenv('SKEIN_ARRANGE_MEASURED=0');
+    try {
+        $g = ['chat' => new Skein\models\Generator($p->load($dirs['chat'], 'chat', 'interactive'), 512, $placed),
+              'batch' => new Skein\models\Generator($p->load($dirs['batch'], 'batch', 'background'), 512, $placed)];
+        for ($round = 0; $round < 3; $round++) foreach ($g as $n => $x) check(project_tokens($x, $prompt, 6) === $alone[$n], "round $round: $n gave other tokens");
+        $x = $p->explain();
+        explain_consistent($p, $x, __LINE__ . '');
+        echo preg_replace('/^/m', '     | ', rtrim($x)), "\n";
+        check(str_contains($x, 'weights moved off a device 0 times'), "models were moved on and off:\n$x");
+        check(preg_match("/'chat' \\(interactive, [^\\n]*\\): all of it \\([^)]*\\) on $gpu[0]/", $x) === 1, "the chat is not all on the card:\n$x");
+        check(preg_match("/'batch' \\(background, [^\\n]*the rest \\([^)]*\\) on ggml-cpu:0[^\\n]*On ggml-cpu:0: about [^\\n]*Swapping: about [^\\n]*Chose ggml-cpu:0/", $x) === 1, "the background job is not on the CPU, with the numbers:\n$x");
+        check($p->memory()['refused'] === 0, 'refused');
+    } finally {
+        putenv('SKEIN_ARRANGE_MEASURED');
+        array_map('unlink', glob("$cache/*") ?: []);
+        @rmdir($cache);
+    }
 });
 t('project: arranging weighs the costs per round: a model that runs once per round with a long prompt is swapped onto the card rather than run on the CPU, and explain() gives the numbers behind the choice (real models, step 8)', function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));

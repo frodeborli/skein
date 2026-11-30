@@ -326,7 +326,8 @@ When the evicted graph runs again, its lease brings its weights back the same wa
 
 > **As built (first version).** For the graphs that are placed over several devices
 > (a project of several devices, or the backend `'auto'` with the option `devices`): the project arranges them before each is placed. Models are ordered by how often they
-> run: runs per round where `Project::setRunsPerRound($name, $n)` gives it, else their leases in the last 30 s; a model keeps its place
+> run: runs per round where `Project::setRunsPerRound($name, $n)` gives it, else their leases among the project's last 256 (a window of leases, not
+> seconds: the order depends on which models ran, not on how fast the machine was; round 99); a model keeps its place
 > until another runs half as often again (no flapping), then the higher rank, then the one attached first. In that order each model gets
 > what is left of each fast device's budget (or of 96% of its memory without one): a model that fits takes what it needs, the first that
 > does not fit gets the rest and its slower devices the remainder, the ones after it none of that device. The result is the placement cap
@@ -339,11 +340,12 @@ When the evicted graph runs again, its lease brings its weights back the same wa
 > transfers between stages included); or swapping: it gets the fast device's whole budget, and the eviction moves it and the models in its
 > way on and off: its bytes and what it pushes off, over the measured restore rate (else the device's link from the profile), times how
 > often it follows another model's run per round. A round is the hinted one (`setRunsPerRound()`: each model swaps at most once per
-> round), else the last 30 seconds, counted. Measured where possible: once a model has run eight times under an arrangement, its measured
+> round), else the project's last 256 leases, counted. Measured where possible: once a model has run eight times under an arrangement, its measured
 > seconds per run replace the estimate of that arrangement, and the other is scaled by the estimates' ratio (a ratio holds better than the
-> estimates themselves, which a default profile makes far off). A counted model that has run is moved only by its measurements, never by
-> the estimates alone. `explain()` gives the numbers per model ("On ggml-cpu:0: about 1.6 s more per 30 s (16 runs at 107 ms instead of
-> 3.9 ms). Swapping: about 4.5 s per 30 s (3 swaps of 2.61 GB …). Chose ggml-cpu:0"). Models pinned to one device are arranged too when
+> estimates themselves, which a default profile makes far off). `SKEIN_ARRANGE_MEASURED=0` leaves the measurements out (the
+> estimates alone decide: a test whose choice must not depend on the machine's load). A counted model that has run is moved only by its measurements, never by
+> the estimates alone. `explain()` gives the numbers per model ("On ggml-cpu:0: about 1.6 s more per 256 runs of the project (16 runs at 107 ms
+> instead of 3.9 ms). Swapping: about 4.5 s per 256 runs of the project (3 swaps of 2.61 GB …). Chose ggml-cpu:0"). Models pinned to one device are arranged too when
 > the user allows it: `Project::load(..., devices: 'any')` per model, or `new Project(movable: true)`; skein-std's Generator then places
 > them over their device, the project's other devices and the CPU. Without it they keep their device, swap when they must, and
 > `explain()` says that allowing it would avoid that.
