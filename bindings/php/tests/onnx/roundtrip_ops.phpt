@@ -82,7 +82,7 @@ echo count($fail) ? implode("\n", $fail) : 'all outputs agree with Python onnxru
 }
 ?>
 --EXPECT--
-onnx: 157 models written and read again: the reference backend ran 156, opaque nodes left out 1
+onnx: 172 models written and read again: the reference backend ran 171, opaque nodes left out 1
 all outputs agree with Python onnxruntime
-model: 157 models written and read again: the reference backend ran 156, opaque nodes left out 1
+model: 172 models written and read again: the reference backend ran 171, opaque nodes left out 1
 all outputs agree with Python onnxruntime

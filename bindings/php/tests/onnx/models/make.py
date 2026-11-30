@@ -280,5 +280,31 @@ case("einsum_diagonal", [N("Einsum", ["a"], ["c"], equation="ii->i"), N("Einsum"
      {"a": f32(4, 4), "b": f32(2, 4, 4)}, ["c", "d", "e"])
 case("asin_acos", [N("Asin", ["a"], ["c"]), N("Acos", ["a"], ["d"])], {"a": f32(2, 5, lo=-0.99, hi=0.99)}, ["c", "d"])
 case("opaque_det", [N("Det", ["a"], ["c"])], {"a": f32(2, 3, 3)}, ["c"], opaque=True)
+# (2026-11-30, the compatibility survey: tools/compat) operators that exported models need
+case("gather_nd", [N("GatherND", ["a", "i"], ["c"]), N("GatherND", ["a", "j"], ["d"]), N("GatherND", ["a", "k"], ["e"], batch_dims=1)],
+     {"a": f32(3, 4, 2), "i": np.array([[0, 1], [2, -1]], np.int64), "j": np.array([[[1]], [[2]]], np.int64), "k": np.array([[1], [3], [0]], np.int64)}, ["c", "d", "e"])
+case("onehot", [N("OneHot", ["i", "n", "v"], ["c"]), N("OneHot", ["i", "n", "v"], ["d"], axis=0)], {"i": np.array([[0, 3], [-1, 2]], np.int64)}, ["c", "d"],
+     inits={"n": np.array(4, np.int64), "v": np.array([0.5, 2.0], np.float32)})
+case("pad_negative", [N("Pad", ["a", "p"], ["c"])], {"a": f32(2, 5, 3)}, ["c"], inits={"p": np.array([0, 1, 0, 0, -1, 0], np.int64)})
+for mode in ["reflect", "edge", "wrap"]:
+    case("pad_" + mode, [N("Pad", ["a", "p"], ["c"], mode=mode)], {"a": f32(2, 4, 3)}, ["c"], inits={"p": np.array([0, 2, 1, 0, 3, 2], np.int64)})
+case("scatter_elements", [N("ScatterElements", ["a", "i", "u"], ["c"], axis=1), N("ScatterElements", ["a", "j", "w"], ["d"], axis=0, reduction="add"),
+                          N("ScatterElements", ["a", "j", "w"], ["e"], axis=0, reduction="max"), N("ScatterElements", ["a", "j", "w"], ["f"], axis=0, reduction="min")],
+     {"a": f32(3, 4), "i": np.array([[3, 0], [1, -2], [0, 2]], np.int64), "u": f32(3, 2), "j": np.array([[2, 0, 1, 2], [2, 1, 1, 0]], np.int64), "w": f32(2, 4)},
+     ["c", "d", "e", "f"], opset=18)
+case("group_norm", [N("GroupNormalization", ["x", "s", "b"], ["y"], num_groups=2, epsilon=1e-3)], {"x": f32(2, 4, 3, 2)}, ["y"], inits={"s": f32(4), "b": f32(4)}, opset=21)
+case("group_norm_18", [N("GroupNormalization", ["x", "s", "b"], ["y"], num_groups=2)], {"x": f32(2, 4, 5)}, ["y"], inits={"s": f32(2), "b": f32(2)}, opset=18)
+case("conv_groups", [N("Conv", ["x", "w"], ["y"], group=2, pads=[1, 1]), N("Conv", ["x", "d"], ["z"], group=4, pads=[2, 0], strides=[2], dilations=[2])],
+     {"x": f32(2, 4, 7)}, ["y", "z"], inits={"w": f32(6, 2, 3), "d": f32(4, 1, 3)})
+case("conv_depthwise_many", [N("Conv", ["x", "w", "b"], ["y"], group=80, pads=[3, 0])], {"x": f32(1, 80, 6)}, ["y"], inits={"w": f32(80, 1, 4), "b": f32(80)})
+case("conv_dynamic_length", [N("Conv", ["x", "w"], ["y"], group=3, pads=[2, 0]), N("Conv", ["x", "v"], ["z"], strides=[2], pads=[1, 1])], {"x": f32(1, 3, 9)}, ["y", "z"],
+     inits={"w": f32(3, 1, 3), "v": f32(2, 3, 3)}, dims={"x": [1, 3, "t"]})
+case("conv_transpose", [N("ConvTranspose", ["x", "w", "b"], ["y"], strides=[2], pads=[1, 0], output_padding=[1]),
+                        N("ConvTranspose", ["z", "v"], ["u"], strides=[2, 1], dilations=[1, 2], group=2, pads=[0, 1, 1, 0])],
+     {"x": f32(2, 3, 5), "z": f32(1, 4, 3, 4)}, ["y", "u"], inits={"w": f32(3, 2, 4), "b": f32(2), "v": f32(4, 3, 2, 3)})
+case("pad_dynamic", [N("Shape", ["x"], ["s"], start=1, end=2), N("Mod", ["s", "four"], ["r"]), N("Sub", ["four", "r"], ["q"]), N("Mod", ["q", "four"], ["w"]),
+                     N("Concat", ["z2", "w", "z1"], ["p"], axis=0), N("Pad", ["x", "p"], ["y"])],
+     {"x": f32(2, 5)}, ["y"], inits={"four": np.array([4], np.int64), "z2": np.array([0, 0], np.int64), "z1": np.array([0], np.int64)}, dims={"x": [2, "t"]})
+case("concat_many", [N("Concat", ["x"] * 70, ["y"], axis=1)], {"x": f32(2, 3)}, ["y"])
 json.dump(cases, open(os.path.join(out, "index.json"), "w"))
 print(len(cases), "cases")

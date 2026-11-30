@@ -223,8 +223,13 @@ struct Builder {
 		int nd = xs.empty() ? 0 : ndim(xs[0]);
 
 		if (xs.empty()) raise(SK_E_VALUE, "concat(): no tensors");
-		for (const Ref &x : xs) ops.push_back(x);
 		if (axis < 0 && nd >= 0) axis += nd;
+		if (xs.size() > 64) {   /* an operation takes at most 64 operands (sk_apply): concatenations of up to 64, then of those */
+			std::vector<Ref> parts;
+			for (size_t i = 0; i < xs.size(); i += 64) parts.push_back(concat(std::vector<Ref>(xs.begin() + i, xs.begin() + std::min(xs.size(), i + 64)), axis));
+			return concat(parts, axis);
+		}
+		for (const Ref &x : xs) ops.push_back(x);
 		return apply("concat", ops, { a_int("axis", axis) });
 	}
 

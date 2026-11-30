@@ -798,8 +798,19 @@ struct Importer {
 	SV sv_or_fail(const Val &v, const char *what)
 	{
 		SV s;
-		if (!sv(v, s)) raise(SK_E_BACKEND, "%s must be constants", what);
-		return s;
+		if (sv(v, s)) return s;
+		/* a few integers that the graph computes (a Slice's end from the length of an input of any length): 0-d Int64 expressions, one per element */
+		if (v.k == Val::EXPR && v.e && (dtype(v.e) == SK_INT64 || dtype(v.e) == SK_INT32) && ndim(v.e) <= 1) {
+			Items d = b.dims(v.e);
+			if (d.empty() || (d[0].is_int && d[0].v <= 16)) {
+				Ref e = dtype(v.e) == SK_INT64 ? v.e : b.cast(v.e, SK_INT64);
+				if (d.empty()) { s.scalar = true; s.items.push_back(Item(e)); }
+				else for (int64_t i = 0; i < d[0].v; i++) s.items.push_back(Item(b.reshape(b.slice(e, { Range{ Bound(i), Bound(i + 1), 1 } }), Items{})));
+				s.dt = SK_INT64;
+				return s;
+			}
+		}
+		raise(SK_E_BACKEND, "%s must be constants", what);
 	}
 
 	Val constant(const TensorD &d)
@@ -1468,7 +1479,17 @@ struct Importer {
 	Ref windows(Ref x, const std::vector<int64_t> &k, const std::vector<int64_t> &st, const std::vector<int64_t> &dil, const std::vector<int64_t> &pads, double padv,
 		std::vector<int64_t> &osz, const char *what)
 	{
-		std::vector<int64_t> d = static_dims(x, what);
+		Items o;
+		Ref r = windows(x, k, st, dil, pads, padv, o, what);
+		osz.clear();
+		for (const Item &i : o) osz.push_back(known(i, what));
+		return r;
+	}
+	/* (the same with the output's sizes as Items: a spatial axis of unknown size (a sequence's length) gives a symbolic one) */
+	Ref windows(Ref x, const std::vector<int64_t> &k, const std::vector<int64_t> &st, const std::vector<int64_t> &dil, const std::vector<int64_t> &pads, double padv,
+		Items &osz, const char *what)
+	{
+		Items d = b.dims(x);
 		const size_t n = k.size();
 		if (d.size() != n + 2) raise(SK_E_VALUE, "%s: an input of %zu dimensions for a kernel of %zu", what, d.size(), n);
 		bool any = false;
@@ -1478,27 +1499,65 @@ struct Importer {
 			for (size_t a = 0; a < n; a++) { w[2 * (a + 2)] = pads[a]; w[2 * (a + 2) + 1] = pads[a + n]; }
 			x = float_dtype(dtype(x)) ? b.pad(x, w, padv) : b.pad(x, w, (int64_t)padv);
 		}
-		osz.assign(n, 0);
+		osz.assign(n, Item(0));
 		for (size_t a = 0; a < n; a++) {
-			osz[a] = (d[a + 2] + pads[a] + pads[a + n] - dil[a] * (k[a] - 1) - 1) / st[a] + 1;
-			if (osz[a] < 1) raise(SK_E_VALUE, "%s: the kernel is larger than the padded input", what);
+			const int64_t extra = pads[a] + pads[a + n] - dil[a] * (k[a] - 1) - 1;
+			if (d[a + 2].is_int) {
+				osz[a] = Item((d[a + 2].v + extra) / st[a] + 1);
+				if (osz[a].v < 1) raise(SK_E_VALUE, "%s: the kernel is larger than the padded input", what);
+			} else {
+				Ref span = b.add(d[a + 2].opd(), extra);
+				osz[a] = Item(b.add(st[a] == 1 ? span : b.bin("floor_divide", span, st[a]), int64_t(1)));
+			}
 		}
 		int64_t K = 1;
 		for (int64_t v : k) K *= v;
-		Items one{ Item(d[0]), Item(d[1]), Item(1) };
-		for (int64_t o : osz) one.push_back(Item(o));
+		Items one{ d[0], d[1], Item(1) };
+		for (const Item &o : osz) one.push_back(o);
 		std::vector<Ref> parts;
 		for (int64_t q = 0; q < K; q++) {
 			std::vector<Range> rg(n + 2);
 			for (size_t a = n, r = (size_t)q; a-- > 0; r /= (size_t)k[a]) {
-				int64_t s0 = (int64_t)(r % (size_t)k[a]) * dil[a];
+				const int64_t s0 = (int64_t)(r % (size_t)k[a]) * dil[a];
 				rg[a + 2].start = Bound(s0);
-				rg[a + 2].stop = Bound(s0 + st[a] * (osz[a] - 1) + 1);
+				/* the last window's start plus one: s0 + st (osz - 1) + 1 */
+				rg[a + 2].stop = osz[a].is_int ? Bound(s0 + st[a] * (osz[a].v - 1) + 1)
+				                               : Bound(Item(b.add(b.mul(b.sub(osz[a].opd(), int64_t(1)), st[a]), s0 + 1)));
 				rg[a + 2].step = st[a];
 			}
 			parts.push_back(b.reshape(b.slice(x, rg), one));
 		}
 		return parts.size() == 1 ? parts[0] : b.concat(parts, 2);
+	}
+	/* the convolution of x [N, C, D..] (N and D may be symbolic) with w [M, C / g, k..] and bias [M] (or none): the windows of x [N, C, K, P], then one
+	 * product for all groups ([g, M / g, Cg K] times [N, g, Cg K, P]); a depthwise one (one channel in and out per group: Mamba's, a ConvNeXt's) is
+	 * products and a sum over the K taps */
+	Ref conv_nd(const Ref &x, const Ref &w, const Ref &bias, const std::vector<int64_t> &st, const std::vector<int64_t> &dil, const std::vector<int64_t> &pads, int64_t g)
+	{
+		Items dxi = b.dims(x);
+		std::vector<int64_t> dw = static_dims(w, "Conv"), k(dw.begin() + 2, dw.end());
+		if (dxi.size() < 3 || !dxi[1].is_int) raise(SK_E_VALUE, "Conv: the number of input channels must be known");
+		const int64_t C = dxi[1].v, M = dw[0], Cg = dw[1];
+		const Item N = dxi[0];
+		if (g < 1 || C != Cg * g || M % g) raise(SK_E_VALUE, "Conv: %" PRId64 " channels, %" PRId64 " per group of %" PRId64, C, Cg, g);
+		int64_t K = 1;
+		for (int64_t v : k) K *= v;
+		Items osz;
+		Ref cols = windows(x, k, st, dil, pads, 0.0, osz, "Conv");
+		Item P(1);
+		for (const Item &o : osz) P = P.is_int && o.is_int ? Item(wmul(P.v, o.v)) : Item(b.mul(P.opd(), o.opd()));
+		Ref y;
+		if (g > 1 && Cg == 1 && M == g) y = b.sum1(b.mul(b.reshape(cols, { N, Item(C), Item(K), P }), b.reshape(w, { Item(M), Item(K), Item(1) })), 2, false);
+		else y = b.matmul(b.reshape(w, { Item(g), Item(M / g), Item(Cg * K) }), b.reshape(cols, { N, Item(g), Item(Cg * K), P }));
+		Items sy{ N, Item(M) };
+		for (const Item &o : osz) sy.push_back(o);
+		y = b.reshape(y, sy);
+		if (bias) {
+			Items sb{ Item(1), Item(M) };
+			for (size_t q = 0; q < osz.size(); q++) sb.push_back(Item(1));
+			y = b.add(y, b.reshape(bias, sb));
+		}
+		return y;
 	}
 	/* the pads of a convolution or pool (attribute pads, or auto_pad), its strides and dilations */
 	void conv_geometry(const Attrs &a, const std::vector<int64_t> &d, const std::vector<int64_t> &k, std::vector<int64_t> &st, std::vector<int64_t> &dil, std::vector<int64_t> &pads, const char *what)
@@ -1638,34 +1697,72 @@ struct Importer {
 			for (size_t i = 0; i < in.size(); i++) xs.push_back(T(in, i));
 			return one(einsum(xs, as(a, "equation", "")));
 		}
-		if (op == "Conv") {   /* x [N, C, D..], w [M, C / group, k..], bias [M]: per group the windows [N, C / group * K, P] times w [M / group, C / group * K] */
+		if (op == "Conv") {   /* x [N, C, D..], w [M, C / group, k..], bias [M] */
 			Ref x = T(in, 0), w = T(in, 1);
-			std::vector<int64_t> dx = static_dims(x, "Conv"), dw = static_dims(w, "Conv"), k(dw.begin() + 2, dw.end()), st, dil, pads, osz;
+			/* (the batch and the spatial sizes may be symbolic: a convolution over a sequence of any length; the channels and the kernel are known) */
+			std::vector<int64_t> dx, dw = static_dims(w, "Conv"), k(dw.begin() + 2, dw.end()), st, dil, pads;
+			for (const Item &i : b.dims(x)) dx.push_back(i.is_int ? i.v : -1);
+			if (as(a, "auto_pad", "NOTSET").rfind("SAME", 0) == 0) for (size_t q = 2; q < dx.size(); q++) if (dx[q] < 0) raise(SK_E_VALUE, "Conv: auto_pad SAME of a dimension of unknown size");
 			const std::vector<int64_t> *ks = aints(a, "kernel_shape");
 			if (ks && *ks != k) raise(SK_E_VALUE, "Conv: kernel_shape is not the weight's");
-			int64_t g = ai(a, "group", 1), N = dx[0], C = dx[1], M = dw[0], Cg = dw[1], K = 1, P = 1;
-			if (g < 1 || C != Cg * g || M % g) raise(SK_E_VALUE, "Conv: %" PRId64 " channels, %" PRId64 " per group of %" PRId64, C, Cg, g);
 			conv_geometry(a, dx, k, st, dil, pads, "Conv");
-			for (int64_t v : k) K *= v;
-			Ref cols = windows(x, k, st, dil, pads, 0.0, osz, "Conv");
-			for (int64_t o : osz) P *= o;
-			cols = b.reshape(cols, { Item(N), Item(C * K), Item(P) });
-			Ref w2 = b.reshape(w, { Item(M), Item(Cg * K) });
-			std::vector<Ref> ys;
-			for (int64_t q = 0; q < g; q++) {
-				Ref cq = g == 1 ? cols : b.slice(cols, { Range(), Range{ Bound(q * Cg * K), Bound((q + 1) * Cg * K) } });
-				Ref wq = g == 1 ? w2 : b.slice(w2, { Range{ Bound(q * (M / g)), Bound((q + 1) * (M / g)) } });
-				ys.push_back(b.matmul(wq, cq));
+			return one(conv_nd(x, w, has(in, 2) ? T(in, 2) : Ref(), st, dil, pads, ai(a, "group", 1)));
+		}
+		if (op == "ConvTranspose") {   /* x [N, C, D..], w [C, M / group, k..], bias [M]: the convolution with the kernel flipped and its channels swapped per
+		                                  * group, over x with stride - 1 zeros between its elements and dilation (k - 1) - pad at each end (output_padding
+		                                  * more at the end; a negative width crops) */
+			Ref x = T(in, 0), w = T(in, 1);
+			std::vector<int64_t> dw = static_dims(w, "ConvTranspose"), k(dw.begin() + 2, dw.end());
+			const size_t n = k.size();
+			const int64_t g = ai(a, "group", 1), C = dw[0], Mg = dw[1];
+			if (g < 1 || C % g) raise(SK_E_VALUE, "ConvTranspose: %" PRId64 " input channels in %" PRId64 " groups", C, g);
+			if (attr(a, "output_shape")) return false;
+			std::string ap = as(a, "auto_pad", "NOTSET");
+			if (ap != "NOTSET" && ap != "VALID") return false;
+			auto list = [&](const char *name, int64_t def, size_t len) {
+				const std::vector<int64_t> *v = aints(a, name);
+				std::vector<int64_t> r = v ? *v : std::vector<int64_t>(len, def);
+				if (r.size() != len) raise(SK_E_VALUE, "ConvTranspose: %s of another rank than the kernel's", name);
+				return r;
+			};
+			std::vector<int64_t> st = list("strides", 1, n), dil = list("dilations", 1, n), pads = ap == "VALID" ? std::vector<int64_t>(2 * n, 0) : list("pads", 0, 2 * n),
+				op_ = list("output_padding", 0, n);
+			for (size_t q = 0; q < n; q++) {   /* the zeros between the elements: [.., D, 1, ..] padded to [.., D, s, ..], merged, the last s - 1 cut */
+				if (st[q] == 1) continue;
+				Items d = b.dims(x), wide = d, merged = d;
+				wide.insert(wide.begin() + 3 + q, Item(1));
+				merged[2 + q] = d[2 + q].is_int ? Item(d[2 + q].v * st[q]) : Item(b.mul(d[2 + q].opd(), st[q]));
+				std::vector<int64_t> pw(2 * wide.size(), 0);
+				pw[2 * (3 + q) + 1] = st[q] - 1;
+				x = b.reshape(b.pad(b.reshape(x, wide), pw, 0.0), merged);
+				std::vector<Range> cut(d.size());
+				cut[2 + q].stop = merged[2 + q].is_int ? Bound(merged[2 + q].v - (st[q] - 1)) : Bound(Item(b.sub(merged[2 + q].opd(), st[q] - 1)));
+				x = b.slice(x, cut);
 			}
-			Items sy{ Item(N), Item(M) };
-			for (int64_t o : osz) sy.push_back(Item(o));
-			Ref y = b.reshape(ys.size() == 1 ? ys[0] : b.concat(ys, 1), sy);
-			if (has(in, 2)) {
-				Items sb{ Item(1), Item(M) };
-				for (size_t q = 0; q < osz.size(); q++) sb.push_back(Item(1));
-				y = b.add(y, b.reshape(T(in, 2), sb));
+			std::vector<int64_t> cp(2 * n);
+			for (size_t q = 0; q < n; q++) { cp[q] = dil[q] * (k[q] - 1) - pads[q]; cp[q + n] = dil[q] * (k[q] - 1) - pads[q + n] + op_[q]; }
+			std::vector<Range> crop(n + 2);
+			bool any_crop = false;
+			std::vector<int64_t> pw(2 * (n + 2), 0);
+			for (size_t q = 0; q < n; q++) {
+				if (cp[q] < 0) { crop[2 + q].start = Bound(-cp[q]); any_crop = true; } else pw[2 * (2 + q)] = cp[q];
+				if (cp[q + n] < 0) {
+					Item d = b.dim(x, 2 + (int)q);
+					crop[2 + q].stop = d.is_int ? Bound(d.v + cp[q + n]) : Bound(Item(b.add(d.opd(), cp[q + n])));
+					any_crop = true;
+				} else pw[2 * (2 + q) + 1] = cp[q + n];
 			}
-			return one(y);
+			if (any_crop) x = b.slice(x, crop);
+			x = b.pad(x, pw, 0.0);
+			/* w [C, M / g, k..] -> [g, C / g, M / g, k..] -> [g, M / g, C / g, k..] -> [M, C / g, k..], every spatial axis reversed */
+			Items w4{ Item(g), Item(C / g), Item(Mg) }, wf{ Item(g * Mg), Item(C / g) };
+			std::vector<int64_t> perm{ 0, 2, 1 };
+			for (size_t q = 0; q < n; q++) { w4.push_back(Item(k[q])); wf.push_back(Item(k[q])); perm.push_back(3 + (int64_t)q); }
+			Ref wt = b.reshape(b.permute(b.reshape(w, w4), perm), wf);
+			std::vector<Range> rev(n + 2);
+			for (size_t q = 0; q < n; q++) rev[2 + q].step = -1;
+			wt = b.slice(wt, rev);
+			return one(conv_nd(x, wt, has(in, 2) ? T(in, 2) : Ref(), std::vector<int64_t>(n, 1), dil, std::vector<int64_t>(2 * n, 0), g));
 		}
 		if (op == "MaxPool" || op == "AveragePool" || op == "LpPool") {
 			if (op == "LpPool") return false;
@@ -1813,6 +1910,111 @@ struct Importer {
 				stride = stride.is_int && xd[k].is_int ? Item(wmul(stride.v, xd[k].v)) : Item(b.mul(stride.opd(), xd[k].opd()));
 			}
 			return one(b.reshape(b.take(b.reshape(x, { -1 }), b.reshape(b.broadcast_to(lin, id), { -1 }), 0), id));
+		}
+		if (op == "ScatterElements") {   /* x with updates at the positions that idx names along the axis (its own coordinates elsewhere), as flat
+		                                    * positions into x (GatherElements' linearisation): add and max are scatter_add/max of the flat values, min
+		                                    * the max of the negated ones (max and min include x itself, as ONNX's); none: the last update that reaches a
+		                                    * position (ONNX leaves duplicates undefined; ONNX Runtime and libskein's writer, which encodes scatter_max as
+		                                    * none then max, take the last), x elsewhere */
+			Ref x = T(in, 0), idx = b.cast(T(in, 1), SK_INT64), up = T(in, 2);
+			const int r = ndim(x);
+			const int64_t axis = axis_of(ai(a, "axis", 0), x);
+			const std::string red = as(a, "reduction", "none");
+			if (red == "mul") return false;
+			if (dtype(up) != dtype(x)) up = b.cast(up, dtype(x));
+			Items xd = b.dims(x), id = b.dims(idx);
+			idx = b.where(b.less(idx, int64_t(0)), b.add(idx, xd[axis].opd()), idx);
+			Ref lin;
+			Item stride(1);
+			for (int k = r - 1; k >= 0; k--) {
+				Ref c;
+				if (k == axis) c = idx;
+				else { Items sh((size_t)r, Item(1)); sh[k] = id[k]; c = b.reshape(b.arange(int64_t(0), id[k].opd(), int64_t(1), SK_INT64), sh); }
+				Ref term = b.mul(c, stride.opd());
+				lin = lin ? b.add(lin, term) : term;
+				stride = stride.is_int && xd[k].is_int ? Item(wmul(stride.v, xd[k].v)) : Item(b.mul(stride.opd(), xd[k].opd()));
+			}
+			lin = b.reshape(b.broadcast_to(lin, id), { -1 });
+			Ref flat = b.reshape(x, { -1 }), u = b.reshape(up, { -1 });
+			auto scat = [&](const char *op, const Ref &into, const Ref &v) { return b.apply(op, { into, lin, v }, { Builder::a_int("axis", 0) }); };
+			Ref y;
+			if (red == "add") y = scat("scatter_add", flat, u);
+			else if (red == "max") y = b.maximum(flat, scat("scatter_max", flat, u));
+			else if (red == "min") { Ref nf = b.un("neg", flat); y = b.un("neg", b.maximum(nf, scat("scatter_max", nf, b.un("neg", u)))); }
+			else {   /* the last update to reach a position wins (as ONNX Runtime): the largest ordinal of the updates there */
+				Items n{ Item(-1) };
+				Ref ord = b.arange(int64_t(0), b.dim(lin, 0).opd(), int64_t(1), SK_INT32);   /* (Int32: what ggml scatters exactly) */
+				Ref win = scat("scatter_max", b.reshape(b.full(xd, int64_t(-1), SK_INT32), n), ord);
+				y = b.where(b.less(win, int64_t(0)), flat, b.take(u, b.maximum(win, int64_t(0)), 0));
+			}
+			return one(b.reshape(y, xd));
+		}
+		if (op == "GroupNormalization") {   /* the named group_norm; opset 18's scale and bias per group, 21's per channel */
+			Ref x = T(in, 0), sc = T(in, 1), bi = T(in, 2);
+			const int64_t g = ai(a, "num_groups", 0);
+			if (g < 1) raise(SK_E_VALUE, "GroupNormalization without num_groups");
+			if (os < 21) {
+				const int64_t C = known(b.dim(x, 1), "GroupNormalization's channels (opset 18: scale and bias per group)");
+				Ref rep = b.arange(int64_t(0), C, int64_t(1), SK_INT64);
+				rep = b.bin("floor_divide", rep, C / g);
+				sc = b.take(sc, rep, 0);
+				bi = b.take(bi, rep, 0);
+			}
+			if (ai(a, "stash_type", 1) != 1) return false;
+			int xd = dtype(x);
+			if (dtype(sc) != xd) sc = b.cast(sc, xd);
+			if (dtype(bi) != xd) bi = b.cast(bi, xd);
+			return one(b.apply("group_norm", { x, sc, bi }, { Builder::a_int("groups", g), Builder::a_float("eps", af(a, "epsilon", 1e-5)) }));
+		}
+		if (op == "GatherND") {   /* the slices of x that the index tuples (idx's last axis, k long) name, after batch_dims leading axes that x and idx
+		                             * share: the batch coordinates and the tuple linearised into a row of x [-1, the axes after them], then take() */
+			Ref x = T(in, 0), idx = b.cast(T(in, 1), SK_INT64);
+			const int r = ndim(x), ir = ndim(idx);
+			const int64_t bd = ai(a, "batch_dims", 0);
+			Items xd = b.dims(x), id = b.dims(idx);
+			if (ir < 1 || !id[ir - 1].is_int) return false;
+			const int64_t k = id[ir - 1].v;
+			if (bd < 0 || bd >= ir || bd + k > r) raise(SK_E_VALUE, "GatherND: index tuples of %" PRId64 " after %" PRId64 " batch axes, data of rank %d", k, bd, r);
+			Items lead(id.begin(), id.end() - 1), rest(xd.begin() + bd + k, xd.end());
+			Ref lin;
+			Item stride(1);
+			for (int64_t i = bd + k - 1; i >= 0; i--) {
+				Ref c;
+				if (i >= bd) {
+					std::vector<Range> rg((size_t)ir);
+					rg[ir - 1] = Range{ Bound(i - bd), Bound(i - bd + 1), 1 };
+					c = b.reshape(b.slice(idx, rg), lead.empty() ? Items{ Item(1) } : lead);
+					c = b.where(b.less(c, int64_t(0)), b.add(c, xd[i].opd()), c);
+				} else {
+					Items sh(lead.size(), Item(1));
+					sh[i] = id[i];
+					c = b.reshape(b.arange(int64_t(0), id[i].opd(), int64_t(1), SK_INT64), sh);
+				}
+				Ref term = b.mul(c, stride.opd());
+				lin = lin ? b.add(lin, term) : term;
+				stride = stride.is_int && xd[i].is_int ? Item(wmul(stride.v, xd[i].v)) : Item(b.mul(stride.opd(), xd[i].opd()));
+			}
+			Items rows{ Item(-1) };
+			rows.insert(rows.end(), rest.begin(), rest.end());
+			Ref y = b.take(b.reshape(x, rows), b.reshape(lead.empty() ? lin : b.broadcast_to(lin, lead), { -1 }), 0);
+			Items out = lead;
+			out.insert(out.end(), rest.begin(), rest.end());
+			return one(out.empty() ? b.reshape(y, Items{}) : b.reshape(y, out));
+		}
+		if (op == "OneHot") {   /* values[1] where the position along the new axis is the index (negative ones count from depth), values[0] elsewhere */
+			Ref idx = b.cast(T(in, 0), SK_INT64), vals = T(in, 2);
+			const int64_t depth = const_int(in, 1, "OneHot's depth");
+			const int r = ndim(idx) + 1;
+			int64_t axis = ai(a, "axis", -1);
+			if (axis < 0) axis += r;
+			if (axis < 0 || axis >= r) raise(SK_E_VALUE, "OneHot: axis %" PRId64 " of a result of rank %d", ai(a, "axis", -1), r);
+			idx = b.where(b.less(idx, int64_t(0)), b.add(idx, depth), idx);
+			Items ish = b.dims(idx), pos((size_t)r, Item(1));
+			ish.insert(ish.begin() + axis, Item(1));
+			pos[axis] = Item(depth);
+			Ref hit = b.equal(b.reshape(idx, ish), b.reshape(b.arange(int64_t(0), depth, int64_t(1), SK_INT64), pos));
+			Ref v = b.reshape(vals, { 2 });
+			return one(b.where(hit, b.reshape(b.slice(v, { Range{ Bound(1), Bound(2), 1 } }), Items{}), b.reshape(b.slice(v, { Range{ Bound(0), Bound(1), 1 } }), Items{})));
 		}
 		if (op == "ScatterND") {   /* reduction none: the rows of the leading k dimensions that the index tuples name take the updates (set_rows) */
 			if (as(a, "reduction", "none") != "none") return false;
@@ -2404,24 +2606,84 @@ struct Importer {
 	Ref pad_op(const std::vector<Val> &in, const Attrs &a, int64_t os)
 	{
 		Ref x = T(in, 0);
-		if (as(a, "mode", "constant") != "constant") raise(SK_E_BACKEND, "Pad: only the constant mode is supported");
+		const std::string mode = as(a, "mode", "constant");
+		if (mode != "constant" && mode != "reflect" && mode != "edge" && mode != "wrap") raise(SK_E_BACKEND, "Pad: the mode '%s'", mode.c_str());
 		std::vector<int64_t> pads;
-		if (os >= 11) { for (const Item &i : sv_or_fail(in.at(1), "The pads of a Pad").items) pads.push_back(known(i, "The pads of a Pad")); }
-		else if (const std::vector<int64_t> *p = aints(a, "pads")) pads = *p;
+		Items pitems;
+		if (os >= 11) pitems = sv_or_fail(in.at(1), "The pads of a Pad").items;
+		else if (const std::vector<int64_t> *p = aints(a, "pads")) for (int64_t v : *p) pitems.push_back(Item(v));
+		bool symbolic = false;
+		for (const Item &i : pitems) { symbolic = symbolic || !i.is_int; pads.push_back(i.is_int ? i.v : 0); }
 		Opd value(int64_t(0));
 		if (os >= 11 && has(in, 2)) {
 			const Val &cv = in[2];
 			value = cv.vec() ? Opd(known(cv.s.items.at(0), "The value of a Pad")) : tensor_scalar(cv.e);
 		} else if (const Attr *v = attr(a, "value")) value = v->type == A_INT ? Opd(v->i) : Opd(v->f);
 		int rank = ndim(x);
-		if ((int)pads.size() < 2 * rank) raise(SK_E_BACKEND, "Pad: fewer pads than twice the rank");
-		std::vector<int64_t> widths;
-		for (int i = 0; i < rank; i++) {
-			if (pads[i] < 0 || pads[i + rank] < 0) raise(SK_E_BACKEND, "Pad with negative widths");
-			widths.push_back(pads[i]);
-			widths.push_back(pads[i + rank]);
+		if (symbolic) {   /* widths the graph computes (a sequence padded to a multiple of a chunk): blocks of the value concatenated at each end (not negative) */
+			if (mode != "constant") raise(SK_E_VALUE, "Pad: the %s mode with widths that are not constants", mode.c_str());
+			if ((int)pitems.size() < 2 * rank) raise(SK_E_BACKEND, "Pad: fewer pads than twice the rank");
+			for (int i = 0; i < rank; i++) {
+				std::vector<Ref> parts;
+				for (int side = 0; side < 2; side++) {
+					const Item &w = pitems[i + side * rank];
+					if (w.is_int && w.v == 0) continue;
+					if (w.is_int && w.v < 0) raise(SK_E_VALUE, "Pad: negative widths together with widths that are not constants");
+					Items d = b.dims(x);
+					d[i] = w.is_int ? w : Item(b.maximum(w.e, int64_t(0)));
+					parts.push_back(b.full(d, value, dtype(x)));
+				}
+				if (parts.empty()) continue;
+				Ref lo = (pitems[i].is_int && pitems[i].v == 0) ? Ref() : parts.front(), hi = (pitems[i + rank].is_int && pitems[i + rank].v == 0) ? Ref() : parts.back();
+				std::vector<Ref> cat;
+				if (lo) cat.push_back(lo);
+				cat.push_back(x);
+				if (hi) cat.push_back(hi);
+				x = b.concat(cat, i);
+			}
+			return x;
 		}
-		return b.pad(x, widths, value);
+		if ((int)pads.size() < 2 * rank) raise(SK_E_BACKEND, "Pad: fewer pads than twice the rank");
+		/* negative widths remove elements (torch's F.pad(x, (0, 0, 1, -1)), a token shift): a slice first, then the positive widths */
+		std::vector<Range> cut((size_t)rank);
+		bool any_cut = false;
+		for (int i = 0; i < rank; i++) {
+			if (pads[i] >= 0 && pads[i + rank] >= 0) continue;
+			any_cut = true;
+			if (pads[i] < 0) cut[i].start = Bound(-pads[i]);
+			if (pads[i + rank] < 0) {
+				Item d = b.dim(x, i);
+				cut[i].stop = d.is_int ? Bound(d.v + pads[i + rank]) : Bound(Item(b.add(d.opd(), pads[i + rank])));
+			}
+		}
+		if (any_cut) x = b.slice(x, cut);
+		if (mode != "constant") {   /* reflect (no repeat of the edge), edge (the edge repeated), wrap: one take() per padded axis, the indices constants */
+			for (int i = 0; i < rank; i++) {
+				const int64_t lo = std::max<int64_t>(pads[i], 0), hi = std::max<int64_t>(pads[i + rank], 0);
+				if (!lo && !hi) continue;
+				const int64_t n = known(b.dim(x, i), "The size of an axis that Pad pads by reflection, edge or wrap");
+				if (n < 1 || (mode == "reflect" && n < 2 && (lo || hi))) raise(SK_E_VALUE, "Pad: %s of an axis of %" PRId64, mode.c_str(), n);
+				SV ix;
+				ix.dt = SK_INT64;
+				for (int64_t j = -lo; j < n + hi; j++) {
+					int64_t k = j;
+					if (mode == "edge") k = std::min(std::max<int64_t>(k, 0), n - 1);
+					else if (mode == "wrap") k = ((k % n) + n) % n;
+					else { const int64_t per = 2 * (n - 1); k = ((k % per) + per) % per; if (k >= n) k = per - k; }
+					ix.items.push_back(Item(k));
+				}
+				x = b.take(x, tensor(Val(ix)), i);
+			}
+			return x;
+		}
+		std::vector<int64_t> widths;
+		bool any = false;
+		for (int i = 0; i < rank; i++) {
+			widths.push_back(std::max<int64_t>(pads[i], 0));
+			widths.push_back(std::max<int64_t>(pads[i + rank], 0));
+			any = any || widths[2 * i] || widths[2 * i + 1];
+		}
+		return any ? b.pad(x, widths, value) : x;
 	}
 
 	Ref reduce(const std::string &op, const std::vector<Val> &in, const Attrs &a, int64_t os)

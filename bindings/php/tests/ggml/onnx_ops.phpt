@@ -33,6 +33,7 @@ $graphs = [];
 foreach ($names as $name) {
     $spec = json_decode(file_get_contents("$dir/$name.json"), true);
     if ($spec['opaque']) continue;   // (no mapping: no backend runs it)
+    if ($name === 'conv_dynamic_length' || $name === 'pad_dynamic') continue;   // (a length of unknown size: ggml needs every dimension known, docs/design/compat-survey.md)
     $g = Skein\onnx\load("$dir/$name.onnx");
     $in = [];
     foreach ($spec['inputs'] as $k => $s) if (isset($g->inputs[$k])) $in[$k] = $tensor($s);
@@ -66,5 +67,5 @@ foreach ($devices as $dev) {
 }
 echo "done\n";
 --EXPECT--
-ggml-cpu:0: 156 models, all agree
+ggml-cpu:0: 169 models, all agree
 done
