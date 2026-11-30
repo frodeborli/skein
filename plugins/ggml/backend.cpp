@@ -4061,6 +4061,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		const int64_t N = xs.dims[0], C = xs.dims[1], H = xs.dims[2], W = xs.dims[3], Oc = ws.dims[0], KH = ws.dims[2], KW = ws.dims[3], Ho = s.dims[2], Wo = s.dims[3];
 		const int64_t sh = attr_i(s, "stride_h", 1), sw = attr_i(s, "stride_w", 1), ph = attr_i(s, "pad_h", 0), pw = attr_i(s, "pad_w", 0), dh = attr_i(s, "dilation_h", 1), dw = attr_i(s, "dilation_w", 1);
 		const int64_t K = C * KH * KW, M = Ho * Wo;
+		(void)H; (void)W;   /* (read by the own kernels only: a build without them) */
 		ggml_tensor *x = f32(cont(O(0).t)), *bias = s.noperands > 2 ? f32(cont(O(2).t)) : nullptr;
 		const int prec = sk_step_precision(p, &s);
 #ifdef SKEIN_GGML_CUDA_KERNELS
@@ -4720,7 +4721,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		if (l2) { q = norm(q); k = norm(k); }
 		double fix = scale * std::sqrt((double)dv);   /* ggml scales the output by 1 / sqrt(dv) */
 		if (std::fabs(fix - 1.0) > 1e-12) q = ggml_scale(g, q, (float)fix);
-		ggml_tensor *q_hk = q, *k_hk = k;   /* ([dk, Hk, T, B]: gdn_slots_own reads the key heads by index) */
+		[[maybe_unused]] ggml_tensor *q_hk = q, *k_hk = k;   /* ([dk, Hk, T, B]: gdn_slots_own reads the key heads by index) */
 		if (Hv != Hk) {   /* our heads are grouped (key head h / (Hv / Hk)); ggml's would be tiled: repeat each key head in place */
 			int64_t rep = Hv / Hk;
 			ggml_tensor *tq = ggml_new_tensor_4d(g, GGML_TYPE_F32, dk, rep, Hk, T * B);
@@ -4770,7 +4771,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		/* a slot pool of states: the state take(pool, slots) (or where(c, x, it), c per row, x a scalar), the new state written back only by
 		 * set_rows(pool, slots, it), a result of the program; the pool's memory then holds ggml's order (no transposes in and out at every step) */
 		bool pooled = false;   /* (the new state goes only into set_rows: read where ggml made it, no copy of its own) */
-		int32_t pool_tk = -1, pool_set_rows = -1;   /* (pooled: the take of the pool, the set_rows that writes it back) */
+		[[maybe_unused]] int32_t pool_tk = -1, pool_set_rows = -1;   /* (pooled: the take of the pool, the set_rows that writes it back) */
 		if (!sin && dk == dv && !check) {
 			int32_t k5 = s.operands[5], tk = k5;
 			const sk_step &w5 = p->steps[k5];
@@ -5399,12 +5400,12 @@ void group_own_ops(ggml_cgraph *gf)
 /* the graph of a plan with nodes of the plugin's own (own_op): the parts between them computed by ggml, each own node launched on the backend's
  * stream in its place, nothing waited for until the end (ggml-cuda keeps a CUDA graph per part: they are keyed by their first node). A part of
  * views alone computes nothing: not given to ggml */
-bool g_no_run_graphs = false;   /* (round 91) SKEIN_GGML_RUN_GRAPHS=0: no plan's run captured whole (not even a plan with own nodes, option run_graph) */
-bool g_run_graphs = false;   /* (round 88) SKEIN_GGML_RUN_GRAPHS=1 at the plugin's start: ggml-cuda runs as one CUDA graph a run (run_graph.cu), ggml's own off */
+[[maybe_unused]] bool g_no_run_graphs = false;   /* (round 91) SKEIN_GGML_RUN_GRAPHS=0: no plan's run captured whole (not even a plan with own nodes, option run_graph) */
+[[maybe_unused]] bool g_run_graphs = false;   /* (round 88) SKEIN_GGML_RUN_GRAPHS=1 at the plugin's start: ggml-cuda runs as one CUDA graph a run (run_graph.cu), ggml's own off */
 
 /* the key of a run's CUDA graph: per node its operation, data, shape, strides and operation parameters, its sources' data (what ggml's own graphs
  * compare): a replay is the same kernels on the same memory with the same sizes */
-uint64_t run_key(const ggml_cgraph *gf)
+[[maybe_unused]] uint64_t run_key(const ggml_cgraph *gf)
 {
 	uint64_t h = 1469598103934665603ull;
 	auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; h ^= h >> 29; };
@@ -5443,8 +5444,8 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 {
 	ggml_cgraph *gf = pl->gf;
 	const int n = ggml_graph_n_nodes(gf);
-	const ggml_tensor *awq_staged = nullptr;   /* (the activation whose staging the next awq_left products of it read: set by the first of a run of them) */
-	int awq_left = 0;
+	[[maybe_unused]] const ggml_tensor *awq_staged = nullptr;   /* (the activation whose staging the next awq_left products of it read: set by the first of a run of them) */
+	[[maybe_unused]] int awq_left = 0;   /* (the own kernels': a build without them has none) */
 	for (int k = 0, i0 = 0; k <= n; k++) {
 		if (k < n && !own_op(ggml_graph_node(gf, k))) continue;
 		bool work = false;
