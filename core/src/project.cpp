@@ -89,6 +89,19 @@ bool find_device(BackendRec *be, const std::string &name, std::string *dev, std:
 	return false;
 }
 
+/* (round 99) whether a device ("backend:device" or a backend's device name) is a GPU by what its backend reports (sk_backend_device.kind) */
+static bool device_is_gpu(const std::string &name)
+{
+	for (size_t i = 0; i < backend_count(); i++) {
+		BackendRec *be = backend_at(i);
+		const sk_backend_device *ds = nullptr;
+		size_t n = 0;
+		if (be == &placer_rec || !be->b.devices || backend_devices(be, &ds, &n) != SK_OK) { clear_error(); continue; }
+		for (size_t k = 0; k < n; k++) if (ds[k].name && (name == ds[k].name || name == be->name + ":" + ds[k].name)) return ds[k].kind == SK_DEVICE_KIND_GPU;
+	}
+	return false;
+}
+
 /* the free memory a backend reported for a physical device when it found it (the most any of its devices says; 0: not known) */
 static uint64_t free_found(const std::string &phys)
 {
@@ -2258,7 +2271,8 @@ SK_API sk_status sk_project_explain(sk_project *p, const sk_graph *recipe, char 
 		for (auto &d : p->devs) if (d.phys == phys) total = d.total;
 		for (auto &e : p->holders) for (auto &r : e.second.rows) if (r.second.phys == phys && r.second.total) total = r.second.total;
 		Held o = held_on(p, phys, nullptr);
-		s += "\n" + (phys == "host" && dn.second.find("metal") == std::string::npos ? std::string("host memory") : dn.second);
+		const bool shared_gpu = phys == "host" && device_is_gpu(dn.second);   /* (round 99: what its backend says, not its name: unified memory) */
+		s += "\n" + (phys == "host" && !shared_gpu ? std::string("host memory") : dn.second);
 		if (cap != UINT64_MAX) s += ": budget " + gb(cap) + (total ? " of " + gb(total) : std::string());
 		else if (total) s += ": no budget (" + gb(total) + ")";
 		s += "; held now " + gb(o.weights + o.state + o.working) + " (weights " + gb(o.weights) + ", state " + gb(o.state) + ", working memory " + gb(o.working) + ")";
@@ -2271,7 +2285,7 @@ SK_API sk_status sk_project_explain(sk_project *p, const sk_graph *recipe, char 
 			if (fr && plan > fr)
 				s += "  What the graphs here are planned to hold (" + gb(plan) + ") is more than the device had free when Skein found it (" + gb(fr) + "): the placement is not changed by this, and a run that needs more than is free fails out of memory there.\n";
 		}
-		if (phys == "host") s += std::string(dn.second.find("metal") != std::string::npos ? "  This memory is shared by the CPU and the GPU (unified memory, as on Apple's chips)" : "  This is host memory (the CPU's)") + ": moving weights to host memory frees nothing here. To make room, the project drops weights that are read again from their files"
+		if (phys == "host") s += std::string(shared_gpu ? "  This memory is shared by the CPU and the GPU (unified memory, as on Apple's chips)" : "  This is host memory (the CPU's)") + ": moving weights to host memory frees nothing here. To make room, the project drops weights that are read again from their files"
 			+ std::string(p->spill.empty() ? " (it has no spill directory for the others)" : " and writes the others to the spill directory") + ".\n";
 		std::map<std::pair<std::string, int>, Holder *> seen;
 		for (auto &e : p->holders) {
@@ -2556,7 +2570,7 @@ std::vector<CurDev> current_devices()
 			d.target = be->name + ":" + dn;
 			d.phys = ds[k].physical_id && *ds[k].physical_id ? ds[k].physical_id : dn;
 			d.total = ds[k].memory_bytes ? ds[k].memory_bytes : (ds[k].host_accessible ? host_ram() : 0);
-			d.kind = dn.find("cpu") != std::string::npos ? "cpu" : ds[k].host_accessible ? "unified" : "gpu";
+			d.kind = ds[k].kind == SK_DEVICE_KIND_CPU || dn == "cpu" ? "cpu" : ds[k].host_accessible ? "unified" : "gpu";   /* (round 99: by its kind, not its name) */
 			out.push_back(d);
 		}
 	}

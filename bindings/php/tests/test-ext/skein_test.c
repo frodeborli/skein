@@ -16,6 +16,8 @@
 
 static zend_long compiles, runs, frees, last_ninputs, last_nparams, last_nsteps, last_params_seen, payloads_freed;
 static zend_long ini_priority = -1;
+static zend_bool ini_failing;   /* (round 99) skein_test.failing_device: the test backend lists a GPU, test-gpu:0 (kind GPU), and every run of
+                                * a plan compiled for it fails (SK_E_DEVICE): a device that fails at run time */
 static zend_bool ini_gpus;   /* skein_test.gpus: the test backend lists two GPUs too (the default project's choice by free memory) */
 static bool supports_all = true;
 static bool run_unsupported;   /* bgt_set_run_unsupported(): every run is handed back (SK_E_UNSUPPORTED), as a backend does for what it finds it cannot run */
@@ -25,7 +27,7 @@ static const sk_host_api *host;
 
 /* ---- the plugin ---- */
 
-typedef struct { const sk_program *p; } plan_t;
+typedef struct { const sk_program *p; bool fails; } plan_t;
 
 static sk_status t_compile(void *state, const sk_program *p, const char *const *options, size_t n, void **plan_out)
 {
@@ -43,6 +45,8 @@ static sk_status t_compile(void *state, const sk_program *p, const char *const *
 	}
 	plan_t *pl = malloc(sizeof *pl);
 	pl->p = p;
+	pl->fails = false;
+	for (size_t i = 0; i < n && ini_failing; i++) if (!strcmp(options[i], "device=\"test-gpu:0\"")) pl->fails = true;
 	*plan_out = pl;
 	return SK_OK;
 }
@@ -67,6 +71,7 @@ static sk_status t_run(void *state, void *plan, const DLManagedTensorVersioned *
 	double sum = 0;
 
 	runs++;
+	if (((plan_t *)plan)->fails) return host->fail(SK_E_DEVICE, "the test device test-gpu:0 failed (skein_test.failing_device)");
 	if (run_unsupported) return host->fail(SK_E_UNSUPPORTED, "the test backend hands this run back");
 	last_ninputs = p->ninputs;
 	last_nparams = p->nparams;
@@ -123,8 +128,15 @@ static const sk_backend_device devices_gpus[] = {
 	{ sizeof(sk_backend_device), "test-gpu:0", "card-a", kDLExtDev, 1, 4ull << 30, false, 0, SK_DEVICE_KIND_GPU, 1ull << 30 },
 	{ sizeof(sk_backend_device), "test-gpu:1", "card-b", kDLExtDev, 2, 4ull << 30, false, 0, SK_DEVICE_KIND_GPU, 3ull << 30 },
 };
+/* (skein_test.failing_device=1: test-gpu:0, a GPU whose runs fail) */
+static const sk_backend_device devices_failing[] = {
+	{ sizeof(sk_backend_device), "cpu", "host", kDLCPU, 0, 0, true, 0, SK_DEVICE_KIND_UNKNOWN, 0 },
+	{ sizeof(sk_backend_device), "test:0", "test", kDLExtDev, 0, 0, false, 0, SK_DEVICE_KIND_UNKNOWN, 3u << 20 },
+	{ sizeof(sk_backend_device), "test-gpu:0", "card-f", kDLExtDev, 3, 4ull << 30, false, 0, SK_DEVICE_KIND_GPU, 0 },
+};
 static sk_status t_devices(void *state, const sk_backend_device **out, size_t *count)
 {
+	if (ini_failing) { *out = devices_failing; *count = 3; return SK_OK; }
 	if (ini_gpus) { *out = devices_gpus; *count = 4; } else { *out = devices; *count = 2; }
 	return SK_OK;
 }
@@ -388,6 +400,7 @@ static const zend_function_entry functions[] = {
 PHP_INI_BEGIN()
 	PHP_INI_ENTRY("skein_test.priority", "-1", PHP_INI_SYSTEM, NULL)
 	PHP_INI_ENTRY("skein_test.gpus", "0", PHP_INI_SYSTEM, NULL)
+	PHP_INI_ENTRY("skein_test.failing_device", "0", PHP_INI_SYSTEM, NULL)
 PHP_INI_END()
 
 static PHP_MINIT_FUNCTION(skein_test)
@@ -406,6 +419,7 @@ static PHP_MINIT_FUNCTION(skein_test)
 	REGISTER_INI_ENTRIES();
 	ini_priority = INI_INT("skein_test.priority");
 	ini_gpus = INI_INT("skein_test.gpus") != 0;
+	ini_failing = INI_INT("skein_test.failing_device") != 0;
 	return SUCCESS;
 }
 

@@ -801,7 +801,17 @@ Round 99 (2026-11-30), deterministic plans, a free-memory note, and a load-indep
 - **The arrangement** counts runs among the project's last 256 leases (was the last 30 s), `SKEIN_ARRANGE_MEASURED=0` leaves out measured
   times, and its estimates read the project's own device profile, which they ignored before. ProjectTest's two-models test passed under a load
   of 50 with a quiet machine's numbers.
-- Not tested: the error when a stage fails at run time under deterministic (the test plugin has no GPU-kind target that fails).
+- A stage that fails at run time under deterministic is an error, and replan: true re-places without the device (test-ext
+  deterministic_device_failure.phpt: the test plugin's `skein_test.failing_device` lists test-gpu:0, a device of kind GPU whose runs fail).
+  Found by it: a plan with replan, or replayed from a record, shared the plan cache with the plain plan of the same structure (the cache key
+  left out the options they add); they have keys of their own now. TuneTest "autoTune and deterministic" (ggml-cuda): a deterministic
+  Generator keeps its first batch's conclusions when its model is tuned again to others, and replay() after the tune cache changed gives
+  the recorded kernels (plan_info), fingerprint and tokens.
+- **Devices by kind, not name.** Whether a placement target is a GPU comes from what its backend reports (sk_backend_device.kind), no
+  longer from "cuda", "vulkan", "hip" or "metal" in its name; explain()'s unified-memory wording and a project folder's device matching
+  too. ggml reports GPU or CPU for every device, pjrt GPU for cuda, rocm and metal. ggml-rpc devices are GPUs now: their link is measured
+  at first use (probe_link: the network), as for local cards, where before they planned as CPUs with no link at all. They take part in a
+  placement only where they are named, and the default device rule leaves remote devices out.
 
 ## Training
 
@@ -845,6 +855,10 @@ Round 99 (2026-11-30), deterministic plans, a free-memory note, and a load-indep
 - ggml-vulkan, ggml-cpu and Metal run conv2d as ggml_im2col in Float32 and a product: correct, with the columns' memory (9 times the input for
   a 3 x 3 kernel). The Mac was not run with these commits.
 - Full macOS support, a multi-machine node (skein-node), and generated API documentation per binding.
+- Core still knows two things about devices by name, to be reported by the plugins instead: among GPUs, the default speeds of a device
+  without a profile entry are chosen by the API in its name (CUDA, HIP, Metal, else Vulkan's): a plugin should report its device's nominal
+  compute and bandwidth (ggml can query the device, pjrt has the platform); and the conv2d estimate's rule of ggml-cuda's implicit kernel
+  (a per-step workspace in the plugin API). Remote (ggml-rpc) devices: no test of their link in a placement (a test device marked remote).
 
 ## Release state
 

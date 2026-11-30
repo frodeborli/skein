@@ -146,3 +146,50 @@ t('Tune::conclude on ggml-cuda measurements: the rows where the plugin\'s Q4_K p
     $c = Tune::conclude($products, $meas, $id, [1, 2, 4, 8, 16, 32], ['llama.cpp', 'exact']);
     check($c['kernel'] === 'llama.cpp' && $c['q4k_mma_rows'] === 'none' && !isset($c['choices']), json_encode($c));
 });
+
+t('autoTune and deterministic (round 99, ggml-cuda): a deterministic Generator keeps the conclusions of its first batch when its model is tuned again; replay() of its recorded plan after the tune cache changed to other kernels runs the recorded ones (the same plan_info kernels and fingerprint) and gives the same tokens', function () {
+    if (!in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: it needs ggml-cuda)\n"; return; }
+    $file = tune_model();
+    $prompt = [1, 5, 9, 2];
+    // two sets of conclusions from made-up measurements: (A) ggml's MMQ faster from 2 rows (mmq_from q8_0:2), a pass as fast at 8 rows as at 1
+    // (B* 8); (B) MMQ never faster (no mmq_from), every product 10 times as slow and a pass 8 times as slow at 8 rows (B* 1; slow enough that
+    // autoTune's spot-check measures the device anew). The kernel 'llama.cpp' in both (the same graph)
+    $tune = function (Skein\models\CausalLM $m, string $f, bool $a) {
+        Tune::$measureWith = fn($m, $n, $t, $b, $k) => $k === 'mmq' ? ($a ? 5.0 : 5000.0) : ($k === 'exact' ? 40000.0 : ($a ? 50.0 : 500.0 * $b));
+        try { return $m->autoTune($f, ['ggml:ggml-cuda:0'], [1, 2, 4, 8])['ggml:ggml-cuda:0']; } finally { Tune::$measureWith = null; }
+    };
+    $f = tune_file();
+    $prev = getenv('SKEIN_TUNE');
+    putenv("SKEIN_TUNE=$f");
+    try {
+        $a = $tune(Skein\models\load($file, project: P()), $f, true);
+        $p = new Skein\Project(deterministic: true);
+        $m = Skein\models\load($file, project: $p);
+        $g = new Skein\models\Generator($m, 32, ['backend' => 'ggml', 'device' => 'ggml-cuda:0']);
+        $t1 = iterator_to_array($g->generate($prompt, 6), false);
+        $s1 = $g->settings()['stages'] ?? null;
+        $rec = $p->plan($g->graph());
+        $k1 = array_map(fn($e) => $e['info']['kernels'] ?? null, $rec['plans']);
+        check(($k1[0]['mmq_from']['q8_0'] ?? null) === 2, 'conclusion A in the recorded kernels: ' . json_encode($k1));
+        // (a) the same model tuned again, to (B): the deterministic Generator keeps what it had at its first batch
+        $b = $tune($m, $f, false);
+        check($b['max_batch'] !== $a['max_batch'] && ($b['mmq_from'] ?? []) !== ($a['mmq_from'] ?? []) && ($s1['ggml-cuda:0']['max_batch'] ?? null) === $a['max_batch'], 'the two conclusions differ: ' . json_encode([$a, $b, $s1]));
+        $t1b = iterator_to_array($g->generate($prompt, 6), false);
+        check(($g->settings()['stages'] ?? null) === $s1 && $t1b === $t1 && $p->plan($g->graph())['fingerprint'] === $rec['fingerprint'], 'frozen: ' . json_encode([$s1, $g->settings()['stages'] ?? null]));
+        // (b) a new process's view: the cache now says (B); a Generator of a freshly loaded model replays the record: (A)'s kernels, the same tokens
+        $q = new Skein\Project();
+        $g2 = new Skein\models\Generator(Skein\models\load($file, project: $q), 32, ['backend' => 'ggml', 'device' => 'ggml-cuda:0']);
+        $q->replay($g2->graph(), $rec);
+        $t2 = iterator_to_array($g2->generate($prompt, 6), false);
+        $rec2 = $q->plan($g2->graph());
+        check(array_map(fn($e) => $e['info']['kernels'] ?? null, $rec2['plans']) === $k1, 'replayed kernels: ' . json_encode([$k1, array_map(fn($e) => $e['info']['kernels'] ?? null, $rec2['plans'])]));
+        check($rec2['fingerprint'] === $rec['fingerprint'] && $t2 === $t1, 'replayed: ' . json_encode([$rec['fingerprint'], $rec2['fingerprint'], $t1, $t2]));
+        // without the record the new Generator takes (B): another plan
+        $r = new Skein\Project(deterministic: true);
+        $g3 = new Skein\models\Generator(Skein\models\load($file, project: $r), 32, ['backend' => 'ggml', 'device' => 'ggml-cuda:0']);
+        iterator_to_array($g3->generate($prompt, 6), false);
+        check($r->plan($g3->graph())['fingerprint'] !== $rec['fingerprint'], 'the cache\'s (B) gives another plan without the record');
+    } finally {
+        putenv($prev === false ? 'SKEIN_TUNE' : "SKEIN_TUNE=$prev");
+    }
+});

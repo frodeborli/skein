@@ -97,14 +97,16 @@ bool is_place_key(const std::string &k) { for (const char *p : PLACE_KEYS) if (k
 std::string opt_key_of(const std::string &o) { size_t e = o.find('='); return e == std::string::npos ? o : o.substr(0, e); }
 std::string opt_val_of(const std::string &o) { size_t e = o.find('='); return e == std::string::npos ? "" : o.substr(e + 1); }
 
-int kind_of(const std::string &dev, bool host)
+/* (round 99) whether a target is a GPU is what its backend says (sk_backend_device.kind, ABI 8), never its name: a device that is not one
+ * (a CPU device, one of unknown kind, the host) plans as a CPU. The name only picks, among GPUs, the defaults of a device without a
+ * profile entry (the API it is reached through: CUDA, Vulkan, HIP, Metal; another API: Vulkan's) */
+int kind_of(const sk_backend_device *d, const std::string &dev, bool host)
 {
-	if (host) return PL_CPU;
+	if (host || !d || d->kind != SK_DEVICE_KIND_GPU) return PL_CPU;
 	if (dev.find("cuda") != std::string::npos) return PL_CUDA;
-	if (dev.find("vulkan") != std::string::npos) return PL_VULKAN;
 	if (dev.find("hip") != std::string::npos || dev.find("rocm") != std::string::npos) return PL_HIP;
 	if (dev.find("metal") != std::string::npos) return PL_METAL;
-	return PL_CPU;
+	return PL_VULKAN;
 }
 
 /* ---- a stage: a program of its own over a part of the full program ---- */
@@ -482,7 +484,7 @@ sk_status make_target(PPlan *pl, const std::string &spec, std::unique_ptr<pl_tar
 	snprintf(t->name, sizeof t->name, "%s:%s", be->name.c_str(), dev.c_str());
 	t->host = dev == "cpu";
 	t->unified = t->host || (found && found->host_accessible);
-	t->kind = kind_of(dev, t->host);
+	t->kind = kind_of(found, dev, t->host);
 	if (pl->stage_opts.count(be->name))
 		for (const std::string &o : pl->stage_opts[be->name]) if (o == "cuda_graph=true") t->graphs = true;
 	if (found) {
@@ -1809,9 +1811,9 @@ sk_status p_compile(void *, const sk_program *p, const char *const *options, siz
 	for (size_t i = 0; i < n; i++) {
 		std::string o = options[i], k = opt_key_of(o), v = opt_val_of(o);
 		if (k == "__backend") { skj *x = skj_parse(v.c_str()); pl->deflt = x->kind == SKJ_STR ? x->str : ""; skj_free(x); continue; }
-		if (k == "__default_fallback") { pl->warned = true; continue; }
+		if (k == "__default_fallback") { pl->warned = true; continue; }   /* (0.1.0-beta2: a default device's fallback: explain()'s event says what moved; no warning about the CPU) */
 		if (k == "__replay") { skj *x = skj_parse(v.c_str()); pl->replay = skj_json(x, nullptr); skj_free(x); continue; }   /* (round 99: the stages a recorded plan had) */
-		if (k == "__replan") { pl->replan = true; continue; }   /* (0.1.0-beta2: a default device's fallback: explain()'s event says what moved; no warning about the CPU) */
+		if (k == "__replan") { pl->replan = true; continue; }   /* (round 99: the policy key replan) */
 		if (k == "require_kernels") { pl->require_kernels = v == "true" || v == "1"; continue; }
 		if (!is_place_key(k)) { pl->rest.push_back(o); continue; }
 		skj *x = skj_parse(v.c_str());

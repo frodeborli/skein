@@ -1157,6 +1157,8 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 	key.append(opt_key);
 	key.push_back(0);
 	key.append(pol.key());   /* (the resolved policy: a context's settings make their own plans) */
+	if (!replay_core.empty() || (pol.det && pol.replan)) for (const std::string &o : options) { key.push_back(0); key.append(o); }   /* (round 99: a replayed plan
+	                                                                                                                  * is made from the record's options, and replan changes what a failure does: plans of their own) */
 	for (const std::string &o : options) if (o.compare(0, 13, "project_caps=") == 0 || o.compare(0, 14, "project_cache=") == 0) { key.push_back(0); key.append(o); }   /* (a project's budgets and cache: their own placement and plans) */
 	pol.apply(prog->p);
 	/* round 67: the tables the program only looks rows up in stay in host memory (a front: the backend compiles the program without those
