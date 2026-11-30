@@ -89,6 +89,23 @@ bool find_device(BackendRec *be, const std::string &name, std::string *dev, std:
 	return false;
 }
 
+/* the free memory a backend reported for a physical device when it found it (the most any of its devices says; 0: not known) */
+static uint64_t free_found(const std::string &phys)
+{
+	uint64_t fr = 0;
+	for (size_t i = 0; i < backend_count(); i++) {
+		BackendRec *be = backend_at(i);
+		const sk_backend_device *ds = nullptr;
+		size_t n = 0;
+		if (be == &placer_rec || !be->b.devices || backend_devices(be, &ds, &n) != SK_OK) { clear_error(); continue; }
+		for (size_t k = 0; k < n; k++) {
+			std::string id = ds[k].physical_id && *ds[k].physical_id ? ds[k].physical_id : ds[k].name ? ds[k].name : "";
+			if (id == phys && ds[k].free_memory > fr) fr = ds[k].free_memory;
+		}
+	}
+	return fr;
+}
+
 bool has_kinds(const BackendRec *be) { return be->b.struct_size >= offsetof(sk_backend, plan_memory_kinds) + sizeof be->b.plan_memory_kinds && be->b.plan_memory_kinds; }
 bool has_reside(const BackendRec *be) { return be->b.struct_size >= offsetof(sk_backend, plan_reside) + sizeof be->b.plan_reside && be->b.plan_reside; }
 bool has_shared(const BackendRec *be) { return be->b.struct_size >= offsetof(sk_backend, plan_memory_shared) + sizeof be->b.plan_memory_shared && be->b.plan_memory_shared; }
@@ -2196,6 +2213,13 @@ SK_API sk_status sk_project_explain(sk_project *p, const sk_graph *recipe, char 
 		s += "; held now " + gb(o.weights + o.state + o.working) + " (weights " + gb(o.weights) + ", state " + gb(o.state) + ", working memory " + gb(o.working) + ")";
 		if (cap != UINT64_MAX) s += ", free " + gb(cap > o.weights + o.state + o.working ? cap - (o.weights + o.state + o.working) : 0);
 		s += "\n";
+		{   /* (round 99) a budget or the plan past what the device had free: said, the placement not changed by it */
+			uint64_t fr = free_found(phys), plan = o.weights + o.state + o.working;
+			if (fr && cap != UINT64_MAX && cap > fr)
+				s += "  Its budget (" + gb(cap) + ") is more than the device had free when Skein found it (" + gb(fr) + "; other processes use the rest): the placement is not changed by this, and a run that needs more than is free fails out of memory there.\n";
+			if (fr && plan > fr)
+				s += "  What the graphs here are planned to hold (" + gb(plan) + ") is more than the device had free when Skein found it (" + gb(fr) + "): the placement is not changed by this, and a run that needs more than is free fails out of memory there.\n";
+		}
 		if (phys == "host") s += std::string(dn.second.find("metal") != std::string::npos ? "  This memory is shared by the CPU and the GPU (unified memory, as on Apple's chips)" : "  This is host memory (the CPU's)") + ": moving weights to host memory frees nothing here. To make room, the project drops weights that are read again from their files"
 			+ std::string(p->spill.empty() ? " (it has no spill directory for the others)" : " and writes the others to the spill directory") + ".\n";
 		std::map<std::pair<std::string, int>, Holder *> seen;
