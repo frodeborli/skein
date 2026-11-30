@@ -306,5 +306,17 @@ case("pad_dynamic", [N("Shape", ["x"], ["s"], start=1, end=2), N("Mod", ["s", "f
                      N("Concat", ["z2", "w", "z1"], ["p"], axis=0), N("Pad", ["x", "p"], ["y"])],
      {"x": f32(2, 5)}, ["y"], inits={"four": np.array([4], np.int64), "z2": np.array([0, 0], np.int64), "z1": np.array([0], np.int64)}, dims={"x": [2, "t"]})
 case("concat_many", [N("Concat", ["x"] * 70, ["y"], axis=1)], {"x": f32(2, 3)}, ["y"])
+case("scatter_nd_empty", [N("ScatterND", ["a", "i", "u"], ["c"])], {"a": f32(4, 3), "i": np.zeros((0, 1), np.int64), "u": np.zeros((0, 3), np.float32)}, ["c"],
+     dims={"i": ["n", 1], "u": ["n", 3]})   # (no rows, a count of unknown size: set_rows' decomposition reduced over an empty axis)
+case("instance_norm", [N("InstanceNormalization", ["x", "s", "b"], ["y"], epsilon=1e-4)], {"x": f32(2, 3, 5)}, ["y"], inits={"s": f32(3), "b": f32(3)})
+case("einsum_dynamic", [N("Einsum", ["a", "b"], ["c"], equation="bhld,bhsd->bhls"), N("Einsum", ["a", "w"], ["e"], equation="bhld,de->blhe")],
+     {"a": f32(1, 2, 5, 3), "b": f32(1, 2, 4, 3)}, ["c", "e"], inits={"w": f32(3, 2)}, dims={"a": [1, 2, "t", 3], "b": [1, 2, "s", 3]})
+case("resize", [N("Resize", ["x", "", "s"], ["a"], mode="nearest", coordinate_transformation_mode="asymmetric", nearest_mode="floor"),
+                N("Resize", ["x", "", "", "z"], ["b"], mode="linear"),
+                N("Resize", ["x", "", "", "z"], ["c"], mode="linear", coordinate_transformation_mode="align_corners"),
+                N("Resize", ["x", "", "", "y"], ["d"], mode="linear", coordinate_transformation_mode="pytorch_half_pixel"),
+                N("Resize", ["x", "", "", "z"], ["e"], mode="nearest")],
+     {"x": f32(1, 2, 3, 4)}, ["a", "b", "c", "d", "e"],
+     inits={"s": np.array([1, 1, 2, 2], np.float32), "z": np.array([1, 2, 5, 7], np.int64), "y": np.array([1, 2, 2, 1], np.int64)}, opset=19)
 json.dump(cases, open(os.path.join(out, "index.json"), "w"))
 print(len(cases), "cases")

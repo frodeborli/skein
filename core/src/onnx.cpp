@@ -405,6 +405,16 @@ struct B : Builder {
 		return constant(c);
 	}
 
+	/* a read-only Float32 tensor of known values and shape */
+	Ref floats(const std::vector<float> &v, const std::vector<int64_t> &shape)
+	{
+		ConstTensor *c = const_new(SK_FLOAT32, shape);
+		c->own = (uint8_t *)malloc(v.empty() ? 4 : v.size() * 4);
+		if (v.empty()) memset(c->own, 0, 4); else memcpy(c->own, v.data(), v.size() * 4);
+		c->m.dl_tensor.data = c->own;
+		return constant(c);
+	}
+
 	Ref constant(ConstTensor *c, const char *file = nullptr, uint64_t off = 0)
 	{
 		sk_expr *e = nullptr;
@@ -1660,19 +1670,25 @@ struct Importer {
 			for (char c : s0) { if (s1.find(c) != std::string::npos) (later.find(c) != std::string::npos ? batch : con) += c; else a_only += c; }
 			for (char c : s1) if (s0.find(c) == std::string::npos) b_only += c;
 			auto perm = [&](const std::string &from, const std::string &to) { std::vector<int64_t> p; for (char c : to) p.push_back((int64_t)from.find(c)); return p; };
-			std::vector<int64_t> d0 = static_dims(x0, "Einsum"), d1 = static_dims(x1, "Einsum");
-			auto size = [&](const std::string &letters, const std::string &from, const std::vector<int64_t> &d) { int64_t z = 1; for (char c : letters) z *= d[from.find(c)]; return z; };
+			/* (sizes as Items: a dimension of unknown size, a sequence's length, stays symbolic) */
+			Items d0 = b.dims(x0), d1 = b.dims(x1);
+			auto size = [&](const std::string &letters, const std::string &from, const Items &d) {
+				Item z(1);
+				for (char c : letters) { const Item &v = d[from.find(c)]; z = z.is_int && v.is_int ? Item(wmul(z.v, v.v)) : Item(b.mul(z.opd(), v.opd())); }
+				return z;
+			};
+			auto wider = [](const Item &p, const Item &q) { return p.is_int && q.is_int ? Item(std::max(p.v, q.v)) : p.is_int && p.v == 1 ? q : p; };   /* a broadcast batch letter */
 			Ref a2 = b.permute(x0, perm(s0, batch + a_only + con)), b2 = b.permute(x1, perm(s1, batch + con + b_only));
 			Items ba, bb;
-			for (char c : batch) { ba.push_back(Item(d0[s0.find(c)])); bb.push_back(Item(d1[s1.find(c)])); }
+			for (char c : batch) { ba.push_back(d0[s0.find(c)]); bb.push_back(d1[s1.find(c)]); }
 			Items sa = ba, sb = bb;
-			sa.push_back(Item(size(a_only, s0, d0))); sa.push_back(Item(size(con, s0, d0)));
-			sb.push_back(Item(size(con, s1, d1))); sb.push_back(Item(size(b_only, s1, d1)));
+			sa.push_back(size(a_only, s0, d0)); sa.push_back(size(con, s0, d0));
+			sb.push_back(size(con, s1, d1)); sb.push_back(size(b_only, s1, d1));
 			Ref y = b.matmul(b.reshape(a2, sa), b.reshape(b2, sb));   /* [batch (broadcast), M, N] */
 			Items sy;
-			for (char c : batch) sy.push_back(Item(std::max(d0[s0.find(c)], d1[s1.find(c)])));
-			for (char c : a_only) sy.push_back(Item(d0[s0.find(c)]));
-			for (char c : b_only) sy.push_back(Item(d1[s1.find(c)]));
+			for (char c : batch) sy.push_back(wider(d0[s0.find(c)], d1[s1.find(c)]));
+			for (char c : a_only) sy.push_back(d0[s0.find(c)]);
+			for (char c : b_only) sy.push_back(d1[s1.find(c)]);
 			xs.erase(xs.begin(), xs.begin() + 2);
 			subs.erase(subs.begin(), subs.begin() + 2);
 			xs.insert(xs.begin(), b.reshape(y, sy));
@@ -1696,6 +1712,70 @@ struct Importer {
 			std::vector<Ref> xs;
 			for (size_t i = 0; i < in.size(); i++) xs.push_back(T(in, i));
 			return one(einsum(xs, as(a, "equation", "")));
+		}
+		if (op == "Resize" || op == "Upsample") {   /* nearest and linear (per axis: one take, or two and a blend), the coordinate transformations of ONNX,
+		                                               * over axes of known sizes; cubic and antialias stay unmapped */
+			Ref x = T(in, 0);
+			const int r = ndim(x);
+			const std::string mode = as(a, "mode", "nearest"), ct = op == "Upsample" ? "asymmetric" : as(a, "coordinate_transformation_mode", "half_pixel"),
+				nm = op == "Upsample" ? "floor" : as(a, "nearest_mode", "round_prefer_floor");
+			if ((mode != "nearest" && mode != "linear") || ai(a, "antialias", 0) || as(a, "keep_aspect_ratio_policy", "stretch") != "stretch") return false;
+			if (ct != "half_pixel" && ct != "pytorch_half_pixel" && ct != "align_corners" && ct != "asymmetric") return false;
+			std::vector<int64_t> axes;
+			if (const std::vector<int64_t> *ax = aints(a, "axes")) for (int64_t v : *ax) axes.push_back(v < 0 ? v + r : v);
+			else for (int i = 0; i < r; i++) axes.push_back(i);
+			Items d = b.dims(x);
+			std::vector<double> scale(r, 1.0);
+			std::vector<int64_t> outn(r, -1);
+			const size_t si = op == "Upsample" ? 1 : 2;
+			if (op == "Resize" && has(in, 3)) {
+				SV sz = sv_or_fail(in[3], "The sizes of a Resize");
+				if (sz.items.size() != axes.size()) raise(SK_E_VALUE, "Resize: %zu sizes for %zu axes", sz.items.size(), axes.size());
+				for (size_t q = 0; q < axes.size(); q++) {
+					int64_t ax = axes[q], n0 = known(d[ax], "The size of an axis that Resize resizes");
+					outn[ax] = known(sz.items[q], "The sizes of a Resize");
+					scale[ax] = n0 ? (double)outn[ax] / (double)n0 : 1.0;
+				}
+			} else if (has(in, si)) {
+				Info inf(T(in, si));
+				if (!inf.i.tensor || inf.i.dtype != SK_FLOAT32 || inf.i.ndim != 1 || inf.i.dims[0].value != (int64_t)axes.size()) raise(SK_E_BACKEND, "Resize: the scales must be a Float32 constant, one per axis");
+				const float *sc = (const float *)((const uint8_t *)inf.i.tensor->dl_tensor.data + inf.i.tensor->dl_tensor.byte_offset);
+				for (size_t q = 0; q < axes.size(); q++) {
+					int64_t ax = axes[q], n0 = known(d[ax], "The size of an axis that Resize resizes");
+					scale[ax] = sc[q];
+					outn[ax] = (int64_t)std::floor((double)n0 * sc[q]);
+				}
+			} else raise(SK_E_VALUE, "Resize without scales or sizes");
+			for (int ax = 0; ax < r; ax++) {
+				if (outn[ax] < 0 || (outn[ax] == d[ax].v && scale[ax] == 1.0)) continue;
+				const int64_t n0 = d[ax].v, n1 = outn[ax];
+				std::vector<int64_t> i0, i1;
+				std::vector<float> w;
+				for (int64_t o = 0; o < n1; o++) {
+					double xo = ct == "align_corners" ? (n1 == 1 ? 0.0 : (double)o * (double)(n0 - 1) / (double)(n1 - 1))
+					          : ct == "asymmetric" ? (double)o / scale[ax]
+					          : ct == "pytorch_half_pixel" && n1 == 1 ? 0.0 : ((double)o + 0.5) / scale[ax] - 0.5;
+					if (mode == "nearest") {
+						double f = std::floor(xo), fr = xo - f;
+						int64_t k = nm == "floor" ? (int64_t)f : nm == "ceil" ? (int64_t)std::ceil(xo)
+						          : nm == "round_prefer_ceil" ? (int64_t)(fr >= 0.5 ? f + 1 : f) : (int64_t)(fr > 0.5 ? f + 1 : f);
+						i0.push_back(std::min(std::max<int64_t>(k, 0), n0 - 1));
+					} else {
+						double c = std::min(std::max(xo, 0.0), (double)(n0 - 1)), f = std::floor(c);
+						i0.push_back((int64_t)f);
+						i1.push_back(std::min((int64_t)f + 1, n0 - 1));
+						w.push_back((float)(c - f));
+					}
+				}
+				if (mode == "nearest") { x = b.take(x, b.ints(i0, false), ax); continue; }
+				std::vector<int64_t> ws((size_t)r, 1);
+				ws[ax] = n1;
+				Ref wt = b.floats(w, ws);
+				if (dtype(x) != SK_FLOAT32) wt = b.cast(wt, dtype(x));
+				Ref lo = b.take(x, b.ints(i0, false), ax), hi = b.take(x, b.ints(i1, false), ax);
+				x = b.add(lo, b.mul(b.sub(hi, lo), wt));
+			}
+			return one(x);
 		}
 		if (op == "Conv") {   /* x [N, C, D..], w [M, C / group, k..], bias [M] */
 			Ref x = T(in, 0), w = T(in, 1);
@@ -1948,6 +2028,13 @@ struct Importer {
 				y = b.where(b.less(win, int64_t(0)), flat, b.take(u, b.maximum(win, int64_t(0)), 0));
 			}
 			return one(b.reshape(y, xd));
+		}
+		if (op == "InstanceNormalization") {   /* group_norm with a group per channel (torch's GroupNorm in the legacy exporter's form) */
+			Ref x = T(in, 0), sc = T(in, 1), bi = T(in, 2);
+			const int64_t C = known(b.dim(x, 1), "InstanceNormalization's channels");
+			int xd = dtype(x);
+			return one(b.apply("group_norm", { x, dtype(sc) == xd ? sc : b.cast(sc, xd), dtype(bi) == xd ? bi : b.cast(bi, xd) },
+				{ Builder::a_int("groups", C), Builder::a_float("eps", af(a, "epsilon", 1e-5)) }));
 		}
 		if (op == "GroupNormalization") {   /* the named group_norm; opset 18's scale and bias per group, 21's per channel */
 			Ref x = T(in, 0), sc = T(in, 1), bi = T(in, 2);
