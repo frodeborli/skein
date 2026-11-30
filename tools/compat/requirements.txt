@@ -1,0 +1,12 @@
+# the survey's Python side (tools/compat/export.py), as measured on 2026-11-30; torch from https://download.pytorch.org/whl/cpu
+torch==2.15.0
+transformers==5.24.1
+diffusers==0.43.0
+onnx==1.23.2
+onnxscript==0.7.2
+onnxruntime
+tokenizers
+huggingface_hub
+safetensors
+sentencepiece
+accelerate
