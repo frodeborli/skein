@@ -406,11 +406,13 @@ final class Project implements \JsonSerializable
      * $leaseTimeout: seconds a run waits for its turn or memory (0: refused at once). $spill: a directory for weights that have nowhere else to go.
      * $movable: every model's Generators made for one device may be placed over the project's devices (the CPU last), so that the project can
      * arrange them (load(..., devices: 'any') does it for one model). $cache: the project's own cache directory (cacheDir()). $holdWindow: see holdWindow().
+     * $replan: a deterministic recipe whose plan cannot stay as it was (a device of it failing at run time, or a recorded plan that cannot be
+     * replayed: replay()) gets a warning and a new plan instead of an error.
      */
     public function __construct(array|string $devices = [], ?string $prefer = null, ?string $matmulPrecision = null, ?bool $deterministic = null,
         ?bool $fusedKernels = null, ?bool $requireKernels = null, ?string $numerics = null, ?string $batching = null, ?int $maxBatch = null,
         ?int $maxBatchTokens = null, ?string $backend = null, array $options = [], ?string $placement = null, float $leaseTimeout = 30.0,
-        ?string $spill = null, bool $movable = false, ?string $cache = null, ?float $holdWindow = null) {}
+        ?string $spill = null, bool $movable = false, ?string $cache = null, ?float $holdWindow = null, ?bool $replan = null) {}
     /**
      * A recipe in this project under a $name (in messages and explain(); default: its metadata 'model', else 'graph'), a $rank ('background',
      * 'normal' (the first time's default), 'interactive') and settings of its own over the project's (null: as before): where it runs ($devices: names, a list or "a, b";
@@ -423,7 +425,7 @@ final class Project implements \JsonSerializable
     public function add(Graph|Expression $recipe, ?string $name = null, ?string $rank = null, array|string|null $devices = null, ?string $backend = null,
         ?array $options = null, ?string $placement = null, ?string $prefer = null, ?string $matmulPrecision = null, ?bool $deterministic = null,
         ?bool $fusedKernels = null, ?bool $requireKernels = null, ?string $numerics = null, ?string $batching = null, ?int $maxBatch = null,
-        ?int $maxBatchTokens = null, ?array $stages = null, ?float $runsPerRound = null): void {}
+        ?int $maxBatchTokens = null, ?array $stages = null, ?float $runsPerRound = null, ?bool $replan = null): void {}
     /**
      * Runs a recipe here. A Graph: its named outputs (all of them, in declared order, if none are named) in one plan, a list of Tensors. An
      * Expression: its value, one Tensor (no names). $inputs maps input names to Tensors. The plan is cached by the structure of the recipe, never by
@@ -454,6 +456,24 @@ final class Project implements \JsonSerializable
      * 'ms_per_run', 'policy' (the resolved settings), 'backend_info'], ...], 'batching' => [...]]`.
      */
     public function stats(Graph|Expression $recipe): array {}
+    /**
+     * (round 99) The recipe's plans as recorded, once it has run here: what runs where with which kernels, fixed for good when the recipe is
+     * deterministic (`deterministic: true`, or prefer 'accuracy'): no plan is made again for it (a project's budgets that change, a device that
+     * fails: an error unless $replan), and its default device is chosen by what does not change between processes (the GPU with the most memory).
+     * `['fingerprint' => hex (the same plan on the same hardware and builds: the same fingerprint, in any process), 'deterministic', 'skein' =>
+     * ['version', 'build'], 'plugins' => [name => build], 'batching' => [the batcher's policy], 'plans' => [['key', 'backend', 'device', 'policy',
+     * 'options' (autoTune's kernel choices among them), 'caps', 'placement' => ['stages' => [['target', 'steps']], 'devices'], 'info' (the kernels in
+     * effect), 'profile']]]` (sk_graph_plan_json in skein.h). Save it (json_encode) and give it to replay() to run the same plan again.
+     */
+    public function plan(Graph|Expression $recipe): array {}
+    /**
+     * (round 99) Makes the recipe deterministic and replays a recorded plan ($plan: plan()'s array, its JSON, or a file of it): each program's
+     * plan is made from what the record holds (the policy, the options with autoTune's kernel choices, the budgets, the device profile the
+     * placement used, the batcher's policy), not from what this process would choose, and checked against it. A record of another build of
+     * Skein or of a plugin, one without this program (another graph, other input shapes), one whose devices are not all here, or one that does
+     * not come out the same is an error; with $replan a warning, and a new plan.
+     */
+    public function replay(Graph|Expression $recipe, array|string $plan, bool $replan = false): void {}
     /**
      * The project's memory (no recipe): 'devices' (per device its budget, what is 'allowed' and what its recipes hold: 'weights', 'state', 'working',
      * 'total'), 'graphs' (per recipe its name, rank, whether it is running, its runs and its memory per device), 'leases', 'refused'. With a recipe:

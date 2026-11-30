@@ -261,6 +261,8 @@ struct PPlan {
 	std::vector<int32_t> refused_steps;
 	std::vector<int32_t> unit_of;              /* per step: the group it stays with (units of the targets' backends, Q8_1 pairs), -1 none */
 	bool require_kernels = false;              /* the decomposition of a named operation is an error */
+	std::string replay;                        /* (round 99) a recorded plan's stages (sk_graph_plan_json): the placement must give them again */
+	bool replan = false;                       /* (round 99) the policy key replan: a failed target left out (with a warning) even when deterministic */
 	bool keep_apart = true;                    /* option keep_apart: weights, tables and state may live on another device than the main work */
 	bool lookups_on_device = false;            /* option lookup_tables: "device" (round 67; default "host": tables only looked up in stay in host memory) */
 	std::vector<uint32_t> dc_ops;              /* the planner's costs of decompositions (decomp_costs) */
@@ -1688,6 +1690,12 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 		bool need = !pl->placed;
 		if (!need && pl->dims.empty() && !p->ndim_ranges && observed_extent(p, inputs) > pl->planned_extent) need = true;
 		if (need && (st = make_placement(pl, inputs, scalars)) != SK_OK) return st;
+		if (need && !pl->replay.empty()) {   /* (round 99) a recorded plan replayed: the stages it had, on the same targets */
+			skj *d = skj_parse(placement_record(pl, nullptr, nullptr).c_str());
+			std::string now = d ? skj_json(skj_get(d, "stages"), nullptr) : "";
+			skj_free(d);
+			if (now != pl->replay) return pfail(SK_E_STATE, "deterministic: the recorded plan was not reproduced: its stages were %.500s; placed now %.500s", pl->replay.c_str(), now.c_str());
+		}
 		for (auto &s : pl->stages) stages.push_back(s.get());
 	}
 	auto t0 = std::chrono::steady_clock::now();
@@ -1726,6 +1734,11 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 		std::lock_guard<std::recursive_mutex> g(pl->mu);
 		size_t alive = 0;
 		for (auto &x : pl->targets) if (!x->failed) alive++;
+		if ((st == SK_E_BACKEND || st == SK_E_DEVICE || st == SK_E_OUT_OF_MEMORY) && t->kind != PL_CPU && alive > 1 && !stages[si]->host_take && p->deterministic > 0 && !pl->replan)
+		{
+			std::string msg = last_error()->message;
+			return fail(st, "deterministic: a stage on %s failed (%s); the plan is not placed again without it (the policy key replan allows that, with a warning)", t->name, msg.c_str());
+		}
 		if ((st == SK_E_BACKEND || st == SK_E_DEVICE || st == SK_E_OUT_OF_MEMORY) && t->kind != PL_CPU && alive > 1 && !stages[si]->host_take) {
 			std::string msg = last_error()->message;
 			sk_status orig = st;
@@ -1796,7 +1809,9 @@ sk_status p_compile(void *, const sk_program *p, const char *const *options, siz
 	for (size_t i = 0; i < n; i++) {
 		std::string o = options[i], k = opt_key_of(o), v = opt_val_of(o);
 		if (k == "__backend") { skj *x = skj_parse(v.c_str()); pl->deflt = x->kind == SKJ_STR ? x->str : ""; skj_free(x); continue; }
-		if (k == "__default_fallback") { pl->warned = true; continue; }   /* (0.1.0-beta2: a default device's fallback: explain()'s event says what moved; no warning about the CPU) */
+		if (k == "__default_fallback") { pl->warned = true; continue; }
+		if (k == "__replay") { skj *x = skj_parse(v.c_str()); pl->replay = skj_json(x, nullptr); skj_free(x); continue; }   /* (round 99: the stages a recorded plan had) */
+		if (k == "__replan") { pl->replan = true; continue; }   /* (0.1.0-beta2: a default device's fallback: explain()'s event says what moved; no warning about the CPU) */
 		if (k == "require_kernels") { pl->require_kernels = v == "true" || v == "1"; continue; }
 		if (!is_place_key(k)) { pl->rest.push_back(o); continue; }
 		skj *x = skj_parse(v.c_str());
@@ -2370,6 +2385,91 @@ std::string lookup_front_json(const LookupFront *f)
 
 
 /* a placed plan's tables looked up on the host (round 67), a line each with the reading rate measured (Project::explain()) */
+/* (round 99) a JSON value written back out, without the members whose names start with skip (a backend's counters, "run_") */
+std::string skj_json(const skj *v, const char *skip)
+{
+	if (!v) return "null";
+	auto str = [](const char *t) { std::string r = "\""; for (; t && *t; t++) { if (*t == '"' || *t == '\\') r += '\\'; r += *t; } return r + "\""; };
+	char b[40];
+	switch (v->kind) {
+	case SKJ_NULL: return "null";
+	case SKJ_BOOL: return v->b ? "true" : "false";
+	case SKJ_NUM: snprintf(b, sizeof b, "%.17g", v->num); return b;
+	case SKJ_STR: return str(v->str);
+	case SKJ_ARR: case SKJ_OBJ: {
+		std::string r(1, v->kind == SKJ_ARR ? '[' : '{');
+		bool first = true;
+		for (const skj *e = v->child; e; e = e->next) {
+			if (v->kind == SKJ_OBJ && skip && *skip && e->key && !strncmp(e->key, skip, strlen(skip))) continue;
+			if (!first) r += ',';
+			first = false;
+			if (v->kind == SKJ_OBJ) r += str(e->key) + ":";
+			r += skj_json(e, skip);
+		}
+		return r + (v->kind == SKJ_ARR ? ']' : '}');
+	}
+	}
+	return "null";
+}
+
+std::string placement_record(void *plan, std::string *info, std::string *profile)
+{
+	PPlan *pl = (PPlan *)plan;
+	std::lock_guard<std::recursive_mutex> g(pl->mu);
+	if (!pl->placed || pl->stages.empty()) return "";
+	auto str = [](const char *t) { std::string r = "\""; for (; t && *t; t++) { if (*t == '"' || *t == '\\') r += '\\'; r += *t; } return r + "\""; };
+	std::string s = "{\"stages\":[", inf = "[";
+	char b[96];
+	for (size_t i = 0; i < pl->stages.size(); i++) {
+		const Stage &st = *pl->stages[i];
+		const pl_target *t = st.host_take ? pl->host.get() : st.t;
+		std::vector<int32_t> steps;   /* (the program's operations the stage runs, in order; a decomposition's own steps left out) */
+		for (size_t k = 0; k < st.sub.steps.size() && k < st.sub.step_src.size(); k++)
+			if (st.sub.steps[k].kind == SK_STEP_OP && st.sub.step_src[k] >= 0) steps.push_back(st.sub.step_src[k]);
+		std::sort(steps.begin(), steps.end());
+		steps.erase(std::unique(steps.begin(), steps.end()), steps.end());
+		std::string rl;
+		for (size_t a = 0; a < steps.size();) {
+			size_t z = a;
+			while (z + 1 < steps.size() && steps[z + 1] == steps[z] + 1) z++;
+			if (z > a) snprintf(b, sizeof b, "%s%d-%d", rl.empty() ? "" : ",", steps[a], steps[z]);
+			else snprintf(b, sizeof b, "%s%d", rl.empty() ? "" : ",", steps[a]);
+			rl += b;
+			a = z + 1;
+		}
+		s += std::string(i ? "," : "") + "{\"target\":" + str(t ? t->name : "?") + ",\"steps\":" + str(rl.c_str()) + "}";
+		std::string one = "null";
+		if (st.plan && st.be && st.be->b.struct_size >= offsetof(sk_backend, plan_info) + sizeof st.be->b.plan_info && st.be->b.plan_info) {
+			char buf[4096] = "";
+			st.be->b.plan_info(st.be->b.state, st.plan, buf, sizeof buf);
+			if (skj *d = buf[0] ? skj_parse(buf) : nullptr) { one = skj_json(d, "run_"); skj_free(d); }
+		}
+		inf += (i ? "," : "") + one;
+	}
+	s += "],\"devices\":[";
+	std::string pr = "{";
+	for (size_t i = 0; i < pl->targets.size(); i++) {
+		const pl_target *t = pl->targets[i].get();
+		snprintf(b, sizeof b, ",\"memory\":%" PRIu64 "}", t->mem_total);
+		s += std::string(i ? "," : "") + "{\"target\":" + str(t->name) + ",\"physical\":" + str(t->phys) + b;
+		pl_prof pf;
+		pl_profile_for(pl->targets[i].get(), pl->profile_doc, &pf, nullptr, nullptr);   /* (as the placement used it: its entry, else what was measured, else the defaults) */
+		char e[512];
+		snprintf(e, sizeof e, "%s%s:{\"bw_gbps\":%.17g,\"link_gbps\":%.17g,\"op_latency_us\":%.17g,\"op_latency_graph_us\":%.17g,\"run_overhead_us\":%.17g,\"run_overhead_graph_us\":%.17g,"
+			"\"hop_latency_us\":%.17g,\"matmul_gflops\":{\"f32\":%.17g,\"f16\":%.17g,\"i8\":%.17g},\"workspace_mb\":%.17g", i ? "," : "", str(t->name).c_str(),
+			pf.bw / 1e9, pf.link / 1e9, pf.op_lat * 1e6, pf.op_lat * 1e6, pf.run_ovh * 1e6, pf.run_ovh * 1e6, pf.hop_lat * 1e6, pf.tput[0] / 1e9, pf.tput[1] / 1e9, pf.tput[2] / 1e9, pf.workspace / 1048576.0);
+		pr += e;
+		std::string ob;
+		for (int op = 0; op < SKOP_COUNT; op++) if (pf.opbw[op] > 0) { snprintf(e, sizeof e, "%s\"%s\":%.17g", ob.empty() ? "" : ",", pl_op_name(op), pf.opbw[op] / 1e9); ob += e; }
+		if (!ob.empty()) pr += ",\"op_gbps\":{" + ob + "}";
+		pr += "}";
+	}
+	s += "]}";
+	if (info) *info = inf + "]";
+	if (profile) *profile = pr + "}";
+	return s;
+}
+
 std::string placement_lookup_words(void *plan)
 {
 	PPlan *pl = (PPlan *)plan;

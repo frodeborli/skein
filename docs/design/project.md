@@ -118,9 +118,12 @@ settings. It costs speed, so it is off by default and only some runs need it. Tu
 
 What it means and costs per backend, measured:
 
-- **Dynamic batching** (every backend): a deterministic recipe's calls do not coalesce. In a batch a row's numerics depend on its batch
-  partners (a product over 4 rows may sum in another order than over 1); batched results equal the solo run within the operations' contracts,
-  not bit for bit.
+- **Dynamic batching** (every backend): in a batch a row's numerics depend on its batch partners (a product over 4 rows may sum in another
+  order than over 1); batched results equal the solo run within the operations' contracts, not bit for bit. Since round 99 a deterministic
+  recipe's calls coalesce too: the composition of a batch is an input (the rule of 2026-11-23), the same batch gives the same bits, and a
+  recorded plan holds the batcher's policy.
+- **The plan** (round 99): planned once and recorded (Project::plan(), sk_graph_plan_json); never planned again; replay() runs a record
+  exactly, or fails (README-PHP.md, "A deterministic recipe's plan is fixed and recorded").
 - **ggml.** A recipe run alone repeats bit-identically in practice (Stable Diffusion at 512 x 512, 3 runs in each of 2 processes, on CUDA and
   on Vulkan), but ggml does not promise it. The plugin's own Q4_K product (marlin, used by `numerics 'mixed'` on ggml-cuda from 3 to 32 rows)
   adds its partial sums in a run-dependent order unless deterministic; deterministic it adds them in a fixed order (+11% a product at 1 row

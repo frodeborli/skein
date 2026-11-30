@@ -200,9 +200,9 @@ to the reference backend.
 - Concurrent `compute()` calls of fibers on such a graph are coalesced. The first starts at once; calls that arrive while it runs wait and then run as
   one batch (up to `max_batch` rows, default 8), first come first served; each call gets its own rows back (or has them written into its destinations).
 - Settings (the project's, below): `batching` (`'dynamic'` by default, or `'off'`), `maxBatch`, `maxBatchTokens`. `maxBatchTokens` caps the tokens of a coalesced run: a call's tokens are its rows times the sizes of
-  its batched inputs' other symbolic dimensions (a sequence's T); 0 is no cap, the default outside a Generator. A deterministic recipe (`deterministic: true`, or `prefer: 'accuracy'`) does not coalesce, because a row's
-  numerics could then depend on the rows it ran with (a GEMM over 4 rows may sum in another order than over 1). Batched results equal the solo run within
-  the operations' contracts; they are bit-identical only when deterministic.
+  its batched inputs' other symbolic dimensions (a sequence's T); 0 is no cap, the default outside a Generator. A row's numerics depend on the rows it ran with (a GEMM over 4 rows may sum in another order than over 1): batched results equal the
+  solo run within the operations' contracts. A deterministic recipe coalesces too: the composition of a batch is one of its inputs, and the same batch
+  gives the same bits.
 - Version 1: calls with the same per-row shapes coalesce (no ragged packing). A call larger than `max_batch` runs in parts of at most `max_batch` rows
   (7 rows at `max_batch` 4: 4, then 3) whose results are joined, so the caller sees one result (a call that writes a slot pool too: each pass writes
   its rows' slots in place). This is the one-stage case of a pipeline (below). A run does not start while the calls of the run before have not taken their results: their callers' next calls join it. Backends that run asynchronously
@@ -274,7 +274,7 @@ device, with its own coalescing queue and its own limits. A graph on one device 
   other sequences (and prompt chunks) filling the stages. A Generator over `devices` with slots holds each pool on the device of the stage that
   reads it; a sequence takes the same slot in every stage, so the slots are as many as the stage with the least room holds.
 - The stages are planned for one row of one token (the decode step a pipeline is for) unless the graph has dimension bounds; hand-overs go through
-  host memory. Calls that do not batch (batching off, deterministic) run the stages one after another as before.
+  host memory. Calls that do not batch (batching off) run the stages one after another as before.
 - What a stage never hands over: a Bool value or a Q8_1 activation (a stage that reads one of an earlier stage computes it again from its
   operands). A slot pool is read and written in one stage: no stage ends between its first read and its write (set_rows), and the write is
   planned with the layer that made its rows. A stage that would compute nothing a later stage reads (a lone weight cast) is dropped.
@@ -301,10 +301,35 @@ $p->stats($g)['plans'][0]['policy'];                      // the resolved settin
 `deterministic: true` makes a recipe's results repeat bit for bit, run after run, on the same machine and build. It costs speed, and only some
 runs need it: comparing two training runs, reproducing a bug, sharing a seed and settings on one machine, and resuming exactly. Per backend
 (measured): ggml run alone repeats bit-identically in practice, but this is not promised; rows in a dynamic batch depend on their batch partners
-(deterministic recipes do not coalesce); the plugin's Q4_K product (marlin) sums in a run-dependent order unless deterministic; XLA (pjrt)
+(the composition of a batch is an input: the same batch gives the same bits); the plugin's Q4_K product (marlin) sums in a run-dependent order unless deterministic; XLA (pjrt)
 training under `'speed'` drifts run to run from about step 8 and is bit-identical with `deterministic: true`, at 10-14% of its tokens a second.
 docs/design/project.md ("What prefer means") has the details. Because what `'speed'` implies may change, the resolved settings are recorded
 (`stats()`, a `Checkpoint` of the training graph), and `Trainer::resume()` gives the training graph exactly those settings again (`add()`).
+
+**A deterministic recipe's plan is fixed and recorded** (round 99). Under `deterministic` (or `prefer: 'accuracy'`) a recipe is planned once:
+- where each part runs, the kernels (the backend's options, autoTune's conclusions among them, as they were at a Generator's first batch), the
+  fusion and the stages of a placement stay as first made. Nothing plans it again: a project's budgets that change do not re-place it, a
+  device that fails at run time is an error instead of a placement without it, and a Generator does not switch to a later `autoTune()`'s
+  conclusions.
+- its default device (a recipe that names none) is chosen by what is the same in every process: the GPU with the most memory, not the one
+  with the most free memory.
+- `$p->plan($recipe)` (after a run) gives the record: per program its backend and device, policy, options, budgets, stages with their steps,
+  the kernels in effect (the backend's plan_info: ggml's resolved `mmq_from`, `q4k_mma_rows`, `quant_head`, `f16_sums`, the convolutions by
+  kernel ...), the device profile the placement used, the batcher's policy, and the builds of Skein and of each plugin (their files hashed).
+  Its `fingerprint` hashes all of it but the profiles: the same plan on the same hardware and builds has the same fingerprint, in any process.
+- `$p->replay($recipe, $record)` (an array, its JSON, or a file of it) makes the recipe deterministic and plans each program from the record:
+  its policy, options (so another tune cache or other plugin options given now change nothing), budgets, device profile and batcher policy;
+  what comes out is checked against it. A record of another build of Skein or of a plugin, one without this program (another graph, other
+  input shapes), one with a device that is not here, or one that does not come out the same is an error. `replan: true` (on `replay()`,
+  `add()` or `new Project()`) makes these, and a device failing at run time, a warning and a new plan.
+```php
+$p = new Skein\Project('ggml:ggml-cuda:0, ggml:ggml-cpu:0', deterministic: true);
+$p->compute($g, $in);
+file_put_contents('plan.json', json_encode($p->plan($g)));   // later, in another process on the same machine:
+$q = new Skein\Project('ggml:ggml-cuda:0, ggml:ggml-cpu:0');
+$q->replay($g, 'plan.json');
+$q->compute($g, $in);                                      // the same plan, the same bits; an error if it cannot be
+```
 
 **Matmul precision**
 Float32 products default to `'medium'` (BFloat16 inputs, Float32 accumulation, as `torch.set_float32_matmul_precision('medium')`; on the measured

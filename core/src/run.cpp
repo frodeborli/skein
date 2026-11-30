@@ -480,12 +480,13 @@ void jobs_after_fork(sk_context *ctx)
  * while it runs wait in a queue (first come, first served) and, when the device is free, the waiter that polls first runs the waiting calls that
  * fit (max_batch rows) as one: a graph per composition (the calls' rows) with an input per call and batched input, concatenated along the batch
  * axis, and an output per call and requested output, sliced back. The calls' results are their own tensors (or written into their destinations).
- * Off for batching 'off' and deterministic runs (prefer 'accuracy'): a row's numerics would depend on the rows it ran with.
+ * Off for batching 'off'. Deterministic runs coalesce too (round 99): a row's numerics depend on the rows it ran with, so the composition of a
+ * batch is one of its inputs (the same batch, the same bits).
  * Slot pools (batch.cpp): an output the rows write their slots of is written into a destination, the same for every call (with the same pool as
  * input): the composed graph computes it once, into that destination. */
 
 /* dynamic batching of g's calls for these outputs and destinations: the rows and tokens of a run (of stage `stage` of a pipeline, on `device`);
- * *off: batching 'off' or deterministic, and runs that write a slot pool still take turns (one call a run: a run writes a pool as a whole) */
+ * *off: batching 'off', and runs that write a slot pool still take turns (one call a run: a run writes a pool as a whole) */
 static bool batching_on(sk_graph *g, const std::vector<uint32_t> &req, const std::vector<DLManagedTensorVersioned *> &into, int64_t *max_rows, int64_t *max_tokens,
 	bool *off, int stage, const char *device)
 {

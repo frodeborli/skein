@@ -92,6 +92,8 @@ final class Generator
     private array $defaults = [];
     /** its devices for the tuning of the model (CausalLM::tuned()): target ("backend:name") => the stage selector of settings() */
     private array $tuneAt = [];
+    /** (round 99) a deterministic Generator's tuning conclusions, fixed at its first batch (null: not deterministic, or not yet) */
+    private ?array $tunedFrozen = null;
     /** the numerics the step graph was made with (exact: without activation quantisations; otherwise with them, the graph's setting resolving them per device) */
     private string $builtNumerics = '';
     /** makes the step graph of a model (for numerics the tuning changes), and where it runs (Project::add()'s backend and options) */
@@ -145,12 +147,15 @@ final class Generator
         }
         $user = self::snake($this->source->graphSettings());
         $tuned = [];   // the tuning's conclusions per device, under what the model sets: a device's numerics when the model's are 'auto', its max_batch
-        foreach ($this->tuneAt as $t => $sel) {
+        // (round 99) deterministic: the conclusions as they were at the first batch, never switched by a later autoTune() (a recorded plan holds them)
+        if ($this->tunedFrozen !== null) $tuned = $this->tunedFrozen;
+        else foreach ($this->tuneAt as $t => $sel) {
             $c = $this->source->tuned()[$t] ?? null;
             if (!$c) continue;
             if ($num === 'auto' && $c['kernel'] !== 'mixed' && $this->source->setting('numerics') === null && !isset($user['stages'][$sel]['numerics'])) $tuned['stages'][$sel]['numerics'] = $c['kernel'];   // ('mixed': what 'auto' is under prefer 'speed')
             if (!isset($user['max_batch']) && !isset($user['stages'][$sel]['max_batch'])) $tuned['stages'][$sel]['max_batch'] = $c['max_batch'];
         }
+        if ($this->tunedFrozen === null && ($this->project->settings($this->graph)['deterministic']['value'] ?? false) === true) $this->tunedFrozen = $tuned;
         $want = array_replace_recursive($this->defaults, $tuned, $user, ['numerics' => $num]);
         $set = $want;
         foreach ($this->applied as $k => $v) {   // what is no longer set is unset

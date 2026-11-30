@@ -194,8 +194,11 @@ echo $p->explain($g);                                               // where eac
 
 - Devices strings: `'ggml:ggml-cuda:0'`, `'cuda:0=20G, vulkan:0=10G'` (a model is split across both), `'cpu:overflow'` (host memory for
   weights moved off a GPU). README-PHP.md: Backends and placement.
-- Settings per project: `prefer: 'speed' | 'accuracy'`, `maxBatch`, `deterministic`, `matmulPrecision`. `prefer: 'accuracy'` and
-  `deterministic` turn dynamic batching off, because a row's numbers would otherwise depend on the rows it ran with.
+- Settings per project: `prefer: 'speed' | 'accuracy'`, `maxBatch`, `deterministic`, `matmulPrecision`. Under `prefer: 'accuracy'` and
+  `deterministic` calls still coalesce: the composition of a batch is an input, and the same batch gives the same bits.
+- Deterministic recipes are planned once and never again (no re-placement, no autoTune switching, a stable default device);
+  `$p->plan($g)` records the plan with a fingerprint, `$p->replay($g, $record)` runs exactly that plan in another process. A missing
+  device or another Skein or plugin build is an error unless `replan: true` (then a warning and a new plan). README-PHP.md: prefer and deterministic.
 - A model loaded into a project: `Skein\models\load($dir, project: $p)`.
 - `Skein\DoesNotFitException` means the graph does not fit the budgets. Its message says by how much.
 
@@ -258,7 +261,8 @@ print_r($g->withTaps(['log_x'])->compute($in)[1]->toArray());        // a tapped
   `chat_template.jinja`).
 - **Decode whole sequences.** A token can be part of a UTF-8 character, so `decode([$id])` alone may print a broken byte.
 - **GGUF is inference only.** `trainable()` (and so `Trainer`) needs a safetensors directory.
-- **Determinism costs batching.** `deterministic` and `prefer: 'accuracy'` stop calls from coalescing.
+- **Determinism and batching.** A deterministic recipe coalesces like any other; its bits depend on which calls shared the batch.
+- **A recorded plan is tied to its builds.** replay() of a plan recorded with another Skein or plugin build fails (replan: true to re-plan).
 - **ggml and random numbers.** Random numbers on ggml are drawn on the host when the graph reaches them (one wait per draw). The seed
   and offset must be below 2^31 there.
 

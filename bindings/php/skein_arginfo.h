@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 44e68e82769165e2d5848636021b101262453ccd */
+ * Stub hash: 8fd8de595a6dc341cc4640caea0e7f2613d12113 */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_setup_async, 0, 1, IS_VOID, 0)
 	ZEND_ARG_OBJ_INFO(0, readableSuspendFn, Closure, 0)
@@ -268,6 +268,7 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Project___construct, 0, 0, 0)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, movable, _IS_BOOL, 0, "false")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, cache, IS_STRING, 1, "null")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, holdWindow, IS_DOUBLE, 1, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, replan, _IS_BOOL, 1, "null")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Project_add, 0, 1, IS_VOID, 0)
@@ -289,6 +290,7 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Project_add, 0, 1, I
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, maxBatchTokens, IS_LONG, 1, "null")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, stages, IS_ARRAY, 1, "null")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, runsPerRound, IS_DOUBLE, 1, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, replan, _IS_BOOL, 1, "null")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_TYPE_MASK_EX(arginfo_class_Skein_Project_compute, 0, 1, Buffers\\Tensor, MAY_BE_ARRAY)
@@ -310,6 +312,14 @@ ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Project_stats, 0, 1, IS_ARRAY, 0)
 	ZEND_ARG_OBJ_TYPE_MASK(0, recipe, Skein\\Graph|Skein\\Expression, 0, NULL)
+ZEND_END_ARG_INFO()
+
+#define arginfo_class_Skein_Project_plan arginfo_class_Skein_Project_stats
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Project_replay, 0, 2, IS_VOID, 0)
+	ZEND_ARG_OBJ_TYPE_MASK(0, recipe, Skein\\Graph|Skein\\Expression, 0, NULL)
+	ZEND_ARG_TYPE_MASK(0, plan, MAY_BE_ARRAY|MAY_BE_STRING, NULL)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, replan, _IS_BOOL, 0, "false")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Project_memory, 0, 0, IS_ARRAY, 0)
@@ -445,6 +455,8 @@ ZEND_METHOD(Skein_Project, compute);
 ZEND_METHOD(Skein_Project, computeInto);
 ZEND_METHOD(Skein_Project, placement);
 ZEND_METHOD(Skein_Project, stats);
+ZEND_METHOD(Skein_Project, plan);
+ZEND_METHOD(Skein_Project, replay);
 ZEND_METHOD(Skein_Project, memory);
 ZEND_METHOD(Skein_Project, reside);
 ZEND_METHOD(Skein_Project, settings);
@@ -467,20 +479,32 @@ ZEND_METHOD(Skein_Project, load);
 static const zend_function_entry ext_functions[] = {
 #if (PHP_VERSION_ID >= 80400)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "setup_async"), zif_Skein_setup_async, arginfo_Skein_setup_async, 0, NULL, NULL)
-	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "reset_async"), zif_Skein_reset_async, arginfo_Skein_reset_async, 0, NULL, NULL)
-	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "set_waiter"), zif_Skein_set_waiter, arginfo_Skein_set_waiter, ZEND_ACC_DEPRECATED, NULL, NULL)
 #else
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "setup_async"), zif_Skein_setup_async, arginfo_Skein_setup_async, 0)
+#endif
+#if (PHP_VERSION_ID >= 80400)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "reset_async"), zif_Skein_reset_async, arginfo_Skein_reset_async, 0, NULL, NULL)
+#else
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "reset_async"), zif_Skein_reset_async, arginfo_Skein_reset_async, 0)
+#endif
+#if (PHP_VERSION_ID >= 80400)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "set_waiter"), zif_Skein_set_waiter, arginfo_Skein_set_waiter, ZEND_ACC_DEPRECATED, NULL, NULL)
+#else
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "set_waiter"), zif_Skein_set_waiter, arginfo_Skein_set_waiter, ZEND_ACC_DEPRECATED)
 #endif
 #if (PHP_VERSION_ID >= 80400)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "waiter"), zif_Skein_waiter, arginfo_Skein_waiter, 0, NULL, NULL)
-	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "defer_runs"), zif_Skein_defer_runs, arginfo_Skein_defer_runs, 0, NULL, NULL)
-	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "ready"), zif_Skein_ready, arginfo_Skein_ready, 0, NULL, NULL)
 #else
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "waiter"), zif_Skein_waiter, arginfo_Skein_waiter, 0)
+#endif
+#if (PHP_VERSION_ID >= 80400)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "defer_runs"), zif_Skein_defer_runs, arginfo_Skein_defer_runs, 0, NULL, NULL)
+#else
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "defer_runs"), zif_Skein_defer_runs, arginfo_Skein_defer_runs, 0)
+#endif
+#if (PHP_VERSION_ID >= 80400)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "ready"), zif_Skein_ready, arginfo_Skein_ready, 0, NULL, NULL)
+#else
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "ready"), zif_Skein_ready, arginfo_Skein_ready, 0)
 #endif
 #if (PHP_VERSION_ID >= 80400)
@@ -641,6 +665,8 @@ static const zend_function_entry class_Skein_Project_methods[] = {
 	ZEND_ME(Skein_Project, computeInto, arginfo_class_Skein_Project_computeInto, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, placement, arginfo_class_Skein_Project_placement, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, stats, arginfo_class_Skein_Project_stats, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Project, plan, arginfo_class_Skein_Project_plan, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Project, replay, arginfo_class_Skein_Project_replay, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, memory, arginfo_class_Skein_Project_memory, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, reside, arginfo_class_Skein_Project_reside, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, settings, arginfo_class_Skein_Project_settings, ZEND_ACC_PUBLIC)

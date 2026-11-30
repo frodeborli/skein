@@ -75,6 +75,7 @@ function docs_fixtures(): array
         'use Buffers\{Tensor, DType};' => ['$input = Buffers\Tensor::fromArray([[1, 2, 3], [4, 5, 6]], Buffers\DType::Float32); $existing = (new Buffers\Buffer(16))->view(Buffers\DType::Float32, [2, 2]);', [], null],
         "\$p = new Skein\\Project('ggml:ggml-cuda:0', prefer: 'speed', maxBatch: 8);     // the settings of everything it runs" => [$graph . " \$dir = $tiny;", [], null],
         "\$p = new Skein\\Project(prefer: 'accuracy');              // 'highest' products, no fused kernels, deterministic" => [$graph, [], null],
+        "\$p = new Skein\\Project('ggml:ggml-cuda:0, ggml:ggml-cpu:0', deterministic: true);" => [$graph, [], null],
         "\$x = new Skein\\Input('x', DType::Float32, [4, 8]);" => ['', ['$x = new' => "use Buffers\\DType;\n\$x = new"], null],
         'use Skein\Relu;' => ['$data = Buffers\Tensor::fromArray(array_map(fn($i) => array_map(fn($j) => sin($i + $j), range(0, 7)), range(0, 31)), Buffers\DType::Float32);'
             . ' $target = Buffers\Tensor::fromArray(array_map(fn($i) => array_map(fn($j) => cos($i * $j), range(0, 3)), range(0, 31)), Buffers\DType::Float32);', [], null],

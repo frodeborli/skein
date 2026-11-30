@@ -588,6 +588,16 @@ SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_
  * {"plans": [{"backend", "outputs", "operations", "compile_ms" (the backend's compile()), "plan_cache_hits" (later builds that found the plan),
  * "runs", "ms_per_run" (synchronous runs), "backend_info" (the backend's own: sk_backend.plan_info)}]}. Handed over; sk_free_string. */
 SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out);
+/* (round 99) The graph's plans as recorded: what a deterministic graph planned, fixed for good, which the policy key "plan" replays (the
+ * project setting "plan", PHP Project::replay()). JSON {"fingerprint" (a hash of all that follows but the profiles: the same plan on the same
+ * hardware and builds gives the same one, in any process), "deterministic", "skein": {"version", "build"}, "plugins": {name: build} (builds:
+ * the shared objects' contents hashed), "batching": {"batching", "max_batch", "max_batch_tokens"} (the batcher's policy: under deterministic
+ * calls may still coalesce, and the composition of a batch is an input), "plans": [{"key" (the program's structure and shapes, hashed),
+ * "backend", "device": {"target", "physical", "memory"} | null, "policy", "options" (sorted: autoTune's kernel choices among them), "caps"
+ * (a project's budgets), "placement": {"stages": [{"target", "steps": "0-11,14"}], "devices": [...]} | null, "info" (the backend's plan_info
+ * without its counters: the kernels in effect), "profile" (per target the speeds the placement used)}]}. A placed plan is recorded once it
+ * has run (it is placed at its first run). Handed over; sk_free_string. */
+SK_API sk_status sk_graph_plan_json(sk_graph *g, char **json_out);
 /* The labels of a graph's values (sk_expr_set_label), each once, in topological order: a JSON array of names. find_label: the value labelled so
  * (borrowed; NULL if none). */
 SK_API sk_status sk_graph_labels(const sk_graph *g, char **json_out);

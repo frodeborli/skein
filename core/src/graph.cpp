@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <chrono>
 #include <unordered_map>
+#include <dlfcn.h>
 
 namespace sk {
 namespace bld { extern thread_local std::map<const sk_expr *, std::vector<int64_t>> *tl_dim_hint; }
@@ -652,6 +653,9 @@ struct Policy {
 	std::string device;                             /* the option "device" (what the numerics 'auto' resolve for; empty: the backend's first) */
 	int32_t batching = -1; int64_t max_batch = 0;   /* dynamic batching (run.cpp): 0 dynamic, 1 off (-1: unset); rows per run (0: unset). Not part of the plans */
 	int64_t max_batch_tokens = -1;                  /* tokens per coalesced run (rows times the sizes of the batched inputs' other symbolic dimensions); 0 no cap, -1 unset */
+	std::string record;                             /* (round 99) plan: a recorded plan (sk_graph_plan_json) a deterministic graph replays. Not part of the plans' key */
+	bool replan = false;                            /* (round 99) replan: a recorded plan that cannot be replayed exactly (a device missing, another build of Skein or
+	                                                 * a plugin) or a device failing at run time is a warning and a new plan, not an error. Not part of the plans' key */
 	std::string key() const { return std::string(1, (char)('0' + prio)) + (char)('0' + prec) + (char)('0' + det) + (char)('0' + fused) + (char)('0' + num); }
 	void apply(sk_program &p) const { p.prefer = prio; p.matmul_precision = prec; p.deterministic = det; p.fused_kernels = fused; p.numerics = num; }
 	std::string json() const
@@ -717,10 +721,48 @@ static bool policy_value(const std::string &k, std::string v, Policy &pol)
 		(k == "max_batch" ? pol.max_batch : pol.max_batch_tokens) = n;
 		return true;
 	}
+	if (k == "replan") { int32_t f = -1; if (!flag(f)) return false; pol.replan = f > 0; return true; }
+	if (k == "plan") {
+		if (v.empty() || v == "default") { pol.record.clear(); return true; }
+		skj *d = skj_parse(v.c_str());
+		bool ok = d && d->kind == SKJ_OBJ && skj_get(d, "plans");
+		skj_free(d);
+		if (!ok) { fail(SK_E_VALUE, "plan is a recorded plan (Project::plan(), sk_graph_plan_json(): a JSON object with \"plans\"), not '%.80s'", v.c_str()); return false; }
+		pol.record = v;
+		return true;
+	}
 	return true;
 }
 
-static bool is_policy_key(const std::string &k) { return k == "prefer" || k == "matmul_precision" || k == "deterministic" || k == "fused_kernels" || k == "numerics" || k == "batching" || k == "max_batch" || k == "max_batch_tokens"; }
+static bool is_policy_key(const std::string &k) { return k == "prefer" || k == "matmul_precision" || k == "deterministic" || k == "fused_kernels" || k == "numerics" || k == "batching" || k == "max_batch" || k == "max_batch_tokens" || k == "plan" || k == "replan"; }
+
+/* (round 99) the batcher's policy of a recorded plan ({"batching": {"batching", "max_batch", "max_batch_tokens"}}); parsed once per record */
+static bool record_batching(const std::string &rec, int32_t &bt, int64_t &mb, int64_t &mt)
+{
+	struct B { bool ok; int32_t bt; int64_t mb, mt; };
+	static std::mutex mu;
+	static std::unordered_map<std::string, B> seen;
+	std::lock_guard<std::mutex> l(mu);
+	auto it = seen.find(rec);
+	if (it == seen.end()) {
+		B x{ false, -1, 0, -1 };
+		skj *d = skj_parse(rec.c_str());
+		const skj *b = d ? skj_get(d, "batching") : nullptr;
+		if (b && b->kind == SKJ_OBJ) {
+			const skj *v = skj_get(b, "batching");
+			x.bt = v && v->kind == SKJ_STR && !strcmp(v->str, "off") ? 1 : 0;
+			x.mb = skj_int(skj_get(b, "max_batch"), 8);
+			x.mt = skj_int(skj_get(b, "max_batch_tokens"), 0);
+			x.ok = true;
+		}
+		skj_free(d);
+		if (seen.size() > 64) seen.clear();
+		it = seen.emplace(rec, x).first;
+	}
+	if (!it->second.ok) return false;
+	bt = it->second.bt; mb = it->second.mb; mt = it->second.mt;
+	return true;
+}
 
 /* false after fail() */
 static bool resolve_policy(sk_context *ctx, std::vector<std::string> &opts, Policy &pol)
@@ -738,6 +780,10 @@ static bool resolve_policy(sk_context *ctx, std::vector<std::string> &opts, Poli
 	if (!pol.prio) pol.prio = SK_PREFER_DEFAULT;
 	if (!pol.prec) pol.prec = pol.prio == SK_PREFER_ACCURACY ? SK_PRECISION_HIGHEST : pol.prio == SK_PREFER_BALANCE ? SK_PRECISION_HIGH : SK_MATMUL_PRECISION_DEFAULT;
 	if (pol.det < 0) pol.det = pol.prio == SK_PREFER_ACCURACY;
+	if (pol.det && !pol.record.empty()) {   /* (round 99) a recorded plan replayed: the batcher's policy it was recorded with (the batch composition is an input) */
+		int32_t bt = -1; int64_t mb = 0, mt = -1;
+		if (record_batching(pol.record, bt, mb, mt)) { pol.batching = bt; pol.max_batch = mb; pol.max_batch_tokens = mt; }
+	}
 	if (pol.fused < 0) pol.fused = pol.prio != SK_PREFER_ACCURACY;
 	if (pol.num < 0) pol.num = SK_NUMERICS_AS_WRITTEN;
 	if (pol.batching < 0) pol.batching = 0;
@@ -811,7 +857,7 @@ bool batch_policy(sk_graph *g, int64_t *max_rows, int64_t *max_tokens, int stage
 	if (!resolve_policy(g->ctx, po, pol)) { clear_error(); return false; }
 	*max_rows = pol.max_batch;
 	if (max_tokens) *max_tokens = pol.max_batch_tokens;
-	const bool on = pol.batching == 0 && !pol.det;
+	const bool on = pol.batching == 0;   /* (round 99: deterministic too; the batch composition is an input, the 2026-11-23 rule) */
 	std::lock_guard<std::mutex> l(g->bp_mu);
 	g->bp_key = key.empty() ? std::string("\n") : key; g->bp_rows = pol.max_batch; g->bp_tokens = pol.max_batch_tokens; g->bp_on = on; g->bp_gen = gen;
 	return on;
@@ -928,6 +974,108 @@ static void tensor_identity(std::string &k, const DLManagedTensorVersioned *m)
 
 static thread_local bool tl_plan_declined;   /* plan_for() failed because the backend does not run the program */
 
+/* ---- (round 99) recorded plans: what a deterministic graph planned, fixed and replayed (sk_graph_plan_json) ---- */
+
+static uint64_t fnv64(const std::string &s, uint64_t h = 1469598103934665603ull)
+{
+	for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
+	return h;
+}
+static std::string hex64(uint64_t h) { char b[20]; snprintf(b, sizeof b, "%016" PRIx64, h); return b; }
+
+/* the build of the shared object that has `sym`: its contents hashed (once per object and process); "" if it cannot be read */
+static std::string build_of(const void *sym)
+{
+	static std::mutex mu;
+	static std::map<std::string, std::string> done;
+	Dl_info di;
+	if (!dladdr(sym, &di) || !di.dli_fname) return "";
+	std::lock_guard<std::mutex> l(mu);
+	auto it = done.find(di.dli_fname);
+	if (it != done.end()) return it->second;
+	std::string h;
+	if (FILE *f = fopen(di.dli_fname, "rb")) {
+		uint64_t x = 1469598103934665603ull;
+		char buf[1 << 16];
+		size_t n;
+		while ((n = fread(buf, 1, sizeof buf, f)) > 0) x = fnv64(std::string(buf, n), x);
+		fclose(f);
+		h = hex64(x);
+	}
+	return done[di.dli_fname] = h;
+}
+static std::string skein_build() { return std::string(sk_version()) + "+" + build_of((const void *)&sk_version); }
+static std::string plugin_build(BackendRec *be) { return be->builtin || !be->b.compile ? skein_build() : build_of((const void *)be->b.compile); }
+
+/* a device "backend:device" here, with that physical id ("": any) */
+static bool device_here(const std::string &target, const std::string &phys)
+{
+	size_t c = target.find(':');
+	BackendRec *be = c == std::string::npos ? nullptr : backend_find(target.substr(0, c).c_str());
+	if (!be) return false;
+	std::string dev = target.substr(c + 1);
+	const sk_backend_device *ds = nullptr;
+	size_t n = 0;
+	if (!be->b.devices) return be->builtin;   /* (the reference backend: the host) */
+	if (backend_devices(be, &ds, &n) != SK_OK) { clear_error(); return false; }
+	for (size_t i = 0; i < n; i++)
+		if (ds[i].name && dev == ds[i].name) return phys.empty() || (ds[i].physical_id && phys == ds[i].physical_id) || (!ds[i].physical_id && phys == dev);
+	return false;
+}
+
+/* the options a recorded plan holds: what its backend was given, without a project's cache directory, a label, a profile or a project's
+ * budgets (recorded apart: "profile", "caps") and the replay's own */
+static bool recorded_option(const std::string &o)
+{
+	for (const char *k : { "project_cache=", "label=", "profile=", "project_caps=", "__replay=", "__replan=" }) if (!o.compare(0, strlen(k), k)) return false;
+	return true;
+}
+static std::string jtext(const skj *v) { return v && v->kind == SKJ_STR && v->str ? v->str : ""; }
+static std::string json_s(const std::string &t) { std::string r = "\""; for (char c : t) { if (c == '"' || c == '\\') r += '\\'; if ((unsigned char)c < 0x20) { r += ' '; continue; } r += c; } return r + "\""; }
+
+/* one compiled plan as recorded: {"key", "backend", "device", "policy", "options", "caps", "placement", "info", "profile"} ("": a
+ * placed plan not placed yet). *core: what a replay must give again (all but info and profile) */
+static std::string plan_entry(Compiled *c, std::string *core)
+{
+	std::string dev = "null", caps = "null", place = "null", info = "null", prof = "null";
+	std::vector<std::string> o;
+	for (const std::string &x : c->opts) {
+		if (!x.compare(0, 13, "project_caps=")) caps = x.substr(13);
+		else if (recorded_option(x)) o.push_back(x);
+	}
+	std::sort(o.begin(), o.end());
+	std::string opts = "[";
+	for (size_t i = 0; i < o.size(); i++) opts += (i ? "," : "") + json_s(o[i]);
+	opts += "]";
+	if (c->be == &placer_rec) {
+		place = placement_record(c->plan, &info, &prof);
+		if (place.empty()) return "";
+	} else {
+		if (const sk_backend_device *bd = backend_device(c->be, c->opts)) {
+			char m[48];
+			snprintf(m, sizeof m, ",\"memory\":%" PRIu64 "}", bd->memory_bytes);
+			dev = "{\"target\":" + json_s(c->be->name + ":" + (bd->name ? bd->name : "")) + ",\"physical\":" + json_s(bd->physical_id ? bd->physical_id : "") + m;
+		}
+		if (c->be->b.struct_size >= offsetof(sk_backend, plan_info) + sizeof(c->be->b.plan_info) && c->be->b.plan_info) {
+			char buf[4096] = "";
+			c->be->b.plan_info(c->be->b.state, c->plan, buf, sizeof buf);
+			if (skj *d = buf[0] ? skj_parse(buf) : nullptr) { info = skj_json(d, "run_"); skj_free(d); }
+		}
+	}
+	std::string k = "{\"key\":" + json_s(c->rkey) + ",\"backend\":" + json_s(c->be->name) + ",\"device\":" + dev + ",\"policy\":" + (c->policy.empty() ? "null" : c->policy)
+		+ ",\"options\":" + opts + ",\"caps\":" + caps + ",\"placement\":" + place;
+	if (core) *core = k + "}";
+	return k + ",\"info\":" + info + ",\"profile\":" + prof + "}";
+}
+
+/* what of a recorded entry a replay compares: its core members, written out the same way */
+static std::string entry_core(const skj *e)
+{
+	std::string s;
+	for (const char *k : { "key", "backend", "device", "policy", "options", "caps", "placement" }) s += std::string(k) + "=" + skj_json(skj_get(e, k), nullptr) + "\n";
+	return s;
+}
+
 static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec *be, const std::string &opt_key, const std::vector<std::string> &options_in,
 	std::shared_ptr<Prog> sprog = nullptr, const std::string &spec_key = "")
 {
@@ -935,6 +1083,68 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 	tl_plan_declined = false;
 	Policy pol;
 	if (!resolve_policy(ctx, options, pol)) return nullptr;
+	const std::string rkey = hex64(fnv64(b->key + spec_key));
+	/* (round 99) a deterministic graph with a recorded plan replays it: the plan of this program in the record (by its key) with the policy,
+	 * the options (autoTune's kernel choices among them), the budgets and, placed, the device profile it was made with; then what comes out
+	 * is checked against the record. A record of another build of Skein or a plugin, one without this program, or one whose devices are not
+	 * all here is an error (replan: a warning, and a new plan) */
+	if (be == &placer_rec && pol.det && pol.replan) options.push_back("__replan=true");
+	std::string replay_core;   /* (what the plan must give again; "": no replay) */
+	if (pol.det && !pol.record.empty()) {
+		std::unique_ptr<skj, void (*)(skj *)> rec(skj_parse(pol.record.c_str()), skj_free);
+		const skj *entry = nullptr, *plans = rec ? skj_get(rec.get(), "plans") : nullptr;
+		for (const skj *e = plans && plans->kind == SKJ_ARR ? plans->child : nullptr; e && !entry; e = e->next) {
+			const skj *k = skj_get(e, "key");
+			if (k && k->kind == SKJ_STR && rkey == k->str) entry = e;
+		}
+		std::string fp = jtext(rec ? skj_get(rec.get(), "fingerprint") : nullptr), why;
+		sk_status code = SK_E_STATE;
+		const skj *sb = rec ? skj_get(rec.get(), "skein") : nullptr;
+		std::string bv = jtext(sb ? skj_get(sb, "build") : nullptr);
+		if (skein_build() != bv) why = "it was recorded with another build of Skein (" + (bv.empty() ? std::string("none") : bv) + "; this is " + skein_build() + ")";
+		else if (!entry) why = "it has no plan for this program (" + rkey + "): it was recorded for another graph, other input shapes or other settings";
+		else {
+			const skj *pb = skj_get(rec.get(), "plugins");
+			std::vector<std::pair<std::string, std::string>> devs;   /* (target, physical) */
+			const skj *d = skj_get(entry, "device"), *pl = skj_get(entry, "placement");
+			if (d && d->kind == SKJ_OBJ) devs.push_back({ jtext(skj_get(d, "target")), jtext(skj_get(d, "physical")) });
+			const skj *pd = pl ? skj_get(pl, "devices") : nullptr;
+			for (const skj *x = pd && pd->kind == SKJ_ARR ? pd->child : nullptr; x; x = x->next) devs.push_back({ jtext(skj_get(x, "target")), jtext(skj_get(x, "physical")) });
+			for (auto &dv : devs) if (why.empty() && !device_here(dv.first, dv.second)) { why = "it runs on " + dv.first + (dv.second.empty() ? "" : " (" + dv.second + ")") + ", which is not here"; code = SK_E_DEVICE; }
+			std::set<std::string> bes;
+			for (auto &dv : devs) bes.insert(dv.first.substr(0, dv.first.find(':')));
+			for (const std::string &bn : bes) {
+				BackendRec *r = backend_find(bn.c_str());
+				std::string want = jtext(pb ? skj_get(pb, bn.c_str()) : nullptr);
+				if (why.empty() && r && plugin_build(r) != want) why = "it was recorded with another build of the backend " + bn + " (" + (want.empty() ? std::string("none") : want) + "; this is " + plugin_build(r) + ")";
+			}
+			std::string rb = jtext(skj_get(entry, "backend"));
+			if (why.empty() && be->name != rb) why = "it runs on the backend " + rb + ", and here the graph goes to " + be->name;
+		}
+		if (!why.empty()) {
+			std::string msg = "deterministic: the recorded plan" + (fp.empty() ? std::string() : " " + fp) + " cannot be replayed: " + why;
+			if (!pol.replan) { fail(code, "%s. Record it again (Project::plan()), or allow a new plan with a warning (replan: true)", msg.c_str()); return nullptr; }
+			hint(SK_HINT_WARNING, (msg + "; planned anew (replan: true)").c_str());
+		} else {
+			const skj *po = skj_get(entry, "policy");   /* (the policy it was recorded under; deterministic stays) */
+			sk_prefer pr; sk_precision pc;
+			if (po && sk_prefer_parse(jtext(skj_get(po, "prefer")).c_str(), &pr) == SK_OK) pol.prio = pr;
+			if (po && sk_precision_parse(jtext(skj_get(po, "matmul_precision")).c_str(), &pc) == SK_OK) pol.prec = pc;
+			clear_error();
+			if (po && skj_get(po, "fused_kernels")) pol.fused = skj_true(skj_get(po, "fused_kernels"));
+			if (po) { const skj *nu = skj_get(po, "numerics"); pol.num = nu && nu->kind == SKJ_STR ? (!strcmp(nu->str, "exact") ? SK_NUMERICS_EXACT : !strcmp(nu->str, "llama.cpp") ? SK_NUMERICS_LLAMACPP : !strcmp(nu->str, "mixed") ? SK_NUMERICS_MIXED : SK_NUMERICS_AUTO) : SK_NUMERICS_AS_WRITTEN; }
+			std::vector<std::string> kept;   /* (the options as recorded; this run's cache directory and label stay) */
+			for (const std::string &o : options) if (!recorded_option(o) && o.compare(0, 8, "profile=") && o.compare(0, 13, "project_caps=")) kept.push_back(o);
+			const skj *ro = skj_get(entry, "options");
+			for (const skj *x = ro && ro->kind == SKJ_ARR ? ro->child : nullptr; x; x = x->next) if (x->kind == SKJ_STR) kept.push_back(x->str);
+			const skj *cp = skj_get(entry, "caps"), *pf = skj_get(entry, "profile"), *pl = skj_get(entry, "placement");
+			if (cp && cp->kind == SKJ_OBJ) kept.push_back("project_caps=" + skj_json(cp, nullptr));
+			if (be == &placer_rec && pf && pf->kind == SKJ_OBJ) kept.push_back("profile={\"devices\":" + skj_json(pf, nullptr) + "}");
+			if (be == &placer_rec && pl && pl->kind == SKJ_OBJ) kept.push_back("__replay=" + skj_json(skj_get(pl, "stages"), nullptr));
+			options.swap(kept);
+			replay_core = entry_core(entry);
+		}
+	}
 	if (pol.num == SK_NUMERICS_AUTO && be != &placer_rec) pol.num = keeps_q8_1(pol.num, pol.prio, be, pol.device) ? SK_NUMERICS_MIXED : SK_NUMERICS_EXACT;   /* (resolved for the device; a placement resolves it per stage) */
 	std::string key = b->key + spec_key;
 	std::shared_ptr<Prog> prog = sprog ? sprog : b->prog;  
@@ -1017,6 +1227,8 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		c = std::make_shared<Compiled>();
 		c->compile_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
 		c->policy = pol.json();
+		c->rkey = rkey;
+		c->opts = options;
 		c->be = be;
 		c->plan = plan;
 		c->prog = prog;
@@ -1032,6 +1244,17 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		if (be->b.flags & SK_BACKEND_CONST_PARAMS) {
 			for (sk_expr *e : b->params) c->held.push_back(retain(e));
 			for (sk_expr *e : b->roots) c->held.push_back(retain(e));
+		}
+		if (!replay_core.empty() && be != &placer_rec) {   /* (round 99: a placed plan is checked when it is placed, at its first run) */
+			std::string core;
+			plan_entry(c.get(), &core);
+			skj *mine = skj_parse(core.c_str());
+			std::string now = mine ? entry_core(mine) : "";
+			skj_free(mine);
+			if (now != replay_core) {
+				fail(SK_E_STATE, "deterministic: the recorded plan was not reproduced (another device, other options or kernels): recorded %.600s; now %.600s", replay_core.c_str(), now.c_str());
+				return nullptr;
+			}
 		}
 	}
 	{
@@ -1671,11 +1894,13 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 		if (eb != b) return prepare_bound_full(g, eb, bindings, nb, rp);   /* the named operations it does not claim, decomposed: inputs and params as that bound has them */
 	}
 	std::string pkey;
+	bool det = false;
 	{
 		std::vector<std::string> po = graph_options(g);
 		Policy pol;
 		if (!resolve_policy(ctx, po, pol)) return last_status();
 		pkey = pol.key();
+		det = pol.det > 0;
 	}
 	/* a backend with static shapes compiles a program with symbolic dimensions only specialised to the shapes of each run (its support of the
 	 * operations is decided there too: an unknown dimension is not something it runs) */
@@ -1707,7 +1932,8 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 		if (!c) return last_status();
 		rp.c = c;
 		if (be == &placer_rec) { g->last_placed = c; g->last_placed_names = b->names; }
-	} else if (!rp.c || (be == &placer_rec && b->caps != project_caps(g))) {   /* (placed: made again when the project's budgets changed) */
+	} else if (!rp.c || (be == &placer_rec && !det && b->caps != project_caps(g))) {   /* (placed: made again when the project's budgets changed; not
+		                                                                                * when deterministic, round 99: its plan is fixed once made) */
 		b->caps = project_caps(g);
 		std::shared_ptr<Compiled> c = plan_for(ctx, b, be, g->opt_key, graph_options(g));
 		if (!c) return last_status();
@@ -2610,6 +2836,60 @@ SK_API sk_status sk_graph_with_backend(const sk_graph *g, const sk_backend_spec 
 	return SK_OK;
 }
 
+SK_API sk_status sk_graph_plan_json(sk_graph *g, char **json_out)
+{
+	if (!g || !json_out) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_plan_json(): NULL argument");
+	std::lock_guard<std::recursive_mutex> lock(g->mu);
+	std::set<Compiled *> done;
+	std::vector<Compiled *> cs;
+	std::function<void(Bound *)> walk = [&](Bound *b) {
+		if (!b) return;
+		if (b->compiled && done.insert(b->compiled.get()).second) cs.push_back(b->compiled.get());
+		for (auto &e : b->spec) if (e.second && done.insert(e.second.get()).second) cs.push_back(e.second.get());
+		for (auto &e : b->expanded) walk(e.second.get());
+	};
+	for (auto &e : g->cache) walk(e.second.get());
+	std::vector<std::string> po = graph_options(g);
+	Policy pol;
+	if (!resolve_policy(g->ctx, po, pol)) return last_status();
+	char bt[128];
+	snprintf(bt, sizeof bt, "{\"batching\":\"%s\",\"max_batch\":%" PRId64 ",\"max_batch_tokens\":%" PRId64 "}", pol.batching == 1 ? "off" : "dynamic", pol.max_batch, pol.max_batch_tokens);
+	std::map<std::string, std::string> entries;   /* by key: the record's order does not depend on the order the plans were made in */
+	std::string fp = std::string(bt) + "\n" + skein_build() + "\n";
+	std::set<std::string> bes;
+	for (Compiled *c : cs) {
+		if (c->rkey.empty()) continue;
+		std::string core, e = plan_entry(c, &core);
+		if (e.empty()) continue;   /* (placed, not placed yet: it has not run) */
+		entries[c->rkey + "\n" + core] = e;
+		if (c->be == &placer_rec) {
+			skj *d = skj_parse(placement_record(c->plan, nullptr, nullptr).c_str());
+			const skj *ds = d ? skj_get(d, "devices") : nullptr;
+			for (const skj *x = ds && ds->kind == SKJ_ARR ? ds->child : nullptr; x; x = x->next) { std::string t = jtext(skj_get(x, "target")); bes.insert(t.substr(0, t.find(':'))); }
+			skj_free(d);
+		} else bes.insert(c->be->name);
+	}
+	std::string plugins = "{";
+	for (const std::string &bn : bes) {
+		BackendRec *r = backend_find(bn.c_str());
+		if (!r) continue;
+		plugins += std::string(plugins.size() > 1 ? "," : "") + json_s(bn) + ":" + json_s(plugin_build(r));
+		fp += bn + "=" + plugin_build(r) + "\n";
+	}
+	plugins += "}";
+	std::string plans = "[";
+	for (auto &e : entries) {
+		plans += (plans.size() > 1 ? "," : "") + e.second;
+		skj *d = skj_parse(e.second.c_str());   /* (the fingerprint: every member but the profile, an input of the placement, not what it chose) */
+		if (d) { fp += entry_core(d) + skj_json(skj_get(d, "info"), nullptr) + "\n"; skj_free(d); }
+	}
+	plans += "]";
+	std::string s = "{\"fingerprint\":\"" + hex64(fnv64(fp)) + "\",\"deterministic\":" + (pol.det ? "true" : "false") + ",\"skein\":{\"version\":" + json_s(sk_version())
+		+ ",\"build\":" + json_s(skein_build()) + "},\"plugins\":" + plugins + ",\"batching\":" + bt + ",\"plans\":" + plans + "}";
+	*json_out = strdup(s.c_str());
+	return *json_out ? SK_OK : fail(SK_E_OUT_OF_MEMORY, "sk_graph_plan_json(): out of memory");
+}
+
 SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 {
 	if (!g || !json_out) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_stats(): NULL argument");
@@ -2663,7 +2943,7 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 		if (!c->policy.empty()) { s += ",\"policy\":"; s += c->policy; }
 		if (c->front) { s += ",\"lookups\":"; s += lookup_front_json(c->front); }
 		if (c->be->b.struct_size >= offsetof(sk_backend, plan_info) + sizeof(c->be->b.plan_info) && c->be->b.plan_info) {
-			char info[1024] = "";
+			char info[4096] = "";
 			c->be->b.plan_info(c->be->b.state, c->plan, info, sizeof info);
 			if (info[0]) { s += ",\"backend_info\":"; s += info; }
 		}

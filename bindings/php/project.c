@@ -208,12 +208,14 @@ PHP_METHOD(Skein_Project, __construct)
 	HashTable *options = NULL;
 	double timeout = 30, hold = -1;
 	bool movable = false, hold_null = true;
-	ZEND_PARSE_PARAMETERS_START(0, 18)
+	zval *replan = NULL;
+	ZEND_PARSE_PARAMETERS_START(0, 19)
 		Z_PARAM_OPTIONAL
 		Z_PARAM_ZVAL(devices)
 		Z_PARAM_ZVAL(set[0]) Z_PARAM_ZVAL(set[1]) Z_PARAM_ZVAL(set[2]) Z_PARAM_ZVAL(set[3]) Z_PARAM_ZVAL(set[4]) Z_PARAM_ZVAL(set[5]) Z_PARAM_ZVAL(set[6]) Z_PARAM_ZVAL(set[7]) Z_PARAM_ZVAL(set[8])
 		Z_PARAM_STR_OR_NULL(backend) Z_PARAM_ARRAY_HT(options) Z_PARAM_STR_OR_NULL(placement)
 		Z_PARAM_DOUBLE(timeout) Z_PARAM_STR_OR_NULL(spill) Z_PARAM_BOOL(movable) Z_PARAM_STR_OR_NULL(cache) Z_PARAM_DOUBLE_OR_NULL(hold, hold_null)
+		Z_PARAM_ZVAL(replan)
 	ZEND_PARSE_PARAMETERS_END();
 	if (!hold_null && !(hold >= 0)) { zend_argument_value_error(18, "is a number of seconds of 0 or more, or null (automatic)"); RETURN_THROWS(); }
 	if (P->p) { zend_throw_error(NULL, "Skein\\Project is already constructed"); RETURN_THROWS(); }
@@ -226,6 +228,7 @@ PHP_METHOD(Skein_Project, __construct)
 	bool ok = true;
 	zval z;
 	for (size_t i = 0; ok && i < NSET; i++) if (set[i] && Z_TYPE_P(set[i]) != IS_NULL) ok = put_kv(&kv, &n, SET_KEYS[i], set[i]);
+	if (ok && replan && Z_TYPE_P(replan) != IS_NULL) ok = put_kv(&kv, &n, "replan", replan);
 	if (ok && backend) { ZVAL_STR(&z, backend); ok = put_kv(&kv, &n, "backend", &z); }
 	if (ok && placement) { ZVAL_STR(&z, placement); ok = put_kv(&kv, &n, "placement", &z); }
 	if (ok && options) ok = put_options(&kv, &n, options);
@@ -262,16 +265,16 @@ PHP_METHOD(Skein_Project, add)
 {
 	zend_object *recipe;
 	zend_string *name = NULL, *rank = NULL, *backend = NULL, *placement = NULL;
-	zval *devices = NULL, *set[NSET] = { 0 }, *options = NULL, *stages = NULL, z;
+	zval *devices = NULL, *set[NSET] = { 0 }, *options = NULL, *stages = NULL, *replan = NULL, z;
 	double runs = 0;
 	bool runs_null = true;
-	ZEND_PARSE_PARAMETERS_START(1, 18)
+	ZEND_PARSE_PARAMETERS_START(1, 19)
 		Z_PARAM_OBJ(recipe)
 		Z_PARAM_OPTIONAL
 		Z_PARAM_STR_OR_NULL(name) Z_PARAM_STR_OR_NULL(rank)
 		Z_PARAM_ZVAL(devices) Z_PARAM_STR_OR_NULL(backend) Z_PARAM_ZVAL(options) Z_PARAM_STR_OR_NULL(placement)
 		Z_PARAM_ZVAL(set[0]) Z_PARAM_ZVAL(set[1]) Z_PARAM_ZVAL(set[2]) Z_PARAM_ZVAL(set[3]) Z_PARAM_ZVAL(set[4]) Z_PARAM_ZVAL(set[5]) Z_PARAM_ZVAL(set[6]) Z_PARAM_ZVAL(set[7]) Z_PARAM_ZVAL(set[8])
-		Z_PARAM_ZVAL(stages) Z_PARAM_DOUBLE_OR_NULL(runs, runs_null)
+		Z_PARAM_ZVAL(stages) Z_PARAM_DOUBLE_OR_NULL(runs, runs_null) Z_PARAM_ZVAL(replan)
 	ZEND_PARSE_PARAMETERS_END();
 	if (!is_recipe(recipe, 1)) RETURN_THROWS();
 	sk_project *p = this_project(ZEND_THIS);
@@ -282,6 +285,7 @@ PHP_METHOD(Skein_Project, add)
 	size_t n = 0;
 	bool ok = true;
 	for (size_t i = 0; ok && i < NSET; i++) if (set[i] && Z_TYPE_P(set[i]) != IS_NULL) ok = put_kv(&kv, &n, SET_KEYS[i], set[i]);
+	if (ok && replan && Z_TYPE_P(replan) != IS_NULL) ok = put_kv(&kv, &n, "replan", replan);
 	if (ok && backend) { ZVAL_STR(&z, backend); ok = put_kv(&kv, &n, "backend", &z); }
 	if (ok && placement) { ZVAL_STR(&z, placement); ok = put_kv(&kv, &n, "placement", &z); }
 	if (ok && options && Z_TYPE_P(options) != IS_NULL) {
@@ -405,6 +409,59 @@ PHP_METHOD(Skein_Project, stats)
 	sk_graph_release(rt);
 	if (st != SK_OK) { ps_throw(); RETURN_THROWS(); }
 	json_out(return_value, json);
+}
+
+/* (round 99) plan(): the recipe's plans as recorded (sk_graph_plan_json) */
+PHP_METHOD(Skein_Project, plan)
+{
+	zend_object *recipe;
+	char *json = NULL;
+	ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_OBJ(recipe) ZEND_PARSE_PARAMETERS_END();
+	if (!is_recipe(recipe, 1)) RETURN_THROWS();
+	sk_graph *rt = recipe_runtime(ZEND_THIS, recipe);
+	if (!rt) RETURN_THROWS();
+	sk_status st = sk_graph_plan_json(rt, &json);
+	sk_graph_release(rt);
+	if (st != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	json_out(return_value, json);
+}
+
+/* (round 99) replay(): the recipe deterministic, replaying a recorded plan (an array as plan() gives it, its JSON, or a file of it) */
+PHP_METHOD(Skein_Project, replay)
+{
+	zend_object *recipe;
+	zval *plan;
+	bool replan = false;
+	ZEND_PARSE_PARAMETERS_START(2, 3) Z_PARAM_OBJ(recipe) Z_PARAM_ZVAL(plan) Z_PARAM_OPTIONAL Z_PARAM_BOOL(replan) ZEND_PARSE_PARAMETERS_END();
+	if (!is_recipe(recipe, 1)) RETURN_THROWS();
+	sk_project *p = this_project(ZEND_THIS);
+	if (!p) RETURN_THROWS();
+	smart_str s = {0};
+	if (Z_TYPE_P(plan) == IS_ARRAY) {
+		smart_str_appends(&s, "plan=");
+		if (php_json_encode(&s, plan, PHP_JSON_UNESCAPED_SLASHES | PHP_JSON_UNESCAPED_UNICODE | PHP_JSON_PRESERVE_ZERO_FRACTION) == FAILURE) { smart_str_free(&s); zend_argument_value_error(2, "cannot be encoded as JSON"); RETURN_THROWS(); }
+	} else if (Z_TYPE_P(plan) == IS_STRING) {
+		const char *v = Z_STRVAL_P(plan);
+		while (*v == ' ' || *v == '\n' || *v == '\t' || *v == '\r') v++;
+		smart_str_appends(&s, "plan=");
+		if (*v == '{') smart_str_appends(&s, v);
+		else {   /* a file */
+			zend_string *c = NULL;
+			php_stream *f = php_stream_open_wrapper(Z_STRVAL_P(plan), "rb", REPORT_ERRORS, NULL);
+			if (f) { c = php_stream_copy_to_mem(f, PHP_STREAM_COPY_ALL, 0); php_stream_close(f); }
+			if (!c) { smart_str_free(&s); zend_argument_value_error(2, "is neither a recorded plan's JSON nor a readable file of it ('%s')", Z_STRVAL_P(plan)); RETURN_THROWS(); }
+			smart_str_append(&s, c);
+			zend_string_release(c);
+		}
+	} else { zend_argument_type_error(2, "must be of type array|string, %s given", zend_zval_type_name(plan)); RETURN_THROWS(); }
+	smart_str_0(&s);
+	const char *kv[3] = { "deterministic=true", ZSTR_VAL(s.s), replan ? "replan=true" : "replan=false" };
+	sk_graph *g = ps_recipe_graph(recipe);
+	sk_status st = g ? sk_project_add(p, g, NULL, -1, kv, 3, "replay()") : SK_E_STATE;
+	if (g) sk_graph_release(g);
+	smart_str_free(&s);
+	if (!g) RETURN_THROWS();
+	if (st != SK_OK) { ps_throw(); RETURN_THROWS(); }
 }
 
 PHP_METHOD(Skein_Project, memory)

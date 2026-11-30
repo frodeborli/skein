@@ -331,6 +331,10 @@ void default_device_off(const char *reason)
 	default_target_off = reason && *reason ? reason : "the binding turned it off";
 }
 
+/* (round 99) the default device of a deterministic recipe: chosen by what does not change from process to process: the GPU with the most memory
+ * (not the most free memory), the first found on a tie; else as default_target() */
+static std::string default_target_stable();
+
 static const std::pair<std::string, std::string> &default_target()
 {
 	static bool done;
@@ -364,6 +368,22 @@ static const std::pair<std::string, std::string> &default_target()
 	else if (!cpu.empty()) t = { cpu, "no GPU was found; the CPU device of a backend other than the reference backend" };
 	else t = { "", "no GPU and no CPU device of another backend was found" };
 	return t;
+}
+
+static std::string default_target_stable()
+{
+	{ std::lock_guard<std::mutex> l(default_target_mu); if (!default_target_off.empty()) return ""; }
+	std::string gpu;
+	uint64_t mem = 0;
+	for (size_t i = 0; i < backend_count(); i++) {
+		BackendRec *be = backend_at(i);
+		const sk_backend_device *ds = nullptr;
+		size_t n = 0;
+		if (be == &placer_rec || be->name == "reference" || !be->b.devices || backend_devices(be, &ds, &n) != SK_OK) { clear_error(); continue; }
+		for (size_t k = 0; k < n; k++)
+			if (ds[k].name && ds[k].kind == SK_DEVICE_KIND_GPU && !(ds[k].physical_id && !strncmp(ds[k].physical_id, "rpc://", 6)) && (gpu.empty() || ds[k].memory_bytes > mem)) { gpu = be->name + ":" + ds[k].name; mem = ds[k].memory_bytes; }
+	}
+	return gpu.empty() ? default_target().first : gpu;
 }
 
 /* the first CPU device of backend be ("ggml:ggml-cpu:0"), or "" */
@@ -1582,11 +1602,12 @@ SK_API sk_status sk_project_set_device(sk_project *p, const char *target, uint64
 namespace {
 
 const char *const SETTING_KEYS[] = { "prefer", "matmul_precision", "deterministic", "fused_kernels", "require_kernels", "numerics", "batching", "max_batch",
-	"max_batch_tokens", "backend", "placement" };
+	"max_batch_tokens", "backend", "placement", "plan", "replan" };
 
 bool is_policy_setting(const std::string &k)
 {
-	return k == "prefer" || k == "matmul_precision" || k == "deterministic" || k == "fused_kernels" || k == "require_kernels" || k == "numerics" || k == "batching" || k == "max_batch" || k == "max_batch_tokens";
+	return k == "prefer" || k == "matmul_precision" || k == "deterministic" || k == "fused_kernels" || k == "require_kernels" || k == "numerics" || k == "batching" || k == "max_batch" || k == "max_batch_tokens"
+		|| k == "plan" || k == "replan";
 }
 
 std::string trim(const std::string &s)
@@ -1650,7 +1671,14 @@ bool check_setting(const std::string &k, const std::string &v, std::string &cano
 	if (k == "numerics") return one_of({ "exact", "llama.cpp", "mixed", "auto" }, "numerics");
 	if (k == "batching") return one_of({ "dynamic", "off" }, "batching");
 	if (k == "placement") return one_of({ "auto", "pipeline", "single", "replicate" }, "the placement");
-	if (k == "deterministic" || k == "fused_kernels" || k == "require_kernels") {
+	if (k == "plan") {   /* (round 99) a recorded plan (sk_graph_plan_json), replayed when deterministic */
+		skj *d = skj_parse(v.c_str());
+		bool ok = d && d->kind == SKJ_OBJ && skj_get(d, "plans") && skj_get(d, "fingerprint");
+		skj_free(d);
+		if (!ok) { why = "plan is a recorded plan (Project::plan(): JSON with \"fingerprint\" and \"plans\")"; return false; }
+		return true;
+	}
+	if (k == "deterministic" || k == "fused_kernels" || k == "require_kernels" || k == "replan") {
 		if (!parse_flag(v, f)) { why = k + " is true or false (1, 0, yes, no, on, off), not '" + v + "'"; return false; }
 		canon = f ? "true" : "false";
 		return true;
@@ -1669,7 +1697,7 @@ bool check_setting(const std::string &k, const std::string &v, std::string &cano
 		why += "auto)";
 		return false;
 	}
-	why = "no setting '" + k + "' (prefer, matmul_precision, deterministic, fused_kernels, require_kernels, numerics, batching, max_batch, max_batch_tokens, backend, placement, option.<a backend option>)";
+	why = "no setting '" + k + "' (prefer, matmul_precision, deterministic, fused_kernels, require_kernels, numerics, batching, max_batch, max_batch_tokens, backend, placement, plan, replan, option.<a backend option>)";
 	return false;
 }
 
@@ -1864,6 +1892,17 @@ SK_API sk_status sk_project_settings(sk_project *p, const sk_graph *recipe, char
 	return *json_out ? SK_OK : fail(SK_E_OUT_OF_MEMORY, "sk_project_settings(): out of memory");
 }
 
+/* a setting's value as explain() shows it: a recorded plan by its fingerprint */
+static std::string shown(const std::string &k, const std::string &v)
+{
+	if (k != "plan") return v;
+	skj *d = skj_parse(v.c_str());
+	const skj *f = d ? skj_get(d, "fingerprint") : nullptr;
+	std::string r = "the recorded plan " + std::string(f && f->kind == SKJ_STR ? f->str : "?");
+	skj_free(d);
+	return r;
+}
+
 /* the settings in words, with where each came from (sk_project_explain's first lines) */
 static std::string settings_words(sk_project *p)
 {
@@ -1881,7 +1920,7 @@ static std::string settings_words(sk_project *p)
 	for (const char *k : SETTING_KEYS) {
 		auto it = p->settings.find(k);
 		if (it == p->settings.end()) continue;
-		s += std::string("  ") + k + ": " + it->second.value + " (from " + it->second.source + ")\n";
+		s += std::string("  ") + k + ": " + shown(k, it->second.value) + " (from " + it->second.source + ")\n";
 	}
 	if (!p->settings.count("prefer")) s += "  prefer: not set (the default: speed)\n";
 	s += "  the rest: what prefer implies\n";
@@ -1942,7 +1981,7 @@ static bool add_key_ok(const std::string &k, const std::string &v, std::string &
 		return check_setting(sk, v, canon, why);
 	}
 	for (const char *x : SETTING_KEYS) if (k == x) return check_setting(k, v, canon, why);
-	why = "no setting '" + k + "' for a recipe (prefer, matmul_precision, deterministic, fused_kernels, require_kernels, numerics, batching, max_batch, max_batch_tokens, backend, placement, devices, option.<a backend option>, stage.<stage>.<key>, runs_per_round)";
+	why = "no setting '" + k + "' for a recipe (prefer, matmul_precision, deterministic, fused_kernels, require_kernels, numerics, batching, max_batch, max_batch_tokens, backend, placement, plan, replan, devices, option.<a backend option>, stage.<stage>.<key>, runs_per_round)";
 	return false;
 }
 
@@ -2005,6 +2044,8 @@ SK_API sk_status sk_project_graph(sk_project *p, const sk_graph *recipe_c, sk_gr
 		return b != set.end() ? &b->second.value : nullptr;
 	};
 	const std::string *backend = get("backend"), *placement = get("placement");
+	const std::string *dset = get("deterministic"), *pset = get("prefer");
+	const bool det = dset ? *dset == "true" : pset && *pset == "accuracy";
 	std::vector<std::string> devs, opts;
 	bool own_where = ent.kv.count("backend") || ent.kv.count("placement") || ent.kv.count("option.device") || ent.kv.count("option.devices");
 	if (!own_where) devs = targets;   /* (the project's devices, unless the recipe says where it runs: round 60, a budget set on a device made a
@@ -2021,7 +2062,7 @@ SK_API sk_status sk_project_graph(sk_project *p, const sk_graph *recipe_c, sk_gr
 	bool spec = backend || placement || !devs.empty() || !opts.empty(), by_default = false;
 	if (p->is_default && !spec && !recipe->where_named) {   /* the default project, nothing said where (added with a name or rank or not): the
 		                                                     * best device found (default_target()), unless only the reference backend is there */
-		const std::string &t = default_target().first;
+		const std::string t = det ? default_target_stable() : default_target().first;
 		if (!t.empty()) { devs = { t }; spec = true; by_default = true; }
 	}
 	if (p->is_default && !has && !spec) { sk_graph_retain(recipe); *out = recipe; return SK_OK; }   /* (the default project, nothing said: the recipe's own graph) */
@@ -2069,7 +2110,7 @@ SK_API sk_status sk_project_graph(sk_project *p, const sk_graph *recipe_c, sk_gr
 		cur = ng;
 		if (by_default) {   /* (a graph its backend declines falls back: graph.cpp, default_fall_back()) */
 			cur->default_soft = true;
-			std::string t = default_target().first;
+			std::string t = det ? default_target_stable() : default_target().first;
 			cur->default_dev = t;
 			cur->default_cpu = cpu_device_of(t.substr(0, t.find(':')));
 			if (cur->default_cpu == t) cur->default_cpu.clear();   /* (the target is a CPU device already) */
@@ -2188,7 +2229,7 @@ SK_API sk_status sk_project_explain(sk_project *p, const sk_graph *recipe, char 
 			for (const skj *e = doc->child; e; e = e->next) {
 				const skj *v = skj_get(e, "value"), *src = skj_get(e, "source");
 				if (!e->key || !v || v->kind != SKJ_STR || !*v->str) continue;
-				rw += std::string("  ") + e->key + ": " + v->str + " (from " + (src && src->kind == SKJ_STR && *src->str ? src->str : "?") + ")\n";
+				rw += std::string("  ") + e->key + ": " + shown(e->key, v->str) + " (from " + (src && src->kind == SKJ_STR && *src->str ? src->str : "?") + ")\n";
 			}
 			skj_free(doc);
 		}

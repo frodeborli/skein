@@ -1,5 +1,5 @@
 --TEST--
-ggml: dynamic batching (asynchronous runs on the plugin's worker): concurrent compute() calls of fibers on a graph with a batch axis run as one (each call's result equals its run alone); first come, first served in batches of max_batch rows; a graph whose rows are not independent is refused with the reason; deterministic runs do not coalesce; config() changes the limits from the next batch
+ggml: dynamic batching (asynchronous runs on the plugin's worker): concurrent compute() calls of fibers on a graph with a batch axis run as one (each call's result equals its run alone); first come, first served in batches of max_batch rows; a graph whose rows are not independent is refused with the reason; deterministic runs coalesce too (the composition of a batch is an input) and repeat bit for bit; config() changes the limits from the next batch
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin'); ?>
 --FILE--
@@ -86,14 +86,15 @@ foreach ([new Project(backend: 'ggml', options: $opts, maxBatchTokens: 6), $p3b]
 $h = new Graph(['s' => new Sum(new MatMul($x, $m), axis: 0)]);
 echo json_encode($pg->stats($h)['batching']), "\n";
 
-// (f) deterministic runs (what prefer 'accuracy' implies; ggml-cuda has no 'highest' products): no coalescing (a row's numerics would depend on the rows it ran with)
-$pa = new Project(backend: 'ggml', options: $opts, deterministic: true);
+// (f) deterministic runs (round 99, the 2026-11-23 rule: the composition of a batch is an input): they coalesce too, and two identical batched
+// rounds (the same calls, in pairs: max_batch 2, as in (b)) give identical bits
+$pa = new Project(backend: 'ggml', options: $opts, deterministic: true, maxBatch: 2);
 $pa->compute($g, ['x' => $row(0)]);
-[$res] = run_fibers(array_map(fn($k) => fn() => $pa->compute($g, ['x' => $row($k)])[0]->to(\Buffers\CpuDevice::get())->jsonSerialize(), range(0, 7)));
-$same = true;
-foreach ($res as $k => $v) foreach ($v[0] as $j => $y) if ($y !== $pa->compute($g, ['x' => $row($k)])[0]->to(\Buffers\CpuDevice::get())->jsonSerialize()[0][$j]) $same = false;
+$round = fn() => run_fibers(array_map(fn($k) => fn() => $pa->compute($g, ['x' => $row($k)])[0]->to(\Buffers\CpuDevice::get())->jsonSerialize(), range(0, 6)))[0];
+$r1 = $round();
+$r2 = $round();
 $st = $pa->stats($g)['batching'];
-echo 'accurate: identical ', $same ? 'yes' : 'no', ', coalesced runs ', $st['coalesced_runs'], "\n";
+echo 'deterministic: two batched rounds identical ', $r1 === $r2 ? 'yes' : 'no', ', coalesced runs ', $st['coalesced_runs'], ' for ', $st['coalesced_calls'], " calls\n";
 
 // (g) regression (round 60): two recipes in one project, its turns taken by leases. A call that waited for the next batch of g got a run that then
 // waited for its turn (the other fiber's run of g2 went first); nobody polled that run, and the fibers waited for ever (two fibers generating
@@ -112,5 +113,5 @@ after add(maxBatch: 4): runs 2 for 6 calls
 six tokens a run: runs 3 for 6 calls
 six tokens a run: runs 3 for 6 calls
 {"enabled":false,"reason":"a reduction over the batch axis","coalesced_runs":0,"coalesced_calls":0,"passes":0,"rows":0}
-accurate: identical yes, coalesced runs 0
+deterministic: two batched rounds identical yes, coalesced runs 6 for 12 calls
 two recipes, two fibers: 3 and 2 runs

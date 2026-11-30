@@ -783,6 +783,26 @@ Round 98 (2026-11-29), the 27B past vLLM at one sequence, with and without MTP; 
   claims, UD-Q3_K_XL and UD-IQ3_S are downloaded to ~/models/qwen38-27b-gguf-3bpw); the experts from AWQ checkpoints; the MTP block
   of GGUF files; MTP for several sequences.
 
+Round 99 (2026-11-30), deterministic plans, a free-memory note, and a load-independent arrangement:
+- **deterministic fixes and records the plan** (README-PHP.md, "A deterministic recipe's plan is fixed and recorded"). A deterministic recipe
+  is planned once: no re-placement when a project's budgets change, a failed device is an error (not a placement without it), a
+  Generator keeps the autoTune conclusions of its first batch, and a default device is chosen by total memory, not free memory.
+  `Project::plan()` (sk_graph_plan_json) records per program the backend and device, policy, options, budgets, stages and steps, the
+  kernels in effect (ggml's plan_info now has `kernels`: mmq_from, q4k_mma_rows, quant_head, f16_sums, the convolutions by kernel ...),
+  the profile the placement used, the batcher's policy, and the Skein and plugin builds (their files hashed). Its fingerprint is the
+  same in another process. `Project::replay()` plans from the record (its options and profile injected, not re-read) and checks what
+  comes out. A missing device, another build, or a program not in the record is an error; `replan: true` makes it a warning and a new plan.
+  Deterministic calls coalesce now: the composition of a batch is an input (the 2026-11-23 rule).
+  Tests: tests/ggml/deterministic_plan.phpt (three runs bit for bit; the same fingerprint and bits in a child process, also replaying,
+  also with other plugin options given; a missing device, another plugin build, another program), test-ext deterministic_record.phpt (a
+  device missing in the replaying process, replan), tests/ggml/batching.phpt (f) (two identical batched rounds, identical bits).
+- **explain()** notes a budget, or what a device's graphs are planned to hold, past the free memory its backend reported when it found
+  the device; the placement does not change (test-ext explain_free_memory.phpt).
+- **The arrangement** counts runs among the project's last 256 leases (was the last 30 s), `SKEIN_ARRANGE_MEASURED=0` leaves out measured
+  times, and its estimates read the project's own device profile, which they ignored before. ProjectTest's two-models test passed under a load
+  of 50 with a quiet machine's numbers.
+- Not tested: the error when a stage fails at run time under deterministic (the test plugin has no GPU-kind target that fails).
+
 ## Training
 
 [README-PHP.md, "Gradients and training"](README-PHP.md#gradients-and-training) covers training.

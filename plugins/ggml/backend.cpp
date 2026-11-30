@@ -825,6 +825,7 @@ struct Plan {
 	                                         * plugin's own decode attention (attn_decode.cu: each row's slot read where it is, up to its filled length) */
 	std::deque<AdOp> ad_ops;
 	std::deque<VisOp> vis_ops;              /* the own conv2d, group_norm and upsampling nodes (vision.cu): each node's userdata */
+	int conv_implicit = 0, conv_staged = 0;  /* (round 99) the own convolutions by kernel: the implicit one, the staged columns and a product (g_plan_info) */
 	int vis_conv_kind = 0;                  /* option conv2d_kernel=gemm | implicit: the staged columns and cuBLAS's product, or the implicit kernel, whatever the shape */
 	bool vis_conv = true, vis_norm = true, vis_up = true, vis_attn = true, vis_linear = true;
 	bool f16_sums = false;                  /* option f16_sums=on: the Float16 products of many rows summed in Float16 (vision.cu), not Float32 */  /* options conv2d_kernel=off, group_norm_kernel=off, upsample_kernel=off, attention_kernel=off: ggml's operations instead of the plugin's own (vision.cu) */
@@ -4085,6 +4086,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				 * (measured over Stable Diffusion's shapes, plugins/ggml/NOTES.md). Option conv2d_kernel = implicit | gemm says which */
 				packed = wtype >= 0 && (b || check) && skein_vision_conv_implicit(KH, KW, sh, sw, dh, dw) && pl->vis_conv_kind != 1
 					&& (pl->vis_conv_kind == 2 || (M >= 1024 && Oc <= M && KH * KW > 1));
+				if (!check && wtype >= 0) (packed ? pl->conv_implicit : pl->conv_staged)++;   /* (round 99: the rule's outcome, in g_plan_info's kernels) */
 				if (packed) {
 					const int64_t T = KH * KW, CB = (C + 15) / 16, Op = (Oc + 63) / 64 * 64, ne[4] = { 16, T, CB, Op };
 					const int sdt = src.dtype, wt = wtype;
@@ -6822,6 +6824,22 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	}
 	snprintf(buf, n, "{\"nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld}", nodes, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, pl->quant_heads, (long long)pl->pass_rows,
 		(long long)pl->rg_captures, (long long)pl->rg_replays);
+	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
+	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */
+	std::string k = "\"kernels\":{\"mmq_from\":{";
+	char b[160];
+	bool first = true;
+	for (auto &m : pl->mmq_from) { snprintf(b, sizeof b, "%s\"%s\":%lld", first ? "" : ",", ggml_type_name((ggml_type)m.first), (long long)m.second); k += b; first = false; }
+	snprintf(b, sizeof b, "},\"q4k_mma_rows\":\"%lld:%lld\",\"awq_mmq_from\":%lld,\"quant_head\":%s,\"quant_head_sigmas\":%g,\"f16_sums\":%s,", (long long)pl->mma_from, (long long)pl->mma_to,
+		(long long)pl->awq_mmq_from, pl->quant_head ? "true" : "false", (double)pl->quant_head_sigmas, pl->f16_sums ? "true" : "false");
+	k += b;
+	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"vision\":\"%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
+		pl->conv_implicit, pl->conv_staged, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->attn_decode ? "true" : "false");
+	k += b;
+	snprintf(b, sizeof b, "\"slots\":\"%d%d\",\"add_norm\":%s,\"run_graph\":%s,\"map_lookups\":%s}}", pl->conv_slots, pl->gdn_slots, pl->add_norm ? "true" : "false", pl->run_graph ? "true" : "false", pl->map_lookups ? "true" : "false");
+	k += b;
+	size_t len = strlen(buf);
+	if (len > 1 && len + k.size() + 1 < n) { buf[len - 1] = ','; memcpy(buf + len, k.c_str(), k.size() + 1); }
 }
 
 void g_free(void *, void *plan) { DevLock dl(((Plan *)plan)->dev); std::lock_guard<std::recursive_mutex> lk(g_mu); delete (Plan *)plan; }

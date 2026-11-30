@@ -4,6 +4,7 @@
 #pragma once
 
 #include "core.h"
+#include "place/json.h"
 #include <set>
 #include <map>
 #include <functional>
@@ -49,6 +50,8 @@ struct Compiled {
 	std::vector<std::pair<std::shared_ptr<Prog>, void *>> ref_plans;
 	double compile_ms = 0;                     /* the backend's compile() (sk_graph_stats) */
 	std::string policy;                        /* the resolved policy, JSON (sk_graph_stats: "policy") */
+	std::string rkey;                          /* (round 99) the program's structure (and shapes), hashed: its entry in a recorded plan (sk_graph_plan_json) */
+	std::vector<std::string> opts;             /* (round 99) the options its backend compiled it with */
 	std::atomic<uint64_t> hits{0}, runs{0}, run_ns{0};   /* plan cache hits after the first; synchronous runs and their time */
 	int32_t dev_type = -1, dev_id = 0;         /* (round 97) the DLPack device its backend runs it on (-1: not known): an input on another
 	                                            * device is copied to host memory for the run (run_sync), not refused */
@@ -311,6 +314,11 @@ std::string lookup_front_words(const LookupFront *f);   /* a line per table: whe
 std::string lookup_front_json(const LookupFront *f);
 bool lookups_on_device(const std::vector<std::string> &options);
 std::string placement_lookup_words(void *plan);
+/* (round 99) a placed plan as recorded (sk_graph_plan_json): {"stages": [{"target", "steps": "0-11,14"}], "devices": [{"target", "physical",
+ * "memory"}]}, the stages' backends' plan_info in *info (one per stage), the targets' profiles as the placement used them in *profile; "" if
+ * it has not been placed yet */
+std::string placement_record(void *plan, std::string *info, std::string *profile);
+std::string skj_json(const skj *v, const char *skip);   /* a JSON value written out, without the object members whose names start with skip */
 const sk_backend_device *backend_device(BackendRec *be, const std::vector<std::string> &options);
 std::string lookup_kept_words(const sk_program *p, const DLManagedTensorVersioned *const *params, const std::string &device, bool option_device, bool mapped = false);   /* the tables that stay with the work, and why */   /* a placed plan's tables looked up on the host, measured */
 
