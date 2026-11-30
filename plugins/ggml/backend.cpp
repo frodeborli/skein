@@ -4532,7 +4532,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			ggml_tensor *x = cont(O(j).t);   /* [Hk * D, T, B] */
 			ggml_tensor *src = bypos ? ggml_reshape_2d(g, x, D * Hk, T * B) : ggml_reshape_2d(g, x, D, Hk * T * B);
 			ggml_tensor *a = bypos ? ggml_reshape_2d(g, pool, D * Hk, MAX * S) : ggml_reshape_2d(g, pool, D, Hk * MAX * S);
-			ggml_tensor *r = runs(ggml_set_rows(g, a, src->type == a->type || src->type == GGML_TYPE_F32 ? src : f32(src), rows));
+			ggml_tensor *r = runs(ggml_set_rows(g, a, (src->type == GGML_TYPE_F16 && a->type == GGML_TYPE_F16) || src->type == GGML_TYPE_F32 ? src : f32(src), rows));
 			if (!r) r = ggml_set_rows(g, a, f32(src), rows);
 			return r;
 		};
@@ -4583,6 +4583,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				gm = ggml_view_4d(g, gm, gm->ne[0], gm->ne[1], gm->ne[2], gm->ne[3], gm->nb[1], gm->nb[2], gm->nb[3], 0);
 				for (ggml_tensor *t : { gk, gv }) pl->len_views.push_back(LenView{ t, 1, s.operands[5], true, T, MAX });
 				pl->len_views.push_back(LenView{ gm, 0, s.operands[5], true, T, MAX });
+				if (!cuda && !cpu) gm = ggml_cont(g, gm);   /* (round 100: ggml-vulkan reads the mask's rows at their length; below) */
 			}
 			ggml_tensor *ob = ggml_flash_attn_ext(g, f32(ggml_permute(g, q4, 0, 2, 1, 3)), gk, gv, gm, scale, 0.0f, 0.0f);
 			ggml_flash_attn_ext_set_prec(ob, GGML_PREC_F32);   /* [D, H, T, B] */
@@ -4626,7 +4627,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				&& st(j + 2).dtype == SK_FLOAT16 && v[c.operands[0]].t && v[c.operands[0]].t->type == GGML_TYPE_F32) return v[c.operands[0]].t;
 			return O(j).t;
 		};
-		auto rows_src = [&](ggml_tensor *x, ggml_tensor *cache) { return x->type == cache->type || x->type == GGML_TYPE_F32 ? x : f32(x); };   /* (Float16 into a Float16 cache as it is: the same values) */
+		auto rows_src = [&](ggml_tensor *x, ggml_tensor *cache) { return (x->type == GGML_TYPE_F16 && cache->type == GGML_TYPE_F16) || x->type == GGML_TYPE_F32 ? x : f32(x); };   /* (Float16 into a Float16 cache as it is: the same values; ggml's set_rows reads only Float32 and Float16 sources (it asserts): BFloat16 into a BFloat16 cache through Float32) */
 		ggml_tensor *kc, *vc, *kf = nullptr, *vf = nullptr;   /* (kf, vf: the caches as flash attention reads them, [D, MAX, Hk, B]) */
 		if (bypos) {   /* rows of D * Hk: the new keys as a flat view of the rope that made them (ggml fuses rope, view and set_rows: ROPE_VIEW_SET_ROWS) */
 			auto flat = [&](ggml_tensor *x) -> ggml_tensor * {
@@ -4666,6 +4667,10 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			mask = ggml_view_2d(g, mask, mask->ne[0], mask->ne[1], mask->nb[1], 0);
 			for (ggml_tensor *t : { kf, vf }) pl->len_views.push_back(LenView{ t, 1, s.operands[5], false, T, MAX });
 			pl->len_views.push_back(LenView{ mask, 0, s.operands[5], false, T, MAX });
+			/* (round 100) ggml-vulkan's flash attention reads the mask's rows at their length, not its row stride: of a cut mask (positions in use
+			 * fewer than the cache's) it read other rows' columns (a prefill chunk at the start of a cache of 2,048: off by 0.5). A contiguous copy of
+			 * the cut, there and on the devices not tested for it (Metal); ggml-cuda and ggml-cpu read the strides */
+			if (!cuda && !cpu) mask = ggml_cont(g, mask);
 		}
 		ggml_tensor *q = ggml_permute(g, ggml_reshape_4d(g, cont(O(0).t), D, H, T, B), 0, 2, 1, 3);   /* [D, T, H, B]: flash attention reads q through its strides */
 		ggml_tensor *o = ggml_flash_attn_ext(g, as_dt(q, SK_FLOAT32), kf, vf, mask, (float)attr_f(s, "scale", 1.0 / std::sqrt((double)D)), 0.0f, 0.0f);
@@ -4694,7 +4699,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			ix = m;
 		} else
 		ix = ggml_cast(g, guard(f32(ix), 0.0, (double)(S - 1), "set_rows(): a row index computed in the graph is not a row of the pool (0 .. " + std::to_string(S - 1) + ")"), GGML_TYPE_I32);
-		ggml_tensor *r = runs(ggml_set_rows(g, a, rows->type == a->type || rows->type == GGML_TYPE_F32 ? rows : f32(rows), ix));
+		ggml_tensor *r = runs(ggml_set_rows(g, a, (rows->type == GGML_TYPE_F16 && a->type == GGML_TYPE_F16) || rows->type == GGML_TYPE_F32 ? rows : f32(rows), ix));
 		if (!r) r = runs(ggml_set_rows(g, a, f32(rows), ix));
 		if (!r) return no("set_rows: ggml's SET_ROWS does not run these types here");
 		v[i] = { ggml_reshape_4d(g, r, pool->ne[0], pool->ne[1], pool->ne[2], pool->ne[3]), ps.dtype };
@@ -6067,18 +6072,28 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	 * graph again only where it differs from the last one by its nodes' count or sizes (ggml_gallocr_needs_realloc(), by index): a plan of as
 	 * many values of the same sizes in another order (a ggml-vulkan or ggml-metal reordering: x + t after t + x) took the other's layout, and
 	 * a value got the memory of one still to be read (x + t gave x + x, tests/ggml/shared_alloc_reorder.phpt) */
+	/* (round 100) the views of the keys in use laid out whole: what a node needs besides its result is sized from its operands when the graph is
+	 * laid out (ggml-cuda's flash attention converts keys and values that are not Float16 into memory after its result), and a layout made at
+	 * a short length was kept for the longer ones (same): a Float32 or BFloat16 cache's conversion wrote past it (NaN logits from about 2,300
+	 * positions of Llama 3.1 8B with its BFloat16 caches) */
+	std::vector<int64_t> cut;
+	if (!same) for (LenView &lv : pl->len_views) { cut.push_back(lv.t->ne[lv.axis]); lv.t->ne[lv.axis] = lv.MAX; }
+	auto recut = [&] { size_t k = 0; if (!cut.empty()) for (LenView &lv : pl->len_views) lv.t->ne[lv.axis] = cut[k++]; };
 	if (!same && took_over && !ggml_gallocr_reserve(pl->alloc->ga, pl->gf)) {
 		pl->alloc->last = nullptr;
+		recut();
 		for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
 		for (auto *m : made) if (m) m->deleter(m);
 		return fail(SK_E_OUT_OF_MEMORY, "ggml: no memory for the graph's values");
 	}
 	if (!same && !ggml_gallocr_alloc_graph(pl->alloc->ga, pl->gf)) {
 		pl->alloc->last = nullptr;
+		recut();
 		for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
 		for (auto *m : made) if (m) m->deleter(m);
 		return fail(SK_E_OUT_OF_MEMORY, "ggml: no memory for the graph's values");
 	}
+	recut();
 	pl->allocated = true;
 	for (SlotView &sv : pl->slot_views) {   /* slot pools (attention_kv, take): each row's view at its slot this run */
 		const std::vector<int64_t> &ss = row_values(sv.slot_step);

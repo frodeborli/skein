@@ -490,3 +490,93 @@ t('round 68: the Generator option embedInGraph is deprecated (the lookup-table r
     check($n === 1 && $notes[0][0] === E_USER_DEPRECATED && str_contains($notes[0][1], 'embedInGraph is deprecated'), 'one deprecation notice: ' . json_encode($notes));
     check(count($notes) === 1, 'none without the option: ' . json_encode($notes));
 });
+
+t('round 100: rope_freq_factors() reads a configuration\'s rotary scaling: none and default give null, linear divides every frequency by its factor, llama3 its own divisors; another type (yarn) is refused (ignored, Gemma 3\'s linear 8 ran unscaled); the tiny Llama with linear 1 is the tiny Llama', function () {
+    check(Skein\models\rope_freq_factors(16, 1e4, null) === null && Skein\models\rope_freq_factors(16, 1e4, ['rope_type' => 'default', 'rope_theta' => 1e4]) === null, 'none');
+    check(flat(Skein\models\rope_freq_factors(16, 1e4, ['rope_type' => 'linear', 'factor' => 8.0])) === array_fill(0, 8, 8.0), 'linear');
+    check(Skein\models\rope_freq_factors(16, 1e4, ['type' => 'linear', 'factor' => 1.0]) === null, 'linear 1');
+    check(count(flat(Skein\models\rope_freq_factors(16, 5e5, ['rope_type' => 'llama3', 'factor' => 8.0, 'low_freq_factor' => 1.0, 'high_freq_factor' => 4.0, 'original_max_position_embeddings' => 8192]))) === 8, 'llama3');
+    try { Skein\models\rope_freq_factors(16, 1e4, ['rope_type' => 'yarn', 'factor' => 4.0]); check(false, 'yarn accepted'); } catch (RuntimeException $e) { check(str_contains($e->getMessage(), "'yarn' is not supported"), $e->getMessage()); }
+    $dir = __DIR__ . '/data/llama-tiny';
+    $exp = json_decode(file_get_contents("$dir/expected.json"), true);
+    $m = load($dir, project: P());
+    $scaled = function (float $f) use ($m, $exp) {
+        $c = $m->config; $c['rope_parameters'] = ['rope_type' => 'linear', 'factor' => $f, 'rope_theta' => 10000.0];
+        $g = new Skein\models\Generator(new Skein\models\Llama($m->weights, $c, project: P()), 16, ['backend' => 'reference']);
+        foreach ($exp['tokens'] as $i => $t) if ($i === count($exp['tokens']) - 1) $g->step($t, true); else $g->step($t);
+        return flat($g->logits());
+    };
+    close($scaled(1.0), $exp['last_logits'], 2e-4, 'linear 1');
+    $l4 = $scaled(4.0);
+    check(max(array_map(fn($a, $b) => abs($a - $b), $l4, $exp['last_logits'])) > 1e-3, 'linear 4 changes the logits');
+});
+
+t('round 100: Llama 3.1 8B (LLAMA31_DIR: the BF16 checkpoint; LLAMA31_GGUF: the same converted to a BF16 GGUF; SKEIN_LLAMA_GREEDY) at a context of about 16,000 tokens, where Llama 3\'s rotary scaling decides the low frequencies: teacher-forced along llama.cpp\'s greedy tokens (on the GPU), every token llama.cpp\'s or a near-tie of its, the logits within 1% of its top; without the scaling they leave it', function () {
+    $dir = getenv('LLAMA31_DIR') ?: ''; $gg = getenv('LLAMA31_GGUF') ?: ''; $lg = getenv('SKEIN_LLAMA_GREEDY') ?: '';
+    if (!is_dir($dir) || !is_file($gg) || !$lg || !isset(Skein\backends()['ggml'])) { echo "     (skipped: set LLAMA31_DIR, LLAMA31_GGUF and SKEIN_LLAMA_GREEDY, with the ggml plugin)\n"; return; }
+    ini_set('memory_limit', '-1');   // (the tokenizer of a 128k vocabulary and a 16,000-token prompt)
+    $text = '';   // real text: this repository's documentation, read until about 16,000 tokens
+    foreach (array_merge(glob(__DIR__ . '/../../../../docs/*/*.md'), glob(__DIR__ . '/../../../../*.md')) as $f) $text .= file_get_contents($f) . "\n";
+    $tok = Skein\tokenizers\load($dir);
+    $ids = array_slice($tok->encode(substr($text, 0, 120000), true), 0, 16000);
+    $n = 12;
+    $o = json_decode(shell_exec('NGL=99 UBATCH=512 ' . escapeshellarg($lg) . ' ' . escapeshellarg($gg) . " $n ids:" . implode(',', $ids) . ' 2>/dev/null'), true);
+    check(is_array($o) && count($o['prompt']) === 16000, 'llama.cpp ran the 16,000-token prompt');
+    $p = new Skein\Project();
+    $run = function (array $config) use ($dir, $ids, $o, $n, $p) {
+        $m = new Skein\models\Llama(new Skein\safetensors\Weights($dir), $config, DType::Float32, cacheDtype: DType::BFloat16, project: $p, numerics: 'auto', weightDtype: DType::BFloat16);
+        $gen = new Skein\models\Generator($m, count($ids) + $n + 8, ['backend' => 'ggml', 'device' => Skein\backends()['ggml'][0]]);
+        $gen->feed(array_slice($ids, 0, -1));
+        $seq = array_merge($ids, array_column($o['ids'], 0));
+        $r = [];
+        for ($k = 0; $k < $n; $k++) {
+            $gen->step($seq[count($ids) - 1 + $k], true);
+            $l = $gen->logits()->jsonSerialize()[0];
+            $r[] = [$l[$o['ids'][$k][0]] - $o['ids'][$k][2], array_search(max($l), $l)];
+        }
+        return $r;
+    };
+    $cfg = Skein\models\internal\config($dir);
+    check(($cfg['rope_scaling']['rope_type'] ?? '') === 'llama3', 'a Llama 3 rotary scaling in config.json');
+    $top = array_sum(array_map('abs', array_column($o['ids'], 2))) / $n;
+    $with = $run($cfg);
+    gc_collect_cycles();
+    $mean = array_sum(array_map('abs', array_column($with, 0))) / $n;
+    check($mean < 0.01 * $top, sprintf('the logits differ from llama.cpp\'s by %.3f on average (top logits %.1f)', $mean, $top));
+    foreach ($with as $k => [, $best]) check($best === $o['ids'][$k][0] || $o['ids'][$k][3] <= 2 * 2 ** (floor(log(abs($o['ids'][$k][2]), 2)) - 7), "step $k: $best, llama.cpp {$o['ids'][$k][0]} by {$o['ids'][$k][3]}");
+    unset($cfg['rope_scaling']);
+    $without = $run($cfg);
+    $mean0 = array_sum(array_map('abs', array_column($without, 0))) / $n;
+    check($mean0 > 3 * $mean, sprintf('without the scaling the logits differ by %.3f on average, with it by %.3f', $mean0, $mean));
+});
+
+t('round 100: Llama 3.2 1B (LLAMA_1B_DIR, BF16) with BFloat16 and Float32 caches, prefilled in chunks of 512 to 2,300 and 4,000 positions, on every ggml device: its logits as with Float16 caches (ggml-cuda converted those caches for flash attention into memory sized at the first chunk\'s length: NaN from about 2,300 positions; ggml-vulkan read a cut mask at its row length)', function () {
+    $dir = getenv('LLAMA_1B_DIR') ?: '';
+    if (!is_dir($dir) || !isset(Skein\backends()['ggml'])) { echo "     (skipped: set LLAMA_1B_DIR to a Llama 3.2 1B checkpoint, with the ggml plugin)\n"; return; }
+    ini_set('memory_limit', '-1');
+    $text = '';
+    foreach (array_merge(glob(__DIR__ . '/../../../../docs/*/*.md'), glob(__DIR__ . '/../../../../*.md')) as $f) $text .= file_get_contents($f) . "\n";
+    $ids = array_slice(Skein\tokenizers\load($dir)->encode(substr($text, 0, 40000), true), 0, 4000);
+    $cfg = Skein\models\internal\config($dir);
+    $p = new Skein\Project();
+    foreach (Skein\backends()['ggml'] as $dev) {
+        if (str_starts_with($dev, 'ggml-rpc') || str_starts_with($dev, 'ggml-cpu')) continue;   // (the CPU: minutes for 4,000 positions; it reads the strides)
+        $logits = [];
+        foreach (['Float16', 'BFloat16', 'Float32'] as $c) {
+            $m = new Skein\models\Llama(new Skein\safetensors\Weights($dir), $cfg, DType::Float32, cacheDtype: constant(DType::class . "::$c"), project: $p, numerics: 'auto', weightDtype: DType::BFloat16);
+            foreach ([2300, 4000] as $len) {
+                $g = new Skein\models\Generator($m, $len + 16, ['backend' => 'ggml', 'device' => $dev, 'prefillChunk' => 512]);
+                $g->feed(array_slice($ids, 0, $len - 1));
+                $g->step($ids[$len - 1], true);
+                $logits[$c][$len] = $g->logits()->jsonSerialize()[0];
+                unset($g); gc_collect_cycles();
+            }
+        }
+        foreach (['BFloat16', 'Float32'] as $c) foreach ([2300, 4000] as $len) {
+            $a = $logits[$c][$len]; $b = $logits['Float16'][$len];
+            check(!array_filter($a, 'is_nan'), "$dev, $c caches, $len positions: NaN logits");
+            $d = array_sum(array_map(fn($x, $y) => abs($x - $y), $a, $b)) / count($a);
+            check($d < 0.05 && array_search(max($a), $a) === array_search(max($b), $b), "$dev, $c caches, $len positions: the logits differ from the Float16 caches' by $d on average");
+        }
+    }
+});

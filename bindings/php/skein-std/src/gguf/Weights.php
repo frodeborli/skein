@@ -113,7 +113,9 @@ final class Weights extends \Skein\safetensors\Weights
             'rope_interleaved' => $a === 'llama',
             'rope_attn_factor' => (float)($m["$a.rope.scaling.attn_factor"] ?? 1.0),
             'original_max_position_embeddings' => (int)($m["$a.rope.scaling.original_context_length"] ?? ($m["$a.context_length"] ?? 4096)),
-        ] + ($a === 'gemma3' ? [   /* llama.cpp's Gemma 3: local layers at base 10,000, every sixth layer global; the norms hold w + 1 */
+        ] + (($m["$a.rope.scaling.type"] ?? 'none') !== 'none' ? [   // (round 100) the scaling as config.json's rope_scaling (rope_freq_factors(): linear; others refused, not ignored)
+            'rope_scaling' => ['rope_type' => $m["$a.rope.scaling.type"], 'factor' => (float)($m["$a.rope.scaling.factor"] ?? 1.0)],
+        ] : []) + ($a === 'gemma3' ? [   /* llama.cpp's Gemma 3: local layers at base 10,000, every sixth layer global; the norms hold w + 1 */
             'rope_local_base_freq' => 10000.0, 'sliding_window' => (int)($m["$a.attention.sliding_window"] ?? 512), 'sliding_window_pattern' => 6, 'norm_offset' => false,
             'query_pre_attn_scalar' => (int)($m["$a.attention.key_length"] ?? intdiv($hidden, $heads)),
         ] : []) + ($a === 'qwen3moe' || $a === 'qwen35moe' ? [

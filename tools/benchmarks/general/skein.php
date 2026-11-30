@@ -1,0 +1,72 @@
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
+/**
+ * Skein on any model, with its default options (the plain model classes and the Generator), on one ggml device (SKEIN_DEVICE, default ggml-cuda:0):
+ *   php skein.php batch <model> <prompts.json> <B list, e.g. 1,4,8> [new tokens, 128]   per B: B sequences of their own 128-token prompt, 128 new tokens each,
+ *        each a generate() in a fiber (B = 1: outside one), after a warm-up round: the aggregate tokens/s of the decode phase (from the moment every sequence has its first token)
+ *   php skein.php prefill <model> <prompts.json> <512 | 4096>   the prompt fed twice (reset between), then one token: the second run's prompt tok/s
+ *   php skein.php greedy <model> <prompts.json> [new tokens, 128]   the greedy tokens of each of the eight greedy prompts
+ * <model>: a GGUF file (Float32 activations, its own block formats) or a model directory, its dense weights held in the checkpoint's dtype (bfloat16:
+ * BFloat16; a 4-bit checkpoint: Float16, its scales' dtype). PLAN_OPTS='{"...": ...}' adds plan options (the specialised kernels switched off).
+ * prompts.json: prompts.py's (the model's own tokenizer's ids).
+ */
+require (getenv('SKEIN_STD') ?: __DIR__ . '/../../../bindings/php/skein-std') . '/vendor/autoload.php';
+use Buffers\DType;
+[, $mode, $file, $pf] = $argv;
+$P = json_decode(file_get_contents($pf), true, 8, JSON_THROW_ON_ERROR);
+$device = getenv('SKEIN_DEVICE') ?: 'ggml-cuda:0';
+$opts = ['backend' => 'ggml', 'device' => $device];
+if ($po = getenv('PLAN_OPTS')) $opts = json_decode($po, true, 4, JSON_THROW_ON_ERROR) + $opts;
+$dtype = DType::Float32;
+if (is_dir($file)) {
+    $c = json_decode(file_get_contents("$file/config.json"), true, 64, JSON_THROW_ON_ERROR);
+    $dtype = isset($c['quantization_config']) ? DType::Float16 : (($c['torch_dtype'] ?? $c['dtype'] ?? '') === 'bfloat16' ? DType::BFloat16 : DType::Float16);
+}
+$t0 = microtime(true);
+if ($mode === 'batch') {
+    $bs = array_map('intval', explode(',', $argv[4])); $new = (int)($argv[5] ?? 128);
+    $model = Skein\models\load($file, $dtype, slots: max($bs), settings: ['maxBatch' => max(8, max($bs))]);
+    $gen = new Skein\models\Generator($model, 128 + $new + 8, $opts);
+    Skein\setup_async(fn($s) => Fiber::suspend($s));
+    $round = function (int $b, int $n) use ($gen, $P) {
+        $times = $fib = $streams = [];
+        if ($b === 1) { foreach ($gen->generate($P['decode'][0], $n) as $_) $times[0][] = microtime(true); return $times; }
+        for ($k = 0; $k < $b; $k++) {
+            $p = $P['decode'][$k];
+            $fib[$k] = new Fiber(function () use ($gen, $p, $n, $k, &$times) { foreach ($gen->generate($p, $n) as $_) $times[$k][] = microtime(true); });
+            $streams[$k] = $fib[$k]->start();
+        }
+        while ($fib) {
+            $r = $streams; $w = $e = null;
+            if (!stream_select($r, $w, $e, 600)) throw new RuntimeException('timeout');
+            foreach ($r as $k => $_) { $s = $fib[$k]->resume(); if ($fib[$k]->isTerminated()) unset($fib[$k], $streams[$k]); else $streams[$k] = $s; }
+        }
+        return $times;
+    };
+    foreach ($bs as $b) {
+        $round($b, 4);   // warm-up: the compositions of $b calls compile
+        $times = $round($b, $new);
+        $start = max(array_map(fn($t) => $t[0], $times)); $end = max(array_map(fn($t) => end($t), $times));
+        $dec = 0;
+        foreach ($times as $t) foreach ($t as $x) if ($x > $start) $dec++;
+        echo json_encode(['contender' => 'skein', 'B' => $b, 'decode_tok_s' => round($dec / ($end - $start), 1), 'per_sequence_tok_s' => round($dec / $b / ($end - $start), 1)]), "\n";
+    }
+} elseif ($mode === 'prefill') {
+    $n = (int)$argv[4]; $p = $P["p$n"];
+    $model = Skein\models\load($file, $dtype);
+    $gen = new Skein\models\Generator($model, $n + 16, $opts);
+    $runs = [];
+    for ($r = 0; $r < max(2, (int)getenv('PREFILL_RUNS')); $r++) {   // (PREFILL_RUNS=n: n runs, for a profile's difference of two counts)
+        $gen->reset();
+        $s = microtime(true); $gen->feed($p); $gen->step($p[0]); $runs[] = microtime(true) - $s;
+    }
+    echo json_encode(['contender' => 'skein', 'prefill' => $n, 'prompt_tok_s' => round($n / $runs[1], 1), 'ttft_s' => round($runs[1], 4), 'first_run_s' => round($runs[0], 3)]), "\n";
+} elseif ($mode === 'greedy') {
+    $new = (int)($argv[4] ?? 128);
+    $model = Skein\models\load($file, $dtype);
+    $gen = new Skein\models\Generator($model, max(array_map('count', $P['greedy'])) + $new + 8, $opts);
+    foreach ($P['greedy'] as $k => $p) {
+        $gen->reset(); $out = [];
+        foreach ($gen->generate($p, $new) as $id) $out[] = $id;
+        echo json_encode(['prompt' => $k, 'tokens' => $out]), "\n";
+    }
+} else { fwrite(STDERR, "usage: php skein.php batch|prefill|greedy <model> <prompts.json> ...\n"); exit(2); }

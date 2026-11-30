@@ -20,7 +20,8 @@ int main(int argc, char **argv)
 	else nt = llama_tokenize(v, argv[3], (int)strlen(argv[3]), toks, cap, false, true);
 	if (nt < 1) return 1;
 	struct llama_context_params cp = llama_context_default_params();
-	cp.n_ctx = nt + n < 512 ? 512 : nt + n; cp.n_batch = cp.n_ubatch = nt < 512 ? 512 : nt; cp.no_perf = true;   /* the context the prompt and the tokens need, the prompt one batch */
+	cp.n_ctx = nt + n < 512 ? 512 : nt + n; cp.n_batch = cp.n_ubatch = nt < 512 ? 512 : nt; cp.no_perf = true;
+	if (getenv("UBATCH") && atoi(getenv("UBATCH")) > 0 && (uint32_t)atoi(getenv("UBATCH")) < cp.n_ubatch) cp.n_ubatch = (uint32_t)atoi(getenv("UBATCH"));   /* UBATCH=512: a long prompt in parts of that many (one batch: its compute buffer on a GPU) */   /* the context the prompt and the tokens need, the prompt one batch */
 	struct llama_context *c = llama_init_from_model(m, cp);
 	if (!c) return 1;
 	printf("{\"prompt\":[");

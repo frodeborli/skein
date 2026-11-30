@@ -126,8 +126,8 @@ class Llama extends CausalLM
         $scaling = [];
         if ($this->weights->has($this->prefix . 'rope_freqs.weight')) {   // Llama 3's scaled rotary frequencies (GGUF rope_freqs: a divisor per frequency, as llama.cpp applies it)
             $scaling['freq_factors'] = $this->weights->converted($this->prefix . 'rope_freqs.weight', DType::Float32);
-        } elseif (($rs = $c['rope_scaling'] ?? $c['rope_parameters'] ?? null) && ($rs['rope_type'] ?? $rs['type'] ?? '') === 'llama3') {   // the same from config.json
-            $scaling['freq_factors'] = llama3_freq_factors($this->headDim(), $theta, $rs);
+        } elseif (!$this->weights->has($this->prefix . 'rope_factors_short.weight') && ($ff = rope_freq_factors($this->headDim(), $theta, $c['rope_scaling'] ?? $c['rope_parameters'] ?? null))) {   // the same from config.json (llama3), or linear scaling
+            $scaling['freq_factors'] = $ff;
         }
         $long = $maxLen > (int)($c['original_max_position_embeddings'] ?? PHP_INT_MAX);   // Phi-3's LongRoPE: the short factors up to the original context, the long ones beyond
         if ($this->weights->has($this->prefix . ($long ? 'rope_factors_long.weight' : 'rope_factors_short.weight'))) {

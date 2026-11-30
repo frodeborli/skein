@@ -76,17 +76,19 @@ class Gemma3 extends CausalLM
         $positions = $slots ? new Reshape(new Reshape($position, [$b, 1]) + new Arange(0, $t), [$b, 1, $t])   // per row, [B, 1, T]
             : new Reshape($position, [1]) + new Arange(0, $t);   // [T]
         $thetas = ['global' => (float)$this->cfg('rope_theta', 1e6), 'local' => (float)$this->cfg('rope_local_base_freq', 10000.0)];
+        $globalFactors = rope_freq_factors($d, $thetas['global'], $this->cfg('rope_scaling'));
         $out = [];
         for ($l = 0; $l < (int)$this->cfg('num_hidden_layers'); $l++) {
             $p = "layers.$l.";
             $global = ($l + 1) % $pattern === 0;
             $theta = $thetas[$global ? 'global' : 'local'];
+            $scaling = $global && $globalFactors ? ['freq_factors' => $globalFactors] : [];   // (round 100) the global layers' rope_scaling (Gemma 3 4B and up: linear 8); the local ones none
             $n = $this->label($norm($x, $p . 'input_layernorm.weight'), $l, 'attn_norm');
             $q = new RmsNorm(new Reshape($this->linear($n, $p . 'self_attn.q_proj'), [$b, $t, $h, $d]), $this->w($p . 'self_attn.q_norm.weight'), $eps, $off);
             $k = new RmsNorm(new Reshape($this->linear($n, $p . 'self_attn.k_proj'), [$b, $t, $hk, $d]), $this->w($p . 'self_attn.k_norm.weight'), $eps, $off);
             $v = $this->linear($n, $p . 'self_attn.v_proj');
-            $q = new Reshape(new Permute(new Rope(new Permute($q, [0, 2, 1, 3]), $positions, $theta), [0, 2, 1, 3]), [$b, $t, $h * $d]);
-            $k = new Reshape(new Permute(new Rope(new Permute($k, [0, 2, 1, 3]), $positions, $theta), [0, 2, 1, 3]), [$b, $t, $hk * $d]);
+            $q = new Reshape(new Permute(new Rope(new Permute($q, [0, 2, 1, 3]), $positions, $theta, 0, false, $scaling), [0, 2, 1, 3]), [$b, $t, $h * $d]);
+            $k = new Reshape(new Permute(new Rope(new Permute($k, [0, 2, 1, 3]), $positions, $theta, 0, false, $scaling), [0, 2, 1, 3]), [$b, $t, $hk * $d]);
             $a = new AttentionKv($q, $this->toCache($k), $this->toCache($v), $state["k.$l"], $state["v.$l"], $position, $h, $hk,
                 (float)$this->cfg('query_pre_attn_scalar', $d) ** -0.5, $global ? 0 : $window, $this->cacheLayout, $slotsIn);
             [$out["out.k.$l"], $out["out.v.$l"]] = [$a->kCache, $a->vCache];

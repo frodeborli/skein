@@ -35,6 +35,43 @@ t("gguf: Gemma 3's local layers attend over their sliding window: beyond 512 pos
     check($mean0 > 5 * $mean, sprintf('without the window the logits differ by %.3f on average, with it by %.3f', $mean0, $mean));
 });
 
+t("round 100: Gemma 3 12B's global layers scale their rotary positions linearly (the file's rope.scaling linear 8; ignored, the greedy tokens left llama.cpp's where its two best logits were 0.3 to 0.8 apart): teacher-forced along llama.cpp's greedy tokens (CPU, SKEIN_LLAMA_GREEDY) the logits follow its; without the scaling they differ more", function () {
+    $f = (getenv('SKEIN_GGUF_MODELS') ?: '') . '/gemma-3-12b-it-Q4_K_M.gguf';
+    if (!is_file($f) || !getenv('SKEIN_LLAMA_GREEDY')) { echo "     (skipped: set SKEIN_GGUF_MODELS to a directory with gemma-3-12b-it-Q4_K_M.gguf (ggml-org/gemma-3-12b-it-GGUF), and SKEIN_LLAMA_GREEDY)\n"; return; }
+    $n = 24;
+    $o = json_decode(shell_exec('CUDA_VISIBLE_DEVICES= ' . escapeshellarg(getenv('SKEIN_LLAMA_GREEDY')) . " " . escapeshellarg($f) . " $n " . escapeshellarg("<bos>The history of the Hanseatic League begins in the twelfth century, when merchants from Lübeck") . ' 2>/dev/null'), true);
+    $np = count($o['prompt']);
+    $opts = ['backend' => 'reference'];
+    foreach (Skein\backends()['ggml'] ?? [] as $d) { $opts = ['backend' => 'ggml', 'device' => $d]; break; }
+    $pp = new Skein\Project();   // (prefer 'speed': llama.cpp's numerics, the weights as blocks; under the tests' 'accuracy' the 12B's weights are dense Float32, 45 GB)
+    $model = Skein\models\load($f, Buffers\DType::Float32, project: $pp);
+    check(($model->config['rope_scaling'] ?? null) == ['rope_type' => 'linear', 'factor' => 8.0], 'rope_scaling ' . json_encode($model->config['rope_scaling'] ?? null));
+    $run = function (Skein\models\CausalLM $model) use ($o, $np, $n, $opts) {
+        $gen = new Skein\models\Generator($model, $np + $n + 8, $opts);
+        $gen->feed(array_slice($o['prompt'], 0, -1));
+        $seq = array_merge($o['prompt'], array_column($o['ids'], 0));
+        $r = [];
+        for ($k = 0; $k < $n; $k++) {
+            $gen->step($seq[$np - 1 + $k], true);
+            $l = $gen->logits()->jsonSerialize()[0];
+            $r[] = [$l[$o['ids'][$k][0]] - $o['ids'][$k][2], array_search(max($l), $l)];
+        }
+        return $r;
+    };
+    $top = array_sum(array_map('abs', array_column($o['ids'], 2))) / $n;
+    $with = $run($model);
+    gc_collect_cycles();
+    $mean = array_sum(array_map('abs', array_column($with, 0))) / $n;
+    check($mean < 0.01 * $top, sprintf('the logits differ from llama.cpp\'s by %.3f on average (top logits %.1f)', $mean, $top));
+    foreach ($with as $k => [, $best]) check($best === $o['ids'][$k][0] || $o['ids'][$k][3] < 0.01 * abs($o['ids'][$k][2]), "step $k: $best, llama.cpp {$o['ids'][$k][0]} by {$o['ids'][$k][3]}");
+    $cfg = $model->config; unset($cfg['rope_scaling']);
+    $m0 = new Skein\models\Gemma3($model->weights, $cfg, Buffers\DType::Float32, cacheDtype: $model->cacheDtype, project: $pp, numerics: 'auto');
+    $m0->cacheLayout = $model->cacheLayout;
+    $without = $run($m0);
+    $mean0 = array_sum(array_map('abs', array_column($without, 0))) / $n;
+    check($mean0 > 2 * $mean, sprintf('without the scaling the logits differ by %.3f on average, with it by %.3f', $mean0, $mean));
+});
+
 t("gguf: Qwen3.6-35B-A3B (architecture qwen35moe: Qwen3.5's layers, routed experts and a shared expert for the MLP) gives llama.cpp's greedy tokens (CPU, SKEIN_LLAMA_GREEDY), teacher-forced over 16 tokens; the file's multi-token-prediction block is not counted as a layer", function () {
     $f = (getenv('SKEIN_GGUF_MODELS') ?: '') . '/Qwen_Qwen3.6-35B-A3B-Q4_K_M.gguf';
     if (!is_file($f) || !getenv('SKEIN_LLAMA_GREEDY')) { echo "     (skipped: set SKEIN_GGUF_MODELS to a directory with Qwen_Qwen3.6-35B-A3B-Q4_K_M.gguf, and SKEIN_LLAMA_GREEDY)\n"; return; }

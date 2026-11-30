@@ -64,6 +64,24 @@ function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'au
 }
 
 /**
+ * The rotary frequency divisors of a configuration's rope_scaling (rope_parameters), Rope's freq_factors (Float32 [dim / 2]), or null for none:
+ * "llama3" (llama3_freq_factors()) and "linear" (every frequency divided by the factor: the positions divided by it, as transformers' linear
+ * scaling and llama.cpp's freq_scale). Another type (yarn, dynamic, ...) is a RuntimeException: ignored, it gave other attention than the
+ * model's (round 100: Gemma 3's global layers, linear 8, ran unscaled).
+ */
+function rope_freq_factors(int $dim, float $theta, ?array $rs): ?\Buffers\Tensor
+{
+    $type = $rs === null ? 'default' : ($rs['rope_type'] ?? $rs['type'] ?? 'default');
+    $factor = (float)($rs['factor'] ?? 1.0);
+    return match ($type) {
+        'default' => null,
+        'llama3' => llama3_freq_factors($dim, $theta, $rs),
+        'linear' => $factor == 1.0 ? null : \Buffers\Buffer::fromString(pack('g*', ...array_fill(0, intdiv($dim, 2), $factor)))->view(\Buffers\DType::Float32, [intdiv($dim, 2)]),
+        default => throw new \RuntimeException("The rotary scaling '$type' is not supported (default, linear and llama3 are)"),
+    };
+}
+
+/**
  * Llama 3's rotary frequency scaling (transformers' _compute_llama3_parameters) as divisors of the frequencies (a Float32 [dim / 2] Tensor, rope()'s
  * freq_factors, what GGUF files carry as rope_freqs): long wavelengths divided by factor, short ones kept, a smooth blend between.
  */

@@ -312,7 +312,12 @@ abstract class CausalLM
     /** the activation x of a product with the weight $name as the model's numerics have it (see the constructor) */
     protected function act(Tensor|Expression $x, string $name): Tensor|Expression
     {
-        if ($this->numerics === 'exact' || !in_array($this->weights->quantFormat($this->real($name)), ['q8_0', 'q4_k', 'q5_k', 'q6_k'], true) || !is_object($x)) return $x;
+        if ($this->numerics === 'exact' || !is_object($x)) return $x;
+        $n = $this->real($name);
+        // (round 100) a quantised layout that libskein converted to blocks (AutoAWQ, GPTQ: Q4_0, Q4_1, Q8_0; a block leaf has no Buffers dtype): the integer
+        // products of its blocks as a GGUF file's (without, the weight was made dense when the plan was: 2 bytes a weight, not 0.6)
+        $blocks = $this->weights->layout($n) !== null && $this->weights->quantized($n)->dtype === null;
+        if (!$blocks && !in_array($this->weights->quantFormat($n), ['q8_0', 'q4_k', 'q5_k', 'q6_k'], true)) return $x;
         return $this->q8($x);
     }
 
@@ -503,6 +508,10 @@ abstract class CausalLM
     /** the weight $fullName as held ($weightDtype), widened to the compute dtype */
     protected function held(string $fullName): Tensor|Expression
     {
+        // (round 100) a block-quantised weight (a GGUF block format, or a quantised layout libskein converts: AutoAWQ, GPTQ) read in the compute dtype
+        // at once: rounded to a narrow $weightDtype and widened again it was no longer the block weight a backend's products read (ggml: "a
+        // block-quantised weight that is not in host memory" for every AWQ checkpoint)
+        if ($this->weights->quantFormat($fullName) !== null || $this->weights->layout($fullName) !== null) return $this->weights->converted($fullName, $this->dtype);
         return $this->widen($this->weights->converted($fullName, $this->weightDtype));
     }
 

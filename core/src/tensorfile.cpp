@@ -18,6 +18,7 @@
 #include <cerrno>
 #include <cinttypes>
 #include <cmath>
+#include <thread>
 #include <dirent.h>
 #include <functional>
 #include <mutex>
@@ -754,13 +755,19 @@ Ref emit_int(Ld &ld, IntW &w, bool convert, std::string &target, bool &exact)
 		size_t bb = desc(dt).block_bytes;
 		std::vector<uint8_t> out((size_t)(w.R * nb * bb));
 		exact = true;
-		for (int64_t r = 0; r < w.R; r++) {
+		/* (round 100) the rows in parallel: an 8B AutoAWQ checkpoint took 6 minutes of one core here (two calls of code() a weight, reading a
+		 * column-major qweight); each row's blocks are its own */
+		unsigned nt = std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
+		if (w.R * w.C < (1 << 22)) nt = 1;
+		std::vector<char> rough(nt, 0);
+		auto rows = [&](unsigned t, int64_t r0, int64_t r1) {
+		for (int64_t r = r0; r < r1; r++) {
 			for (int64_t b = 0; b < nb; b++) {
 				uint8_t *o = out.data() + (r * nb + b) * bb;
 				int64_t g = w.gi[b * 32];
 				double s = w.scale[r * w.G + g];
 				uint16_t d = f16(s);
-				if (from_f16(d) != s) exact = false;
+				if (from_f16(d) != s) rough[t] = 1;
 				o[0] = (uint8_t)d; o[1] = (uint8_t)(d >> 8);
 				if (dt == SK_Q8_0) {
 					for (int k = 0; k < 32; k++) o[2 + k] = (uint8_t)(int8_t)((int)w.code(r, b * 32 + k) - 128);
@@ -770,13 +777,20 @@ Ref emit_int(Ld &ld, IntW &w, bool convert, std::string &target, bool &exact)
 				if (dt == SK_Q4_1) {   /* value q * d + m: m = bias, or -zero * scale */
 					double mv = w.bias.empty() ? -Z(r, g) * s : w.bias[r * w.G + g];
 					uint16_t m = f16(mv);
-					if (from_f16(m) != mv) exact = false;
+					if (from_f16(m) != mv) rough[t] = 1;
 					o[2] = (uint8_t)m; o[3] = (uint8_t)(m >> 8);
 					base = 4;
 				}
 				for (int k = 0; k < 16; k++) o[base + k] = (uint8_t)((w.code(r, b * 32 + k) & 15) | (w.code(r, b * 32 + k + 16) & 15) << 4);
 			}
 		}
+		};
+		std::vector<std::thread> th;
+		int64_t per = (w.R + nt - 1) / nt;
+		for (unsigned t = 1; t < nt && t * per < w.R; t++) th.emplace_back(rows, t, t * per, std::min(w.R, (t + 1) * per));
+		rows(0, 0, std::min(w.R, per));
+		for (auto &x : th) x.join();
+		for (char c : rough) if (c) exact = false;
 		target = sk_dtype_name((sk_dtype)dt);
 		return ld.owned(dt, { w.R, w.C }, std::move(out));
 	}

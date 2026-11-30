@@ -4,6 +4,7 @@ use Skein\{Graph, Input};
 use Skein\models\Quantized;
 use Skein\safetensors\Weights;
 use function Skein\safetensors\save;
+use function Skein\models\load;
 
 /** a compressed-tensors pack-quantized layer of random 4-bit weights: [dense float matrix W[N][K], file path] */
 function make_pack_quantized(string $dir, string $name, int $n, int $k, int $group, bool $zeroPoints, int $seed = 1): array
@@ -82,5 +83,68 @@ t('round 95: a recipe\'s record w holds a compressed-tensors weight as base.weig
     $got = flat((new Skein\Project(prefer: 'accuracy', backend: 'reference'))->compute(new Graph(['y' => $o['y']]), ['x' => F($xv, [1, 128])])[0]);
     $want = []; for ($row = 0; $row < 16; $row++) { $s = 0.0; for ($c = 0; $c < 128; $c++) $s += $wd[$row][$c] * $xv[$c]; $want[] = $s; }
     close($got, $want, 1e-4, 'linear4 of the record');
+    array_map('unlink', glob("$dir/*")); rmdir($dir);
+});
+
+/** llama-tiny with its linear layers quantised to AutoAWQ's GEMM layout (4 bits, groups of 32, zero points; qweight [K, N/8] with AutoAWQ's nibble order) in $dir */
+function make_awq_llama(string $dir): void
+{
+    $src = __DIR__ . '/data/llama-tiny';
+    $w = new Weights($src);
+    $order = [0, 4, 1, 5, 2, 6, 3, 7];   // element k of 8 in nibble order[k]
+    $out = [];
+    foreach ($w->names() as $name) {
+        $t = $w->get($name);
+        if (!preg_match('/\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)\.weight$/', $name)) { $out[$name] = $t; continue; }
+        [$n, $k] = $t->shape;
+        $v = array_values(unpack('g*', (new Skein\Contiguous($t))->compute()->buffer->toString()));
+        $G = intdiv($k, 32);
+        $q = $z = $s = [];
+        for ($o = 0; $o < $n; $o++) for ($g = 0; $g < $G; $g++) {
+            $blk = array_slice($v, $o * $k + $g * 32, 32);
+            $lo = min(0.0, min($blk)); $hi = max(0.0, max($blk));
+            $sc = ($hi - $lo) / 15 ?: 1e-3;
+            $zp = (int)max(0, min(15, round(-$lo / $sc)));
+            $s[$g][$o] = $sc; $z[$g][$o] = $zp;
+            foreach ($blk as $j => $x) $q[$g * 32 + $j][$o] = (int)max(0, min(15, round($x / $sc) + $zp));
+        }
+        $pack = function (array $rows) use ($n, $order) {   // [rows][n] nibbles -> Int32 words [rows, n / 8]
+            $words = [];
+            foreach ($rows as $r) for ($c = 0; $c < $n; $c += 8) { $x = 0; for ($e = 0; $e < 8; $e++) $x |= $r[$c + $e] << (4 * $order[$e]); $words[] = $x > 0x7fffffff ? $x - 0x100000000 : $x; }
+            return $words;
+        };
+        $base = substr($name, 0, -strlen('.weight'));
+        $out["$base.qweight"] = Buffer::fromString(pack('l*', ...$pack($q)))->view(DType::Int32, [$k, intdiv($n, 8)]);
+        $out["$base.qzeros"] = Buffer::fromString(pack('l*', ...$pack($z)))->view(DType::Int32, [$G, intdiv($n, 8)]);
+        $out["$base.scales"] = (new Skein\Cast(Buffer::fromString(pack('g*', ...array_merge(...$s)))->view(DType::Float32, [$G, $n]), DType::Float16))->compute();
+    }
+    @mkdir($dir);
+    save($out, "$dir/model.safetensors");
+    $cfg = json_decode(file_get_contents("$src/config.json"), true);
+    $cfg['quantization_config'] = ['quant_method' => 'awq', 'bits' => 4, 'group_size' => 32, 'zero_point' => true, 'version' => 'gemm'];
+    file_put_contents("$dir/config.json", json_encode($cfg));
+}
+
+t('round 100: an AutoAWQ checkpoint held in Float16 runs on every ggml device, under prefer \'accuracy\' and \'speed\' (its weights were rounded to Float16 and widened again: no longer the block weight the products read, "a block-quantised weight that is not in host memory" for every AWQ checkpoint; under \'speed\' its products are the integer products of its blocks with a Q8_1 activation): logits as the reference backend\'s, the same greedy tokens', function () {
+    if (!isset(Skein\backends()['ggml'])) { echo "     (skipped: no ggml backend)\n"; return; }
+    $dir = sys_get_temp_dir() . '/awq' . getmypid();
+    make_awq_llama($dir);
+    $toks = [5, 17, 3, 42, 8, 99, 1, 23];
+    $run = function (string $backend, ?string $device, Skein\Project $p) use ($dir, $toks) {
+        $m = load($dir, DType::Float16, project: $p);
+        $g = new Skein\models\Generator($m, 16, ['backend' => $backend] + ($device ? ['device' => $device] : []));
+        $greedy = [];
+        foreach ($toks as $i => $t) { if ($i === count($toks) - 1) $g->step($t, true); else $greedy[] = $g->step($t); }
+        return [flat($g->logits()), $greedy];
+    };
+    [$want, $wg] = $run('reference', null, P());
+    foreach (Skein\backends()['ggml'] as $d) {
+        if (str_starts_with($d, 'ggml-rpc')) continue;
+        foreach (['accuracy' => 2e-3, 'speed' => 3e-2] as $prefer => $tol) {
+            [$got, $gg] = $run('ggml', $d, new Skein\Project(prefer: $prefer));
+            close($got, $want, $tol, "$d, prefer $prefer: last logits");
+            check($gg === $wg, "$d, prefer $prefer: greedy " . json_encode($gg) . ' want ' . json_encode($wg));
+        }
+    }
     array_map('unlink', glob("$dir/*")); rmdir($dir);
 });
