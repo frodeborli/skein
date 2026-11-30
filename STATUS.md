@@ -713,7 +713,8 @@ Round 98 (2026-11-29), the 27B past vLLM at one sequence, with and without MTP; 
   | Skein | Q4_K_M | 37.7 | | | | |
   | llama.cpp (batched-bench) | Q4_K_M | 37.4 | 120.4 | 205.2 | 321.3 | |
   | ExLlamaV3 1.3.0, Frode's production flags, no MTP | EXL3 3.5 bpw | 46.6 | | | | |
-  | ExLlamaV3, MTP 6 drafts | EXL3 3.5 bpw | 88.2 | 120.3 | 126.5 | 147.5 | |
+  | ExLlamaV3, MTP 6 drafts | EXL3 3.5 bpw | 88.2 | 120.3 | 126.5 | 147.5 | does not fit (out of memory) |
+  | Skein, MTP k = 3 | AWQ 4-bit | 90.1 (acceptance 0.63) | | | | |
 
   The ExLlamaV3 rows are a smaller model (3.5 bits a weight against 4): a speed bar, not equal quality; its round gave 121 of 128
   tokens a sequence with MTP (counted as it reports them). With MTP, development runs of this round on the gate prompt (256 tokens):
