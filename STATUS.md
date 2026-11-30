@@ -881,7 +881,9 @@ What changed for the beta:
   CPU's defaults (0.4 TFLOP/s, 40 GB/s): a default device's fallback placement put 8.6 GFLOP of products on it instead of on ggml-metal, and
   grad_fd.phpt's Float64 graphs on ggml-cuda took over a minute (5 s now).
   Placement: a conv2d a backend claims has its columns (im2col) in the estimate at every precision, not only above 'medium': once conv2d was
-  a named operation, the memory gate's UNet on ggml-cpu held 3.4 times its estimate (PlacementMemoryTest: two convolutions on the CPU).
+  a named operation, the memory gate's UNet on ggml-cpu held 3.4 times its estimate (PlacementMemoryTest: two convolutions on the CPU). Not
+  on the reference backend, nor where ggml-cuda's implicit kernel runs it (a rule of the plugin repeated in placement.cpp; open: a per-step
+  workspace in the plugin API).
 
 Known at the beta:
 - The placement's stage estimate can jump by orders of magnitude with where the cuts fall (round 96; above).
