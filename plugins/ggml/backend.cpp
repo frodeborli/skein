@@ -2282,7 +2282,9 @@ bool Tr::moe_router(uint32_t i)
 	if (dv < 0 || p->steps[vs].dtype != SK_FLOAT32 || p->steps[dv].dtype != SK_FLOAT32) return false;
 	int64_t nev[4], nes[4], ned[4], nei[4];
 	if (!ne_of(p->steps[vs], nev) || !ne_of(p->steps[sum], nes) || !ne_of(p->steps[dv], ned) || !ne_of(p->steps[is], nei)) return false;
-	probs = ggml_reshape_2d(g, probs, E, T);                                       /* (rows of any rank: [E, T, B] in the batch form) */
+	/* (rows of any rank: [E, T, B] in the batch form. Round 98: no node between a softmax of [E, T] and what reads it: ggml-cuda's fusion of the
+	 * router (TOPK_MOE) wants soft_max, reshape, argsort, view, get_rows in a row; with the reshape it ran as ten kernels) */
+	if (probs->ne[2] != 1 || probs->ne[3] != 1) probs = ggml_reshape_2d(g, probs, E, T);
 	ggml_tensor *probs3 = ggml_reshape_3d(g, probs, 1, E, T);
 	ggml_tensor *sel = ggml_argsort_top_k(g, probs, (int)k);                    /* [k, T] I32 (a view of the sort for T > 1) */
 	ggml_tensor *w = ggml_reshape_2d(g, get_rows(g, probs3, sel), k, T);   /* [k, T] */
