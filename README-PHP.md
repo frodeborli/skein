@@ -784,6 +784,12 @@ $img = $sd->generate('a red apple on a wooden table', steps: 25, guidance: 7.5, 
 Skein\models\StableDiffusion::savePng($img, 'apple.png');
 ```
 
+`dtype: DType::Float16` holds the weights of rank 2 and more in Float16 (a diffusers `fp16` variant is read as it is; Float32 files are
+converted once): half the memory, and on ggml-cuda the convolutions and products multiply in Float16 with Float32 sums: 7 to 9 times
+closer to diffusers' Float32 output than the default precision's BFloat16 rounding of Float32 weights (SD 1.5, 512 x 512). `noiseGraph($h, $w)` is the UNet's noise prediction
+alone (for another sampler) and `vaeGraph($h, $w)` the decoder alone. `noiseGraph()` also builds Stable Diffusion XL's UNet (inputs
+`text_embeds` and `time_ids` beside `hidden`); SDXL's two text encoders and its sampler are not here yet, so `generate()` is SD 1.x only.
+
 `graphs()` gives the graphs to keep compiled between images. `schedule($steps)` gives DDIM's timesteps and alphas. The noise comes from
 `seed` (Mt19937, not torch's numbers), or `latents:` takes the starting latents.
 

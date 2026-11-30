@@ -1047,6 +1047,43 @@ ZEND_FUNCTION(Skein_rms_norm)
 	named(return_value, PS_OP_RmsNorm, zs, 2, at, 3, 1);
 }
 
+/* an int, or [int, int] (height, width), as conv2d's stride, padding and dilation */
+static bool hw_pair(zval *z, uint32_t arg, zend_long *h, zend_long *w)
+{
+	if (Z_TYPE_P(z) == IS_LONG) { *h = *w = Z_LVAL_P(z); return true; }
+	if (Z_TYPE_P(z) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL_P(z)) == 2) {
+		zval *a = zend_hash_index_find(Z_ARRVAL_P(z), 0), *b = zend_hash_index_find(Z_ARRVAL_P(z), 1);
+		if (a && b && Z_TYPE_P(a) == IS_LONG && Z_TYPE_P(b) == IS_LONG) { *h = Z_LVAL_P(a); *w = Z_LVAL_P(b); return true; }
+	}
+	zend_argument_type_error(arg, "must be of type int or a list of two ints ([height, width])");
+	return false;
+}
+
+ZEND_FUNCTION(Skein_conv2d)
+{
+	zval *x, *w, *b = NULL, *stride = NULL, *padding = NULL, *dilation = NULL;
+	zend_long groups = 1, sh = 1, sw = 1, ph = 0, pw = 0, dh = 1, dw = 1;
+
+	ZEND_PARSE_PARAMETERS_START(2, 7) Z_PARAM_ZVAL(x) Z_PARAM_ZVAL(w) Z_PARAM_OPTIONAL Z_PARAM_ZVAL_OR_NULL(b) Z_PARAM_ZVAL(stride) Z_PARAM_ZVAL(padding) Z_PARAM_ZVAL(dilation) Z_PARAM_LONG(groups) ZEND_PARSE_PARAMETERS_END();
+	if ((stride && !hw_pair(stride, 4, &sh, &sw)) || (padding && !hw_pair(padding, 5, &ph, &pw)) || (dilation && !hw_pair(dilation, 6, &dh, &dw))) RETURN_THROWS();
+	zval *zs[3] = { x, w, b };
+	sk_attr at[7] = { a_int("stride_h", sh), a_int("stride_w", sw), a_int("pad_h", ph), a_int("pad_w", pw), a_int("dilation_h", dh), a_int("dilation_w", dw), a_int("groups", groups) };
+	named(return_value, PS_OP_Conv2d, zs, 3, at, 7, 1);
+}
+
+ZEND_FUNCTION(Skein_group_norm)
+{
+	zval *x, *w = NULL, *b = NULL;
+	zend_long groups;
+	double eps = 1e-5;
+
+	ZEND_PARSE_PARAMETERS_START(2, 5) Z_PARAM_ZVAL(x) Z_PARAM_LONG(groups) Z_PARAM_OPTIONAL Z_PARAM_ZVAL_OR_NULL(w) Z_PARAM_ZVAL_OR_NULL(b) Z_PARAM_DOUBLE(eps) ZEND_PARSE_PARAMETERS_END();
+	if ((!w || Z_TYPE_P(w) == IS_NULL) && b && Z_TYPE_P(b) != IS_NULL) { zend_argument_value_error(4, "needs a weight (pass ones for none)"); RETURN_THROWS(); }
+	zval *zs[3] = { x, w, b };
+	sk_attr at[2] = { a_int("groups", groups), a_float("eps", eps) };
+	named(return_value, PS_OP_GroupNorm, zs, 3, at, 2, 1);
+}
+
 ZEND_FUNCTION(Skein_layer_norm)
 {
 	zval *x, *w = NULL, *b = NULL;

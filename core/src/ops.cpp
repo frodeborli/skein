@@ -62,6 +62,9 @@ const NOp &nop(int op)
 		{ "clamp", 1, 1, 1, { { "min", SK_ATTR_FLOAT, -INFINITY, false }, { "max", SK_ATTR_FLOAT, INFINITY, false } } },
 		{ "callback", 0, 1u << 20, 0, { { "nout", SK_ATTR_INT, 0, true } } },   /* (made by sk_callback) */
 		{ "topk", 1, 1, 2, { { "k", SK_ATTR_INT, 0, true }, { "axis", SK_ATTR_INT, -1, false }, { "largest", SK_ATTR_BOOL, 1, false } } },
+		{ "conv2d", 2, 3, 1, { { "stride_h", SK_ATTR_INT, 1, false }, { "stride_w", SK_ATTR_INT, 1, false }, { "pad_h", SK_ATTR_INT, 0, false }, { "pad_w", SK_ATTR_INT, 0, false },
+			{ "dilation_h", SK_ATTR_INT, 1, false }, { "dilation_w", SK_ATTR_INT, 1, false }, { "groups", SK_ATTR_INT, 1, false } } },
+		{ "group_norm", 1, 3, 1, { { "groups", SK_ATTR_INT, 0, true }, { "eps", SK_ATTR_FLOAT, 1e-5, false } } },
 	};
 	return t[op - SKOP_FIRST_NAMED];
 }
@@ -343,6 +346,56 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		Type t = x->t;
 		if (t.ndim > 0) t.dims[t.ndim - 1] = nn;
 		outs.push_back(t);
+		return true;
+	}
+	case SKOP_CONV2D: {   /* x [N, C, H, W], w [O, C / groups, KH, KW], bias [O]: [N, O, Ho, Wo] in the dtype x and w promote to */
+		const sk_expr *w = in[1];
+		if (!rank(d, x, 4, "x") || !rank(d, w, 4, "the weight") || (n > 2 && !rank(d, in[2], 1, "the bias"))) return false;
+		for (uint32_t k = 0; k < n; k++) if (!is_floatish(in[k]->t.dtype)) { fail(SK_E_TYPE, "conv2d(): %s must be of a floating point dtype, not %s", k == 0 ? "x" : k == 1 ? "the weight" : "the bias", dtname(in[k]->t.dtype)); return false; }
+		const int64_t sh = attr_i(at, "stride_h"), sw = attr_i(at, "stride_w"), ph = attr_i(at, "pad_h"), pw = attr_i(at, "pad_w"), dh = attr_i(at, "dilation_h"), dw = attr_i(at, "dilation_w"), g = attr_i(at, "groups");
+		const int64_t lim = (int64_t)1 << 30;
+		if (sh < 1 || sw < 1 || sh > lim || sw > lim) { fail(SK_E_VALUE, "conv2d(): the strides (%" PRId64 ", %" PRId64 ") must be positive", sh, sw); return false; }
+		if (dh < 1 || dw < 1 || dh > lim || dw > lim) { fail(SK_E_VALUE, "conv2d(): the dilations (%" PRId64 ", %" PRId64 ") must be positive", dh, dw); return false; }
+		if (ph < 0 || pw < 0 || ph > lim || pw > lim) { fail(SK_E_VALUE, "conv2d(): the padding (%" PRId64 ", %" PRId64 ") must not be negative", ph, pw); return false; }
+		if (g < 1) { fail(SK_E_VALUE, "conv2d(): groups %" PRId64 " must be positive", g); return false; }
+		const int64_t c = dim(x, 1), o = dim(w, 0), cg = dim(w, 1);
+		if (c >= 0 && c % g) { fail(SK_E_SHAPE, "conv2d(): %" PRId64 " input channels do not divide into %" PRId64 " groups", c, g); return false; }
+		if (o >= 0 && o % g) { fail(SK_E_SHAPE, "conv2d(): %" PRId64 " output channels do not divide into %" PRId64 " groups", o, g); return false; }
+		if (c >= 0 && cg >= 0 && cg != c / g) { fail(SK_E_SHAPE, "conv2d(): the weight has %" PRId64 " input channels per group, x %" PRId64 " in %" PRId64 " groups", cg, c, g); return false; }
+		if (n > 2 && dim(in[2], 0) >= 0 && o >= 0 && dim(in[2], 0) != o) { fail(SK_E_SHAPE, "conv2d(): the bias has %" PRId64 " values, the weight %" PRId64 " output channels", dim(in[2], 0), o); return false; }
+		Type t = x->t;
+		if (x->t.dtype >= 0 && w->t.dtype >= 0) {
+			Err e;
+			if ((t.dtype = promote(x->t.dtype, w->t.dtype, &e)) == -2) { fail_err(e); return false; }
+		} else t.dtype = -1;
+		t.ndim = 4;
+		t.dims[0] = dim(x, 0);
+		t.dims[1] = o;
+		for (int a = 0; a < 2; a++) {
+			const int64_t size = dim(x, 2 + a), k = dim(w, 2 + a), s = a ? sw : sh, p = a ? pw : ph, dl = a ? dw : dh;
+			t.dims[2 + a] = -1;
+			if (k == 0) { fail(SK_E_SHAPE, "conv2d(): a kernel of size 0"); return false; }
+			if (size < 0 || k < 0) continue;
+			if (k > lim || size > lim) { fail(SK_E_SHAPE, "conv2d(): sizes above 2^30"); return false; }
+			const int64_t span = size + 2 * p - dl * (k - 1) - 1;
+			if (span < 0) { fail(SK_E_SHAPE, "conv2d(): the kernel (%" PRId64 " with dilation %" PRId64 ") is larger than the padded input (%" PRId64 ")", k, dl, size + 2 * p); return false; }
+			t.dims[2 + a] = span / s + 1;
+		}
+		outs.push_back(t);
+		return true;
+	}
+	case SKOP_GROUP_NORM: {
+		if (!is_floatish(x->t.dtype)) { fail(SK_E_TYPE, "group_norm(): x must be of a floating point dtype, not %s", dtname(x->t.dtype)); return false; }
+		if (x->t.ndim >= 0 && x->t.ndim < 2) { fail(SK_E_SHAPE, "group_norm(): x needs a channel axis ([N, C, ...]), it has %d dimensions", x->t.ndim); return false; }
+		const int64_t g = attr_i(at, "groups"), c = dim(x, 1);
+		if (g < 1) { fail(SK_E_VALUE, "group_norm(): groups %" PRId64 " must be positive", g); return false; }
+		if (c >= 0 && c % g) { fail(SK_E_SHAPE, "group_norm(): %" PRId64 " channels do not divide into %" PRId64 " groups", c, g); return false; }
+		for (uint32_t k = 1; k < n; k++) {
+			if (!rank(d, in[k], 1, k == 1 ? "the weight" : "the bias")) return false;
+			if (!is_floatish(in[k]->t.dtype)) { fail(SK_E_TYPE, "group_norm(): %s must be of a floating point dtype", k == 1 ? "the weight" : "the bias"); return false; }
+			if (dim(in[k], 0) >= 0 && c >= 0 && dim(in[k], 0) != c) { fail(SK_E_SHAPE, "group_norm(): %s has %" PRId64 " values, x %" PRId64 " channels", k == 1 ? "the weight" : "the bias", dim(in[k], 0), c); return false; }
+		}
+		outs.push_back(x->t);
 		return true;
 	}
 	}
@@ -902,6 +955,56 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		sk_expr *wrt[3] = { o[0].p, o[1].p, o[2].p }, *g[3] = { nullptr, nullptr, nullptr };
 		if (sk_grad(b.ctx, y.p, o[3].p, wrt, 3, g) != SK_OK) raise_last();
 		return { Ref(g[0]), Ref(g[1]), Ref(g[2]) };
+	}
+	case SKOP_CONV2D: {   /* per group: the KH KW shifted (strided, dilated) views of the padded x side by side ([N, C KH KW, Ho Wo]), then one product with the weight's rows */
+		const Ref &w = o[1];
+		Items xd = b.dims(o[0]), wd = b.dims(w);
+		const Item nb = xd[0];   /* (the batch: known or symbolic) */
+		const int64_t c = b.known(xd[1], "conv2d(): the number of channels"), h = b.known(xd[2], "conv2d(): the height"), wid = b.known(xd[3], "conv2d(): the width");
+		const int64_t oc = b.known(wd[0], "conv2d(): the output channels"), kh = b.known(wd[2], "conv2d(): the kernel's height"), kw = b.known(wd[3], "conv2d(): the kernel's width");
+		const int64_t sh = attr_i(at, "stride_h"), sw = attr_i(at, "stride_w"), ph = attr_i(at, "pad_h"), pw = attr_i(at, "pad_w"), dh = attr_i(at, "dilation_h"), dw = attr_i(at, "dilation_w"), g = attr_i(at, "groups");
+		const int64_t ho = (h + 2 * ph - dh * (kh - 1) - 1) / sh + 1, wo = (wid + 2 * pw - dw * (kw - 1) - 1) / sw + 1, cg = c / g, og = oc / g;
+		Ref x = o[0];
+		if (ph || pw) x = b.pad(x, { 0, 0, 0, 0, ph, ph, pw, pw }, 0.0);
+		std::vector<Ref> ys;
+		for (int64_t q = 0; q < g; q++) {
+			std::vector<Ref> cols;
+			for (int64_t i = 0; i < kh; i++) for (int64_t j = 0; j < kw; j++) {
+				std::vector<Range> r = b.all(1);
+				r.push_back(b.rng(q * cg, (q + 1) * cg));
+				Range rows = b.rng(i * dh, i * dh + sh * (ho - 1) + 1), columns = b.rng(j * dw, j * dw + sw * (wo - 1) + 1);
+				rows.step = sh; columns.step = sw;
+				r.push_back(rows); r.push_back(columns);
+				cols.push_back(b.reshape(b.slice(x, r), { nb, cg, 1, ho * wo }));
+			}
+			Ref col = b.reshape(cols.size() == 1 ? cols[0] : b.concat(cols, 2), { nb, cg * kh * kw, ho * wo });
+			Ref wq = g == 1 ? w : b.slice(w, { b.rng(q * og, (q + 1) * og) });
+			ys.push_back(b.matmul(b.reshape(wq, { og, cg * kh * kw }), col));
+		}
+		Ref y = b.reshape(ys.size() == 1 ? ys[0] : b.concat(ys, 1), { nb, oc, ho, wo });
+		if (o.size() > 2) {
+			int yd = dtype(y);
+			Ref bias = b.reshape(o[2], { 1, oc, 1, 1 });
+			y = b.add(y, yd >= 0 && dtype(bias) != yd ? b.cast(bias, yd) : bias);
+		}
+		return { y };
+	}
+	case SKOP_GROUP_NORM: {   /* each sample's group of channels with its own mean and variance (no running statistics), in Float32 */
+		Items xd = b.dims(o[0]);
+		const int in = dtype(o[0]), f = compute_of(in);
+		const int64_t g = attr_i(at, "groups"), c = b.known(xd[1], "group_norm(): the number of channels");
+		int64_t per = c / g;
+		for (size_t a = 2; a < xd.size(); a++) per *= b.known(xd[a], "group_norm(): the dimensions after the channels");
+		Ref h = b.reshape(in == f ? o[0] : b.cast(o[0], f), { xd[0], g, per });
+		Ref cen = b.sub(h, b.mean_last(h));
+		h = b.reshape(b.mul(cen, b.rsqrt(b.add(b.mean_last(b.mul(cen, cen)), attr_f(at, "eps")))), xd);
+		Items per_channel(xd.size(), Item(1));
+		per_channel[1] = Item(c);
+		for (size_t k = 1; k < o.size(); k++) {
+			Ref v = b.reshape(dtype(o[k]) == f ? o[k] : b.cast(o[k], f), per_channel);
+			h = k == 1 ? b.mul(h, v) : b.add(h, v);
+		}
+		return { in >= 0 && in != f ? b.cast(h, in) : h };
 	}
 	}
 	raise(SK_E_INTERNAL, "no decomposition for operation %d", op);

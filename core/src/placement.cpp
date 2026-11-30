@@ -727,9 +727,23 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 			continue;
 		}
 		if (s.kind != SK_STEP_OP || !s.decomposable) continue;
+		/* a Float32 conv2d above 'medium' on a backend that claims it: no kernel multiplies it in 16 bits there, so the backend computes it as its
+		 * columns (results x C / groups x KH x KW values, Float32) times the weight, a Float32 product as matmul's above (emulated: three times
+		 * the columns and the weight and five times the result more). A project at the prefer 'accuracy' held 292 MB more than the estimate for a
+		 * small UNet (the compiled stage's need was learned as the device's workspace, 907 MB against 615) */
+		uint64_t conv_extra = 0, conv_emul = 0;
+		if (s.op == SKOP_CONV2D && s.noperands >= 2 && s.ndim == 4 && p->steps[s.operands[0]].dtype == SK_FLOAT32 && p->steps[s.operands[1]].dtype == SK_FLOAT32
+			&& p->steps[s.operands[1]].ndim == 4 && sk_step_precision(p, &s) > SK_PRECISION_MEDIUM) {
+			auto dm = [&](int32_t k, int a) { int64_t v = dmax[(size_t)k * SK_MAX_NDIM + a]; return (uint64_t)(v > 0 ? v : 1); };
+			const int32_t w = s.operands[1];
+			const uint64_t res = 4 * dm((int32_t)i, 0) * dm((int32_t)i, 1) * dm((int32_t)i, 2) * dm((int32_t)i, 3), wsz = 4 * dm(w, 0) * dm(w, 1) * dm(w, 2) * dm(w, 3);
+			conv_extra = 4 * dm((int32_t)i, 0) * dm((int32_t)i, 2) * dm((int32_t)i, 3) * dm(w, 1) * dm(w, 2) * dm(w, 3);
+			conv_emul = 3 * (conv_extra + wsz) + 5 * res;
+		}
 		BackendRec *had = nullptr;
 		for (size_t d = 0; d < nd; d++) {
 			BackendRec *be = (BackendRec *)ac.devs[d]->user;
+			if (be && conv_extra && backend_claims(be, p, i, nullptr, 0)) peak[(size_t)i * nd + d] = conv_extra + (ac.devs[d]->emulated_f32 ? conv_emul : 0);
 			if (!be || backend_claims(be, p, i, nullptr, 0)) continue;
 			if (!have || (s.op == SKOP_SCAN && be != had)) {   /* (a loop: per backend, which claims the named operations in it or not) */
 				had = be;   /* the decomposition at the typical and the maximum sizes of its operands */

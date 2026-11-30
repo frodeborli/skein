@@ -148,7 +148,7 @@ Skein\models\StableDiffusion::savePng($img, __DIR__ . '/apple.png');
 echo filesize(__DIR__ . '/apple.png') > 0 ? "saved\n" : "empty\n";
 ```
 
-`generate()` returns a host tensor `[3, height, width]` in -1 .. 1. Calls in fibers (with `setup_async`) batch their denoising steps.
+`generate()` returns a host tensor `[3, height, width]` in -1 .. 1. `dtype: Buffers\DType::Float16` in the constructor holds the weights in Float16 (half the memory; on ggml-cuda also closer to the Float32 result under the default precision, and what its transformer kernels take). For PyTorch-fp16-like speed give the project the plugin option `f16_sums`: `new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0', 'f16_sums' => 'on'])` sums the transformer blocks' products in Float16 too (SDXL's UNet 305 ms to 257 ms a step at 1024 x 1024; a 20-step image stays 65 dB PSNR from the default's). It is not the default: the default keeps Float32 sums. Calls in fibers (with `setup_async`) batch their denoising steps.
 Larger images and the default 25 steps take seconds on a GPU and minutes on a CPU (README-PHP.md: Models).
 
 ## Train and fine-tune

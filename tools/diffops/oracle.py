@@ -212,7 +212,8 @@ def build(op, I, a, dts):
             o = torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], dim=-1)
         return [torch.cat([o, xp], dim=-1)]
     if op == 'conv1d': return [F.conv1d(x, I['w'], I.get('b'), a['stride'], a['padding'], a['dilation'])]
-    if op == 'conv2d': return [F.conv2d(x, I['w'], I.get('b'), a['stride'], a['padding'], a['dilation'])]
+    if op == 'conv2d': return [F.conv2d(x, I['w'], I.get('b'), a['stride'], a['padding'], a['dilation'], a.get('groups', 1))]
+    if op == 'group_norm': return [F.group_norm(x, a['groups'], I.get('w'), I.get('b'), a['eps'])]
     if op == 'repeat_interleave': return [torch.repeat_interleave(x, a['times'], dim=a['axis'])]
     # the compositions of skein-std
     if op in ('greater', 'less_equal', 'greater_equal', 'not_equal'):

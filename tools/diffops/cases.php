@@ -53,7 +53,8 @@ function diffops_build(string $op, array $I, array $a): array
         'attention' => [new Attention($I['q'], $I['k'], $I['v'], null, null, $a['causal'])],
         'rope' => [new Rope($I['x'], $I['p'], $a['theta'], $a['rd'], $a['il'])],
         'conv1d' => [new Conv1d($I['x'], $I['w'], $I['b'] ?? null, $a['stride'], $a['padding'], $a['dilation'])],
-        'conv2d' => [new Conv2d($I['x'], $I['w'], $I['b'] ?? null, $a['stride'], $a['padding'], $a['dilation'])],
+        'conv2d' => [new Conv2d($I['x'], $I['w'], $I['b'] ?? null, $a['stride'], $a['padding'], $a['dilation'], $a['groups'] ?? 1)],
+        'group_norm' => [new \Skein\GroupNorm($I['x'], $a['groups'], $I['w'] ?? null, $I['b'] ?? null, $a['eps'])],
         'embedding' => [new Embedding($I['i'], $I['x'])],
         'repeat_interleave' => [new RepeatInterleave($I['x'], $a['times'], $a['axis'])],
         'greater', 'less_equal', 'greater_equal', 'not_equal', 'logical_and', 'logical_or' => [diffops_new('', $op, $I['a'], $I['b'])],
@@ -452,5 +453,13 @@ function diffops_cases(): array
         ['Float64', 'Int64', 'n'], ['Int64', 'Float64', 'int'], ['UInt8', 'Int8', 'int']] as [$f, $t, $k])
         $add('bitcast', ['x' => $in($f, [3, 5], $k)], ['to' => $t]);
     foreach ([[0, 3], [1, 1], []] as $sh) $add('bitcast', ['x' => $in('Float32', $sh)], ['to' => 'Int32']);   /* (round 79: empty, size-1, 0-d) */
+
+    /* conv2d as the named operation (groups, a depthwise convolution, 1x1, a stride that leaves a remainder) and group_norm. After the cases
+     * before, which keep their numbers and so their inputs (the inputs are seeded by the case's number: placed among them, these moved lu's
+     * [2,4,4] onto a matrix with two pivot candidates of the same magnitude, where the devices that emulate Float32 products chose the other) */
+    foreach ([[[2, 4, 6, 5], [6, 2, 3, 3], 1, 1, 1, 2, true], [[1, 6, 7, 7], [6, 1, 3, 3], 2, 1, 1, 6, false], [[2, 8, 4, 4], [5, 8, 1, 1], 1, 0, 1, 1, true], [[1, 3, 8, 9], [4, 3, 3, 3], 3, 0, 1, 1, true]] as [$sx, $sw, $st, $p, $d, $gr, $b])
+        $add('conv2d', ['x' => $in('Float32', $sx), 'w' => $in('Float32', $sw)] + ($b ? ['b' => $in('Float32', [$sw[0]])] : []), ['stride' => $st, 'padding' => $p, 'dilation' => $d, 'groups' => $gr]);
+    foreach ([[[2, 6, 4, 5], 3, true, 1e-5], [[1, 8, 3, 3], 8, true, 1e-6], [[3, 4, 7], 1, false, 1e-5], [[2, 6], 2, true, 1e-5]] as [$s, $gr, $w, $eps])
+        $add('group_norm', ['x' => $in('Float32', $s)] + ($w ? ['w' => $in('Float32', [$s[1]]), 'b' => $in('Float32', [$s[1]])] : []), ['groups' => $gr, 'eps' => $eps]);
     return $c;
 }

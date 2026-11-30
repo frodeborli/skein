@@ -51,6 +51,14 @@ t('placement memory: the estimate is an upper bound of what the compiled stages 
     $t = new Trainer($scores, loss: fn($o, $b) => new CrossEntropy($o, $b['labels']), devices: $devs, project: P());
     $t->step(Skein\data\two_moons(512));
     $plans['a classifier, training'] = $t->placement();
+    /* convolutions of Float32 weights at the prefer 'accuracy': their columns and the product of those are in the estimate (the text-to-image
+     * project's UNet needed 292 MB more than estimated, which the plan then kept as the card's workspace) */
+    $x = new Input('x', DType::Float32, [2, 8, 96, 96]);
+    $g = new Skein\Graph(['y' => new Skein\nn\Conv2d(16, 8, 3, new Tanh(new Skein\nn\Conv2d(8, 16, 3, $x, padding: 1, rng: $rng, name: 'c1')), padding: 1, rng: $rng, name: 'c2')]);
+    $pb = new Skein\Project(prefer: 'accuracy', backend: 'auto', options: ['devices' => $devs]);
+    $in = ['x' => Buffers\Buffer::fromString(pack('g*', ...array_map(fn($i) => sin($i), range(1, 2 * 8 * 96 * 96))))->view(DType::Float32, [2, 8, 96, 96])];
+    $pb->compute($g, $in);
+    $plans['two convolutions, forward'] = $pb->placement($g, $in);
     foreach ($plans as $what => $p) {
         foreach ($p['beyond_estimate'] as $dev => $b) check($b === 0, "$what: $dev needed $b bytes more than estimated");
         foreach (estimate_and_measured($p) as $dev => $x) check($x['held'] + $x['shared'] <= $x['est'], sprintf('%s on %s: %d bytes measured, %d estimated', $what, $dev, $x['held'] + $x['shared'], $x['est']));

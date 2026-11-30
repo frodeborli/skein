@@ -812,3 +812,63 @@ What was wrong:
 - philox (random numbers: dropout, a VAE's noise) had no ggml form: ggml has no 32-bit unsigned integers. The plugin claims philox where its bits
   are only read as random_uniform() reads them (shifted, then a float), and computes those floats itself on the host where the graph reaches them
   (an own operation, as the q4_K kernel is): the same numbers as every other backend. The seed and the offset are held as Int32 there (below 2^31).
+
+## Diffusion and vision kernels on ggml-cuda (vision.cu)
+
+The plugin's own operations for convolutional models, each a custom node the plugin runs on ggml-cuda's stream between the graph's parts (as
+marlin.cu and attn_decode.cu are). Activations are Float32 in the graph; a kernel rounds what it multiplies to 16 bits and sums in Float32.
+Elsewhere (ggml-cpu, ggml-vulkan, Metal) the same named operations run as ggml's operations: conv2d as ggml_im2col (Float32) and a product at
+the step's precision, group_norm and layer_norm as their sums. All written from the definitions; no other project's kernels were read.
+
+- **conv2d** (the named operation, core/src/ops.cpp; groups = 1 here, groups > 1 runs as the decomposition). The weight must be a constant:
+  Float16 at matmul precision up to 'high', BFloat16 up to 'medium', Float32 at 'medium' or lower rounded to BFloat16 once when the plan is
+  made. Otherwise ggml's im2col and a Float32 product (exact in parts at 'high' and 'highest', as matmul). Two kernels:
+  - *staged* (`conv2d_kernel=gemm`): the columns of a band of output rows staged in the weight's 16-bit dtype (at most 128 MiB at a time,
+    so a 1024 x 1024 convolution does not need its 9x copy), then cuBLAS's GEMM with 16-bit operands and a Float32 result, the bias added
+    by the GEMM's beta. The columns are laid out so that neither operand is transposed.
+  - *implicit* (`conv2d_kernel=implicit`): no columns. A block computes 64 output channels at 16 x 16 output positions (8 x 8 for small
+    outputs and for strides whose patch does not fit), 16 input channels at a time: the patch of the input those positions read is staged
+    once in shared memory (each input value converted once per block, not once per tap), the weights come from a copy repacked when the plan
+    is made ([O][C / 16][tap][16]), and each tap is one m16n8k16 product per 16 x 8 results. Kernels up to 9 taps.
+  Which one runs is a rule of the shape, not of the device: the implicit kernel for kernels larger than 1 x 1 with at least 1024 output
+  positions a sample and no more output channels than positions. A 1 x 1 convolution is a product already; with few positions or a weight
+  matrix larger than the columns' the staged product's matrices are large, cuBLAS has the better of it and the columns are a small part of
+  the work. The options force either.
+- **group_norm**, and `silu(group_norm(x))` as one kernel when nothing else reads the norm: three passes (sums, centred sums of squares,
+  apply), Float32 within a thread and double across; the same partial order every run.
+- **layer_norm**: a warp per row; rows of up to 1280 values are read once and kept in registers.
+- **Nearest upsampling** by an integer (`reshape(broadcast_to(reshape(x)))` read by nothing else): one gather, bit-identical.
+- **Attention of many queries** (no mask, not causal, 64 queries or more, head dimensions 40, 64, 80, 96, 128): keys and values staged in
+  shared memory 32 at a time in Float16, the scores an m16n8k16 product, the softmax online (running maximum and sum per query, in base 2),
+  the weights the A operand of the product with the values; 64 queries a block. Under `fused_kernels` and not at 'highest', as ggml's
+  flash attention it replaces there. Operands that are a model's permute of [B, rows, heads, D] to heads first, and a result read only by
+  the permute back, are read and written where they are: the four copies around each attention are gone (560 of them in SDXL's UNet).
+- **A Float16 weight's product of 128 rows or more** (a transformer block's linears over an image's tokens): the rows staged in Float16,
+  cuBLAS's GEMM with a Float32 result written where it belongs. **GEGLU of such a product**, `f[..., :D] * gelu(f[..., D:])` with
+  `f = x @ W^T + b` read by nothing else: the product goes to scratch memory and one pass makes the result, so the 2 D values a row never
+  enter the graph's memory (SDXL's 64 x 64 blocks: 2.4 ms to 1.4 ms).
+
+Options (a Project's backend options): `conv2d_kernel=off|gemm|implicit`, `group_norm_kernel=off` (group_norm and layer_norm),
+`upsample_kernel=off`, `attention_kernel=off`, `linear_kernel=off` (the products and GEGLU): ggml's operations instead.
+
+Tests: tests/ggml/conv2d.phpt, group_norm.phpt, upsample.phpt, attention_many.phpt, linear_many.phpt, geglu.phpt (against the reference within each contract; the cases in
+tests/vision.inc). Benchmarks: tools/benchmarks/diffusion (ops.php / ops.py per operation at Stable Diffusion's shapes; sd.php / sd.py a
+UNet step and the VAE decoder; unet_check.php against diffusers' outputs).
+
+**Float16 sums (option `f16_sums=on`, off by default).** The Float16 products of many rows and GEGLU summed in Float16 (cuBLAS's COMPUTE_16F,
+what PyTorch's fp16 does) for rows of at most 8192 products; the Float16 result goes to scratch memory and is converted (GEGLU reads it
+there). A looser contract, for callers that ask for speed over the default's accuracy: each of a row's K additions rounds to Float16, so
+the error is within (2^-10 + K 2^-11) sum |x w| at worst and far less in practice, and a partial sum past 65504 is INF (nothing checks for
+it: the option is for models whose activations stay in Float16's range, as PyTorch's fp16 assumes). Measured (development runs, the same
+session as the default's): SDXL's UNet at 1024 x 1024 305 ms to 257 ms (diffusers fp16: 244), SD 1.5's 51.6 to 48.2 (51.3), GEGLU
+[2, 4096, 640 -> 2560] 1.27 to 0.84 ms (PyTorch 1.09). Against diffusers in Float32: SD 1.5's UNet output largest difference 0.0036 and mean
+0.00023 (Float32 sums: 0.0015 and 0.00018), SDXL's 0.0021 and 0.00022 (0.0020 and 0.00016); the VAE decoders unchanged (no such products).
+A whole SD 1.5 sampling run of 20 steps at 512 x 512 (`tools/benchmarks/diffusion/sample.php`): the image is 65.2 dB PSNR from the Float32
+sums' image (largest difference 0.05 of a -1 .. 1 range, mean 0.0007). The convolutions keep Float32 sums: cuBLAS's Float16 sums would
+help only the staged kernel, which the implicit one beats where it matters. libskein has no priority above 'speed' yet that this could be
+the meaning of; until it has, the option is the switch (`new Project(backend: 'ggml', options: ['device' => ..., 'f16_sums' => 'on'])`).
+
+Measured and not kept: attention blocks of 128 queries (8 warps; 1.82 ms against 1.68 ms for 2 x 10 heads of 4096 x 4096); layer_norm as a block
+of 4 warps per row (0.23 ms against 0.14 ms for [2, 4096, 640]). cuBLAS's GEMM of 16-bit operands on this card: 56 to 75 TFLOP/s with a
+Float32 or a Float16 result at COMPUTE_32F, 96 to 121 with Float16 sums (COMPUTE_16F: what PyTorch's fp16 uses; not ours, the sums stay
+Float32): the product itself is not what separates a Float16 product here from PyTorch's, the Float32 activations around it are.

@@ -488,7 +488,7 @@ static const char *const op_names[] = {
 	"reshape", "permute", "broadcast_to", "slice", "pad", "flip", "update_slice", "neg", "exp", "log", "sqrt", "sin", "reciprocal", "add", "sub", "mul", "div", "pow", "maximum", "less",
 	"equal", "floor_divide", "remainder", "fmod", "bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_left_shift", "bitwise_right_shift", "where", "cast", "sum", "max", "prod", "matmul", "take",
 	"full", "arange", "contiguous", "scatter_add", "shape_of", "concat", "cos", "tanh", "erf", "sigmoid", "external", "result", "input", "constant", "dim", "topk_values", "topk_indices", "scatter_max", "scatter_min", "bitcast",
-	"rms_norm", "layer_norm", "softmax", "silu", "gelu", "softplus", "rope", "rope_tables", "attention", "attention_kv", "gated_delta_rule", "causal_conv1d", "matmul_nbits", "attention_grad", "rms_norm_grad", "softmax_grad", "silu_grad", "rope_grad", "cross_entropy", "cross_entropy_grad", "adamw", "shard", "philox", "set_rows", "scan", "while_loop", "cond", "custom_vjp", "clamp", "callback", "topk"
+	"rms_norm", "layer_norm", "softmax", "silu", "gelu", "softplus", "rope", "rope_tables", "attention", "attention_kv", "gated_delta_rule", "causal_conv1d", "matmul_nbits", "attention_grad", "rms_norm_grad", "softmax_grad", "silu_grad", "rope_grad", "cross_entropy", "cross_entropy_grad", "adamw", "shard", "philox", "set_rows", "scan", "while_loop", "cond", "custom_vjp", "clamp", "callback", "topk", "conv2d", "group_norm"
 };
 _Static_assert(sizeof(op_names) / sizeof(op_names[0]) == SKOP_COUNT, "op_names follows the Op enum");
 
@@ -1158,9 +1158,10 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 						if (s->op == SKOP_TAKE && j == 0) continue;   /* only the selected rows are read */
 						touch += o->kind == SK_STEP_PARAM ? cc->param_bytes[o->index] : (o->kind == SK_STEP_INPUT || (o->kind == SK_STEP_OP && (cc->step_pos[s->operands[j]] >= 0 || (in->off && in->off[s->operands[j]])))) ? step_bytes(cc, o, false) : 0;
 					}
-					if (s->op == SKOP_MATMUL && s->noperands >= 2) {
-						const sk_step *a0 = &p->steps[s->operands[0]];
-						uint64_t k = a0->ndim > 0 ? dim_size(cc, a0, a0->ndim - 1, false) : 1, oe = s->dtype >= 0 ? cc->bytes_typ[q] * 8 / (pl_dt_bits(s->dtype) ? pl_dt_bits(s->dtype) : 8) : 0;
+					if ((s->op == SKOP_MATMUL || s->op == SKOP_CONV2D) && s->noperands >= 2) {   /* (conv2d: a product of K = C / groups x KH x KW per result) */
+						const sk_step *a0 = &p->steps[s->operands[0]], *w1 = &p->steps[s->operands[1]];
+						uint64_t k = s->op == SKOP_CONV2D ? (w1->ndim == 4 ? dim_size(cc, w1, 1, false) * dim_size(cc, w1, 2, false) * dim_size(cc, w1, 3, false) : 1)
+							: a0->ndim > 0 ? dim_size(cc, a0, a0->ndim - 1, false) : 1, oe = s->dtype >= 0 ? cc->bytes_typ[q] * 8 / (pl_dt_bits(s->dtype) ? pl_dt_bits(s->dtype) : 8) : 0;
 
 						flops = 2.0 * (double)oe * (double)k;
 						cls = s->dtype == SK_FLOAT16 || s->dtype == SK_BFLOAT16 ? 1 : (s->dtype == SK_INT8 || s->dtype == SK_UINT8) ? 2 : 0;
@@ -1423,9 +1424,10 @@ static double op_time(const pctx *c, const pl_prof *pf, uint32_t q)
 		if (s->op == SKOP_TAKE && j == 0) continue;
 		touch += o->kind == SK_STEP_PARAM ? c->param_bytes[o->index] : (o->kind == SK_STEP_INPUT || (o->kind == SK_STEP_OP && c->step_pos[s->operands[j]] >= 0)) ? step_bytes(c, o, false) : 0;
 	}
-	if (s->op == SKOP_MATMUL && s->noperands >= 2) {
-		const sk_step *a0 = &p->steps[s->operands[0]];
-		uint64_t k = a0->ndim > 0 ? dim_size(c, a0, a0->ndim - 1, false) : 1, oe = s->dtype >= 0 ? c->bytes_typ[q] * 8 / (pl_dt_bits(s->dtype) ? pl_dt_bits(s->dtype) : 8) : 0;
+	if ((s->op == SKOP_MATMUL || s->op == SKOP_CONV2D) && s->noperands >= 2) {
+		const sk_step *a0 = &p->steps[s->operands[0]], *w1 = &p->steps[s->operands[1]];
+		uint64_t k = s->op == SKOP_CONV2D ? (w1->ndim == 4 ? dim_size(c, w1, 1, false) * dim_size(c, w1, 2, false) * dim_size(c, w1, 3, false) : 1)
+			: a0->ndim > 0 ? dim_size(c, a0, a0->ndim - 1, false) : 1, oe = s->dtype >= 0 ? c->bytes_typ[q] * 8 / (pl_dt_bits(s->dtype) ? pl_dt_bits(s->dtype) : 8) : 0;
 		flops = 2.0 * (double)oe * (double)k;
 		cls = s->dtype == SK_FLOAT16 || s->dtype == SK_BFLOAT16 ? 1 : (s->dtype == SK_INT8 || s->dtype == SK_UINT8) ? 2 : 0;
 	}

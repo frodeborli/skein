@@ -13,6 +13,13 @@ use Skein\nn\functional\{Conv2d, GroupNorm, UpsampleNearest2d};
  * CrossAttnDownBlock2D / DownBlock2D / CrossAttnUpBlock2D / UpBlock2D blocks, the mid block optional: SD 1.5, and distilled ones such as BK-SDM
  * that drop blocks), the VAE's decoder (AutoencoderKL) and DDIM sampling (diffusers' DDIMScheduler, eta 0, "leading" timesteps) with
  * classifier-free guidance. Each model is a graph of its own (graphs()): run them in a Project to share one GPU's memory.
+ *
+ * $dtype: the dtype the weights of two and more dimensions are held in (a checkpoint's other dtype converted once, Weights::converted()); the
+ * activations are Float32 whatever it is: the convolutions and products read the narrow weights as they are (Float16: half the device memory).
+ *
+ * A Stable Diffusion XL folder (unet/config.json: addition_embed_type "text_time") loads too, its fp16 files where it has only those: its UNet's
+ * noise prediction (noiseGraph(): two more inputs, the pooled text embedding and the six time ids) and its VAE (vaeGraph()). Its two text
+ * encoders and its sampler are not here yet: generate() is Stable Diffusion 1.x's.
  */
 final class StableDiffusion
 {
@@ -28,7 +35,7 @@ final class StableDiffusion
      * 'stable-diffusion'), $rank, and $settings (Project::add()'s named arguments: devices, backend, options, prefer, matmulPrecision ...).
      */
     public function __construct(public readonly string $dir, private ?\Skein\Project $project = null, private ?string $name = null, private string $rank = 'normal',
-        private array $settings = [])
+        private array $settings = [], public readonly DType $dtype = DType::Float32)
     {
         $this->added = new \WeakMap();
         $read = fn(string $f) => json_decode(file_get_contents("$dir/$f"), true, 512, JSON_THROW_ON_ERROR);
@@ -36,7 +43,10 @@ final class StableDiffusion
         $this->unConfig = $read('unet/config.json');
         $this->vaConfig = $read('vae/config.json');
         $this->scheduler = $read('scheduler/scheduler_config.json');
-        $file = fn(string $sub) => is_file("$dir/$sub/model.safetensors") ? "$dir/$sub/model.safetensors" : "$dir/$sub/diffusion_pytorch_model.safetensors";
+        $file = function (string $sub) use ($dir) {
+            foreach (['model.safetensors', 'diffusion_pytorch_model.safetensors', 'model.fp16.safetensors', 'diffusion_pytorch_model.fp16.safetensors'] as $f) if (is_file("$dir/$sub/$f")) return "$dir/$sub/$f";
+            throw new \RuntimeException("StableDiffusion: no safetensors file in $dir/$sub");
+        };
         $this->te = new Weights($file('text_encoder'));
         $this->un = new Weights($file('unet'));
         $this->va = new Weights($file('vae'));
@@ -69,17 +79,36 @@ final class StableDiffusion
         $e = $eu + $col($guide) * ($ec - $eu);
         $x0 = ($x - new Sqrt(1.0 - $col($at)) * $e) / new Sqrt($col($at));
         $unet = new Graph(['x' => new Sqrt($col($aPrev)) * $x0 + new Sqrt(1.0 - $col($aPrev)) * $e]);
-        $z = new Input('x', DType::Float32, [1, 4, $h, $w]);
-        $vae = new Graph(['image' => $this->decoder($z * (1.0 / (float)($this->vaConfig['scaling_factor'] ?? 0.18215)))]);
-        return ['text' => $text, 'unet' => $unet, 'vae' => $vae];
+        return ['text' => $text, 'unet' => $unet, 'vae' => $this->vaeGraph($height, $width)];
     }
 
-    /** the UNet's noise prediction alone: x [B, 4, h, w], t Float32 [B], hidden [B, 77, 768] -> 'noise' [B, 4, h, w] (another sampler's step) */
+    /** the VAE's decoder alone: the latent 'x' [1, 4, H/8, W/8] (as the sampler leaves it: divided by the scaling factor here) -> 'image' [1, 3, H, W], -1 .. 1 */
+    public function vaeGraph(int $height = 512, int $width = 512): Graph
+    {
+        $z = new Input('x', DType::Float32, [1, (int)($this->vaConfig['latent_channels'] ?? 4), intdiv($height, 8), intdiv($width, 8)]);
+        return new Graph(['image' => $this->decoder($z * (1.0 / (float)($this->vaConfig['scaling_factor'] ?? 0.18215)))]);
+    }
+
+    /**
+     * The UNet's noise prediction alone: x [B, 4, h, w], t Float32 [B], hidden [B, 77, D] (D the UNet's cross_attention_dim) -> 'noise'
+     * [B, 4, h, w] (another sampler's step). Stable Diffusion XL: also text_embeds [B, 1280] (the second text encoder's pooled, projected
+     * embedding) and time_ids [B, 6] (Float32: the original size, the crop's top left, the target size)
+     */
     public function noiseGraph(int $height = 512, int $width = 512): Graph
     {
         [$h, $w] = [intdiv($height, 8), intdiv($width, 8)];
-        return new Graph(['noise' => $this->unet(new Input('x', DType::Float32, ['batch', 4, $h, $w]), new Input('t', DType::Float32, ['batch']),
-            new Input('hidden', DType::Float32, ['batch', 77, (int)$this->teConfig['hidden_size']]))]);
+        $c = $this->unConfig;
+        $xl = ($c['addition_embed_type'] ?? null) === 'text_time';
+        $pooled = $xl ? (int)$c['projection_class_embeddings_input_dim'] - 6 * (int)$c['addition_time_embed_dim'] : 0;
+        return new Graph(['noise' => $this->unet(new Input('x', DType::Float32, ['batch', (int)($c['in_channels'] ?? 4), $h, $w]), new Input('t', DType::Float32, ['batch']),
+            new Input('hidden', DType::Float32, ['batch', 77, (int)($c['cross_attention_dim'] ?? $this->teConfig['hidden_size'])]),
+            $xl ? new Input('text_embeds', DType::Float32, ['batch', $pooled]) : null, $xl ? new Input('time_ids', DType::Float32, ['batch', 6]) : null)]);
+    }
+
+    /** a weight as the graphs hold it: of two and more dimensions in $this->dtype (converted once), the others as the checkpoint has them */
+    private function weight(Weights $ws, string $name): Tensor|Expression
+    {
+        return count($ws->shape($name)) >= 2 ? $ws->converted($name, $this->dtype) : $ws->get($name);
     }
 
     /** the DDIM timesteps for $steps steps and the cumulative alphas: [list of [t, alpha_t, alpha_prev]] (diffusers' DDIMScheduler: "leading" spacing, steps_offset, set_alpha_to_one) */
@@ -167,7 +196,7 @@ final class StableDiffusion
     {
         $c = $this->teConfig;
         $p = 'text_model.';
-        $W = fn(string $n) => $this->te->get($p . $n);
+        $W = fn(string $n) => $this->weight($this->te, $p . $n);
         [$d, $heads, $eps] = [(int)$c['hidden_size'], (int)$c['num_attention_heads'], (float)($c['layer_norm_eps'] ?? 1e-5)];
         [$b, $len] = $tokens->shape->toArray();   /* ($b: the batch, symbolic) */
         $x = new Take($W('embeddings.token_embedding.weight'), $tokens, 0) + new Slice($W('embeddings.position_embedding.weight'), [[0, $len]]);
@@ -187,10 +216,13 @@ final class StableDiffusion
 
     /* ---- the UNet ---- */
 
-    private function unet(Expression $x, Expression $t, Expression $ctx): Expression
+    private function unet(Expression $x, Expression $t, Expression $ctx, ?Expression $textEmbeds = null, ?Expression $timeIds = null): Expression
     {
         $c = $this->unConfig;
-        $W = fn(string $n) => $this->un->get($n);
+        if ((($c['addition_embed_type'] ?? null) === 'text_time') !== ($textEmbeds !== null)) {
+            throw new \LogicException('StableDiffusion: a Stable Diffusion XL UNet takes the pooled text embedding and the time ids (noiseGraph()); its pipeline is not here yet');
+        }
+        $W = fn(string $n) => $this->weight($this->un, $n);
         $ch = $c['block_out_channels'];
         $groups = (int)($c['norm_num_groups'] ?? 32);
         $eps = (float)($c['norm_eps'] ?? 1e-5);
@@ -206,6 +238,13 @@ final class StableDiffusion
         $emb = ($c['flip_sin_to_cos'] ?? true) ? new Concat([new Cos($ang), new Sin($ang)], 1) : new Concat([new Sin($ang), new Cos($ang)], 1);
         $lin = fn(Expression $v, string $n, bool $bias = true) => $bias ? new MatMul($v, new Permute($W("$n.weight"), [1, 0])) + $W("$n.bias") : new MatMul($v, new Permute($W("$n.weight"), [1, 0]));
         $temb = $lin(new Silu($lin($emb, 'time_embedding.linear_1')), 'time_embedding.linear_2');
+        if ($textEmbeds !== null) {   /* SDXL: + the embedding of the pooled text embedding next to the six time ids' sinusoidal embeddings */
+            $ah = intdiv((int)$c['addition_time_embed_dim'], 2);
+            $af = Buffer::fromString(pack('g*', ...array_map(fn($i) => \exp(-\log(10000.0) * $i / ($ah - $shift)), range(0, $ah - 1))))->view(DType::Float32, [1, 1, $ah]);
+            $aa = new Reshape($timeIds, [$nb0, 6, 1]) * $af;
+            $ids = new Reshape(($c['flip_sin_to_cos'] ?? true) ? new Concat([new Cos($aa), new Sin($aa)], 2) : new Concat([new Sin($aa), new Cos($aa)], 2), [$nb0, 12 * $ah]);
+            $temb = $temb + $lin(new Silu($lin(new Concat([$textEmbeds, $ids], 1), 'add_embedding.linear_1')), 'add_embedding.linear_2');
+        }
         $conv = fn(Expression $v, string $n, int $stride = 1) => new Conv2d($v, $W("$n.weight"), $W("$n.bias"), stride: $stride, padding: intdiv($this->un->shape("$n.weight")[2], 2));
         $resnet = function (Expression $v, string $n) use ($W, $conv, $lin, $temb, $groups, $eps, $nb0) {
             $h = $conv(new Silu(new GroupNorm($v, $groups, $W("$n.norm1.weight"), $W("$n.norm1.bias"), $eps)), "$n.conv1");
@@ -275,7 +314,7 @@ final class StableDiffusion
 
     private function decoder(Expression $z): Expression
     {
-        $W = fn(string $n) => $this->va->get($n);
+        $W = fn(string $n) => $this->weight($this->va, $n);
         $groups = (int)($this->vaConfig['norm_num_groups'] ?? 32);
         $conv = fn(Expression $v, string $n) => new Conv2d($v, $W("$n.weight"), $W("$n.bias"), padding: intdiv($this->va->shape("$n.weight")[2], 2));
         $resnet = function (Expression $v, string $n) use ($W, $conv, $groups) {
