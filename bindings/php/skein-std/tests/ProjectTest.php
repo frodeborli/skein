@@ -810,7 +810,10 @@ t('project: a text-to-image pipeline (step 11 groundwork; the families\' text en
     check(str_contains($x, '0 refused') && preg_match("/'unet' \\(normal, 6 runs per round \\(given\\)\\): all of it \\([^)]*\\) on (ggml-)?$gpu\\n/", $x) === 1 && project_held($p, 'unet', "ggml:$gpu") > 0, "budget " . json_encode($held) . " (the UNet on the card):\n$x");
     check(preg_match("/'(text|vae)' \\(background, 1 run per round \\(given\\)\\): [^\\n]*(Chose (swapping|ggml-cpu:0)|its placement does not use it)/", $x) === 1, "nothing was arranged around the budget " . json_encode($held) . ":\n$x");
     // the text encoder (the smaller) fits next to the UNet: the card's workspace is not paid again by every model (round 53)
-    check(preg_match("/'text' \\(background, 1 run per round \\(given\\)\\): all of it /", $x) === 1, "the text encoder does not fit next to the UNet " . json_encode($held) . ":\n$x");
+    // (only where the placement puts the text encoder on the card at all: with the default speeds, no device profile (SKEIN_PROFILE=none, or
+    // none measured), it runs the 19 KB encoder on the CPU without any budget, and there is nothing to fit)
+    if ($held['text'] === 0) echo "     (the text encoder is not placed on the card without a budget (no device profile?): its fit next to the UNet is not checked)\n";
+    else check(preg_match("/'text' \\(background, 1 run per round \\(given\\)\\): all of it /", $x) === 1, "the text encoder does not fit next to the UNet " . json_encode($held) . ":\n$x");
 });
 
 t('project: graphs that are gone leave no weights on the GPU that a new one cannot get: a compile out of device memory frees the cached plans no graph uses (round 49: the plan cache kept every gone graph\'s weights, and the card ran out after a dozen models)', function () {

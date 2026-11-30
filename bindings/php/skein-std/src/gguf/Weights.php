@@ -33,8 +33,12 @@ final class Weights extends \Skein\safetensors\Weights
             throw new \RuntimeException("$path: the GGUF architecture '{$this->arch}' has no mapping to a model builder here (" . implode(', ', self::ARCHS) . ")");
         }
         $entries = [];
+        $blocks = $this->blocks();
         foreach ($this->file->tensors as $name => $t) {
-            $hf = self::hfName($name, $this->arch) ?? throw new \RuntimeException("$path: no mapping for the tensor '$name'");
+            // (round 98) the blocks after the model's (Qwen3.5/3.6 files with the multi-token-prediction block, nextn_predict_layers: its
+            // blk.<n>.nextn.*): kept under their GGUF names, read by nothing yet
+            $hf = self::hfName($name, $this->arch) ?? (preg_match('/^blk\.(\d+)\./', $name, $mm) && (int)$mm[1] >= $blocks ? "mtp.gguf.$name"
+                : throw new \RuntimeException("$path: no mapping for the tensor '$name'"));
             $e = ['file' => $path, 'shape' => $t['shape'], 'offset' => $t['offset'], 'length' => $t['length'], 'dtypeName' => $t['typeName'], 'dtype' => self::DENSE[$t['typeName']] ?? null];
             if (isset(self::QUANT[$t['typeName']])) {
                 $e['quant'] = self::QUANT[$t['typeName']];
@@ -46,19 +50,30 @@ final class Weights extends \Skein\safetensors\Weights
         parent::__construct($path, $entries);
     }
 
-    private const ARCHS = ['llama', 'qwen2', 'qwen3', 'gemma3', 'phi3', 'qwen3moe', 'qwen35'];
+    private const ARCHS = ['llama', 'qwen2', 'qwen3', 'gemma3', 'phi3', 'qwen3moe', 'qwen35', 'qwen35moe'];
     /** per architecture, where its names differ (Gemma: a norm before and after the attention and the MLP) */
     private const LAYER_ARCH = ['gemma3' => ['ffn_norm' => 'pre_feedforward_layernorm', 'post_attention_norm' => 'post_attention_layernorm', 'post_ffw_norm' => 'post_feedforward_layernorm'],
         'phi3' => ['attn_qkv' => 'self_attn.qkv_proj', 'ffn_up' => 'mlp.gate_up_proj'],
-        'qwen3moe' => ['ffn_gate_inp' => 'mlp.gate', 'ffn_gate_exps' => 'mlp.experts.gate_proj', 'ffn_up_exps' => 'mlp.experts.up_proj', 'ffn_down_exps' => 'mlp.experts.down_proj'],
+        'qwen3moe' => self::MOE,
         /* Qwen3.5/3.6 (llama.cpp's converter: A as -exp(A_log) in ssm_a, the norms but the gated one as 1 + w, the value heads in tiled order: Qwen3_5's config) */
         'qwen35' => ['post_attention_norm' => 'post_attention_layernorm', 'attn_qkv' => 'linear_attn.in_proj_qkv', 'attn_gate' => 'linear_attn.in_proj_z',
             'ssm_alpha' => 'linear_attn.in_proj_a', 'ssm_beta' => 'linear_attn.in_proj_b', 'ssm_conv1d' => 'linear_attn.conv1d', 'ssm_norm' => 'linear_attn.norm',
-            'ssm_out' => 'linear_attn.out_proj', 'ssm_dt.bias' => 'linear_attn.dt_bias', 'ssm_a' => 'linear_attn.A']];   // (Phi-3: the products fused, as in its checkpoints)
+            'ssm_out' => 'linear_attn.out_proj', 'ssm_dt.bias' => 'linear_attn.dt_bias', 'ssm_a' => 'linear_attn.A'],   // (Phi-3: the products fused, as in its checkpoints)
+        /* Qwen3.5/3.6-MoE (35B-A3B): Qwen3.5's layers with routed experts and a shared expert (its gate one row, held [hidden]) for the MLP */
+        'qwen35moe' => self::MOE + ['ffn_gate_shexp' => 'mlp.shared_expert.gate_proj', 'ffn_up_shexp' => 'mlp.shared_expert.up_proj', 'ffn_down_shexp' => 'mlp.shared_expert.down_proj',
+            'ffn_gate_inp_shexp' => 'mlp.shared_expert_gate']];
+    private const MOE = ['ffn_gate_inp' => 'mlp.gate', 'ffn_gate_exps' => 'mlp.experts.gate_proj', 'ffn_up_exps' => 'mlp.experts.up_proj', 'ffn_down_exps' => 'mlp.experts.down_proj'];
+
+    /** the model's blocks: block_count without the multi-token-prediction blocks counted in it (nextn_predict_layers: Qwen3.5/3.6 files with them) */
+    private function blocks(): int
+    {
+        $m = $this->file->metadata;
+        return (int)($m["{$this->arch}.block_count"] ?? 0) - (int)($m["{$this->arch}.nextn_predict_layers"] ?? 0);
+    }
 
     private static function hfName(string $g, string $arch = 'llama'): ?string
     {
-        $map = (self::LAYER_ARCH[$arch] ?? []) + self::LAYER;
+        $map = (self::LAYER_ARCH[$arch] ?? []) + ($arch === 'qwen35moe' ? self::LAYER_ARCH['qwen35'] : []) + self::LAYER;
         if (preg_match('/^blk\.(\d+)\.(.+)$/', $g, $m) && isset($map[$m[2]])) {   // (a whole name: ssm_a, ssm_dt.bias)
             return "model.layers.{$m[1]}." . $map[$m[2]];
         }
@@ -85,8 +100,8 @@ final class Weights extends \Skein\safetensors\Weights
         return [
             'model_type' => $a,
             'hidden_size' => $hidden,
-            'num_hidden_layers' => (int)$m["$a.block_count"],
-            'intermediate_size' => (int)$m["$a.feed_forward_length"],
+            'num_hidden_layers' => $this->blocks(),
+            'intermediate_size' => (int)($m["$a.feed_forward_length"] ?? 0),   // (none in a mixture of experts without a dense MLP: qwen35moe)
             'num_attention_heads' => $heads,
             'num_key_value_heads' => (int)($m["$a.attention.head_count_kv"] ?? $heads),
             'head_dim' => (int)($m["$a.attention.key_length"] ?? intdiv($hidden, $heads)),
@@ -101,12 +116,16 @@ final class Weights extends \Skein\safetensors\Weights
         ] + ($a === 'gemma3' ? [   /* llama.cpp's Gemma 3: local layers at base 10,000, every sixth layer global; the norms hold w + 1 */
             'rope_local_base_freq' => 10000.0, 'sliding_window' => (int)($m["$a.attention.sliding_window"] ?? 512), 'sliding_window_pattern' => 6, 'norm_offset' => false,
             'query_pre_attn_scalar' => (int)($m["$a.attention.key_length"] ?? intdiv($hidden, $heads)),
-        ] : []) + ($a === 'qwen3moe' ? [
+        ] : []) + ($a === 'qwen3moe' || $a === 'qwen35moe' ? [
             'num_experts' => (int)$m["$a.expert_count"], 'num_experts_per_tok' => (int)$m["$a.expert_used_count"],
             'moe_intermediate_size' => (int)($m["$a.expert_feed_forward_length"] ?? 0), 'norm_topk_prob' => true,
-        ] : []) + ($a === 'qwen35' ? [
+            'shared_expert_intermediate_size' => (int)($m["$a.expert_shared_feed_forward_length"] ?? 0),
+        ] : []) + ($a === 'qwen35' || $a === 'qwen35moe' ? [
             'attn_output_gate' => true, 'norm_offset' => false, 'linear_value_order' => 'tiled',
-            'layer_types' => array_map(fn($r) => $r ? 'linear_attention' : 'full_attention', $m["$a.attention.recurrent_layers"]),
+            // (the recurrent layers as the file lists them, or every full_attention_interval-th layer full attention: files without the list)
+            'layer_types' => isset($m["$a.attention.recurrent_layers"])
+                ? array_slice(array_map(fn($r) => $r ? 'linear_attention' : 'full_attention', $m["$a.attention.recurrent_layers"]), 0, $this->blocks())
+                : array_map(fn($l) => ($l + 1) % (int)($m["$a.full_attention_interval"] ?? 4) === 0 ? 'full_attention' : 'linear_attention', range(0, $this->blocks() - 1)),
             'linear_num_key_heads' => (int)$m["$a.ssm.group_count"], 'linear_num_value_heads' => (int)$m["$a.ssm.time_step_rank"],
             'linear_key_head_dim' => (int)$m["$a.ssm.state_size"], 'linear_value_head_dim' => intdiv((int)$m["$a.ssm.inner_size"], (int)$m["$a.ssm.time_step_rank"]),
             'linear_conv_kernel_dim' => (int)$m["$a.ssm.conv_kernel"],

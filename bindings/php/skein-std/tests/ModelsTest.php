@@ -158,6 +158,27 @@ t('generator: speculative decoding with the model\'s MTP head (mtp => k) gives t
     check(Skein\models\internal\greedy_agrees($far, $want, $gapsTie, $tops, DType::Float32) === null, 'a near-tie is not');
 });
 
+t('generator: the MTP layer\'s weights read as 4-bit blocks (the option mtpDraft, round 98; numerics mixed) change how many drafts are accepted, never a token: the tokens of mtpDraft dense, and the weights block-quantised (QWEN35_DIR)', function () {
+    $d = getenv('QWEN35_DIR') ?: '';
+    if (!is_file("$d/config.json")) { echo "     (skipped: set QWEN35_DIR)\n"; return; }
+    if (!isset(Skein\backends()['ggml'])) { echo "     (skipped: no ggml backend)\n"; return; }
+    ini_set('memory_limit', '-1');
+    $prompt = Skein\tokenizers\load($d)->encode("<|im_start|>user\nName three colours.<|im_end|>\n<|im_start|>assistant\n");
+    $tokens = [];
+    foreach (['dense', 'q4_k', 'q8_0'] as $draft) {   /* (a model each: asBlocks() changes how its Weights read the tensors) */
+        $m = load($d, DType::Float32, 'mixed', project: P(), settings: ['matmulPrecision' => 'high']);
+        if (!$m instanceof Skein\models\Qwen3_5 || !$m->hasMtp()) { echo "     (skipped: no MTP head)\n"; return; }
+        $g = new Skein\models\Generator($m, 128, ['backend' => 'ggml', 'mtp' => 2, 'mtpDraft' => $draft]);
+        $tokens[$draft] = iterator_to_array($g->generate($prompt, 24), false);
+        check($m->weights->quantFormat('mtp.fc.weight') === ($draft === 'dense' ? null : $draft), "mtpDraft $draft: mtp.fc.weight is read as " . json_encode($m->weights->quantFormat('mtp.fc.weight')));
+        check($g->rounds > 0 && $g->accepted > 0, "mtpDraft $draft: {$g->accepted} drafts accepted in {$g->rounds} rounds");
+    }
+    check($tokens['q4_k'] === $tokens['dense'] && $tokens['q8_0'] === $tokens['dense'], 'the tokens differ: ' . json_encode($tokens));
+    $refused = false;
+    try { new Skein\models\Generator($m, 128, ['backend' => 'ggml', 'mtp' => 2, 'mtpDraft' => 'q3']); } catch (\ValueError) { $refused = true; }
+    check($refused, 'mtpDraft q3 is refused');
+});
+
 /** fibers with the waiter set to suspend on the stream; runs until all end. @return array{array, list<int|string>} the results and the order the fibers ended */
 function run_fibers(array $fns): array
 {
@@ -304,6 +325,34 @@ t('round 91: on ggml flash attention reads the positions in use rounded up to 25
     foreach ([[null, []], [2, []], [null, ['attention_length' => 'full']]] as [$slots, $o]) {
         $g = new Skein\models\Generator(mload($dir, 'ggml', slots: $slots), 600, ['backend' => 'ggml'] + $o);
         check(iterator_to_array($g->generate($prompt, 270), false) === $want, 'the reference\'s tokens, slots ' . var_export($slots, true) . ' ' . json_encode($o));
+    }
+});
+
+t('generator: generateBatch() (round 98) runs sequences in step: each sequence\'s tokens are those of generate() in a slot of its own, for prompts of different lengths, with a stop token that ends some sequences early, and for more tokens than the device loop queues ahead; it needs slots, enough of them, and is greedy', function () {
+    $dir = __DIR__ . '/data/qwen3_5-tiny';
+    foreach (isset(Skein\backends()['ggml']) ? ['ggml', 'reference'] : ['reference'] as $backend) {
+        $prompts = [[1, 5, 9, 3], [2, 7], [3, 9, 9, 5, 4, 1], [4], [6, 11, 9]];
+        $m = mload($dir, $backend, slots: 5);
+        $g = new Skein\models\Generator($m, 48, ['backend' => $backend]);
+        $want = [];
+        foreach ($prompts as $k => $p) $want[$k] = iterator_to_array($g->generate($p, 12), false);
+        $collect = function (\Generator $it) { $r = []; $steps = 0; foreach ($it as $toks) { $steps++; foreach ($toks as $k => $t) $r[$k][] = $t; } ksort($r); return [$r, $steps]; };
+        [$got, $steps] = $collect($g->generateBatch($prompts, 12));
+        check($got === $want && $steps === 12, "$backend: " . json_encode($got) . ' want ' . json_encode($want));
+        [$got1] = $collect($g->generateBatch([$prompts[2]], 1));
+        check($got1 === [array_slice($want[2], 0, 1)], "$backend: one sequence, one token");
+        // a stop token: one that sequence 0 gives at its 4th token; every sequence ends at its first occurrence (included), the others go on
+        $stop = [$want[0][3]];
+        $cut = array_map(function ($w) use ($stop) { $i = array_search($stop[0], $w, true); return $i === false ? $w : array_slice($w, 0, $i + 1); }, $want);
+        [$gots] = $collect($g->generateBatch($prompts, 12, ['stop' => $stop]));
+        check($gots === $cut, "$backend, stop {$stop[0]}: " . json_encode($gots) . ' want ' . json_encode($cut));
+        check(iterator_to_array($g->generate($prompts[1], 12), false) === $want[1], "$backend: the slots are free again and clean");
+        foreach ([[fn() => $collect($g->generateBatch(array_merge($prompts, [[1]]), 2)), Skein\DoesNotFitException::class], [fn() => $collect($g->generateBatch($prompts, 2, ['temperature' => 0.7])), LogicException::class],
+            [fn() => $collect((new Skein\models\Generator(mload($dir, $backend), 48, ['backend' => $backend]))->generateBatch($prompts, 2)), LogicException::class]] as $i => [$fn, $class]) {
+            $thrown = null;
+            try { $fn(); } catch (\Throwable $e) { $thrown = $e; }
+            check($thrown instanceof $class, "$backend, misuse $i: " . ($thrown ? get_class($thrown) . ': ' . $thrown->getMessage() : 'nothing thrown'));
+        }
     }
 });
 

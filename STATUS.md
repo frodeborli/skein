@@ -700,6 +700,89 @@ The products and GEGLU take Float16 weights only: with the default Float32 weigh
 the convolution rounds the weights to BFloat16 (7 to 9 times further from the Float32 result than Float16 weights; still within matmul
 precision 'medium').
 
+Round 98 (2026-11-29), the 27B past vLLM at one sequence, with and without MTP; the 35B-A3B (`runs/perf/`):
+- **The output head under greedy decoding** ([docs/design/quant-head.md](docs/design/quant-head.md); `plugins/ggml/qhead.cu`,
+  `Tr::quant_head()`). Round 96's table left the head as 2.86 ms of a 23.9 ms step: a dense Float16 weight of 2.5 GB read whole for one
+  index. On ggml-cuda the argmax (skein-std's Argmax, or topk() of 1: the MTP round's) of a product with a vocabulary-sized Float16 or
+  BFloat16 weight that nothing else reads is now: the product with a 4-bit copy of the weight (the AWQ layout and kernels, 735 MB, made
+  when the plan's weights are), every row within 6 deviations of the copy's error of the largest as a candidate, and the candidates'
+  values from the dense rows in Float32. Any number of rows (the 4-bit product 16 at a time). Not under numerics 'llama.cpp' or 'exact'
+  or matmul precision 'highest'; sampling and whatever reads the logits keep the dense product. Plan options `quant_head=off`,
+  `quant_head_sigmas`; `backend_info` counts `quant_heads`.
+  - Measured on the 27B AWQ over 2056 decode steps of 8 prompts (`tools/benchmarks/greedy_agree.php`): 1.47 candidates a row (18 at
+    most); the 4-bit copy alone would choose another token in 35 steps; with the candidates 0 of 2056 differ from the argmax of every
+    row's dense value (`SKEIN_QHEAD_CHECK=1`). Against `quant_head=off`: one difference in 1812 positions, two logits 9e-5 apart at 22
+    (the Float32 sums' order).
+  - Tests: `tests/ggml/quant_head.phpt` (1, 3, 16 and 20 rows, Float16 and BFloat16, a row the copy cannot tell apart, equal rows, NaN,
+    topk() of 1, the settings that keep the dense product).
+- **MTP rounds.** (a) Gated delta rules that share a state input read it in ggml's order: the speculative round runs the rule twice a
+  layer (for the outputs, and with the rejected tokens' updates off for the state) and transposed about 3 MB three times a layer for it
+  (1.5 ms of a 38 ms round). (b) The MTP layer's dense weights are read as Q4_K blocks (`Weights::asBlocks()`, `quantize_blocks()`, kept
+  in the cache directory; Generator option `mtpDraft`: 'q4_k' (default), 'q8_0', 'dense') under numerics 'mixed' and 'auto': what the
+  head drafts is checked by the model, so the tokens are the same and only the acceptance can move (0.695 against 0.683 on the gate
+  prompt). ModelsTest "mtpDraft".
+- **Qwen3.5/3.6-MoE** (the 35B-A3B: Qwen3.5's layers, 256 routed experts of which 8 a token, and a shared expert): GGUF files of
+  architecture `qwen35moe` load (`Qwen3_5::mlp()`, the trait `RoutedExperts` shared with Qwen3Moe). Against llama.cpp on the CPU: the
+  first 15 greedy tokens equal, the 16th a tie of 0.008 (GgufModelsTest: teacher-forced logits). Not read: the AWQ checkpoints of this
+  model (AutoAWQ's layout, one tensor per expert), and its MTP layer.
+- **Batches that start together** (`Generator::generateBatch($prompts, $maxNew)`, greedy; skein_batch.php `LOCKSTEP=1`): every prompt is
+  known at the start, so a step is one run of all the rows that still generate, without a fiber and a wake-up per sequence, and on
+  ggml-cuda the tokens stay on the device with the next step queued while this one computes. generate() in fibers needed 892 runs for
+  128 steps of 32 sequences (9 rows a run); in step it is 128. A sequence that stops leaves the composition (the step queued with it
+  still gives the others' tokens). ModelsTest "generateBatch()": each sequence's tokens are generate()'s, prompts of different lengths,
+  a stop token, ggml-cuda and the reference backend.
+- The official Qwen3.6-35B-A3B GGUF files carry the multi-token-prediction block as one more block (`blk.40.nextn.*`,
+  `nextn_predict_layers`) and no `recurrent_layers` list: the block is not a layer (its tensors kept as `mtp.gguf.*`, read by nothing
+  yet), the layer types from `full_attention_interval`.
+- Profile of the 35B-A3B on ggml-cuda (`runs/perf/prof/moe-b1`, `moe-b8`; nsys with CUDA graphs traced per node, which slows the
+  step, so shares only): a decode step at B = 1 is about 2100 kernels. The experts' products are ggml's MUL_MAT_ID as in llama.cpp
+  (120 `mul_mat_vec_q` a step, about 13% of the step's GPU time), the Q6_K output head one product of 248320 rows (7%), the routing
+  (softmax, top 8 of 256) about 5%; the rest is many small kernels (346 broadcasts, 364 activation quantisations, 120 row sums a step).
+  The prefill is where the experts cost: a MUL_MAT_ID over a 127-token chunk takes 0.94 ms, 120 of them a chunk. What would move
+  decode: one kernel for a token's 8 experts (gate, up and GLU, then down) with the weighted sum, the head through a 4-bit copy with
+  the candidates' Q6_K rows, and the experts read from an AWQ checkpoint (AutoAWQ stores one tensor per expert: not read).
+- The router of a mixture on ggml-cuda: `Tr::moe_router()` put a reshape between the softmax and what reads it, and ggml-cuda's
+  fusion of the router (TOPK_MOE: soft_max, reshape, argsort, view, get_rows, ...) did not match, so it ran as ten kernels a layer.
+  Without the reshape where the softmax already is [E, T]: one kernel, 2127 -> 1933 kernels a step, and the 35B-A3B at B = 1 goes
+  from 141 to 149.5 tok/s (development run; llama.cpp 149.9). `tests/ggml/moe_router.phpt`. The batch form ([E, T, B]) still has the
+  reshape.
+- **Numbers of this round** (`runs/perf/tables.sh`, `moe-tables.sh`, `exl3.sh`; frozen copy of 8a2a746, one lock hold per row, 2026-11-29
+  21:42 to 2026-11-30 00:30, load average 4 to 11 with two other agents on the machine). **One run per cell, not the median of three**:
+  the GPU lock was shared and a round took hours. Decode tok/s, aggregate (per sequence = aggregate / B); B sequences of a 128-token
+  prompt, 128 new tokens each, greedy; context 264 tokens a sequence (Skein), 512 (vLLM), 256 B + 512 in all (llama.cpp).
+
+  Qwen3.8-27B:
+
+  | Contender | Weights | B = 1 | B = 4 | B = 8 | B = 16 | B = 32 |
+  |---|---|---|---|---|---|---|
+  | Skein, generateBatch() (B = 1: generate()) | AWQ 4-bit | 45.6 | 162.4 | 305.7 | 485.9 | 489.5 |
+  | vLLM 0.26.0 | AWQ 4-bit | 43.8 | 158.9 | 295.5 | 298.4 | does not start (23 cache blocks) |
+  | Skein | Q4_K_M | 37.7 | | | | |
+  | llama.cpp (batched-bench) | Q4_K_M | 37.4 | 120.4 | 205.2 | 321.3 | |
+  | ExLlamaV3 1.3.0, Frode's production flags, no MTP | EXL3 3.5 bpw | 46.6 | | | | |
+  | ExLlamaV3, MTP 6 drafts | EXL3 3.5 bpw | 88.2 | 120.3 | 126.5 | 147.5 | does not fit (out of memory) |
+  | Skein, MTP k = 3 | AWQ 4-bit | 90.1 (acceptance 0.63) | | | | |
+
+  The ExLlamaV3 rows are a smaller model (3.5 bits a weight against 4): a speed bar, not equal quality; its round gave 121 of 128
+  tokens a sequence with MTP (counted as it reports them). With MTP, development runs of this round on the gate prompt (256 tokens):
+  Skein MTP k = 3 91.8 tok/s (acceptance 0.695, the tokens of plain greedy), vLLM MTP on RedHatAI's INT4 checkpoint k = 3 67.3 and
+  k = 4 74.4 at B = 1, 121.2 / 138.5 at B = 4 / 8 (k = 3); vLLM's MTP does not load the cyankiwi AWQ checkpoint on 24 GB.
+
+  Qwen3.6-35B-A3B (bartowski Q4_K_M, 22.3 GB), before the router change:
+
+  | Contender | B = 1 | B = 4 | B = 8 | B = 16 | B = 32 |
+  |---|---|---|---|---|---|
+  | Skein, generateBatch() (B = 1: generate()) | 141.0 | 340.4 | 457.5 | 582.5 | 680.4 |
+  | Skein, generate() in fibers | 141.0 | 338.5 | 445.8 | 561.0 | |
+  | llama.cpp (batched-bench) | 149.9 | 332.1 | 487.0 | 733.8 | 965.5 |
+  | vLLM 0.26.0, QuantTrio AWQ (24 GB) | does not start: no memory for its cache blocks | | | | |
+
+- Open after this round, by order: the medians of three in a quiet window; the 35B-A3B from B = 8 (llama.cpp leads by 6% at 8, 26% at
+  16, 42% at 32: the experts' products and their sum in the batch form, where the rules for one token do not apply); the 27B AWQ at
+  B = 32 (no gain over 16: the 4-bit product runs 16 rows at a time); 3.5-bit GGUF files (IQ3/IQ4 types in GgufFile and the plugin's
+  claims, UD-Q3_K_XL and UD-IQ3_S are downloaded to ~/models/qwen38-27b-gguf-3bpw); the experts from AWQ checkpoints; the MTP block
+  of GGUF files; MTP for several sequences.
+
 ## Training
 
 [README-PHP.md, "Gradients and training"](README-PHP.md#gradients-and-training) covers training.

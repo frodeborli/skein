@@ -17,7 +17,7 @@ function qwen3_5(Weights $weights, array $config, DType $dtype = DType::Float32)
 }
 
 /**
- * The model of a model directory (config.json and safetensors), or of a GGUF file (llama, qwen2, qwen3, qwen3moe, gemma3, qwen35: Skein\gguf\Weights): dispatches on "model_type". Text only:
+ * The model of a model directory (config.json and safetensors), or of a GGUF file (llama, qwen2, qwen3, qwen3moe, gemma3, qwen35, qwen35moe: Skein\gguf\Weights): dispatches on "model_type". Text only:
  * the vision tower of a multimodal checkpoint is ignored.
  *
  * @param DType $dtype the dtype the dense weights are held in (a checkpoint's other dtypes converted once) and of the key/value caches; the activations are
@@ -44,7 +44,7 @@ function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'au
         $m = match ($weights->arch) {
             'gemma3' => new Gemma3($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
             'qwen3moe' => new Qwen3Moe($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
-            'qwen35' => new Qwen3_5($weights, $weights->config(), $compute, 'model.', ...['cacheDtype' => DType::Float16] + $rt),
+            'qwen35', 'qwen35moe' => new Qwen3_5($weights, $weights->config(), $compute, 'model.', ...['cacheDtype' => DType::Float16] + $rt),
             default => new Llama($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
         };
         $m->cacheLayout = 'positions';   // llama.cpp's layout of the caches (ggml fuses the rope with the cache write)
