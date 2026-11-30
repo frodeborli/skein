@@ -4578,7 +4578,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				return bypos ? ggml_view_4d(g, r, D, MAX, Hk, B, (size_t)(D * Hk) * r->nb[0], (size_t)D * r->nb[0], r->nb[1], 0) : ggml_reshape_4d(g, r, D, MAX, Hk, B);
 			};
 			ggml_tensor *gk = gather(kc), *gv = gather(vc), *gm = aux_of(AUX_SLOT_MASK, -1);
-			if (pl->attn_len && MAX > 256) {   /* (round 91) the keys in use: up to the furthest row's (LenView) */
+			if (pl->attn_len && MAX > 256 && !metal) {   /* (round 91) the keys in use: up to the furthest row's (LenView); not on ggml-metal (below) */
 				gk = ggml_view_4d(g, gk, gk->ne[0], gk->ne[1], gk->ne[2], gk->ne[3], gk->nb[1], gk->nb[2], gk->nb[3], 0);
 				gv = ggml_view_4d(g, gv, gv->ne[0], gv->ne[1], gv->ne[2], gv->ne[3], gv->nb[1], gv->nb[2], gv->nb[3], 0);
 				gm = ggml_view_4d(g, gm, gm->ne[0], gm->ne[1], gm->ne[2], gm->ne[3], gm->nb[1], gm->nb[2], gm->nb[3], 0);
@@ -4662,7 +4662,9 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		/* the mask: key m visible to the query at p + i when m <= p + i (and p + i - m < window with one; Float16, rows padded as the kernels want) */
 		int64_t pad = T;   /* no padding of the rows in this ggml */
 		ggml_tensor *mask = aux_of(AUX_MASK, pad);
-		if (pl->attn_len && MAX > 256) {   /* (round 91) the keys in use (LenView), the views made whole and cut before each run */
+		/* (round 100) not on ggml-metal: its flash attention over the cut views (keys and values of fewer positions than the cache, the cut
+		 * mask) was wrong at a sequence's start (Float32 by 0.47, BFloat16 NaN; tests/ggml/attention_len_bf16.phpt): the whole cache there */
+		if (pl->attn_len && MAX > 256 && !metal) {   /* (round 91) the keys in use (LenView), the views made whole and cut before each run */
 			kf = ggml_view_4d(g, kf, kf->ne[0], kf->ne[1], kf->ne[2], kf->ne[3], kf->nb[1], kf->nb[2], kf->nb[3], 0);
 			vf = ggml_view_4d(g, vf, vf->ne[0], vf->ne[1], vf->ne[2], vf->ne[3], vf->nb[1], vf->nb[2], vf->nb[3], 0);
 			mask = ggml_view_2d(g, mask, mask->ne[0], mask->ne[1], mask->nb[1], 0);
@@ -4670,7 +4672,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			pl->len_views.push_back(LenView{ mask, 0, s.operands[5], false, T, MAX });
 			/* (round 100) ggml-vulkan's flash attention reads the mask's rows at their length, not its row stride: of a cut mask (positions in use
 			 * fewer than the cache's) it read other rows' columns (a prefill chunk at the start of a cache of 2,048: off by 0.5). A contiguous copy of
-			 * the cut, there and on the devices not tested for it (Metal); ggml-cuda and ggml-cpu read the strides */
+			 * the cut there; ggml-cuda and ggml-cpu read the strides */
 			if (!cuda && !cpu) mask = ggml_cont(g, mask);
 		}
 		ggml_tensor *q = ggml_permute(g, ggml_reshape_4d(g, cont(O(0).t), D, H, T, B), 0, 2, 1, 3);   /* [D, T, H, B]: flash attention reads q through its strides */

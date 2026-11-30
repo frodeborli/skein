@@ -1,5 +1,5 @@
 --TEST--
-ggml: attention over the keys in use (attention_length used) of Float32 and BFloat16 caches, a plan run at a short length and then at a longer one: as the reference backend (round 100: the graph's layout was made at the first run's length; ggml-cuda's flash attention converts keys and values that are not Float16 into memory sized from it, and wrote past it at the longer length: NaN logits of Llama 3.1 8B from about 2,300 positions)
+ggml: attention over the keys in use (attention_length used) of Float32 and BFloat16 caches, a plan run at a short length and then at a longer one: as the reference backend (round 100: the graph's layout was made at the first run's length; ggml-cuda's flash attention converts keys and values that are not Float16 into memory sized from it, and wrote past it at the longer length: NaN logits of Llama 3.1 8B from about 2,300 positions; ggml-vulkan read the cut mask at its row length: off by 0.5 at a sequence's start; ggml-metal's flash attention over the cut views was wrong there too: the whole cache on Metal)
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --INI--
