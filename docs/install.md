@@ -4,7 +4,7 @@ Skein for PHP is three packages:
 
 | package | what | how |
 |---|---|---|
-| `frodeborli/ext-buffers` (0.2.0-beta1 or later) | the PHP extension `buffers`: `Buffers\Tensor`, `Buffers\DType`, devices | `pie install` |
+| `frodeborli/ext-buffers` (0.2.0-beta2 or later) | the PHP extension `buffers`: `Buffers\Tensor`, `Buffers\DType`, devices | `pie install` |
 | `skein/ext-skein` | the PHP extension `skein`: libskein and its ggml plugin (CUDA, Vulkan, Metal, CPU) | `pie install`, from source |
 | `skein/std` | the PHP library: models, tokenizers, the Generator, training | `composer require` |
 
@@ -67,7 +67,8 @@ composer require skein/std
 php -d memory_limit=-1 -r 'require "vendor/autoload.php"; print_r(Skein\backends());'
 ```
 
-The programs in [AGENTS.md](../AGENTS.md) are the next step.
+Graphs run on the best device found (the first GPU, else ggml's CPU device); `php -r 'require "vendor/autoload.php";
+echo Skein\Project::default()->explain();'` says which. The programs in [AGENTS.md](../AGENTS.md) are the next step.
 
 ## macOS (Apple Silicon)
 

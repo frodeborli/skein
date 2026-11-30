@@ -20,7 +20,7 @@ echo C($e[2]), C($e[1][1]), "\n";
 $s = new Input('s', DType::Float32, [null, 3, null]);
 echo shape($s[0]), shape($s[2][1]), C($s[1], ['s' => T(DType::Float32, [2, 3, 2], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])]), "\n";
 echo E(fn() => $x[3]), "\n", E(fn() => $x[-1]), "\n", E(fn() => $x['a']), "\n", E(fn() => $x[0][0][0][0]), "\n", E(fn() => $x[0][0][0] [0]), "\n";
-echo E(fn() => $s[5]->compute(['s' => T(DType::Float32, [2, 3, 2])])), "\n";
+echo preg_replace('/^ValueError: take\(\): .*out of (bounds|range).*$/s', 'ValueError: take(): an index out of range', E(fn() => $s[5]->compute(['s' => T(DType::Float32, [2, 3, 2])]))), "\n";   /* (the class; each backend words where it found the index) */
 echo var_export(isset($x[1]), true), var_export(isset($x[1.5]), true), var_export(isset($x['a']), true), "\n";
 // lazy
 echo json_encode(array_map('nm', $x[1]->operands)), json_encode($x[1]->operands[0]->attributes), "\n";
@@ -37,7 +37,7 @@ ValueError: Index -1 is out of range for an axis of length 3
 TypeError: An Expression is indexed by an int along its first axis, string given
 Error: Cannot index a 0-d Expression
 Error: Cannot index a 0-d Expression
-ValueError: take(): index 5 is out of bounds for axis 0 with size 2
+ValueError: take(): an index out of range
 truefalsefalse
 ["x","Constant"][]
 Float644.0[]0

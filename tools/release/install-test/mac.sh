@@ -33,7 +33,7 @@ x curl -fsSL -o bin/pie https://github.com/php/pie/releases/download/1.6.0/pie.p
 [ "$(shasum -a 256 bin/pie | cut -d' ' -f1)" = "$PIE_SHA256" ] || { echo "pie.phar: wrong sha256"; exit 1; }
 x curl -fsSL -o bin/composer https://getcomposer.org/download/latest-stable/composer.phar
 chmod +x bin/pie bin/composer
-x "$HP" bin/pie install $CFG frodeborli/ext-buffers:0.2.0-beta1
+x "$HP" bin/pie install $CFG frodeborli/ext-buffers:0.2.0-beta2
 x "$HP" bin/pie repository:add $CFG path "$SRC"
 x "$HP" bin/pie install $CFG 'skein/ext-skein:*@dev'
 x "$P" --ri skein

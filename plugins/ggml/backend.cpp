@@ -365,7 +365,14 @@ struct GT {
 	 * later run that takes rows by them need not read them back to check them (which would wait for the run that writes them) */
 	bool ranged = false;
 	int64_t rlo = 0, rhi = 0;
+	/* (0.1.0-beta1) its bytes fetched to the host once (param_bytes()), for a plan that reads a captured tensor on the host (a weight it converts,
+	 * indices it checks): results stay on the device that computed them, and a later graph may capture one. Only while nothing wrote it */
+	std::shared_ptr<std::vector<uint8_t>> host;
+	uint64_t serial = 0;    /* (never reused, as its address is: what names a weight converted from its host copy) */
+	uint64_t wver = 0;      /* (0.1.0-beta2) its writes so far (gt_written()): a plan that copied it as a weight copies it again when this moved */
+	bool written = false;   /* written after it was made (a run into it, a copy): its values change, so no plan reads them on the host (param_bytes()) */
 };
+static inline void gt_written(GT *g) { if (g) { g->written = true; g->wver++; } }   /* (its host copy stays while it lives: plans and weight caches name it by address) */
 struct GEv { ggml_backend_event_t e = nullptr; ~GEv() { if (e) ggml_backend_event_free(e); } };
 void gt_wait_w(GT *g) { if (g && g->ev) { std::shared_ptr<GEv> e = std::move(g->ev); ggml_backend_event_synchronize(e->e); } }   /* (before reading it) */
 void gt_wait(GT *g) { gt_wait_w(g); if (g && g->ev_r) { std::shared_ptr<GEv> e = std::move(g->ev_r); ggml_backend_event_synchronize(e->e); } }   /* (before writing or freeing it) */
@@ -439,10 +446,25 @@ GT *gt_of_(const DLManagedTensorVersioned *m)
 }
 
 /* a new device tensor of dtype dt (ggml type gt) and shape; the ggml tensor has the reversed shape */
+/* the strides (in elements) of a tensor of dtype dt as the plugin lays its host bytes out (convert_rows(): the packed integers start every row on a
+ * byte, a row of 3 Int4 takes 2 bytes, 4 elements); C order otherwise. Returns the bytes */
+uint64_t packed_strides(int dt, int nd, const int64_t *shape, int64_t *strides)
+{
+	const int per = dt == SK_INT4 || dt == SK_UINT4 ? 2 : dt == SK_INT2 || dt == SK_UINT2 ? 4 : 1;   /* (elements per byte) */
+	int64_t acc = 1;
+	for (int i = nd - 1; i >= 0; i--) {
+		strides[i] = acc;
+		acc *= i == nd - 1 && per > 1 ? (shape[i] + per - 1) / per * per : shape[i];
+	}
+	return per > 1 ? (uint64_t)(acc / per) : sk_dtype_bytes((sk_dtype)dt, acc);
+}
+
 GT *gt_new(int d, int dt, int nd, const int64_t *shape)
 {
 	if (nd > SK_MAX_NDIM) return nullptr;
 	GT *g = new GT();
+	static std::atomic<uint64_t> serials{0};
+	g->serial = ++serials;
 	ggml_init_params ip = { ggml_tensor_overhead() * 2, nullptr, true };
 	int64_t ne[4] = { 1, 1, 1, 1 };
 	for (int i = 0; i < nd; i++) if (nd - 1 - i < 4) ne[nd - 1 - i] = shape[i];
@@ -470,8 +492,8 @@ GT *gt_new(int d, int dt, int nd, const int64_t *shape)
 	g->m.dl_tensor.ndim = nd;
 	sk_dtype_to_dlpack((sk_dtype)dt, &g->m.dl_tensor.dtype);   /* (held(dt): the transfers convert) */
 	g->dt = dt;
-	int64_t acc = 1;
-	for (int i = nd - 1; i >= 0; i--) { g->shape[i] = shape[i]; g->strides[i] = acc; acc *= shape[i]; }
+	for (int i = nd - 1; i >= 0; i--) g->shape[i] = shape[i];
+	packed_strides(dt, nd, shape, g->strides);   /* (0.1.0-beta2: the packed integers' rows padded to a byte, as their host bytes are; C order else) */
 	g->m.dl_tensor.shape = g->shape;
 	g->m.dl_tensor.strides = g->strides;
 	return g;
@@ -860,6 +882,10 @@ struct Plan {
 	std::vector<ScalarCheck> scalar_checks;
 	std::vector<std::pair<int32_t, HostFill>> wdata;   /* weights made on the host: written and uploaded one at a time after allocation */
 	std::vector<std::pair<int32_t, ggml_tensor *>> wparams;        /* params uploaded as they are */
+	/* (0.1.0-beta2) the weights copied from a captured tensor on this device, and that tensor's writes then (GT::wver): copied again before a run
+	 * when a run or a copy wrote it since (a training step's parameters, updated in place, then read by another plan: it read the first values) */
+	struct DevParam { GT *g; ggml_tensor *w; uint64_t ver; };
+	std::vector<DevParam> dev_params;
 	std::map<ggml_tensor *, std::string> wkey;   /* weights that other plans may have made already: what they are made of (a captured tensor, how) */
 	std::map<ggml_tensor *, std::vector<int32_t>> wjoined;   /* weights that are captured tensors (their slots) as they are, one after another (Tr::join_products()) */
 	std::vector<std::shared_ptr<struct WBuf>> held;   /* the weight memory of the plans whose weights this one uses, and its own */
@@ -924,6 +950,9 @@ bool wbuf_restore(WBuf *h);
 /* ---- the translation ---- */
 
 const uint8_t *param_bytes(const sk_program *p, int32_t slot);
+std::shared_ptr<std::vector<uint8_t>> param_host_keep(const sk_program *p, int32_t slot);
+struct GT;
+GT *param_gt(const sk_program *p, int32_t slot);
 bool measure_values(ggml_gallocr_t ga, ggml_cgraph *gf, const int *nodes, const int *leafs, size_t *sizes);
 
 #ifdef SKEIN_GGML_CUDA_KERNELS   /* the plugin's own kernels on ggml-cuda's stream (marlin.cu) */
@@ -1136,7 +1165,26 @@ struct Tr {
 			int64_t bound = (int64_t)1 << (22 - 2 * l);
 			if (rhas[l].empty()) {
 				rhas[l].resize(p->nsteps); rlo[l].resize(p->nsteps); rhi[l].resize(p->nsteps);
-				if (have) host->value_ranges(p, bound, rhas[l].data(), rlo[l].data(), rhi[l].data());
+				if (have) {   /* (0.1.0-beta1) a captured integer tensor on one of ggml's own devices: its values from its host copy (param_bytes()) */
+					std::vector<DLManagedTensorVersioned> hm;
+					std::vector<const DLManagedTensorVersioned *> hp(p->params, p->params ? p->params + p->nparams : p->params);
+					sk_program pc = *p;
+					hm.reserve(p->nsteps);
+					for (uint32_t q = 0; p->params && q < p->nsteps; q++) {
+						const sk_step &ps = p->steps[q];
+						if (ps.kind != SK_STEP_PARAM || ps.index < 0 || (uint32_t)ps.index >= p->nparams || !ints(ps.dtype) || !param_gt(p, (int32_t)q)) continue;
+						const uint8_t *hb = param_bytes(p, (int32_t)q);
+						if (!hb) continue;
+						hm.push_back(*p->params[ps.index]);
+						hm.back().dl_tensor.data = (void *)hb;
+						hm.back().dl_tensor.byte_offset = 0;
+						hm.back().dl_tensor.device = { kDLCPU, 0 };
+						hm.back().dl_tensor.strides = nullptr;
+						hp[ps.index] = &hm.back();
+					}
+					pc.params = hp.data();
+					host->value_ranges(&pc, bound, rhas[l].data(), rlo[l].data(), rhi[l].data());
+				}
 			}
 			bool ok = true, assumed = false;
 			for (int32_t k : need) {
@@ -1568,7 +1616,7 @@ struct Tr {
 		ggml_tensor *t = ggml_new_tensor_2d(pl->mctx, gtype(x.dtype), x.dims[1], x.dims[0]);
 #ifdef SKEIN_GGML_CUDA_KERNELS
 		if (!check) {
-			const uint8_t *b = param_bytes(p, k);
+			const uint8_t *b = param_gt(p, k) ? nullptr : param_bytes(p, k);   /* (a table on the device already: read there, its host copy never registered) */
 			const size_t n = ggml_nbytes(t);
 			if (!b || n < SK_MAPPED_LOOKUP_MIN_BYTES || skein_host_map(b, n) != 0) return mapped_tabs[k] = nullptr;   /* (not mapped: uploaded as any weight) */
 			pl->hmaps.push_back({ b, n });
@@ -1966,16 +2014,27 @@ struct Tr {
 		int64_t ne[4];
 		if (!ne_of(s, ne)) return {};
 		const uint8_t *b = param_bytes(p, k);
+		std::shared_ptr<std::vector<uint8_t>> fetched = param_host_keep(p, k);   /* (a weight on one of ggml's devices: the host copy b points into) */
+		GT *fg = fetched ? param_gt(p, k) : nullptr;   /* (what names the weight: its host bytes, or the device tensor's serial number) */
 		if (!b && !check) { no("a weight of dtype %d that is not in host memory", s.dtype); return {}; }
 		ggml_type gt_ = gtype(to);
 		if (gt_ == GGML_TYPE_COUNT) { no("a weight of dtype %d (ggml holds no %s)", s.dtype, sk_dtype_name((sk_dtype)to)); return {}; }   /* (round 76: UInt64 asserted in ggml) */
 		int64_t n = ne[0] * ne[1] * ne[2] * ne[3];
-		char key[64]; snprintf(key, sizeof key, "cv%d:%p", to, (const void *)b);
+		char key[64];
+		if (fg) snprintf(key, sizeof key, "cv%d:gt%" PRIu64, to, fg->serial);
+		else snprintf(key, sizeof key, "cv%d:%p", to, (const void *)b);
 		bool made = have_weight(gt_, ne, key);
 		uint64_t sb = sk_dtype_bytes((sk_dtype)s.dtype, ne[0]), db = sk_dtype_bytes((sk_dtype)held(to), ne[0]);
 		HostFill h;
-		if (!made) h = [n, row = ne[0], from = s.dtype, b, sb, db, hto = held(to)](uint8_t *d) {
-			par_for(n, row, [&](int64_t lo, int64_t hi) { convert_rows(from, b + lo / row * sb, hto, d + lo / row * db, hi - lo, row); }); };
+		/* (0.1.0-beta2) into the cast's own dtype first, then into the dtype it is held as: the cast's meaning is its dtype's (Complex64 to Bool
+		 * reads the imaginary part, Float64 to Int8 wraps to 8 bits), not the held dtype's (Float32, Int32) */
+		if (!made) h = [n, row = ne[0], from = s.dtype, b, fetched, sb, db, to, hto = held(to)](uint8_t *d) {
+			par_for(n, row, [&](int64_t lo, int64_t hi) {
+				if (to == hto) { convert_rows(from, b + lo / row * sb, hto, d + lo / row * db, hi - lo, row); return; }
+				std::vector<uint8_t> mid((size_t)sk_dtype_bytes((sk_dtype)to, row) * (size_t)((hi - lo) / row) + 1);
+				convert_rows(from, b + lo / row * sb, to, mid.data(), hi - lo, row);
+				convert_rows(to, mid.data(), hto, d + lo / row * db, hi - lo, row);
+			}); };
 		return c = { host_weight(gt_, ne, std::move(h), key), to == SK_BOOL ? SK_BOOL : held(to) };
 	}
 	bool argmax(uint32_t i);
@@ -2038,6 +2097,10 @@ ggml_tensor *permute(Tr &tr, ggml_tensor *x, int nd, const int64_t *axes, const 
 	int ax[4] = { 0, 1, 2, 3 };
 	/* result (ours) axis i = source axis axes[i]; in ggml: result dim (nd-1-i) = source dim (nd-1-axes[i]); ggml_permute(a, p0..p3): source dim j goes to result dim p_j */
 	for (int i = 0; i < nd; i++) ax[nd - 1 - axes[i]] = nd - 1 - i;
+	/* (0.1.0-beta2) ggml_permute() views x as if it were contiguous: a strided view (a slice of a transposed value) whose contiguous size runs past
+	 * its source's memory asserted in ggml (view_offs + size <= the source's bytes); such a view copied first */
+	if (ggml_is_quantized(x->type)) x = ggml_cast(tr.g, x, GGML_TYPE_F32);   /* (a dequantisation read by a permute, not by a product: its values; a device without the copy declines it) */
+	if (x->view_src && x->view_offs + ggml_row_size(x->type, x->ne[0]) * (size_t)(x->ne[1] * x->ne[2] * x->ne[3]) > ggml_nbytes(x->view_src)) x = ggml_cont(tr.g, x);
 	ggml_tensor *r = ggml_permute(tr.g, x, ax[0], ax[1], ax[2], ax[3]);
 	/* (the inverse of a permuted view: that memory as it is. ggml_is_contiguous() passes any stride of an axis of 1, and ggml-cpu's binary
 	 * operations assert their first stride is the element's: such a view copied, round 56) */
@@ -2436,6 +2499,30 @@ bool Tr::step(uint32_t i)
 	 * analysis (sk_step.has_range: shapes, literal values, dtype bounds) proves every integer it reads and makes within 2^24 in magnitude, where
 	 * Float32 holds them exactly; elsewhere (an Int64 input's arithmetic, a product past 2^24) the placement runs it on another device */
 	if (s.kind == SK_STEP_OP && !exact_ints((int32_t)i)) return no("%s of integers not proven within 2^24 (ggml computes integers in Float32)", s.op_name);
+	if (s.kind == SK_STEP_OP && ne[0] * ne[1] * ne[2] * ne[3] > 0) {   /* (0.1.0-beta2) an operand of no elements, a result of some: ggml's kernels divide by the
+		                                                               * operand's rows (SIGFPE on ggml-cpu); the result made without them, or declined */
+		int empty = -1;
+		for (uint32_t j = 0; j < s.noperands && empty < 0; j++) {
+			const sk_step &x = p->steps[s.operands[j]];
+			int64_t n = 1;
+			for (int a = 0; a < x.ndim; a++) n *= x.dims[a];
+			if (x.ndim > 0 && n == 0) empty = (int)j;
+		}
+		if (empty >= 0) {
+			switch (s.op) {
+			case SKOP_CONCAT: break;   /* (its empty parts add nothing: as any concat) */
+			case SKOP_PAD: r = as_dt(filled(ne, (float)s.fv), dt); break;   /* (all padding) */
+			case SKOP_SUM: case SKOP_MATMUL: r = as_dt(filled(ne, 0.0f), dt); break;   /* (sums of nothing) */
+			case SKOP_PROD: r = as_dt(filled(ne, 1.0f), dt); break;
+			case SKOP_SCATTER_ADD: case SKOP_SCATTER_MAX: case SKOP_SCATTER_MIN: case SKOP_UPDATE_SLICE:   /* (no updates: the operand as it is) */
+				if (empty == 0) return no("%s of an operand of no elements", s.op_name);
+				r = as_dt(f32(cont(O(0).t)), dt);
+				break;
+			default: return no("%s of an operand of no elements (ggml's kernels divide by its rows)", s.op_name);
+			}
+			if (r) goto made;
+		}
+	}
 	switch (s.op) {
 	case SKOP_RESHAPE: case SKOP_CONTIGUOUS: {
 		ggml_tensor *x0 = O(0).t;
@@ -2566,7 +2653,7 @@ bool Tr::step(uint32_t i)
 		}
 		if (dt == SK_BOOL) { r = ggml_scale_bias(g, eq0(f32(O(0).t)), -1.0f, 1.0f); break; }   /* x != 0 (NaN too) */
 		if (held(dt) == SK_INT32) {   /* (held as I32; ggml's conversion to I32 truncates, as the cast does) */
-			int bits = (int)sk_dtype_bytes((sk_dtype)dt, 1) * 8;
+			int bits = dt == SK_INT4 || dt == SK_UINT4 ? 4 : dt == SK_INT2 || dt == SK_UINT2 ? 2 : (int)sk_dtype_bytes((sk_dtype)dt, 1) * 8;   /* (packed: their own width, not the byte that holds one) */
 			bool from_int = held(O(0).dt) == SK_INT32;
 			if (bits >= 32 && from_int) { v[i] = { O(0).t, SK_INT32 }; return true; }
 			ggml_tensor *x = f32(cont(O(0).t));
@@ -2588,7 +2675,7 @@ bool Tr::step(uint32_t i)
 			 * every x: an integer below 2^24, a multiple of M's divisors above), and for a signed dtype m - M where m >= M / 2 */
 			float M = bits == 32 ? 4294967296.0f : (float)(1 << bits);
 			ggml_tensor *m = ggml_sub(g, x, ggml_scale(g, ggml_floor(g, ggml_scale(g, x, 1.0f / M)), M));
-			if (dt == SK_INT8 || dt == SK_INT16 || dt == SK_INT32) m = ggml_sub(g, m, ggml_scale(g, ggml_floor(g, ggml_scale(g, m, 2.0f / M)), M));
+			if (dt == SK_INT8 || dt == SK_INT16 || dt == SK_INT32 || dt == SK_INT4 || dt == SK_INT2) m = ggml_sub(g, m, ggml_scale(g, ggml_floor(g, ggml_scale(g, m, 2.0f / M)), M));
 			if (bits == 32) {   /* (x - 2^32 floor(x / 2^32) is exact only where |x| >= 2^31, x a multiple of 256 there: inside the range x is the value) */
 				int64_t xne[4] = { x->ne[0], x->ne[1], x->ne[2], x->ne[3] };
 				m = select(ggml_step(g, ggml_scale_bias(g, ggml_abs(g, x), 1.0f / 2147483648.0f, -1.0f + 1.0f / 16777216.0f)), m, x, xne);
@@ -3382,6 +3469,7 @@ bool Tr::step(uint32_t i)
 			int32_t k = s.operands[1];
 			for (int hop = 0; hop < 8 && p->steps[k].kind == SK_STEP_OP; hop++) {   /* (a captured tensor reshaped or cast between integers: as it is) */
 				const sk_step &q = p->steps[k];
+				if (q.noperands < 1 || q.operands[0] < 0) break;   /* (0.1.0-beta2: an arange or a full of no operands; read past the list, a crash) */
 				int src = p->steps[q.operands[0]].dtype;
 				if (q.op != SKOP_RESHAPE && q.op != SKOP_CONTIGUOUS && q.op != SKOP_BROADCAST_TO && !(q.op == SKOP_CAST && !is_floatish(src) && src != SK_FLOAT64 && src != SK_BOOL)) break;
 				k = q.operands[0];
@@ -3441,6 +3529,7 @@ bool Tr::step(uint32_t i)
 	default:
 		return no("%s is not translated", s.op_name ? s.op_name : "an operation");
 	}
+made:
 	if (!r) return no("%s", s.op_name);
 	if (r->ne[0] != ne[0] || r->ne[1] != ne[1] || r->ne[2] != ne[2] || r->ne[3] != ne[3]) r = shaped(r, ne);
 	/* integers narrower than Int32 (held as Int32, computed in Float32): the arithmetic that can leave their range wrapped into it, as the
@@ -3612,14 +3701,44 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 #undef NOC
 }
 
-/* the bytes of a captured tensor of the program (CONST_PARAMS): host memory only */
+/* the GT of a captured tensor of the program that is one of ggml's own device tensors, whole (not a view into one), or nullptr */
+GT *param_gt(const sk_program *p, int32_t slot)
+{
+	const sk_step &s = p->steps[slot];
+	if (s.kind != SK_STEP_PARAM || !p->params) return nullptr;
+	const DLManagedTensorVersioned *t = p->params[s.index];
+	if (!t || t->dl_tensor.device.device_type == kDLCPU || !contiguous(t->dl_tensor)) return nullptr;
+	GT *g = gt_of(t);
+	if (!g || g->dt != s.dtype || t->dl_tensor.data != g->m.dl_tensor.data || t->dl_tensor.byte_offset != g->m.dl_tensor.byte_offset || numel(t->dl_tensor) != numel(g->m.dl_tensor)) return nullptr;
+	return g;
+}
+
+/* the bytes of a captured tensor of the program (CONST_PARAMS): host memory, or (0.1.0-beta1) a tensor on one of ggml's devices fetched to the host
+ * once (GT::host, valid until the tensor is written; param_host_keep() holds it for a fill that runs later) */
 const uint8_t *param_bytes(const sk_program *p, int32_t slot)
 {
 	const sk_step &s = p->steps[slot];
 	if (s.kind != SK_STEP_PARAM || !p->params) return nullptr;
 	const DLManagedTensorVersioned *t = p->params[s.index];
-	if (!t || t->dl_tensor.device.device_type != kDLCPU || !contiguous(t->dl_tensor)) return nullptr;
-	return (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset;
+	if (!t || !contiguous(t->dl_tensor)) return nullptr;
+	if (t->dl_tensor.device.device_type == kDLCPU) return (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset;
+	GT *g = param_gt(p, slot);
+	if (!g || g->written) return nullptr;   /* (a tensor that runs write, as a decode loop's tokens and positions: read where it is, never baked) */
+	if (!g->host) {
+		std::lock_guard<std::recursive_mutex> lk(g_mu);   /* (support checks call this without the device's lock: a run on the device's worker holds g_mu) */
+		gt_wait_w(g);
+		if (g->layout != LAYOUT_PLAIN) { gt_wait(g); heads_transpose(g->t, g->dev); g->layout = LAYOUT_PLAIN; }   /* (its meaning, in its own order) */
+		auto h = std::make_shared<std::vector<uint8_t>>((size_t)sk_dtype_bytes((sk_dtype)g->dt, numel(t->dl_tensor)) + 1);
+		get_held(g->t, g->dt, h->data(), last_dim(t->dl_tensor));
+		g->host = h;
+	}
+	return g->host->data();
+}
+
+std::shared_ptr<std::vector<uint8_t>> param_host_keep(const sk_program *p, int32_t slot)
+{
+	GT *g = param_gt(p, slot);
+	return g ? g->host : nullptr;
 }
 
 bool Tr::named(uint32_t i, const sk_step &s)
@@ -5466,12 +5585,17 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	pl->allocated = false;
 	pl->alloc->last = pl;
 	if (!same && !pl->placed_known) {   /* (ggml_gallocr_alloc_graph() places only tensors without memory: after another plan's layout, these again) */
+		/* (0.1.0-beta2) and the results computed in their destinations this run, which have memory now but are placed in the graph's on a run
+		 * without a destination: left out, such a result kept its place in the shared buffer from that run on, and computed into freed memory
+		 * once another plan grew the buffer (CUDA "invalid argument" or a crash in a later read) */
+		std::unordered_set<const ggml_tensor *> into;
+		for (const OutSpec &o : pl->outs) if (o.t->data && !o.t->view_src && o.t->op != GGML_OP_NONE) for (auto &r : restore) if (r.first == o.t && !r.second.first) into.insert(o.t);
 		std::set<ggml_tensor *> seen;
 		for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) {
 			ggml_tensor *t = ggml_graph_node(pl->gf, k);
 			for (int j = -1; j < GGML_MAX_SRC; j++) {
 				ggml_tensor *x = j < 0 ? t : t->src[j];
-				if (x && !x->data && seen.insert(x).second) pl->placed.push_back(x);
+				if (x && (!x->data || into.count(x)) && seen.insert(x).second) pl->placed.push_back(x);
 			}
 		}
 		pl->placed_known = true;
@@ -5609,6 +5733,20 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	}
 	if (host_ops) xf.finish();
 	else for (OutSpec &o : pl->outs) if (o.into && o.t->src[1] == o.into) { o.into->data = o.t->data; o.into->buffer = o.t->buffer; }   /* (the copy's view: where the node computes this run) */
+	for (Plan::DevParam &d : pl->dev_params) {   /* (0.1.0-beta2) a captured device tensor written since the plan copied it: copied again */
+		bool live;
+		{ std::lock_guard<std::mutex> lk(gt_mu); live = gt_live.count(d.g) > 0; }
+		if (!live || d.g->wver == d.ver) continue;
+		gt_wait_w(d.g);
+		if (d.g->dev == pl->dev) ggml_backend_tensor_copy(d.g->t, d.w);
+		else {
+			if (d.g->away) gt_home(d.g);
+			HostBytes hb(ggml_nbytes(d.w));
+			ggml_backend_tensor_get(d.g->t, hb.data(), 0, ggml_nbytes(d.w));
+			ggml_backend_tensor_set(d.w, hb.data(), 0, ggml_nbytes(d.w));
+		}
+		d.ver = d.g->wver;
+	}
 	auto compute = [&](bool capturing) { return pl->own_ops ? compute_own_ops(pl, capturing) : ggml_backend_graph_compute_async(pl->be, pl->gf); };
 	bool done = false;   /* (after the uploads, before the reads: in the backend's order) */
 #ifdef SKEIN_GGML_CUDA_KERNELS
@@ -5689,6 +5827,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		const sk_step &s = p->steps[o.step];
 		DLManagedTensorVersioned *dst = outputs[k];
 		if (o.alias_input >= 0) {   /* written in place into the bound memory */
+			if (o.alias_input < (int)pl->ins.size() && inputs) gt_written(gt_of(inputs[pl->ins[o.alias_input].index]));   /* (its values changed) */
 			if (made[k] && dst) {   /* a destination in host memory (round 46: it was left as it was, and the new device tensor handed back
 			                         * instead, which computeInto() drops: a slot pool in host memory, as the Generator keeps it with unified
 			                         * memory (Apple), never advanced) */
@@ -5704,6 +5843,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		GT *dg = gt_of(dst);
 		if (dg && dg->dev == pl->dev && ggml_nbytes(dg->t) == ggml_nbytes(o.t)) {
 			if (!same_memory(dg->t, o.t)) xf.copy(o.t, dg->t);
+			gt_written(dg);   /* (a destination: its values changed) */
 			dg->layout = o.layout;
 			set_range(dg);
 			continue;
@@ -5715,11 +5855,12 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		}
 		if (dst) { st = fail(SK_E_UNSUPPORTED, "ggml: a destination in memory it cannot write"); break; }
 		if (pl->host_results) {   /* (option host_results: a stage of a pipeline hands its results on through host memory, read here on the device's worker) */
-			struct HostR { DLManagedTensorVersioned m; int64_t shape[SK_MAX_NDIM]; void *mem; };
+			struct HostR { DLManagedTensorVersioned m; int64_t shape[SK_MAX_NDIM], strides[SK_MAX_NDIM]; void *mem; };
 			HostR *h = new HostR();
-			int64_t n = 1;
-			for (int a = 0; a < s.ndim; a++) { h->shape[a] = s.dims[a]; n *= s.dims[a]; }
-			h->mem = malloc(std::max(ggml_nbytes(o.t), (size_t)sk_dtype_bytes((sk_dtype)s.dtype, n)) + 1);
+			for (int a = 0; a < s.ndim; a++) h->shape[a] = s.dims[a];
+			const size_t laid = (size_t)packed_strides(s.dtype, s.ndim, h->shape, h->strides);   /* (0.1.0-beta2: packed rows start on a byte) */
+			h->m.dl_tensor.strides = h->strides;
+			h->mem = calloc(1, std::max(ggml_nbytes(o.t), laid) + 1);   /* (zeroed: a packed row's padding is 0) */
 			xf.get_held(o.t, s.dtype, h->mem, s.ndim ? s.dims[s.ndim - 1] : 1, o.layout == LAYOUT_HEADS_T);
 			sk_dtype_to_dlpack((sk_dtype)s.dtype, &h->m.dl_tensor.dtype);
 			h->m.version.major = DLPACK_MAJOR_VERSION;
@@ -6095,6 +6236,14 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	for (ggml_tensor *t = ggml_get_first_tensor(pl->wctx); t; t = ggml_get_next_tensor(pl->wctx, t)) if (!t->data && !t->view_src) own_t.push_back(t);
 	bool any_own = !own_t.empty();
 	pl->wbuf = any_own ? ggml_backend_alloc_ctx_tensors(pl->wctx, pl->be) : nullptr;
+	if (!pl->wbuf && any_own) {   /* (0.1.0-beta2) weights of no elements only: ggml allocates no buffer for nothing (NULL, which is not out of memory) */
+		bool empty = true;
+		for (ggml_tensor *t : own_t) empty = empty && ggml_nbytes(t) == 0;
+		if (empty && (pl->wbuf = ggml_backend_alloc_buffer(pl->be, ggml_backend_get_alignment(pl->be)))) {
+			void *base = ggml_backend_buffer_get_base(pl->wbuf);
+			for (ggml_tensor *t : own_t) ggml_backend_tensor_alloc(pl->wbuf, t, base);
+		}
+	}
 	if (!pl->wbuf && any_own) return oom(pl.get(), "the weights");
 	if (pl->wbuf) {
 		auto own = std::make_shared<WBuf>();
@@ -6131,10 +6280,12 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	}
 	for (auto &h : pl->held) h->users.insert(pl.get());
 	for (auto &wp : pl->wparams) {
-		if (shared.count(wp.second)) continue;
 		const DLManagedTensorVersioned *t = p->params ? p->params[wp.first] : nullptr;
+		GT *gt = t ? gt_of(t) : nullptr;
+		if (gt && (gt->dev == pl->dev || (gt->layout == LAYOUT_PLAIN && gt->t->type == wp.second->type && ggml_nbytes(gt->t) == ggml_nbytes(wp.second) && contiguous(t->dl_tensor))))
+			pl->dev_params.push_back({ gt, wp.second, gt->wver });   /* (a shared one too: this plan may run without its owner; another device's: through the host) */
+		if (shared.count(wp.second)) continue;
 		if (!t) return fail(SK_E_INVALID_ARGUMENT, "ggml: the plan needs the captured tensors (SK_BACKEND_CONST_PARAMS)");
-		GT *gt = gt_of(t);
 		if (gt && gt->dev == pl->dev) { ggml_backend_tensor_copy(gt->t, wp.second); continue; }
 		if (t->dl_tensor.device.device_type != kDLCPU || !contiguous(t->dl_tensor)) {   /* (another device's tensor, or a strided view: packed through the host) */
 			std::vector<uint8_t> b;
@@ -6273,7 +6424,7 @@ sk_status g_transfer(void *, const DLManagedTensorVersioned *src, const char *ds
 		return SK_OK;
 	}
 	/* to the host: a malloc'd copy */
-	struct HostT { DLManagedTensorVersioned m; int64_t shape[SK_MAX_NDIM]; void *mem; };
+	struct HostT { DLManagedTensorVersioned m; int64_t shape[SK_MAX_NDIM], strides[SK_MAX_NDIM]; void *mem; };
 	const DLTensor &sd = src->dl_tensor;
 	if (!sg && !strcmp(dst_device, "cpu") && sd.device.device_type == kDLExtDev && sd.device.device_id >= DEV_BASE && sd.device.device_id < DEV_BASE + (int)devs.size()
 		&& numel(sd) == 0 && sd.ndim <= SK_MAX_NDIM) {   /* (no elements: a view of no memory of ours, which gt_of() cannot find) */
@@ -6295,8 +6446,11 @@ sk_status g_transfer(void *, const DLManagedTensorVersioned *src, const char *ds
 	if (!sg || strcmp(dst_device, "cpu")) return SK_E_UNSUPPORTED;
 	HostT *h = new HostT();
 	if (sg->layout != LAYOUT_PLAIN) { heads_transpose(sg->t, sg->dev); sg->layout = LAYOUT_PLAIN; }   /* its meaning, in its own order */
-	size_t bytes = held(sg->dt) == sg->dt ? ggml_nbytes(sg->t) : (size_t)sk_dtype_bytes((sk_dtype)sg->dt, numel(src->dl_tensor));
-	h->mem = malloc(bytes ? bytes : 1);
+	/* (0.1.0-beta2) the packed integers' rows start on a byte (get_held() writes them so): the bytes and strides of that layout (the dense size was
+	 * a byte short per odd row, written past the end) */
+	const size_t laid = (size_t)packed_strides(sg->dt, src->dl_tensor.ndim, src->dl_tensor.shape, h->strides);
+	size_t bytes = held(sg->dt) == sg->dt ? ggml_nbytes(sg->t) : laid;
+	h->mem = calloc(1, bytes ? bytes : 1);   /* (zeroed: a packed row's padding is 0, as the reference backend's) */
 	get_held(sg->t, sg->dt, h->mem, last_dim(src->dl_tensor));
 	h->m = sg->m;
 	h->m.dl_tensor.ndim = src->dl_tensor.ndim;
@@ -6306,7 +6460,7 @@ sk_status g_transfer(void *, const DLManagedTensorVersioned *src, const char *ds
 	h->m.dl_tensor.byte_offset = 0;
 	h->m.dl_tensor.device = { kDLCPU, 0 };
 	h->m.dl_tensor.shape = h->shape;
-	h->m.dl_tensor.strides = nullptr;
+	h->m.dl_tensor.strides = h->strides;
 	h->m.manager_ctx = h;
 	h->m.deleter = [](DLManagedTensorVersioned *m) { HostT *x = (HostT *)m->manager_ctx; free(x->mem); delete x; };
 	*out = &h->m;
@@ -6322,6 +6476,7 @@ sk_status g_copy(void *, DLManagedTensorVersioned *dst, const DLManagedTensorVer
 	gt_wait(dg); gt_wait_w(sg);
 	if (sg && sg->layout != LAYOUT_PLAIN) gt_wait(sg);
 	if (dg) dg->ranged = false;
+	gt_written(dg);
 	if (dg && sg) { if (ggml_nbytes(dg->t) != ggml_nbytes(sg->t)) return SK_E_UNSUPPORTED; ggml_backend_tensor_copy(sg->t, dg->t); dg->layout = sg->layout; return SK_OK; }
 	if (sg && sg->layout != LAYOUT_PLAIN) { heads_transpose(sg->t, sg->dev); sg->layout = LAYOUT_PLAIN; }
 	if (dg) dg->layout = LAYOUT_PLAIN;

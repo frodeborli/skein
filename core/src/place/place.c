@@ -1345,9 +1345,15 @@ done_dp:
 			st[s].time = tp[(size_t)blks[s].dev * W + last] - tp[(size_t)blks[s].dev * W + first] + (host ? 0 : pf->run_ovh);
 			if (s > 0) st[s].time += hop_time(&(dpc){ .nd = nd, .pr = pr }, blks[s - 1].dev, blks[s].dev, c.cross_typ[first]);
 			total += st[s].time;
-			if (!host && st[s].dev->kind == PL_CPU) {
-				out->cpu_weights += a.weights;
-				for (uint32_t k = first; k < last; k++) if (p->steps[c.op_step[k]].op == SKOP_MATMUL) out->cpu_ops++;
+			if (st[s].dev && st[s].dev->kind == PL_CPU) {   /* (a host stage too: its products are a choice the report states) */
+				if (!host) out->cpu_weights += a.weights;
+				for (uint32_t k = first; k < last; k++) {
+					if (p->steps[c.op_step[k]].op != SKOP_MATMUL) continue;
+					bool gpu_could = false;   /* (0.1.0-beta2) a GPU that runs it and holds the stage's weights: the CPU was the faster choice, no warning */
+					for (uint32_t d = 0; d < nd && !gpu_could; d++)
+						gpu_could = devs[d].dev->kind != PL_CPU && (!in->allow || in->allow(in->allow_ctx, c.op_step[k], d)) && a.weights <= usable[d];
+					if (gpu_could) out->cpu_ops_speed++; else if (!host) out->cpu_ops++;
+				}
 			}
 		}
 		sacc_free(&a);
@@ -2000,5 +2006,7 @@ void pl_place_explain(const pl_place_in *in, const pl_plan_out *o, smart_str *s)
 		fmt_bytes(b1, sizeof b1, in->devs[d]->plan_extra);
 		smart_str_append_printf(s, "The compiled work on %s needs %s more than estimated; the plan keeps that much free there.\n", in->devs[d]->name, b1);
 	}
+	if (o->cpu_ops_speed)   /* (0.1.0-beta2) a choice, not a warning */
+		smart_str_append_printf(s, "%u matrix multiplications run on the CPU although a GPU could run them: the plan estimated the CPU faster for them (small products, where moving the values to a GPU costs more).\n", o->cpu_ops_speed);
 }
 

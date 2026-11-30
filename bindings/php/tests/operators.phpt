@@ -34,9 +34,13 @@ $compound = [
 /* Skein's result (computed with x = $xv) against ext-buffers' eager one: equal values, dtype and errors */
 $bad = 0;
 $check = function (string $what, callable $skein, callable $eager, array $in) use (&$bad) {
-    $s = E(function () use ($skein, $in) { $r = $skein(); return $r instanceof Skein\Expression ? $r->compute($in) : $r; });
-    $e = E($eager);
-    if ($s !== $e) { $bad++; echo "$what\n  skein: $s\n  eager: $e\n"; }
+    $sv = $ev = null;
+    $s = E(function () use ($skein, $in, &$sv) { $r = $skein(); return $sv = $r instanceof Skein\Expression ? $r->compute($in) : $r; });
+    $e = E(function () use ($eager, &$ev) { return $ev = $eager(); });
+    /* (floats: within the rounding of a device the default project picks, a GPU's division one ulp off; dtypes, shapes, integers and errors exactly) */
+    $rel = ['Float32' => 1e-6, 'Float16' => 1e-3, 'BFloat16' => 8e-3][$sv?->dtype->name ?? ''] ?? null;
+    $close = $rel && $sv instanceof Buffers\Tensor && $ev instanceof Buffers\Tensor && $sv->dtype === $ev->dtype && $sv->shape->toArray() === $ev->shape->toArray() && near($sv->toArray(), $ev->toArray(), $rel);
+    if ($s !== $e && !$close) { $bad++; echo "$what\n  skein: $s\n  eager: $e\n"; }
 };
 
 $sets = [

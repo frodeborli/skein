@@ -750,6 +750,10 @@ enum { SK_RESIDE_DEVICE = 0, SK_RESIDE_HOST = 1, SK_RESIDE_DROP = 2, SK_RESIDE_S
 SK_API sk_status sk_project_create(sk_project **out);
 /* The process' default project (retained): every device found, default settings, no budgets; nothing changes it. Graphs not attached to another belong to it. */
 SK_API sk_status sk_project_default(sk_project **out);
+/* (0.1.0-beta1) The default project runs a graph that names no device on the best device found (the GPU with the most free memory, else the CPU
+ * device of a backend other than the reference backend). A binding whose host code cannot read results on a device calls this before the first
+ * run: the default project then keeps to the reference backend, and explain() gives `reason` (copied). */
+SK_API void sk_default_device_off(const char *reason);
 SK_API void sk_project_retain(sk_project *p);
 SK_API void sk_project_release(sk_project *p);
 /* A device the project may use ("ggml:ggml-cuda:0", or a device name): at most budget bytes, or the fraction of the device's memory (0: no

@@ -926,10 +926,13 @@ static void tensor_identity(std::string &k, const DLManagedTensorVersioned *m)
 	k.push_back((m->flags & DLPACK_FLAG_BITMASK_READ_ONLY) ? 1 : 0);
 }
 
+static thread_local bool tl_plan_declined;   /* plan_for() failed because the backend does not run the program */
+
 static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec *be, const std::string &opt_key, const std::vector<std::string> &options_in,
 	std::shared_ptr<Prog> sprog = nullptr, const std::string &spec_key = "")
 {
 	std::vector<std::string> options = options_in;
+	tl_plan_declined = false;
 	Policy pol;
 	if (!resolve_policy(ctx, options, pol)) return nullptr;
 	if (pol.num == SK_NUMERICS_AUTO && be != &placer_rec) pol.num = keeps_q8_1(pol.num, pol.prio, be, pol.device) ? SK_NUMERICS_MIXED : SK_NUMERICS_EXACT;   /* (resolved for the device; a placement resolves it per stage) */
@@ -969,6 +972,7 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		ap->params = nullptr;
 	}
 	if (!asked) {   /* (with a front: what the backend compiles, without the lookups) */
+		tl_plan_declined = true;
 		for (const sk_step &s : prog->steps) {
 			if (s.kind == SK_STEP_OP && s.op == SKOP_EXTERNAL) {
 				char why[200];
@@ -1005,6 +1009,9 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		prog->p.param_offsets = nullptr;
 		if (st != SK_OK || !plan) {
 			if (last_status() == SK_OK) fail(st != SK_OK ? st : SK_E_BACKEND, "Backend '%s' could not compile the graph", be->name.c_str());
+			/* (0.1.0-beta2) SK_E_UNSUPPORTED from compile: the backend declines the program on the device the options name, which its supports()
+			 * (asked without options) could not tell: a decline as that one's (a default device falls back: ggml-cuda has no copy out of Q4_K) */
+			if (st == SK_E_UNSUPPORTED) tl_plan_declined = true;
 			return nullptr;
 		}
 		c = std::make_shared<Compiled>();
@@ -1709,6 +1716,49 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 	return SK_OK;
 }
 
+/* (0.1.0-beta1) The default project put a graph that names no device on the best device found (default_target()), and that device's backend
+ * declines it (an operation or a dtype it does not run): instead of failing, the graph moves to the next of: placed over that device, its
+ * backend's CPU device and the reference backend (the parts the device does not run go to the others, the rest stays); that CPU device alone;
+ * the reference backend. The graph keeps the stage it got to; explain() lists each move and why (the default project's events). */
+static sk_status default_fall_back(sk_graph *g, Bound *b, const sk_binding *inputs, size_t ninputs, RunPrep &rp)
+{
+	std::string why = last_error() && last_error()->message ? last_error()->message : "it declines the graph";
+	if (size_t cut = why.find(". To run it anyway"); cut != std::string::npos) why.erase(cut);   /* (the advice: what this does) */
+	if (!why.empty() && why.back() == '.') why.pop_back();
+	std::vector<std::string> kept;   /* (the graph's policy keys stay: the recipe's settings) */
+	for (const std::string &o : g->options) { std::string k = o.substr(0, o.find('=')); if (is_policy_key(k) || k == "require_kernels") kept.push_back(o); }
+	std::string from = g->default_stage == 0 ? g->default_dev : g->default_stage == 1 ? "a placement over " + g->default_dev + (g->default_cpu.empty() ? "" : ", " + g->default_cpu) + " and reference:cpu" : g->default_cpu;
+	g->default_stage++;
+	if (g->default_stage == 2 && g->default_cpu.empty()) g->default_stage = 3;
+	g->options.clear();
+	std::string to;
+	if (g->default_stage == 1) {
+		g->backend = "";
+		std::string d = "devices=[\"" + g->default_dev + "\"" + (g->default_cpu.empty() ? "" : ",\"" + g->default_cpu + "\"") + ",\"reference:cpu\"]";
+		g->options.push_back(d);
+		g->options.push_back("__default_fallback=1");
+		to = "placed over " + g->default_dev + (g->default_cpu.empty() ? "" : ", " + g->default_cpu) + " and reference:cpu (the parts " + g->default_dev + " does not run go to the others)";
+	} else if (g->default_stage == 2) {
+		size_t c = g->default_cpu.find(':');
+		g->backend = g->default_cpu.substr(0, c);
+		g->options.push_back("device=\"" + g->default_cpu.substr(c + 1) + "\"");
+		to = "on " + g->default_cpu;
+	} else {
+		g->backend = "reference";
+		to = "on the reference backend";
+	}
+	for (const std::string &o : kept) g->options.push_back(o);
+	g->opt_key.clear();
+	for (const std::string &o : g->options) { g->opt_key.append(o); g->opt_key.push_back(0); }
+	clear_error();
+	default_project_event("a graph that names no device (outputs " + (g->out_names.empty() ? std::string("none") : g->out_names[0] + (g->out_names.size() > 1 ? ", ..." : "")) + ") does not run "
+		+ (g->default_stage == 1 ? "on " : "as ") + from + ": " + why + ". It runs " + to + " from now on");
+	RunPrep fresh;
+	fresh.names = rp.names;
+	rp = fresh;
+	return prepare_bound(g, b, inputs, ninputs, rp);
+}
+
 sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, RunPrep &rp)
 {
 	std::lock_guard<std::recursive_mutex> lock(g->mu);
@@ -1728,7 +1778,9 @@ sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const s
 	}
 	if (!check_dims(g, inputs, ninputs)) return last_status();
 	for (uint32_t i : req) rp.names.push_back(g->out_names[i].c_str());
-	return prepare_bound(g, slot.get(), inputs, ninputs, rp);
+	sk_status st = prepare_bound(g, slot.get(), inputs, ninputs, rp);
+	while (st != SK_OK && tl_plan_declined && g->default_soft && g->default_stage < 3) st = default_fall_back(g, slot.get(), inputs, ninputs, rp);
+	return st;
 }
 
 /* ---- running ---- */
@@ -2069,6 +2121,11 @@ static sk_graph *graph_copy(const sk_graph *g, bool with_outputs)
 		for (sk_expr *o : g->ins) n->ins.push_back(retain(o));
 	}
 	n->backend = g->backend;
+	n->where_named = g->where_named;
+	n->default_soft = g->default_soft;
+	n->default_dev = g->default_dev;
+	n->default_cpu = g->default_cpu;
+	n->default_stage = g->default_stage;
 	n->options = g->options;
 	n->opt_key = g->opt_key;
 	n->dims = g->dims;
@@ -2524,6 +2581,7 @@ SK_API sk_status sk_graph_with_backend(const sk_graph *g, const sk_backend_spec 
 	if (!automatic && !backend_find(spec->backend)) return fail(SK_E_VALUE, "Unknown backend '%s'", spec->backend);
 	ng = graph_copy(g, true);
 	ng->backend = automatic ? "" : spec->backend;
+	ng->where_named = true;
 	std::vector<std::string> kept;   /* the graph's policy keys stay unless the spec sets them (the recipe's settings, then where its project runs it) */
 	for (const std::string &o : ng->options) {
 		std::string k = o.substr(0, o.find('='));

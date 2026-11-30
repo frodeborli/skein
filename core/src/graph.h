@@ -183,6 +183,13 @@ struct sk_graph {
 	std::vector<sk_expr *> ins;                /* held */
 	std::vector<sk_named_expr> outs_view, ins_view;
 	std::string backend;
+	bool where_named = false;                  /* sk_graph_with_backend() said where it runs (a backend, devices or a placement; backend is "" for
+	                                            * an automatic one): the default project then leaves it there (round 97) */
+	bool default_soft = false;                 /* the default project chose its device (nothing named one): a graph that device's backend does not
+	                                            * run (an operation or dtype it declines) falls back instead of failing (prepare(): default_stage) */
+	std::string default_dev, default_cpu;      /* that device ("ggml:ggml-cuda:0") and its backend's CPU device ("ggml:ggml-cpu:0", or "") */
+	int default_stage = 0;                     /* 0 the device; 1 placed over it, its backend's CPU device and the reference backend; 2 that CPU
+	                                            * device; 3 the reference backend */
 	std::vector<std::string> options;
 	std::string opt_key;
 	std::vector<std::string> metadata;         /* sk_graph_with_metadata(): "key=value" (not part of plans: a description) */

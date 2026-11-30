@@ -118,14 +118,19 @@ PHP_FUNCTION(Skein_ready)
 {
 	zend_object *t;
 	ps_dl dl;
-	sk_waitable w;
 
 	ZEND_PARSE_PARAMETERS_START(1, 1)
 		Z_PARAM_OBJ_OF_CLASS(t, buffers_get_class(BUFFERS_CE_TENSOR))
 	ZEND_PARSE_PARAMETERS_END();
-	if (!ps_tensor_dlpack(t, &dl)) RETURN_THROWS();
-	if (sk_tensor_ready(ps_ctx(), &dl.m, &w) != SK_OK) { ps_throw(); RETURN_THROWS(); }
-	if (w.handle < 0) return;
+	if (!ps_tensor_dlpack(t, &dl) || !ps_wait_tensor(&dl.m)) RETURN_THROWS();
+}
+
+bool ps_wait_tensor(const DLManagedTensorVersioned *t)
+{
+	sk_waitable w;
+
+	if (sk_tensor_ready(ps_ctx(), t, &w) != SK_OK) { ps_throw(); return false; }
+	if (w.handle < 0) return true;
 	int fd = (int)w.handle;
 	zval *waiter = ps_waiter();
 	if (waiter && EG(active_fiber)) {
@@ -146,6 +151,7 @@ PHP_FUNCTION(Skein_ready)
 	struct pollfd pf = { fd, POLLIN, 0 };
 	if (!EG(exception)) while (poll(&pf, 1, -1) < 0 && errno == EINTR) {}   /* (a waiter that returned early, or none: the work is waited for here) */
 	close(fd);
+	return !EG(exception);
 }
 
 void ps_job_rshutdown(void)

@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <deque>
 #include <thread>
+#include <set>
 #include <ctime>
 #include <cmath>
 #include <cstring>
@@ -295,6 +296,69 @@ struct sk_project {
 namespace {
 
 /* the default project: every device found, default settings; nothing changes it (round 60) */
+/* Where the default project runs a graph that names no backend or device (round 97, Frode's rule): a GPU (a device whose backend says it is
+ * one, sk_backend_device.kind; not a remote one: rpc://), the one with the most free memory (free_memory; the first found where none says or
+ * they are equal; one card reached through two backends or APIs, as ggml-cuda:0 and ggml-vulkan:0 are, counts once, as the first of them by
+ * its physical id), else the first CPU compute device of a backend other than the reference backend (ggml-cpu:0), else the reference backend,
+ * which otherwise runs only where it is named. Chosen once, when first asked (the plugins are loaded by then); "backend:device", or "" for
+ * the reference backend, and why in words. */
+static std::mutex default_target_mu;
+static std::string default_target_off;   /* sk_default_device_off()'s reason */
+
+void default_device_off(const char *reason)
+{
+	std::lock_guard<std::mutex> l(default_target_mu);
+	default_target_off = reason && *reason ? reason : "the binding turned it off";
+}
+
+static const std::pair<std::string, std::string> &default_target()
+{
+	static bool done;
+	static std::pair<std::string, std::string> t;
+	std::lock_guard<std::mutex> l(default_target_mu);
+	if (done) return t;
+	done = true;
+	if (!default_target_off.empty()) { t = { "", default_target_off }; return t; }
+	std::string gpu, cpu;
+	uint64_t gpu_free = 0;
+	size_t ngpu = 0;
+	std::set<std::string> cards;
+	for (size_t i = 0; i < backend_count(); i++) {
+		BackendRec *be = backend_at(i);
+		const sk_backend_device *ds = nullptr;
+		size_t n = 0;
+		if (be == &placer_rec || be->name == "reference" || !be->b.devices || backend_devices(be, &ds, &n) != SK_OK) { clear_error(); continue; }
+		for (size_t k = 0; k < n; k++) {
+			if (!ds[k].name || (ds[k].physical_id && !strncmp(ds[k].physical_id, "rpc://", 6))) continue;
+			std::string full = be->name + ":" + ds[k].name;
+			if (ds[k].kind == SK_DEVICE_KIND_GPU) {
+				if (ds[k].physical_id && *ds[k].physical_id && !cards.insert(ds[k].physical_id).second) continue;
+				ngpu++;
+				if (gpu.empty() || ds[k].free_memory > gpu_free) { gpu = full; gpu_free = ds[k].free_memory; }
+			} else if (ds[k].kind == SK_DEVICE_KIND_CPU && cpu.empty()) cpu = full;
+		}
+	}
+	if (!gpu.empty()) t = { gpu, ngpu == 1 ? std::string("the GPU found")
+		: gpu_free ? "the GPU with the most free memory (" + std::to_string(gpu_free >> 20) + " MiB) of " + std::to_string(ngpu)
+		: "the first of " + std::to_string(ngpu) + " GPUs found (their free memory is not known)" };
+	else if (!cpu.empty()) t = { cpu, "no GPU was found; the CPU device of a backend other than the reference backend" };
+	else t = { "", "no GPU and no CPU device of another backend was found" };
+	return t;
+}
+
+/* the first CPU device of backend be ("ggml:ggml-cpu:0"), or "" */
+static std::string cpu_device_of(const std::string &be)
+{
+	for (size_t i = 0; i < backend_count(); i++) {
+		BackendRec *r = backend_at(i);
+		const sk_backend_device *ds = nullptr;
+		size_t n = 0;
+		if (r->name != be || !r->b.devices || backend_devices(r, &ds, &n) != SK_OK) { clear_error(); continue; }
+		for (size_t k = 0; k < n; k++) if (ds[k].name && ds[k].kind == SK_DEVICE_KIND_CPU) return be + ":" + ds[k].name;
+	}
+	return "";
+}
+
 sk_project *default_project()
 {
 	static sk_project *p = [] { sk_project *x = new sk_project; x->is_default = true; return x; }();
@@ -1426,6 +1490,15 @@ SK_API sk_status sk_project_create(sk_project **out)
 	return SK_OK;
 }
 
+SK_API void sk_default_device_off(const char *reason) { default_device_off(reason); }
+
+void sk::default_project_event(const std::string &text)
+{
+	sk_project *p = default_project();
+	std::lock_guard<std::mutex> l(p->mu);
+	p->event(text);
+}
+
 SK_API sk_status sk_project_default(sk_project **out)
 {
 	if (!out) return fail(SK_E_INVALID_ARGUMENT, "sk_project_default(): NULL argument");
@@ -1773,6 +1846,11 @@ static std::string settings_words(sk_project *p)
 	std::string s = "Settings:\n  devices: ";
 	s += devs.empty() ? std::string("every device found (autodetected)") : devs + " (from " + (p->devices_source.empty() ? std::string("the program") : p->devices_source) + ")";
 	s += "\n";
+	if (p->is_default) {
+		const auto &t = default_target();
+		s += "  a graph that names no device runs on: " + (t.first.empty() ? std::string("the reference backend") : t.first) + " (" + t.second
+			+ "; a graph or a project that names a backend or device runs there, the reference backend too)\n";
+	}
 	for (const char *k : SETTING_KEYS) {
 		auto it = p->settings.find(k);
 		if (it == p->settings.end()) continue;
@@ -1913,7 +1991,12 @@ SK_API sk_status sk_project_graph(sk_project *p, const sk_graph *recipe_c, sk_gr
 	for (auto &e : set) if (!e.first.compare(0, 7, "option.")) om[e.first.substr(7)] = e.second.value;
 	for (auto &e : ent.kv) if (!e.first.compare(0, 7, "option.")) om[e.first.substr(7)] = e.second;
 	for (auto &e : om) opts.push_back(e.first + "=" + e.second);
-	bool spec = backend || placement || !devs.empty() || !opts.empty();
+	bool spec = backend || placement || !devs.empty() || !opts.empty(), by_default = false;
+	if (p->is_default && !spec && !recipe->where_named) {   /* the default project, nothing said where (added with a name or rank or not): the
+		                                                     * best device found (default_target()), unless only the reference backend is there */
+		const std::string &t = default_target().first;
+		if (!t.empty()) { devs = { t }; spec = true; by_default = true; }
+	}
 	if (p->is_default && !has && !spec) { sk_graph_retain(recipe); *out = recipe; return SK_OK; }   /* (the default project, nothing said: the recipe's own graph) */
 	uint64_t gen;   /* (what its graph is made of: a change to another recipe or to a budget leaves this one's graph, its queue and its counters) */
 	{
@@ -1957,6 +2040,13 @@ SK_API sk_status sk_project_graph(sk_project *p, const sk_graph *recipe_c, sk_gr
 		sk_graph_release(cur);
 		if (st != SK_OK) return st;
 		cur = ng;
+		if (by_default) {   /* (a graph its backend declines falls back: graph.cpp, default_fall_back()) */
+			cur->default_soft = true;
+			std::string t = default_target().first;
+			cur->default_dev = t;
+			cur->default_cpu = cpu_device_of(t.substr(0, t.find(':')));
+			if (cur->default_cpu == t) cur->default_cpu.clear();   /* (the target is a CPU device already) */
+		}
 	}
 	std::vector<std::string> pol, stg;
 	for (auto &e : ent.kv) { if (is_policy_setting(e.first)) pol.push_back(e.first + "=" + e.second); else if (!e.first.compare(0, 6, "stage.")) stg.push_back(e.first + "=" + e.second); }

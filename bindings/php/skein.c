@@ -4,6 +4,9 @@
 #include "ext/standard/info.h"
 #include "ext/spl/spl_exceptions.h"
 #include "zend_exceptions.h"
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 #include "ext/json/php_json.h"
 #include "skein_arginfo.h"
 #include "onnx/onnx.h"
@@ -199,11 +202,25 @@ PHP_MINIT_FUNCTION(skein)
 		ZVAL_EMPTY_ARRAY(&empty);
 		zend_declare_typed_property(ps_ce_does_not_fit, zend_string_init_interned("breakdown", sizeof("breakdown") - 1, 1), &empty, ZEND_ACC_PUBLIC, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_ARRAY));
 	}
-	/* (0.1.0-beta1) ext-buffers' API only grows: a later version keeps every function and meaning of the earlier ones and appends fields; skein
-	 * runs against the API it was built for or any later one */
-	if (buffers_api_version() < BUFFERS_API_VERSION) {
-		zend_error(E_CORE_ERROR, "skein needs ext-buffers API %d or later (it was built for it), found %d: update ext-buffers", BUFFERS_API_VERSION, buffers_api_version());
+	/* (0.1.0-beta1) ext-buffers' API only grows: a later version keeps every function and meaning of the earlier ones and appends fields. skein
+	 * runs against API 3 or later; the functions of API 4 (host copies of device results) are looked up here, not linked, so that it also loads
+	 * with API 3, where the default project keeps to the reference backend (its results stay in host memory, which PHP reads) */
+	if (buffers_api_version() < 3) {
+		zend_error(E_CORE_ERROR, "skein needs ext-buffers API 3 or later, found %d: update ext-buffers", buffers_api_version());
 		return FAILURE;
+	}
+	memset(&ps_b4, 0, sizeof ps_b4);
+#ifndef _WIN32
+	if (buffers_api_version() >= 4) {
+		ps_b4.register_host_access = (zend_result (*)(zend_class_entry *, buffers_host_copy_fn))dlsym(RTLD_DEFAULT, "buffers_register_host_access");
+		ps_b4.invalidate = (void (*)(zend_object *))dlsym(RTLD_DEFAULT, "buffers_buffer_invalidate_host_copy");
+		ps_b4.uploaded = (void (*)(zend_object *))dlsym(RTLD_DEFAULT, "buffers_buffer_host_copy_uploaded");
+		ps_b4.copies = (uint64_t (*)(zend_object *))dlsym(RTLD_DEFAULT, "buffers_buffer_host_copies");
+	}
+#endif
+	if (!ps_b4.register_host_access || !ps_b4.invalidate || !ps_b4.uploaded || !ps_b4.copies) {
+		memset(&ps_b4, 0, sizeof ps_b4);
+		sk_default_device_off("ext-buffers API 3: PHP cannot read results on a device, so the default project runs on the reference backend; ext-buffers 0.2.0-beta2 (API 4) lifts this");
 	}
 	if (sk_abi_version() != SKEIN_ABI_VERSION) {
 		zend_error(E_CORE_ERROR, "skein was built for libskein ABI %d, found %u", SKEIN_ABI_VERSION, sk_abi_version());
@@ -243,6 +260,9 @@ PHP_RINIT_FUNCTION(skein)
 	ps_callbacks_rinit();
 	zend_hash_init(&PSG(snapshots), 8, NULL, NULL, 0);   /* (Tensor -> the DLPack tensor of its latest snapshot's leaf, not counted) */
 	PSG(snapshots_on) = true;
+	zend_hash_init(&PSG(devbufs), 8, NULL, NULL, 0);
+	PSG(devbufs_on) = true;
+	PSG(devcopies) = 0;
 	return SUCCESS;
 }
 

@@ -10,15 +10,19 @@
 
 void ps_too_many_dims(int ndim) { zend_value_error("Skein supports up to %d dimensions; reshape first (this tensor has %d)", SK_MAX_NDIM, ndim); }
 
+static bool upload_host_copy(zend_object *buffer, const buffers_buffer_info *bi);
+
 static bool fill_dlpack(zend_object *tensor, DLManagedTensorVersioned *m, int64_t *shape, int64_t *strides, buffers_tensor_info *ti_out, buffers_buffer_info *bi_out)
 {
 	buffers_tensor_info ti;
 	buffers_buffer_info bi;
 	const buffers_dtype_desc *d;
 
+	memset(&bi, 0, sizeof bi);   /* (the fields of API 4 stay false with API 3) */
 	if (buffers_tensor_get_info(tensor, &ti) == FAILURE || buffers_buffer_get_info(ti.buffer, &bi) == FAILURE) return false;
 	if (ti.ndim > SK_MAX_NDIM) { ps_too_many_dims(ti.ndim); return false; }
 	if (bi.host_accessible && buffers_buffer_ensure_ready(ti.buffer) == FAILURE) return false;
+	if (!bi.host_accessible && bi.has_host_copy && bi.host_copy_dirty && !upload_host_copy(ti.buffer, &bi)) return false;   /* (PHP wrote it) */
 	d = buffers_dtype_describe(ti.dtype);
 	if (d->size > 1 && (uintptr_t)ti.data % d->size) {
 		/* backends read elements through typed pointers; a view at an odd byte offset is copied by the caller first */
@@ -84,6 +88,7 @@ void ps_snapshots_rshutdown(void)
 {
 	PSG(snapshots_on) = false;
 	zend_hash_destroy(&PSG(snapshots));
+	ps_devbufs_rshutdown();
 }
 
 /* whether the numbers of tensor t are those of the snapshot leaf (the same dtype, shape and bytes; t C-contiguous, a dtype of whole bytes) */
@@ -237,6 +242,191 @@ static void dlpack_buffer_deleter(void *ctx)
 	if (m->deleter) m->deleter(m);
 }
 
+/* ---- host copies of device results (ext-buffers C API 4) ----
+ * A result on a device is a Buffer over its device memory. PHP code reads it through a host copy that ext-buffers keeps: ps_buffer_host_copy()
+ * downloads it once (the backend converts what it holds in another form, so the download goes through the result's own DLPack tensor, which
+ * devbufs finds by the buffer's base address). PHP writes go to the copy; fill_dlpack() uploads a written copy before the tensor is used. */
+typedef struct {
+	DLManagedTensorVersioned *m;   /* the result (released by the buffer's deleter) */
+	uint8_t *base;                 /* the buffer's byte 0; element 0 of m is at base + view_off */
+	int64_t view_off;
+	size_t length;
+	zend_object *buf;              /* the Buffer (its deleter frees this) */
+	bool copied;                   /* PHP read it: it has had a host copy */
+} ps_devbuf;
+
+ps_buffers4_api ps_b4;
+static struct { uint64_t downloads, download_bytes, uploads, upload_bytes; } host_counts;   /* (this process) */
+
+ps_host_counts ps_host_counts_get(void)
+{
+	ps_host_counts c = { __atomic_load_n(&host_counts.downloads, __ATOMIC_RELAXED), __atomic_load_n(&host_counts.download_bytes, __ATOMIC_RELAXED),
+		__atomic_load_n(&host_counts.uploads, __ATOMIC_RELAXED), __atomic_load_n(&host_counts.upload_bytes, __ATOMIC_RELAXED) };
+	return c;
+}
+
+static void devbuf_deleter(void *ctx)
+{
+	ps_devbuf *d = ctx;
+	zval *z = PSG(devbufs_on) ? zend_hash_index_find(&PSG(devbufs), PKEY(d->base)) : NULL;
+
+	if (z && Z_PTR_P(z) == d) zend_hash_index_del(&PSG(devbufs), PKEY(d->base));
+	if (d->copied && PSG(devcopies)) PSG(devcopies)--;
+	if (d->m->deleter) d->m->deleter(d->m);
+	free(d);
+}
+
+void ps_devbufs_rshutdown(void)
+{
+	PSG(devbufs_on) = false;
+	zend_hash_destroy(&PSG(devbufs));
+}
+
+static ps_devbuf *devbuf_of(const buffers_buffer_info *bi)
+{
+	zval *z = PSG(devbufs_on) ? zend_hash_index_find(&PSG(devbufs), PKEY(bi->base)) : NULL;
+	ps_devbuf *d = z ? Z_PTR_P(z) : NULL;
+
+	return d && d->length == bi->length ? d : NULL;
+}
+
+/* element i (C order) of m in the buffer's bytes: its byte offset from base (dtypes of whole bytes) */
+static int64_t devbuf_elem(const ps_devbuf *d, int64_t i, int64_t size)
+{
+	const DLTensor *t = &d->m->dl_tensor;
+	int64_t off = d->view_off;
+
+	for (int k = t->ndim - 1; k >= 0; k--) {
+		int64_t n = t->shape[k] ? t->shape[k] : 1, j = i % n;
+		i /= n;
+		off += j * (t->strides ? t->strides[k] : 0) * size;
+	}
+	return off;
+}
+
+/* whether m's elements fill the buffer from byte 0 in C order (then the host copy is the host tensor's bytes) */
+static bool devbuf_dense(const ps_devbuf *d)
+{
+	const DLTensor *t = &d->m->dl_tensor;
+	int64_t acc = 1;
+
+	if (d->view_off) return false;
+	if (!t->strides) return true;
+	for (int k = t->ndim - 1; k >= 0; k--) {
+		if (t->shape[k] > 1 && t->strides[k] != acc) return false;
+		acc *= t->shape[k] ? t->shape[k] : 1;
+	}
+	return true;
+}
+
+static int64_t numel_of(const DLTensor *t) { int64_t n = 1; for (int k = 0; k < t->ndim; k++) n *= t->shape[k]; return n; }
+
+/* the buffer holds m's bytes in the layout of the strides st (a backend's host copy, the packed dtypes' rows starting on a byte): copied as they are */
+static bool devbuf_laid_as(const ps_devbuf *d, const int64_t *st)
+{
+	const DLTensor *t = &d->m->dl_tensor;
+
+	if (d->view_off || !t->strides || !st) return false;
+	for (int k = 0; k < t->ndim; k++) if (t->shape[k] > 1 && t->strides[k] != st[k]) return false;
+	return true;
+}
+
+zend_result ps_buffer_host_copy(zend_object *buffer, void **data, void (**dtor)(void *))
+{
+	buffers_buffer_info bi;
+	ps_devbuf *d;
+	DLManagedTensorVersioned *h = NULL;
+
+	memset(&bi, 0, sizeof bi);
+	if (buffers_buffer_get_info(buffer, &bi) == FAILURE) return FAILURE;
+	if (!(d = devbuf_of(&bi))) {
+		zend_throw_error(NULL, "Cannot read this buffer from PHP: its memory is on a device and Skein does not know the result it holds; transfer it with Tensor::to() first");
+		return FAILURE;
+	}
+	if (!bi.length) { *data = NULL; *dtor = NULL; return SUCCESS; }
+	if (!ps_wait_tensor(d->m)) return FAILURE;   /* (a deferred run that writes it: in a fiber, the fiber waits through the readable-suspend closure) */
+	if (!(d = devbuf_of(&bi))) { zend_throw_error(NULL, "The buffer was freed while its host copy was made"); return FAILURE; }
+	if (sk_transfer(ps_ctx(), d->m, "cpu", &h) != SK_OK) { ps_throw(); return FAILURE; }
+	const DLTensor *ht = &h->dl_tensor;
+	const uint8_t *src = (const uint8_t *)ht->data + ht->byte_offset;
+	int64_t n = numel_of(ht), size = (ht->dtype.bits * ht->dtype.lanes) / 8;
+	uint8_t *mem = calloc(1, bi.length);
+	if (!mem) { if (h->deleter) h->deleter(h); zend_throw_error(NULL, "Out of memory for the host copy of a device result (%zu bytes)", bi.length); return FAILURE; }
+	if (devbuf_laid_as(d, ht->strides)) memcpy(mem, src, bi.length);   /* (0.1.0-beta2: as the backend lays it out: Int4 rows padded to a byte) */
+	else if (devbuf_dense(d)) memcpy(mem, src, (size_t)((n * ht->dtype.bits * ht->dtype.lanes + 7) / 8) < bi.length ? (size_t)((n * ht->dtype.bits * ht->dtype.lanes + 7) / 8) : bi.length);
+	else if (size > 0 && (ht->dtype.bits % 8) == 0) for (int64_t i = 0; i < n; i++) memcpy(mem + devbuf_elem(d, i, size), src + i * size, (size_t)size);   /* (the host tensor is C-contiguous) */
+	else { free(mem); if (h->deleter) h->deleter(h); zend_throw_error(NULL, "A strided device result of a packed dtype cannot be read from PHP; transfer it with Tensor::to() first"); return FAILURE; }
+	if (h->deleter) h->deleter(h);
+	__atomic_add_fetch(&host_counts.downloads, 1, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&host_counts.download_bytes, bi.length, __ATOMIC_RELAXED);
+	if (!d->copied) { d->copied = true; PSG(devcopies)++; }
+	*data = mem;
+	*dtor = free;
+	return SUCCESS;
+}
+
+/* a written host copy into the device memory (through the result's DLPack tensor), then marked uploaded; false after throwing */
+static bool upload_host_copy(zend_object *buffer, const buffers_buffer_info *bi)
+{
+	ps_devbuf *d = devbuf_of(bi);
+	const DLTensor *t;
+	int64_t n, size;
+	struct { DLManagedTensorVersioned m; int64_t shape[SK_MAX_NDIM]; } h;
+	uint8_t *tmp = NULL;
+
+	if (!d) { zend_throw_error(NULL, "This buffer's memory is on a device and Skein does not know the result it holds: its PHP writes cannot be uploaded"); return false; }
+	t = &d->m->dl_tensor;
+	n = numel_of(t);
+	size = (t->dtype.bits * t->dtype.lanes) / 8;
+	memset(&h, 0, sizeof h);
+	h.m.version.major = DLPACK_MAJOR_VERSION;
+	h.m.version.minor = DLPACK_MINOR_VERSION;
+	h.m.dl_tensor.device.device_type = kDLCPU;
+	h.m.dl_tensor.dtype = t->dtype;
+	h.m.dl_tensor.ndim = t->ndim;
+	for (int k = 0; k < t->ndim; k++) h.shape[k] = t->shape[k];
+	h.m.dl_tensor.shape = h.shape;
+	if (devbuf_dense(d)) h.m.dl_tensor.data = bi->host_copy;
+	else if (!d->view_off && t->strides && (t->dtype.bits % 8) != 0) { h.m.dl_tensor.data = bi->host_copy; h.m.dl_tensor.strides = t->strides; }   /* (packed rows on a byte: the same layout) */
+	else if (size > 0 && (t->dtype.bits % 8) == 0) {
+		tmp = emalloc(n > 0 ? (size_t)(n * size) : 1);
+		for (int64_t i = 0; i < n; i++) memcpy(tmp + i * size, bi->host_copy + devbuf_elem(d, i, size), (size_t)size);
+		h.m.dl_tensor.data = tmp;
+	} else { zend_throw_error(NULL, "PHP writes to a strided device result of a packed dtype cannot be uploaded"); return false; }
+	sk_status st = sk_copy(ps_ctx(), d->m, &h.m);
+	if (tmp) efree(tmp);
+	if (st != SK_OK) { ps_throw(); return false; }
+	ps_b4.uploaded(buffer);
+	__atomic_add_fetch(&host_counts.uploads, 1, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&host_counts.upload_bytes, bi->length, __ATOMIC_RELAXED);
+	return true;
+}
+
+bool ps_upload_dirty(void)
+{
+	ps_devbuf *d;
+
+	if (!PSG(devcopies) || !PSG(devbufs_on) || !ps_b4.uploaded) return true;
+	ZEND_HASH_FOREACH_PTR(&PSG(devbufs), d) {
+		buffers_buffer_info bi;
+
+		if (!d->copied || !d->buf) continue;
+		memset(&bi, 0, sizeof bi);
+		if (buffers_buffer_get_info(d->buf, &bi) == FAILURE) return false;
+		if (bi.has_host_copy && bi.host_copy_dirty && !upload_host_copy(d->buf, &bi)) return false;
+	} ZEND_HASH_FOREACH_END();
+	return true;
+}
+
+void ps_tensor_written(zend_object *tensor)
+{
+	buffers_tensor_info ti;
+
+	if (!ps_b4.invalidate) return;
+	if (buffers_tensor_get_info(tensor, &ti) == FAILURE) { zend_clear_exception(); return; }
+	ps_b4.invalidate(ti.buffer);
+}
+
 typedef struct { DLManagedTensorVersioned m; int64_t shape[SK_MAX_NDIM], strides[SK_MAX_NDIM]; sk_expr *e; } leaf_view;
 
 static void leaf_view_deleter(DLManagedTensorVersioned *m)
@@ -346,7 +536,15 @@ zend_object *ps_tensor_from_dlpack(DLManagedTensorVersioned *m, const char *back
 		}
 	}
 	base = (uint8_t *)t->data + t->byte_offset + lo;
-	buf = buffers_buffer_create_foreign(base, length, !(m->flags & DLPACK_FLAG_BITMASK_READ_ONLY), dev, dlpack_buffer_deleter, m);
+	if (dev && ps_b4.register_host_access) {   /* (API 4) PHP reads it through a host copy; the memory is found again by its base address */
+		ps_devbuf *db = malloc(sizeof *db);
+		if (!db) { OBJ_RELEASE(dev); if (m->deleter) m->deleter(m); zend_throw_error(NULL, "Out of memory"); return NULL; }
+		*db = (ps_devbuf){ m, base, -lo, length, NULL, false };
+		ps_b4.register_host_access(dev->ce, ps_buffer_host_copy);   /* (the device classes ps_device_object makes: once per class, later calls fail) */
+		buf = buffers_buffer_create_foreign(base, length, !(m->flags & DLPACK_FLAG_BITMASK_READ_ONLY), dev, devbuf_deleter, db);
+		if (buf) db->buf = buf;
+		if (buf && PSG(devbufs_on) && !zend_hash_index_exists(&PSG(devbufs), PKEY(base))) zend_hash_index_add_ptr(&PSG(devbufs), PKEY(base), db);
+	} else buf = buffers_buffer_create_foreign(base, length, !(m->flags & DLPACK_FLAG_BITMASK_READ_ONLY), dev, dlpack_buffer_deleter, m);
 	if (dev) OBJ_RELEASE(dev);   /* the buffer holds the device */
 	if (!buf) return NULL;   /* the buffer's deleter released m */
 	view = buffers_tensor_create(buf, dt, t->ndim, shape, t->ndim && !empty ? strides : NULL, -lo);   /* (no elements: no strides) */

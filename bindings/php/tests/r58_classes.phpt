@@ -19,7 +19,8 @@ echo get_class(new Add($a, 1)), ' ', get_class(new Sum($a)), ' ', get_class($a +
 $mm = new MatMul(null, 'w', Precision::Highest);
 echo implode(',', array_map(fn($o) => $o->name, $mm->operands)), ' ', J($mm->compute(['a' => $a, 'w' => $a])), "\n";
 echo J((new Clamp(F([-1, 0.5, 2], [3]), 0.0, 1.0))->getTensor()), ' ', J((new Clamp(F([-1, 0.5, 2], [3]), max: 0.25))->getTensor()), "\n";
-echo J((new CrossEntropy(F([1, 2, 1, 2], [2, 2]), Buffer::fromString(pack('q*', 1, 0))->view(DType::Int64, [2]), Reduction::None))->getTensor()), "\n";
+$want = [0.31326165795326233, 1.31326162815094];   // (the reference backend's; the default project's device rounds log and exp its way: within 1e-5)
+echo json_encode(array_map(fn($v, $w) => abs($v - $w) <= 1e-5 * abs($w) ? $w : $v, (new CrossEntropy(F([1, 2, 1, 2], [2, 2]), Buffer::fromString(pack('q*', 1, 0))->view(DType::Int64, [2]), Reduction::None))->getTensor()->toArray(), $want)), "\n";
 // (round 61: no general form; Operation has no public constructor, an operation is built by its class)
 echo E(fn() => new Operation('matmul', ['a' => null, 'b' => $a], ['precision' => Precision::High])), "\n";
 // Operation is sealed, Expression abstract, the classes final

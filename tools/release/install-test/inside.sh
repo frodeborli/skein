@@ -12,7 +12,12 @@ x apt-get update -qq
 x apt-get install -y -qq build-essential cmake curl unzip git pkg-config php8.3-cli php8.3-dev php8.3-mbstring php8.3-intl composer $EXTRA_PACKAGES >/dev/null
 x cp /work/pie.phar /usr/local/bin/pie && chmod +x /usr/local/bin/pie
 x pie --version
-x pie install frodeborli/ext-buffers:0.2.0-beta1
+if [ -n "$BUFFERS_PATH" ]; then   # (run.sh's BUFFERS_SRC: ext-buffers not on Packagist yet)
+	x pie repository:add path /work/src/ext-buffers
+	x pie install 'frodeborli/ext-buffers:*@dev'
+else
+	x pie install frodeborli/ext-buffers:0.2.0-beta2
+fi
 x pie repository:add path /work/src/skein
 x pie install 'skein/ext-skein:*@dev' $PIE_OPTIONS
 x php --ri skein | head -8

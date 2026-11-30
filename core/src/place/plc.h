@@ -161,7 +161,8 @@ typedef struct {
 	char why[300];                     /* when nothing is kept apart: why, in plain words ("" when there is a single device) */
 	bool *host_take;
 	double time_s;
-	uint64_t cpu_weights; uint32_t cpu_ops;
+	uint64_t cpu_weights; uint32_t cpu_ops;   /* matrix multiplications on a CPU device although GPUs are listed: none could run them or hold their weights */
+	uint32_t cpu_ops_speed;            /* and those a GPU could have run: the CPU estimated faster (small products) */
 	bool measured;
 	char *fit_detail;                  /* a plan that does not fit: the breakdown as JSON (sk_error.detail) */
 } pl_plan_out;

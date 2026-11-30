@@ -1969,10 +1969,9 @@ ZEND_FUNCTION(Skein_op_schema)
 static void ps_free_blocks(void *p) { free(p); }
 
 /* the blocks of a host Float32 tensor in a GGUF format (llama.cpp's reference quantisers, bit for bit): a UInt8 tensor [..., bytes of a row] */
-ZEND_FUNCTION(Skein_quantize_blocks)
+static void quantize_blocks_impl(zend_object *t, zend_string *fmt, zval *return_value)
 {
-	zend_object *t, *buf;
-	zend_string *fmt;
+	zend_object *buf;
 	buffers_tensor_info ti;
 	buffers_buffer_info bi;
 	sk_dtype_info di;
@@ -1981,13 +1980,12 @@ ZEND_FUNCTION(Skein_quantize_blocks)
 	uint64_t rb;
 	uint8_t *out;
 
-	ZEND_PARSE_PARAMETERS_START(2, 2) Z_PARAM_OBJ_OF_CLASS(t, buffers_get_class(BUFFERS_CE_TENSOR)) Z_PARAM_STR(fmt) ZEND_PARSE_PARAMETERS_END();
 	if (zend_string_equals_literal(fmt, "q8_0")) dt = SK_Q8_0;
 	else if (zend_string_equals_literal(fmt, "q4_k")) dt = SK_Q4_K;
 	else if (zend_string_equals_literal(fmt, "q5_0")) dt = SK_Q5_0;
 	else { zend_argument_value_error(2, "must be \"q8_0\", \"q5_0\" or \"q4_k\""); RETURN_THROWS(); }
 	if (buffers_tensor_get_info(t, &ti) == FAILURE || buffers_buffer_get_info(ti.buffer, &bi) == FAILURE) RETURN_THROWS();
-	if (ti.dtype != BUFFERS_DT_FLOAT32 || !bi.host_accessible || ti.ndim < 1) { zend_argument_type_error(1, "must be a host Float32 Tensor of at least one dimension"); RETURN_THROWS(); }
+	if (ti.dtype != BUFFERS_DT_FLOAT32 || !bi.host_accessible || ti.ndim < 1) { zend_argument_type_error(1, "must be a Float32 Tensor of at least one dimension"); RETURN_THROWS(); }
 	if (ti.ndim > SK_MAX_NDIM) { ps_too_many_dims(ti.ndim); RETURN_THROWS(); }
 	if ((uintptr_t)ti.data % 4) { zend_argument_value_error(1, "must be aligned to 4 bytes (a view at an odd byte offset: pass $t->convert($t->dtype), an aligned copy)"); RETURN_THROWS(); }
 	for (int i = ti.ndim - 1; i >= 0; i--) { if (ti.shape[i] > 1 && ti.strides[i] != acc) { zend_argument_value_error(1, "must be contiguous"); RETURN_THROWS(); } acc *= ti.shape[i]; }
@@ -2011,12 +2009,25 @@ ZEND_FUNCTION(Skein_quantize_blocks)
 	}
 }
 
-/* the blocks of a GGUF format back to a host Float32 tensor of $shape (the inverse of quantize_blocks(); what cast(quantized(...), Float32) computes) */
-ZEND_FUNCTION(Skein_dequantize_blocks)
+ZEND_FUNCTION(Skein_quantize_blocks)
 {
-	zend_object *t, *buf;
+	zend_object *t, *host = NULL;
 	zend_string *fmt;
-	HashTable *shape;
+	buffers_tensor_info ti;
+	buffers_buffer_info bi;
+
+	ZEND_PARSE_PARAMETERS_START(2, 2) Z_PARAM_OBJ_OF_CLASS(t, buffers_get_class(BUFFERS_CE_TENSOR)) Z_PARAM_STR(fmt) ZEND_PARSE_PARAMETERS_END();
+	/* (0.1.0-beta2) a tensor on a device (a result the default project left there): read through host memory */
+	if (buffers_tensor_get_info(t, &ti) == FAILURE || buffers_buffer_get_info(ti.buffer, &bi) == FAILURE) RETURN_THROWS();
+	if (!bi.host_accessible && !(t = host = buffers_tensor_to(t, buffers_cpu_device()))) RETURN_THROWS();
+	quantize_blocks_impl(t, fmt, return_value);
+	if (host) OBJ_RELEASE(host);
+}
+
+/* the blocks of a GGUF format back to a host Float32 tensor of $shape (the inverse of quantize_blocks(); what cast(quantized(...), Float32) computes) */
+static void dequantize_blocks_impl(zend_object *t, zend_string *fmt, HashTable *shape, zval *return_value)
+{
+	zend_object *buf;
 	buffers_tensor_info ti;
 	buffers_buffer_info bi;
 	int64_t dims[SK_MAX_NDIM], n = 1, acc = 1;
@@ -2024,7 +2035,6 @@ ZEND_FUNCTION(Skein_dequantize_blocks)
 	zval *z;
 	float *out;
 
-	ZEND_PARSE_PARAMETERS_START(3, 3) Z_PARAM_OBJ_OF_CLASS(t, buffers_get_class(BUFFERS_CE_TENSOR)) Z_PARAM_STR(fmt) Z_PARAM_ARRAY_HT(shape) ZEND_PARSE_PARAMETERS_END();
 	if (zend_string_equals_literal(fmt, "q4_0")) dt = SK_Q4_0;
 	else if (zend_string_equals_literal(fmt, "q4_1")) dt = SK_Q4_1;
 	else if (zend_string_equals_literal(fmt, "q5_0")) dt = SK_Q5_0;
@@ -2041,7 +2051,7 @@ ZEND_FUNCTION(Skein_dequantize_blocks)
 		n *= Z_LVAL_P(z);
 	} ZEND_HASH_FOREACH_END();
 	if (buffers_tensor_get_info(t, &ti) == FAILURE || buffers_buffer_get_info(ti.buffer, &bi) == FAILURE) RETURN_THROWS();
-	if (ti.dtype != BUFFERS_DT_UINT8 || !bi.host_accessible) { zend_argument_type_error(1, "must be a host UInt8 Tensor"); RETURN_THROWS(); }
+	if (ti.dtype != BUFFERS_DT_UINT8 || !bi.host_accessible) { zend_argument_type_error(1, "must be a UInt8 Tensor"); RETURN_THROWS(); }
 	for (int i = ti.ndim - 1; i >= 0; i--) { if (ti.shape[i] > 1 && ti.strides[i] != acc) { zend_argument_value_error(1, "must be contiguous"); RETURN_THROWS(); } acc *= ti.shape[i]; }
 	if ((uint64_t)acc != sk_dtype_bytes((sk_dtype)dt, n)) { zend_argument_value_error(1, "must hold the %" PRIu64 " bytes of %" PRId64 " elements of %s", sk_dtype_bytes((sk_dtype)dt, n), n, ZSTR_VAL(fmt)); RETURN_THROWS(); }
 	if (buffers_buffer_ensure_ready(ti.buffer) == FAILURE) RETURN_THROWS();
@@ -2055,6 +2065,22 @@ ZEND_FUNCTION(Skein_dequantize_blocks)
 		if (!v) RETURN_THROWS();
 		RETURN_OBJ(v);
 	}
+}
+
+ZEND_FUNCTION(Skein_dequantize_blocks)
+{
+	zend_object *t, *host = NULL;
+	zend_string *fmt;
+	HashTable *shape;
+	buffers_tensor_info ti;
+	buffers_buffer_info bi;
+
+	ZEND_PARSE_PARAMETERS_START(3, 3) Z_PARAM_OBJ_OF_CLASS(t, buffers_get_class(BUFFERS_CE_TENSOR)) Z_PARAM_STR(fmt) Z_PARAM_ARRAY_HT(shape) ZEND_PARSE_PARAMETERS_END();
+	/* (0.1.0-beta2) a tensor on a device (a result the default project left there): read through host memory */
+	if (buffers_tensor_get_info(t, &ti) == FAILURE || buffers_buffer_get_info(ti.buffer, &bi) == FAILURE) RETURN_THROWS();
+	if (!bi.host_accessible && !(t = host = buffers_tensor_to(t, buffers_cpu_device()))) RETURN_THROWS();
+	dequantize_blocks_impl(t, fmt, shape, return_value);
+	if (host) OBJ_RELEASE(host);
 }
 
 ZEND_FUNCTION(Skein_quantized)
@@ -2149,7 +2175,9 @@ ZEND_FUNCTION(Skein_copy_into)
 	if (!buffers_is_tensor(Z_OBJ_P(zd))) { zend_argument_type_error(1, "must be a Tensor"); RETURN_THROWS(); }
 	if (!buffers_is_tensor(Z_OBJ_P(zs))) { zend_argument_type_error(2, "must be a Tensor"); RETURN_THROWS(); }
 	if (!ps_tensor_dlpack(Z_OBJ_P(zd), &d) || !ps_tensor_dlpack(Z_OBJ_P(zs), &s)) RETURN_THROWS();
-	if (sk_copy(ps_ctx(), &d.m, &s.m) != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	sk_status st = sk_copy(ps_ctx(), &d.m, &s.m);
+	ps_tensor_written(Z_OBJ_P(zd));   /* (a host copy of the destination PHP read before is stale) */
+	if (st != SK_OK) { ps_throw(); RETURN_THROWS(); }
 }
 
 ZEND_FUNCTION(Skein_tensors_info)

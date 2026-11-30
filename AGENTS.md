@@ -45,12 +45,12 @@ $x = new Input('x', DType::Float32, ['batch', 3]);                 // a named in
 $w = Tensor::fromArray([[1, 0], [0, 1], [1, 1]], DType::Float32);
 $g = new Graph(['probs' => new Softmax(new MatMul($x, $w) * 2.0)]);
 [$probs] = $g->compute(['x' => Tensor::fromArray([[1, 2, 3], [4, 5, 6]], DType::Float32)]);   // compiled once per shape, then reused
-print_r($probs->to(Buffers\CpuDevice::get())->toArray());          // results may be on a GPU: move them to the host to read them
+print_r($probs->toArray());                                         // a result on a GPU is read through a host copy, made once
 ```
 
-Expressions build a program and nothing runs until `compute()`. `$g->compute()` runs on the default project, and there a graph that names
-no device runs on the reference backend: correct, but slow (a trap, below). For speed, run it in a project with a device:
-`(new Skein\Project('ggml:ggml-cuda:0'))->compute($g, $inputs)` (see Placement below).
+Expressions build a program and nothing runs until `compute()`. `$g->compute()` runs on the default project, which runs a graph that
+names no device on the best device found: the first GPU found (CUDA, ROCm, Vulkan, Metal ...), else ggml's CPU device, else the reference backend. `Skein\Project::default()->explain()` says which and
+why. `new Skein\Project('ggml:ggml-cuda:0')` chooses the device and settings yourself (see Placement below).
 
 ## Load a model and generate text
 
@@ -142,8 +142,7 @@ There is no sentence-embedding model class yet: no pooled last hidden state, and
 <?php
 require 'vendor/autoload.php';
 
-$p   = new Skein\Project('ggml:ggml-cuda:0');                     // where its graphs run (see the trap about the default project)
-$sd  = new Skein\models\StableDiffusion('/models/bk-sdm-tiny', $p);  // a diffusers directory (SD 1.x family)
+$sd  = new Skein\models\StableDiffusion('/models/bk-sdm-tiny');     // a diffusers directory (SD 1.x family); runs on the best device found
 $img = $sd->generate('a red apple on a wooden table', steps: 4, height: 128, width: 128, guidance: 7.5, seed: 1);
 Skein\models\StableDiffusion::savePng($img, __DIR__ . '/apple.png');
 echo filesize(__DIR__ . '/apple.png') > 0 ? "saved\n" : "empty\n";
@@ -242,13 +241,15 @@ print_r($g->withTaps(['log_x'])->compute($in)[1]->toArray());        // a tapped
 
 ## Traps
 
-- **The default project computes on the reference backend.** `$graph->compute()`, `$expr->compute()`, and anything built without a
-  project (`StableDiffusion` without `$project`) run on the default project, where a graph that names no
-  device runs on the reference backend: the definition of every operation, single-threaded on the CPU, far slower than ggml. Pass a project
-  with a device, `new Skein\Project('ggml:ggml-cuda:0')`, or load the model into one (`Skein\models\load($dir, project: $p)`). The
-  Generator and the Trainer are the exceptions: they pick the ggml devices themselves.
-- **Read results on the host.** A result can live on a GPU. Call `->to(Buffers\CpuDevice::get())` before `toArray()`, `jsonSerialize()`
-  or indexing.
+- **The reference backend runs only where named.** It is the definition of every operation, single-threaded and slow. Without a ggml
+  or pjrt device it is what the default project uses (`explain()` says so); to compare against it, name it:
+  `new Skein\Project(backend: 'reference')`. Results of the default project are on its device (often a GPU): see the next trap. A
+  graph with an operation or dtype the chosen device's backend declines (Float64 on ggml) is placed: the declined parts run on the
+  backend's CPU device or the reference backend, the rest stays on the device; `explain()` lists the move under Events.
+- **Results stay on their device.** A result can live on a GPU (`$t->buffer->isHostAccessible()` is false). Reading it from PHP
+  (`toArray()`, indexing, `toString()`) downloads it once into a host copy, which later reads reuse; a PHP write goes to the copy and is
+  uploaded before the next run reads the tensor. A loop that reads a device result element by element is fast after the first read.
+  It needs ext-buffers 0.2.0-beta2 (C API 4); with an older one the default project runs on the reference backend.
 - **memory_limit.** Model weights are mapped, but the tokenizer and the plans live in PHP memory: use `-d memory_limit=-1`.
 - **The first call compiles.** A new shape compiles a plan; later calls of that shape reuse it. Benchmark after a warm-up.
 - **Async only in fibers.** Without `setup_async()` or outside a Fiber, `compute()` blocks. A `compute()` inside the readable or gather

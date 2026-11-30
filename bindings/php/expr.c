@@ -1054,6 +1054,18 @@ static sk_status callback_run(void *user_data, const DLManagedTensorVersioned *c
 		goto out;
 	}
 	if (noutputs != 1) { zend_throw_error(NULL, "A callback of %zu results", noutputs); goto out; }
+	{   /* (0.1.0-beta1) a callback's result is host memory to libskein: one on a device (a recipe the default project computed on a GPU, a
+		 * device Tensor) comes to the host (its host copy if PHP read it, else a download) */
+		buffers_tensor_info ti;
+		buffers_buffer_info bi;
+		if (buffers_tensor_get_info(Z_OBJ(ret), &ti) == FAILURE || buffers_buffer_get_info(ti.buffer, &bi) == FAILURE) goto out;
+		if (!bi.host_accessible) {
+			zend_object *h = buffers_tensor_to(Z_OBJ(ret), buffers_cpu_device());
+			if (!h) goto out;
+			zval_ptr_dtor(&ret);
+			ZVAL_OBJ(&ret, h);
+		}
+	}
 	cb_out *o = emalloc(sizeof *o);
 	if (!ps_tensor_dlpack(Z_OBJ(ret), &o->dl)) { efree(o); goto out; }
 	ZVAL_COPY(&o->keep, &ret);

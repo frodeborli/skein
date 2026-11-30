@@ -338,6 +338,7 @@ static void run_graph(sk_graph *g, HashTable *bindings, const char **names, zval
 	if (!ps_bindings_with_parameters(g, bindings, true, &withp)) goto out;
 	if (withp) bindings = withp;
 	if (!run_inputs_make(bindings, g, &ri)) goto out;
+	if (!ps_upload_dirty()) goto out;   /* (PHP's writes to device results an expression captured: there before the run reads them) */
 	memset(&o, 0, sizeof o);
 	o.struct_size = sizeof o;
 	o.outputs = names;
@@ -435,6 +436,14 @@ static void run_graph(sk_graph *g, HashTable *bindings, const char **names, zval
 	res = NULL;
 out:
 	if (job) sk_job_release(job);
+	if (dst) for (uint32_t i = 0; i < nreq; i++) ps_tensor_written(into[i]);   /* (the run wrote them: a host copy PHP read before is stale; after a failure too) */
+	if (bindings) {   /* (and the inputs it may have updated in place: a state, a training step's parameters and moments; a copy PHP made clean is read again) */
+		zval *bv;
+		ZEND_HASH_FOREACH_VAL(bindings, bv) {
+			ZVAL_DEREF(bv);
+			if (Z_TYPE_P(bv) == IS_OBJECT && buffers_is_tensor(Z_OBJ_P(bv))) ps_tensor_written(Z_OBJ_P(bv));
+		} ZEND_HASH_FOREACH_END();
+	}
 	run_inputs_free(&ri);
 	if (withp) zend_array_release(withp);
 	if (dst) efree(dst);

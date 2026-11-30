@@ -688,9 +688,9 @@ Design for a later round: Generator overlap, single stream (expected: the host g
 **0.1.0-beta1** (round 97, 2026-11-24). Three packages:
 - `skein/ext-skein`: the PHP extension. `pie install skein/ext-skein` builds libskein, ggml (at the pinned llama.cpp commit) and the ggml
   plugin from source, with the CUDA, Vulkan and Metal backends whose toolkits are found (`tools/pie/native.sh`, configure options to force
-  or leave out each). It requires `frodeborli/ext-buffers` ^0.2.0-beta1, which PIE does not install by itself.
+  or leave out each). It requires `frodeborli/ext-buffers` ^0.2.0-beta2, which PIE does not install by itself.
 - `skein/std`: the PHP library, split from `bindings/php/skein-std` (`tools/release/split.sh`).
-- `frodeborli/ext-buffers` 0.2.0-beta1.
+- `frodeborli/ext-buffers` 0.2.0-beta2.
 
 What changed for the beta:
 - `\Skein\setup_async(Closure $readableSuspendFn, ?Closure $gatherSuspendFn = null)` and `\Skein\reset_async()`. The gather closure is called
@@ -705,11 +705,33 @@ What changed for the beta:
   so a newer ext-buffers does not stop it from starting.
 - Copies made to read inputs: the reference backend reads device tensors through host memory, and a run reads another device's tensor
   through host memory instead of falling back to the reference backend for the whole run; `explain()` counts them.
+- The default project runs a graph that names no device on the best device found (Frode's rule): the GPU with the most free memory
+  (one card counted once), else the CPU device of a backend other than the reference backend, else the reference backend, which otherwise
+  runs only where named. Before, it ran on the reference backend: Stable Diffusion's 4 steps at 128 x 128 did not finish in 9 minutes there.
+  A graph the chosen device declines part of is placed over it, its backend's CPU device and the reference backend (only the declined parts
+  move), else runs on that CPU device, else on the reference backend; explain()'s Events name the operation. The ggml plugin reads a weight
+  kept on one of its own devices through a host copy where it needs the bytes (a weight it converts, indices it checks).
+  Results stay on the device that computed them; PHP reads them through a host copy that ext-buffers 0.2.0-beta2 keeps (C API 4: one
+  download per result, PHP writes uploaded before the next run, a write by a run invalidates the copy).
+  Fixed in the ggml plugin: a plan whose first run computed its result into a destination later computed, without one, into the device's
+  shared buffer after another plan had grown it (freed memory: a crash or CUDA "invalid argument", seen first in skein-std's DeviceLoopTest
+  once the default project ran the earlier tests on the GPU; tests/ggml/shared_buffer_grown.phpt).
+  The core phpt now run a third time with the ggml plugin loaded (tools/run-phpt.sh: the default project on ggml-cuda, ggml-metal on a
+  Mac); what that found on ggml is fixed: a captured tensor cast to a dtype ggml holds otherwise converted through the cast's dtype
+  (Complex64 to Bool read only the real part, packed integers wrapped modulo 256), packed integer results laid out with their rows on a
+  byte (a host buffer a byte short per odd row), a support check that read past a step of no operands (a segfault), a permute of a
+  dequantised weight (a ggml assert), operations of an operand of no elements (SIGFPE), weights of no elements taken for out of memory,
+  a program declined by compile (SK_E_UNSUPPORTED: ggml-cuda has no copy out of Q4_K) now a decline the default device falls back from,
+  an output that is a constant declined by placement rather than "not produced" (tests/ggml/cast_narrow, empty_weights,
+  beta2_regressions). A small product placed on the CPU because the plan estimates it faster is stated in placement's explanation, not
+  warned about (tests/ggml/cpu_by_speed.phpt). Tests that compared a device's floats bit for bit compare within the operation's rounding
+  or name the reference backend.
+  An expression that captures a device tensor reads it as it is when it runs: a ggml plan copies such a weight again when a run, a copy
+  or an upload of PHP's writes changed the tensor since (it kept the first values: a training step's parameters, updated in place, read
+  stale by the next graph); the inputs a run may update in place have their host copies invalidated; PHP's writes to any device result
+  are uploaded before a run (tests/ggml/captured_device_writes.phpt). quantize_blocks() and dequantize_blocks() take device tensors.
 
 Known at the beta:
-- The default project (`$graph->compute()`, models made without a project) runs a graph that names no device on the reference backend.
-  This is correct but slow: Stable Diffusion's 4 steps at 128 x 128 did not finish in 9 minutes. The Generator and the Trainer choose the
-  ggml devices themselves. Whether the default project should prefer ggml is open.
 - The placement's stage estimate can jump by orders of magnitude with where the cuts fall (round 96; above).
 
 The licence is decided: MIT OR Apache-2.0 (below). The API's open questions (naming, defaults, deprecations) are listed in

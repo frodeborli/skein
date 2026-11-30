@@ -51,6 +51,7 @@ sk_status fail_detail(sk_status st, const char *message, const char *detail);   
 void clear_error();
 const sk_error *last_error();
 sk_status last_status();
+void default_project_event(const std::string &text);   /* (project.cpp) an event of the default project, which explain() lists */
 
 /* ---- inference (infer.cpp) ---- */
 

@@ -5,6 +5,7 @@ Debugging: Skein\eager() (expressions computed as they are made, Graph::compute 
 --FILE--
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
+require __DIR__ . '/helpers.inc';
 use Skein\{Graph, Input};
 use Skein\{Exp, Log, Sqrt};
 $t = Buffer::fromString(pack('g*', 1, 2, 3, 4))->view(DType::Float32, [4]);
@@ -20,7 +21,7 @@ $g = new Graph(['z' => $z]);
 $eager = $g->compute(['x' => $t])[0]->toArray();
 var_dump(Skein\eager(false));
 $compiled = $g->compute(['x' => $t])[0]->toArray();
-echo 'eager and compiled: ', $eager === $compiled ? 'the same' : 'different', "\n";
+echo 'eager and compiled: ', near($eager, $compiled, 1e-5) ? 'the same' : 'different', "\n";   // (eager on the reference backend, compiled on the default project's device: exp and log within their contract)
 $g->eager(['x' => $t], function (?string $label, string $op, $v) { echo "  $op", $label ? " [$label]" : '', ': ', json_encode(array_map(fn($a) => round($a, 4), $v->toArray())), "\n"; });
 echo json_encode($g->labels()), "\n";
 $r = $g->withTaps(['twice_exp'])->compute(['x' => $t]);

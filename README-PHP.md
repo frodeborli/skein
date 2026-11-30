@@ -44,7 +44,7 @@ The words this document and the code use, in short ([docs/glossary.md](docs/glos
 With PIE and Composer (`pie install frodeborli/ext-buffers`, `pie install skein/ext-skein`, `composer require skein/std`): [docs/install.md](docs/install.md).
 The rest of this section builds everything from a checkout instead.
 
-From source, Linux (Debian 13; any distribution with PHP 8.3 or later) or macOS on Apple Silicon. ext-buffers (0.2.0-beta1), the extension and
+From source, Linux (Debian 13; any distribution with PHP 8.3 or later) or macOS on Apple Silicon. ext-buffers (0.2.0-beta2), the extension and
 skein-std build and pass their tests on PHP 8.3, 8.4 and 8.5; the commands below use 8.4. Three source trees sit side by side: libskein
 (this repository), ext-buffers at the commit libskein is tested with, and llama.cpp at the commit the ggml plugin is tested with
 (plugins/ggml/NOTES.md). The build writes everything to one directory, `build/` here; nothing is installed system-wide.
@@ -76,7 +76,7 @@ export PATH="$PWD/tools/bin:$PATH"
 ```sh
 mkdir skein-src && cd skein-src
 git clone https://github.com/frodeborli/skein.git libskein
-git clone https://github.com/frodeborli/php-ext-buffers.git ext-buffers && git -C ext-buffers checkout 0.2.0-beta1
+git clone https://github.com/frodeborli/php-ext-buffers.git ext-buffers && git -C ext-buffers checkout 0.2.0-beta2
 git clone https://github.com/ggml-org/llama.cpp.git && git -C llama.cpp checkout 1269cb1ff
 ```
 
@@ -163,12 +163,25 @@ $p = new Skein\Project('ggml:ggml-cuda:0', prefer: 'accuracy');   // a runtime o
 
 `$g->compute()` and `$y->compute()` are `Project::default()->compute($g, ...)`: the default project, made on first use with every device
 found and the default settings. It has no setters; a program that wants other devices or settings makes a Project of its own (below).
+A graph that names no backend or device runs there on the best device found (0.1.0-beta1): the GPU with the most free memory (CUDA, ROCm,
+Vulkan, Metal ...; one card reached through two backends counts once), else the CPU device of a backend other than the reference backend
+(ggml's), else the reference backend. The reference backend runs only where it is named (`new Project(backend: 'reference')`,
+`Project::default()->add($g, backend: 'reference')`) or when no other device is there; a graph or project that names a backend or devices
+runs there. A graph the chosen device does not run all of (an operation or a dtype its backend declines, such as Float64 on ggml) is placed
+over that device, its backend's CPU device and the reference backend, so only the declined parts move; if that fails it runs on the backend's
+CPU device, and only then on the reference backend. `explain()` lists each such move with the operation that caused it (Events). `Project::default()->explain()` says
+which device it chose and why. Results may therefore be on a GPU; PHP reads them as any Tensor (below). (Before 0.1.0-beta1 such a graph ran
+on the reference backend.) With ext-buffers older than 0.2.0-beta2 (C API 3), PHP cannot read device results, and the default project keeps
+to the reference backend.
 
 **Execution**
 - Results stay where they were computed; a computation that needs one elsewhere gets a copy (0.1.0-beta1): the reference backend reads a
   device tensor through a copy in host memory, and a run on one device reads another device's tensor through host memory (before, the whole
-  run fell back to the reference backend). `Project::explain()` counts these copies ("Copies made to read inputs"). Reading a device result
-  from PHP (`toArray()`, `$t[i]`) still needs `->to(Buffers\CpuDevice::get())`: ext-buffers reads host memory only.
+  run fell back to the reference backend). `Project::explain()` counts these copies ("Copies made to read inputs"). PHP reads a device
+  result (`toArray()`, `$t[i]`, `toString()`, `foreach`) through a host copy that ext-buffers keeps (C API 4): downloaded once, on the first
+  read; in a fiber with `setup_async()` the read waits through the readable closure for a deferred run that still writes the tensor. A
+  PHP write goes to the copy and is uploaded before a run reads the tensor; `computeInto()` or `Skein\copy_into()` into the tensor makes
+  the copy stale (the next read downloads again). `explain()` counts the downloads and uploads.
 - Plans are cached by the structure of the graph (ops, attributes, dtypes, shapes), never by values. A step graph with fixed shapes compiles once and can be replayed.
 - `withInputs()` substitutes inputs. `withDimensions(['batch' => [1, 8, 32]])` gives symbolic dimensions bounds (min, opt, max).
 
@@ -672,7 +685,7 @@ choose. One compute device other than the CPU pins the project's recipes to it; 
 
 ### Projects: several graphs on the same devices
 
-Every recipe runs in a project, so a project is also how several graphs and models share devices. Each run of a recipe takes a lease: its turn on each device of its plan (one run at a time per device, by rank) and its memory there, checked against the budget next to what the project's other recipes hold. When the memory is not free, idle models' weights are moved off to make room, and their next run brings them back. The default project (`Project::default()`) only counts: it has every device found, no budgets, and no setters.
+Every recipe runs in a project, so a project is also how several graphs and models share devices. Each run of a recipe takes a lease: its turn on each device of its plan (one run at a time per device, by rank) and its memory there, checked against the budget next to what the project's other recipes hold. When the memory is not free, idle models' weights are moved off to make room, and their next run brings them back. The default project (`Project::default()`) only counts: it has every device found, no budgets, and no setters; a graph that names no device runs there on the best device found (above, "the default project").
 
 ```php
 $p = new Skein\Project(['ggml:ggml-cuda:0' => ['budget' => '20G', 'reserve' => '2G']], leaseTimeout: 30.0, spill: '/var/tmp/skein');

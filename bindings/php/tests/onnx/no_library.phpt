@@ -10,11 +10,13 @@ try { new Skein\Project(backend: 'onnxruntime'); echo "no error\n"; } catch (Thr
 var_dump(function_exists('Skein\\onnx\\available'), class_exists('Skein\\onnx\\CudaDevice'));
 $g = Skein\onnx\load(__DIR__ . '/models/A.onnx');
 $x = Buffers\Buffer::fromString(pack('f*', 1, 2, 3, 4))->view(Buffers\DType::Float32, [1, 4]);
-echo json_encode($g->compute(['x' => $x])[1]->jsonSerialize()), "\n";
+$ref = (new Skein\Project(backend: 'reference'))->compute($g, ['x' => $x])[1]->jsonSerialize();   // (the default project's device rounds its way: within 1e-5, the reference's printed)
+$near = fn($a) => array_map(fn($v, $w) => abs($v - $w) <= 1e-5 * abs($w) ? $w : $v, $a, $ref);
+echo json_encode($near($g->compute(['x' => $x])[1]->jsonSerialize())), "\n";
 echo (new Skein\Project(backend: 'reference'))->compute(new Skein\Graph(['s' => $g->outputs['s']]), ['x' => $x])[0]->dtype->name, "\n";
 $path = sys_get_temp_dir() . '/skein-nolib-' . getmypid() . '.onnx';
 Skein\onnx\save($g, $path);
-echo json_encode(Skein\onnx\load($path)->compute(['x' => $x])[1]->jsonSerialize()), "\n";
+echo json_encode($near(Skein\onnx\load($path)->compute(['x' => $x])[1]->jsonSerialize())), "\n";
 unlink($path);
 --EXPECTF--
 ValueError: new Project(): no backend 'onnxruntime' (%s)

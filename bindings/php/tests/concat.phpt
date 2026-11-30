@@ -34,7 +34,9 @@ echo E(fn() => (new Concat([$e, T(DType::Float32, [2, 2])]))->compute(['e' => T(
 
 // cos, tanh, erf, sigmoid: floating point only
 $f = T(DType::Float32, [5], [-2.0, 0.0, 0.5, 30.0, -30.0]);
-echo C(new Cos($f)), C(new Tanh($f)), C(new Erf($f)), C(new Sigmoid($f)), "\n";
+$ref = new Skein\Project(backend: 'reference');   // (the default project's device computes them its way: within 1e-5 of the reference, absolute or relative (ggml-cuda's fast cos is 4e-6 off near pi/2); the reference's printed)
+foreach ([new Cos($f), new Tanh($f), new Erf($f), new Sigmoid($f)] as $op) echo SN($op->compute(), $ref->compute($op), 1e-5, 1e-5);
+echo "\n";
 echo C(new Cos(T(DType::Float16, [2], [0.0, 1.0]))), C(new Erf(T(DType::BFloat16, [2], [0.5, -1.0]))), C(new Sigmoid(T(DType::Float64, [2], [0.0, 800.0]))), C(new Tanh(T(DType::Float64, [2], [NAN, -INF]))), "\n";
 echo E(fn() => new Cos(T(DType::Int32, [1]))), "\n", E(fn() => new Erf(T(DType::Complex64, [1]))), "\n", E(fn() => new Sigmoid(T(DType::Bool, [1]))), "\n";
 echo (new Cos($x))->op->name, (new Tanh($x))->dtype->name, ' ', json_encode((new Erf($f))->attributes), "\n";

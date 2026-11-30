@@ -88,6 +88,9 @@ ZEND_BEGIN_MODULE_GLOBALS(skein)
 	HashTable leaves;                 /* Tensor object -> the sk_expr that captures it (not counted) */
 	HashTable snapshots;              /* Tensor object -> its latest snapshot (the captured DLPack tensor, which holds the Tensor); the request's */
 	bool snapshots_on;
+	HashTable devbufs;                /* device memory a result Buffer wraps (its base address) -> the result's ps_devbuf (tensor.c), for host copies */
+	bool devbufs_on;
+	uint32_t devcopies;               /* of them, those PHP read (a host copy that PHP may write: uploaded before a run, ps_upload_dirty()) */
 	zval waiter;
 	zval gather;                      /* (round 97) Skein\setup_async()'s second closure: called before a partial run on an idle device */
 	bool defer_runs;                  /* (round 96) Skein\defer_runs() */
@@ -149,10 +152,31 @@ void ps_operand_release(ps_operand *o);
 sk_value ps_operand_value(const ps_operand *o);
 sk_expr *ps_tensor_leaf(zend_object *tensor);                     /* new reference, NULL after throwing */
 void ps_snapshots_rshutdown(void);
+void ps_devbufs_rshutdown(void);
+bool ps_upload_dirty(void);   /* before a run: the host copies PHP wrote of device results, uploaded (an expression that captured one reads it); false after throwing */
 sk_expr *ps_quantized_leaf(zend_object *tensor, int dt, const int64_t *shape, int nd);   /* the same, of a block-quantised dtype over its bytes */
 /* a borrowed DLPack view of a Tensor, for the duration of a call (filled into *m, shape/strides into the arrays) */
 typedef struct { DLManagedTensorVersioned m; int64_t shape[SK_MAX_NDIM], strides[SK_MAX_NDIM]; } ps_dl;
 bool ps_tensor_dlpack(zend_object *tensor, ps_dl *out);           /* false after throwing */
+
+/* ext-buffers C API 4 (host access to device buffers), looked up at MINIT so that skein also loads with API 3: all NULL there. Skein registers
+ * ps_buffer_host_copy() for its device classes; a PHP read of a device result downloads it once into a host copy that ext-buffers keeps, a PHP
+ * write marks the copy dirty and ps_tensor_dlpack() uploads it before the tensor is used, and a run that writes a tensor invalidates its copy */
+typedef struct {
+	zend_result (*register_host_access)(zend_class_entry *device_ce, buffers_host_copy_fn fn);
+	void (*invalidate)(zend_object *buffer);
+	void (*uploaded)(zend_object *buffer);
+	uint64_t (*copies)(zend_object *buffer);
+} ps_buffers4_api;
+extern ps_buffers4_api ps_b4;
+zend_result ps_buffer_host_copy(zend_object *buffer, void **data, void (**dtor)(void *));
+void ps_tensor_written(zend_object *tensor);   /* a run or a copy wrote the tensor's memory: its buffer's host copy is stale */
+/* the host copies made and the uploads of PHP writes (this process): for explain() */
+typedef struct { uint64_t downloads, download_bytes, uploads, upload_bytes; } ps_host_counts;
+ps_host_counts ps_host_counts_get(void);
+/* waits until the deferred runs that write t are done: in a fiber with the async setup through its readable-suspend closure, else blocking;
+ * false after throwing */
+bool ps_wait_tensor(const DLManagedTensorVersioned *t);
 void ps_too_many_dims(int ndim);                                   /* the ValueError of a tensor of more than SK_MAX_NDIM dimensions */
 /* graph.c: Skein\eager(): the backend spec of eager mode (false: off); an expression's eager value now (NULL: not computable: an input without a
  * value; NULL after throwing when it failed otherwise) */

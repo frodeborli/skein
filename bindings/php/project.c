@@ -482,7 +482,19 @@ PHP_METHOD(Skein_Project, explain)
 	sk_status st = sk_project_explain(p, base, &text);
 	if (base) sk_graph_release(base);
 	if (st != SK_OK) { ps_throw(); RETURN_THROWS(); }
-	RETVAL_STRING(text);
+	ps_host_counts c = ps_host_counts_get();
+	const char *ev = strstr(text, "\nEvents\n");
+	if ((c.downloads || c.uploads) && ev) {   /* (the host copies of PHP reads: libskein does not see them; they join its copies section) */
+		smart_str out = {0};
+		bool head = strstr(text, "\nCopies made to read inputs (this process)\n") != NULL;
+		smart_str_appendl(&out, text, ev - text);
+		if (!head) smart_str_appends(&out, "\nCopies made to read inputs (this process)\n");
+		if (c.downloads) smart_str_append_printf(&out, "  device results read from PHP, downloaded once each into a host copy: %" PRIu64 " tensors, %.1f MB\n", c.downloads, c.download_bytes / 1e6);
+		if (c.uploads) smart_str_append_printf(&out, "  PHP writes to those host copies, uploaded before the next run: %" PRIu64 " tensors, %.1f MB\n", c.uploads, c.upload_bytes / 1e6);
+		smart_str_appends(&out, ev);
+		smart_str_0(&out);
+		RETVAL_STR(out.s);
+	} else RETVAL_STRING(text);
 	sk_free_string(text);
 }
 

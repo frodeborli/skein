@@ -35,7 +35,8 @@ $s = new Input('s', DType::Float32, []);
 $g2 = new Graph(['y' => new Exp(new Mul($s, 3))]);
 Skein\onnx\save($g2, $file);
 $m2 = Skein\onnx\load($file);
-echo S($m2->compute(['s' => T(DType::Float32, [], [1.0])])[0]), ' ', S((new Skein\Project(backend: 'reference'))->compute($g2, ['s' => T(DType::Float32, [], [1.0])])[0]), "\n";
+$r2 = (new Skein\Project(backend: 'reference'))->compute($g2, ['s' => T(DType::Float32, [], [1.0])])[0];
+echo SN($m2->compute(['s' => T(DType::Float32, [], [1.0])])[0], $r2), ' ', S($r2), "\n";   // (the default project's device rounds exp its way: within 1e-5 of the reference)
 
 // an imported model is Expressions: it can be saved again, composites as the operators they were
 $models = __DIR__ . '/models/ops/';

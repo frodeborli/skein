@@ -1313,8 +1313,7 @@ sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 			pl->warned = true;
 			if (pl->out.cpu_weights >= (1ull << 30)) snprintf(b, sizeof b, "%.1f GB", (double)pl->out.cpu_weights / (double)(1ull << 30));
 			else snprintf(b, sizeof b, "%.0f MB", (double)pl->out.cpu_weights / (double)(1ull << 20));
-			phint(SK_HINT_WARNING, "The placement runs %u matrix multiplications with %s of weights on the CPU although GPUs are listed: they did not fit the GPUs, "
-				"or the plan estimated the CPU faster for them (small products, where moving the values to a GPU costs more). See Graph::placement() for the plan; "
+			phint(SK_HINT_WARNING, "The placement runs %u matrix multiplications with %s of weights on the CPU although GPUs are listed: no GPU listed runs them or holds their weights. See Graph::placement() for the plan; "
 				"to put more on the GPUs, give them more memory, use smaller weights or bound the dimensions with Graph::withDimensions()", pl->out.cpu_ops, b);
 		}
 	}
@@ -1753,6 +1752,13 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 
 sk_status p_compile(void *, const sk_program *p, const char *const *options, size_t n, void **plan_out)
 {
+	/* (0.1.0-beta2) an output no stage computes (an input, a captured tensor or a constant as it is): declined, as no stage would hand it back
+	 * ("output 0 of the program was not produced"); a default device falls back to its CPU device or the reference backend */
+	for (uint32_t k = 0; k < p->noutputs; k++) {
+		const sk_step &o = p->steps[p->outputs[k]];
+		if (o.kind != SK_STEP_OP || o.op == SKOP_CONSTANT)
+			return fail(SK_E_UNSUPPORTED, "placement: output %u is %s as it is, which no stage computes", k, o.kind == SK_STEP_INPUT ? "an input" : o.kind == SK_STEP_PARAM ? "a captured tensor" : "a constant");
+	}
 	std::unique_ptr<PPlan> pl(new PPlan());
 
 	pl->prog = p;
@@ -1764,6 +1770,7 @@ sk_status p_compile(void *, const sk_program *p, const char *const *options, siz
 	for (size_t i = 0; i < n; i++) {
 		std::string o = options[i], k = opt_key_of(o), v = opt_val_of(o);
 		if (k == "__backend") { skj *x = skj_parse(v.c_str()); pl->deflt = x->kind == SKJ_STR ? x->str : ""; skj_free(x); continue; }
+		if (k == "__default_fallback") { pl->warned = true; continue; }   /* (0.1.0-beta2: a default device's fallback: explain()'s event says what moved; no warning about the CPU) */
 		if (k == "require_kernels") { pl->require_kernels = v == "true" || v == "1"; continue; }
 		if (!is_place_key(k)) { pl->rest.push_back(o); continue; }
 		skj *x = skj_parse(v.c_str());

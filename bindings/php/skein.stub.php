@@ -599,13 +599,13 @@ function tap(\Buffers\Tensor|Expression $x, string $label): Expression {}
  */
 function eager(string|bool|null $backend = 'reference', array $inputs = [], array $options = []): string|false {}
 /**
- * The blocks of $x (a host Float32 Tensor, contiguous, its last dimension whole blocks: 32 for "q8_0" and "q5_0", 256 for "q4_k") in a GGUF format: the bytes
+ * The blocks of $x (a Float32 Tensor, contiguous, its last dimension whole blocks; one on a device is read through host memory: 32 for "q8_0" and "q5_0", 256 for "q4_k") in a GGUF format: the bytes
  * llama.cpp's quantize_row_q8_0_ref, quantize_row_q5_0_ref and quantize_row_q4_K_ref write (llama-quantize without an importance matrix), bit for bit. A UInt8 Tensor
  * [..., the bytes of a row]; new Quantized($blocks, $format, $x->shape) reads it back.
  */
 function quantize_blocks(\Buffers\Tensor $x, string $format): \Buffers\Tensor {}
 /**
- * The blocks of a GGUF format ($blocks: a host UInt8 Tensor, contiguous, the bytes of $shape's elements) as a host Float32 Tensor of $shape: the values
+ * The blocks of a GGUF format ($blocks: a UInt8 Tensor, contiguous, the bytes of $shape's elements; one on a device is read through host memory) as a host Float32 Tensor of $shape: the values
  * new Cast(new Quantized($blocks, $format, $shape), DType::Float32) has, without a graph (an embedding table's rows looked up on the host, one token a step).
  */
 function dequantize_blocks(\Buffers\Tensor $blocks, string $format, array $shape): \Buffers\Tensor {}

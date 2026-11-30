@@ -16,16 +16,19 @@ echo implode(',', array_keys($g->inputs)), ' | ', implode(',', array_keys($g->ou
 echo $g->inputs['x']->dtype->name, ' ', shape($g->inputs['x']), ' ', $g->outputs['y']->dtype->name, ' ', shape($g->outputs['y']), ' ', shape($g->outputs['s']), "\n";
 $x = T(DType::Float32, [2, 4], [1, 2, 3, 4, -1, -2, -3, -4]);
 [$y, $s] = $g->compute(['x' => $x]);
-echo S($y), "\n", S($s), "\n";
+$ref = new Skein\Project(backend: 'reference');   // (the default project's device rounds exp and the sums its way: compared within 1e-5 to the reference)
+[$ry, $rs] = $ref->compute($g, ['x' => $x]);
+echo SN($y, $ry), "\n", SN($s, $rs), "\n";
 // a different batch size: the symbolic dimension
 echo shape($g->compute(['x' => T(DType::Float32, [5, 4], array_fill(0, 20, 1.0))])[0]), "\n";
 // outputs are ordinary Expressions: they compose with primitives, in one graph
 $c = new Graph(['e' => new Exp($g->outputs['y']), 's2' => new Mul($g->outputs['s'], 2)]);
 [$e, $s2] = $c->compute(['x' => $x]);
-echo S($e), "\n", S($s2), "\n";
+[$re, $rs2] = $ref->compute($c, ['x' => $x]);
+echo SN($e, $re), "\n", SN($s2, $rs2), "\n";
 // binding an input
 $gb = $g->withInputs(['x' => $x]);
-echo count($gb->inputs), ' ', S($gb->compute([])[1]), "\n";
+echo count($gb->inputs), ' ', SN($gb->compute([])[1], $rs), "\n";
 // a non-contiguous input is copied
 echo S($g->compute(['x' => T(DType::Float32, [4, 2], [1, -1, 2, -2, 3, -3, 4, -4])->buffer->view(DType::Float32, [2, 4], [1, 2])])[1]), "\n";
 // the model is Expressions: any backend runs it (here the reference backend)
@@ -43,7 +46,7 @@ echo implode(',', array_keys($bound->inputs)), ' ', S($bound->compute(['ids' => 
 // errors
 echo EE(fn() => $bound->compute(['ids' => T(DType::Int32, [1], [1])])), "\n";
 echo EE(fn() => $bound->compute(['ids' => T(DType::Int64, [1, 1], [1])])), "\n";
-echo EE(fn() => $bound->compute(['ids' => T(DType::Int64, [1], [10])])), "\n";
+echo OOR(EE(fn() => $bound->compute(['ids' => T(DType::Int64, [1], [10])]))), "\n";
 echo EE(fn() => Skein\onnx\load(__DIR__ . '/models/missing.onnx')), "\n";
 echo EE(fn() => Skein\onnx\load(__DIR__ . '/models/not_a_model.txt')), "\n";
 echo EE(fn() => Skein\onnx\load(__DIR__ . '/models/A.onnx', ['providers' => ['cuda']])), "\n";
@@ -63,7 +66,7 @@ emb,ids,scale
 ids Float32[[22.5,23.0,23.5,24.0,24.5],[0.0,0.5,1.0,1.5,2.0],[10.0,10.5,11.0,11.5,12.0]]
 ValueError: Input 'ids' must be Int64, got Int32
 ValueError: Input 'ids' must have shape [?], got [1, 1]
-ValueError: take(): index 10 is out of bounds for axis 0 with size 10
+ValueError: an index out of range
 RuntimeException: Cannot read the ONNX model 'DIR/models/missing.onnx'
 RuntimeException: 'DIR/models/not_a_model.txt' is not an ONNX model (no graph found)
 ValueError: Skein\onnx\load(): Argument #2 ($options) has an option 'providers': the importer's are 'fold' and 'kv_cache'
