@@ -833,7 +833,7 @@ With diffusers' starting latents (512 x 512, DDIM 25 steps, guidance 7.5), the i
 ggml-cuda's larger difference is its flash attention, which stages K and V as Float16; XLA's is its GPU matrix products' lower default precision. Each is the same apple.
 
 **Other entry points**
-- `Skein\onnx\load($path)` / `save($graph, $path)`: ONNX import and export as Graphs (libskein's own reader and writer: no ONNX Runtime). Operators without a mapping (Conv, Atan, Einsum and a `Loop` with scan outputs in the test models) stay opaque nodes, which no backend runs.
+- `Skein\onnx\load($path)` / `save($graph, $path)`: ONNX import and export as Graphs (libskein's own reader and writer: no ONNX Runtime). Operators without a mapping (operators with results of data-dependent size such as `NonZero`, and a `Loop` with scan outputs) stay opaque nodes, which no backend runs. `Conv` and `ConvTranspose` (any rank, groups, a length of unknown size) are windows and one product; `Pad` takes negative widths, widths the graph computes, and the reflect, edge and wrap modes. Which exported architectures import and run: docs/design/compat-survey.md.
 - `Skein\copy_into($dst, $src)`: copies into a tensor that exists, host or device memory.
 - `Skein\load()` / `save()` / `tensors_info()`: tensor files and model directories (below). `Skein\safetensors\open()` / `save()` wrap them.
 - `Skein\gguf\GgufFile` for metadata.

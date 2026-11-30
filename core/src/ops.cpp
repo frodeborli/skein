@@ -697,11 +697,21 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		int nd = ndim(pool);
 		Item S = b.dim(pool, 0), B = b.dim(idx, 0);
 		Ref hit = b.equal(b.reshape(b.cast(idx, SK_INT64), { 1, B }), b.iota(2, 0, S));   /* [S, B] */
-		Ref j = b.max1(b.where(hit, b.cast(b.iota(2, 1, B), SK_INT32), b.cast(b.full(Items{}, (int64_t)-1, SK_INT64), SK_INT32)), 1, false);   /* [S]: the row written to slot s, or -1 (Int32: not every backend has a 64-bit integer max) */
+		Ref none = b.cast(b.full(Items{}, (int64_t)-1, SK_INT64), SK_INT32);
+		/* [S]: the row written to slot s, or -1 (Int32: not every backend has a 64-bit integer max); a column of -1 first, so that no rows (B = 0) reduce too */
+		Ref j = b.max1(b.concat({ b.broadcast_to(none, { S, 1 }), b.where(hit, b.cast(b.iota(2, 1, B), SK_INT32), none) }, 1), 1, false);
 		Ref any = b.less((int64_t)-1, j);
 		Items cs((size_t)nd, Item(1));
 		cs[0] = S;
-		return { b.where(b.reshape(any, cs), b.take(rows, b.maximum(j, (int64_t)0), 0), pool) };   /* (rows past S: none taken) */
+		/* (rows past S: none taken.) A number of rows that may be 0 (unknown, or 0): a zero row after them, so that the index 0, which the slots that no
+		 * row reaches take, exists */
+		Ref ext = rows;
+		if (!B.is_int || B.v == 0) {
+			Items zr = b.dims(rows);
+			zr[0] = Item(1);
+			ext = b.concat({ rows, b.cast(b.full(zr, (int64_t)0, SK_INT8), dtype(rows)) }, 0);
+		}
+		return { b.where(b.reshape(any, cs), b.take(ext, b.maximum(j, (int64_t)0), 0), pool) };
 	}
 	case SKOP_ATTENTION_KV: {
 		if (o.size() > 6) return attention_kv_slots(b, o, at);
@@ -993,9 +1003,8 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		Items xd = b.dims(o[0]);
 		const int in = dtype(o[0]), f = compute_of(in);
 		const int64_t g = attr_i(at, "groups"), c = b.known(xd[1], "group_norm(): the number of channels");
-		int64_t per = c / g;
-		for (size_t a = 2; a < xd.size(); a++) per *= b.known(xd[a], "group_norm(): the dimensions after the channels");
-		Ref h = b.reshape(in == f ? o[0] : b.cast(o[0], f), { xd[0], g, per });
+		/* [N, groups, the rest]: the rest is C / groups times the dimensions after the channels, which may be of unknown size (a sequence) */
+		Ref h = b.reshape(in == f ? o[0] : b.cast(o[0], f), { xd[0], g, Item(-1) });
 		Ref cen = b.sub(h, b.mean_last(h));
 		h = b.reshape(b.mul(cen, b.rsqrt(b.add(b.mean_last(b.mul(cen, cen)), attr_f(at, "eps")))), xd);
 		Items per_channel(xd.size(), Item(1));
