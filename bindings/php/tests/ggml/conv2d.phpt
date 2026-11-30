@@ -33,7 +33,8 @@ foreach ($cuda as $d => $t) {
     $info = $p->stats($g)['plans'][0]['backend_info'] ?? [];
     echo "own nodes on $d: ", ($info['own_nodes'] ?? '?'), "\n";
 }
+if (!array_filter(Skein\backends()['ggml'], fn($d) => str_starts_with($d, 'ggml-cuda'))) echo "no ggml-cuda device: its own nodes not checked\n";
 ?>
---EXPECTF--
-every conv2d case within the contract
-%Aown nodes on ggml-cuda:0: 1%A
+--EXPECTREGEX--
+(?s)every conv2d case within the contract
+(.*own nodes on ggml-cuda:0: 1\b.*|no ggml-cuda device: its own nodes not checked\n?)

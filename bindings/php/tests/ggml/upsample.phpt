@@ -37,7 +37,8 @@ foreach (Skein\backends()['ggml'] as $d) if (str_starts_with($d, 'ggml-cuda')) {
     $p->compute($g, ['x' => vis_rand([1, 2, 3, 3])]);
     echo "own nodes on $d: ", ($p->stats($g)['plans'][0]['backend_info']['own_nodes'] ?? '?'), "\n";
 }
+if (!array_filter(Skein\backends()['ggml'], fn($d) => str_starts_with($d, 'ggml-cuda'))) echo "no ggml-cuda device: its own nodes not checked\n";
 ?>
---EXPECTF--
-every upsampling case equals the reference
-%Aown nodes on ggml-cuda:0: 1%A
+--EXPECTREGEX--
+(?s)every upsampling case equals the reference
+(.*own nodes on ggml-cuda:0: 1\b.*|no ggml-cuda device: its own nodes not checked\n?)

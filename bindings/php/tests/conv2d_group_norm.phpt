@@ -26,6 +26,7 @@ function conv_php(array $x, array $w, ?array $b, int $sh, int $sw, int $ph, int 
     return $y;
 }
 function flat(array $a): array { $o = []; array_walk_recursive($a, function ($v) use (&$o) { $o[] = $v; }); return $o; }
+$R = new Skein\Project(backend: 'reference');   // (the reference backend's, as the test says: under the default project's GPU the sums are a device's)
 function near(array $a, array $b, float $tol): bool { $a = flat($a); $b = flat($b); if (count($a) !== count($b)) return false; foreach ($a as $i => $v) if (abs($v - $b[$i]) > $tol) return false; return true; }
 
 $cases = [   // x, w, bias, stride, padding, dilation, groups
@@ -41,7 +42,7 @@ foreach ($cases as $k => [$xs, $ws, $bias, $st, $pad, $dil, $groups]) {
     $y = new Conv2d($x, $w, $b, $st, $pad, $dil, $groups);
     [$sh, $sw] = is_array($st) ? $st : [$st, $st]; [$ph, $pw] = is_array($pad) ? $pad : [$pad, $pad]; [$dh, $dw] = is_array($dil) ? $dil : [$dil, $dil];
     $want = conv_php($x->toArray(), $w->toArray(), $b?->toArray(), $sh, $sw, $ph, $pw, $dh, $dw, $groups);
-    $got = $y->compute();
+    $got = $R->compute($y);
     echo "conv2d $k: [", implode(', ', $got->shape->toArray()), '] ', near($got->toArray(), $want, 2e-6) ? 'ok' : 'DIFFERS', "\n";
 }
 /* a symbolic batch: one graph, two batch sizes */
@@ -50,13 +51,13 @@ $xi = new Input('x', DType::Float32, ['batch', 3, 5, 6]);
 $g = new Graph(['y' => new Conv2d($xi, $w, $b, 2, 1), 'n' => new GroupNorm($xi, 3, rnd([3]), rnd([3]))]);
 foreach ([1, 3] as $n) {
     $x = rnd([$n, 3, 5, 6]);
-    [$y] = $g->compute(['x' => $x]);
+    [$y] = $R->compute($g, ['x' => $x]);
     echo "batch $n: [", implode(', ', $y->shape->toArray()), '] ', near($y->toArray(), conv_php($x->toArray(), $w->toArray(), $b->toArray(), 2, 2, 1, 1, 1, 1, 1), 2e-6) ? 'ok' : 'DIFFERS', "\n";
 }
 /* group_norm against the sums in PHP (doubles) */
 foreach ([[[2, 6, 3, 4], 3, true, 1e-5], [[1, 4, 5], 4, true, 1e-6], [[3, 8], 2, false, 1e-5], [[1, 6, 2, 2], 1, true, 1e-5]] as $k => [$xs, $groups, $aff, $eps]) {
     [$x, $w, $b] = [rnd($xs), $aff ? rnd([$xs[1]]) : null, $aff ? rnd([$xs[1]]) : null];
-    $got = (new GroupNorm($x, $groups, $w, $b, $eps))->compute();
+    $got = $R->compute(new GroupNorm($x, $groups, $w, $b, $eps));
     $v = flat($x->toArray());
     [$N, $C] = $xs; $S = intdiv(count($v), $N * $C); $cg = intdiv($C, $groups); $L = $cg * $S;
     $want = [];
@@ -70,9 +71,9 @@ foreach ([[[2, 6, 3, 4], 3, true, 1e-5], [[1, 4, 5], 4, true, 1e-6], [[3, 8], 2,
 /* gradients: through the decompositions; d sum(conv) / d bias = the positions per channel */
 [$x, $w, $b] = [rnd([2, 3, 5, 6]), new Skein\Parameter(rnd([4, 3, 3, 3])), new Skein\Parameter(rnd([4]))];
 [$gb, $gw] = Skein\grad(new Sum(new Conv2d($x, $w, $b, 1, 1)), [$b, $w]);
-echo 'd/d bias: ', json_encode($gb->compute()->toArray()), ', d/d weight: [', implode(', ', $gw->compute()->shape->toArray()), "]\n";
+echo 'd/d bias: ', json_encode($R->compute($gb)->toArray()), ', d/d weight: [', implode(', ', $R->compute($gw)->shape->toArray()), "]\n";
 [$gx] = Skein\grad(new Sum(new GroupNorm($xp = new Skein\Parameter(rnd([1, 4, 3, 3])), 4, rnd([4]), rnd([4]))), [$xp]);
-echo 'd/d x of sum(group_norm): largest ', max(array_map('abs', flat($gx->compute()->toArray()))) < 1e-3 ? 'about 0 (a group per channel: the sum of a normalised group does not depend on x)' : 'NOT 0', "\n";
+echo 'd/d x of sum(group_norm): largest ', max(array_map('abs', flat($R->compute($gx)->toArray()))) < 1e-3 ? 'about 0 (a group per channel: the sum of a normalised group does not depend on x)' : 'NOT 0', "\n";
 /* the errors */
 $try = function (string $what, callable $f) { try { $f(); echo "$what: no error\n"; } catch (Throwable $e) { echo "$what: ", get_class($e), ': ', $e->getMessage(), "\n"; } };
 $x = rnd([1, 4, 5, 5]);
