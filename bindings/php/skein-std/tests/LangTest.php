@@ -249,7 +249,11 @@ t('round 95: run-time sizes: a recipe built for Inputs with symbolic dimensions 
         $tv = Buffer::fromString(pack('q*', ...array_map(fn($i) => $i % 7, range(0, $b * $t - 1))))->view(DType::Int64, [$b, $t]);
         $got = $g->compute(['x' => $xv, 'p' => $pv, 'tok' => $tv]);
         $want = (new Skein\Graph(Skein\lang\build(__DIR__ . '/x.skein', ['x' => $xv, 'p' => $pv, 'tok' => $tv, 'emb' => $emb], $src)['outputs']))->compute([]);
-        foreach ($got as $k => $v) check(json_encode($v->toArray()) === json_encode($want[$k]->toArray()), "b $b, t $t, output $k: " . json_encode($v->toArray()) . ' against ' . json_encode($want[$k]->toArray()));
+        // (0.1.0-beta2) integers exactly; floats within Float32 rounding: a graph of run-time sizes that a device declines runs placed (its sum may be on another device)
+        foreach ($got as $k => $v) {
+            if ($v->dtype === DType::Float32) close(flat($v), flat($want[$k]), 1e-6, "b $b, t $t, output $k");
+            else check(json_encode($v->toArray()) === json_encode($want[$k]->toArray()), "b $b, t $t, output $k: " . json_encode($v->toArray()) . ' against ' . json_encode($want[$k]->toArray()));
+        }
     }
     $e = null;
     try { Skein\lang\build(__DIR__ . '/x.skein', ['x' => $x], 'skein 1; (x: f32[b, t, d]) => { let s = zeros([d], f32); foreach sequential (range(t) as i) { s = s * 2.0 + 1.0; } { y: s } }'); } catch (\Throwable $th) { $e = $th->getMessage(); }

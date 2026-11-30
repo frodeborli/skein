@@ -730,6 +730,13 @@ What changed for the beta:
   or an upload of PHP's writes changed the tensor since (it kept the first values: a training step's parameters, updated in place, read
   stale by the next graph); the inputs a run may update in place have their host copies invalidated; PHP's writes to any device result
   are uploaded before a run (tests/ggml/captured_device_writes.phpt). quantize_blocks() and dequantize_blocks() take device tensors.
+  ggml: a plan that runs after another plan in the shared graph memory lays its graph out again. ggml's allocator does that only where the
+  graph differs from the last one by its nodes' count or sizes, so a plan of as many values of the same sizes in another order (ggml-vulkan's
+  and ggml-metal's reordering) took the other's layout and computed a value into memory still to be read: x + t after t + x gave x + x
+  (tests/ggml/shared_alloc_reorder.phpt; operators.phpt on Metal and Vulkan).
+  Placement: the reference backend's speeds without a profile entry are an interpreter's (3 GFLOP/s of Float32 products, 1 GB/s), not the
+  CPU's defaults (0.4 TFLOP/s, 40 GB/s): a default device's fallback placement put 8.6 GFLOP of products on it instead of on ggml-metal, and
+  grad_fd.phpt's Float64 graphs on ggml-cuda took over a minute (5 s now).
 
 Known at the beta:
 - The placement's stage estimate can jump by orders of magnitude with where the cuts fall (round 96; above).

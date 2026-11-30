@@ -13,7 +13,7 @@ foreach (['q4_0' => 18, 'q4_1' => 20, 'q5_0' => 22, 'q8_0' => 34, 'q4_k' => 144,
     $bytes = '';
     for ($k = 0; $k < $n / $per * $bb; $k++) $bytes .= chr(mt_rand(0, 255));
     $t = Buffer::fromString($bytes)->view(DType::UInt8, [strlen($bytes)]);
-    $want = (new Cast(new Quantized($t, $f, [2, 512]), DType::Float32))->compute()->toArray();
+    $want = (new Skein\Project(backend: 'reference'))->compute(new Cast(new Quantized($t, $f, [2, 512]), DType::Float32))->toArray();   /* (the reference's: a GPU's of these random scales, NaN and infinities among them, may differ) */
     $got = Skein\dequantize_blocks($t, $f, [2, 512]);
     $str = fn(array $r) => json_encode(array_map(fn($row) => array_map(fn($x) => is_nan($x) ? 'nan' : (is_infinite($x) ? ($x > 0 ? 'inf' : '-inf') : $x), $row), $r));   /* (random scales: some infinite or NaN) */
     echo "$f: ", json_encode($got->shape->toArray()), ' ', $str($got->toArray()) === $str($want) ? 'equal' : 'DIFFERENT', "\n";

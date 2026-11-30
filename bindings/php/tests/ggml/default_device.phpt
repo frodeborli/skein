@@ -56,7 +56,9 @@ $g5 = new Graph(['y' => new Skein\Contiguous(new Skein\Cast($h, DType::Float64))
 [$r5] = (new Project(backend: 'reference'))->compute($g5, ['x' => $xf]);
 $d = 0.0; foreach ($y5->toArray() as $k => $row) foreach ($row as $c => $v) $d = max($d, abs($v - $r5[$k][$c]));
 echo 'Float64 result: ', $y5->dtype->name, ', within matmul precision medium of the reference: ', var_export($d < 1e-2, true), "\n";
-foreach (Project::default()->placement($g5)['stages'] as $st) echo '  ', $st['target'] === $expect ? 'the chosen device' : $st['target'], ': ', json_encode($st['op_counts']), "\n";
+// (the cast to Float64 wherever the placement puts it: ggml-metal claims it, on ggml-cuda it goes to ggml-cpu or the reference backend)
+foreach (Project::default()->placement($g5)['stages'] as $st)
+    if ($c = array_diff_key($st['op_counts'], ['cast' => 1])) echo '  ', $st['target'] === $expect ? 'the chosen device' : $st['target'], ': ', json_encode($c), "\n";
 $ev = array_values(array_filter(explode("\n", Project::default()->explain()), fn($l) => str_contains($l, 'names no device (outputs y)')));
 echo 'explain: ', var_export(count($ev) === 1 && str_contains($ev[0], 'contiguous of dtype 15') && str_contains($ev[0], "It runs placed over $expect"), true), "\n";
 ?>
@@ -70,5 +72,5 @@ added with backend reference: reference [[4,5],[10,11]]
 a project with backend reference: reference
 Float64 result: Float64, within matmul precision medium of the reference: true
   the chosen device: {"matmul":4,"tanh":4}
-  reference:cpu: {"cast":1,"contiguous":1}
+  reference:cpu: {"contiguous":1}
 explain: true

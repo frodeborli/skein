@@ -5,6 +5,7 @@
  * name alone ("reference" for the reference backend): that key is read too. A target without an entry is measured the first time a placement
  * uses it (memory bandwidth, Float32 and Float16 products, the cost of a run, the host link: placement.cpp's probe_target, remembered in the
  * cache directory); what that cannot measure keeps the defaults by kind. */
+#include <string.h>
 #include "plc.h"
 #include <math.h>
 
@@ -30,6 +31,11 @@ static void defaults(const pl_target *d, pl_prof *p)
 	case PL_VULKAN: p->bw = 600e9; p->link = 10e9; p->op_lat = 12e-6; p->run_ovh = 300e-6; p->hop_lat = 60e-6; p->tput[0] = 6e12; p->tput[1] = 6e12; p->tput[2] = 6e12; break;
 	case PL_METAL:  p->bw = 200e9; p->link = 40e9; p->op_lat = 8e-6; p->run_ovh = 100e-6; p->hop_lat = 30e-6; p->tput[0] = 4e12; p->tput[1] = 8e12; p->tput[2] = 8e12; break;
 	default:        p->bw = 40e9; p->link = 0; p->op_lat = 1.5e-6; p->run_ovh = 30e-6; p->hop_lat = 5e-6; p->tput[0] = 0.4e12; p->tput[1] = 0.1e12; p->tput[2] = 0.4e12; break;
+	}
+	if (!strcmp(d->backend, "reference")) {   /* (0.1.0-beta2) the reference backend is an interpreter, whatever the CPU: measured 0.8 to 3 GFLOP/s of
+		                                      * Float32 products and 0.2 to 0.9 GB/s (a Xeon, an M-series Mac); at the CPU's defaults (0.4 TFLOP/s) a
+		                                      * placement put a default device's 8.6 GFLOP of products there instead of on ggml-metal (346 GFLOP/s) */
+		p->bw = 1e9; p->tput[0] = 3e9; p->tput[1] = 1e9; p->tput[2] = 3e9;
 	}
 	if (d->link_gbps > 0) p->link = d->link_gbps * 1e9;
 	if (d->unified || d->host) p->link = 0;

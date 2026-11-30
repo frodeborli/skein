@@ -5581,6 +5581,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	std::vector<ggml_tensor *> bound;
 	for (auto &r : restore) bound.push_back(r.first);
 	bool same = pl->allocated && bound == pl->last_bound && pl->alloc->last == pl;
+	const bool took_over = pl->alloc->last != pl;
 	pl->last_bound = bound;
 	pl->allocated = false;
 	pl->alloc->last = pl;
@@ -5605,6 +5606,16 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		 * the graph; as ggml's copy into the input's memory, not an output, its memory was reused first: other logits on ggml-vulkan) */
 		std::unordered_set<const ggml_tensor *> kept(bound.begin(), bound.end());
 		for (ggml_tensor *t : pl->placed) if (!kept.count(t)) { t->data = nullptr; t->buffer = nullptr; }
+	}
+	/* (0.1.0-beta2) another plan's layout in the shared allocator: this graph's laid out again first. ggml_gallocr_alloc_graph() lays out a
+	 * graph again only where it differs from the last one by its nodes' count or sizes (ggml_gallocr_needs_realloc(), by index): a plan of as
+	 * many values of the same sizes in another order (a ggml-vulkan or ggml-metal reordering: x + t after t + x) took the other's layout, and
+	 * a value got the memory of one still to be read (x + t gave x + x, tests/ggml/shared_alloc_reorder.phpt) */
+	if (!same && took_over && !ggml_gallocr_reserve(pl->alloc->ga, pl->gf)) {
+		pl->alloc->last = nullptr;
+		for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
+		for (auto *m : made) if (m) m->deleter(m);
+		return fail(SK_E_OUT_OF_MEMORY, "ggml: no memory for the graph's values");
 	}
 	if (!same && !ggml_gallocr_alloc_graph(pl->alloc->ga, pl->gf)) {
 		pl->alloc->last = nullptr;
