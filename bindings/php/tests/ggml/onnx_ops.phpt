@@ -33,7 +33,7 @@ $graphs = [];
 foreach ($names as $name) {
     $spec = json_decode(file_get_contents("$dir/$name.json"), true);
     if ($spec['opaque']) continue;   // (no mapping: no backend runs it)
-    if ($name === 'conv_dynamic_length' || $name === 'pad_dynamic' || $name === 'einsum_dynamic' || $name === 'scatter_nd_empty' || $name === 'norm_dynamic_length') continue;   // (a length of unknown size: ggml needs every dimension known, docs/design/compat-survey.md)
+    if ($name === 'conv_dynamic_length' || $name === 'pad_dynamic' || $name === 'einsum_dynamic' || $name === 'scatter_nd_empty' || $name === 'norm_dynamic_length' || $name === 'pad_dynamic_negative') continue;   // (a length of unknown size: ggml needs every dimension known, docs/design/compat-survey.md)
     $g = Skein\onnx\load("$dir/$name.onnx");
     $in = [];
     foreach ($spec['inputs'] as $k => $s) if (isset($g->inputs[$k])) $in[$k] = $tensor($s);

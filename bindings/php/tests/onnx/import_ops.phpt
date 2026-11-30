@@ -68,5 +68,5 @@ foreach ($names as $name) {
 echo count($names), " models: the reference backend ran $ran; opaque: ", implode(', ', $opaque), "\n";
 echo count($fail) ? implode("\n", $fail) : 'all outputs agree with Python onnxruntime', "\n";
 --EXPECT--
-177 models: the reference backend ran 176; opaque: opaque_det
+178 models: the reference backend ran 177; opaque: opaque_det
 all outputs agree with Python onnxruntime

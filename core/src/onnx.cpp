@@ -2707,26 +2707,33 @@ struct Importer {
 			value = cv.vec() ? Opd(known(cv.s.items.at(0), "The value of a Pad")) : tensor_scalar(cv.e);
 		} else if (const Attr *v = attr(a, "value")) value = v->type == A_INT ? Opd(v->i) : Opd(v->f);
 		int rank = ndim(x);
-		if (symbolic) {   /* widths the graph computes (a sequence padded to a multiple of a chunk): blocks of the value concatenated at each end (not negative) */
+		if (symbolic) {   /* widths the graph computes (a sequence padded to a multiple of a chunk; a token shift's 1 and -1): per end, max(-w, 0) cut, then
+		                     * a block of max(w, 0) of the value concatenated */
 			if (mode != "constant") raise(SK_E_VALUE, "Pad: the %s mode with widths that are not constants", mode.c_str());
 			if ((int)pitems.size() < 2 * rank) raise(SK_E_BACKEND, "Pad: fewer pads than twice the rank");
+			auto pos = [&](const Item &w, bool neg) -> Item {   /* max(w, 0), or max(-w, 0) */
+				if (w.is_int) return Item(std::max<int64_t>(neg ? -w.v : w.v, 0));
+				return Item(b.maximum(neg ? b.un("neg", w.e) : w.e, int64_t(0)));
+			};
 			for (int i = 0; i < rank; i++) {
-				std::vector<Ref> parts;
-				for (int side = 0; side < 2; side++) {
-					const Item &w = pitems[i + side * rank];
-					if (w.is_int && w.v == 0) continue;
-					if (w.is_int && w.v < 0) raise(SK_E_VALUE, "Pad: negative widths together with widths that are not constants");
-					Items d = b.dims(x);
-					d[i] = w.is_int ? w : Item(b.maximum(w.e, int64_t(0)));
-					parts.push_back(b.full(d, value, dtype(x)));
+				const Item &lo = pitems[i], &hi = pitems[i + rank];
+				if (lo.is_int && hi.is_int && !lo.v && !hi.v) continue;
+				Item clo = pos(lo, true), chi = pos(hi, true), plo = pos(lo, false), phi = pos(hi, false);
+				if (!(clo.is_int && !clo.v && chi.is_int && !chi.v)) {
+					std::vector<Range> cut((size_t)rank);
+					Item d = b.dim(x, i);
+					cut[i].start = Bound(clo);
+					cut[i].stop = d.is_int && chi.is_int ? Bound(d.v - chi.v) : Bound(Item(b.sub(d.opd(), chi.opd())));
+					x = b.slice(x, cut);
 				}
-				if (parts.empty()) continue;
-				Ref lo = (pitems[i].is_int && pitems[i].v == 0) ? Ref() : parts.front(), hi = (pitems[i + rank].is_int && pitems[i + rank].v == 0) ? Ref() : parts.back();
 				std::vector<Ref> cat;
-				if (lo) cat.push_back(lo);
+				Items dl = b.dims(x), dh = dl;
+				dl[i] = plo;
+				dh[i] = phi;
+				if (!(plo.is_int && !plo.v)) cat.push_back(b.full(dl, value, dtype(x)));
 				cat.push_back(x);
-				if (hi) cat.push_back(hi);
-				x = b.concat(cat, i);
+				if (!(phi.is_int && !phi.v)) cat.push_back(b.full(dh, value, dtype(x)));
+				if (cat.size() > 1) x = b.concat(cat, i);
 			}
 			return x;
 		}
