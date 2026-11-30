@@ -1003,9 +1003,8 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		Items xd = b.dims(o[0]);
 		const int in = dtype(o[0]), f = compute_of(in);
 		const int64_t g = attr_i(at, "groups"), c = b.known(xd[1], "group_norm(): the number of channels");
-		int64_t per = c / g;
-		for (size_t a = 2; a < xd.size(); a++) per *= b.known(xd[a], "group_norm(): the dimensions after the channels");
-		Ref h = b.reshape(in == f ? o[0] : b.cast(o[0], f), { xd[0], g, per });
+		/* [N, groups, the rest]: the rest is C / groups times the dimensions after the channels, which may be of unknown size (a sequence) */
+		Ref h = b.reshape(in == f ? o[0] : b.cast(o[0], f), { xd[0], g, Item(-1) });
 		Ref cen = b.sub(h, b.mean_last(h));
 		h = b.reshape(b.mul(cen, b.rsqrt(b.add(b.mean_last(b.mul(cen, cen)), attr_f(at, "eps")))), xd);
 		Items per_channel(xd.size(), Item(1));

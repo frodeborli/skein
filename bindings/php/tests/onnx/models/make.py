@@ -318,5 +318,7 @@ case("resize", [N("Resize", ["x", "", "s"], ["a"], mode="nearest", coordinate_tr
                 N("Resize", ["x", "", "", "z"], ["e"], mode="nearest")],
      {"x": f32(1, 2, 3, 4)}, ["a", "b", "c", "d", "e"],
      inits={"s": np.array([1, 1, 2, 2], np.float32), "z": np.array([1, 2, 5, 7], np.int64), "y": np.array([1, 2, 2, 1], np.int64)}, opset=19)
+case("norm_dynamic_length", [N("InstanceNormalization", ["x", "s", "b"], ["y"]), N("GroupNormalization", ["x", "s", "b"], ["z"], num_groups=1)],
+     {"x": f32(2, 3, 5)}, ["y", "z"], inits={"s": f32(3), "b": f32(3)}, dims={"x": [2, 3, "t"]}, opset=21)
 json.dump(cases, open(os.path.join(out, "index.json"), "w"))
 print(len(cases), "cases")
