@@ -793,7 +793,10 @@ B) and keeps the measurements and conclusions in one JSON file that every model 
 driver series and plugin build; `measurements` by device, op, type, shape, B and kernel; `models`: per model and device the faster kernel, B* (the
 batch from which more rows a pass give less than 15% more tokens a second) and, under `mixed`, the kernel chosen per product and B (`choices`) and
 the plan options that give it: `mmq_from` and `q4k_mma_rows`, the rows for which the plugin's Q4_K product is at least 3% faster than ggml's best).
-Without a tuning, `mixed` takes the plugin's Q4_K product from 3 to 32 rows on any CUDA device that runs it (compute capability 7.5 and later).
+Without a tuning, `mixed` takes the plugin's Q4_K product from 3 to 32 rows on any CUDA device that runs it (compute capability 7.5 and later). That product adds its partial sums with atomicAdd, whose order changes from run to run: two runs of one process can give logits
+that differ in their last bits, and through the next layers' Q8_1 activations by more (up to 0.5 on Qwen3-8B Q4_K_M). The plan option
+`q4k_mma_sums: 'ordered'` adds them in a fixed order (the same bits every run; a deterministic plan does so too) at 11 to 19% of decode speed at 8
+and 16 sequences on a 3090.
 Writes lock the file, read it again under the lock and replace it by a rename; a newer format is never rewritten. Entries already there are
 spot-checked and reused. The conclusions become the model's Generators' defaults per device (the numerics, when the model's are `auto`, and
 `max_batch` = B*); the model's own settings (`load(settings: ...)`) win. A model that is never tuned reads the default cache (`$SKEIN_TUNE`, else `<cache dir>/tune.json`;

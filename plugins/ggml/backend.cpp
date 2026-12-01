@@ -801,6 +801,10 @@ struct Plan {
 	                                         * or more (up to ggml's own MMVQ limit, 8) runs as MMQ (the activation padded to 9 rows); CausalLM::autoTune()
 	                                         * measures where MMQ wins (a 3090, Q4_K: from 4 rows) */
 	bool q4k_mma = true;                    /* option q4k_mma=off: no Q4_K product of the plugin's own (marlin.cu) */
+	bool q4k_ordered = false;               /* (round 100) option q4k_mma_sums=ordered|atomic: the own Q4_K product's K-slice sums added in a fixed order
+	                                         * (its deterministic path, as under deterministic plans) or with atomicAdd. Atomic sums gave runs of one
+	                                         * process logits up to 0.5 apart (Qwen3-8B Q4_K_M, the Q8_1 activations of later layers amplifying their last bits);
+	                                         * ordered cost 11 to 19% of decode at 8 and 16 sequences (a 3090, the Q4_K_M 8B to 27B), so atomic stays the default */
 	bool awq_kernel = true;                 /* (round 91) option awq_kernel=off: a 4-bit AWQ product as ggml's Q4_1/Q5_0 (or dense) product, not the plugin's own */
 	int64_t awq_mmq_from = 128;             /* (round 91) option awq_mmq_from=<rows> (0: never): under numerics 'mixed' an AWQ product of that many rows or more by
 	                                         * ggml's MMQ (an exact Q5_0 copy written per product, the activation in Q8_1), fewer by the plugin's kernels in passes of 16.
@@ -3289,7 +3293,7 @@ bool Tr::step(uint32_t i)
 						xa = ggml_reshape_2d(g, xa, K, ggml_nelements(xa) / K);
 						ggml_tensor *args[2] = { xa, wt };
 						pl->own_ops = true;
-						r = as_dt(shaped(ggml_custom_4d(g, GGML_TYPE_F32, N, xa->ne[1], 1, 1, args, 2, own_op_cpu, 1, (void *)(intptr_t)(p->deterministic > 0)), ne), dt);
+						r = as_dt(shaped(ggml_custom_4d(g, GGML_TYPE_F32, N, xa->ne[1], 1, 1, args, 2, own_op_cpu, 1, (void *)(intptr_t)(p->deterministic > 0 || pl->q4k_ordered)), ne), dt);
 						break;
 					}
 				}
@@ -6601,6 +6605,13 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
 		pl->q4k_mma = !(v == "off" || v == "false" || v == "0");
 	}
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "q4k_mma_sums=", 13)) {
+		std::string v = options[i] + 13;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		if (v == "ordered") pl->q4k_ordered = true;
+		else if (v == "atomic") pl->q4k_ordered = false;
+		else return fail(SK_E_VALUE, "ggml: q4k_mma_sums is ordered or atomic, not '%s'", v.c_str());
+	}
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "run_graph=", 10)) {
 		std::string v = options[i] + 10;
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
@@ -6845,11 +6856,11 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
 	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */
 	std::string k = "\"kernels\":{\"mmq_from\":{";
-	char b[160];
+	char b[256];
 	bool first = true;
 	for (auto &m : pl->mmq_from) { snprintf(b, sizeof b, "%s\"%s\":%lld", first ? "" : ",", ggml_type_name((ggml_type)m.first), (long long)m.second); k += b; first = false; }
-	snprintf(b, sizeof b, "},\"q4k_mma_rows\":\"%lld:%lld\",\"awq_mmq_from\":%lld,\"quant_head\":%s,\"quant_head_sigmas\":%g,\"f16_sums\":%s,", (long long)pl->mma_from, (long long)pl->mma_to,
-		(long long)pl->awq_mmq_from, pl->quant_head ? "true" : "false", (double)pl->quant_head_sigmas, pl->f16_sums ? "true" : "false");
+	snprintf(b, sizeof b, "},\"q4k_mma_rows\":\"%lld:%lld\",\"awq_mmq_from\":%lld,\"quant_head\":%s,\"quant_head_sigmas\":%g,\"f16_sums\":%s,\"q4k_mma_sums\":\"%s\",", (long long)pl->mma_from, (long long)pl->mma_to,
+		(long long)pl->awq_mmq_from, pl->quant_head ? "true" : "false", (double)pl->quant_head_sigmas, pl->f16_sums ? "true" : "false", pl->q4k_ordered ? "ordered" : "atomic");
 	k += b;
 	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"vision\":\"%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
 		pl->conv_implicit, pl->conv_staged, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->attn_decode ? "true" : "false");
