@@ -123,3 +123,42 @@ t('placement memory (round 103): a Generator with slots over a project\'s device
         check($g->slots >= 1 && $g->slots < 64 && count($out) === 4, "slots {$g->slots}, tokens " . json_encode($out));
     } finally { @unlink($f); }
 });
+
+t('placement (round 103): a Generator with slots over several devices times the placement\'s plan and each device alone once and takes the fastest, cached in the tuning file: with a second device made slow (the ggml plugin\'s pass_delay_us, a simulated remote device), the other one is taken, and a second Generator reads the choice back', function () {
+    $ggml = Skein\backends()['ggml'] ?? [];
+    $gpu = array_values(array_filter($ggml, fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));
+    if (!in_array('ggml-cpu:0', $ggml, true) || !$gpu) { echo "     (skipped: it needs a GPU and the CPU of the ggml plugin)\n"; return; }
+    $was = getenv('SKEIN_TUNE');
+    $file = sys_get_temp_dir() . '/skein-r103-trial-' . getmypid() . '.json';
+    putenv("SKEIN_TUNE=$file");
+    try {
+        $opts = ['backend' => 'auto', 'devices' => ["ggml:$gpu[0]", 'ggml:ggml-cpu:0'], 'stage_options' => ['ggml' => ['pass_delay_us' => "$gpu[0]=30000"]]];
+        $m = load(__DIR__ . '/data/qwen3_5-tiny', slots: 4);
+        $g = new Skein\models\Generator($m, 64, $opts);
+        $t = $g->stats()['placement_trial'] ?? null;
+        check(($t['taken'] ?? null) === 'ggml:ggml-cpu:0' || (($t['taken'] ?? null) === 'placed' && $t['tokens_per_second']['placed'] === $t['tokens_per_second']['ggml:ggml-cpu:0']), 'taken: ' . json_encode($t));
+        check($t['cached'] === false && ($t['tokens_per_second']["ggml:$gpu[0]"] ?? 0) < $t['tokens_per_second'][$t['taken']], json_encode($t));
+        $out = [];
+        foreach ($g->generate([1, 2, 3], 3) as $x) $out[] = $x;
+        check(count($out) === 3, 'generates');
+        $g2 = new Skein\models\Generator(load(__DIR__ . '/data/qwen3_5-tiny', slots: 4), 64, $opts);
+        check(($g2->stats()['placement_trial']['cached'] ?? null) === true && $g2->stats()['placement_trial']['taken'] === $t['taken'], 'read back: ' . json_encode($g2->stats()['placement_trial'] ?? null));
+    } finally {
+        putenv($was === false ? 'SKEIN_TUNE' : "SKEIN_TUNE=$was");
+        @unlink($file); @unlink("$file.lock");
+    }
+});
+
+t('placement memory (round 103): Qwen3.8-27B Q4_K_M with 8 slots fits a 24 GB GPU by the estimate, as it does in practice. The named operations ggml runs (gated_delta_rule, causal_conv1d, rope, set_rows) are asked at the sizes the run will have, not decomposed in the estimate (asked with the symbolic sizes unknown, ggml claimed none: 1.1 GB of decompositions), and the pools written in place count once (as inputs, not again as results): 3.2 GB of activations and 2.8 GB of state before, 27.2 GB in all on a 23.7 GB card, and a remote device took the model', function () {
+    $f = getenv('SKEIN_QWEN38_27B_GGUF') ?: '';
+    $gpu = array_values(array_filter(Skein\devices(), fn($d) => $d['backend'] === 'ggml' && str_starts_with($d['name'], 'ggml-cuda') && $d['memory_bytes'] >= 23e9));
+    if (!is_file($f) || !$gpu) { echo "     (skipped: set SKEIN_QWEN38_27B_GGUF to Qwen3.8-27B-Q4_K_M.gguf; it needs a ggml-cuda GPU of 24 GB)\n"; return; }
+    ini_set('memory_limit', '-1');
+    $t = 'ggml:' . $gpu[0]['name'];
+    $m = load($f, DType::Float32, project: new Skein\Project($t), slots: 8);
+    $g = new Skein\models\Generator($m, 200, ['backend' => 'auto', 'devices' => [$t]]);
+    $st = $m->project()->placement($g->graph(), (fn() => $this->slotPlanInputs(8))->call($g))['stages'][0];
+    $all = $st['weights'] + $st['state'] + $st['activations'] + $st['workspace'];
+    check($st['acts_decomp'] === 0, 'decomposed in the estimate: ' . $st['acts_decomp'] . ' bytes');
+    check($all <= $st['available'], sprintf('%.2f GB planned on %.2f GB', $all / 1e9, $st['available'] / 1e9));
+});

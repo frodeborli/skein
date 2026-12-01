@@ -715,6 +715,17 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 
 	ops.assign((size_t)p->nsteps * nd, 0); bytes.assign((size_t)p->nsteps * nd, 0); peak.assign((size_t)p->nsteps * nd, 0);
 	if (!g) return;
+	/* (round 103) a backend of static shapes is asked whether it claims a step at the typical sizes, as the program it compiles will have
+	 * them: asked with the symbolic dimensions unknown, ggml claimed no gated_delta_rule, causal_conv1d, rope or set_rows of a Generator's
+	 * step, and their decompositions at the maximum sizes made a one-token decode step of Qwen3.8-27B 3.2 GB of activations and 1 s */
+	std::vector<sk_step> sized(p->steps, p->steps + p->nsteps);
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		bool known = sized[i].ndim >= 0 && sized[i].ndim <= SK_MAX_NDIM;
+		for (int a = 0; known && a < sized[i].ndim; a++) known = dtyp[(size_t)i * SK_MAX_NDIM + a] >= 0;
+		if (known) sized[i].dims = &dtyp[(size_t)i * SK_MAX_NDIM];
+	}
+	sk_program sp = *p;
+	sp.steps = sized.data();
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		const sk_step &s = p->steps[i];
 		bool have = false;
@@ -759,9 +770,10 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 		BackendRec *had = nullptr;
 		for (size_t d = 0; d < nd; d++) {
 			BackendRec *be = (BackendRec *)ac.devs[d]->user;
-			if (be && conv_extra && strcmp(ac.devs[d]->backend, "reference") && !(conv_implicit && ac.devs[d]->kind == PL_CUDA) && backend_claims(be, p, i, nullptr, 0))
+			const sk_program *ask = be && (be->b.flags & SK_BACKEND_STATIC_SHAPES) ? &sp : p;
+			if (be && conv_extra && strcmp(ac.devs[d]->backend, "reference") && !(conv_implicit && ac.devs[d]->kind == PL_CUDA) && backend_claims(be, ask, i, nullptr, 0))
 				peak[(size_t)i * nd + d] = conv_extra + (ac.devs[d]->emulated_f32 ? conv_emul : 0);
-			if (!be || backend_claims(be, p, i, nullptr, 0)) continue;
+			if (!be || backend_claims(be, ask, i, nullptr, 0)) continue;
 			if (!have || (s.op == SKOP_SCAN && be != had)) {   /* (a loop: per backend, which claims the named operations in it or not) */
 				had = be;   /* the decomposition at the typical and the maximum sizes of its operands */
 				std::vector<Type> ti(s.noperands), tm(s.noperands);
@@ -779,6 +791,7 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 			}
 			ops[(size_t)i * nd + d] = o > 1 ? o - 1 : 0;
 			bytes[(size_t)i * nd + d] = b;
+			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: %s decomposes step %u (%s): %u operations, %" PRIu64 " bytes, peak %" PRIu64 "\n", ac.devs[d]->name, i, s.op_name, o, b, (uint64_t)pk);
 			peak[(size_t)i * nd + d] = ac.devs[d]->emulated_f32 ? std::max(pk, pke) : pk;   /* (a loop's Float32 products, emulated on that device) */
 		}
 	}

@@ -294,8 +294,8 @@ abstract class CausalLM
         return $this->settings->tuned;
     }
 
-    /** the model in the tuning cache: its class, file (name and size) and numerics */
-    private function tuneKey(): string
+    /** the model in the tuning cache: its class, file (name and size) and numerics (also the key of a Generator's measured placement) */
+    public function tuneKey(): string
     {
         $p = $this->weights->path;
         return static::class . '|' . basename($p) . '|' . (is_file($p) ? filesize($p) : 0) . '|' . $this->dtype->name . ($this->weightDtype === $this->dtype ? '' : '|' . $this->weightDtype->name);

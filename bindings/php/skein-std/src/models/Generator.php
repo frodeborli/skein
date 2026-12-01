@@ -182,6 +182,7 @@ final class Generator
         }
         $this->source = $model;
         $this->project = $model->project();
+        if (!isset($options['_trial'])) $options = $this->measuredPlacement($model, $maxLen, $options);
         $backend = $options['backend'] ?? (isset(\Skein\backends()['ggml']) ? 'ggml' : 'reference');
         // (round 89) on ggml a context of 256 positions or more is held in caches of a multiple of 256 (maxLen still bounds the sequence): ggml's
         // flash attention takes its fast paths only for a key length that is a multiple of its 256-key stride (llama.cpp pads its context the same
@@ -218,7 +219,7 @@ final class Generator
         if ($backend === 'ggml' || $backend === 'pjrt') {   // the states live on its device (round 84, pjrt: in host memory, about 22 MB went up and down at every step of Qwen3.5-0.8B)
             $this->device = self::deviceOf($backend, $options['device'] ?? (\Skein\backends()[$backend][0] ?? throw new \RuntimeException("The $backend plugin has no device")));
         }
-        $opts = array_diff_key($options, ['backend' => 1, 'embedInGraph' => 1, 'prefillChunk' => 1, 'sampleK' => 1, 'mtp' => 1, 'mtpDraft' => 1, 'gdn_state' => 1]);
+        $opts = array_diff_key($options, ['backend' => 1, 'embedInGraph' => 1, 'prefillChunk' => 1, 'sampleK' => 1, 'mtp' => 1, 'mtpDraft' => 1, 'gdn_state' => 1, '_trial' => 1]);
         if (($backend === 'ggml' || $backend === 'pjrt') && !isset($opts['devices'])) $opts['device'] = $this->device->name;   // (the device the states are on: the graph's too)
         if ($backend === 'ggml' && !isset($opts['mmq_from']) && ($mf = $model->tuned()[array_key_first($this->tuneAt)]['mmq_from'] ?? [])) {   // (the tuning's kernel choice: plan options)
             $opts['mmq_from'] = implode(',', array_map(fn($t, $b) => Tune::ggmlType($t) . ":$b", array_keys($mf), $mf));
@@ -404,10 +405,73 @@ final class Generator
         return $this->graph;
     }
 
-    /** the statistics of the graph it runs (Project::stats(): its plans, dynamic batching) */
+    /** the statistics of the graph it runs (Project::stats(): its plans, dynamic batching), and 'placement_trial' when the devices were chosen by timing */
     public function stats(): array
     {
-        return $this->project->stats($this->graph);
+        return $this->project->stats($this->graph) + ($this->trial ? ['placement_trial' => $this->trial] : []);
+    }
+
+    /** (round 103) the measured choice of devices: per candidate its tokens a second ('placed': the placement's own plan), the one taken, cached or not */
+    private ?array $trial = null;
+
+    /**
+     * (round 103) A model with slots placed over several devices (the option devices, placement 'auto'): the placement's own plan and each device
+     * alone (where it holds the model) are timed once, a few warm decode steps of as many sequences as the model has slots (at most 32), and the
+     * fastest is taken. The placement's estimate cannot see everything a device costs (a ggml-rpc device's per-pass overhead, kernels a remote
+     * device runs without), and a device added must never make the generator slower than it was without it. The result is kept in the tuning
+     * cache (Tune::defaultFile(); none: measured per process) by model, devices, slots and context; the option measure => false skips it.
+     */
+    private function measuredPlacement(CausalLM $model, int $maxLen, array $options): array
+    {
+        $devs = $options['devices'] ?? null;
+        $slots = $model->setting('slots');
+        if (!is_array($devs) || count($devs) < 2 || !is_int($slots) || $slots < 1 || ($options['placement'] ?? 'auto') !== 'auto' || ($options['measure'] ?? true) === false || isset($options['pins'])) {
+            unset($options['measure']);
+            return $options;
+        }
+        unset($options['measure']);
+        $targets = array_is_list($devs) ? $devs : array_keys($devs);
+        $key = $model->tuneKey() . '|' . implode(',', $targets) . "|slots $slots|maxLen $maxLen";
+        $file = Tune::defaultFile();
+        $cands = ['placed' => $options];
+        foreach ($targets as $t) {   // (a device alone: as a generator made for that device, not a placement of one stage)
+            [$be, $dn] = str_contains($t, ':') ? explode(':', $t, 2) : ['ggml', $t];
+            $o = array_diff_key($options, ['devices' => 1, 'placement' => 1, 'stage_options' => 1]) + (($options['stage_options'][$be] ?? []) + ['backend' => $be, 'device' => $dn]);
+            $o['backend'] = $be;
+            $cands[$t] = $o;
+        }
+        $known = $file ? (Tune::read($file)['placements'][$key] ?? null) : null;
+        if (is_array($known) && isset($cands[$known['taken'] ?? ''])) {
+            $this->trial = $known + ['cached' => true];
+            return $cands[$known['taken']];
+        }
+        $n = min($slots, 32);
+        $prompts = [];
+        for ($k = 0; $k < $n; $k++) $prompts[] = array_map(fn($i) => 1 + ($k * 7 + $i) % 100, range(0, 7));
+        $rate = [];
+        $seen = [];
+        foreach ($cands as $name => $o) {
+            try {
+                $g = new self($model, $maxLen, $o + ['_trial' => true]);
+                $where = isset($o['devices']) ? array_map(fn($st) => $st['target'] ?? $st['device'], $g->project->placement($g->graph, (fn() => $this->slotPlanInputs(1))->call($g))['stages'] ?? []) : [$name];
+                $sig = implode(',', array_unique($where));
+                if (isset($seen[$sig])) { $rate[$name] = $rate[$seen[$sig]]; continue; }   // (the same devices as a candidate already timed)
+                $seen[$sig] = $name;
+                $times = [];
+                foreach ($g->generateBatch($prompts, 6) as $_) $times[] = hrtime(true);
+                $steps = array_slice($times, -4);   // (the first steps: the prompts and the compiles)
+                $rate[$name] = count($steps) > 1 ? round($n * (count($steps) - 1) / ((end($steps) - $steps[0]) / 1e9), 1) : 0.0;
+                unset($g);
+            } catch (\Skein\DoesNotFitException | \RuntimeException $e) {
+                $rate[$name] = 0.0;   // (it does not hold the model, or failed: not a choice)
+            }
+        }
+        arsort($rate);
+        $taken = (string)array_key_first($rate);
+        if (($rate[$taken] ?? 0) <= 0) $taken = 'placed';
+        $this->trial = ['tokens_per_second' => $rate, 'taken' => $taken, 'cached' => false];
+        if ($file) Tune::update($file, function (array $d) use ($key, $rate, $taken) { $d['placements'][$key] = ['tokens_per_second' => $rate, 'taken' => $taken]; return $d; });
+        return $cands[$taken];
     }
 
     /**
@@ -520,7 +584,9 @@ final class Generator
                 $this->defaults['max_batch_tokens'] = $tokens;
             }
         }
-        $this->graph = $this->made(static fn(CausalLM $m, self $g) => $m->decoder($g->cacheLen, $g->embedInGraph, $g->sampleK, $g->slots), $backend, $opts); $this->frontless = null;
+        // (round 103) its sizes bounded as its runs have them: at most a row per slot, and a prompt's chunk at most (the placement plans memory for
+        // the bounds; unbounded, it took 64 x 64 tokens a run, 2 GB of activations for Qwen3.8-27B)
+        $this->graph = $this->made(static fn(CausalLM $m, self $g) => $m->decoder($g->cacheLen, $g->embedInGraph, $g->sampleK, $g->slots)->withDimensions(['batch' => $g->slots, 'seq' => max(1, min($g->chunkAsked, $g->cacheLen))]), $backend, $opts); $this->frontless = null;
         $spec = [];
         foreach ($this->model->stateSpec($this->cacheLen) as $name => [$dt, $shape]) {
             $shape[0] = $slots;

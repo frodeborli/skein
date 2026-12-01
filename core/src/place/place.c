@@ -78,6 +78,16 @@ static uint64_t step_bytes(const pctx *c, const sk_step *s, bool maximum)
 	return elems_bytes(n, s->dtype);
 }
 
+/* (round 103) a result that is a slot pool's write: set_rows of an input pool, the pool's size. Its caller gives the pool itself as the
+ * destination (a Generator's pools are updated in place), so it takes no memory beyond the input's: counted once, as the input. Counted twice,
+ * the pools of Qwen3.8-27B at 8 slots planned 2.8 GB on the 3090 for 1.4 GB of pools */
+static bool pool_write(const pctx *c, const sk_step *s, uint64_t bytes)
+{
+	const sk_program *p = c->in->p;
+	return s->kind == SK_STEP_OP && s->op == SKOP_SET_ROWS && s->noperands >= 1 && p->steps[s->operands[0]].kind == SK_STEP_INPUT
+		&& step_bytes(c, &p->steps[s->operands[0]], true) == bytes;
+}
+
 static uint64_t tensor_bytes(const DLManagedTensorVersioned *t)
 {
 	uint64_t n = 1;
@@ -428,7 +438,7 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
 		if (e > a->exec) a->exec = e;
 	}
 	if (c->bytes_max[q] > a->named && param_sized(c, s)) a->named = c->bytes_max[q];
-	if (is_output[slot] || c->to_off[slot]) { a->state += c->bytes_max[q]; a->outs += c->bytes_max[q]; }
+	if ((is_output[slot] && !pool_write(c, s, c->bytes_max[q])) || c->to_off[slot]) { a->state += c->bytes_max[q]; a->outs += c->bytes_max[q]; }
 	if (c->out_res) { a->state += c->out_res[slot]; a->outs += c->out_res[slot]; }
 	if (c->bytes_max[q] > a->maxstep) a->maxstep = c->bytes_max[q];
 	if (c->cross_max[q] + a->outs > a->peak) a->peak = c->cross_max[q] + a->outs;
@@ -526,7 +536,7 @@ static void fit_error(const pctx *c, const pdev *devs, uint32_t nd, const bool *
 			if (o->kind == SK_STEP_PARAM && !seen[o->index]) { seen[o->index] = true; w += c->param_bytes[o->index]; }
 			else if (o->kind == SK_STEP_INPUT && !iseen[o->index]) { iseen[o->index] = true; st += step_bytes(c, o, true); }
 		}
-		if (is_output[c->op_step[q]]) outb += c->bytes_max[q];
+		if (is_output[c->op_step[q]] && !pool_write(c, s, c->bytes_max[q])) outb += c->bytes_max[q];
 		if (c->bytes_max[q] > mx) mx = c->bytes_max[q];
 	}
 	efree(seen); efree(iseen); efree(fseen);

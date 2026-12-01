@@ -691,6 +691,16 @@ form is kept (no reshape around the product). Metal's scaling stops at B = 4 for
   Mac stage behind the CUDA one at B=2: that is all the overlap decode had). 1B Q8_0 forced over cuda + vulkan (1.4 GB caps): B=1/2/4/8
   263.2/296.2/368.6/445.5 -> 272.1/350.6/453.1/511.1. Test: ggml/pipeline_rounds.phpt (4 callers, 12 rounds: 40 and 25 passes per stage before,
   at most 13 after).
+- Round 103 replaced that rule (the barrier) with the measured gather rule (README-PHP's pipeline section): a queue runs what it has when its
+  device is free unless rows due within about a pass make a pass cheaper per token; max_batch 'auto' grows from 8 while full passes leave
+  calls waiting and doubling still pays. Test: ggml/pipeline_flow.phpt (a stage made 15x slower with the test hook `pass_delay_us`).
+  Qwen3.8-27B Q4_K_M on the 3090 alone, decode B=32: 237 -> 553 tok/s (the fixed 8 rows a pass was the limit), B=8 unchanged (233).
+- ggml-rpc to black's RTX PRO 6000 over the home LAN (round 103; ggml-rpc-server built from the pinned ggml, runs/r103): the link probe
+  measured 0.185 GB/s and a 149 us hop. Qwen3.8-27B Q4_K_M decode over rpc alone: B=1 26.9, B=8 93.7, B=32 121, B=64 136 tok/s (the
+  3090: 37.4 / 233 / 553 / does not fit). The overhead grows with the rows (B=32: 264 ms a step against 58 on the 3090), which neither the
+  link probe nor the placement's per-operation cost captures. The placement over both devices put a 27B with 8+ slots on the remote device
+  alone: its memory upper bound (3.2 GB of activations for a one-token step, the pools counted as state and results) has the 3090 too small,
+  and the remote device then looks as fast. Open.
 - Plan option `mmq_from=<type>:<rows>[,...]` (ggml-cuda): a product of that weight type with that many activation rows or more, up to ggml's
   MMVQ limit of 8, runs as MMQ (the activation padded to 9 rows, the padding's rows dropped). On the 3090 for Q4_K, ggml alone crosses at 4
   rows (MMQ 101 us against MMVQ 117 at 4 rows and 198 at 8; `tools/kbench/ggml_mm.cpp`, `runs/r31/xover.out`). Through Skein's path (padding,
