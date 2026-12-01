@@ -854,11 +854,29 @@ Round 100 (2026-11-30/12-01), general-purpose performance and correctness on mod
 - Plan option `q4k_mma_sums: 'ordered'`: the own Q4_K product's sums in a fixed order (bit-identical runs), 11 to 19% slower at 8 and 16
   sequences; atomic stays the default (tests/ggml/q4k_sums_deterministic.phpt).
 
+- **Round 101** (the general mechanisms, [docs/benchmarks/general-3090.md](docs/benchmarks/general-3090.md) "Round 101", frozen before and
+  after tables): a BFloat16 weight's product of more than 16 rows takes a BFloat16 activation (Float32 sums, the tensor cores) at matmul
+  precision `medium`, the default under prefer `speed` (BF16 prefill 2.29x and 2.23x, level with llama.cpp; `highest`, `exact` and
+  deterministic plans keep Float32); BFloat16 checkpoints keep Float16 caches when `Llama::kvBound()` (a bound of every key and value from the
+  weights) is within Float16's range, said in `explain()` (B = 16 544 → 723, B = 32 574 → 1,175 with llama.cpp's 1,224); a prompt's embedding
+  rows looked up on the host over threads (63 → 7 ms a 512-token chunk: Q4_K_M prefill 2,410 → 3,593); generate() takes the first token from
+  the prompt's last chunk (no run of the last token alone); the ordered Q4_K sums in groups of 4 superblocks (12% / 17% → 8.5% / 9.6% at
+  B = 8 / 16; atomic stays the default). Tests: tests/ggml/bf16_linear.phpt, lookup_tables_many_rows.phpt, QuantizedTest and ModelsTest
+  round 101.
+
 ## Not done yet
 
+- (round 101) Llama-3.1-8B Q4_K_M is outside the greedy contract against llama.cpp on long-prompt prompts 1 and 5 (gaps 0.51 and 0.37, prompt
+  5 at token 2), deterministically, at B = 1, also from round 100's build; Mistral and Qwen3 keep it. A correctness bug until shown otherwise,
+  round 102's first item (suspect: the llama3 rope scaling, GGUF rope_freqs against the checkpoint's rope_scaling). Llama-3.1-8B BF16 is
+  outside once on the long prompts (0.1875 against 0.125; the same with Float32 caches: provisionally BF16 numerics, to be checked again with
+  it). Qwen3-8B AWQ is outside once (0.39, at token 97), Mistral-7B AWQ as in round 100: the AWQ zero points (below).
+- (round 101) Host time of a batched decode step: about 2 ms at B = 16 (15%), the 16 sequences' calls coalesced one by one; prefill chunks
+  still synchronise one by one. Ordered Q4_K sums cost 8.5% / 9.6% at B = 8 / 16 (the partial stores themselves); the AWQ product at 8 to 32
+  rows and the prefill copies are untouched.
 - (round 100) The default Q4_K path is not deterministic from run to run (the own product's atomicAdd sums, amplified by the next layers' Q8_1
-  activations: Qwen3-8B Q4_K_M's logits up to 0.5 apart between runs); `q4k_mma_sums: 'ordered'` costs 11 to 19% at B = 8 to 16. An ordered
-  reduction that does not serialise is the open fix.
+  activations: Qwen3-8B Q4_K_M's logits up to 0.5 apart between runs); `q4k_mma_sums: 'ordered'` costs 8.5 to 9.6% at B = 8 to 16 since
+  round 101.
 - (round 100) AutoAWQ zero points are rounded to Float16 in the Q4_1 conversion (with Q8_1 activations, Mistral-7B AWQ is one near-tie
   outside the greedy contract); ggml-vulkan's flash attention over BF16 caches is 2.2e-2 from the reference; GGUF q4_0, q4_1, q5_x, q2_k
   and q3_k weights go dense under `auto`; rope scaling yarn, dynamic and longrope are refused; no model class for Phi-4-mini, OLMoE, gpt-oss,

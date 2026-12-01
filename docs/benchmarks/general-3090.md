@@ -1,7 +1,8 @@
 # General-purpose performance on one RTX 3090: models Skein has no specialised kernels for
 
-Round 100, 2026-11-30/12-01. This round only measures. It finds where Skein's time goes on the general path: a model whose architecture
-Skein has a model class for, but no hand-written kernel or rule of its own. The fixes come next round, from these data. The specialised
+Round 100, 2026-11-30/12-01, measured: where Skein's time goes on the general path, a model whose architecture Skein has a model class
+for, but no hand-written kernel or rule of its own. Round 101, 2026-12-01, fixed the first four mechanisms of the ranking ("Round 101"
+below: the before and after table, from frozen builds). The specialised
 kernels stay (the 27B and 35B-A3B rows of [qwen38-27b-3090.md](qwen38-27b-3090.md)).
 
 ## What was measured
@@ -170,6 +171,67 @@ vLLM: its engine runs in a child process, and nsys 2022.4 on this machine did no
 the two lengths cancelled); from the traces it did record, a decode step is one CUDA graph launch, its products Marlin (AWQ) or cuBLAS BF16
 GEMMs with tensor cores. Its numbers here are the table's only.
 
+## Round 101: the general mechanisms
+
+Round 101, 2026-12-01, fixed the mechanisms ranked below in their order. Every row: the round 100 frozen build (2ef65b5) and the round 101 frozen build (`runs/r101/frozen`) in turn, three rounds, medians (`runs/r101/skt.sh`, `table.php`; the GGUF rows of round 101 again after ef80465, `skt2.sh`). The contenders are round 100's medians (same machine, same pins). Skein's prefill is now timed from the prompt to its first token by generate() (round 100: feed() and one step after it).
+
+| model, format | contender | B=1 | B=4 | B=8 | B=16 | B=32 | prefill 512 | prefill 4,096 |
+|---|---|---|---|---|---|---|---|---|
+| gemma3-12b-gguf | Skein r100 | 87.1 | 272 | 445 | 790 | 1,100 | 2,220 | 2,424 |
+| gemma3-12b-gguf | **Skein r101** | 85.9 | 269 | 441 | 783 | 1,093 | 2,475 | 2,487 |
+| gemma3-12b-gguf | llama.cpp | 85.3 | 203 | 251 | 731 | 1,138 | 2,890 | 3,157 |
+| llama31-8b-awq | Skein r100 | 146 | 464 | 670 | 1,060 | 1,182 | 3,308 | 3,723 |
+| llama31-8b-awq | **Skein r101** | 145 | 464 | 671 | 1,059 | 1,182 | 3,674 | 3,847 |
+| llama31-8b-awq | vLLM | 143 | 556 | 1,049 | 1,861 | 2,741 | 4,523 | 4,527 |
+| llama31-8b-bf16 | Skein r100 | 56.5 | 188 | 339 | 544 | 574 | 1,534 | 1,663 |
+| llama31-8b-bf16 | **Skein r101** | 57.6 | 209 | 404 | 723 | 1,175 | 3,514 | 3,710 |
+| llama31-8b-bf16 | llama.cpp | 54.5 | 209 | 405 | 739 | 1,224 | 3,450 | 3,844 |
+| llama31-8b-bf16 | vLLM | 51.2 | 196 | 381 | 710 | 1,422 | 4,168 | 4,557 |
+| llama31-8b-gguf | Skein r100 | 135 | 444 | 724 | 1,261 | 1,780 | 2,410 | 2,607 |
+| llama31-8b-gguf | **Skein r101** | 133 | 442 | 721 | 1,263 | 1,758 | 3,593 | 3,760 |
+| llama31-8b-gguf | llama.cpp | 140 | 343 | 417 | 1,222 | 1,984 | 4,613 | 4,820 |
+| mistral-7b-v03-awq | Skein r100 | 152 | 489 | 689 | 1,084 | 1,211 | 3,345 | 3,742 |
+| mistral-7b-v03-awq | **Skein r101** | 150 | 488 | 687 | 1,078 | 1,210 | 3,689 | 3,863 |
+| mistral-7b-v03-awq | vLLM | 164 | 632 | 1,192 | 2,083 | 2,985 | 4,501 | 4,505 |
+| mistral-7b-v03-bf16 | Skein r100 | 57.5 | 192 | 344 | 551 | 583 | 1,541 | 1,664 |
+| mistral-7b-v03-bf16 | **Skein r101** | 58.5 | 213 | 412 | 735 | 1,208 | 3,538 | 3,713 |
+| mistral-7b-v03-bf16 | llama.cpp | 57.4 | 220 | 431 | 792 | 1,314 | 3,508 | 3,842 |
+| mistral-7b-v03-bf16 | vLLM | 53.8 | 205 | 399 | 742 | 1,497 | 4,179 | 4,539 |
+| mistral-7b-v03-gguf | Skein r100 | 144 | 472 | 786 | 1,328 | 1,895 | 2,403 | 2,613 |
+| mistral-7b-v03-gguf | **Skein r101** | 142 | 467 | 778 | 1,316 | 1,814 | 3,610 | 3,772 |
+| mistral-7b-v03-gguf | llama.cpp | 149 | 364 | 441 | 1,316 | 2,167 | 4,628 | 4,823 |
+| qwen3-8b-awq | Skein r100 | 137 | 431 | 631 | 991 | 1,106 | 3,234 | 3,600 |
+| qwen3-8b-awq | **Skein r101** | 135 | 435 | 637 | 989 | 1,104 | 3,636 | 3,705 |
+| qwen3-8b-awq | vLLM | 132 | 511 | 969 | 1,734 | 2,625 | 4,470 | 4,502 |
+| qwen3-8b-bf16 | Skein r100 | 55.5 | 180 | 322 | 510 | 543 | 1,498 | 1,620 |
+| qwen3-8b-bf16 | **Skein r101** | 56.2 | 201 | 390 | 701 | 1,013 | 3,451 | 3,632 |
+| qwen3-8b-bf16 | llama.cpp | 53.3 | 201 | 389 | 711 | 1,039 | 3,378 | 3,736 |
+| qwen3-8b-bf16 | vLLM | 49.9 | 198 | 386 | 712 | 1,355 | 4,133 | 4,491 |
+| qwen3-8b-gguf | Skein r100 | 129 | 419 | 684 | 1,192 | 1,670 | 2,300 | 2,532 |
+| qwen3-8b-gguf | **Skein r101** | 127 | 418 | 681 | 1,184 | 1,652 | 3,453 | 3,621 |
+| qwen3-8b-gguf | llama.cpp | 133 | 334 | 406 | 1,156 | 1,853 | 4,402 | 4,646 |
+
+What changed, and why (each with a test):
+
+1. **Half-precision weights at prefill** (mechanism 1). At matmul precision `medium`, the default under prefer `speed`, a product of a BFloat16 weight with more than 16 rows takes a BFloat16 activation with Float32 sums: the plugin's staged product (cuBLAS on the tensor cores) instead of ggml's Float32 cuBLAS, which converted the whole weight to Float32 every run. `highest` (prefer `accuracy`), `exact` numerics and deterministic plans keep the Float32 product (tests/ggml/bf16_linear.phpt, 32 and 300 rows on every device). BF16 prefill: 2.29x at 512 tokens, 2.23x at 4,096 (Llama-3.1-8B: 1,534 → 3,514 and 1,663 → 3,710), level with llama.cpp. Every GEMM of the prefill now runs at 60 to 70 TFLOPS (the card's tensor-core peak with Float32 sums); what is left to vLLM is outside the products.
+2. **BF16 caches** (mechanism 2). The decode attention reads Float16 pools on the tensor cores; a BFloat16 checkpoint of the Llama class now keeps Float16 caches when `Llama::kvBound()`, a bound of every key and value from its weights (RMSNorm gain times the projection rows' norms times sqrt(hidden), plus the biases; Qwen3's k_norm; the rotary pairs and rope_attn_factor), is within Float16's range (415, 535 and 4,230 for the three models). A layout it does not model (a fused qkv_proj, quantised weights) keeps BFloat16 caches. `explain()` says which, and why (QuantizedTest round 101, a bias alone past the range included). And at `medium` a BF16 batch of more than 16 rows no longer runs in passes of 16 sequences (each pass read every weight): B = 32 574 → 1,175, with llama.cpp's 1,224.
+3. **Host time** (mechanism 3). The host lookup of a prompt's embedding rows (a GGUF model's quantised table stays in host memory) dequantised them on one thread through the per-element conversion: 63 ms a 512-token chunk with the GPU idle. Now over threads (up to 16) and without the per-element dispatch: 7 ms (tests/ggml/lookup_tables_many_rows.phpt). And generate() takes the first token from the prompt's last chunk: no run of the last prompt token alone, one decoder run fewer a generate() (ModelsTest round 101). Q4_K_M prefill: 2,410 → 3,595 at 512. Not done: the chunks still synchronise one by one, and a batched decode step still has about 2 ms of host time at B = 16 (15%: 16 calls, each with its 64 state tensors, coalesced call by call).
+4. **Ordered Q4_K sums** (mechanism 4). The ordered form already wrote per-slice partial sums and reduced them in one pass; it now takes 4 superblocks a block's slice (2 past 16 rows), 4 times fewer partials. Cost against atomicAdd: 12% / 17% → 8.5% / 9.6% at B = 8 / 16, B = 1 and prefill unchanged. Not within 2%: the kernel itself runs 31 → 35 µs with partial stores instead of atomics whatever the grouping, so atomic stays the default and `q4k_mma_sums: 'ordered'` is the opt-in (bit-identical runs, tests/ggml/q4k_sums_deterministic.phpt).
+5. Mechanism 5 (the AWQ product at 8 to 32 rows) and the prefill copies were not reached.
+
+Gates on ef80465 (`runs/r101/gates.out`; the Mac on the same commit, `runs/r101/mac-r101.out`): green but for two rows, both explained. The
+memory gate's lookup row for the untied Qwen3-0.6B on ggml-vulkan held 4 bytes more than the table with lookup_tables "device": ggml-vulkan's
+NaN constant for a cast to BFloat16, which the rule's form no longer needs since its caches are Float16 (the check, `runs/r100/lookups.php`,
+now allows the device form's own scalar constants, at most 16 bytes; rerun green). The Qwen3.5 recipe gate's 27B Q4_K_M row at one row
+differed once at step 44; twice again it was identical: its prompt's products of 3 to 32 rows are the own Q4_K product's atomic sums
+(mechanism 6).
+
+16-bit activations between operations were measured, not done: on SDXL (nsys, 1024 x 1024) the norms and elementwise kernels are about 20% of the kernel time, and about half of that would go: 8 to 11%. The rest of SDXL's gap to diffusers is the convolutions (43% of the kernel time) and the products (about 1,000 of 3,668 ms) against cuDNN's and cuBLAS's Float16 end to end. Diffusion did not move this round (its products already took Float16 weights staged).
+
+Greedy contract, the round 101 frozen build (`runs/r101/correct.out`, `long.out`):
+- Short prompts against the references: kept on every model and format but two AutoAWQ checkpoints. Mistral-7B AWQ was outside in round 100 already (now prompt 1 token 42, the reference's two best 0.75 apart); Qwen3-8B AWQ is outside once (prompt 0 token 97, 0.39), kept in round 100. Round 101's AWQ tokens agree with vLLM's much longer than round 100's (Llama-3.1-8B AWQ 387 → 597 equal positions, Qwen3-8B AWQ 456 → 667: the first token now comes from the prefill's last row, as vLLM's does), and the break is counted as a break, attributed to the AWQ zero points' known gap (mechanism 8), reached later in the sequence.
+- Long prompts (512, 128 x 6 and 1,024 tokens: the prefill's products of many rows): BF16 Mistral and Qwen3 against vLLM kept, Llama-3.1-8B BF16 outside once (prompt 1 token 36, 0.1875 against a 0.125 near-tie; Float32 caches give the same tokens: provisionally BFloat16 numerics, to be checked again with the Q4_K_M break below, which is Llama-only too). Q4_K_M Mistral and Qwen3 against llama.cpp kept; **Llama-3.1-8B Q4_K_M outside** (prompt 1 token 45, 0.51; prompt 5 token 2, 0.37): deterministic (ordered sums give the same tokens), the same at prefill chunks of 64, 512 and 4,096, at B = 1 (not the own Q4_K product), and round 100's frozen build is outside too (prompt 1 token 14, 0.55). A correctness bug until shown otherwise (Mistral and Qwen3 keep the contract), from before this round, found by the new long-prompt runs; round 102's first item. What Llama 3.1 has and they do not is the llama3 rope scaling (the GGUF's rope_freqs, the checkpoint's rope_scaling through our llama3_freq_factors()): first whether the GGUF path applies rope_freqs once and as a divisor, as llama.cpp does, and whether BF16 and GGUF agree; then per-layer hidden states against llama.cpp's on prompt 5 up to token 2.
+
 ## The mechanisms, ranked
 
 General mechanisms (no model-specific or device-specific rule), by the share of Skein's time they account for where they apply, with the
@@ -179,15 +241,17 @@ gap to the best contender they explain:
    ggml converts each BF16 weight to Float32 (453 ms) and runs cuBLAS sgemm (1,750 ms): 92% of a 4,096-token prefill of Llama-3.1-8B BF16.
    llama.cpp converts the activation to BF16 and runs a tensor-core GEMM (466 ms). Fix direction: products of half-precision weights with
    many rows take a half-precision activation (Float32 sums), the numerics `mixed` already allows. Worth about 2.3x of BF16 prefill.
+   **Round 101: done** (2.29x and 2.23x).
 2. **The slot pool's caches gathered and converted at every batched decode step** (any checkpoint whose caches are BFloat16, i.e. every
    BF16 model directory). The own decode attention reads Float16 and Float32 pools; a BF16 pool falls back to get_rows of every row's cache
    (5.58 ms) and a conversion (3.49 ms) a step: 33% of a B = 16 step of Llama-3.1-8B BF16, the whole gap to llama.cpp (29.5 against 21.7 ms).
    It grows with B and the context, which is why BF16 stops scaling at B = 32. Fix direction: BF16 pools in the decode attention (or F16
-   caches for BF16 checkpoints, as llama.cpp does).
+   caches for BF16 checkpoints, as llama.cpp does). **Round 101: done** (Float16 caches by a bound from the weights; B = 32 574 → 1,175).
 3. **Host time between the GPU's work** (every model). Prefill: 35% of a Q4_K_M 4,096-token prefill is the GPU waiting (550 ms: 90
    synchronisations and 11,080 kernel launches outside CUDA graphs, about 69 ms of host time per 512-token chunk). Batched decode: 20% of a
    B = 16 Q4_K_M step (2.5 ms: the Generator coalescing 16 fibers' calls). llama.cpp: 3% and 7%. Fix direction: chunks enqueued without a
-   synchronisation each, a prefill graph launched as one, the coalescing done once per step.
+   synchronisation each, a prefill graph launched as one, the coalescing done once per step. **Round 101: in part** (of the 69 ms a chunk,
+   63 were the host lookup of the embedding rows on one thread, now 7; the last prompt token no longer runs alone; B = 16's 2 ms remain).
 4. **Extra copies and casts in prefill** (GGUF models): 181 ms of copies and casts (18% of the GPU's busy time; cpy_f32_q alone 136 ms,
    Float32 rows quantised for a cache or a staged operand) where llama.cpp has under 30 ms. And 1.65x llama.cpp's kernels per prefill.
 5. **The 4-bit AWQ product at 8 to 32 rows** (any AutoAWQ checkpoint). Skein has 55 to 65% of vLLM's decode at B = 8 to 16 and 40 to 45%
@@ -195,6 +259,7 @@ gap to the best contender they explain:
    Not profiled this round (the vLLM traces above); the table is the measurement.
 6. **Non-deterministic sums in the own Q4_K product** (any Q4_K file): run-to-run logits up to 0.5 apart; ordered sums cost 11 to 19% at
    B = 8 to 16. Fix direction: an ordered reduction that does not serialise (per-slice partial sums into a workspace, then one reduction).
+   **Round 101: in part** (8.5% and 9.6%; atomic stays the default).
 7. **More kernels per decode token** (every model): 732 against 614 at B = 1 Q4_K_M (+19%), 746 against 421 BF16 (copies and casts, 409
    of them); in CUDA graphs these cost 3 to 5% (idle 8% against 5%).
 8. **AutoAWQ zero points rounded** (numerics, not speed): Q4_1's m = -z s in Float16 plus Q8_1 activations put Mistral-7B AWQ one near-tie
@@ -210,3 +275,8 @@ B, and attention (flash attention, the same kernels).
 - GGUF q4_0, q4_1, q5_x, q2_k and q3_k weights under `auto` are made dense (CausalLM::act()'s list of block formats is narrow).
 - ggml-vulkan's flash attention over BFloat16 caches is 2.2e-2 from the reference at a sequence's start, cut or whole (numerics).
 - The Q4_K own product's atomic sums (above).
+- (round 101) Llama-3.1-8B Q4_K_M is outside the greedy contract against llama.cpp on two of the long-prompt set's prompts, before round 101
+  too (above): a correctness bug until shown otherwise, round 102's first item. AutoAWQ Mistral-7B and Qwen3-8B outside once each (the zero
+  points' rounding, mechanism 8); Llama-3.1-8B BF16 once on the long prompts (provisionally BF16 numerics).
+- (round 101) 16-bit activations between operations: measured on SDXL at 8 to 11% (the norms and elementwise kernels, about 20% of its
+  kernel time, half of it recoverable); the rest of the diffusion gap is the convolutions and products against cuDNN and cuBLAS.
