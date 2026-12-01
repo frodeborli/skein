@@ -667,3 +667,21 @@ t('round 101: generate() takes the first token from the prompt\'s last chunk (it
         }
     }
 });
+
+t('round 102: a Llama 3.1 GGUF (LLAMA31_Q4_GGUF; LLAMA31_DIR: the checkpoint) scales its rotary frequencies once, by its rope_freqs, the same factors as the checkpoint\'s rope_scaling gives (rope_freq_factors()), and its configuration carries no second scaling', function () {
+    $dir = getenv('LLAMA31_DIR') ?: ''; $gg = getenv('LLAMA31_Q4_GGUF') ?: '';
+    if (!is_dir($dir) || !is_file($gg)) { echo "     (skipped: set LLAMA31_DIR and LLAMA31_Q4_GGUF)\n"; return; }
+    $w = new Skein\gguf\Weights($gg);
+    $c = $w->config();
+    check(!isset($c['rope_scaling']) && !isset($c['rope_parameters']), 'the GGUF configuration also has a rotary scaling: ' . json_encode($c['rope_scaling'] ?? $c['rope_parameters'] ?? null));
+    check($w->has('model.rope_freqs.weight'), 'no rope_freqs in the GGUF');
+    $a = (new Skein\Contiguous($w->converted('model.rope_freqs.weight', DType::Float32)))->compute()->toArray();
+    $cb = json_decode(file_get_contents("$dir/config.json"), true);
+    $ff = Skein\models\rope_freq_factors(128, (float)$cb['rope_theta'], $cb['rope_scaling']);
+    $b = ($ff instanceof Buffers\Tensor ? $ff : (new Skein\Contiguous($ff))->compute())->toArray();
+    check(count($a) === count($b), count($a) . ' factors against ' . count($b));
+    $worst = 0.0;
+    foreach ($a as $i => $v) $worst = max($worst, abs($v - $b[$i]) / $v);
+    check($worst < 1e-6, "rope_freqs and rope_freq_factors() differ by $worst");
+    check(min($a) === 1.0 && max($a) === 8.0, 'the factors are divisors from 1 to the scaling factor 8: ' . min($a) . ' .. ' . max($a));
+});

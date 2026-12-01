@@ -866,9 +866,11 @@ Round 100 (2026-11-30/12-01), general-purpose performance and correctness on mod
 
 ## Not done yet
 
-- (round 101) Llama-3.1-8B Q4_K_M is outside the greedy contract against llama.cpp on long-prompt prompts 1 and 5 (gaps 0.51 and 0.37, prompt
-  5 at token 2), deterministically, at B = 1, also from round 100's build; Mistral and Qwen3 keep it. A correctness bug until shown otherwise,
-  round 102's first item (suspect: the llama3 rope scaling, GGUF rope_freqs against the checkpoint's rope_scaling). Llama-3.1-8B BF16 is
+- (round 101) Llama-3.1-8B Q4_K_M is outside the greedy contract against llama.cpp on long-prompt prompts 1 and 5 (gaps 0.51 and 0.37).
+  Round 102 traced it: not a Skein bug. The rotary scaling agrees (ModelsTest round 102); layer 0's inputs and Q6_K product are bit-identical
+  to llama.cpp's, and its batched Q4_K product is 0.5% from the float64 product where Skein's is 0.15%; with Float32 activations Skein puts
+  the two tokens 0.13 and 0.03 apart, and llama.cpp itself flips token 45 of prompt 1 between batched and token-by-token decoding
+  (docs/benchmarks/general-3090.md, "Round 102"). Llama-3.1-8B BF16 is
   outside once on the long prompts (0.1875 against 0.125; the same with Float32 caches: provisionally BF16 numerics, to be checked again with
   it). Qwen3-8B AWQ is outside once (0.39, at token 97), Mistral-7B AWQ as in round 100: the AWQ zero points (below).
 - (round 101) Host time of a batched decode step: about 2 ms at B = 16 (15%), the 16 sequences' calls coalesced one by one; prefill chunks

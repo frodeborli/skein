@@ -232,6 +232,25 @@ Greedy contract, the round 101 frozen build (`runs/r101/correct.out`, `long.out`
 - Short prompts against the references: kept on every model and format but two AutoAWQ checkpoints. Mistral-7B AWQ was outside in round 100 already (now prompt 1 token 42, the reference's two best 0.75 apart); Qwen3-8B AWQ is outside once (prompt 0 token 97, 0.39), kept in round 100. Round 101's AWQ tokens agree with vLLM's much longer than round 100's (Llama-3.1-8B AWQ 387 → 597 equal positions, Qwen3-8B AWQ 456 → 667: the first token now comes from the prefill's last row, as vLLM's does), and the break is counted as a break, attributed to the AWQ zero points' known gap (mechanism 8), reached later in the sequence.
 - Long prompts (512, 128 x 6 and 1,024 tokens: the prefill's products of many rows): BF16 Mistral and Qwen3 against vLLM kept, Llama-3.1-8B BF16 outside once (prompt 1 token 36, 0.1875 against a 0.125 near-tie; Float32 caches give the same tokens: provisionally BFloat16 numerics, to be checked again with the Q4_K_M break below, which is Llama-only too). Q4_K_M Mistral and Qwen3 against llama.cpp kept; **Llama-3.1-8B Q4_K_M outside** (prompt 1 token 45, 0.51; prompt 5 token 2, 0.37): deterministic (ordered sums give the same tokens), the same at prefill chunks of 64, 512 and 4,096, at B = 1 (not the own Q4_K product), and round 100's frozen build is outside too (prompt 1 token 14, 0.55). A correctness bug until shown otherwise (Mistral and Qwen3 keep the contract), from before this round, found by the new long-prompt runs; round 102's first item. What Llama 3.1 has and they do not is the llama3 rope scaling (the GGUF's rope_freqs, the checkpoint's rope_scaling through our llama3_freq_factors()): first whether the GGUF path applies rope_freqs once and as a divisor, as llama.cpp does, and whether BF16 and GGUF agree; then per-layer hidden states against llama.cpp's on prompt 5 up to token 2.
 
+## Round 102: the Llama-3.1-8B Q4_K_M long-prompt break
+
+Round 101's contract run found Llama-3.1-8B Q4_K_M outside the greedy contract against llama.cpp on long-prompt prompts 1 and 5. Round 102
+traced it (`runs/r102`), with llama.cpp's own tensors from its eval callback (a small program against the pinned build's library):
+- The rotary scaling is right: the GGUF's rope_freqs and `rope_freq_factors()` of the checkpoint's llama3 rope_scaling agree to 2e-7, the
+  GGUF configuration has no second scaling, and both are divisors (ModelsTest round 102).
+- On prompt 5's 128 tokens, layer 0's attn_norm and its V projection (Q6_K) are bit-identical to llama.cpp's; its K projection (Q4_K) is
+  not. Against the product in float64 of the same dequantised weight: Skein (numerics `auto`, Q8_1 activations) is 0.15% off, `exact` 0.025%;
+  llama.cpp's is 0.16% at 8 rows but 0.50 to 0.57% from 32 rows on (its batched path for this weight). The layers' differences grow from there
+  (7% at layer 31), and they are llama.cpp's rather than Skein's.
+- Prompt 5, token 2: Skein with Float32 activations (`exact`) puts 374 ahead of 596 by 0.13, llama.cpp by 0.37 (GPU) and 0.71 (CPU), Skein
+  `auto` behind by 0.004 when the whole prompt is one chunk (ahead by 0.32 in chunks of 64). Prompt 1, token 45: `exact` puts 1790 ahead of
+  7000 by 0.03; llama.cpp itself picks 7000 by 0.51 decoding token by token, as the reference did, and 1790 by 0.44 with the same tokens in
+  one batch.
+So both are near-ties where llama.cpp's own results move by more than the contract's 0.25 with how it batches; the reference's gap is not
+the true one. Not a Skein bug; the break is recorded as it is (the contract's thresholds unchanged). The Llama-3.1-8B BF16 break against
+vLLM (prompt 1, token 36: Skein 892 ahead of 4689 by 0.056, vLLM behind by 0.1875) is a different kind (BFloat16 activations on both
+sides) and stays provisional; its Float32-product check did not fit the 40 GB cap (the weights widened in host memory).
+
 ## The mechanisms, ranked
 
 General mechanisms (no model-specific or device-specific rule), by the share of Skein's time they account for where they apply, with the
@@ -276,7 +295,7 @@ B, and attention (flash attention, the same kernels).
 - ggml-vulkan's flash attention over BFloat16 caches is 2.2e-2 from the reference at a sequence's start, cut or whole (numerics).
 - The Q4_K own product's atomic sums (above).
 - (round 101) Llama-3.1-8B Q4_K_M is outside the greedy contract against llama.cpp on two of the long-prompt set's prompts, before round 101
-  too (above): a correctness bug until shown otherwise, round 102's first item. AutoAWQ Mistral-7B and Qwen3-8B outside once each (the zero
+  too: round 102 found them near-ties where llama.cpp's own batched Q4_K products (0.5% from float64, Skein's 0.15%) move its gaps (above). AutoAWQ Mistral-7B and Qwen3-8B outside once each (the zero
   points' rounding, mechanism 8); Llama-3.1-8B BF16 once on the long prompts (provisionally BF16 numerics).
 - (round 101) 16-bit activations between operations: measured on SDXL at 8 to 11% (the norms and elementwise kernels, about 20% of its
   kernel time, half of it recoverable); the rest of the diffusion gap is the convolutions and products against cuDNN and cuBLAS.
