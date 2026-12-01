@@ -12,7 +12,8 @@ build=${1:?usage: run.sh <build dir> <out dir> [arch ...]}; out=${2:?usage: run.
 py=${PYTHON:-python3}
 mkdir -p "$out"
 if [ "${EXPORT:-1}" != 0 ]; then
-    archs=${*:-$($py -c "import sys; sys.path.insert(0, '$here'); import export; print(' '.join(export.ARCHS))" 2>/dev/null) --tokenizers}
+    # (the default: every arch, the scaling runs expect.json records (<arch>@<n>: the same arch over n tokens) and the tokenizers)
+    archs=${*:-$($py -c "import sys, json; sys.path.insert(0, '$here'); import export; print(' '.join(list(export.ARCHS) + sorted({k.split('.')[0] for k in json.load(open('$here/expect.json')) if '@' in k.split('.')[0]})))" 2>/dev/null) --tokenizers}
     # (from an empty directory: the exporter imports no stray module)
     (cd "$out" && printf '%s\n' $archs | OMP_NUM_THREADS=4 xargs -P "${JOBS:-6}" -I{} sh -c "$NUMA $py -I '$here/export.py' '$out' {} > '$out/{}.export.log' 2>&1; grep -E '^[a-z0-9_]+: |^tokenizer ' '$out/{}.export.log' || echo '{}: exporter crashed (see $out/{}.export.log)'")
 fi

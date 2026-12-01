@@ -209,6 +209,9 @@ foreach ($results as $arch => $r) {
 }
 foreach ($tokres as $n => $t) $now["tokenizer.$n"] = $t['status'];
 foreach ($exp as $k => $s) if ($s === 'pass' && isset($now[$k]) && $now[$k] !== 'pass') $worse[] = "$k: was pass, now {$now[$k]}";
+/* (round 100) a passing check that is not there at all (its arch not exported, the exporter crashed) is a regression too, unless only some
+ * archs were asked for */
+if (!$only) foreach ($exp as $k => $s) if ($s === 'pass' && !isset($now[$k])) $worse[] = "$k: was pass, now missing";
 file_put_contents("$out/status.json", json_encode($now, JSON_PRETTY_PRINT));
 if ($worse) { echo "\nREGRESSIONS against tools/compat/expect.json:\n  ", implode("\n  ", $worse), "\n"; exit(1); }
 echo "\nno regressions against tools/compat/expect.json (", count(array_filter($now, fn($s) => $s === 'pass')), '/', count($now), " checks pass; status.json has them all)\n";
