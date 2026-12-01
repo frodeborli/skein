@@ -416,7 +416,7 @@ final class Generator
 
     /**
      * (round 103) A model with slots placed over several devices (the option devices, placement 'auto'): the placement's own plan and each device
-     * alone (where it holds the model) are timed once, a few warm decode steps of as many sequences as the model has slots (at most 32), and the
+     * alone (where it holds the model) are timed once, a few warm decode steps of as many sequences as the model has slots (at most 8), and the
      * fastest is taken. The placement's estimate cannot see everything a device costs (a ggml-rpc device's per-pass overhead, kernels a remote
      * device runs without), and a device added must never make the generator slower than it was without it. The result is kept in the tuning
      * cache (Tune::defaultFile(); none: measured per process) by model, devices, slots and context; the option measure => false skips it.
@@ -431,7 +431,7 @@ final class Generator
         }
         unset($options['measure']);
         $targets = array_is_list($devs) ? $devs : array_keys($devs);
-        $key = $model->tuneKey() . '|' . implode(',', $targets) . "|slots $slots|maxLen $maxLen";
+        $key = $model->tuneKey() . '|' . implode(',', $targets) . "|slots $slots|maxLen $maxLen|trial 2";   // (trial n: how it was timed)
         $file = Tune::defaultFile();
         $cands = ['placed' => $options];
         foreach ($targets as $t) {   // (a device alone: as a generator made for that device, not a placement of one stage)
@@ -445,7 +445,7 @@ final class Generator
             $this->trial = $known + ['cached' => true];
             return $cands[$known['taken']];
         }
-        $n = min($slots, 32);
+        $n = min($slots, 8);   // (generateBatch() of 16 rows or more on ggml-cuda fails: "the number of tokens of gated_delta_rule() must be known", since round 100 at least; open)
         $prompts = [];
         for ($k = 0; $k < $n; $k++) $prompts[] = array_map(fn($i) => 1 + ($k * 7 + $i) % 100, range(0, 7));
         $rate = $why = [];
