@@ -1860,7 +1860,7 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 		be = &placer_rec;   /* several targets: the placer runs the stages (and decomposes per stage) */
 		/* placed for each shape (placement_specialises()), on devices of one backend: the named operations that backend does not claim decomposed for
 		 * these shapes first, as for one device (a stage decomposes from the program's expressions, which keep the symbolic sizes) */
-		BackendRec *one = has_symbolic(b->prog->p) && placement_specialises(g->options) ? backend_find(placement_backend(g->options).c_str()) : nullptr;
+		BackendRec *one = has_symbolic(b->prog->p) && (placement_specialises(g->options) || !batch_info(g).ok) ? backend_find(placement_backend(g->options).c_str()) : nullptr;
 		if (one && (b->has_named || b->has_q8_1)) {
 			ShapeCtx sc;
 			char buf[32];
@@ -1907,7 +1907,10 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 	}
 	/* a backend with static shapes compiles a program with symbolic dimensions only specialised to the shapes of each run (its support of the
 	 * operations is decided there too: an unknown dimension is not something it runs) */
-	bool spec = be == &placer_rec ? has_symbolic(b->prog->p) && placement_specialises(g->options)   /* (a placement for each shape: its stages' backends see fixed shapes) */
+	/* (round 103) a pipeline whose rows are not independent (a Generator without slots: one cache for the call) never runs as a pipeline: the placer
+	 * runs it, and its stages' backends need fixed shapes too ("No target of the placement can run the operation 'dim'": every static-shape
+	 * target refused the stage) */
+	bool spec = be == &placer_rec ? has_symbolic(b->prog->p) && (placement_specialises(g->options) || !batch_info(g).ok)   /* (a placement for each shape: its stages' backends see fixed shapes) */
 		: (be->b.flags & SK_BACKEND_STATIC_SHAPES) || ((be->b.flags & SK_BACKEND_SPECIALIZE_SYMBOLIC) && has_symbolic(b->prog->p)) || getenv("SKEIN_SPECIALIZE_ALL");
 	bool lazy = spec && has_symbolic(b->prog->p);
 	if (b->be != be || (!b->compiled && !lazy) || b->policy_key != pkey) {

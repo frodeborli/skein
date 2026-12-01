@@ -174,3 +174,17 @@ t('placement (round 103): a Qwen3.5 Generator with slot pools as a pipeline over
     foreach ($two->generate([5, 6, 7, 8], 6) as $x) $b[] = $x;
     check($a === $b, json_encode([$a, $b]));
 });
+
+t('placement (round 103): a Qwen3.5 Generator without slots, placed as a pipeline over a GPU and the CPU with its gated delta rules pinned to the CPU (two devices, several stages), prefills a 64-token prompt and generates the tokens of one device. Its rows are not independent (one cache for the call), so the placer runs it, not a pipeline, and is placed for each shape: placed once with the sizes unknown, every static-shape target refused its stages ("No target of the placement can run the operation \'dim\'"; the forced 27B pipeline\'s prefill: \'cast\')', function () {
+    $ggml = Skein\backends()['ggml'] ?? [];
+    $gpu = array_values(array_filter($ggml, fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));
+    if (!in_array('ggml-cpu:0', $ggml, true) || !$gpu) { echo "     (skipped: it needs a GPU and the CPU of the ggml plugin)\n"; return; }
+    $dir = __DIR__ . '/data/qwen3_5-tiny';
+    $p = array_map(fn($i) => 1 + ($i * 7) % 100, range(0, 63));
+    $two = new Skein\models\Generator(load($dir), 200, ['backend' => 'auto', 'devices' => ["ggml:$gpu[0]", 'ggml:ggml-cpu:0'], 'placement' => 'pipeline',
+        'pins' => ['gated_delta_rule' => 'ggml:ggml-cpu:0', 'attention_kv' => "ggml:$gpu[0]"]]);
+    $one = new Skein\models\Generator(load($dir), 200, ['backend' => 'ggml', 'device' => 'ggml-cpu:0']);
+    $a = iterator_to_array($one->generate($p, 4), false);
+    $b = iterator_to_array($two->generate($p, 4), false);
+    check($a === $b, json_encode([$a, $b]));
+});
