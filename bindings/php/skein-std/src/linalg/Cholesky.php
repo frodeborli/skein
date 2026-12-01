@@ -13,7 +13,7 @@ final class Cholesky extends Expression
         $n = square($a, 'Cholesky');
         $dt = $a->dtype;
         $a = ($a + new MatrixTranspose($a)) * 0.5;
-        $c = (new Scan(function (array $c, callable $row) use ($n, $dt) {
+        $c = (new Scan(static function (array $c, callable $row) use ($n, $dt) {
             $k = $row(new Arange(0, $n, 1, DType::Int64));
             $i = new Reshape(new Arange(0, $n, 1, DType::Int64), [$n, 1]);
             $col = mm($c['a'], unit($n, $k, $dt, true));                           // a[:, k]

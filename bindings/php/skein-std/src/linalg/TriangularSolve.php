@@ -23,7 +23,7 @@ final class TriangularSolve extends Expression
         if ($b->shape[$b->ndim - 2] !== $n) throw new \ValueError("TriangularSolve: b has " . $b->shape[$b->ndim - 2] . " rows, a $n");
         $dt = $a->dtype;
         $x0 = new Full([...broadcast_shape(array_slice($a->shape->toArray(), 0, -2), array_slice($b->shape->toArray(), 0, -2)), $n, $b->shape[$b->ndim - 1]], 0, $dt);
-        $c = (new Scan(function (array $c, callable $row) use ($n, $dt, $unitDiagonal) {
+        $c = (new Scan(static function (array $c, callable $row) use ($n, $dt, $unitDiagonal) {
             $k = $row(new Arange(0, $n, 1, DType::Int64));
             $er = unit($n, $k, $dt, false);
             $ak = mm($er, $c['a']);                                                  // row k of a

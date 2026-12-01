@@ -12,6 +12,9 @@ use Skein\train\Rng;
  */
 final class LSTM extends Expression
 {
+    use \Skein\ItselfAs;
+    const ITSELF = 'output';
+
     public readonly Parameter $weight_ih_l0, $weight_hh_l0, $bias_ih_l0, $bias_hh_l0;
     /** the outputs, h of every step [T, B, H] (this object) */
     public readonly Expression $output;
@@ -22,7 +25,7 @@ final class LSTM extends Expression
 
     public function __construct(int $inputSize, int $hidden, Expression $input, ?TensorAggregate $h0 = null, ?TensorAggregate $c0 = null, ?Rng $rng = null, ?string $name = null)
     {
-        $n = fn(string $p) => $name === null ? null : "$name.$p";
+        $n = static fn(string $p) => $name === null ? null : "$name.$p";
         $k = 1.0 / sqrt($hidden);
         $this->weight_ih_l0 = new Parameter(init\uniform([4 * $hidden, $inputSize], $rng, -$k, $k), $n('weight_ih_l0'));
         $this->weight_hh_l0 = new Parameter(init\uniform([4 * $hidden, $hidden], $rng, -$k, $k), $n('weight_hh_l0'));
@@ -32,6 +35,6 @@ final class LSTM extends Expression
         $this->hidden = $lstm->hidden;
         $this->cell = $lstm->cell;
         parent::__construct($lstm);
-        $this->output = $this;
+        unset($this->output);   /* (itself: ItselfAs) */
     }
 }

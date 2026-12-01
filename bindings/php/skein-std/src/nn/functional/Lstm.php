@@ -10,6 +10,9 @@ use Skein\{BroadcastTo, Cast, Expression, Scan};
  */
 final class Lstm extends Expression
 {
+    use \Skein\ItselfAs;
+    const ITSELF = 'output';
+
     /** the outputs, h of every step [T, B, H] (this object) */
     public readonly Expression $output;
     /** the last hidden state */
@@ -21,13 +24,13 @@ final class Lstm extends Expression
     {
         [$t, $b] = $x->getShape()->toArray();
         $hs = $p['weight_hh']->shape->toArray()[1];
-        $zero = fn() => new BroadcastTo(new Cast(0.0, $x->getDType()), [$b, $hs]);
-        $scan = new Scan(function (array $s, callable $row) use ($x, $p) {
+        $zero = static fn() => new BroadcastTo(new Cast(0.0, $x->getDType()), [$b, $hs]);
+        $scan = new Scan(static function (array $s, callable $row) use ($x, $p) {
             $cell = new LstmCell($row($x), $s['h'], $s['c'], $p);
             return [['h' => $cell->hidden, 'c' => $cell->cell], ['y' => $cell]];
         }, ['h' => $h0 ?? $zero(), 'c' => $c0 ?? $zero()], $t);
         parent::__construct($scan->values['y']);
-        $this->output = $this;
+        unset($this->output);   /* (itself: ItselfAs) */
         $this->hidden = $scan->carries['h'];
         $this->cell = $scan->carries['c'];
     }

@@ -11,6 +11,9 @@ use function Skein\linalg\internal\{eigh_jacobi, inverse_gaps, mm, square};
  */
 final class Eigh extends Expression
 {
+    use \Skein\ItselfAs;
+    const ITSELF = 'eigenvalues';
+
     /** the eigenvalues, ascending (this object) */
     public readonly Expression $eigenvalues;
     /** the eigenvectors, as columns */
@@ -19,7 +22,7 @@ final class Eigh extends Expression
     public function __construct(Tensor|Expression $a)
     {
         square($a, 'Eigh');
-        $r = new CustomVjp(fn(array $x) => eigh_jacobi(($x['a'] + new MatrixTranspose($x['a'])) * 0.5), function (array $x, array $out, array $ct) {
+        $r = new CustomVjp(static fn(array $x) => eigh_jacobi(($x['a'] + new MatrixTranspose($x['a'])) * 0.5), static function (array $x, array $out, array $ct) {
             [$w, $v] = $out;
             [$gw, $gv] = $ct;
             $n = $w->shape[$w->ndim - 1];
@@ -29,7 +32,7 @@ final class Eigh extends Expression
             return ['a' => ($g + new MatrixTranspose($g)) * 0.5];
         }, ['a' => $a]);
         parent::__construct($r);
-        $this->eigenvalues = $this;
+        unset($this->eigenvalues);   /* (itself: ItselfAs) */
         $this->eigenvectors = $r->results[1];
     }
 }

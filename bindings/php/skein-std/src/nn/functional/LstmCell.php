@@ -10,6 +10,9 @@ use Skein\{Expression, Sigmoid, Slice, Tanh};
  */
 final class LstmCell extends Expression
 {
+    use \Skein\ItselfAs;
+    const ITSELF = 'hidden';
+
     /** the next hidden state (this object) */
     public readonly Expression $hidden;
     /** the next cell state */
@@ -19,9 +22,9 @@ final class LstmCell extends Expression
     {
         $z = new Affine($x, $p['weight_ih'], $p['bias_ih'] ?? null) + new Affine($h, $p['weight_hh'], $p['bias_hh'] ?? null);
         $hs = $h->getShape()->toArray()[1];
-        $gate = fn(int $k) => new Slice($z, [[null, null], [$k * $hs, ($k + 1) * $hs]]);
+        $gate = static fn(int $k) => new Slice($z, [[null, null], [$k * $hs, ($k + 1) * $hs]]);
         $this->cell = new Sigmoid($gate(1)) * $c + new Sigmoid($gate(0)) * new Tanh($gate(2));
         parent::__construct(new Sigmoid($gate(3)) * new Tanh($this->cell));
-        $this->hidden = $this;
+        unset($this->hidden);   /* (itself: ItselfAs) */
     }
 }

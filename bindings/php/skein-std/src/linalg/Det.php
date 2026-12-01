@@ -14,7 +14,7 @@ final class Det extends Expression
     public function __construct(Tensor|Expression $a)
     {
         square($a, 'Det');
-        parent::__construct(new CustomVjp(fn(array $x) => det_lu($x['a']), function (array $x, Expression $d, Expression $g) {
+        parent::__construct(new CustomVjp(static fn(array $x) => det_lu($x['a']), static function (array $x, Expression $d, Expression $g) {
             $svd = new Svd($x['a'], false);
             $sign = det_lu($svd->u) * det_lu($svd->vh);   /* (+-1: of orthogonal matrices) */
             $o = products_of_others($svd->s);

@@ -12,6 +12,9 @@ use Skein\{Cast, Expression, Parameter, Where};
  */
 final class BatchNorm2d extends Expression   /* (several results: built on its input, the first result as its start) */
 {
+    use \Skein\ItselfAs;
+    const ITSELF = 'output';
+
     public readonly Parameter $weight, $bias, $running_mean, $running_var, $num_batches_tracked;
     /** y (this object) */
     public readonly Expression $output;
@@ -20,7 +23,7 @@ final class BatchNorm2d extends Expression   /* (several results: built on its i
 
     public function __construct(int $channels, Expression $input, float $momentum = 0.1, float $eps = 1e-5, ?string $name = null)
     {
-        $n = fn(string $p) => $name === null ? null : "$name.$p";
+        $n = static fn(string $p) => $name === null ? null : "$name.$p";
         [$w, $b, $m, $v] = init\batch_norm_weights($channels);
         $this->weight = new Parameter($w, $n('weight'));
         $this->bias = new Parameter($b, $n('bias'));
@@ -32,6 +35,6 @@ final class BatchNorm2d extends Expression   /* (several results: built on its i
         $this->num_batches_tracked->update = new Where(internal\training(), $this->num_batches_tracked + new Cast(1, DType::Int64), $this->num_batches_tracked);
         [$this->mean, $this->var] = [$bn->mean, $bn->var];
         parent::__construct($bn);
-        $this->output = $this;
+        unset($this->output);   /* (itself: ItselfAs) */
     }
 }

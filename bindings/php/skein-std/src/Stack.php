@@ -7,6 +7,6 @@ final class Stack extends Expression
     public function __construct(array $tensors, int $axis = 0)
     {
         if (!$tensors) throw new \ValueError('Stack: no tensors');
-        parent::__construct(new Concat(array_map(fn($t) => new Unsqueeze($t, $axis), array_values($tensors)), $axis));
+        parent::__construct(new Concat(array_map(static fn($t) => new Unsqueeze($t, $axis), array_values($tensors)), $axis));
     }
 }

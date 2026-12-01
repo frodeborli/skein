@@ -19,7 +19,7 @@ final class TransformerBlock extends Expression
         [$b, $t, $d] = $x->shape->toArray();
         $hd = intdiv($d, $heads);
         $qkv = new Affine(new LayerNorm($x, $p['ln1.weight'], $p['ln1.bias'] ?? null), $p['attn.weight'], $p['attn.bias'] ?? null);
-        $part = fn(int $k) => new Permute(new Reshape(new Slice($qkv, [[null, null], [null, null], [$k * $d, ($k + 1) * $d]]), [$b, $t, $heads, $hd]), [0, 2, 1, 3]);
+        $part = static fn(int $k) => new Permute(new Reshape(new Slice($qkv, [[null, null], [null, null], [$k * $d, ($k + 1) * $d]]), [$b, $t, $heads, $hd]), [0, 2, 1, 3]);
         $a = new Reshape(new Permute(new Attention($part(0), $part(1), $part(2), $masked, null, $causal), [0, 2, 1, 3]), [$b, $t, $d]);
         $a = new Affine($a, $p['proj.weight'], $p['proj.bias'] ?? null);
         if ($rng) $a = new Dropout($a, $dropout, $rng, $training);

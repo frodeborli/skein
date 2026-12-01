@@ -9,6 +9,9 @@ use Buffers\Tensor;
  */
 final class Sort extends Expression
 {
+    use \Skein\ItselfAs;
+    const ITSELF = 'values';
+
     /** the sorted values (this object) */
     public readonly Expression $values;
     /** where each came from along $axis (Int64) */
@@ -19,7 +22,7 @@ final class Sort extends Expression
         $n = $x->shape[$axis < 0 ? $axis + $x->ndim : $axis];
         $top = new Topk($x, $n, $axis, $descending);
         parent::__construct($top);
-        $this->values = $this;
+        unset($this->values);   /* (itself: ItselfAs) */
         $this->indices = $top->indices;
     }
 }

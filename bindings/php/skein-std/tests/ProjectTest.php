@@ -909,3 +909,33 @@ t('project: eviction writes weights with nowhere else to go to the spill directo
         array_map('unlink', glob("$dir/*")); @rmdir($dir);
     }
 });
+
+t('round 100: a model dropped without gc_collect_cycles() gives its device memory back at once (ggml-cuda; nvidia-smi): Qwen2.5 0.5B (the Llama class) and Qwen3.5 0.8B, generating alone and in a project; before, a cycle (the Generator\'s step-graph closure holding $this; AddRmsNorm\'s ->norm) kept it until PHP\'s collector happened to run', function () {
+    $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
+    $dirs = ['qwen2.5' => project_models() . '/qwen2.5-0.5b', 'qwen3.5' => getenv('QWEN35_DIR') ?: project_models() . '/qwen35-0.8b-bf16'];
+    $smi = trim((string)@shell_exec('nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i 0 2>/dev/null'));
+    if (!$gpu || !is_numeric($smi) || !is_dir($dirs['qwen2.5']) || !is_dir($dirs['qwen3.5'])) { echo "     (skipped: it needs ggml-cuda, nvidia-smi, ~/models/qwen2.5-0.5b and Qwen3.5 0.8B)\n"; return; }
+    ini_set('memory_limit', '-1');
+    $used = fn() => (int)trim((string)shell_exec('nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i 0'));
+    $was = gc_enabled();
+    gc_disable();
+    try {
+        gc_collect_cycles();
+        foreach ($dirs as $name => $dir) foreach ([false, true] as $inProject) {
+            $before = $used();
+            $p = $inProject ? new Project(prefer: 'accuracy') : null;
+            $m = $p ? $p->load($dir, 'm', 'normal') : load($dir);
+            $g = new Skein\models\Generator($m, 512, ['backend' => 'ggml', 'device' => $gpu[0]]);
+            project_tokens($g, [1, 2, 3], 3);
+            $held = $used();
+            unset($g, $m, $p);
+            $after = $used();
+            $what = "$name" . ($inProject ? ' in a project' : '');
+            check($held - $before > 500, "$what: the model did not use the card ($before MiB before, $held MiB with it)");
+            check($after - $before < 200, "$what: the device memory was not given back when the model went ($before MiB before, $held MiB with it, $after MiB after)");
+            check(gc_collect_cycles() === 0, "$what: objects in reference cycles");
+        }
+    } finally {
+        if ($was) gc_enable();
+    }
+});

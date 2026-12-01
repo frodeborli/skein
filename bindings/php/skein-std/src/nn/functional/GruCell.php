@@ -15,7 +15,7 @@ final class GruCell extends Expression
         $a = new Affine($x, $p['weight_ih'], $p['bias_ih'] ?? null);
         $b = new Affine($h, $p['weight_hh'], $p['bias_hh'] ?? null);
         $hs = $h->shape->toArray()[1];
-        $part = fn(Expression $z, int $k) => new Slice($z, [[null, null], [$k * $hs, ($k + 1) * $hs]]);
+        $part = static fn(Expression $z, int $k) => new Slice($z, [[null, null], [$k * $hs, ($k + 1) * $hs]]);
         $r = new Sigmoid($part($a, 0) + $part($b, 0));
         $u = new Sigmoid($part($a, 1) + $part($b, 1));
         $n = new Tanh($part($a, 2) + $r * $part($b, 2));

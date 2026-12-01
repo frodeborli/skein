@@ -14,7 +14,7 @@ final class ConvTranspose2d extends Expression
     public function __construct(Tensor|Expression $x, Tensor|Expression $weight, Tensor|Expression|null $bias = null, array|int $stride = 1, array|int $padding = 0,
         array|int $outputPadding = 0, array|int $dilation = 1)
     {
-        $two = fn($v) => is_array($v) ? $v : [$v, $v];
+        $two = static fn($v) => is_array($v) ? $v : [$v, $v];
         [$sh, $sw] = $two($stride); [$ph, $pw] = $two($padding); [$oh, $ow] = $two($outputPadding); [$dh, $dw] = $two($dilation);
         [$n, $c, $h, $wd] = $x->shape->toArray();
         [$ci, $co, $kh, $kw] = $weight->shape->toArray();

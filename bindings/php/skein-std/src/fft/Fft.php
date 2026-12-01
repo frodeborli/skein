@@ -22,6 +22,9 @@ use function Skein\fft\internal\transform;
 /** the transform along $axis of the complex (re, im) ($im null: a real input), of length $n (cut or zero-padded) */
 final class Fft extends Expression
 {
+    use \Skein\ItselfAs;
+    const ITSELF = 'real';
+
     /** the real part (this object) */
     public readonly Expression $real;
     public readonly Expression $imag;
@@ -30,7 +33,7 @@ final class Fft extends Expression
     {
         [$r, $i] = transform($re, $im, $n, $axis, $norm, false);
         parent::__construct($r);
-        $this->real = $this;
+        unset($this->real);   /* (itself: ItselfAs) */
         $this->imag = $i;
     }
 }

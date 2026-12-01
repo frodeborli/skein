@@ -12,6 +12,9 @@ use Skein\train\Rng;
  */
 final class GRU extends Expression
 {
+    use \Skein\ItselfAs;
+    const ITSELF = 'output';
+
     public readonly Parameter $weight_ih_l0, $weight_hh_l0, $bias_ih_l0, $bias_hh_l0;
     /** the outputs, h of every step [T, B, H] (this object) */
     public readonly Expression $output;
@@ -20,7 +23,7 @@ final class GRU extends Expression
 
     public function __construct(int $inputSize, int $hidden, Expression $input, ?TensorAggregate $h0 = null, ?Rng $rng = null, ?string $name = null)
     {
-        $n = fn(string $p) => $name === null ? null : "$name.$p";
+        $n = static fn(string $p) => $name === null ? null : "$name.$p";
         $k = 1.0 / sqrt($hidden);
         $this->weight_ih_l0 = new Parameter(init\uniform([3 * $hidden, $inputSize], $rng, -$k, $k), $n('weight_ih_l0'));
         $this->weight_hh_l0 = new Parameter(init\uniform([3 * $hidden, $hidden], $rng, -$k, $k), $n('weight_hh_l0'));
@@ -29,6 +32,6 @@ final class GRU extends Expression
         $gru = new functional\Gru($input, ['weight_ih' => $this->weight_ih_l0, 'weight_hh' => $this->weight_hh_l0, 'bias_ih' => $this->bias_ih_l0, 'bias_hh' => $this->bias_hh_l0], $h0);
         $this->hidden = $gru->hidden;
         parent::__construct($gru);
-        $this->output = $this;
+        unset($this->output);   /* (itself: ItselfAs) */
     }
 }

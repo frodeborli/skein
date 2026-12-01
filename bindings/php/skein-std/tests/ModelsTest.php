@@ -580,3 +580,60 @@ t('round 100: Llama 3.2 1B (LLAMA_1B_DIR, BF16) with BFloat16 and Float32 caches
         }
     }
 });
+
+t('round 100: a model and its Generator are freed when their last reference goes, without PHP\'s cycle collector (Llama and Qwen3.5 classes, generate, generateBatch, a project\'s model; on the reference backend and every ggml device), and so is every expression one of whose results is itself (AddRmsNorm ->norm, Svd ->u, Qr, Checkpoint ...) or whose constructor gives a closure to a Scan or CustomVjp: a cycle among them (the Generator\'s step-graph closure holding $this, AddRmsNorm\'s $this->norm = $this, Qr\'s Scan closure bound to $this) kept a loaded model\'s device memory until the collector ran', function () {
+    $was = gc_enabled();
+    gc_disable();
+    try {
+        gc_collect_cycles();
+        $dead = function (string $what, callable $make) {   // $make() gives the objects: no reference outside it
+            $objs = $make();
+            $refs = array_map(fn($o) => WeakReference::create($o), $objs);
+            $objs = [];
+            $alive = array_filter(array_map(fn($r) => $r->get() ? get_class($r->get()) : null, $refs));
+            check(!$alive, "$what: still alive after the last reference went: " . implode(', ', $alive));
+            check(($n = gc_collect_cycles()) === 0, "$what: $n objects were in reference cycles");
+        };
+        $backends = ['reference' => null];
+        foreach (Skein\backends()['ggml'] ?? [] as $dev) $backends["ggml $dev"] = $dev;
+        foreach (['llama-tiny', 'qwen3_5-tiny'] as $name) {
+            $dir = __DIR__ . "/data/$name";
+            foreach ($backends as $label => $dev) {
+                $opts = $dev === null ? ['backend' => 'reference'] : ['backend' => 'ggml', 'device' => $dev];
+                $dead("$name $label generate", function () use ($dir, $opts) {
+                    $m = Skein\models\load($dir); $g = new Skein\models\Generator($m, 64, $opts);
+                    iterator_to_array($g->generate([1, 2, 3], 3), false);
+                    return [$m, $g];
+                });
+                $dead("$name $label generateBatch", function () use ($dir, $opts) {
+                    $m = Skein\models\load($dir, slots: 2); $g = new Skein\models\Generator($m, 64, $opts);
+                    foreach ($g->generateBatch([[1, 2, 3], [4, 5]], 3) as $x) {}
+                    return [$m, $g];
+                });
+            }
+            $dead("$name in a project", function () use ($dir) {
+                $p = new Skein\Project(); $m = $p->load($dir, 'a', 'interactive'); $g = new Skein\models\Generator($m, 64, ['backend' => 'reference']);
+                iterator_to_array($g->generate([1, 2, 3], 3), false);
+                return [$p, $m, $g];
+            });
+        }
+        $x = new Skein\Input('x', DType::Float32, [4, 4]);
+        $n = new Skein\AddRmsNorm($x, $x, new Skein\Input('w', DType::Float32, [4]));
+        check(isset($n->norm) && $n->norm === $n && $n->sum instanceof Skein\Expression, 'AddRmsNorm ->norm is itself, ->sum the sum');
+        $s = new Skein\linalg\Svd($x);
+        check($s->u === $s, 'Svd ->u is itself');
+        unset($n, $s);
+        $q = new Skein\linalg\Qr($x, 'r');
+        check($q->r === $q && $q->q === null, 'Qr mode r: ->r is itself');
+        $c = new Skein\Checkpoint(static fn(array $v) => ['a' => $v['a'] * 2, 'b' => $v['b'] + 1], ['a' => $x, 'b' => $x]);
+        check($c->carries['a'] === $c && $c->carries['b'] instanceof Skein\Expression && array_keys($c->carries) === ['a', 'b'], 'Checkpoint ->carries: itself first');
+        unset($q, $c);
+        $dead('AddRmsNorm', fn() => [new Skein\AddRmsNorm($x, $x, new Skein\Input('w', DType::Float32, [4]))]);
+        $dead('Svd', fn() => [new Skein\linalg\Svd($x), new Skein\linalg\Svd(new Skein\Input('y', DType::Float32, [3, 4]))]);
+        $dead('Qr', fn() => [new Skein\linalg\Qr($x), new Skein\linalg\Qr($x, 'r')]);
+        $dead('Eigh, Sort, Det, Pinv, StopGradient', fn() => [new Skein\linalg\Eigh($x), new Skein\Sort($x, -1, true), new Skein\linalg\Det($x), new Skein\linalg\Pinv($x), new Skein\StopGradient($x)]);
+        $dead('Checkpoint', fn() => [new Skein\Checkpoint(static fn(array $v) => ['a' => $v['a'] * 2], ['a' => $x])]);
+    } finally {
+        if ($was) gc_enable();
+    }
+});

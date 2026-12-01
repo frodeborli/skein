@@ -10,6 +10,9 @@ use Buffers\{DType, Tensor};
  */
 final class RopeCosSin extends Expression
 {
+    use \Skein\ItselfAs;
+    const ITSELF = 'cos';
+
     /** the cos table (this object) */
     public readonly Expression $cos;
     public readonly Expression $sin;
@@ -21,7 +24,7 @@ final class RopeCosSin extends Expression
          * repeated, without a value of one more dimension than the positions have) */
         $emb = $interleaved ? $p * new RepeatInterleave($invFreq, 2, -1) : new Concat([$p * $invFreq, $p * $invFreq], -1);
         parent::__construct(new Cos($emb));
-        $this->cos = $this;
+        unset($this->cos);   /* (itself: ItselfAs) */
         $this->sin = new Sin($emb);
     }
 }

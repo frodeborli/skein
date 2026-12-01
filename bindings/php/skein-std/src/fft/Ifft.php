@@ -8,6 +8,9 @@ use function Skein\fft\internal\transform;
 /** the inverse transform (see Fft) */
 final class Ifft extends Expression
 {
+    use \Skein\ItselfAs;
+    const ITSELF = 'real';
+
     /** the real part (this object) */
     public readonly Expression $real;
     public readonly Expression $imag;
@@ -16,7 +19,7 @@ final class Ifft extends Expression
     {
         [$r, $i] = transform($re, $im, $n, $axis, $norm, true);
         parent::__construct($r);
-        $this->real = $this;
+        unset($this->real);   /* (itself: ItselfAs) */
         $this->imag = $i;
     }
 }

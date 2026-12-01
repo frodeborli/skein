@@ -7,6 +7,9 @@ use Skein\Expression;
 /** the transform over the last two axes (Fftn of two axes) */
 final class Fft2 extends Expression
 {
+    use \Skein\ItselfAs;
+    const ITSELF = 'real';
+
     /** the real part (this object) */
     public readonly Expression $real;
     public readonly Expression $imag;
@@ -15,7 +18,7 @@ final class Fft2 extends Expression
     {
         $f = new Fftn($re, $im, $s, $axes, $norm);
         parent::__construct($f);
-        $this->real = $this;
+        unset($this->real);   /* (itself: ItselfAs) */
         $this->imag = $f->imag;
     }
 }

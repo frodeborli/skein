@@ -26,7 +26,7 @@ final class Qr extends Expression
         $dt = $a->dtype;
         $batch = array_slice($a->shape->toArray(), 0, -2);
         $c = ['r' => $a + 0, 'q' => new BroadcastTo(new Eye($m, $dt), [...$batch, $m, $m])];
-        if ($k > 0) $c = (new Scan(function (array $c, callable $row) use ($m, $n, $k, $dt) {
+        if ($k > 0) $c = (new Scan(static function (array $c, callable $row) use ($m, $n, $k, $dt) {
             $kk = $row(new Arange(0, $k, 1, DType::Int64));
             $i = new Reshape(new Arange(0, $m, 1, DType::Int64), [$m, 1]);
             $x = new Where(new Less($i, $kk), 0, mm($c['r'], unit($n, $kk, $dt, true)));   // column k from row k down
@@ -48,7 +48,20 @@ final class Qr extends Expression
             $q = $mode === 'r' ? null : new Slice($q, [...$all, [null, null], [0, $k]]);
         }
         parent::__construct($q ?? $r);
-        $this->q = $q === null ? null : $this;
-        $this->r = $q === null ? $this : $r;
+        /* (round 100) the one that is this object is served by __get: a property holding $this is a reference cycle */
+        if ($q === null) { $this->q = null; unset($this->r); $this->itself = 'r'; } else { unset($this->q); $this->r = $r; $this->itself = 'q'; }
+    }
+
+    private string $itself;
+
+    public function __get(string $name): mixed
+    {
+        if ($name === $this->itself) return $this;
+        throw new \Error('Undefined property: ' . self::class . '::$' . $name);
+    }
+
+    public function __isset(string $name): bool
+    {
+        return $name === $this->itself;
     }
 }

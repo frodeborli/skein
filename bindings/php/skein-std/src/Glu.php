@@ -12,7 +12,7 @@ final class Glu extends Expression
         $a = $axis < 0 ? $axis + $nd : $axis;
         $n = $x->shape[$a];
         if (!is_int($n) || $n % 2) throw new \ValueError("Glu: axis $axis must have a known, even size" . (is_int($n) ? ", not $n" : ''));
-        $half = fn(int $from) => new Slice($x, [...array_fill(0, $a, [null, null]), [$from, $from + intdiv($n, 2)]]);
+        $half = static fn(int $from) => new Slice($x, [...array_fill(0, $a, [null, null]), [$from, $from + intdiv($n, 2)]]);
         parent::__construct($half(0) * new Sigmoid($half(intdiv($n, 2))));
     }
 }

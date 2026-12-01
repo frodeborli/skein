@@ -9,13 +9,29 @@ namespace Skein;
  */
 final class Checkpoint extends Expression
 {
-    /** @var array<Expression> what $f returned, under the keys of $values (the first: this object) */
+    /** @var array<Expression> what $f returned, under the keys of $values (the first: this object; served by __get: an array holding $this
+     * would be a reference cycle, round 100) */
     public readonly array $carries;
+    private array $rest;
+    private string|int $first;
 
     public function __construct(callable $f, array $values)
     {
-        $scan = new Scan(fn(array $c, callable $row) => [$f($c), []], $values, 1, false, true);
+        $scan = new Scan(static fn(array $c, callable $row) => [$f($c), []], $values, 1, false, true);
         parent::__construct($scan);
-        $this->carries = [array_key_first($values) => $this] + $scan->carries;
+        $this->first = array_key_first($values);
+        $this->rest = array_slice($scan->carries, 1, null, true);   // (the first is this object)
+        unset($this->carries);
+    }
+
+    public function __get(string $name): mixed
+    {
+        if ($name === 'carries') return [$this->first => $this] + $this->rest;
+        throw new \Error('Undefined property: ' . self::class . '::$' . $name);
+    }
+
+    public function __isset(string $name): bool
+    {
+        return $name === 'carries';
     }
 }

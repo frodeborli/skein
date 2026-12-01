@@ -10,7 +10,7 @@ final class CosineSimilarity extends Expression
 {
     public function __construct(Tensor|Expression $x1, Tensor|Expression $x2, int $axis = 1, float $eps = 1e-8)
     {
-        $unit = fn($x) => $x / new Maximum(new Sqrt(new Sum($x * $x, $axis, true)), $eps);
+        $unit = static fn($x) => $x / new Maximum(new Sqrt(new Sum($x * $x, $axis, true)), $eps);
         parent::__construct(new Sum($unit($x1) * $unit($x2), $axis));
     }
 }

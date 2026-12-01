@@ -9,6 +9,9 @@ use Buffers\Tensor;
  */
 final class AddRmsNorm extends Expression
 {
+    use \Skein\ItselfAs;
+    const ITSELF = 'norm';
+
     /** the norm (this object) */
     public readonly Expression $norm;
     /** $x + $residual */
@@ -18,6 +21,6 @@ final class AddRmsNorm extends Expression
     {
         $this->sum = new Add($x, $residual);
         parent::__construct(new RmsNorm($this->sum, $weight, $eps, $offset));
-        $this->norm = $this;
+        unset($this->norm);   /* (itself: ItselfAs) */
     }
 }

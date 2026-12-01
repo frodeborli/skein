@@ -9,6 +9,6 @@ final class Cumsum extends Expression
 {
     public function __construct(Tensor|Expression $x, int $axis = 0)
     {
-        parent::__construct(scan_shifted(fn($a, $b) => $a + $b, $x, $axis));
+        parent::__construct(scan_shifted(static fn($a, $b) => $a + $b, $x, $axis));
     }
 }

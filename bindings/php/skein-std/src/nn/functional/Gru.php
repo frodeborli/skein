@@ -10,6 +10,9 @@ use Skein\{BroadcastTo, Cast, Expression, Scan};
  */
 final class Gru extends Expression
 {
+    use \Skein\ItselfAs;
+    const ITSELF = 'output';
+
     /** the outputs, h of every step [T, B, H] (this object) */
     public readonly Expression $output;
     /** the last hidden state */
@@ -19,12 +22,12 @@ final class Gru extends Expression
     {
         [$t, $b] = $x->getShape()->toArray();
         $hs = $p['weight_hh']->shape->toArray()[1];
-        $scan = new Scan(function (array $s, callable $row) use ($x, $p) {
+        $scan = new Scan(static function (array $s, callable $row) use ($x, $p) {
             $h = new GruCell($row($x), $s['h'], $p);
             return [['h' => $h], ['y' => $h]];
         }, ['h' => $h0 ?? new BroadcastTo(new Cast(0.0, $x->getDType()), [$b, $hs])], $t);
         parent::__construct($scan->values['y']);
-        $this->output = $this;
+        unset($this->output);   /* (itself: ItselfAs) */
         $this->hidden = $scan->carries['h'];
     }
 }

@@ -17,13 +17,13 @@ final class Pinv extends Expression
         [$m, $n] = array_slice($a->shape->toArray(), -2);
         $eps = $a->dtype === DType::Float64 ? 2.2e-16 : ($a->dtype === DType::Float32 ? 1.2e-7 : 1e-3);
         $rtol ??= max($m, $n) * $eps;
-        parent::__construct(new CustomVjp(function (array $x) use ($rtol) {
+        parent::__construct(new CustomVjp(static function (array $x) use ($rtol) {
             $svd = new Svd($x['a'], false);
             $s = $svd->s;
             $keep = new Less(new Reshape(new Max($s, -1, true), [...array_slice($s->shape->toArray(), 0, -1), 1]) * $rtol, $s);
             $si = new Where($keep, 1 / new Where(new Equal($s, 0), 1, $s), 0);
             return mm(new MatrixTranspose($svd->vh) * new Reshape($si, [...array_slice($si->shape->toArray(), 0, -1), 1, $si->shape[$si->ndim - 1]]), new MatrixTranspose($svd->u));
-        }, function (array $x, Expression $p, Expression $g) use ($m, $n) {
+        }, static function (array $x, Expression $p, Expression $g) use ($m, $n) {
             /* dA = -P^T G P^T + (I - A P) G^T P P^T + P^T P G^T (I - P A), P = pinv(A) [n, m], G its cotangent */
             $a = $x['a'];
             $pt = new MatrixTranspose($p);

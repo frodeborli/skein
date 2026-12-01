@@ -13,6 +13,9 @@ use Skein\{Expression, Mean, Reshape, Rsqrt, Variance, Where};
  */
 final class BatchNorm extends Expression
 {
+    use \Skein\ItselfAs;
+    const ITSELF = 'y';
+
     /** the normalised x (this object) */
     public readonly Expression $y;
     /** the running mean after this batch (not training: $mean) */
@@ -27,7 +30,7 @@ final class BatchNorm extends Expression
             $t = new BatchNorm($x, $mean, $var, $weight, $bias, true, $momentum, $eps);
             $e = new BatchNorm($x, $mean, $var, $weight, $bias, false, $momentum, $eps);
             parent::__construct(new Where($training, $t, $e));
-            $this->y = $this;
+            unset($this->y);   /* (itself: ItselfAs) */
             $this->mean = new Where($training, $t->mean, $mean);
             $this->var = new Where($training, $t->var, $var);
             return;
@@ -49,7 +52,7 @@ final class BatchNorm extends Expression
         if ($weight !== null) $y = $y * new Reshape($weight, $at);
         if ($bias !== null) $y = $y + new Reshape($bias, $at);
         parent::__construct($y);
-        $this->y = $this;
+        unset($this->y);   /* (itself: ItselfAs) */
         $this->mean = $mean;
         $this->var = $var;
     }

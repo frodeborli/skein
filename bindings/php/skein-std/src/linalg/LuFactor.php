@@ -11,6 +11,9 @@ use function Skein\linalg\internal\{mm, square, unit};
  */
 final class LuFactor extends Expression
 {
+    use \Skein\ItselfAs;
+    const ITSELF = 'l';
+
     /** L, unit lower triangular (this object) */
     public readonly Expression $l;
     /** U, upper triangular */
@@ -26,7 +29,7 @@ final class LuFactor extends Expression
         $dt = $a->dtype;
         $batch = array_slice($a->shape->toArray(), 0, -2);
         $perm = new BroadcastTo(new Reshape(new Arange(0, $n, 1, DType::Int64), [$n, 1]), [...$batch, $n, 1]);
-        $c = (new Scan(function (array $c, callable $row) use ($n, $dt) {
+        $c = (new Scan(static function (array $c, callable $row) use ($n, $dt) {
             $k = $row(new Arange(0, $n, 1, DType::Int64));
             $i = new Reshape(new Arange(0, $n, 1, DType::Int64), [$n, 1]);
             $ec = unit($n, $k, $dt, true);
@@ -43,7 +46,7 @@ final class LuFactor extends Expression
                 'sign' => $c['sign'] * new Where(new Equal($p, $k), 1, -1)], []];
         }, ['a' => $a + 0, 'l' => new Full($a->shape->toArray(), 0, $dt), 'perm' => $perm, 'sign' => new Full([...$batch, 1, 1], 1, $dt)], $n))->carries;
         parent::__construct($c['l'] + new Eye($n, $dt));
-        $this->l = $this;
+        unset($this->l);   /* (itself: ItselfAs) */
         $this->u = new Triu($c['a']);
         $this->perm = new Reshape($c['perm'], [...$batch, $n]);
         $this->sign = $c['sign'];

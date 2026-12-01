@@ -8,6 +8,9 @@ use function Skein\fft\internal\transform;
 /** the transform of a real input, its n/2 + 1 non-negative frequencies (see Fft) */
 final class Rfft extends Expression
 {
+    use \Skein\ItselfAs;
+    const ITSELF = 'real';
+
     /** the real part (this object) */
     public readonly Expression $real;
     public readonly Expression $imag;
@@ -21,7 +24,7 @@ final class Rfft extends Expression
         $r = array_fill(0, $nd, [null, null]);
         $r[$ax] = [0, intdiv($len, 2) + 1];
         parent::__construct(new Slice($re, $r));
-        $this->real = $this;
+        unset($this->real);   /* (itself: ItselfAs) */
         $this->imag = new Slice($im, $r);
     }
 }

@@ -7,6 +7,9 @@ use Skein\Expression;
 /** Rfftn over the last two axes */
 final class Rfft2 extends Expression
 {
+    use \Skein\ItselfAs;
+    const ITSELF = 'real';
+
     /** the real part (this object) */
     public readonly Expression $real;
     public readonly Expression $imag;
@@ -15,7 +18,7 @@ final class Rfft2 extends Expression
     {
         $f = new Rfftn($x, $s, $axes, $norm);
         parent::__construct($f);
-        $this->real = $this;
+        unset($this->real);   /* (itself: ItselfAs) */
         $this->imag = $f->imag;
     }
 }

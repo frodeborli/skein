@@ -20,7 +20,7 @@ final class TransformerBlock extends Expression
         public readonly string $activation = 'gelu_tanh', Tensor|Expression|null $masked = null, ?Rng $rng = null, ?string $name = null)
     {
         $rng ??= Rng::default();
-        $n = fn(string $p) => $name === null ? null : "$name.$p";
+        $n = static fn(string $p) => $name === null ? null : "$name.$p";
         $hidden ??= 4 * $dim;
         [$b, $t, $d] = $input->shape->toArray();
         $hd = intdiv($d, $heads);

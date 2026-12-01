@@ -97,7 +97,7 @@ final class Generator
     /** the numerics the step graph was made with (exact: without activation quantisations; otherwise with them, the graph's setting resolving them per device) */
     private string $builtNumerics = '';
     /** makes the step graph of a model (for numerics the tuning changes), and where it runs (Project::add()'s backend and options) */
-    private ?\Closure $build = null;
+    private ?\Closure $build = null;   // (round 100) static, given the Generator: a closure holding $this was a reference cycle that kept the model's device memory until PHP's collector ran
     private array $where = [];
 
     /** the project the model runs in (its runtime: CausalLM::project()) */
@@ -114,7 +114,7 @@ final class Generator
         $this->builtNumerics = $this->model->numerics;
         $this->seen = -1;
         $this->applied = [];
-        return $this->model->addTo($make($this->model), $this->where);
+        return $this->model->addTo($make($this->model, $this), $this->where);
     }
 
     /** Project::add()'s named arguments of settings as libskein names them (max_batch => maxBatch ...) */
@@ -242,7 +242,7 @@ final class Generator
         $stateDev = [];   // per state: the device it lives on (null: host memory)
         if (isset($opts['devices'])) {
             // placement: every state lives on the device of the stage that reads it and is updated in place there (no state crosses between host and device per step)
-            $this->graph = $this->made(fn(CausalLM $m) => $m->decoder($this->cacheLen, $this->embedInGraph, $this->sampleK), $options['backend'] ?? 'auto', $opts);
+            $this->graph = $this->made(static fn(CausalLM $m, self $g) => $m->decoder($g->cacheLen, $g->embedInGraph, $g->sampleK), $options['backend'] ?? 'auto', $opts);
             $this->state = $model->newState($this->cacheLen);   // the plan for the tensors the runs will take
             $planInputs = ['position' => self::scalar(0)] + $this->state + ($this->embedInGraph ? ['tokens' => self::scalar(0)] : []);
             $plan = $this->project->placement($this->graph, $planInputs);
@@ -253,7 +253,7 @@ final class Generator
             $one = count($plan['stages']) === 1 ? $at($plan['stages'][0]) : null;
             $this->device = $one;   // the small inputs and outputs: on the device of a one-stage plan, else in host memory
         } else {
-            $this->graph = $this->made(fn(CausalLM $m) => $m->decoder($this->cacheLen, $this->embedInGraph, $this->sampleK), $backend, $opts);
+            $this->graph = $this->made(static fn(CausalLM $m, self $g) => $m->decoder($g->cacheLen, $g->embedInGraph, $g->sampleK), $backend, $opts);
         }
         $this->state ??= $model->newState($this->cacheLen);
         foreach ($this->state as $k => $t) {
@@ -313,7 +313,7 @@ final class Generator
         }
         $this->mtpK = $k;
         $this->embedInGraph = true;
-        $this->graph = $this->made(fn(CausalLM $m) => $m->speculative($this->cacheLen, $k, $this->mtpDraft), $backend, $opts);
+        $this->graph = $this->made(static fn(CausalLM $m, self $g) => $m->speculative($g->cacheLen, $k, $g->mtpDraft), $backend, $opts);
         $spec = $this->model->speculativeStateSpec($this->cacheLen);
         $dev = fn(Tensor $t) => $this->device ? $t->to($this->device) : $t;
         $this->state = array_map($dev, $this->model->newState($this->cacheLen, $spec));
@@ -514,7 +514,7 @@ final class Generator
                 $this->defaults['max_batch_tokens'] = $tokens;
             }
         }
-        $this->graph = $this->made(fn(CausalLM $m) => $m->decoder($this->cacheLen, $this->embedInGraph, $this->sampleK, $this->slots), $backend, $opts); $this->frontless = null;
+        $this->graph = $this->made(static fn(CausalLM $m, self $g) => $m->decoder($g->cacheLen, $g->embedInGraph, $g->sampleK, $g->slots), $backend, $opts); $this->frontless = null;
         $spec = [];
         foreach ($this->model->stateSpec($this->cacheLen) as $name => [$dt, $shape]) {
             $shape[0] = $slots;

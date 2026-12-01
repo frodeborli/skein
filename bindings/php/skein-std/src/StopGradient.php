@@ -8,6 +8,6 @@ final class StopGradient extends Expression
 {
     public function __construct(Tensor|Expression $x)
     {
-        parent::__construct(new CustomVjp(fn(array $a) => $a['x'] + 0, fn() => [], ['x' => $x]));
+        parent::__construct(new CustomVjp(static fn(array $a) => $a['x'] + 0, static fn() => [], ['x' => $x]));
     }
 }

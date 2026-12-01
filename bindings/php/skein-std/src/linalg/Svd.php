@@ -12,6 +12,9 @@ use function Skein\linalg\internal\{column_signs, inverse_gaps, mm, svd_jacobi};
  */
 final class Svd extends Expression
 {
+    use \Skein\ItselfAs;
+    const ITSELF = 'u';
+
     /** U (this object) */
     public readonly Expression $u;
     /** the singular values, descending */
@@ -31,11 +34,11 @@ final class Svd extends Expression
             if ($fullMatrices) $rows = new Concat([$rows, new Full([...array_slice($rows->shape->toArray(), 0, -2), $n - $m, 1], 1, $a->dtype)], -2);
             [$u, $s, $vh] = [$u * $sg, $t->s, new MatrixTranspose($t->u) * $rows];
         } else {
-            $r = (new CustomVjp(fn(array $x) => svd_jacobi($x['a']), function (array $x, array $out, array $ct) use ($m, $n) {
+            $r = (new CustomVjp(static fn(array $x) => svd_jacobi($x['a']), static function (array $x, array $out, array $ct) use ($m, $n) {
                 /* Townsend (2016), real: U [(F o (U^T dU - dU^T U)) S + diag(dS) + S (F o (V^T dV - dV^T V))] V^T + (I - U U^T) dU S^-1 V^T, F_ij = 1 / (s_j^2 - s_i^2) */
                 [$u, $s, $v] = $out;
                 [$gu, $gs, $gv] = $ct;
-                $S = fn($y) => $y * new Reshape($s, [...$s->shape->toArray(), 1]);      // diag(S) y
+                $S = static fn($y) => $y * new Reshape($s, [...$s->shape->toArray(), 1]);      // diag(S) y
                 $f = inverse_gaps($s * $s);
                 $j = $f * (mm(new MatrixTranspose($u), $gu) - mm(new MatrixTranspose($gu), $u));
                 $k = $f * (mm(new MatrixTranspose($v), $gv) - mm(new MatrixTranspose($gv), $v));
@@ -58,7 +61,7 @@ final class Svd extends Expression
             $vh = new MatrixTranspose($v);
         }
         parent::__construct($u);
-        $this->u = $this;
+        unset($this->u);   /* (itself: ItselfAs) */
         $this->s = $s;
         $this->vh = $vh;
     }

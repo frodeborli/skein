@@ -20,7 +20,7 @@ final class MultiheadAttention extends Expression
     public function __construct(public readonly int $dim, public readonly int $heads, Expression $query, ?Expression $key = null, ?Expression $value = null,
         Tensor|Expression|null $masked = null, public readonly bool $causal = false, ?Rng $rng = null, ?string $name = null)
     {
-        $n = fn(string $p) => $name === null ? null : "$name.$p";
+        $n = static fn(string $p) => $name === null ? null : "$name.$p";
         $this->in_proj_weight = new Parameter(init\xavier_uniform([3 * $dim, $dim], $rng), $n('in_proj_weight'));
         $this->in_proj_bias = new Parameter(init\constant([3 * $dim], 0.0), $n('in_proj_bias'));
         [$b, $t] = $query->shape->toArray();
