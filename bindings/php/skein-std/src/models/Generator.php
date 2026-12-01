@@ -462,8 +462,8 @@ final class Generator
                 $steps = array_slice($times, -4);   // (the first steps: the prompts and the compiles)
                 $rate[$name] = count($steps) > 1 ? round($n * (count($steps) - 1) / ((end($steps) - $steps[0]) / 1e9), 1) : 0.0;
                 unset($g);
-            } catch (\Skein\DoesNotFitException | \RuntimeException $e) {
-                $rate[$name] = 0.0;   // (it does not hold the model, or failed: not a choice)
+            } catch (\Skein\DoesNotFitException | \RuntimeException | \ValueError $e) {
+                $rate[$name] = 0.0;   // (it does not hold the model, or cannot run it: not a choice)
             }
         }
         arsort($rate);

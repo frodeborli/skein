@@ -162,3 +162,15 @@ t('placement memory (round 103): Qwen3.8-27B Q4_K_M with 8 slots fits a 24 GB GP
     check($st['acts_decomp'] === 0, 'decomposed in the estimate: ' . $st['acts_decomp'] . ' bytes');
     check($all <= $st['available'], sprintf('%.2f GB planned on %.2f GB', $all / 1e9, $st['available'] / 1e9));
 });
+
+t('placement (round 103): a Qwen3.5 Generator with slot pools as a pipeline over a GPU and the CPU (placement pipeline: the stages keep the symbolic sizes) generates the tokens of one device; ggml claims gated_delta_rule with the rows and tokens unknown (it was decomposed there, and the decomposition needs the number of tokens: "must be known when the graph is built")', function () {
+    $ggml = Skein\backends()['ggml'] ?? [];
+    $gpu = array_values(array_filter($ggml, fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));
+    if (!in_array('ggml-cpu:0', $ggml, true) || !$gpu) { echo "     (skipped: it needs a GPU and the CPU of the ggml plugin)\n"; return; }
+    $one = new Skein\models\Generator(load(__DIR__ . '/data/qwen3_5-tiny', slots: 2), 64, ['backend' => 'ggml', 'device' => 'ggml-cpu:0']);
+    $two = new Skein\models\Generator(load(__DIR__ . '/data/qwen3_5-tiny', slots: 2), 64, ['backend' => 'auto', 'devices' => ["ggml:$gpu[0]", 'ggml:ggml-cpu:0'], 'placement' => 'pipeline']);
+    $a = $b = [];
+    foreach ($one->generate([5, 6, 7, 8], 6) as $x) $a[] = $x;
+    foreach ($two->generate([5, 6, 7, 8], 6) as $x) $b[] = $x;
+    check($a === $b, json_encode([$a, $b]));
+});

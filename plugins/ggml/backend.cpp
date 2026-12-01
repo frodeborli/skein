@@ -3892,7 +3892,10 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		if (dim(s.operands[0], 3) != dim(s.operands[2], 3) || dim(s.operands[0], 3) < 1) NOC("gated_delta_rule: ggml's needs dk == dv");
 		{ int64_t d = dim(s.operands[2], 3); if (d != 16 && d != 32 && d != 64 && d != 128) NOC("gated_delta_rule: a head dimension of %lld (ggml-vulkan's kernel has 16, 32, 64, 128)", (long long)d);
 		  if (d % 32) for (const Dev &x : devs) if (x.metal) NOC("gated_delta_rule: a head dimension of %lld (ggml-metal's kernel needs a multiple of 32; claims hold for every device)", (long long)d); }
-		for (int a = 0; a < 4; a++) if (dim(s.operands[0], a) < 0 || dim(s.operands[2], a) < 0) NOC("gated_delta_rule: unknown dimensions");
+		/* (round 103) the rows and the tokens may be unknown: a plan is made per input shape (its ggml graph then has them). Asked with them
+		 * unknown (a pipeline stage keeps the symbolic sizes), it was not claimed, and the decomposition needs the number of tokens: a
+		 * Qwen3.8-27B stage on a second ggml device failed with "the number of tokens of gated_delta_rule() must be known" */
+		for (int a = 2; a < 4; a++) if (dim(s.operands[0], a) < 0 || dim(s.operands[2], a) < 0) NOC("gated_delta_rule: unknown heads or head dimension");
 		return true;
 	}
 	case SKOP_RMS_NORM_GRAD: case SKOP_SOFTMAX_GRAD: case SKOP_SILU_GRAD: {   /* ggml's RMS_NORM_BACK, SOFT_MAX_BACK, SILU_BACK: Float32 */
