@@ -2570,10 +2570,11 @@ SK_API void sk_graph_release(sk_graph *g)
 	if (!g || g->rc.fetch_sub(1) != 1) return;
 	project_forget_recipe(g);
 	project_forget(g);
-	bool model = g->project != nullptr && !g->proj_name.empty();
+	bool model = !g->proj_name.empty();   /* (round 100: in the default project too, where g->project is null: a dropped Generator's model kept its
+	                                        * weights on the device through the cached plan until a compile ran out of memory) */
 	if (g->project) sk_project_release(g->project);
 	g->cache.clear();
-	if (model) plans_trim(g->ctx);   /* (a named model of a project gone: the cached plans no graph uses go, and the device memory they hold. Not for
+	if (model) plans_trim(g->ctx);   /* (a named model of a project (or the default one) gone: the cached plans no graph uses go, and the device memory they hold. Not for
 	                                  * every graph of a project: round 60, where a project runs every graph, a Graph made per call compiled each time) */
 	for (sk_expr *e : g->outs) release(e);
 	for (sk_expr *e : g->ins) release(e);

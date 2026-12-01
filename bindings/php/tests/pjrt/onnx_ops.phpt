@@ -36,12 +36,17 @@ foreach ($names as $name) {
     $graphs[$name] = [$g, $in, array_map($flat, (new Skein\Project(backend: 'reference'))->compute($g, $in))];
 }
 $fail = [];
+$dynamic = [];
 foreach ($graphs as $name => [$g, $in, $ref]) {
     try {
         $pp = new Skein\Project(backend: 'pjrt', matmulPrecision: 'high');
         $got = array_map($flat, $pp->compute($g, $in));
         foreach ($pp->stats($g)['plans'] as $p) if (!str_starts_with((string)$p['backend'], 'pjrt')) throw new Exception("a plan ran on $p[backend]");
-    } catch (Throwable $e) { $fail[] = "$name: " . substr($e->getMessage(), 0, 160); continue; }
+    } catch (Throwable $e) {
+        // (round 100: the compat branch's models whose sizes depend on the values of the run: XLA compiles static shapes, the refusal is pjrt's contract)
+        if (str_contains($e->getMessage(), 'a dimension whose size depends on the values of the run')) { $dynamic[] = $name; continue; }
+        $fail[] = "$name: " . substr($e->getMessage(), 0, 160); continue;
+    }
     foreach ($got as $k => $o) {
         $m = 1.0;
         foreach ($ref[$k][1] as $e) if (is_finite((float)$e)) $m = max($m, abs((float)$e));
@@ -49,7 +54,10 @@ foreach ($graphs as $name => [$g, $in, $ref]) {
     }
 }
 echo count($graphs), " models: ", count($fail) ? implode("\n", $fail) : 'all agree', "\n";
+sort($dynamic);
+echo 'refused, sizes that depend on the values: ', implode(', ', $dynamic), "\n";
 foreach (['conv', 'conv_group', 'conv1d', 'maxpool', 'averagepool', 'global_pools', 'einsum', 'einsum_more', 'atan', 'asin_acos', 'loop_scan_outputs'] as $n) if (!isset($graphs[$n])) echo "$n: not run\n";
 ?>
 --EXPECT--
-156 models: all agree
+177 models: all agree
+refused, sizes that depend on the values: conv_dynamic_length, einsum_dynamic, pad_dynamic, pad_dynamic_negative

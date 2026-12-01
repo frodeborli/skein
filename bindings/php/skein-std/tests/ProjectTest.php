@@ -910,7 +910,7 @@ t('project: eviction writes weights with nowhere else to go to the spill directo
     }
 });
 
-t('round 100: a model dropped without gc_collect_cycles() gives its device memory back at once (ggml-cuda; nvidia-smi): Qwen2.5 0.5B (the Llama class) and Qwen3.5 0.8B, generating alone and in a project; before, a cycle (the Generator\'s step-graph closure holding $this; AddRmsNorm\'s ->norm) kept it until PHP\'s collector happened to run', function () {
+t('round 100: a model dropped without gc_collect_cycles() gives its device memory back at once (ggml-cuda; nvidia-smi): Qwen2.5 0.5B (the Llama class) and Qwen3.5 0.8B, generating alone and in a project; before, a cycle (the Generator\'s step-graph closure holding $this; AddRmsNorm\'s ->norm) kept it until PHP\'s collector happened to run, and in the default project the cached plan kept the weights until a compile ran out of memory', function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
     $dirs = ['qwen2.5' => project_models() . '/qwen2.5-0.5b', 'qwen3.5' => getenv('QWEN35_DIR') ?: project_models() . '/qwen35-0.8b-bf16'];
     $smi = trim((string)@shell_exec('nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i 0 2>/dev/null'));

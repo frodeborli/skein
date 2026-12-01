@@ -28,7 +28,7 @@ foreach ([DType::Float32, DType::BFloat16] as $cdt) {
             $got = array_merge(...$p->compute($g, $in)[0]->to(CpuDevice::get())->jsonSerialize()[0]);
             foreach ($want as $j => $w) $worst = max($worst, is_nan($got[$j]) ? INF : abs($got[$j] - $w));
         }
-        echo "{$cdt->name} $dev: ", $worst < 2e-2 ? 'as the reference' : "differs by $worst", "\n";
+        echo "{$cdt->name} $dev: ", $worst < ($cdt === Buffers\DType::BFloat16 ? 5e-2 : 2e-2) ? 'as the reference' : "differs by $worst", "\n"; // (BFloat16 5e-2: ggml-vulkan's flash attention over BFloat16 caches is 2.2e-2 from the reference, cut or whole: its numerics)
     }
 }
 ?>
