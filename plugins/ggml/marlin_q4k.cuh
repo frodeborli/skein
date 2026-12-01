@@ -137,14 +137,14 @@ static __global__ void __launch_bounds__(32) q4k_mma_stage_x(const float *__rest
 // 2c), the high nibbles L + 32 (sub-block 2c + 1). mma step s takes word s % 2, low nibbles for s < 2, high for s >= 2: A x[0], x[1] (rows g,
 // g+8) are the columns (L, L+2), x[2], x[3] (L+1, L+3) (nibble pairs 0 and 2, or 1 and 3), and its B fragment the activation's L..L+3 permuted
 // alike. The activation rows in shared memory are 256 + 16 halves apart: the 8-byte B loads of a half-warp (4 rows, 4 lanes t) are conflict free.
-template <int NT, bool ORIG = false> static inline size_t q4k_mma_smem() { return (size_t)NT * 8 * (256 + (ORIG ? 16 : 8)) * 2 + NT * 8 * 4; }
+template <int NT, bool ORIG = false> static inline size_t q4k_mma_smem(int G = 1) { return (size_t)NT * 8 * (G * 256 + (ORIG ? 16 : 8)) * 2 + (size_t)NT * 8 * 4 * G; }
 
 template <int MT, int NT, int WARPS, bool H, int MINB, bool ORIG = false>
 static __global__ void __launch_bounds__(WARPS * 32, MINB) q4k_mma_kernel(const uint4 *__restrict__ qw, const half *__restrict__ xh, const int *__restrict__ xe,
                                                                          float *__restrict__ y, const int K, const int N, const int B, const int rpt,
-                                                                         float *__restrict__ part = nullptr)
+                                                                         float *__restrict__ part = nullptr, const int G = 1)
 {
-	const int sb_slice = 1;
+	const int sb_slice = G;   // (round 101) superblocks a block's K slice: the ordered sums' partials G times fewer
 	using namespace ggml_cuda_mma;
 	extern __shared__ __align__(16) half xs[];
 	const int stride = sb_slice * 256 + (ORIG ? 16 : 8);   // halves; repacked: bytes = 16 mod 128, the 8-lane phases of the 8-byte B loads are conflict free
@@ -187,15 +187,22 @@ static __global__ void __launch_bounds__(WARPS * 32, MINB) q4k_mma_kernel(const 
 	load_sb(0, wq, mq);   // (the first weights in flight while the activation is staged)
 
 	// the activation's slice, as q4k_mma_stage_x made it
-	if (tid < NT * 8) xexp[tid] = tid < B ? xe[(size_t)tid * nsb + kslice] : 0;
-	for (int i = tid; i < NT * 8 * 32; i += WARPS * 32) {   // (32 uint4s a row)
-		const int n = i / 32, k8 = i % 32;
-		const uint4 v = n < B ? *(const uint4 *)(xh + (size_t)n * K + (size_t)sb0 * 256 + k8 * 8) : make_uint4(0, 0, 0, 0);
+	for (int i = tid; i < NT * 8 * G; i += WARPS * 32) { const int n = i % (NT * 8), s2 = i / (NT * 8); xexp[i] = n < B && s2 < sbn ? xe[(size_t)n * nsb + sb0 + s2] : 0; }   // (per superblock)
+	for (int i = tid; i < NT * 8 * 32 * G; i += WARPS * 32) {   // (32 uint4s a row and superblock)
+		const int n = i / (32 * G), k8 = i % (32 * G);
+		const uint4 v = n < B && k8 / 32 < sbn ? *(const uint4 *)(xh + (size_t)n * K + (size_t)sb0 * 256 + k8 * 8) : make_uint4(0, 0, 0, 0);
 		*(uint4 *)(xs + n * stride + k8 * 8) = v;
 	}
 	__syncthreads();
 
 	tile<16, 8, float> D[MT][NT];
+	float acc[MT][NT][4];   // the slice's superblocks' sums, each scaled by its activation exponent, in order
+#pragma unroll
+	for (int mt = 0; mt < MT; mt++)
+#pragma unroll
+		for (int nt = 0; nt < NT; nt++)
+#pragma unroll
+			for (int l = 0; l < 4; l++) acc[mt][nt][l] = 0.0f;
 	for (int it = 0; it < nr * sbn; it++) {
 		const int sb = it % sbn;
 		uint4 wn[MT][4], mn[MT][2];
@@ -280,7 +287,7 @@ static __global__ void __launch_bounds__(WARPS * 32, MINB) q4k_mma_kernel(const 
 				}
 			}
 		}
-		if (sb == sbn - 1) {   // the row group's slice done: its sums, unscaled, into y
+		{   // the superblock done: its sums scaled (exact: a power of two) into the slice's; the slice done: those into y
 			const int tile0 = tile_of(it / sbn);
 #pragma unroll
 			for (int mt = 0; mt < MT; mt++)
@@ -288,13 +295,17 @@ static __global__ void __launch_bounds__(WARPS * 32, MINB) q4k_mma_kernel(const 
 				for (int nt = 0; nt < NT; nt++)
 #pragma unroll
 					for (int l = 0; l < 4; l++) {
-						const int row = (tile0 + mt) * 16 + D[mt][nt].get_i(l), col = nt * 8 + D[mt][nt].get_j(l);
-						if (col < B) {
-							const float v = D[mt][nt].x[l] * __int_as_float((127 + xexp[col]) << 23);
-							if (part) part[((size_t)kslice * B + col) * N + row] = v;
-							else atomicAdd(y + (size_t)col * N + row, v);
-						}
+						const int col = nt * 8 + D[mt][nt].get_j(l);
+						acc[mt][nt][l] += D[mt][nt].x[l] * __int_as_float((127 + xexp[sb * NT * 8 + col]) << 23);
 						D[mt][nt].x[l] = 0.0f;
+						if (sb == sbn - 1) {
+							const int row = (tile0 + mt) * 16 + D[mt][nt].get_i(l);
+							if (col < B) {
+								if (part) part[((size_t)kslice * B + col) * N + row] = acc[mt][nt][l];
+								else atomicAdd(y + (size_t)col * N + row, acc[mt][nt][l]);
+							}
+							acc[mt][nt][l] = 0.0f;
+						}
 					}
 		}
 		if (it + 1 < nr * sbn) {

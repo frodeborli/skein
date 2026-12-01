@@ -50,7 +50,7 @@ int skein_q4k_mma_mul(ggml_backend_t be, const void *w, const float *x, float *y
 	static std::map<int, std::pair<void *, size_t>> stage;   /* device -> buffer, bytes */
 	const int64_t nb = K / 256, rows = std::min<int64_t>(B, 32);
 	const size_t stage_bytes = ((size_t)(rows * K) * 2 + (size_t)(rows * nb) * 4 + 255) / 256 * 256;
-	const size_t need = stage_bytes + (det ? (size_t)(nb * rows * N) * 4 : 0);
+	const size_t need = stage_bytes + (det ? (size_t)(nb * rows * N) * 4 : 0);   /* (the partials: at most nb slices) */
 	void *buf;
 	{
 		std::lock_guard<std::mutex> lk(mu);
@@ -71,19 +71,24 @@ int skein_q4k_mma_mul(ggml_backend_t be, const void *w, const float *x, float *y
 	float *part = det ? (float *)((char *)buf + stage_bytes) : nullptr;
 	const uint4 *q = (const uint4 *)w;
 	const int rpt = 2;
+	/* (round 101) the ordered sums: G superblocks a block's K slice, so the partial sums are G times fewer (written and read again: at B = 16
+	 * as many bytes as half the weight's with G = 1); 1 for atomicAdd. Measured on Llama-3.1-8B Q4_K_M (B = 8 / 16 decode): the ordered sums
+	 * cost 12% / 17% with G = 1, 8.5% / 9.6% with G = 4 (2 alike; 8 past the shared memory of 16 rows) */
+	const int GD = 4;
 	for (int64_t b0 = 0; b0 < B; b0 += 32) {
 		const int n = (int)std::min<int64_t>(32, B - b0);
 		float *yb = y + b0 * N;
+		const int G = det ? (int)std::min<int64_t>(n > 16 ? std::min(GD, 2) : GD, nb) : 1, S = (int)((nb + G - 1) / G);   /* (n > 16: 2 at most, the staged activation within 48 KB of shared memory) */
 		q4k_mma_stage_x<<<dim3((unsigned)nb, n), 32, 0, st>>>(x + b0 * K, xh, xe, yb, (int)K, (int)N);
 		if (n <= 8) {
-			dim3 grid((unsigned)nb, (unsigned)((N / 64 + rpt - 1) / rpt));   /* (the ORIG layout: the K slices of a row group first) */
-			q4k_mma_kernel<1, 1, 4, false, 4, true><<<grid, dim3(32, 4), q4k_mma_smem<1, true>(), st>>>(q, xh, xe, yb, (int)K, (int)N, n, rpt, part);
+			dim3 grid((unsigned)S, (unsigned)((N / 64 + rpt - 1) / rpt));   /* (the ORIG layout: the K slices of a row group first) */
+			q4k_mma_kernel<1, 1, 4, false, 4, true><<<grid, dim3(32, 4), q4k_mma_smem<1, true>(G), st>>>(q, xh, xe, yb, (int)K, (int)N, n, rpt, part, G);
 		} else {
-			dim3 grid((unsigned)nb, (unsigned)((N / 128 + rpt - 1) / rpt));
-			if (n <= 16) q4k_mma_kernel<1, 2, 8, true, 2, true><<<grid, dim3(32, 8), q4k_mma_smem<2, true>(), st>>>(q, xh, xe, yb, (int)K, (int)N, n, rpt, part);
-			else q4k_mma_kernel<1, 4, 8, true, 2, true><<<grid, dim3(32, 8), q4k_mma_smem<4, true>(), st>>>(q, xh, xe, yb, (int)K, (int)N, n, rpt, part);
+			dim3 grid((unsigned)S, (unsigned)((N / 128 + rpt - 1) / rpt));
+			if (n <= 16) q4k_mma_kernel<1, 2, 8, true, 2, true><<<grid, dim3(32, 8), q4k_mma_smem<2, true>(G), st>>>(q, xh, xe, yb, (int)K, (int)N, n, rpt, part, G);
+			else q4k_mma_kernel<1, 4, 8, true, 2, true><<<grid, dim3(32, 8), q4k_mma_smem<4, true>(G), st>>>(q, xh, xe, yb, (int)K, (int)N, n, rpt, part, G);
 		}
-		if (det) q4k_mma_reduce<<<(unsigned)((n * N + 255) / 256), 256, 0, st>>>(part, yb, (int)nb, (int)(n * N));
+		if (det) q4k_mma_reduce<<<(unsigned)((n * N + 255) / 256), 256, 0, st>>>(part, yb, S, (int)(n * N));
 	}
 	return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
