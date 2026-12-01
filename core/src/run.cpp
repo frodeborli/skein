@@ -250,12 +250,21 @@ struct Batcher {
 		}
 		u->coming(v, now, add + u->est(1), depth + 1);
 	}
+	/* (round 103) the stage before has rows in its queue or a pass running: a call that finds this stage idle queues, and the gather rule
+	 * decides (it ran at once: the first row of 16 through a fast stage ran alone in a 100 ms stage, which then took the other 15 in two) */
+	bool up_pending()
+	{
+		std::shared_ptr<Batcher> u = prev.lock();
+		if (!u || !u->mu.try_lock()) return false;
+		std::lock_guard<std::recursive_mutex> ul(u->mu, std::adopt_lock);
+		return u->busy || !u->q.empty();
+	}
 	bool should_wait(int64_t tokens, int64_t room_rows, int64_t room_tokens)
 	{
 		std::shared_ptr<Batcher> up = prev.lock();
 		if (owed <= 0 && !up) return false;
 		double tn = est(tokens);
-		if (tn <= 0) return owed > 0;
+		if (tn <= 0) return owed > 0 || up_pending();   /* (nothing measured: it waits for what is on its way, as before round 103) */
 		if (owe_at.size() < (size_t)owed) return true;   /* (something on its way without an entry: as before round 103, it waits) */
 		int64_t now = now_ns();
 		std::vector<Owe> all;
@@ -276,9 +285,16 @@ struct Batcher {
 			 * for it merged the groups into one, the stages then taking turns idling: two stages of 100 ms and 32 rows ran 91 rows a
 			 * second against 131) */
 			if (o->ring && d > tn / 4) continue;
-			if (kr + o->rows > room_rows || (room_tokens > 0 && kt + o->tokens > room_tokens)) break;
-			kr += o->rows; kt += o->tokens;
+			/* (what fits the pass of a group that does not fit whole: its first rows; a group of 15 in the stage before was not waited for at
+			 * all by a stage with room for 7) */
+			int64_t r = o->rows, t = o->tokens;
+			if (kr + r > room_rows) { int64_t f = std::max<int64_t>(0, room_rows - kr); t = r > 0 ? t * f / r : 0; r = f; }
+			if (room_tokens > 0 && kt + t > room_tokens) { int64_t f = std::max<int64_t>(0, room_tokens - kt); r = t > 0 ? r * f / t : 0; t = f; }
+			if (r <= 0 || t <= 0) break;
+			kr += r; kt += t;
+			bool last = r < o->rows;
 			if ((d + est(tokens + kt)) / (double)(tokens + kt) < tn / (double)std::max<int64_t>(1, tokens)) { wake = std::max<int64_t>(o->eta, now) + (int64_t)(tn / 8) + 1000; return true; }
+			if (last) break;
 		}
 		return false;
 	}
@@ -882,7 +898,7 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 	}
 	if (b->wait_from) { b->wait_ns += now_ns() - b->wait_from; b->wait_from = 0; if (b->owed == 0 || ms.size() > 1) b->gathers++; }
 	static const bool trace = getenv("SKEIN_BATCH_TRACE") != nullptr;   /* (stderr: each pass a queue starts, its rows, what it left waiting) */
-	if (trace) { int64_t left = 0; for (size_t i = ms.size(); i < b->q.size(); i++) left += b->q[i]->rows; fprintf(stderr, "batch %p at %.3f ms: %lld rows (cap %lld), %lld left, %lld on their way\n", (void *)b, now_ns() / 1e6, (long long)total, (long long)b->max_rows, (long long)left, (long long)b->owed); }
+	if (trace) { int64_t left = 0; for (size_t i = ms.size(); i < b->q.size(); i++) left += b->q[i]->rows; std::shared_ptr<Batcher> u = b->prev.lock(); fprintf(stderr, "batch %p at %.3f ms: %lld rows (cap %lld), %lld left, %lld on their way; the stage before %p%s\n", (void *)b, now_ns() / 1e6, (long long)total, (long long)b->max_rows, (long long)left, (long long)b->owed, (void *)u.get(), u && b->up_pending() ? " has rows" : ""); }
 	b->beyond = full;
 	b->q.erase(b->q.begin(), b->q.begin() + (long)ms.size());
 	sk_graph *g2 = ms.size() == 1 ? g : composed(g, b, ms[0]->req, rows);   /* (one call: the graph itself) */
@@ -1790,7 +1806,14 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			 * its caller lets others add theirs (sk_job_gather_end() runs them) */
 			bool gather = direct && opts && opts->struct_size >= offsetof(sk_run_options, flags) + sizeof(uint32_t) && (opts->flags & SK_RUN_GATHER)
 				&& min_ns != INT64_MAX && rows > 0 && rows < max_rows && !hold->busy && hold->gathering == 0 && hold->q.empty() && hold->owed == 0;
-			if (hold->busy || hold->gathering > 0 || !hold->q.empty() || hold->owed > 0 || tl_queue || gather) {   /* the device is taken (or a group of pieces): this call waits for the next batch */
+			if (tl_call && tl_stage > 0 && hold->prev.expired() && tl_call->pipe && (size_t)tl_stage < tl_call->pipe->st.size()) {   /* (the stage before's queue:
+				 * known from the first piece that comes, not only from a pass queued there) */
+				sk_graph *gp = tl_call->pipe->st[(size_t)tl_stage - 1].g;
+				std::shared_ptr<Batcher> pb;
+				{ std::lock_guard<std::recursive_mutex> pl(gp->mu); pb = gp->batcher; }
+				if (pb && pb != hold) hold->prev = pb;
+			}
+			if (hold->busy || hold->gathering > 0 || !hold->q.empty() || hold->owed > 0 || tl_queue || gather || (tl_call && hold->up_pending())) {   /* the device is taken (or a group of pieces): this call waits for the next batch */
 				if (rows >= 0 && (min_ns != INT64_MAX || tl_queue)) {
 					if (!chan_open(j)) { job_free(j); return fail(SK_E_IO, "Cannot create the completion channel of a job"); }
 					static std::atomic<uint64_t> serials{ 0 };

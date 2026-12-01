@@ -299,7 +299,10 @@ device, with its own coalescing queue and its own limits. A graph on one device 
   late, they are no longer counted). What is on its way: the rows of a pass running in the stage before (due when that pass ends, by its measured
   time), what waits or is on its way there (one of its passes later), and calls whose callers have not come back yet (due after the stages they
   are still to go through and the callers' measured turnaround); those are waited for only when they are within a quarter of a pass, as further
-  back they are the other group of a pipeline that keeps about one group in each stage (two stages of 100 ms, 32 callers: two groups of 16). Before anything is measured it waits for what is on its way, as before round
+  back they are the other group of a pipeline that keeps about one group in each stage (two stages of 100 ms, 32 callers: two groups of 16).
+  The windows: rows from the stage before arrive within its pass, at most about one pass of this stage when it is the slower one, hence a full
+  pass; callers of the same group come back within the host's time per step, far less than a pass, while the other group is about a pass
+  away, hence a quarter (measured on the two-stage tests: a full pass merged the groups, a quarter keeps them apart and gathers each). Before anything is measured it waits for what is on its way, as before round
   103. The time it waits counts as the pass's cost (its device does nothing meanwhile), so it waits only for rows that are due soon and that a
   pass takes nearly for free (a decode step is memory-bound: its time hardly grows with its rows).
 - Another machine's device: `SKEIN_GGML_RPC=host:port[,...]` (a ggml built with GGML_RPC, `ggml-rpc-server` on the other end) adds ggml devices

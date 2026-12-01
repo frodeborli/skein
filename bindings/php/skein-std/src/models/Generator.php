@@ -448,7 +448,7 @@ final class Generator
         $n = min($slots, 32);
         $prompts = [];
         for ($k = 0; $k < $n; $k++) $prompts[] = array_map(fn($i) => 1 + ($k * 7 + $i) % 100, range(0, 7));
-        $rate = [];
+        $rate = $why = [];
         $seen = [];
         foreach ($cands as $name => $o) {
             try {
@@ -464,12 +464,13 @@ final class Generator
                 unset($g);
             } catch (\Skein\DoesNotFitException | \RuntimeException | \ValueError $e) {
                 $rate[$name] = 0.0;   // (it does not hold the model, or cannot run it: not a choice)
+                $why[$name] = substr($e->getMessage(), 0, 300);
             }
         }
         arsort($rate);
         $taken = (string)array_key_first($rate);
         if (($rate[$taken] ?? 0) <= 0) $taken = 'placed';
-        $this->trial = ['tokens_per_second' => $rate, 'taken' => $taken, 'cached' => false];
+        $this->trial = ['tokens_per_second' => $rate, 'taken' => $taken, 'cached' => false] + ($why ? ['not_run' => $why] : []);
         if ($file) Tune::update($file, function (array $d) use ($key, $rate, $taken) { $d['placements'][$key] = ['tokens_per_second' => $rate, 'taken' => $taken]; return $d; });
         return $cands[$taken];
     }

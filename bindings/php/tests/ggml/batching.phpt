@@ -58,7 +58,9 @@ $p2 = new Project(backend: 'ggml', options: $opts, maxBatch: 2);
 $p2->compute($g, ['x' => $row(0)]);
 [$res, $order] = run_fibers(array_map(fn($k) => fn() => $p2->compute($g, ['x' => $row($k)])[0]->to(\Buffers\CpuDevice::get())->jsonSerialize(), range(0, 6)));
 $st = $p2->stats($g)['batching'];
-echo 'order of the waiting calls: ', json_encode(array_values(array_filter($order, fn($k) => $k > 0))), '; runs of at most 2 calls: ', $st['coalesced_runs'] >= 3 && $st['coalesced_calls'] <= 2 * $st['coalesced_runs'] ? 'yes' : json_encode($st), "\n";   // (round 103: how many runs depends on the gather rule's timing)
+$waited = array_values(array_filter($order, fn($k) => $k > 0));
+$waited = array_merge(...array_map(function ($p) { sort($p); return $p; }, array_chunk($waited, 2)));   // (round 103: two calls of one run come back in either order)
+echo 'order of the waiting calls: ', json_encode($waited), '; runs of at most 2 calls: ', $st['coalesced_runs'] >= 3 && $st['coalesced_calls'] <= 2 * $st['coalesced_runs'] ? 'yes' : json_encode($st), "\n";   // (round 103: how many runs depends on the gather rule's timing)
 
 // (b2) add(): the recipe's settings, shared by every fiber; a change applies from the next batch (four rows a run now; add() starts the counters afresh)
 $p2->add($g, maxBatch: 4);
