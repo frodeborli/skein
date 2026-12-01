@@ -716,8 +716,8 @@ static bool policy_value(const std::string &k, std::string v, Policy &pol)
 	}
 	if (k == "max_batch" || k == "max_batch_tokens") {
 		char *end = nullptr;
-		long long n = strtoll(v.c_str(), &end, 10);
-		if (v.empty() || *end || n < 0) { fail(SK_E_VALUE, "%s is a number of %s (0: %s), not '%s'", k.c_str(), k == "max_batch" ? "rows" : "tokens", k == "max_batch" ? "the default" : "no cap", v.c_str()); return false; }
+		long long n = k == "max_batch" && v == "auto" ? 0 : strtoll(v.c_str(), &end, 10);   /* (round 103) max_batch 'auto' (0): measured per stage */
+		if (v.empty() || (end && *end) || n < 0) { fail(SK_E_VALUE, "%s is a number of %s (%s), not '%s'", k.c_str(), k == "max_batch" ? "rows" : "tokens", k == "max_batch" ? "0 or 'auto': measured" : "0: no cap", v.c_str()); return false; }
 		(k == "max_batch" ? pol.max_batch : pol.max_batch_tokens) = n;
 		return true;
 	}
@@ -787,7 +787,8 @@ static bool resolve_policy(sk_context *ctx, std::vector<std::string> &opts, Poli
 	if (pol.fused < 0) pol.fused = pol.prio != SK_PREFER_ACCURACY;
 	if (pol.num < 0) pol.num = SK_NUMERICS_AS_WRITTEN;
 	if (pol.batching < 0) pol.batching = 0;
-	if (!pol.max_batch) pol.max_batch = 8;
+	if (!pol.max_batch && pol.det) pol.max_batch = 8;   /* (round 103) unset: 0, 'auto', each stage's rows a pass measured (run.cpp, Batcher::cap()); a
+	                                                   * deterministic recipe keeps the fixed default of 8 (a recorded plan's batcher policy holds it) */
 	if (pol.max_batch_tokens < 0) pol.max_batch_tokens = 0;
 	return true;
 }
@@ -2759,7 +2760,7 @@ SK_API sk_status sk_graph_config_json(sk_graph *g, char **json_out)
 	if (!resolve_policy(g->ctx, po, pol)) return last_status();
 	char b[200];
 	std::string s = pol.json();
-	snprintf(b, sizeof b, ",\"batching\":\"%s\",\"max_batch\":%" PRId64 ",\"max_batch_tokens\":%" PRId64, pol.batching == 1 ? "off" : "dynamic", pol.max_batch, pol.max_batch_tokens);
+	snprintf(b, sizeof b, ",\"batching\":\"%s\",\"max_batch\":%s,\"max_batch_tokens\":%" PRId64, pol.batching == 1 ? "off" : "dynamic", pol.max_batch ? std::to_string(pol.max_batch).c_str() : "\"auto\"", pol.max_batch_tokens);
 	s.pop_back();
 	s += b;
 	/* per stage: the configured settings, and once the graph's pipeline is made, each stage's resolved ones (by index; its numerics resolved for
@@ -2776,7 +2777,7 @@ SK_API sk_status sk_graph_config_json(sk_graph *g, char **json_out)
 		Policy sp;
 		if (!resolve_policy(sg->ctx, so, sp)) return last_status();
 		std::map<std::string, std::string> &e = stages[std::to_string(k)];
-		e["max_batch"] = std::to_string(sp.max_batch);
+		e["max_batch"] = sp.max_batch ? std::to_string(sp.max_batch) : "\"auto\"";
 		e["max_batch_tokens"] = std::to_string(sp.max_batch_tokens);
 		BackendRec *be = sg->backend.empty() ? nullptr : backend_find(sg->backend.c_str());
 		if (sp.num == SK_NUMERICS_AUTO && be) sp.num = keeps_q8_1(sp.num, sp.prio, be, sp.device) ? SK_NUMERICS_MIXED : SK_NUMERICS_EXACT;
@@ -2893,6 +2894,29 @@ SK_API sk_status sk_graph_plan_json(sk_graph *g, char **json_out)
 	return *json_out ? SK_OK : fail(SK_E_OUT_OF_MEMORY, "sk_graph_plan_json(): out of memory");
 }
 
+/* (round 103) the time a graph's plans spent copying their inputs in and their results out (the link: host memory, or a remote device's
+ * network), as the backend counts it (plan_info's run_io_ns, run_ns, run_count) */
+static void plans_io(sk_graph *g, int64_t &io, int64_t &all, int64_t &n)
+{
+	std::lock_guard<std::recursive_mutex> lock(g->mu);
+	std::set<Compiled *> done;
+	std::function<void(Bound *)> walk = [&](Bound *b) {
+		if (!b) return;
+		std::vector<Compiled *> cs;
+		if (b->compiled) cs.push_back(b->compiled.get());
+		for (auto &e : b->spec) if (e.second) cs.push_back(e.second.get());
+		for (Compiled *c : cs) {
+			if (!done.insert(c).second || !c->plan || c->be->b.struct_size < offsetof(sk_backend, plan_info) + sizeof(c->be->b.plan_info) || !c->be->b.plan_info) continue;
+			char info[4096] = "";
+			c->be->b.plan_info(c->be->b.state, c->plan, info, sizeof info);
+			auto num = [&](const char *k) { const char *at = strstr(info, k); return at ? atoll(at + strlen(k)) : 0LL; };
+			io += num("\"run_io_ns\":"); all += num("\"run_ns\":"); n += num("\"run_count\":");
+		}
+		for (auto &e : b->expanded) walk(e.second.get());
+	};
+	for (auto &e : g->cache) walk(e.second.get());
+}
+
 SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 {
 	if (!g || !json_out) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_stats(): NULL argument");
@@ -2916,7 +2940,7 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 		uint64_t runs, calls, passes, rows;
 		batch_counts(g, &runs, &calls, &passes, &rows);
 		if (bi.declared) s += std::string("\"batching\":{\"enabled\":") + (bi.ok ? "true" : "false") + (bi.ok ? "" : ",\"reason\":" + json_str(bi.reason))
-			+ ",\"coalesced_runs\":" + std::to_string(runs) + ",\"coalesced_calls\":" + std::to_string(calls) + ",\"passes\":" + std::to_string(passes) + ",\"rows\":" + std::to_string(rows) + "},";
+			+ ",\"coalesced_runs\":" + std::to_string(runs) + ",\"coalesced_calls\":" + std::to_string(calls) + ",\"passes\":" + std::to_string(passes) + ",\"rows\":" + std::to_string(rows) + batch_detail(g, nullptr) + "},";
 	}
 	{   /* the pipeline: its stages (graphs of their own, each with its queue), or why a placed graph runs as one stage */
 		std::shared_ptr<Pipeline> pl;
@@ -2927,8 +2951,15 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 				uint64_t runs, calls, passes, rows;
 				batch_counts(pl->st[i].g, &runs, &calls, &passes, &rows);
 				const sk_graph *sg = pl->st[i].g;
+				std::vector<sk_graph *> comp;
+				std::string det = batch_detail(pl->st[i].g, &comp);
+				int64_t io = 0, all = 0, nr = 0;
+				plans_io(pl->st[i].g, io, all, nr);
+				for (sk_graph *c : comp) { plans_io(c, io, all, nr); sk_graph_release(c); }
+				char lk[160];
+				snprintf(lk, sizeof lk, ",\"link_ms\":%.3f,\"link_share\":%.4f", io / 1e6, all > 0 ? (double)io / (double)all : 0.0);   /* (of the runs' time) */
 				s += std::string(i ? "," : "") + "{\"backend\":" + json_str(sg->backend) + ",\"device\":" + json_str(pl->st[i].device) + ",\"passes\":" + std::to_string(passes) + ",\"rows\":" + std::to_string(rows) + ",\"coalesced_runs\":" + std::to_string(runs) + ",\"coalesced_calls\":" + std::to_string(calls)
-					+ ",\"inputs\":" + std::to_string(sg->ins.size()) + ",\"outputs\":" + std::to_string(sg->outs.size()) + "}";
+					+ ",\"inputs\":" + std::to_string(sg->ins.size()) + ",\"outputs\":" + std::to_string(sg->outs.size()) + det + lk + "}";
 			}
 			s += "]" + (pl->why.empty() ? std::string() : ",\"why\":" + json_str(pl->why)) + "},";
 		}

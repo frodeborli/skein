@@ -1698,8 +1698,9 @@ bool check_setting(const std::string &k, const std::string &v, std::string &cano
 	}
 	if (k == "max_batch" || k == "max_batch_tokens") {
 		char *end = nullptr;
+		if (k == "max_batch" && v == "auto") { canon = "auto"; return true; }   /* (round 103: measured per stage, the default) */
 		long long n = strtoll(v.c_str(), &end, 10);
-		if (v.empty() || *end || n < 0) { why = k + " is a whole number of " + (k == "max_batch" ? "rows" : "tokens") + ", 0 or more (0: " + (k == "max_batch" ? "the default" : "no cap") + "), not '" + v + "'"; return false; }
+		if (v.empty() || *end || n < 0) { why = k + " is a whole number of " + (k == "max_batch" ? "rows" : "tokens") + ", 0 or more (" + (k == "max_batch" ? "0 or 'auto': measured per stage" : "0: no cap") + "), not '" + v + "'"; return false; }
 		canon = std::to_string(n);
 		return true;
 	}
@@ -2247,6 +2248,31 @@ SK_API sk_status sk_project_explain(sk_project *p, const sk_graph *recipe, char 
 			skj_free(doc);
 		}
 		sk_free_string(j);
+		/* (round 103) its pipeline as it ran: per stage its device's time (busy, held back by the gather rule, idle), its rows a pass and where
+		 * that comes from, the time its runs spent on the link */
+		sk_graph *rt = nullptr;
+		char *sj = nullptr;
+		if (sk_project_graph(p, recipe, &rt) == SK_OK && sk_graph_stats(rt, &sj) == SK_OK) {
+			skj *doc = skj_parse(sj);
+			const skj *pl = doc ? skj_get(doc, "pipeline") : nullptr, *sts = pl ? skj_get(pl, "stages") : nullptr;
+			if (sts && sts->kind == SKJ_ARR) {
+				rw += "  Its pipeline, as it ran (each stage runs what has come to it when its device is free, unless rows due within about a pass make a pass cheaper a token):\n";
+				int k = 0;
+				for (const skj *st = sts->child; st; st = st->next, k++) {
+					auto num = [&](const char *key) { const skj *x = skj_get(st, key); return x && x->kind == SKJ_NUM ? x->num : 0.0; };
+					auto str = [&](const char *key) { const skj *x = skj_get(st, key); return x && x->kind == SKJ_STR ? std::string(x->str) : std::string(); };
+					char b[600];
+					snprintf(b, sizeof b, "    stage %d on %s: %.0f passes, %.1f rows a pass on average (at most %.0f now: %s); busy %.0f%%, waiting for rows on their way %.0f%%, idle %.0f%%; the link %.1f ms (%.0f%% of its runs)\n",
+						k, str("device").c_str(), num("passes"), num("mean_rows"), num("rows_a_pass"), str("rows_a_pass_source").c_str(), 100 * num("busy_share"), 100 * num("gather_share"), 100 * num("idle_share"),
+						num("link_ms"), 100 * num("link_share"));
+					rw += b;
+				}
+			}
+			skj_free(doc);
+		}
+		clear_error();
+		sk_free_string(sj);
+		if (rt) sk_graph_release(rt);
 	}
 	refresh(p);
 	std::string sw = settings_words(p);

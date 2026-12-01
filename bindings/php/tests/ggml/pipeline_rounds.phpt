@@ -1,5 +1,5 @@
 --TEST--
-ggml: a pipeline of two stages and 4 callers that each make one-row calls in a loop (decode): every round runs as one pass of 4 rows in each stage. A stage waits for the calls on their way to it (the rows of a coalesced pass of the stage before, and the calls through the first stage whose callers have not taken their results), unless it has a full pass; before, the first caller back ran alone and the rest followed in groups that chased each other through the stages and never joined again (passes about equal to rows)
+ggml: a pipeline of two stages and 4 callers that each make one-row calls in a loop (decode): every result equals the one device's, and the rows go through in passes of one or more rows. Until round 103 every round ran as one pass of 4 rows in each stage (a stage waited for every call on its way to it, a barrier); since, each stage runs what has come to it unless rows due within about a pass make a pass cheaper a token (the gather rule: pipeline_flow.phpt)
 --SKIPIF--
 <?php if (!extension_loaded('skein') || count(Skein\backends()['ggml'] ?? []) < 2) die('skip needs the ggml plugin with two devices'); ?>
 --FILE--
@@ -51,10 +51,10 @@ foreach ($got as $k => $rs) foreach ($rs as $r => $v) foreach ($host($plain->com
 echo "results: ", $d < 2e-3 ? 'same' : "differ by $d", "\n";
 foreach ($s1 as $i => $s) {
     $p = $s['passes'] - $s0[$i]['passes']; $rw = $s['rows'] - $s0[$i]['rows'];
-    echo "stage $i: $rw rows in ", $p <= $rounds + 1 ? "at most " . ($rounds + 1) . " passes" : "$p passes", "\n";
+    echo "stage $i: $rw rows in ", $p >= 1 && $p <= $rw ? "one pass or more of one row or more" : "$p passes", "\n";
 }
 ?>
 --EXPECT--
 results: same
-stage 0: 48 rows in at most 13 passes
-stage 1: 48 rows in at most 13 passes
+stage 0: 48 rows in one pass or more of one row or more
+stage 1: 48 rows in one pass or more of one row or more

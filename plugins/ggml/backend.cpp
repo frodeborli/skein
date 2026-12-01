@@ -823,6 +823,9 @@ struct Plan {
 	                                         * SKEIN_GGML_RUN_GRAPHS=1, which captures every plan); on: its run is one CUDA graph, ggml's own graphs off for its parts */
 	bool ggml_graphs_off = false;           /* (round 91) ggml-cuda's own graphs are off for this plan's parts (its whole run is captured) */
 	int64_t rg_captures = 0, rg_replays = 0;
+	int64_t io_ns = 0, all_ns = 0, nruns = 0;
+	int64_t delay_us = 0;                   /* (round 103) option pass_delay_us="<device>=<us>;...": a test hook, a slower device (each run of a plan on that device
+	                                         * computes this much longer); never a default */   /* (round 103) per run: its inputs' copies in and its results' out (the link), the whole run (g_plan_info) */
 	int64_t part_ns = 0, part_n = 0;        /* (round 87, SKEIN_GGML_TRACE) the host's time in ggml's compute of the parts between own operations, and their number, a run */
 	int64_t pass_rows = 0;                  /* (round 87) its products of Float16 weights go in parts of this many rows past it (g_plan_info) */
 	bool attn_decode = true;                /* (round 93) option attn_decode=off: attention_kv over slot pools by the slots' gather and ggml's flash attention, not the
@@ -6214,6 +6217,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		if (set_threads) set_threads(pl->be, pl->threads);
 	}
 	g_mu.unlock();   /* (the device's lock is held: other devices' runs compute meanwhile) */
+	if (pl->delay_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(pl->delay_us));   /* (the test hook: a slower device) */
 	ggml_status gs = GGML_STATUS_SUCCESS;
 	bool host_ops = pl->own_ops;   /* (own operations that read on the host: the uploads done first) */
 #ifdef SKEIN_GGML_CUDA_KERNELS
@@ -6390,10 +6394,16 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	xf.finish();   /* (the results' copies done: before the tensors they read from go) */
 	for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
 	for (auto *m : made) if (m) m->deleter(m);
+	{
+		auto te = std::chrono::steady_clock::now();
+		pl->io_ns += std::chrono::duration_cast<std::chrono::nanoseconds>((tr1 - tr0) + (te - tr2)).count();
+		pl->all_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(te - tr0).count();
+		pl->nruns++;
+	}
 	if (tm) last_end = std::chrono::steady_clock::now();
 	if (tm) {
 		timespec cpu1; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu1);
-		fprintf(stderr, "ggml run: results %.3f ms; the run %.3f ms, of it CPU %.3f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr2).count(),
+		fprintf(stderr, "ggml run (%s, delay %lld us): results %.3f ms; the run %.3f ms, of it CPU %.3f ms\n", devs[pl->dev].name.c_str(), (long long)pl->delay_us, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr2).count(),
 			std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count(), (cpu1.tv_sec - cpu0.tv_sec) * 1e3 + (cpu1.tv_nsec - cpu0.tv_nsec) * 1e-6);
 	}
 	return st;
@@ -6560,6 +6570,18 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	pl->map_lookups = devs[dev].cuda && !devs[dev].unified;   /* (round 96) lookup-only tables read in host memory (Tr::lookup), unless the option says "device" */
 	for (size_t i = 0; i < n; i++) if (!strcmp(options[i], "lookup_tables=\"device\"") || !strcmp(options[i], "lookup_tables=device")) pl->map_lookups = false;
 #endif
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "pass_delay_us=", 14)) {
+		std::string v = options[i] + 14;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		for (size_t a = 0; a < v.size();) {
+			size_t c = v.find_first_of(",;", a); if (c == std::string::npos) c = v.size();
+			std::string e = v.substr(a, c - a);
+			size_t q = e.rfind('=');
+			if (q == std::string::npos) return fail(SK_E_VALUE, "ggml: pass_delay_us is <device>=<microseconds>[,...], not '%s'", v.c_str());
+			if (e.substr(0, q) == devs[dev].name) pl->delay_us = atoll(e.c_str() + q + 1);
+			a = c + 1;
+		}
+	}
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "attention_length=", 17)) {
 		std::string v = options[i] + 17;
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
@@ -6856,8 +6878,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 		if (!o && !no_op(t) && !in) parts++;
 		if (o) in = false; else if (!no_op(t)) in = true;
 	}
-	snprintf(buf, n, "{\"nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld}", nodes, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, pl->quant_heads, (long long)pl->pass_rows,
-		(long long)pl->rg_captures, (long long)pl->rg_replays);
+	snprintf(buf, n, "{\"nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld}", nodes, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, pl->quant_heads, (long long)pl->pass_rows,
+		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns);
 	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
 	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */
 	std::string k = "\"kernels\":{\"mmq_from\":{";

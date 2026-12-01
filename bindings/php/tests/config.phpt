@@ -40,11 +40,11 @@ echo $p->settings($h)['max_batch']['value'], ' ', $b->settings($h)['max_batch'][
 try { $p->compute($g, $in, 1); } catch (Error $e) { echo get_class($e), ': ', $e->getMessage(), "\n"; }
 ?>
 --EXPECT--
-{"backend":"reference","batching":"dynamic","deterministic":false,"fused_kernels":true,"matmul_precision":"medium","max_batch":8,"max_batch_tokens":0,"prefer":"speed"}
+{"backend":"reference","batching":"dynamic","deterministic":false,"fused_kernels":true,"matmul_precision":"medium","max_batch":"auto","max_batch_tokens":0,"prefer":"speed"}
 {"backend":"reference","batching":"dynamic","deterministic":false,"fused_kernels":true,"matmul_precision":"medium","max_batch":4,"max_batch_tokens":512,"prefer":"speed","stage.1.max_batch":2,"stage.ggml-cuda:0.max_batch_tokens":64}
 {"max_batch":"add()","prefer":"what prefer implies","stage.1.max_batch":"add()"}
 {"backend":"reference","batching":"dynamic","deterministic":false,"fused_kernels":true,"matmul_precision":"medium","max_batch":4,"max_batch_tokens":0,"prefer":"speed","stage.1.max_batch":2,"stage.ggml-cuda:0.max_batch_tokens":64}
-ValueError: add(): max_batch is a whole number of rows, 0 or more (0: the default), not '-1'
+ValueError: add(): max_batch is a whole number of rows, 0 or more (0 or 'auto': measured per stage), not '-1'
 ValueError: add(): batching is 'dynamic' or 'off', not 'sometimes'
 ValueError: add(): 'stage.0.prefer' is not stage.<index or device>.<max_batch | max_batch_tokens | numerics>
 ValueError: add(): prefer is 'speed', 'balance' or 'accuracy', not 'fastest'

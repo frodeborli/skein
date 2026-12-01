@@ -252,6 +252,8 @@ const BatchInfo &batch_info(sk_graph *g);
 bool batch_policy(sk_graph *g, int64_t *max_rows, int64_t *max_tokens = nullptr, int stage = 0, const char *device = nullptr);
 std::vector<std::string> graph_options(const sk_graph *g);   /* its options, then its configured policy keys (which win) */
 void batch_counts(sk_graph *g, uint64_t *runs, uint64_t *calls, uint64_t *passes = nullptr, uint64_t *rows = nullptr);
+/* (round 103) a stage's queue measured: JSON members (",\"busy_share\":..." ...) for stats, and the graphs its coalesced runs ran (held: release them) */
+std::string batch_detail(sk_graph *g, std::vector<sk_graph *> *composed);
 sk_graph *graph_with_outputs(const sk_graph *g, std::vector<std::string> names, std::vector<sk_expr *> outs);
 sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, RunPrep &rp);
 sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorVersioned **outs, bool *wrote);   /* dst/outs per program output; *wrote: the backend wrote into dst */

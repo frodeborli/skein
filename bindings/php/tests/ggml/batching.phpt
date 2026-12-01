@@ -58,7 +58,7 @@ $p2 = new Project(backend: 'ggml', options: $opts, maxBatch: 2);
 $p2->compute($g, ['x' => $row(0)]);
 [$res, $order] = run_fibers(array_map(fn($k) => fn() => $p2->compute($g, ['x' => $row($k)])[0]->to(\Buffers\CpuDevice::get())->jsonSerialize(), range(0, 6)));
 $st = $p2->stats($g)['batching'];
-echo 'order of the waiting calls: ', json_encode(array_values(array_filter($order, fn($k) => $k > 0))), '; runs ', $st['coalesced_runs'], ' for ', $st['coalesced_calls'], " calls\n";
+echo 'order of the waiting calls: ', json_encode(array_values(array_filter($order, fn($k) => $k > 0))), '; runs of at most 2 calls: ', $st['coalesced_runs'] >= 3 && $st['coalesced_calls'] <= 2 * $st['coalesced_runs'] ? 'yes' : json_encode($st), "\n";   // (round 103: how many runs depends on the gather rule's timing)
 
 // (b2) add(): the recipe's settings, shared by every fiber; a change applies from the next batch (four rows a run now; add() starts the counters afresh)
 $p2->add($g, maxBatch: 4);
@@ -108,7 +108,7 @@ echo 'two recipes, two fibers: ', count($res[0]), ' and ', count($res[1]), " run
 ?>
 --EXPECT--
 equal to the runs alone: yes; coalesced: yes
-order of the waiting calls: [1,2,3,4,5,6]; runs 3 for 6 calls
+order of the waiting calls: [1,2,3,4,5,6]; runs of at most 2 calls: yes
 after add(maxBatch: 4): runs 2 for 6 calls
 six tokens a run: runs 3 for 6 calls
 six tokens a run: runs 3 for 6 calls

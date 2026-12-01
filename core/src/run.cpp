@@ -15,6 +15,8 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <thread>
+#include <condition_variable>
 #include <fcntl.h>
 #include <poll.h>
 #include <sched.h>
@@ -70,7 +72,7 @@ struct sk_job {
 	bool lease_wait = false;           /* it waits for its lease: lease_pump() asks again when its channel is readable */
 	std::shared_ptr<void> lease_tok;   /* (its place among the waiting leases) */
 	std::shared_ptr<sk::Batcher> lease_hold;   /* (sk_run's state for the run's start: the batcher a piece's run holds, its rows) */
-	int64_t lease_rows = 0;
+	int64_t lease_rows = 0, lease_tokens = 0;
 	sk_completion done_c{ this };
 	std::atomic<int> done{0};
 	int rfd = -1, wfd = -1;
@@ -121,9 +123,13 @@ struct sk_job {
 	std::vector<std::string> onames;                    /* the requested outputs */
 	std::unordered_map<std::string_view, const sk_binding *> bind_at;   /* its bindings by name (made at the first piece that needs them) */
 	int64_t min_ns = 0;
+	int64_t t_start = 0;                                /* (round 103) a run's start (steady ns) and its rows and tokens: the pass its batcher measures */
+	int64_t pass_rows = 0, pass_tokens = 0;
 };
 
 namespace sk {
+
+static int64_t now_ns() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 struct Batcher {
 	std::recursive_mutex mu;
@@ -140,9 +146,129 @@ struct Batcher {
 	std::vector<int> bix;
 	uint64_t runs = 0, calls = 0;      /* coalesced runs and the calls they ran (stats) */
 	uint64_t passes = 0, rows_run = 0; /* every run of the graph's batched calls (coalesced or alone) and their rows (stats: a pipeline stage's passes) */
-	int64_t owed = 0;                  /* calls of runs whose callers have not taken their results: no run starts until they have (a caller that takes
-	                                    * its results goes on to its next call, which then runs with the waiting ones; else they leapfrog one at a time) */
+	int64_t owed = 0;                  /* calls and rows on their way to this queue (Owe): the gather rule (gather()) may wait for them */
+	/* (round 103) what is on its way, by its key (a call, a piece): when it is expected (steady ns), its rows and tokens. Kinds: a call of a run
+	 * of this queue whose caller has not taken its results (it comes back with its next call: expected at the run's end and the callers'
+	 * turnaround), the rows of a done pass of the stage before (expected now), a pipeline call through the first stage (expected when it has
+	 * been through the later stages and back) */
+	struct Owe { int64_t eta = 0, rows = 0, tokens = 0, ready = 0; bool onward = false; };   /* (onward: a piece's run, whose rows go on to the next
+	                                                                                           * stage, not back here: not expected) */
+	std::unordered_map<const void *, Owe> owe_at;
+	/* (round 103) the measured passes: per bucket of tokens (exact up to 64, then powers of two) the time of a pass, an average of the last ones */
+	struct PassTime { double ns = 0; uint64_t n = 0; };
+	std::map<int64_t, PassTime> pass_ns;
+	int64_t policy_rows = 8;           /* the policy's max_batch (0: 'auto', measured: cap_auto) and the backend's pass_rows (0: none) */
+	int64_t pass_rows_cap = 0;
+	int64_t cap_auto = 8;              /* 'auto': the rows a pass, doubled while the queue holds more and a pass of twice the rows was more than 5% cheaper a token */
+	bool saturated = false;            /* 'auto': a pass of cap_auto rows is as cheap a token as one of twice as many (measured): the cap stays */
+	bool beyond = false;               /* the last pass left calls in the queue (a fuller pass would have run them) */
+	double turn_ns = 0;                /* the callers' turnaround: from a run's end until they take its results (an average) */
+	int64_t first_ns = 0, busy_ns = 0, link_ns = 0, wait_ns = 0;   /* stats: the first pass's start, the time with a pass on the device, hand-overs, gathering */
+	uint64_t waits = 0, gathers = 0;   /* stats: passes the gather rule held back for coming rows, and how many of those got them */
+	std::map<int64_t, uint64_t> sizes; /* stats: passes by rows */
+	int64_t wait_from = 0;             /* (a pass held back since) */
+	std::weak_ptr<Batcher> prev;       /* (round 103) the queue of the stage before, in a pipeline: what is on its way there comes here after its pass */
+	int64_t busy_since = 0;            /* (the pass on the device started then) */
 	~Batcher() { for (auto &e : graphs) sk_graph_release(e.second); }
+
+	static int64_t bucket(int64_t t) { if (t <= 64) return std::max<int64_t>(1, t); int64_t b = 64; while (b < t) b *= 2; return b; }
+	/* the time of a pass of t tokens: measured, else from the nearest measured ones (between two: on the line through them; past the largest:
+	 * its time per token; below the smallest: its time); 0 when nothing is measured */
+	double est(int64_t t) const
+	{
+		if (pass_ns.empty()) return 0;
+		t = std::max<int64_t>(1, t);
+		auto hi = pass_ns.lower_bound(t);
+		if (hi != pass_ns.end() && hi->first == t) return hi->second.ns;
+		if (hi == pass_ns.begin()) return hi->second.ns;
+		auto lo = std::prev(hi);
+		if (hi == pass_ns.end()) return lo->second.ns * std::max(1.0, (double)t / (double)lo->first);
+		double f = (double)(t - lo->first) / (double)(hi->first - lo->first);
+		return lo->second.ns + f * (hi->second.ns - lo->second.ns);
+	}
+	void record(int64_t rows, int64_t tokens, int64_t start, int64_t end)
+	{
+		if (start <= 0 || end <= start) return;
+		double d = (double)(end - start);
+		PassTime &pt = pass_ns[bucket(tokens)];
+		pt.ns = pt.n == 0 ? d : 0.7 * pt.ns + 0.3 * d;
+		pt.n++;
+		busy_ns += end - start;
+		if (!first_ns) first_ns = start;
+		sizes[rows]++;
+		if (policy_rows == 0 && !saturated && beyond && rows >= cap_auto) {   /* 'auto': a full pass and more waiting: twice the rows, unless measured no cheaper */
+			auto a = pass_ns.find(bucket(tokens / 2)), b = pass_ns.find(bucket(tokens));
+			if (cap_auto >= 2 && a != pass_ns.end() && b != pass_ns.end() && a->first < b->first && b->second.n >= 2 && a->second.n >= 2
+				&& (b->second.ns / (double)b->first) > 0.95 * (a->second.ns / (double)a->first)) saturated = true;
+			else cap_auto *= 2;
+			max_rows = cap();
+		}
+	}
+	/* the rows a pass takes: the policy's max_batch, or (auto) cap_auto; at most the backend's pass_rows */
+	int64_t cap() const
+	{
+		int64_t r = policy_rows > 0 ? policy_rows : cap_auto;
+		if (pass_rows_cap > 0 && pass_rows_cap < r) r = pass_rows_cap;
+		return std::max<int64_t>(1, r);
+	}
+	void owe(const void *k, int64_t eta, int64_t rows, int64_t tokens) { owed++; owe_at[k] = Owe{ eta, rows, tokens, 0 }; }
+	/* k is here or gone: true when nothing more is on its way */
+	bool paid(const void *k)
+	{
+		auto it = owe_at.find(k);
+		if (it != owe_at.end()) {
+			if (it->second.ready > 0) { double t = (double)(now_ns() - it->second.ready); turn_ns = turn_ns == 0 ? t : 0.8 * turn_ns + 0.2 * t; }
+			owe_at.erase(it);
+		}
+		return --owed == 0;
+	}
+	/* the gather rule (round 103): a stage with rows to run and its device idle runs them now, unless rows on their way are expected within about
+	 * the time of this pass and waiting for them is cheaper a token: the time until the last of them comes plus a pass of all, over all their
+	 * tokens, against this pass's time over its own. Nothing measured yet: it waits for what is on its way (the first passes measure) */
+	/* what is on its way here: its own owes, and through the stages before, what waits or is on its way there, expected after their passes
+	 * (each stage's queue a pass, a FIFO) */
+	void coming(std::vector<Owe> &v, int64_t now, double add, int depth)
+	{
+		for (auto &e : owe_at) { if (e.second.onward) continue; Owe o = e.second; o.eta += (int64_t)add; v.push_back(o); }
+		std::shared_ptr<Batcher> u = prev.lock();
+		if (!u || depth > 8 || !u->mu.try_lock()) return;   /* (try: never two batchers' locks in an order that could deadlock) */
+		std::lock_guard<std::recursive_mutex> ul(u->mu, std::adopt_lock);
+		int64_t t = 0;
+		for (sk_job *c : u->q) t += c->tokens > 0 ? c->tokens : c->rows;
+		double free_at = u->busy && u->busy_since ? std::max<double>(0, (double)u->busy_since + u->est(1) - (double)now) : 0;
+		if (!u->q.empty()) {   /* its queue: one pass after its device is free */
+			int64_t r = 0;
+			for (sk_job *c : u->q) r += c->rows;
+			v.push_back(Owe{ now + (int64_t)(add + free_at + u->est(t)), r, t, 0 });
+		}
+		u->coming(v, now, add + u->est(1), depth + 1);
+	}
+	bool should_wait(int64_t tokens, int64_t room_rows, int64_t room_tokens)
+	{
+		std::shared_ptr<Batcher> up = prev.lock();
+		if (owed <= 0 && !up) return false;
+		double tn = est(tokens);
+		if (tn <= 0) return owed > 0;
+		if (owe_at.size() < (size_t)owed) return true;   /* (something on its way without an entry: as before round 103, it waits) */
+		int64_t now = now_ns();
+		std::vector<Owe> all;
+		coming(all, now, 0, 0);
+		if (all.empty()) return false;
+		std::vector<const Owe *> v;
+		for (auto &e : all) v.push_back(&e);
+		std::sort(v.begin(), v.end(), [](const Owe *a, const Owe *b) { return a->eta < b->eta; });
+		int64_t kr = 0, kt = 0;
+		for (const Owe *o : v) {
+			if ((double)(now - o->eta) > tn / 4) continue;   /* (overdue by more than a quarter of a pass: no longer expected soon) */
+			double d = std::max<double>(0, (double)(o->eta - now));
+			if (d > tn) break;
+			if (kr + o->rows > room_rows || (room_tokens > 0 && kt + o->tokens > room_tokens)) break;
+			kr += o->rows; kt += o->tokens;
+			if ((d + est(tokens + kt)) / (double)(tokens + kt) < tn / (double)std::max<int64_t>(1, tokens)) { wake = o->eta + (int64_t)(tn / 4) + 1000; return true; }
+		}
+		return false;
+	}
+	int64_t wake = 0, wake_set = 0;    /* (should_wait()'s answer holds until then: the queue is woken to decide again) */
 };
 
 }
@@ -150,6 +276,7 @@ struct Batcher {
 /* sk_run's job of a coalesced run: its batcher and calls (set before the backend can finish it) */
 static thread_local std::shared_ptr<Batcher> *tl_bat = nullptr;
 static thread_local std::vector<sk_job *> *tl_members = nullptr;
+static thread_local int64_t tl_pass_rows = 0, tl_pass_tokens = 0;   /* (round 103) launch()'s pass: its rows and tokens (the run's job measures it) */
 /* sk_run's job of a piece of a pipeline call (pipe_submit()): the call whose channel it shares, its stage, and whether it must queue (a group of
  * pieces that are to run as one) */
 static thread_local sk_job *tl_call = nullptr;
@@ -255,7 +382,8 @@ static void owe_paid(sk_job *j)
 	if (!j->owes) return;
 	std::lock_guard<std::recursive_mutex> g(j->bat->mu);
 	j->owes = false;
-	if (--j->bat->owed == 0) for (sk_job *q : j->bat->q) chan_signal(q);
+	if (j->bat->paid(j) || !j->bat->q.empty()) { if (!j->bat->q.empty()) chan_signal(j->bat->q.front()); }   /* (round 103: every arrival may change the gather
+	                                                                                                        * rule's answer; the first waiting call decides, launch()) */
 }
 
 static void job_complete(sk_completion *c, sk_status status, const char *message)
@@ -273,6 +401,13 @@ static void job_complete(sk_completion *c, sk_status status, const char *message
 		std::vector<sk_job *> ms = j->members;
 		std::lock_guard<std::recursive_mutex> g(b->mu);
 		b->busy = false;
+		{   /* (round 103) the pass measured; its calls are expected back after their callers' turnaround */
+			int64_t t = now_ns();
+			b->record(j->pass_rows, j->pass_tokens, j->t_start, t);
+			auto back = [&](const void *k) { auto it = b->owe_at.find(k); if (it != b->owe_at.end()) { it->second.ready = t; it->second.eta = t + (int64_t)b->turn_ns; } };
+			if (ms.empty()) back(j);
+			for (sk_job *m : ms) if (m) back(m);
+		}
 		j->done.store(1, std::memory_order_release);   /* the job may be released from here on (its own signal after it, as its calls': its caller,
 		                                                * woken before, would see it running and wait for a signal that does not come) */
 		chan_signal(j);
@@ -428,7 +563,7 @@ static void job_free(sk_job *j)
 }
 
 static void member_pump(sk_job *j);
-namespace sk { static void pipe_pump(sk_job *j); }
+namespace sk { static void pipe_pump(sk_job *j); static void owe_next(sk_job *m, int64_t eta); }
 static void lease_pump(sk_job *j);
 static void lease_fail(sk_job *j, sk_status st, const char *msg, const char *detail);
 
@@ -667,6 +802,44 @@ static void member_fail(sk_job *m, const char *msg)
 	m->done.store(1, std::memory_order_release);
 }
 
+/* (round 103) a queue that the gather rule held back is woken when what it waits for is due (its callers poll and decide again): one thread
+ * for every queue, a timer */
+namespace {
+struct Waker {
+	std::mutex mu;
+	std::condition_variable cv;
+	std::multimap<int64_t, std::weak_ptr<Batcher>> at;
+	pid_t pid = 0;
+};
+Waker &waker() { static Waker *w = new Waker(); return *w; }   /* (never destroyed: the detached thread waits on it until the process ends) */
+void waker_loop()
+{
+	Waker &w = waker();
+	std::unique_lock<std::mutex> lk(w.mu);
+	for (;;) {
+		if (w.at.empty()) { w.cv.wait(lk); continue; }
+		int64_t t = w.at.begin()->first, now = now_ns();
+		if (t > now) { w.cv.wait_for(lk, std::chrono::nanoseconds(t - now)); continue; }
+		std::weak_ptr<Batcher> wb = w.at.begin()->second;
+		w.at.erase(w.at.begin());
+		lk.unlock();
+		if (std::shared_ptr<Batcher> b = wb.lock()) { std::lock_guard<std::recursive_mutex> bl(b->mu); for (sk_job *q : b->q) chan_signal(q); }
+		lk.lock();
+	}
+}
+void wake_at(const std::shared_ptr<Batcher> &b, int64_t when)
+{
+	Waker &w = waker();
+	std::lock_guard<std::mutex> lk(w.mu);
+	if (w.pid != my_pid()) {   /* (the first time, and in a forked child: its own thread) */
+		try { std::thread(waker_loop).detach(); } catch (...) { return; }
+		w.pid = my_pid();
+	}
+	w.at.emplace(when, b);
+	w.cv.notify_one();
+}
+}
+
 /* runs the waiting calls that fit as one, when the device is free (b->mu held, on the polling thread) */
 static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 {
@@ -687,7 +860,16 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 		if (!ms.empty() && !c->compat_ok) { full = true; break; }
 		ms.push_back(c); rows.push_back(c->rows); total += c->rows; tokens += c->tokens;
 	}
-	if (b->owed > 0 && !full && total < b->max_rows && !(b->max_tokens > 0 && tokens >= b->max_tokens)) return;   /* (owed calls are coming: a full pass need not wait for them) */
+	if (!full && total < b->max_rows && !(b->max_tokens > 0 && tokens >= b->max_tokens)
+		&& b->should_wait(tokens, b->max_rows - total, b->max_tokens > 0 ? b->max_tokens - tokens : 0)) {   /* (round 103: the gather rule) */
+		if (!b->wait_from) { b->wait_from = now_ns(); b->waits++; }
+		if (b->wake > 0 && b->wake != b->wake_set) { b->wake_set = b->wake; wake_at(bp, b->wake); }
+		return;
+	}
+	if (b->wait_from) { b->wait_ns += now_ns() - b->wait_from; b->wait_from = 0; if (b->owed == 0 || ms.size() > 1) b->gathers++; }
+	static const bool trace = getenv("SKEIN_BATCH_TRACE") != nullptr;   /* (stderr: each pass a queue starts, its rows, what it left waiting) */
+	if (trace) { int64_t left = 0; for (size_t i = ms.size(); i < b->q.size(); i++) left += b->q[i]->rows; fprintf(stderr, "batch %p at %.3f ms: %lld rows (cap %lld), %lld left, %lld on their way\n", (void *)b, now_ns() / 1e6, (long long)total, (long long)b->max_rows, (long long)left, (long long)b->owed); }
+	b->beyond = full;
 	b->q.erase(b->q.begin(), b->q.begin() + (long)ms.size());
 	sk_graph *g2 = ms.size() == 1 ? g : composed(g, b, ms[0]->req, rows);   /* (one call: the graph itself) */
 	if (!g2) {
@@ -725,8 +907,10 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 	sk_job *p = nullptr;
 	std::shared_ptr<Batcher> hold = bp;
 	b->busy = true;
-	tl_bat = &hold; tl_members = &ms;
+	b->busy_since = now_ns();
+	tl_bat = &hold; tl_members = &ms; tl_pass_rows = total; tl_pass_tokens = tokens;
 	sk_status st = sk_run(g2, binds.data(), binds.size(), &o, &p);
+	tl_pass_rows = tl_pass_tokens = 0;
 	tl_bat = nullptr; tl_members = nullptr;
 	if (st != SK_OK) {
 		b->busy = false;
@@ -736,8 +920,14 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 		return;
 	}
 	b->runs++; b->calls += ms.size(); b->passes++; b->rows_run += (uint64_t)total;
-	for (size_t m = 0; m < ms.size(); m++) { ms[m]->parent = p; ms[m]->member = m; ms[m]->owes = true; }
-	b->owed += (int64_t)ms.size();
+	{
+		int64_t done_at = now_ns() + (int64_t)b->est(tokens), eta = done_at + (int64_t)b->turn_ns;
+		for (size_t m = 0; m < ms.size(); m++) {
+			ms[m]->parent = p; ms[m]->member = m; ms[m]->owes = true; b->owe(ms[m], eta, ms[m]->rows, ms[m]->tokens);
+			if (ms[m]->call) b->owe_at[ms[m]].onward = true;
+		}
+		for (sk_job *m : ms) owe_next(m, done_at);   /* (round 103: the next stage expects these rows when this pass ends) */
+	}
 	if (!p->async) {   /* it ran here: the device is free again, the calls take their results */
 		b->busy = false;
 		for (sk_job *q : b->q) chan_signal(q);
@@ -774,7 +964,8 @@ static void member_pump(sk_job *j)
 			{ std::lock_guard<std::recursive_mutex> gl(gn->mu); bn = gn->batcher; }
 			if (!bn) continue;
 			std::lock_guard<std::recursive_mutex> bl(bn->mu);
-			m->piece->owed_to = bn; bn->owed++;
+			if (m->piece->owed_to == bn) { auto it = bn->owe_at.find(m->piece); if (it != bn->owe_at.end()) it->second.eta = now_ns(); continue; }   /* (expected since its pass started) */
+			m->piece->owed_to = bn; bn->owe(m->piece, now_ns(), m->piece->rows, m->tokens > 0 ? m->tokens : m->piece->rows);
 		}
 	}
 	if (!p->finished) { sk_job_state ps; sk_job_poll(p, &ps); clear_error(); }
@@ -820,6 +1011,39 @@ void batch_counts(sk_graph *g, uint64_t *runs, uint64_t *calls, uint64_t *passes
 	*runs = b->runs; *calls = b->calls;
 	if (passes) *passes = b->passes;
 	if (rows) *rows = b->rows_run;
+}
+
+}
+
+/* (round 103) a stage's queue measured, for stats: the share of the time since its first pass with a pass on the device, held back by the gather
+ * rule, and neither (idle); its passes by rows; its measured pass times; its rows a pass now and where that comes from */
+namespace sk {
+
+std::string batch_detail(sk_graph *g, std::vector<sk_graph *> *composed)
+{
+	std::shared_ptr<Batcher> b;
+	{ std::lock_guard<std::recursive_mutex> gl(g->mu); b = g->batcher; }
+	if (!b) return "";
+	std::lock_guard<std::recursive_mutex> bl(b->mu);
+	if (composed) for (auto &e : b->graphs) { sk_graph_retain(e.second); composed->push_back(e.second); }
+	int64_t now = now_ns(), span = b->first_ns ? now - b->first_ns : 0, wait = b->wait_ns + (b->wait_from ? now - b->wait_from : 0);
+	char buf[256];
+	double busy = span > 0 ? std::min(1.0, (double)b->busy_ns / (double)span) : 0, held = span > 0 ? std::min(1.0 - busy, (double)wait / (double)span) : 0;
+	snprintf(buf, sizeof buf, ",\"busy_share\":%.4f,\"gather_share\":%.4f,\"idle_share\":%.4f,\"busy_ms\":%.3f,\"span_ms\":%.3f,\"gather_waits\":%llu,\"gathered\":%llu", busy, held,
+		span > 0 ? std::max(0.0, 1.0 - busy - held) : 0.0, b->busy_ns / 1e6, span / 1e6, (unsigned long long)b->waits, (unsigned long long)b->gathers);
+	std::string s = buf;
+	s += ",\"batch_rows\":{";
+	uint64_t np = 0, nr = 0;
+	bool first = true;
+	for (auto &e : b->sizes) { s += (first ? "\"" : ",\"") + std::to_string(e.first) + "\":" + std::to_string(e.second); first = false; np += e.second; nr += e.second * (uint64_t)e.first; }
+	snprintf(buf, sizeof buf, "},\"mean_rows\":%.3f,\"pass_ms\":{", np ? (double)nr / (double)np : 0.0);
+	s += buf;
+	first = true;
+	for (auto &e : b->pass_ns) { snprintf(buf, sizeof buf, "%s\"%lld\":%.4f", first ? "" : ",", (long long)e.first, e.second.ns / 1e6); s += buf; first = false; }
+	snprintf(buf, sizeof buf, "},\"rows_a_pass\":%lld,\"rows_a_pass_source\":\"%s\",\"turnaround_ms\":%.4f", (long long)b->cap(),
+		b->policy_rows > 0 ? (b->pass_rows_cap > 0 && b->pass_rows_cap < b->policy_rows ? "pass_rows" : "max_batch") : b->pass_rows_cap > 0 && b->pass_rows_cap < b->cap_auto ? "pass_rows" : b->saturated ? "measured" : "measured, growing",
+		b->turn_ns / 1e6);
+	return s + buf;
 }
 
 }
@@ -917,6 +1141,22 @@ static const std::vector<std::vector<std::pair<uint32_t, int>>> &stage_outputs(s
 	return pl.outs.emplace(req, std::move(v)).first->second;
 }
 
+/* (round 103) m, the run of a piece of a pipeline call, started its pass: the next stage expects its rows at `eta` (the gather rule there may wait
+ * for them); paid when the piece arrives there (piece_done) */
+static void owe_next(sk_job *m, int64_t eta)
+{
+	sk_job *c = m ? m->call : nullptr;
+	if (!c || !c->pipe || !m->piece || m->piece->stage + 1 >= c->pipe->st.size() || m->piece->owed_to) return;
+	sk_graph *gn = c->pipe->st[m->piece->stage + 1].g;
+	std::shared_ptr<Batcher> bn;
+	{ std::lock_guard<std::recursive_mutex> gl(gn->mu); bn = gn->batcher; }
+	if (!bn) return;
+	std::lock_guard<std::recursive_mutex> bl(bn->mu);
+	if (bn->prev.expired()) { sk_graph *gs = c->pipe->st[m->piece->stage].g; std::lock_guard<std::recursive_mutex> gl(gs->mu); bn->prev = gs->batcher; }
+	m->piece->owed_to = bn;
+	bn->owe(m->piece, eta, m->piece->rows, m->tokens > 0 ? m->tokens : m->piece->rows);
+}
+
 /* the run of piece p in its stage (a call of the stage's graph); `queue`: it waits in the stage's queue even when the device is free (a group of
  * pieces that are to run as one) */
 static sk_status piece_submit(sk_job *j, Piece *p, bool queue)
@@ -970,8 +1210,25 @@ static sk_status piece_submit(sk_job *j, Piece *p, bool queue)
 	sk_status st = sk_run(sg, binds.data(), binds.size(), &o, &p->sub);
 	tl_call = nullptr; tl_stage = 0; tl_device = nullptr; tl_queue = false;
 	if (st == SK_OK) p->sub->piece = p;
+	if (st == SK_OK && !p->sub->queued) {   /* (round 103) it runs now: the next stage expects its rows when its pass ends */
+		std::shared_ptr<Batcher> b;
+		{ std::lock_guard<std::recursive_mutex> gl(sg->mu); b = sg->batcher; }
+		double t = 0;
+		if (b) { std::lock_guard<std::recursive_mutex> bl(b->mu); t = b->est(p->sub->tokens > 0 ? p->sub->tokens : p->rows); }
+		owe_next(p->sub, now_ns() + (int64_t)t);
+	}
 	if (st == SK_OK && j->backend.empty()) j->backend = sk_job_backend(p->sub);
 	return st;
+}
+
+/* (round 103) max_batch 'auto': the rows a pass of g's queue takes now (measured), 8 before its first pass */
+static int64_t auto_rows(sk_graph *g)
+{
+	std::shared_ptr<Batcher> b;
+	{ std::lock_guard<std::recursive_mutex> gl(g->mu); b = g->batcher; }
+	if (!b) return 8;
+	std::lock_guard<std::recursive_mutex> bl(b->mu);
+	return b->cap();
 }
 
 /* the rows a stage takes in one pass (its limits), and whether its runs coalesce at all */
@@ -980,6 +1237,7 @@ static int64_t stage_cap(sk_job *j, size_t s)
 	const PStage &ps = j->pipe->st[s];
 	int64_t rows = 0, tokens = 0;
 	if (!batch_policy(ps.g, &rows, &tokens, (int)s, ps.device.empty() ? nullptr : ps.device.c_str())) return INT64_MAX;   /* (off: a call runs whole) */
+	if (rows == 0) rows = auto_rows(ps.g);
 	int64_t per = j->rows > 0 ? std::max<int64_t>(1, j->tokens / j->rows) : 1;
 	if (tokens > 0) rows = std::min(rows, std::max<int64_t>(1, tokens / per));
 	return std::max<int64_t>(1, rows);
@@ -1028,7 +1286,8 @@ static void piece_done(Piece *p)
 	if (p->owed_to) {
 		std::shared_ptr<Batcher> b = std::move(p->owed_to);
 		std::lock_guard<std::recursive_mutex> bl(b->mu);
-		if (--b->owed == 0) for (sk_job *q : b->q) chan_signal(q);
+		b->paid(p);
+		if (!b->q.empty()) chan_signal(b->q.front());
 	}
 	if (p->sub) { sk_job_release(p->sub); p->sub = nullptr; }
 	for (DLManagedTensorVersioned *v : p->views) v->deleter(v);
@@ -1165,7 +1424,18 @@ static void pipe_pump(sk_job *j)
 				sk_graph *g0 = j->pipe->st[0].g;
 				std::shared_ptr<Batcher> b0;
 				{ std::lock_guard<std::recursive_mutex> gl(g0->mu); b0 = g0->batcher; }
-				if (b0) { std::lock_guard<std::recursive_mutex> bl(b0->mu); j->bat = b0; j->owes = true; b0->owed++; }
+				if (b0) {   /* (round 103) expected back when it has been through the later stages (their measured passes) and its caller's turnaround */
+					double rest = 0;
+					for (size_t s = 1; s < S; s++) {
+						sk_graph *gs = j->pipe->st[s].g;
+						std::shared_ptr<Batcher> bs;
+						{ std::lock_guard<std::recursive_mutex> gl(gs->mu); bs = gs->batcher; }
+						if (bs) { std::lock_guard<std::recursive_mutex> bl(bs->mu); rest += bs->est(j->tokens); }
+					}
+					std::lock_guard<std::recursive_mutex> bl(b0->mu);
+					j->bat = b0; j->owes = true;
+					b0->owe(j, now_ns() + (int64_t)(rest + b0->turn_ns), j->rows, j->tokens);
+				}
 			}
 			for (auto it = p->vals.begin(); it != p->vals.end();) {   /* hand-overs that no later stage reads */
 				auto lr = it->first[0] == '#' ? j->pipe->last_reader.find(it->first) : j->pipe->last_reader.end();
@@ -1256,6 +1526,7 @@ static sk_status run_start(sk_job *j)
 	int64_t min_ns = j->min_ns;
 	sk_status st;
 	if (hold) { std::lock_guard<std::recursive_mutex> bl(hold->mu); hold->passes++; hold->rows_run += (uint64_t)j->lease_rows; }
+	if (hold || j->bat) { j->t_start = now_ns(); if (!j->pass_rows) { j->pass_rows = j->lease_rows; j->pass_tokens = j->lease_tokens; } }
 	{
 		const sk_backend &b = j->rp.c->be->b;
 		bool go_async = b.run_async && j->rp.c->prog->p.noutputs && j->rp.b->nruns.load() > 0 && (uint64_t)j->rp.b->avg_ns.load() >= (uint64_t)min_ns && min_ns != INT64_MAX;
@@ -1266,7 +1537,7 @@ static sk_status run_start(sk_job *j)
 			j->async = true;
 			clear_error();
 			for (size_t k = 0; k < j->outs.size(); k++) j->outs[k] = j->dst[k];   /* the slots the backend fills (or the destinations it writes) */
-			if (hold && !j->owes) { std::lock_guard<std::recursive_mutex> bl(hold->mu); hold->busy = true; j->bat = hold; j->owes = true; hold->owed++; }
+			if (hold && !j->owes) { std::lock_guard<std::recursive_mutex> bl(hold->mu); hold->busy = true; hold->busy_since = j->t_start; j->bat = hold; j->owes = true; hold->owe(j, j->t_start + (int64_t)(hold->est(j->pass_tokens) + hold->turn_ns), j->pass_rows, j->pass_tokens); if (j->call) hold->owe_at[j].onward = true; }
 			if (j->rp.c->front) {   /* round 67: the rows looked up now; held by the job until the run completes */
 				if ((st = lookup_front_prepare(j->rp.c->front, j->rp.params.data(), j->rp.ins.data(), j->rp.b->scalars.data(), j->rp.fr)) == SK_OK)
 					st = b.run_async(b.state, j->rp.c->plan, j->rp.fr->params.data(), j->rp.fr->ins.data(), j->rp.fr->scalars.data(), j->outs.data(), &j->done_c);
@@ -1278,7 +1549,7 @@ static sk_status run_start(sk_job *j)
 			if (j->bat) {   /* it did not start: the device is free */
 				std::lock_guard<std::recursive_mutex> bl(j->bat->mu);
 				j->bat->busy = false;
-				if (j->owes) { j->owes = false; j->bat->owed--; }
+				if (j->owes) { j->owes = false; j->bat->paid(j); }
 				for (sk_job *q : j->bat->q) chan_signal(q);
 				if (!j->members.empty()) j->bat = nullptr;   /* (a coalesced run: launch() fails its calls) */
 			}
@@ -1297,6 +1568,7 @@ static sk_status run_start(sk_job *j)
 		/* synchronously: the job is done when sk_run returns */
 		bool wrote = false;
 		st = run_sync(j->rp, j->into.empty() ? nullptr : j->dst.data(), j->outs.data(), &wrote);
+		if (Batcher *bb = hold ? hold.get() : j->bat.get()) { std::lock_guard<std::recursive_mutex> bl(bb->mu); bb->record(j->pass_rows, j->pass_tokens, j->t_start, now_ns()); }
 		if (j->lease.p) lease_end(j->lease, g);
 		j->finished = true;
 		j->done = 1;
@@ -1319,7 +1591,7 @@ static void lease_settled(sk_job *j)
 	if (j->bat) {
 		std::lock_guard<std::recursive_mutex> bl(j->bat->mu);
 		j->bat->busy = false;
-		if (j->owes && j->members.empty()) { j->owes = false; j->bat->owed--; }   /* (a piece's run: it owes nothing now) */
+		if (j->owes && j->members.empty()) { j->owes = false; j->bat->paid(j); }   /* (a piece's run: it owes nothing now) */
 		for (sk_job *q : j->bat->q) chan_signal(q);
 		for (sk_job *m : j->members) if (m) chan_signal(m);
 	}
@@ -1417,7 +1689,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			if (!pl) return last_status();
 			if (pl->st.size() == 1 && pl->st[0].g == g) {
 				std::vector<sk_binding> bs(inputs, inputs + ninputs);
-				int64_t rows = call_rows(g, bs), cap = mr;
+				int64_t rows = call_rows(g, bs), cap = mr ? mr : auto_rows(g);
 				if (rows > 0 && mt > 0) cap = std::min(cap, std::max<int64_t>(1, mt / std::max<int64_t>(1, call_tokens(g, bs, rows) / rows)));
 				direct = rows > 0 && rows <= std::max<int64_t>(1, cap);
 				direct_dev = pl->st[0].device.empty() ? nullptr : pl->st[0].device.c_str();
@@ -1430,6 +1702,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 	if (tl_bat) {   /* a coalesced run (launch()): it holds the device, its calls take their results from it */
 		j->bat = *tl_bat;
 		j->members = *tl_members;
+		j->pass_rows = tl_pass_rows; j->pass_tokens = tl_pass_tokens;
 		j->live = j->members.size();
 		tl_bat = nullptr; tl_members = nullptr;
 	}
@@ -1491,9 +1764,10 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 				}
 				j->rp.c->pass_rows.store(pr);
 			}
-			if (pr > 0 && pr < max_rows) max_rows = pr;
 			std::lock_guard<std::recursive_mutex> bl(hold->mu);
-			hold->max_rows = max_rows;
+			hold->policy_rows = max_rows;   /* (round 103: 0, 'auto': measured) */
+			hold->pass_rows_cap = pr;
+			hold->max_rows = max_rows = hold->cap();
 			hold->max_tokens = max_tokens;
 			std::vector<sk_binding> bs(inputs, inputs + ninputs);
 			int64_t rows = call_rows(g, bs);
@@ -1531,12 +1805,8 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 					hold->q.push_back(j);
 					if (gather) { j->gathering = true; hold->gathering++; }
 					*out = j;
-					if (!hold->busy && hold->owed > 0) {   /* (owed calls hold the device back: a full pass goes all the same) */
-						int64_t n = 0;
-						for (sk_job *q : hold->q) n += q->rows;
-						if (n >= hold->max_rows) launch(g, hold);   /* (round 88: from the call that fills it, here; before, its first caller's poll started it, a turn of
-						                                            * the caller's event loop later) */
-					}
+					if (!hold->busy && hold->gathering == 0 && !tl_queue && !gather) launch(g, hold);   /* (round 103: the gather rule decides here, from the call that
+					                                                                                  * came; round 88 did it for a call that filled a pass) */
 					return SK_OK;
 				}
 			}
@@ -1544,7 +1814,11 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 	}
 	j->lease_hold = hold;
 	j->min_ns = min_ns;
-	if (hold) j->lease_rows = std::max<int64_t>(0, call_rows(g, std::vector<sk_binding>(inputs, inputs + ninputs)));
+	if (hold) {
+		std::vector<sk_binding> bs(inputs, inputs + ninputs);
+		j->lease_rows = std::max<int64_t>(0, call_rows(g, bs));
+		j->lease_tokens = j->lease_rows ? call_tokens(g, bs, j->lease_rows) : 0;
+	}
 	{
 		bool wait = false;
 		if ((st = lease_begin(g, j->rp, j->lease, j, &j->lease_tok, &wait)) != SK_OK) { job_free(j); return st; }
@@ -1553,7 +1827,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			j->lease_wait = true;
 			j->async = true;
 			register_job(g->ctx, j);
-			if (hold) { std::lock_guard<std::recursive_mutex> bl(hold->mu); hold->busy = true; j->bat = hold; j->owes = true; hold->owed++; }
+			if (hold) { std::lock_guard<std::recursive_mutex> bl(hold->mu); hold->busy = true; j->bat = hold; j->owes = true; hold->owe(j, now_ns() + (int64_t)(hold->est(j->lease_tokens) + hold->turn_ns), j->lease_rows, j->lease_tokens); if (j->call) hold->owe_at[j].onward = true; }
 			*out = j;
 			return SK_OK;
 		}

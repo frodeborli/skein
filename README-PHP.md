@@ -198,7 +198,7 @@ to the reference backend.
   the graph and checks that its rows never mix (a reduction, a reshape or a slice across the batch, an operation not known to keep rows apart are refused).
   `$project->stats($g)['batching']` says whether it is enabled, and if not, why.
 - Concurrent `compute()` calls of fibers on such a graph are coalesced. The first starts at once; calls that arrive while it runs wait and then run as
-  one batch (up to `max_batch` rows, default 8), first come first served; each call gets its own rows back (or has them written into its destinations).
+  one batch (up to `max_batch` rows: by default measured, below), first come first served; each call gets its own rows back (or has them written into its destinations).
 - Settings (the project's, below): `batching` (`'dynamic'` by default, or `'off'`), `maxBatch`, `maxBatchTokens`. `maxBatchTokens` caps the tokens of a coalesced run: a call's tokens are its rows times the sizes of
   its batched inputs' other symbolic dimensions (a sequence's T); 0 is no cap, the default outside a Generator. A row's numerics depend on the rows it ran with (a GEMM over 4 rows may sum in another order than over 1): batched results equal the
   solo run within the operations' contracts. A deterministic recipe coalesces too: the composition of a batch is one of its inputs, and the same batch
@@ -268,8 +268,18 @@ device, with its own coalescing queue and its own limits. A graph on one device 
   A call that fits a stage's limits whole is held there until all its rows have arrived and runs as one pass (16 rows after a stage of 2, into a stage
   of 32: one pass of 16); held rows are not in the stage's queue, so the stage runs other calls meanwhile. A stage's queue merges the rows of any calls,
   first come first served; the results come together only at the exit, in each caller's order.
-- Per-stage limits: `$p->add($g, stages: [index or device => ['max_batch' => n, 'max_batch_tokens' => t]])`; a plain `maxBatch` applies to every
-  stage. Results equal the unpipelined run whatever the limits (`$p->stats($g)['pipeline']['stages']`: per stage its backend, device, passes and rows).
+- Per-stage limits are measured (round 103, no settings needed): `max_batch` is `'auto'` by default, and each queue (each stage, or the graph on
+  one device) measures the time of its passes by their tokens and takes its rows a pass from that: 8 at first, doubled after a full pass that
+  left calls waiting, until a pass of twice the rows measured less than 5% cheaper a token; `max_batch_tokens` bounds the tokens (a Generator
+  with slots sets it per stage from the memory its device has left), and so does the backend's own `pass_rows`. A deterministic recipe keeps a
+  fixed 8 (the batch composition is one of its inputs). Overrides, documented and never needed: `$p->add($g, stages: [index or device =>
+  ['max_batch' => n, 'max_batch_tokens' => t]])`; a plain `maxBatch` (a number, or `'auto'`) applies to every stage. Results equal the
+  unpipelined run whatever the limits.
+- `$p->stats($g)['pipeline']['stages']` (and `['batching']` for a graph on one device): per stage its backend, device, passes and rows, and how
+  it ran: `busy_share`, `gather_share` (held back by the gather rule below) and `idle_share` of the time since its first pass; `batch_rows`
+  (passes by rows), `mean_rows`, `pass_ms` (the measured time of a pass by its tokens), `rows_a_pass` and `rows_a_pass_source` (`max_batch`,
+  `pass_rows` or `measured`), `link_ms` and `link_share` (the time its runs spent copying inputs in and results out: host memory, or a remote
+  device's network, as the backend counts it). `explain($g)` says the same per stage in words.
 - A sequence has at most one step in flight (token n + 1 needs token n), so one sequence never overlaps itself across stages: the overlap comes from
   other sequences (and prompt chunks) filling the stages. A Generator over `devices` with slots holds each pool on the device of the stage that
   reads it; a sequence takes the same slot in every stage, so the slots are as many as the stage with the least room holds.
@@ -278,9 +288,18 @@ device, with its own coalescing queue and its own limits. A graph on one device 
 - What a stage never hands over: a Bool value or a Q8_1 activation (a stage that reads one of an earlier stage computes it again from its
   operands). A slot pool is read and written in one stage: no stage ends between its first read and its write (set_rows), and the write is
   planned with the layer that made its rows. A stage that would compute nothing a later stage reads (a lone weight cast) is dropped.
-- Concurrent calls coalesce in every stage: a stage waits for the calls on their way to it (a pass's rows from the stage before; calls through the
-  first stage until their callers have taken the results and come back), unless it has a full pass. A decode round is one pass per stage; stages
-  overlap when there is more than one full pass of work.
+- A pipeline is never one synchronous barrier (round 103). As soon as a stage has handed its rows to the next one, it runs whatever is queued in
+  front of it; each stage runs what has accumulated there, so a slow later stage runs bigger passes, and a decode round is not one pass per stage
+  in lockstep: sequences flow through independently (each sequence's tokens stay in order: a sequence has one step in flight).
+- **The gather rule** (each queue, when its device is free and it has rows to run): it runs them now, unless rows on their way are expected within
+  about the time of this pass and waiting for them is cheaper a token. With `t(n)` the measured time of a pass of `n` tokens, the `n` tokens
+  queued, and the rows on their way in the order they are expected (`k` tokens of them due in `d`, the last of them): it waits when `d <= t(n)`
+  and `(d + t(n + k)) / (n + k) < t(n) / n` for some such prefix, within the pass's limits, and is woken when they are due (a quarter of a pass
+  late, they are no longer counted). What is on its way: the rows of a pass running in the stage before (due when that pass ends, by its measured
+  time), what waits or is on its way there (one of its passes later), and calls whose callers have not come back yet (due after the stages they
+  are still to go through and the callers' measured turnaround). Before anything is measured it waits for what is on its way, as before round
+  103. The time it waits counts as the pass's cost (its device does nothing meanwhile), so it waits only for rows that are due soon and that a
+  pass takes nearly for free (a decode step is memory-bound: its time hardly grows with its rows).
 - Another machine's device: `SKEIN_GGML_RPC=host:port[,...]` (a ggml built with GGML_RPC, `ggml-rpc-server` on the other end) adds ggml devices
   `ggml-rpc:0`, ... that a placement or pipeline takes like local ones, e.g. `new Project('rpc://host:50052=600M, cuda:0=20G')` (`rpc://host:port`
   is the device of the server at that address).
