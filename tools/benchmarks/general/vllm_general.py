@@ -3,7 +3,7 @@
   python vllm_general.py <model dir> <prompts.json> bench <B list>   per B: B sequences of their own 128-token prompt, 128 new tokens each, after a warm-up at that B:
         decode tok/s = B * 127 / (the time of 128 tokens - the time of 1 token); then prefill tok/s of the 512- and 4,096-token prompts (one token each, the second of two runs)
   python vllm_general.py <model dir> <prompts.json> greedy [new tokens, 128]   the greedy tokens of the eight greedy prompts with the gap and the value of the two best raw logits
-Run in ~/vllm-env: VLLM_USE_FLASHINFER_SAMPLER=0 (GPU_UTIL: gpu_memory_utilization, default 0.9)"""
+Run in ~/vllm-env: VLLM_USE_FLASHINFER_SAMPLER=0 (GPU_UTIL: gpu_memory_utilization, default 0.9; MAX_SEQS: max_num_seqs, default 32, greedy 8)"""
 import json, os, sys, time
 from vllm import LLM, SamplingParams, TokensPrompt
 
@@ -11,7 +11,7 @@ def main():   # (a function under the __main__ guard: vLLM may start its engine 
     model, pf, mode = sys.argv[1:4]
     P = json.load(open(pf))
     greedy = mode == 'greedy'
-    llm = LLM(model=model, max_model_len=4352, max_num_seqs=32, gpu_memory_utilization=float(os.environ.get('GPU_UTIL', '0.9')), enable_prefix_caching=False,
+    llm = LLM(model=model, max_model_len=4352, max_num_seqs=int(os.environ.get('MAX_SEQS', 8 if greedy else 32)), gpu_memory_utilization=float(os.environ.get('GPU_UTIL', '0.9')), enable_prefix_caching=False,
               **({'logprobs_mode': 'raw_logits'} if greedy else {}), **({'language_model_only': True} if os.environ.get('TEXT_ONLY') else {}))   # (TEXT_ONLY=1: a multimodal checkpoint's text model)
     def gen(ps, n, logprobs=None):
         sp = SamplingParams(temperature=0, max_tokens=n, ignore_eos=True, logprobs=logprobs)
