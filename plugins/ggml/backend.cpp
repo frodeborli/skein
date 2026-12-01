@@ -1409,7 +1409,7 @@ struct Tr {
 		 * (vision.cu: cuBLAS with 16-bit operands and a Float32 result). From LINEAR_ROWS rows on: below, the batched decode's kernels and
 		 * ggml's own are measured and chosen (pass_rows, f16_gemm_rows, q4k_mma_rows) */
 		if (cuda && pl->vis_linear && ((f16_ok && wt->type == GGML_TYPE_F16) || (bf16_ok && wt->type == GGML_TYPE_BF16)) && wt->ne[2] == 1 && wt->ne[3] == 1 && xa->type == GGML_TYPE_F32 && xa->ne[2] == 1
-			&& xa->ne[3] == 1 && xa->ne[1] >= LINEAR_ROWS && wt->ne[0] <= INT32_MAX && wt->ne[1] <= INT32_MAX && ggml_is_contiguous(xa) && ggml_is_contiguous(wt)) {
+			&& xa->ne[3] == 1 && xa->ne[1] >= (bf16_ok && wt->type == GGML_TYPE_BF16 ? 17 : LINEAR_ROWS) && wt->ne[0] <= INT32_MAX && wt->ne[1] <= INT32_MAX && ggml_is_contiguous(xa) && ggml_is_contiguous(wt)) {
 			VisOp op;
 			op.kind = VIS_LINEAR; op.N = xa->ne[1]; op.C = xa->ne[0]; op.O = wt->ne[1]; op.wtype = wt->type == GGML_TYPE_BF16 ? VIS_W_BF16 : VIS_W_F16;
 			op.sums16 = pl->f16_sums && op.C <= F16_SUMS_K && op.wtype == VIS_W_F16;
@@ -1421,7 +1421,7 @@ struct Tr {
 		}
 #endif
 		if (cuda && (wt->type == GGML_TYPE_F16 || wt->type == GGML_TYPE_BF16) && wt->ne[2] == 1 && wt->ne[3] == 1 && xa->type == GGML_TYPE_F32
-			&& !(f16_ok && pl->f16_gemm_rows > 0 && wt->type == GGML_TYPE_F16)) pl->pass_rows = 16;   /* (round 87:
+			&& !(f16_ok && pl->f16_gemm_rows > 0 && wt->type == GGML_TYPE_F16) && !(pl->vis_linear && bf16_ok && wt->type == GGML_TYPE_BF16)) pl->pass_rows = 16;   /* (round 87:
 			* more rows go in parts of 16: a batched pass of 16 rows is as cheap per row, g_plan_info's pass_rows) */
 		if (cuda && (wt->type == GGML_TYPE_F16 || wt->type == GGML_TYPE_BF16) && wt->ne[2] == 1 && wt->ne[3] == 1 && xa->type == GGML_TYPE_F32
 			&& xa->ne[2] == 1 && xa->ne[3] == 1 && parts > 1 && parts * ts < ts + 8 && ggml_is_contiguous(xa)) {
