@@ -22,7 +22,8 @@ function qwen3_5(Weights $weights, array $config, DType $dtype = DType::Float32)
  *
  * @param DType $dtype the dtype the dense weights are held in (a checkpoint's other dtypes converted once) and of the key/value caches; the activations are
  *        Float32 whatever it is (round 83, llama.cpp's definition of an F16 model: the products read the narrow weights as they are). A GGUF model keeps
- *        its key/value caches in Float16 (llama.cpp's). A model being trained (weights: Skein\train\Parameters) computes in $dtype
+ *        its key/value caches in Float16 (llama.cpp's), and so does a BFloat16 model directory of the Llama class when a bound of its keys and values
+ *        from its weights is within Float16's range (round 101: kv_cache_dtype(); explain() says why). A model being trained (weights: Skein\train\Parameters) computes in $dtype
  * @param string $numerics a GGUF model's products: "auto" (the default: per device: llama.cpp's under prefer 'speed' where the device has integer products of quantised activations, else exact),
  *        "exact" (the activation as it is) or "llama.cpp" (quantised to Q8_1 as llama.cpp's integer products do: CausalLM::__construct). Safetensors
  *        models: "exact", "mixed" or "auto": their 4-bit (compressed-tensors) products take a Q8_1 activation under 'mixed', which ggml-cuda and
@@ -56,11 +57,30 @@ function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'au
     $type = $config['model_type'] ?? '';
     $m = match (true) {
         in_array($type, ['qwen3_5', 'qwen3_5_text'], true) => new Qwen3_5($weights, $config, $compute, $weights->has('model.language_model.embed_tokens.weight') ? 'model.language_model.' : 'model.', ...['cacheDtype' => $dtype] + $rt),
-        in_array($type, ['llama', 'mistral', 'qwen2', 'qwen3', 'smollm3'], true) => new Llama($weights, $config, $compute, ...['cacheDtype' => $dtype] + $rt),
+        in_array($type, ['llama', 'mistral', 'qwen2', 'qwen3', 'smollm3'], true) => new Llama($weights, $config, $compute, ...['cacheDtype' => kv_cache_dtype($dtype, $weights, $config, $note)] + $rt),
         default => throw new \RuntimeException("No model builder for the model_type '$type'"),
     };
     $m->source = $dir;
+    if (isset($note)) $m->cacheNote = $note;
     return $m;
+}
+
+/**
+ * (round 101) the key/value caches' dtype of a model directory loaded in $dtype: BFloat16 checkpoints keep Float16 caches (llama.cpp's; the
+ * decode attention reads Float16 pools on the tensor cores) when Llama::kvBound() shows every key and value within Float16's range, with a
+ * note explain() shows; else, and for other dtypes, $dtype. A model being trained keeps $dtype.
+ */
+function kv_cache_dtype(DType $dtype, Weights $weights, array $config, ?string &$note = null): DType
+{
+    if ($dtype !== DType::BFloat16 || $weights instanceof \Skein\train\Parameters) return $dtype;
+    $b = Llama::kvBound($weights, $config);
+    if ($b === null) { $note = 'caches in BFloat16, the checkpoint\'s dtype (no bound of its keys and values is known for this layout)'; return $dtype; }
+    if (is_finite($b) && $b < 65504.0) {
+        $note = sprintf('caches in Float16, not the checkpoint\'s BFloat16: its keys and values are at most %.4g in magnitude (a bound from its weights), within Float16\'s range', $b);
+        return DType::Float16;
+    }
+    $note = sprintf('caches in BFloat16, the checkpoint\'s dtype: a bound of its keys and values from its weights is %.4g, past Float16\'s range', $b);
+    return $dtype;
 }
 
 /**

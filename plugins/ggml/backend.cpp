@@ -1389,8 +1389,13 @@ struct Tr {
 	 * written and read again) at every run; each part of 16 rows, its own kernels' limit (mmf.cu), reads the weight as it is: while the parts
 	 * read fewer bytes than the conversion moves (parts * size < size + 8). The parts' numerics are those of 16 rows and fewer. Round 84: a
 	 * batched decode step of Qwen3.5-0.8B at 32 sequences spent 7 of its 27 ms converting */
-	ggml_tensor *mul_mat_f32(ggml_tensor *wt, ggml_tensor *xa, bool *in_parts = nullptr, bool f16_ok = false)
+	ggml_tensor *mul_mat_f32(ggml_tensor *wt, ggml_tensor *xa, bool *in_parts = nullptr, int prec = SK_PRECISION_HIGHEST)
 	{
+		const bool f16_ok = prec <= SK_PRECISION_HIGH;
+		/* (round 101) a BFloat16 weight's activation staged in BFloat16 (Float32 sums) is within 'medium' (the activation's rounding, 2^-9): the
+		 * default under prefer speed. ggml-cuda gave such a product at Float32 precision to cuBLAS, which converted the whole weight to Float32 at
+		 * every run and multiplied without tensor cores: 92% of a 4,096-token prefill of a BF16 8B model (general-3090.md) */
+		const bool bf16_ok = prec <= SK_PRECISION_MEDIUM;
 		const int64_t parts = (xa->ne[1] + 15) / 16, ts = (int64_t)ggml_type_size(wt->type);
 #ifdef SKEIN_GGML_CUDA_KERNELS
 		if (cuda && f16_ok && pl->f16_gemm_rows > 0 && wt->type == GGML_TYPE_F16 && wt->ne[2] == 1 && wt->ne[3] == 1 && xa->type == GGML_TYPE_F32
@@ -1403,11 +1408,11 @@ struct Tr {
 		/* a Float16 weight times many rows (a transformer's products over an image's tokens, a prompt's): the plugin's staged product
 		 * (vision.cu: cuBLAS with 16-bit operands and a Float32 result). From LINEAR_ROWS rows on: below, the batched decode's kernels and
 		 * ggml's own are measured and chosen (pass_rows, f16_gemm_rows, q4k_mma_rows) */
-		if (cuda && f16_ok && pl->vis_linear && wt->type == GGML_TYPE_F16 && wt->ne[2] == 1 && wt->ne[3] == 1 && xa->type == GGML_TYPE_F32 && xa->ne[2] == 1
+		if (cuda && pl->vis_linear && ((f16_ok && wt->type == GGML_TYPE_F16) || (bf16_ok && wt->type == GGML_TYPE_BF16)) && wt->ne[2] == 1 && wt->ne[3] == 1 && xa->type == GGML_TYPE_F32 && xa->ne[2] == 1
 			&& xa->ne[3] == 1 && xa->ne[1] >= LINEAR_ROWS && wt->ne[0] <= INT32_MAX && wt->ne[1] <= INT32_MAX && ggml_is_contiguous(xa) && ggml_is_contiguous(wt)) {
 			VisOp op;
-			op.kind = VIS_LINEAR; op.N = xa->ne[1]; op.C = xa->ne[0]; op.O = wt->ne[1]; op.wtype = VIS_W_F16;
-			op.sums16 = pl->f16_sums && op.C <= F16_SUMS_K;
+			op.kind = VIS_LINEAR; op.N = xa->ne[1]; op.C = xa->ne[0]; op.O = wt->ne[1]; op.wtype = wt->type == GGML_TYPE_BF16 ? VIS_W_BF16 : VIS_W_F16;
+			op.sums16 = pl->f16_sums && op.C <= F16_SUMS_K && op.wtype == VIS_W_F16;
 			pl->vis_ops.push_back(op);
 			pl->own_ops = true;
 			if (in_parts) *in_parts = true;
@@ -3151,7 +3156,7 @@ bool Tr::step(uint32_t i)
 				/* (exact where the separate products would be: Float32 weights, several rows, a precision above the device's batched products') */
 				const bool ex = J.type == GGML_TYPE_F32 && xa->ne[1] > 1 && J.prec > prod_prec && (prod_prec == SK_PRECISION_HIGH || (chunk_rows && J.prec >= SK_PRECISION_HIGH));
 				if (ex) J.r = mul_mat_exact(W, xa);
-				else J.r = mul_mat_f32(bindable(W), bindable(xa), nullptr, J.prec <= SK_PRECISION_HIGH);
+				else J.r = mul_mat_f32(bindable(W), bindable(xa), nullptr, J.prec);
 			}
 			size_t m = 0;
 			while (J.steps[m] != i) m++;
@@ -3402,7 +3407,7 @@ bool Tr::step(uint32_t i)
 			ggml_mul_mat_set_prec(r, GGML_PREC_F32);
 		}
 		bool in_parts = false;
-		if (r->op == GGML_OP_MUL_MAT && r->src[0] == wt && r->src[1] == xa) r = mul_mat_f32(wt, xa, &in_parts, sk_step_precision(p, &s) <= SK_PRECISION_HIGH);   /* (the product as it is, in parts where that is cheaper) */
+		if (r->op == GGML_OP_MUL_MAT && r->src[0] == wt && r->src[1] == xa) r = mul_mat_f32(wt, xa, &in_parts, sk_step_precision(p, &s));   /* (the product as it is, in parts where that is cheaper) */
 		if (!in_parts && cuda && (wt->type == GGML_TYPE_F16 || wt->type == GGML_TYPE_BF16) && wt->ne[2] == 1 && wt->ne[3] == 1 && ggml_nrows(xa) > 16
 			&& (size_t)ggml_nelements(wt) * 4 > split_bytes) {
 			/* more rows than ggml-cuda's own Float16 kernels take: cuBLAS, which copies the weight to Float32 first (a 248k-row head: 5 GB next to the

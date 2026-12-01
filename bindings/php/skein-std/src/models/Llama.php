@@ -34,6 +34,37 @@ class Llama extends CausalLM
         return $this->layers() > 1 && $this->denseLayers();
     }
 
+    /**
+     * (round 101) a bound on the magnitude of every key and value this model's attention writes to its caches, from its weights (null: a layout
+     * this does not know). After a layer's RMSNorm the activation is g * u with |u| = sqrt(hidden) (u: the normalised row), so a key or value
+     * element is at most max|g| * |its projection row| * sqrt(hidden) (Cauchy-Schwarz) plus its bias; a key normed per head (Qwen3's k_norm) at
+     * most max|k_norm| * sqrt(head_dim); the rotary embedding turns pairs of key elements, so a key element at most sqrt(2) of its pair's bound.
+     * load() keeps a BFloat16 checkpoint's caches in Float16 when this is within Float16's range (the decode attention's Float16 pools)
+     */
+    public static function kvBound(\Skein\safetensors\Weights $w, array $c, string $prefix = 'model.'): ?float
+    {
+        $L = (int)($c['num_hidden_layers'] ?? 0);
+        $hidden = (int)($c['hidden_size'] ?? 0);
+        if ($L <= 0 || $hidden <= 0) return null;
+        $hd = (int)($c['head_dim'] ?? intdiv($hidden, (int)($c['num_attention_heads'] ?? 1)));
+        $out = [];
+        for ($l = 0; $l < $L; $l++) {
+            $p = "{$prefix}layers.$l.";
+            foreach (['input_layernorm.weight', 'self_attn.k_proj.weight', 'self_attn.v_proj.weight'] as $n) if (!$w->has($p . $n)) return null;
+            $f = fn(string $n) => new Cast($w->converted($p . $n, DType::Float32), DType::Float32);
+            $g = new \Skein\Max(new \Skein\Abs($f('input_layernorm.weight')), [0]);
+            $row = fn(string $n) => new \Skein\Max(new \Skein\Sqrt(new \Skein\Sum($f($n) * $f($n), [1])), [0]);
+            $bias = fn(string $n) => $w->has($p . $n) ? new \Skein\Max(new \Skein\Abs($f($n)), [0]) : 0.0;
+            $k = $w->has($p . 'self_attn.k_norm.weight') ? new \Skein\Max(new \Skein\Abs($f('self_attn.k_norm.weight')), [0]) * sqrt($hd)
+                : $g * $row('self_attn.k_proj.weight') * sqrt($hidden) + $bias('self_attn.k_proj.bias');
+            $out["k$l"] = $k * M_SQRT2;
+            $out["v$l"] = $g * $row('self_attn.v_proj.weight') * sqrt($hidden) + $bias('self_attn.v_proj.bias');
+        }
+        $cpu = array_values(array_filter(\Skein\backends()['ggml'] ?? [], fn($d) => str_starts_with($d, 'ggml-cpu')))[0] ?? null;   // (the host's threads: the weights are in host memory)
+        $r = ($cpu ? new \Skein\Project(backend: 'ggml', options: ['device' => $cpu], prefer: 'accuracy') : new \Skein\Project(backend: 'reference'))->compute(new Graph($out), []);
+        return max(array_map(fn($t) => (float)$t->value, $r));
+    }
+
     private function layers(): int
     {
         return (int)$this->config['num_hidden_layers'];

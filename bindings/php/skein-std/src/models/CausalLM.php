@@ -22,6 +22,8 @@ abstract class CausalLM
 
     /** the dtype of the key/value caches: the compute dtype unless the model's definition has another (GGUF files: Float16, as llama.cpp keeps them) */
     public readonly DType $cacheDtype;
+    /** (round 101) why the caches have their dtype, when load() chose it (explain() shows it: the graphs' metadata 'note') */
+    public ?string $cacheNote = null;
 
     /**
      * The dtype the dense weights are held in (round 83): $dtype is the compute dtype, the activations between operations; a product reads its
@@ -194,7 +196,7 @@ abstract class CausalLM
     protected function describe(Graph $g): Graph
     {
         $name = $this->settings->values['name'] ?? (string)($this->config['model_type'] ?? static::class);
-        return $g->withMetadata(['model_type' => (string)($this->config['model_type'] ?? static::class), 'model' => $name, 'dtype' => $this->dtype->name, 'weights' => $this->weightDtype->name, 'numerics' => $this->numerics]);
+        return $g->withMetadata(['model_type' => (string)($this->config['model_type'] ?? static::class), 'model' => $name, 'dtype' => $this->dtype->name, 'weights' => $this->weightDtype->name, 'numerics' => $this->numerics] + ($this->cacheNote !== null ? ['note' => $this->cacheNote] : []));
     }
 
     /**

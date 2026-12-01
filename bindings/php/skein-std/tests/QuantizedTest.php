@@ -148,3 +148,34 @@ t('round 100: an AutoAWQ checkpoint held in Float16 runs on every ggml device, u
     }
     array_map('unlink', glob("$dir/*")); rmdir($dir);
 });
+
+t('round 101: a BFloat16 checkpoint keeps its key/value caches in Float16 when a bound of its keys and values from its weights (Llama::kvBound) is within Float16\'s range, and says so in explain(); past it, and for other dtypes, the caches keep the load dtype; Float16 caches give the Float32 caches\' tokens', function () {
+    $src = __DIR__ . '/data/llama-tiny';
+    $m = load($src, DType::BFloat16);
+    check($m->cacheDtype === DType::Float16, 'BFloat16 llama-tiny: caches in ' . $m->cacheDtype->name);
+    check(str_contains((string)$m->cacheNote, 'caches in Float16'), 'the note: ' . var_export($m->cacheNote, true));
+    $b = Skein\models\Llama::kvBound(new Weights($src), Skein\models\internal\config($src));
+    check($b !== null && $b > 0 && $b < 65504, "the bound $b");
+    check(load($src, DType::Float32)->cacheDtype === DType::Float32 && load($src, DType::Float32)->cacheNote === null, 'Float32: Float32 caches, no note');
+    // the bound past Float16's range: input_layernorm scaled up (the model's keys and values could be that large)
+    $w = new Weights($src);
+    $out = [];
+    foreach ($w->names() as $n) $out[$n] = str_ends_with($n, 'input_layernorm.weight') ? (new Skein\Cast(new Skein\Cast($w->get($n), DType::Float32) * 1e6, $w->get($n)->dtype))->compute() : $w->get($n);
+    $dir = sys_get_temp_dir() . '/kvbig' . getmypid();
+    @mkdir($dir);
+    save($out, "$dir/model.safetensors");
+    copy("$src/config.json", "$dir/config.json");
+    foreach (glob("$src/tokenizer*") as $f) copy($f, "$dir/" . basename($f));
+    $big = load($dir, DType::BFloat16);
+    check($big->cacheDtype === DType::BFloat16 && str_contains((string)$big->cacheNote, 'past Float16'), 'scaled: ' . $big->cacheDtype->name . ' ' . $big->cacheNote);
+    array_map('unlink', glob("$dir/*")); rmdir($dir);
+    if (!isset(Skein\backends()['ggml'])) return;
+    $dev = Skein\backends()['ggml'][0];
+    $p = new Skein\Project();
+    $g = new Skein\models\Generator(load($src, DType::BFloat16, project: $p), 64, ['backend' => 'ggml', 'device' => $dev]);
+    $toks = iterator_to_array($g->generate([5, 17, 3, 42], 12), false);
+    check(str_contains($p->explain(), 'caches in Float16, not the checkpoint\'s BFloat16'), "explain() does not say why the caches are Float16:\n" . $p->explain());
+    $f32 = new Skein\models\Llama(new Weights($src), Skein\models\internal\config($src), DType::Float32, cacheDtype: DType::Float32, numerics: 'auto', weightDtype: DType::BFloat16);
+    $g32 = new Skein\models\Generator($f32, 64, ['backend' => 'ggml', 'device' => $dev]);
+    check(iterator_to_array($g32->generate([5, 17, 3, 42], 12), false) === $toks, 'Float16 caches: other tokens than Float32 caches');
+});

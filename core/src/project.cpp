@@ -2333,6 +2333,12 @@ SK_API sk_status sk_project_explain(sk_project *p, const sk_graph *recipe, char 
 				s += (parts.empty() ? std::string("nothing kept") : parts) + "; its next run brings them back)";
 			}
 			s += ", state " + gb(st) + (st_off ? " (" + (st_off >= st ? std::string("all of it") : gb(st_off)) + " moved to host memory; its next run brings it back)" : std::string()) + ", working memory " + gb(wk) + "\n";
+			{   /* (round 101) what the model's graphs say about a choice made for them (their metadata 'note': a BFloat16 checkpoint's caches in Float16 ...) */
+				std::set<std::string> notes;
+				for (auto &e : p->holders) if (e.second.name == kv.first.first && e.second.rank == kv.first.second)
+					for (const std::string &m : e.first->metadata) if (!m.compare(0, 5, "note=")) notes.insert(m.substr(5));
+				for (const std::string &n : notes) s += "    " + n + "\n";
+			}
 			{   /* round 67: its tables only looked up in, kept in host memory, with their reading rate as measured */
 				std::set<const Compiled *> cs;
 				for (auto &e : p->holders) {
