@@ -465,11 +465,17 @@ final class Generator
             // a pipeline (placement over several devices): each stage holds the pools of its own layers on its device; a sequence takes a slot in every
             // stage, so the slots are as many as the stage with the least room has (the per-stage count's minimum). The stages are planned for one row of
             // one token (libskein plans a pipeline so), and so are they here: the plan says where each pool lives
-            $plan = (new \Skein\Project(backend: $backend, options: $opts))->placement($this->model->decoder($this->cacheLen, $this->embedInGraph, $this->sampleK, 1), $this->slotPlanInputs(1));
+            // (round 103) planned as the step graph will be: the project's device budgets, the model's numerics and graph settings (without them a GGUF
+            // model's quantised weights were counted dequantised to Float32, 100 GB for a 27B Q4_K_M: a remote device with room for that took every
+            // layer, and the local GPU's stage was planned with no room for activations)
+            $tmp = new \Skein\Project($this->project->settings()['devices']['value'] ?? [], backend: $backend, options: $opts);
+            $one = $this->model->decoder($this->cacheLen, $this->embedInGraph, $this->sampleK, 1);
+            $tmp->add($one, ...['numerics' => $this->model->numerics] + $this->model->graphSettings());
+            $plan = $tmp->placement($one, $this->slotPlanInputs(1));
             $avail = [];
             foreach ($plan['stages'] as $st) {
                 if (!empty($st['host_in_place'])) continue;   // (a gather on the host: part of the pipeline stage after it)
-                $room = (int)($st['available'] * 0.9) - (int)$st['weights'];
+                $room = (int)($st['available'] * 0.9) - (int)$st['weights'] - (int)$st['activations'];   // (round 103: its activations are planned there too)
                 $avail[] = [$room, max(1, (int)$st['state'])];
             }
             if ($setting === 'auto') {

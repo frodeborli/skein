@@ -5933,7 +5933,8 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	 * its own destination). The pairs of this run's binding; when they change (once, for a Generator), the result's node is put after every read of
 	 * that input (writes_after_reads()) and the graph's memory laid out again. Only the pairs the binding makes: a pair of every result and input
 	 * of the same size (another layer's state) reordered the whole graph and lost ggml-cuda's fusions */
-	if (pl->in_viewed.size() != pl->ins.size()) {   /* (once: a result that is a view of the old state is copied out after the run, when the state holds the new value) */
+	if (pl->in_viewed.size() != pl->ins.size() || pl->out_twice.size() != pl->outs.size()) {   /* (once: a result that is a view of the old state is copied out after the
+		 * run, when the state holds the new value. round 103: also for a plan without inputs, whose out_twice was never made: a destination on the device read past it) */
 		pl->in_viewed.assign(pl->ins.size(), 0);
 		for (size_t q = 0; q < pl->ins.size(); q++) for (const OutSpec &o2 : pl->outs) pl->in_viewed[q] |= pl->ins[q].leaf && (o2.t == pl->ins[q].leaf || o2.t->view_src == pl->ins[q].leaf);
 		pl->out_twice.assign(pl->outs.size(), 0);

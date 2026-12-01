@@ -273,7 +273,7 @@ device, with its own coalescing queue and its own limits. A graph on one device 
   left calls waiting, until a pass of twice the rows measured less than 5% cheaper a token; `max_batch_tokens` bounds the tokens (a Generator
   with slots sets it per stage from the memory its device has left), and so does the backend's own `pass_rows`. A deterministic recipe keeps a
   fixed 8 (the batch composition is one of its inputs). Overrides, documented and never needed: `$p->add($g, stages: [index or device =>
-  ['max_batch' => n, 'max_batch_tokens' => t]])`; a plain `maxBatch` (a number, or `'auto'`) applies to every stage. Results equal the
+  ['max_batch' => n, 'max_batch_tokens' => t]])`; a plain `maxBatch` (rows; 0 or unset: measured) applies to every stage. Results equal the
   unpipelined run whatever the limits.
 - `$p->stats($g)['pipeline']['stages']` (and `['batching']` for a graph on one device): per stage its backend, device, passes and rows, and how
   it ran: `busy_share`, `gather_share` (held back by the gather rule below) and `idle_share` of the time since its first pass; `batch_rows`

@@ -109,3 +109,17 @@ t('activation checkpointing saves memory on ggml (round 43): a 12-layer llama at
     check(abs($off['loss'] - $on['loss']) < 1e-4, "losses $off[loss] and $on[loss]");
     foreach (['measured', 'estimated'] as $k) check($on[$k] < $off[$k] * 2 / 3, sprintf('%s: %.1f MB with checkpointing, %.1f MB without', $k, $on[$k] / 2**20, $off[$k] / 2**20));
 });
+
+t('placement memory (round 103): a Generator with slots over a project\'s devices plans its pools as its step graph will run, within the project\'s budgets, the activations included (they were planned in a project of their own: no budgets, a GGUF model\'s weights counted dequantised to Float32; a 40 MB budget gave 64 slots and the step graph did not fit)', function () {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: it needs the ggml plugin's CPU device)\n"; return; }
+    $dir = __DIR__ . '/data/llama-tiny';
+    $f = sys_get_temp_dir() . '/skein-r103-tiny-q8-' . getmypid() . '.gguf';
+    Skein\gguf\export(new Skein\safetensors\Weights($dir), $dir, $f, 'q8_0');
+    try {
+        $proj = new Skein\Project('ggml:ggml-cpu:0=40000000');
+        $g = new Skein\models\Generator(load($f, DType::Float32, project: $proj, slots: 'auto'), 64, ['backend' => 'auto', 'devices' => ['ggml:ggml-cpu:0']]);
+        $out = [];
+        foreach ($g->generate([1, 2, 3], 4) as $t) $out[] = $t;
+        check($g->slots >= 1 && $g->slots < 64 && count($out) === 4, "slots {$g->slots}, tokens " . json_encode($out));
+    } finally { @unlink($f); }
+});

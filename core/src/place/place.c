@@ -1964,6 +1964,20 @@ void pl_place_explain(const pl_place_in *in, const pl_plan_out *o, smart_str *s)
 		for (uint32_t k = 1; k < nd; k++) if (cnt[k] > cnt[best]) best = k;
 		fmt_time(t1, sizeof t1, o->time_s);
 		if (nd) smart_str_append_printf(s, "The work runs %s%s; estimated %s per run.\n", nd == 1 ? "on " : "mostly on ", dv[best]->name, t1);
+		/* (round 103) a candidate device (not host memory) that runs nothing: said, with what a stage there would cost (its measured link) */
+		for (uint32_t c = 0; c < in->ndev; c++) {
+			pl_target *t = in->devs[c];
+			uint32_t k;
+			for (k = 0; k < nd && dv[k] != t; k++) {}
+			if (k < nd || t->host || t->unified || t->simulated) continue;
+			pl_prof pf;
+			pl_profile_for(t, in->profile, &pf, NULL, NULL);
+			char l1[32];
+			fmt_time(l1, sizeof l1, pf.hop_lat);
+			if (pf.link > 0) smart_str_append_printf(s, "%s is a candidate and runs nothing: the devices used hold the work, and a stage there would add at least two transfers a run over its link (%.3g GB/s, %s each, measured) and a run of its own; with the estimate %s per run without it, that did not pay.\n",
+				t->name, pf.link / 1e9, l1, t1);
+			else smart_str_append_printf(s, "%s is a candidate and runs nothing: the devices used hold the work, and a stage there did not pay (the estimate is %s per run without it).\n", t->name, t1);
+		}
 	}
 	{   /* tables looked up in place in host memory: the ones only looked up in by the rule (round 67), others because no GPU holds every weight */
 		bool *lk = ecalloc(p->nsteps + 1, 1);
