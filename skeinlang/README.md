@@ -328,6 +328,11 @@ config with a per-model file, one error format with the operand
 underlined, `foreach (…) => e`, the yield's shape from building the body, no
 truth value for a tensor, build-time structural recursion, and the standard library in SkeinLang wherever it can be.
 
+Round 102 (Frode, 2026-12-01): braceless bodies. An expression never owns a `;`, a statement always ends with one, a block ends with
+`}`. A statement `if`, `else` or `foreach` takes a block or exactly one statement (a yield, an assignment, an expression, an if or
+foreach statement) and owns no terminator; a dangling `else` binds to the nearest `if`; used as a value, they take braces (a foreach
+also `=> value`), and the parse errors write the fixes out (LANGUAGE.md, conformance `p03` .. `p09`, `ks10`).
+
 Open questions, with the conservative choice made:
 
 1. (Ranges among other indices, and the range desugaring under shadowing: gone with ranges.)

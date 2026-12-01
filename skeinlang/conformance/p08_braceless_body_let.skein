@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a braceless body is one statement, not a let (round 102)
+//! error parse 6:21 the body of `foreach (x as y)` is one statement (a yield, an assignment, an expression, an if or a foreach) or a block
+skein 1;
+let x = [1.0, 2.0];
+foreach (x as y) let w = y;
+0

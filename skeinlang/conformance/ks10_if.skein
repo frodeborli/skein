@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // kitchen_sink.skein section 10, if: a condition known when building chooses structure (a config's key), one known only when running
-// takes its branch, an if without else as a statement (a bool tensor as a condition is an error: b38)
+// takes its branch, an if without else as a statement (a bool tensor as a condition is an error: b38); round 102's braceless bodies, a dangling else, a flat statement foreach
 //! input z = np.array([[1.5, -1.0]], dtype=np.float32)
-//! expect = {"pick": np.int64(1), "pos": z, "count": np.int64(0)}
+//! expect = {"pick": np.int64(1), "pos": z, "count": np.int64(2), "flat": z.reshape(-1)}
 skein 1;
 use "lib/model_config.json" as cfg;
 pick(cfg) => if (cfg.kind == "full") { 1 } else { 2 };
@@ -11,5 +11,9 @@ pick(cfg) => if (cfg.kind == "full") { 1 } else { 2 };
     let pos = if (z[0][0] > 0) { z } else { zl };
     let count = 5;
     if (count > 3) { count = 0; }
-    { pick: pick(cfg), pos: pos, count: count }
+    if (count > 3) count = 0; else count += 1;
+    if (count > 0) if (count > 1) count = 2; else count = 1;
+    count += 1;
+    let flat = foreach (z as row) { foreach (row as e) yield e; };
+    { pick: pick(cfg), pos: pos, count: count, flat: flat }
 }

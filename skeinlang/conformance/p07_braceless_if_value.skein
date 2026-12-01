@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a braceless if is a statement only: an if used as a value takes blocks or ?: (round 102)
+//! error parse 6:16 an if used as a value takes braces, or write c ? a : b
+skein 1;
+let c = true;
+let a = if (c) 1; else 2;
+a

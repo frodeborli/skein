@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// braceless bodies (round 102): a dangling else binds to the nearest if; if, else and foreach statements with one statement each
+//! input x = rng.standard_normal((5,))
+//! expect = np.array([np.sum(np.where(x > 0, np.where(x > 1, 3.0, 2.0), 0.0)) + np.sum(np.where(x <= 0, 1.0, 0.0)) * 10])
+skein 1;
+x => {
+    let s = 0.0;
+    let n = 0.0;
+    foreach sequential (x as v)
+        if (v > 0.0)
+            if (v > 1.0) s += 3.0;
+            else s += 2.0;
+        else n += 1.0;
+    let t = 0.0;
+    if (n > 100.0) { t = 1.0; } else t = n * 10.0;
+    [s + t]
+}

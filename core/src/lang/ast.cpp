@@ -5,6 +5,7 @@
 #include "lang_std.h"
 #include "skl.h"
 #include "../tensorfile.h"
+#include <cctype>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -55,6 +56,70 @@ const std::map<std::string, K> &kinds()
 		{ "array", K::Array }, { "record", K::Record }, { "field_init", K::FieldInit },
 	};
 	return m;
+}
+
+/* (round 102) a parse error at or inside the body of an if, else or foreach: a hint that writes the fix out, from the source. The
+ * nearest head (foreach (…) [merge (…)], if (…), else) whose body starts at or before the error with no `;`, `{` or `}` between */
+std::string body_hint(const std::string &src, size_t off, const std::string &expected)
+{
+	auto word = [&](size_t i, const char *w) {
+		size_t n = strlen(w);
+		auto id = [](char c) { return isalnum((unsigned char)c) || c == '_'; };
+		return src.compare(i, n, w) == 0 && (i == 0 || !id(src[i - 1])) && (i + n >= src.size() || !id(src[i + n]));
+	};
+	auto ws = [&](size_t i) { while (i < src.size() && isspace((unsigned char)src[i])) i++; return i; };
+	auto parens = [&](size_t i) -> size_t {   /* past the balanced (…) at i, or npos */
+		if (i >= src.size() || src[i] != '(') return std::string::npos;
+		for (int d = 0; i < src.size(); i++) { if (src[i] == '(') d++; else if (src[i] == ')' && --d == 0) return i + 1; }
+		return std::string::npos;
+	};
+	size_t best = std::string::npos, head = 0, head_end = 0; std::string kw;
+	for (size_t i = 0; i < off && i < src.size(); i++) {
+		const char *k = word(i, "foreach") ? "foreach" : word(i, "if") ? "if" : word(i, "else") ? "else" : nullptr;
+		if (!k) continue;
+		size_t h = i + strlen(k);
+		if (strcmp(k, "else")) {
+			h = ws(h);
+			if (!strcmp(k, "foreach") && word(h, "sequential")) h = ws(h + 10);
+			h = parens(h);
+			if (h == std::string::npos) continue;
+			if (!strcmp(k, "foreach") && word(ws(h), "merge")) { h = parens(ws(ws(h) + 5)); if (h == std::string::npos) continue; }
+		}
+		size_t b = ws(h);
+		if (b > off) continue;
+		bool clean = true;
+		for (size_t j = b; j < off; j++) if (src[j] == ';' || src[j] == '{' || src[j] == '}') { clean = false; break; }
+		if (clean && (best == std::string::npos || b >= best)) { best = b; head = i; head_end = h; kw = k; }
+	}
+	if (best == std::string::npos) return "";
+	std::string hd;   /* the head on one line */
+	for (size_t j = head; j < head_end; j++) { char c = isspace((unsigned char)src[j]) ? ' ' : src[j]; if (!(c == ' ' && !hd.empty() && hd.back() == ' ')) hd += c; }
+	size_t e = best;   /* the body: to its `;` at depth 0, or to the end of its line or block */
+	for (int d = 0; e < src.size(); e++) {
+		char c = src[e];
+		if (c == '(' || c == '[' || c == '{') d++;
+		else if (c == ')' || c == ']' || c == '}') { if (d == 0) break; d--; }
+		else if (d == 0 && (c == ';' || c == '\n')) break;
+	}
+	std::string body = src.substr(best, e - best);
+	while (!body.empty() && isspace((unsigned char)body.back())) body.pop_back();
+	bool semi = e < src.size() && src[e] == ';';
+	auto starts = [&](const char *w) { size_t n = strlen(w); return body.compare(0, n, w) == 0 && (body.size() == n || !(isalnum((unsigned char)body[n]) || body[n] == '_')); };
+	if (expected.find("a foreach used as a value") != std::string::npos) {
+		std::string val = starts("yield") ? body.substr(6) : body;
+		bool expr = starts("yield") || !(starts("if") || starts("foreach") || body.find('=') != std::string::npos);
+		return "!a foreach used as a value takes { … } or => value, not a bare statement: write `" + hd + " { " + (expr ? "yield " + val : body) + "; }`" +
+			(expr ? " or `" + hd + " => " + val + "`" : "");
+	}
+	if (starts("let") || starts("use"))
+		return "!the body of `" + hd + "` is one statement (a yield, an assignment, an expression, an if or a foreach) or a block: write `" + hd + " { " +
+			body + (semi ? ";" : "") + " … }`";
+	if (!semi && !body.empty() && expected.find("\";\"") != std::string::npos && src.compare(off, 1, ";") != 0) {
+		bool expr = !(starts("yield") || starts("if") || starts("foreach"));
+		if (kw == "foreach" && expr) return "; a body without braces is one statement ending in `;`: write `" + hd + " { yield " + body + "; }` or `" + hd + " => " + body + "`";
+		return "; a body without braces is one statement ending in `;`: write `" + hd + " " + body + ";` or `" + hd + " { " + body + "; }`";
+	}
+	return "";
 }
 
 struct Conv {
@@ -223,6 +288,14 @@ struct Loader {
 		if (!r) {
 			std::string msg = err.kind == SKL_ERR_NOMEM ? "out of memory while parsing" : err.kind == SKL_ERR_DEPTH ? "the source is nested too deeply" :
 				std::string("expected ") + err.expected + ", found " + err.found;
+			if (err.kind != SKL_ERR_NOMEM && err.kind != SKL_ERR_DEPTH) {
+				std::string h = body_hint(f->src, err.offset, err.expected);
+				size_t p = err.offset;   /* (a statement after a block, without its `;`) */
+				while (p > 0 && isspace((unsigned char)f->src[p - 1])) p--;
+				if (h.empty() && p > 0 && f->src[p - 1] == '}' && strstr(err.expected, "\";\"") && p < err.offset)
+					h = "; a statement ends with `;`, also when it ends with a block: `let z = foreach (…) { … };`";
+				if (!h.empty() && h[0] == '!') msg = h.substr(1); else msg += h;
+			}
 			m.diags.push_back(diag("parse", f, (int)err.line, (int)err.column, msg));
 			return nullptr;
 		}

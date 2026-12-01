@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// braceless bodies (round 102): a statement foreach inside an expression foreach passes its yields out, flat, as the block form does
+//! input x = rng.standard_normal((2, 3))
+//! expect = (x * 2).reshape(-1)
+skein 1;
+x => {
+    let z = foreach (x as y) { foreach (y as w) yield w * 2; };
+    z
+}

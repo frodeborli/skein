@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// braceless bodies (round 102): if, else and foreach statements with one statement each; a dangling else binds to the nearest if
+skein 1;
+let x = [[1.0, -2.0], [3.0, 4.0]];
+let z = foreach (x as y) { foreach (y as w) yield w * 2; };
+let s = 0;
+foreach sequential (x as r) if (sum(r) > 0) s += 1; else s -= 1;
+let t = 0;
+if (s < 5) if (s > 100) t = 2; else t = 1;
+let q = 0;
+if (s > 100) { q = 1; } else q = 7;
+z.sum() + s * 10 + t * 100 + q * 1000

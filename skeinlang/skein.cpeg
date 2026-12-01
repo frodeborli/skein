@@ -83,7 +83,7 @@ Func "a function definition"
         <? return ['kind' => 'func', 'name' => $name, 'params' => $params, 'body' => $body, 'arrow' => false, 'line' => $_line, 'col' => $_column]; ?>
 
 Let "a let binding" = KW_LET @ _ name:Binding type:TypeAnn? _ EQ _ value:Assign _ SEMI
-    <? return ['kind' => 'let', 'name' => $name, 'type' => $type, 'value' => $value, 'line' => $_line, 'col' => $_column]; ?>
+        <? return ['kind' => 'let', 'name' => $name, 'type' => $type, 'value' => $value, 'line' => $_line, 'col' => $_column]; ?>
 
 # ---- parameters and types ----
 
@@ -189,7 +189,7 @@ Primary "a value"
 Foreach "a foreach" = KW_FOREACH @ _ sequential:Sequential? LP _ source:Expr _ KW_AS _ key:ForKey? ref:Ref? value:Binding _ RP merge:Merge? _ body:ForBody
     <? return ['kind' => 'foreach', 'sequential' => $sequential, 'source' => $source, 'key' => $key, 'ref' => $ref, 'value' => $value, 'merge' => $merge, 'body' => $body, 'line' => $_line, 'col' => $_column]; ?>
 # foreach (…) => e is foreach (…) { yield e; } (a foreach always has a body)
-ForBody "a body ({ … } or => value)"
+ForBody "a foreach body ({ … } or => value: a foreach used as a value takes no bare statement)"
     = Block
     | ARROW @ _ value:Expr
         <? return ['kind' => 'block', 'stmts' => [['kind' => 'yield', 'key' => null, 'value' => $value, 'line' => $_line, 'col' => $_column]], 'value' => null, 'line' => $_line, 'col' => $_column]; ?>
@@ -200,9 +200,37 @@ Merge "a merge (s: rule, …)" = _ KW_MERGE @ _ LP _ MergeRule ...(COMMA MergeRu
 MergeRule "a merge rule (name: function)" = name:Ident _ COLON @ _ rule:Expr
     <? return ['kind' => 'merge_rule', 'name' => $name, 'rule' => $rule, 'line' => $_line, 'col' => $_column]; ?>
 
-If "an if" = KW_IF @ _ LP _ cond:Expr _ RP _ then:Block else:Else?
+If "an if" = KW_IF @ _ LP _ cond:Expr _ RP _ then:IfBlock else:Else?
     <? return ['kind' => 'if', 'cond' => $cond, 'then' => $then, 'else' => $else, 'line' => $_line, 'col' => $_column]; ?>
-Else "an else" = _ KW_ELSE @ _ (If | Block)
+Else "an else" = _ KW_ELSE @ _ (If | IfBlock)
+IfBlock "a block ({ … }; an if used as a value takes braces, or write c ? a : b)" = Block
+
+# ---- braceless bodies (round 102) ----
+# An expression never owns a `;`, a statement always ends with one, a block ends with `}`. A statement if, else or foreach takes a
+# block or exactly one statement (a yield, an assignment, an expression statement, or an if or foreach statement) and owns no
+# terminator of its own: its body's `;` (or `}`) ends it. A dangling else binds to the nearest if. An if or foreach with a statement
+# body is a statement only; used as a value, an if takes blocks (or c ? a : b) and a foreach a block or => value (the rules above).
+IfS "an if"
+    = KW_IF _ LP _ cond:Expr _ RP _ then:OneBody else:ElseS?
+        <? return ['kind' => 'if', 'cond' => $cond, 'then' => $then, 'else' => $else, 'line' => $_line, 'col' => $_column]; ?>
+    | KW_IF _ LP _ cond:Expr _ RP _ then:Block _ KW_ELSE _ else:(IfS | ElseBody)
+        <? return ['kind' => 'if', 'cond' => $cond, 'then' => $then, 'else' => $else, 'line' => $_line, 'col' => $_column]; ?>
+ElseS "an else" = _ KW_ELSE @ _ (IfS | If | Block | OneBody)
+ForS "a foreach" = KW_FOREACH _ sequential:Sequential? LP _ source:Expr _ KW_AS _ key:ForKey? ref:Ref? value:Binding _ RP merge:Merge? _ body:OneBody
+    <? return ['kind' => 'foreach', 'sequential' => $sequential, 'source' => $source, 'key' => $key, 'ref' => $ref, 'value' => $value, 'merge' => $merge, 'body' => $body, 'line' => $_line, 'col' => $_column]; ?>
+# one statement as a body: a block of that statement
+OneBody "a body: { … } or one statement ending in ;" = stmt:OneStmt
+    <? return ['kind' => 'block', 'stmts' => [$stmt], 'value' => null, 'line' => $_line, 'col' => $_column]; ?>
+OneStmt "one statement (a yield, an assignment, an expression, an if or a foreach)"
+    = Yield
+    | expr:(IfS | ForS) <? return ['kind' => 'expr_stmt', 'expr' => $expr, 'line' => $_line, 'col' => $_column]; ?>
+    | expr:(If | Foreach) !Continues <? return ['kind' => 'expr_stmt', 'expr' => $expr, 'line' => $_line, 'col' => $_column]; ?>
+    | !LC !KW_LET !KW_USE ExprStmt
+# an else's statement after a then block, other than an if with blocks only (which is the if rule above's else if, a value)
+ElseBody "a body: { … } or one statement ending in ;" = !KW_IF stmt:OneStmt
+    <? return ['kind' => 'block', 'stmts' => [$stmt], 'value' => null, 'line' => $_line, 'col' => $_column]; ?>
+BracelessStmt "a statement" = expr:(IfS | ForS)
+    <? return ['kind' => 'expr_stmt', 'expr' => $expr, 'line' => $_line, 'col' => $_column]; ?>
 
 Items "array items" = Expr ...(COMMA Expr)* COMMA?
 Record "a record" = LC _ fields:Fields _ RC <? return ['kind' => 'record', 'fields' => $fields, 'line' => $_line, 'col' => $_column]; ?>
@@ -219,7 +247,7 @@ Field "a record field (name: value)" = name:FieldName _ COLON @ _ value:Expr
 # A block: statements, then its value. An `if` is a statement when more follows it; at the end it is the value.
 Block "a block" = LC @ _ stmts:Item* value:Expr? _ RC
     <? return ['kind' => 'block', 'stmts' => $stmts, 'value' => $value, 'line' => $_line, 'col' => $_column]; ?>
-Stmt "a statement" = Use _ | Let _ | Yield _ | ExprStmt _ | BlockStmt _
+Stmt "a statement" = Use _ | Let _ | Yield _ | BracelessStmt _ | ExprStmt _ | BlockStmt _
 ExprStmt "an expression statement" = expr:Assign _ SEMI
     <? return ['kind' => 'expr_stmt', 'expr' => $expr, 'line' => $_line, 'col' => $_column]; ?>
 BlockStmt "a statement" = expr:(If | Foreach | !RecordStart Block) !Continues &(_ !RC !$)

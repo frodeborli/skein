@@ -1,4 +1,5 @@
 input z f32 2 1 2 : 1.5 -1.0
 output pick i64 0 : 1
 output pos f32 2 1 2 : 1.5 -1.0
-output count i64 0 : 0
+output count i64 0 : 2
+output flat f32 1 2 : 1.5 -1.0

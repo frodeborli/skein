@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a braceless body ends with its own ;: the error writes the block and the => forms (round 102)
+//! error parse 6:47 write `foreach (y as w) { yield w; }` or `foreach (y as w) => w`
+skein 1;
+let x = [[1.0, 2.0]];
+let z = foreach (x as y) { foreach (y as w) w };
+z
