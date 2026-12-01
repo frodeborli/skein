@@ -872,7 +872,12 @@ Round 100 (2026-11-30/12-01), general-purpose performance and correctness on mod
 - Diffusion on ggml-cuda (see "Diffusion and vision kernels" above), in the order of what they would give:
   - Float16 activations end to end under the relaxed contract (Float32 sums kept). Today activations are Float32 in the graph and every own
     kernel rounds what it multiplies: a product's rows are staged in 16 bits first, and layer_norm, the bias and residual adds and the
-    attention's operands move twice the bytes PyTorch's fp16 does. This is most of what is left of the gap to diffusers.
+    attention's operands move twice the bytes PyTorch's fp16 does. Round 101 measured what it would give (nsys, SDXL at 1024 x 1024, five
+    UNet runs and the VAE): the norms and elementwise kernels (group norm 321 ms, broadcast adds 183, the 16-bit staging 112, GEGLU 72,
+    layer_norm 46 of 3,668 ms of kernels) are about 20% of the time, and about half of that would go with 16-bit activations: 8 to 11%, not
+    most of the gap. The rest of SDXL's gap (303 ms a UNet run of two, diffusers fp16 eager 244) is the convolutions (vis_conv_mma 1,592
+    ms, 43%) and the products (cuBLAS and CUTLASS F16 GEMMs about 1,000 ms) against cuDNN's and cuBLAS's Float16 end to end: their own kernels' speed
+    and the Float32 copies between them.
   - layer_norm fused into the next product's staging pass; a product's bias in its epilogue; the three products of one activation
     (to_q, to_k, to_v with Float16 weights) joined as Float32 weights' are.
   - The implicit convolution reading a Float16 copy of its input laid out by pixel (its patch staging is a large part of its time);

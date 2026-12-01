@@ -637,3 +637,33 @@ t('round 100: a model and its Generator are freed when their last reference goes
         if ($was) gc_enable();
     }
 });
+
+t('round 101: generate() takes the first token from the prompt\'s last chunk (its last row), not from a run of the last token alone: the tokens of feed() and step() as before, one run fewer a generate(); slot pools alike, greedy and sampled', function () {
+    $dir = __DIR__ . '/data/llama-tiny';
+    $backend = isset(Skein\backends()['ggml']) ? 'ggml' : 'reference';
+    $prompt = [5, 17, 3, 42, 8, 99, 1, 23, 7, 11, 2];
+    $runs = fn(Skein\Project $p) => max([0, ...array_column($p->memory()['graphs'], 'runs')]);   // (the decoder's: a device sampler is a graph of its own, a run a token)
+    foreach ([null, 2] as $slots) {
+        foreach ([[], ['temperature' => 0.8, 'seed' => 7]] as $sampling) {
+            foreach ([4, 512] as $chunk) {   // (4: the prompt in chunks, the last one 3 tokens)
+                $p = new Skein\Project();
+                $m = load($dir, DType::Float32, project: $p, slots: $slots);
+                $g = new Skein\models\Generator($m, 64, ['backend' => $backend, 'prefillChunk' => $chunk]);
+                $got = iterator_to_array($g->generate($prompt, 6, $sampling), false);
+                $n = $runs($p);
+                $want = intdiv(count($prompt) - 1, $chunk) + 1 + 5;   // the prompt's chunks, then 5 steps
+                $what = ($slots ? 'slots' : 'one sequence') . ', chunk ' . $chunk . ($sampling ? ', sampled' : ', greedy');
+                check(count($got) === 6 && $n === $want, "$what: " . count($got) . " tokens in $n runs (want 6 in $want)");
+                if ($slots === null && !$sampling) {   // the old way: the prompt but its last token fed, then the last token alone
+                    $q = new Skein\models\Generator(load($dir, DType::Float32), 64, ['backend' => $backend, 'prefillChunk' => $chunk]);
+                    $q->feed(array_slice($prompt, 0, -1));
+                    $old = [$q->step(end($prompt))];
+                    for ($i = 1; $i < 6; $i++) $old[] = $q->step($old[$i - 1]);
+                    check($old === $got, "$what: " . json_encode($got) . ' instead of ' . json_encode($old));
+                    $greedy ??= $got;
+                }
+                if ($slots !== null && !$sampling) check($got === $greedy, "$what: " . json_encode($got) . ' instead of ' . json_encode($greedy));
+            }
+        }
+    }
+});

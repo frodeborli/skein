@@ -57,7 +57,7 @@ if ($mode === 'batch') {
     $runs = [];
     for ($r = 0; $r < max(2, (int)getenv('PREFILL_RUNS')); $r++) {   // (PREFILL_RUNS=n: n runs, for a profile's difference of two counts)
         $gen->reset();
-        $s = microtime(true); $gen->feed($p); $gen->step($p[0]); $runs[] = microtime(true) - $s;
+        $s = microtime(true); foreach ($gen->generate($p, 1) as $_) {} $runs[] = microtime(true) - $s;   // (the prompt to its first token: round 101)
     }
     echo json_encode(['contender' => 'skein', 'prefill' => $n, 'prompt_tok_s' => round($n / $runs[1], 1), 'ttft_s' => round($runs[1], 4), 'first_run_s' => round($runs[0], 3)]), "\n";
 } elseif ($mode === 'greedy') {

@@ -633,15 +633,21 @@ final class Generator
                 $seq->topV = (new Buffer(4 * $this->sampleK))->view(DType::Float32, [1, $this->sampleK]);
                 $seq->topI = (new Buffer(8 * $this->sampleK))->view(DType::Int64, [1, $this->sampleK]);
             }
-            $last = array_pop($prompt);
+            // (round 101) the prompt's last chunk gives the first token (its last row's logits): no run of the last token alone, a step's work less
+            // before the first token. The chunks as the whole prompt's from its start; a backend compiling per shape (bucketed): the last token alone
+            $nt = count($prompt);
+            $tail = $maxNew > 0 ? array_splice($prompt, $this->bucketed ? $nt - 1 : $nt - (($nt - 1) % $this->chunk + 1)) : [];
             for ($i = 0; $i < count($prompt);) {   // the prompt a chunk at a time (no answer wanted)
                 $t = min($this->chunk, count($prompt) - $i);
                 if ($this->bucketed) $t = 1 << (int)floor(log($t, 2));
                 $this->runInSlot($seq, array_slice($prompt, $i, $t), 'none');
                 $i += $t;
             }
-            $feed = $last;   // the token the next step reads (host memory)
-            for ($i = 0; $i < $maxNew;) {
+            if (!$tail) return;
+            $feed = $this->nextInSlot($seq, $tail, $sampler);   // the token the next step reads (host memory)
+            yield $feed;
+            if (in_array($feed, $stop, true)) return;
+            for ($i = 1; $i < $maxNew;) {
                 if ($this->active === 1 && $this->devicePipelined($sampler) && (\Fiber::getCurrent() === null || $this->noHostLookups())) {
                     // (round 96) alone: the token stays on the device and feeds the next step, queued while this one computes; the host reads each
                     // token one step behind (a stop token costs the step queued after it). When another sequence arrives, back to the steps below
@@ -865,22 +871,23 @@ final class Generator
         }
     }
 
-    private function nextInSlot(object $seq, int $token, ?Sampler $sampler): int
+    private function nextInSlot(object $seq, int|array $token, ?Sampler $sampler): int
     {
+        $token = (array)$token;   // (the last chunk of a prompt, or one token)
         if ($sampler === null && $this->sampleK === 0) {
-            return $this->runInSlot($seq, [$token], 'next');
+            return $this->runInSlot($seq, $token, 'next');
         }
         if ($this->sampleK > 0) {
-            $this->runInSlot($seq, [$token], 'top');
+            $this->runInSlot($seq, $token, 'top');
             [$v, $ix] = [$seq->topV->jsonSerialize()[0], $seq->topI->jsonSerialize()[0]];
             return $sampler === null ? (int)$ix[0] : $sampler->sampleCandidates($v, $ix);
         }
         if ($this->samplesOnDevice($sampler)) {   // (round 96) the same sampler as the device loop's: the same tokens for a seed
-            $this->runInSlot($seq, [$token], 'logitsDev');
+            $this->runInSlot($seq, $token, 'logitsDev');
             $this->sampleOnDevice($seq, $sampler, $seq->nextT, $seq->position - 1);
             return (int)$seq->nextT[0];
         }
-        $this->runInSlot($seq, [$token], 'logits');
+        $this->runInSlot($seq, $token, 'logits');
         return $sampler->sample($seq->logitsT);
     }
 
@@ -1145,9 +1152,19 @@ final class Generator
             yield from $this->generateSpeculative($prompt, $maxNew, $stop);
             return;
         }
-        $last = array_pop($prompt);
+        if ($maxNew < 1) { $this->feed($prompt); return; }
+        // (round 101) the prompt's last chunk gives the first token: no run of the last token alone (the chunks as the whole prompt's from its start)
+        $n = count($prompt);
+        $tail = array_splice($prompt, $this->bucketed ? $n - 1 : $n - (($n - 1) % $this->chunk + 1));
         $this->feed($prompt);
-        $next = $this->nextFrom($last, $sampler);
+        try {
+            $next = $this->nextFrom($tail, $sampler);
+        } catch (\RuntimeException $e) {   // (a chunk that does not fit, feed()'s halving: the tail but its last token fed, then that token alone)
+            if (count($tail) < 2 || !preg_match('/memory|does not fit|allocat/i', $e->getMessage())) throw $e;
+            $last = array_pop($tail);
+            $this->feed($tail);
+            $next = $this->nextFrom($last, $sampler);
+        }
         for ($i = 0; $i < $maxNew; $i++) {
             yield $next;
             if (in_array($next, $stop, true) || $i + 1 === $maxNew) {
@@ -1157,16 +1174,17 @@ final class Generator
         }
     }
 
-    private function nextFrom(int $token, ?Sampler $sampler): int
+    private function nextFrom(int|array $token, ?Sampler $sampler): int
     {
+        $token = (array)$token;   // (the last chunk of a prompt, or one token)
         if ($sampler === null) {
-            return $this->step($token);
+            return $this->run($token);
         }
         if ($this->sampleK > 0) {
-            $this->step($token);
+            $this->run($token);
             return $sampler->sampleCandidates(...$this->candidates());
         }
-        $this->step($token, true);
+        $this->run($token, true);
         return $sampler->sample((new Contiguous($this->logits()))->compute());
     }
 }
