@@ -169,6 +169,25 @@ t('round 101: a BFloat16 checkpoint keeps its key/value caches in Float16 when a
     $big = load($dir, DType::BFloat16);
     check($big->cacheDtype === DType::BFloat16 && str_contains((string)$big->cacheNote, 'past Float16'), 'scaled: ' . $big->cacheDtype->name . ' ' . $big->cacheNote);
     array_map('unlink', glob("$dir/*")); rmdir($dir);
+    // a bias alone past Float16's range (Qwen2's k_proj and v_proj have one): the bound adds max|b|, so the caches stay BFloat16
+    $out = [];
+    foreach ($w->names() as $n) {
+        $out[$n] = $w->get($n);
+        if (preg_match('/^(model\.layers\.0\.self_attn\.v_proj)\.weight$/', $n, $mm)) $out["{$mm[1]}.bias"] = (new Skein\Cast(Buffers\Buffer::fromString(pack('g*', ...array_fill(0, $w->get($n)->shape[0], 70000.0)))->view(DType::Float32, [$w->get($n)->shape[0]]), DType::BFloat16))->compute();
+    }
+    @mkdir($dir);
+    save($out, "$dir/model.safetensors");
+    copy("$src/config.json", "$dir/config.json");
+    $nb = Skein\models\Llama::kvBound(new Weights($src), Skein\models\internal\config($src));
+    $bb = Skein\models\Llama::kvBound(new Weights($dir), Skein\models\internal\config($dir));
+    check($nb < 65504 && $bb >= 70000 && $bb <= $nb + 70400, "the bias's bound: $nb without, $bb with");
+    check(load($dir, DType::BFloat16)->cacheDtype === DType::BFloat16, 'a bias past Float16\'s range: Float16 caches');
+    // a term kvBound() does not model (a fused qkv_proj: no k_proj): no bound, the checkpoint's dtype
+    $out2 = [];
+    foreach ($out as $n => $t) if (!str_contains($n, 'k_proj')) $out2[str_replace('v_proj', 'qkv_proj', $n)] = $t;
+    save($out2, "$dir/model.safetensors");
+    check(Skein\models\Llama::kvBound(new Weights($dir), Skein\models\internal\config($dir)) === null, 'no k_proj: a bound');
+    array_map('unlink', glob("$dir/*")); rmdir($dir);
     if (!isset(Skein\backends()['ggml'])) return;
     $dev = Skein\backends()['ggml'][0];
     $p = new Skein\Project();

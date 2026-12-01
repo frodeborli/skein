@@ -38,7 +38,10 @@ class Llama extends CausalLM
      * (round 101) a bound on the magnitude of every key and value this model's attention writes to its caches, from its weights (null: a layout
      * this does not know). After a layer's RMSNorm the activation is g * u with |u| = sqrt(hidden) (u: the normalised row), so a key or value
      * element is at most max|g| * |its projection row| * sqrt(hidden) (Cauchy-Schwarz) plus its bias; a key normed per head (Qwen3's k_norm) at
-     * most max|k_norm| * sqrt(head_dim); the rotary embedding turns pairs of key elements, so a key element at most sqrt(2) of its pair's bound.
+     * most max|k_norm| * sqrt(head_dim); the rotary embedding turns pairs of key elements, so a key element at most sqrt(2) of its pair's bound,
+     * times |rope_attn_factor| (LongRoPE's magnitude scale; the rotary scalings this builder takes, default, linear and llama3, change angles only).
+     * Every term of the builder's keys and values up to the cache write is covered: the projections' biases (Qwen2) are added as max|b|; a layout
+     * with a term this does not model (a fused qkv_proj, a missing k_proj or v_proj: quantised or packed weights) gives null, never a guess.
      * load() keeps a BFloat16 checkpoint's caches in Float16 when this is within Float16's range (the decode attention's Float16 pools)
      */
     public static function kvBound(\Skein\safetensors\Weights $w, array $c, string $prefix = 'model.'): ?float
@@ -57,7 +60,7 @@ class Llama extends CausalLM
             $bias = fn(string $n) => $w->has($p . $n) ? new \Skein\Max(new \Skein\Abs($f($n)), [0]) : 0.0;
             $k = $w->has($p . 'self_attn.k_norm.weight') ? new \Skein\Max(new \Skein\Abs($f('self_attn.k_norm.weight')), [0]) * sqrt($hd)
                 : $g * $row('self_attn.k_proj.weight') * sqrt($hidden) + $bias('self_attn.k_proj.bias');
-            $out["k$l"] = $k * M_SQRT2;
+            $out["k$l"] = $k * (M_SQRT2 * abs((float)($c['rope_attn_factor'] ?? 1.0)));
             $out["v$l"] = $g * $row('self_attn.v_proj.weight') * sqrt($hidden) + $bias('self_attn.v_proj.bias');
         }
         $cpu = array_values(array_filter(\Skein\backends()['ggml'] ?? [], fn($d) => str_starts_with($d, 'ggml-cpu')))[0] ?? null;   // (the host's threads: the weights are in host memory)
