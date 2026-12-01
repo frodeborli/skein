@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a let whose value ends with a braceless body needs no ; of its own; the inner foreach is a statement, so the result is flat (round 102)
+//! expect = np.array([4.0])
+skein 1;
+let x = [[4.0]];
+let z = foreach (x as y) foreach (y as w) yield w;
+z

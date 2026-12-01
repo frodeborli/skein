@@ -105,10 +105,10 @@ std::string body_hint(const std::string &src, size_t off, const std::string &exp
 	while (!body.empty() && isspace((unsigned char)body.back())) body.pop_back();
 	bool semi = e < src.size() && src[e] == ';';
 	auto starts = [&](const char *w) { size_t n = strlen(w); return body.compare(0, n, w) == 0 && (body.size() == n || !(isalnum((unsigned char)body[n]) || body[n] == '_')); };
-	if (expected.find("a foreach used as a value") != std::string::npos) {
+	if (expected.find("not an operand") != std::string::npos) {
 		std::string val = starts("yield") ? body.substr(6) : body;
 		bool expr = starts("yield") || !(starts("if") || starts("foreach") || body.find('=') != std::string::npos);
-		return "!a foreach used as a value takes { … } or => value, not a bare statement: write `" + hd + " { " + (expr ? "yield " + val : body) + "; }`" +
+		return "!a foreach with a bare statement body is a whole value (a let's, an argument's, a yield's) or a statement, not an operand: write `" + hd + " { " + (expr ? "yield " + val : body) + "; }`" +
 			(expr ? " or `" + hd + " => " + val + "`" : "");
 	}
 	if (starts("let") || starts("use"))
@@ -290,10 +290,6 @@ struct Loader {
 				std::string("expected ") + err.expected + ", found " + err.found;
 			if (err.kind != SKL_ERR_NOMEM && err.kind != SKL_ERR_DEPTH) {
 				std::string h = body_hint(f->src, err.offset, err.expected);
-				size_t p = err.offset;   /* (a statement after a block, without its `;`) */
-				while (p > 0 && isspace((unsigned char)f->src[p - 1])) p--;
-				if (h.empty() && p > 0 && f->src[p - 1] == '}' && strstr(err.expected, "\";\"") && p < err.offset)
-					h = "; a statement ends with `;`, also when it ends with a block: `let z = foreach (…) { … };`";
 				if (!h.empty() && h[0] == '!') msg = h.substr(1); else msg += h;
 			}
 			m.diags.push_back(diag("parse", f, (int)err.line, (int)err.column, msg));

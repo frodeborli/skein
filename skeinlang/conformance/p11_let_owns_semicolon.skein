@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a let whose value does not end with a body owns its ; (round 102)
+//! error parse 6:1 or ";", found 'l'
+skein 1;
+let a = 1 + 2
+let b = 3;
+b

@@ -286,13 +286,16 @@ let pos = if (z[0][0] > 0) { z } else { zl };   // known only at run time: only 
 // An if without else is a statement; using it as a value is a load error.
 if (count > 3) { count = 0; }
 
-// Braceless bodies (round 102): an if, else or foreach used as a statement takes a block or exactly one statement (a yield, an
-// assignment, an expression, or an if or foreach statement), and owns no terminator: its body's ; (or }) ends it.
+// Braceless bodies (round 102): if, else and foreach take a block or exactly one statement (a yield, an assignment, an expression,
+// or an if or foreach statement). A construct that ends with a body owns no terminator: the body's ; or } ends it, and whatever
+// ends with it (a let, an assignment, a yield, a function or lambda). Only a } continues an expression, never a braceless body's ;.
 if (count > 3) count = 0; else count += 1;
 if (count > 0) if (count > 1) count = 2; else count = 1;      // a dangling else binds to the nearest if
-let flat = foreach (z as row) { foreach (row as e) yield e; };   // a statement foreach passes its yields out: flat
-// Used as a value, they take braces: let a = if (c) 1; else 2; and let f = foreach (z as row) yield row; are parse errors
-// whose messages write the fixes (if (c) { 1 } else { 2 } or c ? 1 : 2; foreach (z as row) { yield row; } or => row).
+let flat = foreach (z as row) foreach (row as e) yield e;     // ends at the yield's `;`; the inner loop is a statement: flat
+let rows = foreach (z as row) { yield row.sum(); }             // no ; after the } (one written there is an empty statement)
+// A bare statement body makes the foreach a whole value or a statement, never an operand: 1 + foreach (z as r) yield r; is a parse
+// error, and so is let a = if (c) 1; else 2; (an if used as a value needs blocks and an else, or ?:). The parse errors
+// write the fixes (if (c) { 1 } else { 2 } or c ? 1 : 2; foreach (z as r) { yield r; } or => r).
 
 
 // ============================================================================================================

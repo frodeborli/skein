@@ -1,7 +1,8 @@
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 /*
  * SkeinLang's gate: every example parses, and the four parsers of skein.cpeg (PHP's compiled parser and the C, JavaScript and Python ones
- * generated from it) give identical trees, and identical errors for three broken inputs. Exit 1 on any difference.
+ * generated from it) give identical trees, and identical errors for three broken inputs; and (round 102) no SkeinLang source, test or
+ * document writes `;;`. Exit 1 on any difference.
  *
  *   CHARM_PARSING=<a checkout of charm/parsing 0.3.0, composer installed> php skeinlang/test.php
  *
@@ -51,5 +52,11 @@ foreach ($inputs as $name => $src) {
     }
     echo $line, "\n";
 }
+// (round 102) `;;` is never needed: no SkeinLang source, conformance case, recipe or document of the language writes one
+$root = dirname(__DIR__);
+$files = array_filter(explode("\n", (string)shell_exec('git -C ' . escapeshellarg($root) . ' ls-files "*.skein" "skeinlang/*.md" "docs/*.md" "*.phpt" "bindings/php/skein-std/tests/*.php"')));
+foreach ($files as $f) foreach (file("$root/$f") as $i => $l)
+    if (preg_match('/;\s*;/', $l) && !preg_match('/for\s*\(\s*;\s*;/', $l)) { $bad++; echo "$f:", $i + 1, ": ;; (never needed: a construct that ends with a body owns no terminator)\n"; }
+echo count($files), " files checked for ;;\n";
 echo $bad ? "$bad problems\n" : "every example parses; php, c, js and python give identical trees\n";
 exit($bad ? 1 : 0);

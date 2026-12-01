@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a construct that ends with a body owns no terminator (round 102): the body's ; or } ends it, and whatever ends with it (a let, an
+// assignment, a yield, a function, a lambda); a ; after a } is an empty statement; a doubled ; is never needed; a braceless body's ; is not
+// continued by the next line's [ or (
+//! input x = rng.standard_normal((2, 3))
+//! expect = np.array([np.sum(x) * 2 + np.sum(x) * 3 + np.sum(x) * 4 + np.sum(x) + np.sum(x) * 5 + np.sum(x) * 6 + np.sum(x), 7.0])
+skein 1;
+twice(v) => foreach (v as e) yield e * 2;
+x => {
+    let a = foreach (x as y) foreach (y as w) yield w * 2;
+    let b = foreach (x as y) { foreach (y as w) yield w * 3; }
+    let c = foreach (x as y) { foreach (y as w) yield w * 4; };
+    let d = foreach (x as y) yield y;
+    let e = 0.0;
+    e = foreach (x as y) foreach (y as w) yield w * 5;
+    let f = sum(foreach (x as y) foreach (y as w) yield w * 6;);
+    let g = (v) => foreach (v as w) yield w;
+    let s = foreach (x as y) { yield y.sum(); }.sum();
+    let h = foreach (x as y) foreach (y as w) yield w;
+    [7.0][0];
+    [a.sum() + b.sum() + c.sum() + d.sum() + e.sum() + f + twice(g(x[0])).sum() / 2.0 - x[0].sum() + s, 7.0]
+}

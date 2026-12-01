@@ -78,20 +78,24 @@ It reads like PHP and C: `let`, `foreach`, `yield`, `if`, `=>`, `[k => v]`-style
   tensor properties, `x.shape` (the sizes, a weak integer tensor as the literal `[5, 4, 3]` is) and `x.dtype` (round 76: there is no
   `.length` and no `.T`; write `length(x)`, which is `x.shape[0]`, and `x.transpose()`; both are errors with that hint). `r.step(x)` is
   always the function `step` called with `r` first; to call a function stored in a record field, write `(r.step)(x)`.
-- An expression never owns a `;`, a statement always ends with one, and a block ends with `}`. Statements end with `;`: `let`,
-  assignments and other expression statements, `yield`, `use`, and `name(params) => expr;`. A statement that ends with a block (`if`,
-  `foreach`, `{ … }`, `name(params) { … }`) needs no `;`. `let x = foreach (…) { … };` ends with `;` because it is a `let` (without it,
-  the error says so).
-- **Braceless bodies** (Frode, round 102). Where an `if`, `else` or `foreach` is a statement, its body is a block or exactly one
-  statement: a `yield`, an assignment, an expression statement, or another `if` or `foreach` statement (not a `let` or `use`: that is a
-  parse error that writes the block out). The construct owns no terminator of its own: its body's `;` (or `}`) ends it.
-  `foreach (xs as x) if (x > 0) yield x;`, `if (c) s += 1; else s -= 1;`, `if (c) { … } else t = 2;`. A dangling `else` binds to the
-  nearest `if`: in `if (a) if (b) x = 1; else x = 2;` the `else` is `b`'s (`p04`). A statement `foreach` inside an expression
-  `foreach` passes its yields out, as the block form does, so `let z = foreach (x as y) { foreach (y as w) yield w; };` is flat
-  (`p03`). Used as a value, a construct takes braces: a `foreach` a block or `=> value`, an `if` blocks (or `c ? a : b`).
-  `let z = foreach (x as y) yield y;` is a parse error that writes both fixes, `foreach (x as y) { yield y; }` and `foreach (x as y)
-  => y` (`p06`); `let a = if (c) 1; else 2;` says an if used as a value takes braces or `?:` (`p07`); a bare expression as a body
-  without its `;` (`foreach (y as w) w }`) gets `foreach (y as w) { yield w; }` or `foreach (y as w) => w` (`p09`).
+- **What ends what** (Frode, round 102). An expression never owns a `;`, a statement ends with one, and a block ends with `}`. A
+  construct whose grammar ends with a body (a block, or a braceless single statement) owns no terminator: the body's own `;` or `}`
+  ends it, and so, transitively, whatever ends with that construct: a `let`, an assignment, a `yield`, a function `f(x) => …`, a
+  lambda. `let z = foreach (x as y) { … }` needs no `;`; one written after the `}` is accepted as an empty statement, and a doubled `;` is
+  never needed. `let a = foreach (xs as x) yield x * 2;` ends at the yield's `;`. A let whose value doesn't end with a body owns its
+  `;` (`p11`). Only a `}` continues an expression (`foreach (…) { … }.sum(n)`, `{ … } * s`), never a braceless body's `;`: the next
+  line starts a new statement.
+- **Braceless bodies.** `if`, `else` and `foreach` take a block or exactly one statement: a `yield`, an assignment, an expression
+  statement, or another `if` or `foreach` (not a `let` or `use`: a parse error that writes the block out). `=> value` stays a
+  foreach's one-value body. `foreach (xs as x) if (x > 0) yield x;`, `if (c) s += 1; else s -= 1;`, `if (c) { … } else t = 2;`. A
+  dangling `else` binds to the nearest `if`: in `if (a) if (b) x = 1; else x = 2;` the `else` is `b`'s (`p04`). A foreach with a bare
+  statement body is a whole value (a let's, an assignment's, an argument's, an item's, a yield's, a lambda's or function's body) or a
+  statement, never an operand: `f(foreach (x as y) yield y;)` is fine, `1 + foreach (x as y) yield y;` is a parse error that writes
+  `foreach (x as y) { yield y; }` and `foreach (x as y) => y` (`p10`). A statement `foreach` inside an expression `foreach` passes
+  its yields out, so `let z = foreach (x as y) foreach (y as w) yield w;` is flat, `[4]` for `x = [[4]]` (`p06`, `p03`, `p05`). An
+  `if` used as a value still needs blocks with an `else`, or `c ? a : b`: that rule is about having a value, not about terminators
+  (`p07`). A bare expression as a body without its `;` (`foreach (y as w) w }`) gets `foreach (y as w) { yield w; }` or
+  `foreach (y as w) => w` (`p09`).
 - One name, one function: no overloading.
 - **A file starts with the language version it was written for: `skein 1;`.** It is required: a file without it, or with a version the
   compiler doesn't know, is a load error. The compiler keeps that version's behaviour for the file.

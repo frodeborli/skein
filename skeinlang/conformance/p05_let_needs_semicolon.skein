@@ -1,7 +1,0 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// a let always ends with its ;, also when its value ends with a block (round 102)
-//! error parse 7:1 a statement ends with `;`, also when it ends with a block
-skein 1;
-let x = [[1.0, 2.0]];
-let z = foreach (x as y) { foreach (y as w) yield w; }
-z

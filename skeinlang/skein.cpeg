@@ -56,12 +56,12 @@
 # let's value, as the value of another assignment, and inside parentheses. So `if (x = y)` is a syntax error and
 # `if ((x = y))` is allowed; elsewhere, too, an assignment used inside a larger expression needs parentheses: `f((x = 2))`.
 #
-# Statements: let, yield, and an expression followed by `;`. An if, foreach or block followed by more statements needs no
-# `;`; as the last thing in a block it is the block's value (the checker reports a foreach without yield used as a value).
+# Statements: let, yield, and an expression followed by `;` (or ending with a body: "what ends a construct" below). An if,
+# foreach or block followed by more statements needs no `;`; as the last thing in a block it is the block's value.
 # A closing brace followed by `.`, `[`, `(`, `?` or an operator continues the expression, as in JavaScript: a statement after
 # a block statement can't start with one of those (`(r.step)(x);` there calls the loop's value; write `let y = (r.step)(x);`).
 
-Program "a SkeinLang script" = _ version:Version? items:Item* value:Expr? _ $
+Program "a SkeinLang script" = _ version:Version? items:Item* value:Value? _ $
     <? return ['kind' => 'program', 'version' => $version, 'items' => $items, 'value' => $value, 'line' => $_line, 'col' => $_column]; ?>
 
 Version "a language version (skein 1;)" = KW_SKEIN _ v:Integer @ _ SEMI _ <? return $v; ?>
@@ -77,12 +77,12 @@ UseAs "as and a name" = _ KW_AS _ name:DeclName <? return $name; ?>
 UseOnly "an import list" = _ IdentList
 
 Func "a function definition"
-    = name:FuncName _ LP _ params:Params? _ RP _ ARROW @ _ body:Expr _ SEMI
+    = name:FuncName _ LP _ params:Params? _ RP _ ARROW @ _ body:ExprEnd
         <? return ['kind' => 'func', 'name' => $name, 'params' => $params, 'body' => $body, 'arrow' => true, 'line' => $_line, 'col' => $_column]; ?>
     | name:FuncName _ LP _ params:Params? _ RP _ body:Block
         <? return ['kind' => 'func', 'name' => $name, 'params' => $params, 'body' => $body, 'arrow' => false, 'line' => $_line, 'col' => $_column]; ?>
 
-Let "a let binding" = KW_LET @ _ name:Binding type:TypeAnn? _ EQ _ value:Assign _ SEMI
+Let "a let binding" = KW_LET @ _ name:Binding type:TypeAnn? _ EQ _ value:AssignEnd
         <? return ['kind' => 'let', 'name' => $name, 'type' => $type, 'value' => $value, 'line' => $_line, 'col' => $_column]; ?>
 
 # ---- parameters and types ----
@@ -162,9 +162,9 @@ Postfix "an expression"
 
 Args "arguments" = Arg ...(COMMA Arg)* COMMA?
 Arg "an argument"
-    = name:Ident _ COLON @ _ value:Expr
+    = name:Ident _ COLON @ _ value:Value
         <? return ['kind' => 'named_arg', 'name' => $name, 'value' => $value, 'line' => $_line, 'col' => $_column]; ?>
-    | Expr
+    | Value
 
 Primary "a value"
     = text:Number      <? return ['kind' => 'number', 'text' => $text, 'line' => $_line, 'col' => $_column]; ?>
@@ -189,9 +189,9 @@ Primary "a value"
 Foreach "a foreach" = KW_FOREACH @ _ sequential:Sequential? LP _ source:Expr _ KW_AS _ key:ForKey? ref:Ref? value:Binding _ RP merge:Merge? _ body:ForBody
     <? return ['kind' => 'foreach', 'sequential' => $sequential, 'source' => $source, 'key' => $key, 'ref' => $ref, 'value' => $value, 'merge' => $merge, 'body' => $body, 'line' => $_line, 'col' => $_column]; ?>
 # foreach (…) => e is foreach (…) { yield e; } (a foreach always has a body)
-ForBody "a foreach body ({ … } or => value: a foreach used as a value takes no bare statement)"
+ForBody "a foreach body ({ … } or => value; one statement only where the foreach is a whole value or a statement, not an operand)"
     = Block
-    | ARROW @ _ value:Expr
+    | ARROW @ _ value:Value
         <? return ['kind' => 'block', 'stmts' => [['kind' => 'yield', 'key' => null, 'value' => $value, 'line' => $_line, 'col' => $_column]], 'value' => null, 'line' => $_line, 'col' => $_column]; ?>
 Sequential "sequential" = "sequential" !IdentChar _ <? return "sequential"; ?>
 ForKey "a key name (i =>)" = Ident _ ARROW _
@@ -204,6 +204,26 @@ If "an if" = KW_IF @ _ LP _ cond:Expr _ RP _ then:IfBlock else:Else?
     <? return ['kind' => 'if', 'cond' => $cond, 'then' => $then, 'else' => $else, 'line' => $_line, 'col' => $_column]; ?>
 Else "an else" = _ KW_ELSE @ _ (If | IfBlock)
 IfBlock "a block ({ … }; an if used as a value takes braces, or write c ? a : b)" = Block
+
+# ---- what ends a construct (round 102) ----
+# An expression never owns a `;`, a statement ends with one, and a construct whose grammar ends with a body (a block, or one
+# statement) owns no terminator: the body's `;` or `}` ends it, and whatever ends with that construct (a let, an assignment, a yield,
+# a function, a lambda). A `;` after a `}` there is an empty statement. Only a `}` continues an expression (`}.sum(n)`), never a
+# braceless body's `;`: a foreach with a bare statement body is a whole value (a let's, an argument's, an item's, a yield's) or a
+# statement, never an operand.
+BodyEnd "a value that ends with a body"
+    = ForS
+    | params:LambdaParams _ ARROW _ body:BodyEnd
+        <? return ['kind' => 'lambda', 'params' => $params, 'body' => $body, 'line' => $_line, 'col' => $_column]; ?>
+    | v:(If | Foreach | !RecordStart Block) !Continues <? return $v; ?>
+# a whole value: one that ends with a body, or an expression
+Value "a value" = BodyEnd | Expr
+# a value and its end: its body's, or its own `;`
+ExprEnd "a value (ending with a body, or with ;)" = BodyEnd | v:Expr _ SEMI <? return $v; ?>
+AssignEnd "a value (ending with a body, or with ;)" = BodyEnd | AssignBody | AssignSemi
+AssignSemi = v:Assign _ SEMI <? return $v; ?>
+AssignBody = target:Postfix _ op:AssignOp _ value:(BodyEnd | AssignBody)
+    <? return ['kind' => 'assign', 'op' => $op, 'target' => $target, 'value' => $value, 'line' => $_line, 'col' => $_column]; ?>
 
 # ---- braceless bodies (round 102) ----
 # An expression never owns a `;`, a statement always ends with one, a block ends with `}`. A statement if, else or foreach takes a
@@ -232,27 +252,32 @@ ElseBody "a body: { … } or one statement ending in ;" = !KW_IF stmt:OneStmt
 BracelessStmt "a statement" = expr:(IfS | ForS)
     <? return ['kind' => 'expr_stmt', 'expr' => $expr, 'line' => $_line, 'col' => $_column]; ?>
 
-Items "array items" = Expr ...(COMMA Expr)* COMMA?
+Items "array items" = Value ...(COMMA Value)* COMMA?
 Record "a record" = LC _ fields:Fields _ RC <? return ['kind' => 'record', 'fields' => $fields, 'line' => $_line, 'col' => $_column]; ?>
 RecordStart = LC _ (FieldName | String) _ COLON
 # What continues an expression after a closing brace: `foreach (…) { … }.sum(n)`, `{ … } * s`, `if (…) { … } else …`
 Continues = _ (DOT | "[" | "(" | "?" | /[|&=!<>^+\-*\/%@\\]/)
 Fields "record fields" = Field ...(COMMA Field)* COMMA?
-Field "a record field (name: value)" = name:FieldName _ COLON @ _ value:Expr
+Field "a record field (name: value)" = name:FieldName _ COLON @ _ value:Value
         <? return ['kind' => 'field_init', 'name' => $name, 'value' => $value, 'line' => $_line, 'col' => $_column]; ?>
     # a key that isn't a name, as a literal string (round 77): { "rope-type": "linear" }; "dim" is the field dim
-    | QUOTE key:StringBody QUOTE _ COLON @ _ value:Expr
+    | QUOTE key:StringBody QUOTE _ COLON @ _ value:Value
         <? return ['kind' => 'field_init', 'name' => $key, 'quoted' => true, 'value' => $value, 'line' => $_line, 'col' => $_column]; ?>
 
 # A block: statements, then its value. An `if` is a statement when more follows it; at the end it is the value.
 Block "a block" = LC @ _ stmts:Item* value:Expr? _ RC
     <? return ['kind' => 'block', 'stmts' => $stmts, 'value' => $value, 'line' => $_line, 'col' => $_column]; ?>
-Stmt "a statement" = Use _ | Let _ | Yield _ | BracelessStmt _ | ExprStmt _ | BlockStmt _
-ExprStmt "an expression statement" = expr:Assign _ SEMI
+Stmt "a statement" = Use _ | Let _ | Yield _ | BracelessStmt _ | ExprStmt _ | BlockStmt _ | Empty _
+ExprStmt "an expression statement" = expr:(AssignBody | AssignSemi)
     <? return ['kind' => 'expr_stmt', 'expr' => $expr, 'line' => $_line, 'col' => $_column]; ?>
+# a `;` after a construct that ends with a body (which owns none): an empty statement, nothing in the tree
+Empty = SEMI <? return null; ?>
 BlockStmt "a statement" = expr:(If | Foreach | !RecordStart Block) !Continues &(_ !RC !$)
     <? return ['kind' => 'expr_stmt', 'expr' => $expr, 'line' => $_line, 'col' => $_column]; ?>
-Yield "a yield" = KW_YIELD @ _ YieldBody _ SEMI
+Yield "a yield" = KW_YIELD @ _ y:(YieldBodyEnd | YieldSemi) <? return $y; ?>
+YieldBodyEnd = value:BodyEnd
+        <? return ['kind' => 'yield', 'key' => null, 'value' => $value, 'line' => $_line, 'col' => $_column]; ?>
+YieldSemi = y:YieldBody _ SEMI <? return $y; ?>
 YieldBody "a value or key => value"
     = key:Unary _ ARROW _ value:Expr
         <? return ['kind' => 'yield', 'key' => $key, 'value' => $value, 'line' => $_line, 'col' => $_column]; ?>

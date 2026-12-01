@@ -14,6 +14,6 @@ pick(cfg) => if (cfg.kind == "full") { 1 } else { 2 };
     if (count > 3) count = 0; else count += 1;
     if (count > 0) if (count > 1) count = 2; else count = 1;
     count += 1;
-    let flat = foreach (z as row) { foreach (row as e) yield e; };
+    let flat = foreach (z as row) foreach (row as e) yield e;
     { pick: pick(cfg), pos: pos, count: count, flat: flat }
 }
