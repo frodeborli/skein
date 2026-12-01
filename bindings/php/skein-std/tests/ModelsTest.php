@@ -356,6 +356,23 @@ t('generator: generateBatch() (round 98) runs sequences in step: each sequence\'
     }
 });
 
+t('generator: generateBatch() (round 103) of 16 and 32 rows on a GPU, past the first rows-a-pass limit (8): the call runs as pieces of rows, each writing its rows of the call\'s device tensors and reading its rows of them, and gives the tokens of generate() (it failed: the ggml plugin read and wrote no part of a device tensor, the pieces fell back to the reference backend, which cannot decompose gated_delta_rule without its sizes: "the number of tokens of gated_delta_rule() must be known")', function () {
+    $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-cpu')))[0] ?? null;
+    if (!$gpu) { echo "  (skipped: no ggml GPU)\n"; return; }
+    $dir = __DIR__ . '/data/qwen3_5-tiny';
+    foreach ([16, 32] as $n) {
+        // (rows a pass held at 8: every call of more rows runs in pieces; the tokens are those of calls of 8 rows, as a pass of 8 computes a row
+        // the same whichever rows share it. Not generate()'s: one row alone and 8 rows differ by rounding, and the tiny model has near ties)
+        $g = new Skein\models\Generator(mload($dir, 'ggml', slots: $n, settings: ['maxBatch' => 8]), 32, ['backend' => 'ggml', 'device' => $gpu]);
+        $prompts = array_map(fn($k) => [1 + ($k * 7) % 100], range(0, $n - 1));
+        $collect = function (iterable $it, int $base = 0) { $r = []; foreach ($it as $toks) foreach ($toks as $k => $t) $r[$base + $k][] = $t; ksort($r); return $r; };
+        $want = [];
+        foreach (array_chunk($prompts, 8) as $c => $ps) $want += $collect($g->generateBatch($ps, 4), 8 * $c);
+        $got = $collect($g->generateBatch($prompts, 4));
+        check(count($got) === $n && $got === $want, "$n rows: " . json_encode($got) . ' want ' . json_encode($want));
+    }
+});
+
 t('generator: slot pools: a slot is reused by the next sequence; 7 concurrent sequences over 3 slots all complete, take their slots first come first served, and equal their runs alone; a pool of no slot fails at once; a model loaded with other slots makes a generator of that many', function () {
     $backend = isset(Skein\backends()['ggml']) ? 'ggml' : 'reference';   // (ggml: its batch form permutes 5 dimensions, round 38)
     $m = mload(__DIR__ . '/data/qwen3_5-tiny', $backend);

@@ -433,6 +433,7 @@ bool same_memory(const ggml_tensor *a, const ggml_tensor *b)
 /* the device tensor of m: its own, or one that m views whole (any shape of the same bytes) */
 bool gt_home(GT *g);
 GT *gt_of_(const DLManagedTensorVersioned *m);
+int64_t numel(const DLTensor &t);
 /* the device tensor of m (null: m is not one), brought back to its device when a project moved it to host memory */
 GT *gt_of(const DLManagedTensorVersioned *m)
 {
@@ -451,6 +452,23 @@ GT *gt_of_(const DLManagedTensorVersioned *m)
 	int64_t n = 1;
 	for (int i = 0; i < d.ndim; i++) n *= d.shape[i];
 	return n == ggml_nelements(g->t) && d.dtype.bits == g->m.dl_tensor.dtype.bits && d.dtype.code == g->m.dl_tensor.dtype.code ? g : nullptr;
+}
+
+/* (round 103) m a contiguous view of part of a device tensor of the plugin's, in its dtype (a pipeline's piece of a call: its rows), plainly laid
+ * out with one element a block: that tensor, *first its first element */
+GT *gt_view_of(const DLManagedTensorVersioned *m, int64_t *first)
+{
+	if (!m) return nullptr;
+	const DLTensor &d = m->dl_tensor;
+	size_t es = (size_t)d.dtype.bits / 8;
+	if (d.device.device_type != kDLExtDev || d.device.device_id < DEV_BASE || !contiguous(d) || es == 0 || d.dtype.bits % 8 || d.byte_offset % es) return nullptr;
+	{ std::lock_guard<std::mutex> lk(gt_mu); if (!gt_live.count(d.data)) return nullptr; }
+	GT *g = (GT *)d.data;
+	if (g->away) gt_home(g);
+	if (g->layout != LAYOUT_PLAIN || ggml_blck_size(g->t->type) != 1 || !ggml_is_contiguous(g->t) || d.dtype.bits != g->m.dl_tensor.dtype.bits || d.dtype.code != g->m.dl_tensor.dtype.code
+		|| (int64_t)(d.byte_offset / es) + numel(d) > ggml_nelements(g->t)) return nullptr;
+	*first = (int64_t)(d.byte_offset / es);
+	return g;
 }
 
 /* a new device tensor of dtype dt (ggml type gt) and shape; the ggml tensor has the reversed shape */
@@ -5778,6 +5796,25 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			continue;
 		}
 		if (ggml_nbytes(leaf) == 0) continue;   /* (no elements: nothing to upload, and ggml gives such a leaf no memory) */
+		int64_t first = 0;
+		if (GT *vg = gt ? nullptr : gt_view_of(t, &first)) {   /* (round 103) rows of a device tensor of this device, a pipeline piece's: read where they are */
+			const int64_t n = numel(t->dl_tensor);
+			if (vg->dev == pl->dev && vg->t->type == leaf->type && n == ggml_nelements(leaf) && ggml_is_contiguous(leaf)) {
+				if (is.bound && leaf->type == GGML_TYPE_I32) {   /* (exact_ints(), as above) */
+					std::vector<int32_t> x((size_t)n);
+					ggml_backend_tensor_get(vg->t, x.data(), (size_t)first * 4, (size_t)n * 4);
+					for (size_t q = 0; q < x.size(); q++)
+						if (x[q] < -is.bound || x[q] > is.bound) {
+							for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
+							for (auto *m : made) if (m) m->deleter(m);
+							return fail_elsewhere("ggml: an input of %s holds %lld (element %zu), past its exact range here (run it on another device)", sk_dtype_name((sk_dtype)is.dt), (long long)x[q], q);
+						}
+				}
+				restore.push_back({ leaf, { leaf->data, leaf->buffer } });
+				leaf->data = (uint8_t *)vg->t->data + (size_t)first * ggml_type_size(leaf->type); leaf->buffer = vg->buf;
+				continue;
+			}
+		}
 		if (t->dl_tensor.device.device_type != kDLCPU || !contiguous(t->dl_tensor)) return fail(SK_E_UNSUPPORTED, "ggml: an input in memory it cannot read (a contiguous host or ggml tensor)");
 		uint8_t *at = (uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset;
 		if (is.bound && (is.dt == SK_INT64 || is.dt == SK_UINT64 || is.dt == SK_INT32 || is.dt == SK_UINT32)) {   /* (exact_ints(): its arithmetic in Float32 took it within is.bound) */
@@ -6354,6 +6391,21 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			uint8_t *d = (uint8_t *)dst->dl_tensor.data + dst->dl_tensor.byte_offset;
 			xf.get_held(o.t, s.dtype, d, s.ndim ? s.dims[s.ndim - 1] : 1, o.layout == LAYOUT_HEADS_T);
 			continue;
+		}
+		int64_t first = 0;
+		if (GT *pg = dst && !dg ? gt_view_of(dst, &first) : nullptr) {
+			/* (round 103) rows of a device tensor (a pipeline's piece of a call writes its rows of the call's results: generateBatch() of 16 rows on
+			 * ggml-cuda, in pieces of 8, fell back to the reference backend, which cannot decompose gated_delta_rule without its sizes) */
+			if (pg->dev == pl->dev && o.layout == LAYOUT_PLAIN && o.t->type == pg->t->type && ggml_is_contiguous(o.t) && numel(dst->dl_tensor) == ggml_nelements(o.t)) {
+				ggml_tensor v = *pg->t;
+				v.data = (uint8_t *)pg->t->data + (size_t)first * ggml_type_size(o.t->type);
+				for (int a = 0; a < GGML_MAX_DIMS; a++) { v.ne[a] = o.t->ne[a]; v.nb[a] = o.t->nb[a]; }
+				v.view_src = nullptr; v.view_offs = 0;
+				xf.copy(o.t, &v);
+				gt_written(pg);
+				pg->ranged = false;
+				continue;
+			}
 		}
 		if (dst) { st = fail(SK_E_UNSUPPORTED, "ggml: a destination in memory it cannot write"); break; }
 		if (pl->host_results) {   /* (option host_results: a stage of a pipeline hands its results on through host memory, read here on the device's worker) */
@@ -6965,10 +7017,13 @@ sk_status g_run_async(void *, void *plan, const DLManagedTensorVersioned *const 
 sk_status g_transfer(void *, const DLManagedTensorVersioned *src, const char *dst_device, DLManagedTensorVersioned **out)
 {
 	GT *sg = gt_of(src);
+	int64_t first = 0;
+	GT *vg = sg ? nullptr : gt_view_of(src, &first);   /* (round 103: rows of a device tensor, a pipeline piece's) */
 	int d = dev_by_name(dst_device);
-	DevLock dl(sg ? sg->dev : -1, d);
+	DevLock dl(sg ? sg->dev : vg ? vg->dev : -1, d);
 	std::lock_guard<std::recursive_mutex> lk(g_mu);
 	gt_wait_w(sg);
+	gt_wait_w(vg);
 	if (sg && sg->layout != LAYOUT_PLAIN) gt_wait(sg);   /* (transposed in place to be read) */
 	if (d >= 0) {   /* into ggml memory: from the host or from a ggml device */
 		int dt;
@@ -6993,6 +7048,28 @@ sk_status g_transfer(void *, const DLManagedTensorVersioned *src, const char *ds
 		&& numel(sd) == 0 && sd.ndim <= SK_MAX_NDIM) {   /* (no elements: a view of no memory of ours, which gt_of() cannot find) */
 		HostT *h = new HostT();
 		h->mem = malloc(1);
+		h->m.version = { DLPACK_MAJOR_VERSION, DLPACK_MINOR_VERSION };
+		h->m.dl_tensor = sd;
+		for (int i = 0; i < sd.ndim; i++) h->shape[i] = sd.shape[i];
+		h->m.dl_tensor.data = h->mem;
+		h->m.dl_tensor.byte_offset = 0;
+		h->m.dl_tensor.device = { kDLCPU, 0 };
+		h->m.dl_tensor.shape = h->shape;
+		h->m.dl_tensor.strides = nullptr;
+		h->m.manager_ctx = h;
+		h->m.deleter = [](DLManagedTensorVersioned *m) { HostT *x = (HostT *)m->manager_ctx; free(x->mem); delete x; };
+		*out = &h->m;
+		return SK_OK;
+	}
+	if (vg && !strcmp(dst_device, "cpu")) {
+		const int64_t n = numel(sd);
+		const size_t gs = ggml_type_size(vg->t->type), es = (size_t)sd.dtype.bits / 8;
+		std::vector<uint8_t> b((size_t)n * gs);
+		if (n) ggml_backend_tensor_get(vg->t, b.data(), (size_t)first * gs, b.size());
+		HostT *h = new HostT();
+		h->mem = malloc(n ? (size_t)n * es : 1);
+		if (held(vg->dt) == vg->dt) memcpy(h->mem, b.data(), b.size());
+		else from_held(vg->dt, b.data(), h->mem, n, last_dim(sd));
 		h->m.version = { DLPACK_MAJOR_VERSION, DLPACK_MINOR_VERSION };
 		h->m.dl_tensor = sd;
 		for (int i = 0; i < sd.ndim; i++) h->shape[i] = sd.shape[i];
