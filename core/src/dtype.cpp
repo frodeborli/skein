@@ -528,6 +528,11 @@ void convert(int src_dtype, const uint8_t *src, int64_t src_stride, int dst_dtyp
 		}
 		return;
 	}
+	if (sp && dtypes[src_dtype].block && dst_dtype == SK_FLOAT32) {   /* (round 101) a block-quantised row into Float32, the values quant_get()'s: without the
+		                                                                * dispatch of load() and store() per element (a host lookup of a prompt's rows) */
+		for (int64_t k = 0; k < n; k++) { const float v = (float)quant_get(src_dtype, src, k); memcpy(dst + k * dst_stride * 4, &v, 4); }
+		return;
+	}
 	for (int64_t k = 0; k < n; k++) {
 		wide w;
 

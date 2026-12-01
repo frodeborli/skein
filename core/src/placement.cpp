@@ -13,6 +13,7 @@
 #include "place/plc.h"
 
 #include <algorithm>
+#include <thread>
 #include <chrono>
 #include <cmath>
 #include <sys/stat.h>
@@ -1414,8 +1415,24 @@ sk_status gather_rows(const DLManagedTensorVersioned *tab, const DLManagedTensor
 			free(h->mem); delete h; if (moved) moved->deleter(moved);
 			return pfail(SK_E_VALUE, "take(): index %" PRId64 " is out of bounds for axis 0 with size %" PRId64, id[k], rows);
 		}
-		if (odt == tdt) memcpy(h->mem + (size_t)k * outbytes, tb + (size_t)r * rowbytes, rowbytes);
-		else sk_convert(tdt, tb + (size_t)r * rowbytes, 1, odt, h->mem + (size_t)k * outbytes, 1, rowelems);
+		id[k] = r;
+	}
+	/* the rows, converted as they are copied: (round 101) a prompt's rows over threads, a block-quantised row's conversion about 0.1 ms (a
+	 * 512-token chunk of an 8B Q4_K_M model: 63 ms on one thread, the GPU idle meanwhile) */
+	auto copy_rows = [&](int64_t k0, int64_t k1) {
+		for (int64_t k = k0; k < k1; k++) {
+			if (odt == tdt) memcpy(h->mem + (size_t)k * outbytes, tb + (size_t)id[k] * rowbytes, rowbytes);
+			else sk_convert(tdt, tb + (size_t)id[k] * rowbytes, 1, odt, h->mem + (size_t)k * outbytes, 1, rowelems);
+		}
+	};
+	const int64_t work = odt == tdt ? n * (int64_t)rowbytes / 64 : n * rowelems * 30;   /* (about the nanoseconds of one thread's copy: a converted element ~30) */
+	const int nt = (int)std::min<int64_t>({ (int64_t)std::max(1u, std::thread::hardware_concurrency() / 2), 16, work / 1000000 });   /* (a thread a millisecond of it) */
+	if (nt <= 1) copy_rows(0, n);
+	else {
+		std::vector<std::thread> th;
+		for (int t = 1; t < nt; t++) th.emplace_back(copy_rows, n * t / nt, n * (t + 1) / nt);
+		copy_rows(0, n / nt);
+		for (auto &x : th) x.join();
 	}
 	if (shape) for (int a = 0; a < nd; a++) h->shape[a] = shape[a];
 	else {
