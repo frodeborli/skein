@@ -272,6 +272,43 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 		c->bytes_max[q] = step_bytes(c, s, true);
 		c->bytes_typ[q] = step_bytes(c, s, false);
 	}
+	{   /* (round 103) a gather of weights (a take from a weight, or its converted copy) read only through casts, reshapes and permutes by products:
+		 * an indexed product (ggml's mul_mat_id) reads the selected weights where they are, and the gathered copy is never made. Counted, it
+		 * came to 16 GB for one MoE layer of Qwen3.8-35B-A3B on a 512-token prompt (8 experts a token, cast to Float32): 48 GB of activations,
+		 * 385 GB with 8 slots, and the model "did not fit" a 3090 and a 46 GB remote device that runs it alone */
+		int32_t *chain = emalloc((p->nsteps + 1) * sizeof(int32_t));
+		bool *lk = ecalloc(p->nsteps + 1, 1);   /* (a lookup in a table kept in host memory: its rows are copied and sent) */
+		if (in->params && !in->lookups_on_device) pl_lookup_only(p, in->params, false, lk);
+		for (uint32_t q = 0; q < c->n; q++) {
+			int32_t t = c->op_step[q];
+			const sk_step *s = &p->steps[t];
+			if (s->kind != SK_STEP_OP || s->op != SKOP_TAKE || s->noperands < 2 || lk[t]) continue;
+			int32_t w = s->operands[0];
+			if (!(p->steps[w].kind == SK_STEP_PARAM || c->folded[w])) continue;
+			uint32_t n = 0, done = 0;
+			bool ok = true;
+			chain[n++] = t;
+			while (ok && done < n) {   /* every reader of the chain: a cast, reshape or permute (the chain goes on), or a product */
+				int32_t x = chain[done++];
+				bool read = false;
+				for (int32_t r = x + 1; ok && r < (int32_t)p->nsteps; r++) {
+					const sk_step *rs = &p->steps[r];
+					for (uint32_t j = 0; ok && j < rs->noperands; j++) {
+						if (rs->operands[j] != x) continue;
+						read = true;
+						if (rs->kind == SK_STEP_OP && rs->op == SKOP_MATMUL) continue;
+						if (rs->kind == SK_STEP_OP && (rs->op == SKOP_CAST || rs->op == SKOP_RESHAPE || rs->op == SKOP_PERMUTE_DIMS) && c->step_pos[r] >= 0 && n < p->nsteps) { chain[n++] = r; break; }
+						ok = false;
+					}
+				}
+				for (uint32_t k = 0; ok && k < p->noutputs; k++) if (p->outputs[k] == x) ok = false;
+				if (!read) ok = false;
+			}
+			if (!ok) continue;
+			for (uint32_t k = 0; k < n; k++) { int32_t pq = c->step_pos[chain[k]]; if (pq >= 0) c->bytes_max[pq] = c->bytes_typ[pq] = 0; }
+		}
+		efree(chain); efree(lk);
+	}
 	{   /* the activation bytes alive across each cut: produced before it, used at or after it */
 		int64_t *dt = ecalloc(c->n + 2, sizeof(int64_t)), *dm = ecalloc(c->n + 2, sizeof(int64_t));
 		int32_t *last = emalloc((p->nsteps + 1) * sizeof(int32_t));
