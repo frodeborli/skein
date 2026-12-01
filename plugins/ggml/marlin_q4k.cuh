@@ -287,7 +287,23 @@ static __global__ void __launch_bounds__(WARPS * 32, MINB) q4k_mma_kernel(const 
 				}
 			}
 		}
-		{   // the superblock done: its sums scaled (exact: a power of two) into the slice's; the slice done: those into y
+		if (G == 1) {   // one superblock a slice (atomicAdd's sums; the ordered ones of one superblock): its sums, unscaled, into y as they are
+			const int tile0 = tile_of(it);
+#pragma unroll
+			for (int mt = 0; mt < MT; mt++)
+#pragma unroll
+				for (int nt = 0; nt < NT; nt++)
+#pragma unroll
+					for (int l = 0; l < 4; l++) {
+						const int row = (tile0 + mt) * 16 + D[mt][nt].get_i(l), col = nt * 8 + D[mt][nt].get_j(l);
+						if (col < B) {
+							const float v = D[mt][nt].x[l] * __int_as_float((127 + xexp[col]) << 23);
+							if (part) part[((size_t)kslice * B + col) * N + row] = v;
+							else atomicAdd(y + (size_t)col * N + row, v);
+						}
+						D[mt][nt].x[l] = 0.0f;
+					}
+		} else {   // the superblock done: its sums scaled (exact: a power of two) into the slice's; the slice done: those into y
 			const int tile0 = tile_of(it / sbn);
 #pragma unroll
 			for (int mt = 0; mt < MT; mt++)
