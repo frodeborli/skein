@@ -41,6 +41,9 @@ function t(string $name, callable $fn): void
         $GLOBALS['__t']['fail']++;
         echo "FAIL $name: ", get_class($e), ': ', $e->getMessage(), "\n    at ", $e->getFile(), ':', $e->getLine(), "\n";
     }
+    // (round 100) a test's models, plans and devices' memory are freed before the next: a reference cycle among its objects kept a
+    // 12B model's 7.5 GB on the card until PHP's collector ran, and a later test ran out of device memory
+    gc_collect_cycles();
 }
 
 function check(bool $ok, string $msg = 'assertion failed'): void
