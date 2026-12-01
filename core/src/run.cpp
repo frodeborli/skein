@@ -151,7 +151,7 @@ struct Batcher {
 	 * of this queue whose caller has not taken its results (it comes back with its next call: expected at the run's end and the callers'
 	 * turnaround), the rows of a done pass of the stage before (expected now), a pipeline call through the first stage (expected when it has
 	 * been through the later stages and back) */
-	struct Owe { int64_t eta = 0, rows = 0, tokens = 0, ready = 0; bool onward = false; };   /* (onward: a piece's run, whose rows go on to the next
+	struct Owe { int64_t eta = 0, rows = 0, tokens = 0, ready = 0; bool onward = false, ring = false; };   /* (onward: a piece's run, whose rows go on to the next
 	                                                                                           * stage, not back here: not expected) */
 	std::unordered_map<const void *, Owe> owe_at;
 	/* (round 103) the measured passes: per bucket of tokens (exact up to 64, then powers of two) the time of a pass, an average of the last ones */
@@ -174,17 +174,24 @@ struct Batcher {
 	static int64_t bucket(int64_t t) { if (t <= 64) return std::max<int64_t>(1, t); int64_t b = 64; while (b < t) b *= 2; return b; }
 	/* the time of a pass of t tokens: measured, else from the nearest measured ones (between two: on the line through them; past the largest:
 	 * its time per token; below the smallest: its time); 0 when nothing is measured */
+	/* the time of a pass of t tokens: a + b t, fitted (least squares, each size weighted by how often it ran, at most 8) to the passes it ran;
+	 * from one size alone, a pass is taken to cost the same at any size (b = 0: a decode step is mostly its fixed cost). Until round 103's
+	 * fit, a size past the largest measured was extrapolated in proportion: a stage measured at 1 row (120 ms on ggml-rpc) took 15 rows
+	 * to cost 1.8 s and never waited for them */
 	double est(int64_t t) const
 	{
 		if (pass_ns.empty()) return 0;
 		t = std::max<int64_t>(1, t);
-		auto hi = pass_ns.lower_bound(t);
-		if (hi != pass_ns.end() && hi->first == t) return hi->second.ns;
-		if (hi == pass_ns.begin()) return hi->second.ns;
-		auto lo = std::prev(hi);
-		if (hi == pass_ns.end()) return lo->second.ns * std::max(1.0, (double)t / (double)lo->first);
-		double f = (double)(t - lo->first) / (double)(hi->first - lo->first);
-		return lo->second.ns + f * (hi->second.ns - lo->second.ns);
+		double sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+		for (auto &e : pass_ns) {
+			double w = (double)std::min<int64_t>(8, e.second.n), x = (double)e.first, y = e.second.ns;
+			sw += w; sx += w * x; sy += w * y; sxx += w * x * x; sxy += w * x * y;
+		}
+		double den = sw * sxx - sx * sx, b = den > 0 ? (sw * sxy - sx * sy) / den : 0, a;
+		if (b < 0) b = 0;
+		a = (sy - b * sx) / sw;
+		if (a < 0) { a = 0; b = sxx > 0 ? sxy / sxx : 0; }
+		return a + b * (double)t;
 	}
 	void record(int64_t rows, int64_t tokens, int64_t start, int64_t end)
 	{
@@ -259,12 +266,19 @@ struct Batcher {
 		std::sort(v.begin(), v.end(), [](const Owe *a, const Owe *b) { return a->eta < b->eta; });
 		int64_t kr = 0, kt = 0;
 		for (const Owe *o : v) {
-			if ((double)(now - o->eta) > tn / 4) continue;   /* (overdue by more than a quarter of a pass: no longer expected soon) */
+			/* (overdue: due now. Rows that the estimate expected earlier, a hand-over over a slow link, are still worth waiting for while
+			 * waiting pays; overdue by more than a pass, they are no longer expected) */
+			if ((double)(now - o->eta) > tn / 4) continue;
 			double d = std::max<double>(0, (double)(o->eta - now));
 			if (d > tn) break;
+			/* (ring: a pipeline call on its way back around the whole pipeline, its caller to come back. Waited for only when it is close
+			 * behind (a quarter of a pass): further back, it is the other group of a pipeline that keeps a group in each stage, and waiting
+			 * for it merged the groups into one, the stages then taking turns idling: two stages of 100 ms and 32 rows ran 91 rows a
+			 * second against 131) */
+			if (o->ring && d > tn / 4) continue;
 			if (kr + o->rows > room_rows || (room_tokens > 0 && kt + o->tokens > room_tokens)) break;
 			kr += o->rows; kt += o->tokens;
-			if ((d + est(tokens + kt)) / (double)(tokens + kt) < tn / (double)std::max<int64_t>(1, tokens)) { wake = o->eta + (int64_t)(tn / 4) + 1000; return true; }
+			if ((d + est(tokens + kt)) / (double)(tokens + kt) < tn / (double)std::max<int64_t>(1, tokens)) { wake = std::max<int64_t>(o->eta, now) + (int64_t)(tn / 8) + 1000; return true; }
 		}
 		return false;
 	}
@@ -1435,6 +1449,7 @@ static void pipe_pump(sk_job *j)
 					std::lock_guard<std::recursive_mutex> bl(b0->mu);
 					j->bat = b0; j->owes = true;
 					b0->owe(j, now_ns() + (int64_t)(rest + b0->turn_ns), j->rows, j->tokens);
+					b0->owe_at[j].ring = true;
 				}
 			}
 			for (auto it = p->vals.begin(); it != p->vals.end();) {   /* hand-overs that no later stage reads */

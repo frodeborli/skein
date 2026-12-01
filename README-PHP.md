@@ -292,12 +292,14 @@ device, with its own coalescing queue and its own limits. A graph on one device 
   front of it; each stage runs what has accumulated there, so a slow later stage runs bigger passes, and a decode round is not one pass per stage
   in lockstep: sequences flow through independently (each sequence's tokens stay in order: a sequence has one step in flight).
 - **The gather rule** (each queue, when its device is free and it has rows to run): it runs them now, unless rows on their way are expected within
-  about the time of this pass and waiting for them is cheaper a token. With `t(n)` the measured time of a pass of `n` tokens, the `n` tokens
+  about the time of this pass and waiting for them is cheaper a token. With `t(n) = a + b n` fitted to the passes it ran (least squares; from
+  one size alone `b = 0`, a pass costing the same at any size), the `n` tokens
   queued, and the rows on their way in the order they are expected (`k` tokens of them due in `d`, the last of them): it waits when `d <= t(n)`
   and `(d + t(n + k)) / (n + k) < t(n) / n` for some such prefix, within the pass's limits, and is woken when they are due (a quarter of a pass
   late, they are no longer counted). What is on its way: the rows of a pass running in the stage before (due when that pass ends, by its measured
   time), what waits or is on its way there (one of its passes later), and calls whose callers have not come back yet (due after the stages they
-  are still to go through and the callers' measured turnaround). Before anything is measured it waits for what is on its way, as before round
+  are still to go through and the callers' measured turnaround); those are waited for only when they are within a quarter of a pass, as further
+  back they are the other group of a pipeline that keeps about one group in each stage (two stages of 100 ms, 32 callers: two groups of 16). Before anything is measured it waits for what is on its way, as before round
   103. The time it waits counts as the pass's cost (its device does nothing meanwhile), so it waits only for rows that are due soon and that a
   pass takes nearly for free (a decode step is memory-bound: its time hardly grows with its rows).
 - Another machine's device: `SKEIN_GGML_RPC=host:port[,...]` (a ggml built with GGML_RPC, `ggml-rpc-server` on the other end) adds ggml devices
