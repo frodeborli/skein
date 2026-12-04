@@ -708,6 +708,12 @@ form is kept (no reshape around the product). Metal's scaling stops at B = 4 for
   chosen each time (the 3090 alone: 37.4 / 230.5 / 551.2): a device added does not make the default slower. Forced into two stages (the
   remote device capped at 11 GB): 29.6 / 102.4 / 167.2 at B=1/8/32, the remote stage busy about 40% and its link most of its time;
   ggml-rpc's per-pass cost decides, not the scheduler (a Skein-native remote stage is its own round).
+- Gemma 3 12B Q4_K_M's greedy contract (round 103 gates: BROKEN, prompt 0 token 34, gap 0.359) is the own Q4_K product's atomic sums, not a
+  round-103 change: HEAD three times gave kept, kept, BROKEN (prompt 0 equal; equal; token 34), and the build before the round broke
+  prompt 4 once; with q4k_mma_sums 'ordered' three runs were bit-identical and kept (643 equal positions). An earlier near-tie decided by
+  the order of the sums leads to a later gap above the bound, as Qwen3-8B's did in round 102.
+- Pipelines on unified memory (round 103): the project's turns were per physical device, and ggml-metal and ggml-cpu are both "host": the
+  two stages of a pipeline on a Mac took turns (72 rows a second against 147). Turns are per device in host memory now (project.cpp).
 - Bugs found on the way (round 103), each with a test: a pipeline piece's row views of device tensors (generateBatch() of 16+ rows on a
   GPU fell back to the reference backend); a Generator without slots as a pipeline (placed for each shape now); an MoE's gathered expert
   weights counted as activations (Qwen3.8-35B-A3B "did not fit" 70 GB); a failed run that freed its caller's destinations (a pipeline
