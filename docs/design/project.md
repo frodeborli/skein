@@ -214,7 +214,9 @@ given back at its end.
 > tensors (a KV cache bound to two graphs) likewise. Leases are counted (running, runs) but never wait (step 6).
 >
 > In a project made with `new Project(...)` every run takes a *turn* on each physical device of
-> its plan: one run at a time per device, granted by rank, then first come first served. (The default project schedules nothing; it
+> its plan: one run at a time per device, granted by rank, then first come first served. Host memory is the exception (round 103): there
+> the turn is per device, since a GPU of unified memory (ggml-metal) and the CPU compute apart; as one physical device the two stages of
+> a pipeline on a Mac took turns and never computed at the same time. Two targets of one card still take turns. (The default project schedules nothing; it
 > only checks budgets once some are set, so code without a Project runs exactly as before.) A run that cannot have its turn or its memory
 > yet becomes a waiting job; in a fiber it suspends through the waiter, without fibers `compute()` blocks. A higher-ranked graph that has
 > just ended a run keeps the device for a short **hold window** (twice the gap it usually leaves between its runs, between 0.5 ms and

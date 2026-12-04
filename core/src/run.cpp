@@ -12,6 +12,8 @@
 #include <string_view>
 #include <cstdio>
 #include <set>
+#include <cassert>
+#include <cmath>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -151,7 +153,7 @@ struct Batcher {
 	 * of this queue whose caller has not taken its results (it comes back with its next call: expected at the run's end and the callers'
 	 * turnaround), the rows of a done pass of the stage before (expected now), a pipeline call through the first stage (expected when it has
 	 * been through the later stages and back) */
-	struct Owe { int64_t eta = 0, rows = 0, tokens = 0, ready = 0; bool onward = false, ring = false; };   /* (onward: a piece's run, whose rows go on to the next
+	struct Owe { int64_t eta = 0, rows = 0, tokens = 0, ready = 0; bool onward = false, ring = false, live = true; };   /* (onward: a piece's run, whose rows go on to the next
 	                                                                                           * stage, not back here: not expected) */
 	std::unordered_map<const void *, Owe> owe_at;
 	/* (round 103) the measured passes: per bucket of tokens (exact up to 64, then powers of two) the time of a pass, an average of the last ones */
@@ -167,6 +169,13 @@ struct Batcher {
 	uint64_t waits = 0, gathers = 0;   /* stats: passes the gather rule held back for coming rows, and how many of those got them */
 	std::map<int64_t, uint64_t> sizes; /* stats: passes by rows */
 	int64_t wait_from = 0;             /* (a pass held back since) */
+	std::weak_ptr<Batcher> next;       /* (round 103) the queue of the stage after (what this one's passes hand over to) */
+	/* (round 103) pipeline calls whose results are ready and whose callers are expected back with their next call (first stage): when the results
+	 * were ready, rows, tokens; consumed one a call, oldest first. back_ns: the time from results to the next call (an average) */
+	struct Back { int64_t ready, rows, tokens; };
+	std::deque<Back> back_q;
+	double back_ns = 0, back_dev = 0;  /* (and its mean deviation: callers of one pass come back spread out, one host thread resuming them in turn) */
+	uint64_t gather_with_other = 0;    /* (round 103) decisions to wait while the stage before or after was waiting too (never, by the rule: stats) */
 	std::weak_ptr<Batcher> prev;       /* (round 103) the queue of the stage before, in a pipeline: what is on its way there comes here after its pass */
 	int64_t busy_since = 0;            /* (the pass on the device started then) */
 	~Batcher() { for (auto &e : graphs) sk_graph_release(e.second); }
@@ -234,21 +243,40 @@ struct Batcher {
 	 * tokens, against this pass's time over its own. Nothing measured yet: it waits for what is on its way (the first passes measure) */
 	/* what is on its way here: its own owes, and through the stages before, what waits or is on its way there, expected after their passes
 	 * (each stage's queue a pass, a FIFO) */
-	void coming(std::vector<Owe> &v, int64_t now, double add, int depth)
+	/* (round 103) what may be waited for: rows inside a pass that is running (or done, its callers taking the results), with a known end; the
+	 * callers of a pipeline's done calls coming back; and the stage before's queue. Never rows in a later stage's queue (a pipeline call on its
+	 * way back to the first stage counts once it is in a pass of the last stage): the first stage waiting for rows in the second's queue, the
+	 * second for rows in the first's, idled both (the Mac: two stages of 100 ms ran 72 rows a second against 140). The waits point back along
+	 * the pipeline and end at passes that run and callers: no cycle */
+	void coming(std::vector<Owe> &v, int64_t now)
 	{
-		for (auto &e : owe_at) { if (e.second.onward) continue; Owe o = e.second; o.eta += (int64_t)add; v.push_back(o); }
+		for (auto &e : owe_at) if (!e.second.onward && e.second.live) v.push_back(e.second);
+		/* (callers whose results are ready: due at the measured turnaround; given up past it and four times its deviation and a millisecond, or
+		 * after a second unmeasured. At twice the mean, on a Mac the last callers of a pass of 32 were given up, ran in a pass of their own, and
+		 * the groups split: 120 rows a second against 146) */
+		while (!back_q.empty() && now - back_q.front().ready > 1000000000) back_q.pop_front();
+		for (const Back &k : back_q)
+			if (back_ns > 0 && (double)(now - k.ready) <= back_ns + 4 * back_dev + 1e6) v.push_back(Owe{ k.ready + (int64_t)back_ns, k.rows, k.tokens, 0 });
+		/* the stage before's queue: its pass starts now, when the running one ends, or when its own wait ends (that stage waits only for passes
+		 * that run, callers, or the queue before it, never for this stage: the waits point back along the pipeline and end). Tried: never two
+		 * batchers' locks in an order that could deadlock */
 		std::shared_ptr<Batcher> u = prev.lock();
-		if (!u || depth > 8 || !u->mu.try_lock()) return;   /* (try: never two batchers' locks in an order that could deadlock) */
+		if (!u || u.get() == this || !u->mu.try_lock()) return;
 		std::lock_guard<std::recursive_mutex> ul(u->mu, std::adopt_lock);
-		int64_t t = 0;
-		for (sk_job *c : u->q) t += c->tokens > 0 ? c->tokens : c->rows;
-		double free_at = u->busy && u->busy_since ? std::max<double>(0, (double)u->busy_since + u->est(1) - (double)now) : 0;
-		if (!u->q.empty()) {   /* its queue: one pass after its device is free */
-			int64_t r = 0;
-			for (sk_job *c : u->q) r += c->rows;
-			v.push_back(Owe{ now + (int64_t)(add + free_at + u->est(t)), r, t, 0 });
-		}
-		u->coming(v, now, add + u->est(1), depth + 1);
+		if (u->q.empty()) return;
+		int64_t r = 0, t = 0;
+		for (sk_job *c : u->q) { r += c->rows; t += c->tokens > 0 ? c->tokens : c->rows; }
+		double start = u->busy && u->busy_since ? std::max<double>((double)now, (double)u->busy_since + u->est(1)) : u->wait_from && u->wake > now ? (double)u->wake : (double)now;
+		v.push_back(Owe{ (int64_t)(start + u->est(t)), r, t, 0 });
+	}
+	/* (round 103) rows expected here within ns from now */
+	bool due_within(double ns)
+	{
+		std::vector<Owe> v;
+		int64_t now = now_ns();
+		coming(v, now);
+		for (const Owe &o : v) if ((double)(o.eta - now) <= ns && (double)(now - o.eta) <= ns) return true;
+		return false;
 	}
 	/* (round 103) the stage before has rows in its queue or a pass running: a call that finds this stage idle queues, and the gather rule
 	 * decides (it ran at once: the first row of 16 through a fast stage ran alone in a 100 ms stage, which then took the other 15 in two) */
@@ -262,40 +290,43 @@ struct Batcher {
 	bool should_wait(int64_t tokens, int64_t room_rows, int64_t room_tokens)
 	{
 		std::shared_ptr<Batcher> up = prev.lock();
-		if (owed <= 0 && !up) return false;
+		if (owed <= 0 && back_q.empty() && !up) return false;
 		double tn = est(tokens);
-		if (tn <= 0) return owed > 0 || up_pending();   /* (nothing measured: it waits for what is on its way, as before round 103) */
+		if (tn <= 0) {   /* (nothing measured: it waits for rows in a pass that is running, here or in the stage before) */
+			for (auto &e : owe_at) if (!e.second.onward && e.second.live) return true;
+			if (!up || !up->mu.try_lock()) return false;
+			std::lock_guard<std::recursive_mutex> ul(up->mu, std::adopt_lock);
+			return up->busy;
+		}
 		if (owe_at.size() < (size_t)owed) return true;   /* (something on its way without an entry: as before round 103, it waits) */
 		int64_t now = now_ns();
 		std::vector<Owe> all;
-		coming(all, now, 0, 0);
+		coming(all, now);
 		if (all.empty()) return false;
-		std::vector<const Owe *> v;
-		for (auto &e : all) v.push_back(&e);
-		std::sort(v.begin(), v.end(), [](const Owe *a, const Owe *b) { return a->eta < b->eta; });
+		std::sort(all.begin(), all.end(), [](const Owe &a, const Owe &b) { return a.eta < b.eta; });
 		int64_t kr = 0, kt = 0;
-		for (const Owe *o : v) {
-			/* (overdue: due now. Rows that the estimate expected earlier, a hand-over over a slow link, are still worth waiting for while
-			 * waiting pays; overdue by more than a pass, they are no longer expected) */
-			if ((double)(now - o->eta) > tn / 4) continue;
-			double d = std::max<double>(0, (double)(o->eta - now));
-			if (d > tn) break;
-			/* (ring: a pipeline call on its way back around the whole pipeline, its caller to come back. Waited for only when it is close
-			 * behind (a quarter of a pass): further back, it is the other group of a pipeline that keeps a group in each stage, and waiting
-			 * for it merged the groups into one, the stages then taking turns idling: two stages of 100 ms and 32 rows ran 91 rows a
-			 * second against 131) */
-			if (o->ring && d > tn / 4) continue;
-			/* (what fits the pass of a group that does not fit whole: its first rows; a group of 15 in the stage before was not waited for at
-			 * all by a stage with room for 7) */
-			int64_t r = o->rows, t = o->tokens;
+		/* the cost rule alone (no fixed window): waiting for the next m rows, due in d, pays when it finishes the k rows here and those m sooner,
+		 * summed: (k+m)(d + T(k+m)) against k T(k) + m (max(d, T(k)) + T(m)), T a pass's measured time. A fixed cost a pass (T = a): a straggler
+		 * (k = 1) waits for 31 rows 40 ms behind it; two equal groups merge only when the other is due within half a pass (d < a/2), so groups
+		 * a pass apart in a two-stage pipeline stay apart; rows due after this pass would end are never waited for; a stage of no fixed cost
+		 * (T = b t) never waits ((k+m) d + b k m > 0) */
+		for (const Owe &o : all) {
+			assert(o.live);
+			if ((double)(now - o.eta) > tn) continue;   /* (overdue by more than a pass: a pass that runs long, or callers that do not come back) */
+			double d = std::max<double>(0, (double)(o.eta - now));
+			int64_t r = o.rows, t = o.tokens;
 			if (kr + r > room_rows) { int64_t f = std::max<int64_t>(0, room_rows - kr); t = r > 0 ? t * f / r : 0; r = f; }
 			if (room_tokens > 0 && kt + t > room_tokens) { int64_t f = std::max<int64_t>(0, room_tokens - kt); r = t > 0 ? r * f / t : 0; t = f; }
 			if (r <= 0 || t <= 0) break;
 			kr += r; kt += t;
-			bool last = r < o->rows;
-			if ((d + est(tokens + kt)) / (double)(tokens + kt) < tn / (double)std::max<int64_t>(1, tokens)) {
-				wake = std::max<int64_t>(o->eta, now) + (int64_t)(tn / 8) + 1000;
-				if (getenv("SKEIN_BATCH_TRACE")) fprintf(stderr, "wait %p at %.3f ms: %lld rows here, %lld due in %.1f ms (ring %d, ready %lld), a pass %.1f ms\n", (void *)this, now / 1e6, (long long)tokens, (long long)o->rows, d / 1e6, (int)o->ring, (long long)o->ready, tn / 1e6);
+			bool last = r < o.rows;
+			/* the rows' completion times summed, both ways: waiting, all of them after the wait and a pass of all; running now, these after this pass
+			 * and those after theirs, which starts when they are due or when this pass ends, whichever is later */
+			double wait_sum = (double)(tokens + kt) * (d + est(tokens + kt)), run_sum = (double)tokens * tn + (double)kt * (std::max(d, tn) + est(kt));
+			if (wait_sum < run_sum) {
+				wake = std::max<int64_t>(o.eta, now) + std::max<int64_t>(1000000, (int64_t)(tn / 16));   /* (until the rows are due) */
+				static const bool trace_waits = getenv("SKEIN_BATCH_TRACE") && atoi(getenv("SKEIN_BATCH_TRACE")) >= 2;   /* (=2: each decision to wait too) */
+				if (trace_waits) fprintf(stderr, "wait %p at %.3f ms: %lld rows here, %lld due in %.1f ms (ring %d), a pass %.1f ms\n", (void *)this, now / 1e6, (long long)tokens, (long long)o.rows, d / 1e6, (int)o.ring, tn / 1e6);
 				return true;
 			}
 			if (last) break;
@@ -896,14 +927,20 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 	}
 	if (!full && total < b->max_rows && !(b->max_tokens > 0 && tokens >= b->max_tokens)
 		&& b->should_wait(tokens, b->max_rows - total, b->max_tokens > 0 ? b->max_tokens - tokens : 0)) {   /* (round 103: the gather rule) */
-		if (!b->wait_from) { b->wait_from = now_ns(); b->waits++; }
+		if (!b->wait_from) {
+			b->wait_from = now_ns(); b->waits++;
+			for (std::shared_ptr<Batcher> o : { b->prev.lock(), b->next.lock() })   /* (round 103: never, by the rule; counted for the tests) */
+				if (o && o.get() != b && o->mu.try_lock()) { if (o->wait_from && !o->busy && !o->q.empty()) b->gather_with_other++; o->mu.unlock(); }
+		}
 		if (b->wake > 0 && b->wake != b->wake_set) { b->wake_set = b->wake; wake_at(bp, b->wake); }
 		return;
 	}
 	if (b->wait_from) { b->wait_ns += now_ns() - b->wait_from; b->wait_from = 0; if (b->owed == 0 || ms.size() > 1) b->gathers++; }
 	static const bool trace = getenv("SKEIN_BATCH_TRACE") != nullptr;   /* (stderr: each pass a queue starts, its rows, what it left waiting) */
 	if (trace) { int64_t left = 0; for (size_t i = ms.size(); i < b->q.size(); i++) left += b->q[i]->rows; std::shared_ptr<Batcher> u = b->prev.lock(); fprintf(stderr, "batch %p at %.3f ms: %lld rows (cap %lld), %lld left, %lld on their way; the stage before %p%s\n", (void *)b, now_ns() / 1e6, (long long)total, (long long)b->max_rows, (long long)left, (long long)b->owed, (void *)u.get(), u && b->up_pending() ? " has rows" : ""); }
-	b->beyond = full;
+	/* (round 103) or a full pass with rows due before it would end: they come to a remainder's pass of their own (a stage of 16 rows a pass in a
+	 * pipeline of 17-row groups never left rows in its queue, never grew, and ran a 1-row pass a step) */
+	b->beyond = full || (total >= b->max_rows && b->due_within(b->est(tokens)));
 	b->q.erase(b->q.begin(), b->q.begin() + (long)ms.size());
 	sk_graph *g2 = ms.size() == 1 ? g : composed(g, b, ms[0]->req, rows);   /* (one call: the graph itself) */
 	if (!g2) {
@@ -1061,10 +1098,10 @@ std::string batch_detail(sk_graph *g, std::vector<sk_graph *> *composed)
 	std::lock_guard<std::recursive_mutex> bl(b->mu);
 	if (composed) for (auto &e : b->graphs) { sk_graph_retain(e.second); composed->push_back(e.second); }
 	int64_t now = now_ns(), span = b->first_ns ? now - b->first_ns : 0, wait = b->wait_ns + (b->wait_from ? now - b->wait_from : 0);
-	char buf[256];
+	char buf[512];
 	double busy = span > 0 ? std::min(1.0, (double)b->busy_ns / (double)span) : 0, held = span > 0 ? std::min(1.0 - busy, (double)wait / (double)span) : 0;
-	snprintf(buf, sizeof buf, ",\"busy_share\":%.4f,\"gather_share\":%.4f,\"idle_share\":%.4f,\"busy_ms\":%.3f,\"span_ms\":%.3f,\"gather_waits\":%llu,\"gathered\":%llu", busy, held,
-		span > 0 ? std::max(0.0, 1.0 - busy - held) : 0.0, b->busy_ns / 1e6, span / 1e6, (unsigned long long)b->waits, (unsigned long long)b->gathers);
+	snprintf(buf, sizeof buf, ",\"busy_share\":%.4f,\"gather_share\":%.4f,\"idle_share\":%.4f,\"busy_ms\":%.3f,\"span_ms\":%.3f,\"gather_waits\":%llu,\"gathered\":%llu,\"gathered_with_neighbour\":%llu", busy, held,
+		span > 0 ? std::max(0.0, 1.0 - busy - held) : 0.0, b->busy_ns / 1e6, span / 1e6, (unsigned long long)b->waits, (unsigned long long)b->gathers, (unsigned long long)b->gather_with_other);
 	std::string s = buf;
 	s += ",\"batch_rows\":{";
 	uint64_t np = 0, nr = 0;
@@ -1180,13 +1217,29 @@ static const std::vector<std::vector<std::pair<uint32_t, int>>> &stage_outputs(s
 static void owe_next(sk_job *m, int64_t eta)
 {
 	sk_job *c = m ? m->call : nullptr;
+	if (c && c->pipe && m->piece && c->pipe->st.size() > 1 && m->piece->stage + 1 == c->pipe->st.size() && c->owes && c->bat) {
+		/* (round 103) a pipeline call in a pass of its last stage: the first stage may wait for it from now (its rows' end known). Tried, not
+		 * taken: the last stage's lock is held here, and the first stage's is taken before a later one's elsewhere */
+		Batcher *b0 = c->bat.get();
+		if (b0->mu.try_lock()) {
+			std::lock_guard<std::recursive_mutex> l0(b0->mu, std::adopt_lock);
+			auto it = b0->owe_at.find(c);
+			if (it != b0->owe_at.end() && it->second.ring) { it->second.live = true; it->second.eta = std::max(it->second.live ? it->second.eta : 0, eta); }
+		}
+	}
 	if (!c || !c->pipe || !m->piece || m->piece->stage + 1 >= c->pipe->st.size() || m->piece->owed_to) return;
 	sk_graph *gn = c->pipe->st[m->piece->stage + 1].g;
 	std::shared_ptr<Batcher> bn;
 	{ std::lock_guard<std::recursive_mutex> gl(gn->mu); bn = gn->batcher; }
 	if (!bn) return;
 	std::lock_guard<std::recursive_mutex> bl(bn->mu);
-	if (bn->prev.expired()) { sk_graph *gs = c->pipe->st[m->piece->stage].g; std::lock_guard<std::recursive_mutex> gl(gs->mu); bn->prev = gs->batcher; }
+	if (bn->prev.expired()) {
+		sk_graph *gs = c->pipe->st[m->piece->stage].g;
+		std::shared_ptr<Batcher> bs;
+		{ std::lock_guard<std::recursive_mutex> gl(gs->mu); bs = gs->batcher; }
+		bn->prev = bs;
+		if (bs && bs.get() != bn.get() && bs->mu.try_lock()) { bs->next = bn; bs->mu.unlock(); }
+	}
 	m->piece->owed_to = bn;
 	bn->owe(m->piece, eta, m->piece->rows, m->tokens > 0 ? m->tokens : m->piece->rows);
 }
@@ -1470,6 +1523,7 @@ static void pipe_pump(sk_job *j)
 					j->bat = b0; j->owes = true;
 					b0->owe(j, now_ns() + (int64_t)(rest + b0->turn_ns), j->rows, j->tokens);
 					b0->owe_at[j].ring = true;
+					b0->owe_at[j].live = false;   /* (waited for once its rows are in a pass of the last stage: owe_next()) */
 				}
 			}
 			for (auto it = p->vals.begin(); it != p->vals.end();) {   /* hand-overs that no later stage reads */
@@ -1484,6 +1538,11 @@ static void pipe_pump(sk_job *j)
 	if (!pipe_assemble(j)) { pipe_fail(j, last_status() != SK_OK ? last_status() : SK_E_BACKEND, last_error()->message, last_error()->detail); return; }
 	j->state = SK_JOB_DONE;
 	j->finished = true;
+	if (j->owes && j->bat && j->pipe && j->pipe->st.size() > 1) {   /* (round 103) its caller is expected back at the first stage with its next call */
+		std::lock_guard<std::recursive_mutex> bl(j->bat->mu);
+		auto it = j->bat->owe_at.find(j);
+		if (it != j->bat->owe_at.end() && it->second.ring) j->bat->back_q.push_back({ now_ns(), j->rows, j->tokens });
+	}
 	if (j->owes) owe_paid(j);   /* (its caller polls: it has the results) */
 	j->done.store(1, std::memory_order_release);
 	if (j->rfd >= 0) chan_signal(j);
@@ -1520,6 +1579,20 @@ static sk_status pipe_start(sk_graph *g, const sk_binding *inputs, size_t ninput
 	Piece *p = j->pieces.back().get();
 	p->rows = j->rows;
 	register_job(g->ctx, j);
+	if (pl->st.size() > 1) {   /* (round 103) a caller back: the oldest call expected back is here (its turnaround measured) */
+		sk_graph *g0 = pl->st[0].g;
+		std::shared_ptr<Batcher> b0;
+		{ std::lock_guard<std::recursive_mutex> gl(g0->mu); b0 = g0->batcher; }
+		if (b0) {
+			std::lock_guard<std::recursive_mutex> bl(b0->mu);
+			if (!b0->back_q.empty()) {
+				double t = (double)(now_ns() - b0->back_q.front().ready);
+				b0->back_dev = b0->back_ns == 0 ? 0 : 0.8 * b0->back_dev + 0.2 * std::fabs(t - b0->back_ns);
+				b0->back_ns = b0->back_ns == 0 ? t : 0.8 * b0->back_ns + 0.2 * t;
+				b0->back_q.pop_front();
+			}
+		}
+	}
 	if (!piece_arrive(j, p)) {   /* (the first stage's run did not start: the error of sk_run) */
 		sk_status st = last_status();
 		std::string m = last_error()->message, d = last_error()->detail ? last_error()->detail : "";

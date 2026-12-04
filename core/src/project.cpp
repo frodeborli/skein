@@ -258,7 +258,7 @@ struct sk_project {
 	uint64_t leases = 0, refused = 0, waited = 0, evictions = 0;
 	bool is_default = false;
 	/* steps 5-6: turns per device (one running lease at a time, granted by rank, then first come), waiting leases, eviction */
-	std::map<std::string, int> busy;           /* per physical device: running leases */
+	std::map<std::string, int> busy;           /* per physical device (host memory: per device, round 103): running leases */
 	std::vector<Waiter> waiting;
 	uint64_t seq = 0;
 	double timeout = 30;                       /* seconds a lease waits (0: refused at once) */
@@ -801,8 +801,13 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 	bool check = p->budgets.load(), sched = p->scheduled();
 	Rows mine;
 	if (check || sched) mine = rows_of(rp.c, st);   /* (without the project's lock: see refresh()) */
-	std::vector<std::string> D;                    /* its physical devices */
+	std::vector<std::string> D, T;                 /* its physical devices (memory), and what it takes turns on */
 	for (auto &e : mine) if (std::find(D.begin(), D.end(), e.second.phys) == D.end()) D.push_back(e.second.phys);
+	/* (round 103) turns per physical device, except host memory: there per device. A GPU of unified memory and the CPU are one physical device
+	 * ("host") but compute apart, and the two stages of a pipeline there (ggml-metal, ggml-cpu) took turns, never computing at the same time (a
+	 * Mac: 72 rows a second against 147). Two targets of one card (its memory its own) still take turns */
+	auto turn_of = [](const Row &r) { return r.phys == "host" ? r.device : r.phys; };
+	for (auto &e : mine) if (std::find(T.begin(), T.end(), turn_of(e.second)) == T.end()) T.push_back(turn_of(e.second));
 	for (int round = 0;; round++) {
 		std::unique_lock<std::mutex> l(p->mu);
 		auto it = p->holders.find(g);
@@ -835,7 +840,7 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 				if (o.first == g || o.second.running || o.second.ended == std::chrono::steady_clock::time_point{}) continue;
 				if (p->hold >= 0 ? o.second.rank < rank : (mine_ || o.second.rank <= rank || o.second.gap < 0)) continue;
 				bool shares = false;
-				for (auto &r : o.second.rows) if (std::find(D.begin(), D.end(), r.second.phys) != D.end()) shares = true;
+				for (auto &r : o.second.rows) if (std::find(T.begin(), T.end(), turn_of(r.second)) != T.end()) shares = true;
 				if (!shares) continue;
 				double win = p->hold >= 0 ? p->hold : std::min(0.05, std::max(0.0005, 2 * o.second.gap));
 				auto until = o.second.ended + std::chrono::microseconds((int64_t)(win * 1e6));
@@ -844,7 +849,7 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 				for (auto &x : p->holders) {
 					if (x.second.name == o.second.name && x.second.rank == o.second.rank) continue;
 					if (x.second.used <= o.second.ended) continue;
-					for (auto &r : x.second.rows) if (std::find(D.begin(), D.end(), r.second.phys) != D.end()) superseded = true;
+					for (auto &r : x.second.rows) if (std::find(T.begin(), T.end(), turn_of(r.second)) != T.end()) superseded = true;
 				}
 				if (superseded) continue;
 				if (mine_) { kept_for_me = true; continue; }
@@ -855,12 +860,12 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 				}
 			}
 		if (sched && why.empty())
-			for (const std::string &d : D) {
+			for (const std::string &d : T) {
 				bool ahead = false;
 				for (const Waiter &w : p->waiting)
 					if (w.seq != myseq && std::find(w.phys.begin(), w.phys.end(), d) != w.phys.end() && (w.rank > rank || (w.rank == rank && w.seq < myseq && !kept_for_me))) ahead = true;   /* (in its own model's window: before those of its rank) */
 				if (p->busy[d] > 0 || ahead) {
-					for (auto &e : mine) if (e.second.phys == d) why_dev = e.second.device;
+					for (auto &e : mine) if (turn_of(e.second) == d) why_dev = e.second.device;
 					why = "its turn on " + (why_dev.empty() ? d : why_dev);
 					can_wait = true;
 					break;
@@ -943,7 +948,7 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 				auto tok = std::make_shared<WakeToken>();
 				tok->job = job;
 				*token = tok;
-				w.tok = tok; w.g = g; w.rank = rank; w.seq = p->seq++; w.phys = D; w.since = now;
+				w.tok = tok; w.g = g; w.rank = rank; w.seq = p->seq++; w.phys = T; w.since = now;
 				w.deadline = now + std::chrono::microseconds((int64_t)(p->timeout * 1e6));
 				w.why = why;
 				p->waiting.push_back(w);
@@ -1041,7 +1046,7 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 		lease.p = p;
 		lease.phys.clear();
 		lease.turn = sched;
-		if (sched) for (const std::string &d : D) { p->busy[d]++; lease.phys.push_back(d); }
+		if (sched) for (const std::string &d : T) { p->busy[d]++; lease.phys.push_back(d); }
 		sk_project_retain(p);
 		std::vector<std::pair<const void *, sk_project::Away>> back;   /* its state that was moved to host memory: back now */
 		for (const StateRef &x : st) { auto a = p->st_away.find(x.data); if (a != p->st_away.end()) { back.push_back(*a); p->st_away.erase(a); } }
