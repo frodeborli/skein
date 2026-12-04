@@ -937,6 +937,17 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 	std::vector<int64_t> rows;
 	int64_t total = 0, tokens = 0;
 	bool full = false;
+	if (b->policy_rows == 0 && !b->saturated) {   /* (round 104) 'auto': the cap goes straight to the rows waiting (the next power of two), not up from 8
+		                                         * in doublings, one measured pass at a time: a user's first run at 64 sequences ran passes of 8, 16, 32 */
+		int64_t waiting = 0;
+		for (sk_job *c : b->q) waiting += c->rows;
+		if (waiting > b->cap_auto) {
+			int64_t c = b->cap_auto;
+			while (c < waiting && c < (int64_t(1) << 20)) c *= 2;
+			b->cap_auto = c;
+			b->max_rows = b->cap();
+		}
+	}
 	for (sk_job *c : b->q) {   /* first come, first served: the batch ends at the first call that does not fit */
 		if (!ms.empty() && (total + c->rows > b->max_rows || (b->max_tokens > 0 && tokens + c->tokens > b->max_tokens))) { full = true; break; }
 		if (!ms.empty() && c->compat_with != ms[0]->serial) {   /* (once per head: every poll of a waiting call comes here, and the calls of a step
