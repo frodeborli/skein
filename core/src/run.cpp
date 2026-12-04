@@ -285,10 +285,6 @@ struct Batcher {
 			 * for it merged the groups into one, the stages then taking turns idling: two stages of 100 ms and 32 rows ran 91 rows a
 			 * second against 131) */
 			if (o->ring && d > tn / 4) continue;
-			/* (rows of the stage before half a pass away or more: in a pipeline that keeps a group in each stage, the other group, a pass
-			 * behind when this one comes. With a fixed cost a pass (b about 0) waiting for it ties with running now, and the timing noise of
-			 * the host decided: on a Mac the groups merged, and two stages of 100 ms ran 72 rows a second against 140) */
-			if (d > tn / 2) break;
 			/* (what fits the pass of a group that does not fit whole: its first rows; a group of 15 in the stage before was not waited for at
 			 * all by a stage with room for 7) */
 			int64_t r = o->rows, t = o->tokens;
@@ -297,7 +293,11 @@ struct Batcher {
 			if (r <= 0 || t <= 0) break;
 			kr += r; kt += t;
 			bool last = r < o->rows;
-			if ((d + est(tokens + kt)) / (double)(tokens + kt) < tn / (double)std::max<int64_t>(1, tokens)) { wake = std::max<int64_t>(o->eta, now) + (int64_t)(tn / 8) + 1000; return true; }
+			if ((d + est(tokens + kt)) / (double)(tokens + kt) < tn / (double)std::max<int64_t>(1, tokens)) {
+				wake = std::max<int64_t>(o->eta, now) + (int64_t)(tn / 8) + 1000;
+				if (getenv("SKEIN_BATCH_TRACE")) fprintf(stderr, "wait %p at %.3f ms: %lld rows here, %lld due in %.1f ms (ring %d, ready %lld), a pass %.1f ms\n", (void *)this, now / 1e6, (long long)tokens, (long long)o->rows, d / 1e6, (int)o->ring, (long long)o->ready, tn / 1e6);
+				return true;
+			}
 			if (last) break;
 		}
 		return false;
