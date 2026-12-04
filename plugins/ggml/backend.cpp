@@ -843,7 +843,7 @@ struct Plan {
 	int64_t rg_captures = 0, rg_replays = 0;
 	int64_t io_ns = 0, all_ns = 0, nruns = 0;
 	int64_t delay_us = 0;                   /* (round 103) option pass_delay_us="<device>=<us>;...": a test hook, a slower device (each run of a plan on that device
-	                                         * computes this much longer; -1: every run fails, a device that breaks); never a default */   /* (round 103) per run: its inputs' copies in and its results' out (the link), the whole run (g_plan_info) */
+	                                         * computes this much longer; -1: every run fails, a device that breaks; -2: every compile runs out of memory); never a default */   /* (round 103) per run: its inputs' copies in and its results' out (the link), the whole run (g_plan_info) */
 	int64_t part_ns = 0, part_n = 0;        /* (round 87, SKEIN_GGML_TRACE) the host's time in ggml's compute of the parts between own operations, and their number, a run */
 	int64_t pass_rows = 0;                  /* (round 87) its products of Float16 weights go in parts of this many rows past it (g_plan_info) */
 	bool attn_decode = true;                /* (round 93) option attn_decode=off: attention_kv over slot pools by the slots' gather and ggml's flash attention, not the
@@ -6795,6 +6795,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		}
 		for (auto &h : away) if (h->where && !wbuf_restore(h.get())) return oom(pl.get(), "the weights another plan holds (brought back to the device)");
 	}
+	if (pl->delay_us == -2) return fail(SK_E_OUT_OF_MEMORY, "ggml: no memory on %s (the test hook pass_delay_us=-2)", devs[dev].name.c_str());   /* (after the shared weights came back) */
 	{
 		std::lock_guard<std::mutex> lk(wcache_mu);
 		for (auto &kv : pl->wkey) {

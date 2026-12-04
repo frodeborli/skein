@@ -188,3 +188,21 @@ t('placement (round 103): a Qwen3.5 Generator without slots, placed as a pipelin
     $b = iterator_to_array($two->generate($p, 4), false);
     check($a === $b, json_encode([$a, $b]));
 });
+
+t('project (round 103): a run that runs out of memory on a device again each time room is made fails, after a few tries: a second Generator over the same weights whose compile brings them back to the device and then has no memory (the ggml plugin\'s test hook pass_delay_us=-2). It looped: the room made moved the first Generator\'s weights off, the compile brought them back, and so on (Qwen3.8-27B with 64 slots on a 3090: 2.5 days)', function () {
+    $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));
+    if (!$gpu) { echo "     (skipped: it needs a GPU of the ggml plugin)\n"; return; }
+    $proj = new Skein\Project("ggml:$gpu[0]");
+    $a = load(__DIR__ . '/data/qwen3_5-tiny', DType::Float32, project: $proj);
+    $ga = new Skein\models\Generator($a, 64, ['backend' => 'ggml', 'device' => $gpu[0]]);
+    foreach ($ga->generate([1, 2], 2) as $_) {}
+    $t = microtime(true);
+    $thrown = null;
+    try {
+        $gb = new Skein\models\Generator($a, 64, ['backend' => 'ggml', 'device' => $gpu[0], 'pass_delay_us' => "$gpu[0]=-2"]);
+        foreach ($gb->generate([1, 2], 2) as $_) {}
+    } catch (\Throwable $e) { $thrown = $e; }
+    preg_match('/moved off a device (\d+) times/', $proj->explain(), $mm);
+    check(($thrown instanceof \Skein\DoesNotFitException || $thrown instanceof \RuntimeException) && str_contains($thrown->getMessage(), 'pass_delay_us=-2'), 'the error: ' . ($thrown ? get_class($thrown) . ': ' . $thrown->getMessage() : 'none'));
+    check(microtime(true) - $t < 10 && (int)($mm[1] ?? 99) <= 4, sprintf('%.1f s, weights moved off %s times', microtime(true) - $t, $mm[1] ?? '?'));
+});

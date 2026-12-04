@@ -1742,7 +1742,10 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 	j->pid = my_pid();
 	j->graph = g;
 	sk_graph_retain(g);
-	while ((st = prepare(g, inputs, ninputs, req, j->rp)) == SK_E_OUT_OF_MEMORY && (plans_trim(g->ctx) || project_make_room(g))) j->rp = RunPrep();   /* (the plans of graphs that are gone freed; then, in a project, an idle model's weights moved off; compiled again) */
+	/* (the plans of graphs that are gone freed; then, in a project, an idle model's weights moved off; compiled again. Round 103: a few times at
+	 * most. Unbounded, a run whose memory never came free (the 3090 out of memory under a Generator of 64 slots of Qwen3.8-27B, after the
+	 * placement trial's candidates over the same weights) moved weights off and compiled again for 2.5 days) */
+	for (int tries = 0; (st = prepare(g, inputs, ninputs, req, j->rp)) == SK_E_OUT_OF_MEMORY && tries < 4 && (plans_trim(g->ctx) || project_make_room(g)); tries++) j->rp = RunPrep();
 	if (st != SK_OK) { st = project_compile_failed(g, st); j->rp = RunPrep(); job_free(j); return st; }
 	j->rp.defer = min_ns == INT64_MAX && opts && opts->struct_size >= offsetof(sk_run_options, flags) + sizeof(uint32_t) && (opts->flags & SK_RUN_DEFER);
 	j->backend = j->rp.c->be->name;
