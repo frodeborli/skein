@@ -98,10 +98,10 @@ $r2 = $round();
 $st = $pa->stats($g)['batching'];
 /* The pairs: calls - runs, the calls that ran with another (six). The runs of one call: at most one, the second round's first call. Since round
  * 104 a call on one device queues while the callers of earlier passes are expected back (within their measured turnaround and four times its
- * deviation and a millisecond): the second round starts right after the first, whose callers (fibers that ended) cannot be told from callers
- * that come back, so whether its first call runs at once (6 runs for 12 calls) or through the queue as a run of one (7 for 13) depends on how
- * soon it comes against the turnaround measured in the first round: timing, not a rule. The exact count caught a lone call queued for callers
- * long gone (stale entries, never given up); more than one run of one call here would be that again */
+ * deviation and a millisecond, then they are given up). The second round starts right after the first, whose callers (fibers that ended)
+ * cannot be told from callers that come back, so its first call waits that window and runs alone: 7 runs for 13 calls, on every run here
+ * (6 for 12 before round 104). Only timing makes it 6 for 12 (a pause between the rounds longer than the window), so the exact count is not
+ * asserted. More than one run of one call would be calls queued for callers long gone; batch_lone_call.phpt guards that exactly */
 echo 'deterministic: two batched rounds identical ', $r1 === $r2 ? 'yes' : 'no', ', calls that ran with another ', $st['coalesced_calls'] - $st['coalesced_runs'],
     ', runs of one call ', in_array($st['coalesced_runs'] - 6, [0, 1], true) && $st['coalesced_calls'] - $st['coalesced_runs'] === 6 ? 'at most one' : json_encode($st), "\n";
 

@@ -1936,6 +1936,11 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			if (alone && !hold->back_q.empty()) {
 				int64_t now = now_ns();
 				while (!hold->back_q.empty() && now - hold->back_q.front().ready > 1000000000) hold->back_q.pop_front();
+				/* (a call past the give-up window is not a caller coming back: the callers expected have gone, and a lone call measured as their
+				 * turnaround made its deviation the gap itself, so the next window waited that long. Forget them and measure afresh) */
+				if (!hold->back_q.empty() && hold->back_ns > 0 && (double)(now - hold->back_q.front().ready) > hold->back_ns + 4 * hold->back_dev + 1e6) {
+					hold->back_q.clear(); hold->back_ns = hold->back_dev = 0;
+				}
 				if (!hold->back_q.empty()) {
 					Batcher::Back &k = hold->back_q.front();
 					double t = (double)(now - k.ready);
