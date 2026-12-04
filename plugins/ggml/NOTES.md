@@ -695,6 +695,17 @@ form is kept (no reshape around the product). Metal's scaling stops at B = 4 for
   device is free unless rows due within about a pass make a pass cheaper per token; max_batch 'auto' grows from 8 while full passes leave
   calls waiting and doubling still pays. Test: ggml/pipeline_flow.phpt (a stage made 15x slower with the test hook `pass_delay_us`).
   Qwen3.8-27B Q4_K_M on the 3090 alone, decode B=32: 237 -> 553 tok/s (the fixed 8 rows a pass was the limit), B=8 unchanged (233).
+- Round 104: the 35B (Qwen3.8-35B-A3B Q4_K_M) on the 3090 at B=64 (428 tok/s against 637 at B=32 in round 103's matrix) was the gather
+  rule, not memory or plans. Decode on one device settled into two groups of rows (12 + 21 at B=32, 55 + 9 at B=64), each a pass every step:
+  the MoE's pass costs about a full read of the touched experts whatever its rows (12 rows 25 ms, 21 rows 33 ms, 33 rows 47 ms, 64 rows
+  85-89 ms), so a step cost 58 ms against 47 merged. The rule weighed one step's completion times: it waited only where the queued rows cost
+  less than a pass's fixed cost, so groups never joined, and how they split changed from run to run (B=32 measured 347, 565, 637 in different
+  runs). Two fixes in run.cpp for a graph on one device: a wait pays when the wait and one pass of all is shorter than the two passes (the
+  steady state: the groups come back every step); and callers are expected back with their next call (a pass's end plus the measured
+  turnaround, as a pipeline's first stage expects them), so the first one back no longer runs alone. B=32 603-635, B=64 604-624 tok/s once
+  measured (its first runs grow the rows-a-pass cap from 32); B=1/8 unchanged (149, 452). B=64 is no faster than B=32 a token for this
+  model: a pass of 64 rows costs 1.36 ms a token against 1.47 at 32 (nearly every expert is read at 32 rows already). Test:
+  ggml/batch_groups_merge.phpt (the hook `pass_delay_us` now takes `<us>+<us a row>`).
 - ggml-rpc to black's RTX PRO 6000 over the home LAN (round 103; ggml-rpc-server built from the pinned ggml, runs/r103): the link probe
   measured 0.185 GB/s and a 149 us hop. Qwen3.8-27B Q4_K_M decode over rpc alone: B=1 26.9, B=8 93.7, B=32 121, B=64 136 tok/s (the
   3090: 37.4 / 233 / 553 / does not fit). The overhead is ggml-rpc's own, not Skein's: a pass sends the serialized graph (1.6 MB at B=1, 2.0

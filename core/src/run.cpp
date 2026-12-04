@@ -177,6 +177,8 @@ struct Batcher {
 	double back_ns = 0, back_dev = 0;  /* (and its mean deviation: callers of one pass come back spread out, one host thread resuming them in turn) */
 	uint64_t gather_with_other = 0;    /* (round 103) decisions to wait while the stage before or after was waiting too (never, by the rule: stats) */
 	std::weak_ptr<Batcher> prev;       /* (round 103) the queue of the stage before, in a pipeline: what is on its way there comes here after its pass */
+	bool staged = false;               /* (round 104) a stage of a pipeline of several (its links to the stages before and after come later) */
+	bool alone() const { return !staged && prev.expired() && next.expired(); }   /* (round 104) a graph on one device */
 	int64_t busy_since = 0;            /* (the pass on the device started then) */
 	~Batcher() { for (auto &e : graphs) sk_graph_release(e.second); }
 
@@ -250,7 +252,15 @@ struct Batcher {
 	 * the pipeline and end at passes that run and callers: no cycle */
 	void coming(std::vector<Owe> &v, int64_t now)
 	{
-		for (auto &e : owe_at) if (!e.second.onward && e.second.live) v.push_back(e.second);
+		bool one = alone();
+		for (auto &e : owe_at) if (!e.second.onward && e.second.live) {
+			Owe o = e.second;
+			/* (round 104) a graph on one device: a pass done whose callers have not taken their results yet; they are expected back with their next
+			 * call at its end and the measured turnaround (given up as below). Overdue by a pass, they were never waited for: the first caller
+			 * back of a step of 16 ran alone while 15 took their results */
+			if (one && o.ready > 0 && back_ns > 0) { if ((double)(now - o.ready) > back_ns + 4 * back_dev + 1e6) continue; o.eta = o.ready + (int64_t)back_ns; }
+			v.push_back(o);
+		}
 		/* (callers whose results are ready: due at the measured turnaround; given up past it and four times its deviation and a millisecond, or
 		 * after a second unmeasured. At twice the mean, on a Mac the last callers of a pass of 32 were given up, ran in a pass of their own, and
 		 * the groups split: 120 rows a second against 146) */
@@ -323,6 +333,11 @@ struct Batcher {
 			/* the rows' completion times summed, both ways: waiting, all of them after the wait and a pass of all; running now, these after this pass
 			 * and those after theirs, which starts when they are due or when this pass ends, whichever is later */
 			double wait_sum = (double)(tokens + kt) * (d + est(tokens + kt)), run_sum = (double)tokens * tn + (double)kt * (std::max(d, tn) + est(kt));
+			/* (round 104) a graph on one device (no stage before or after): two groups of rows that come back every step (decode) cost a pass
+			 * each, every step. Merged, a step is the wait and one pass of all; apart, two passes. The sums above weigh one step only and keep
+			 * them apart (the 35B on a 3090: groups of 12 and 21 rows, 25 + 33 ms a step against 47 ms for 33 rows; 23% of its decode rate, and
+			 * the split's sizes changed from run to run: B=32 ran at 347 to 637 tokens a second). The wait is less than the pass it saves */
+			if (alone() && d + est(tokens + kt) < tn + est(kt)) wait_sum = 0;
 			if (wait_sum < run_sum) {
 				wake = std::max<int64_t>(o.eta, now) + std::max<int64_t>(1000000, (int64_t)(tn / 16));   /* (until the rows are due) */
 				static const bool trace_waits = getenv("SKEIN_BATCH_TRACE") && atoi(getenv("SKEIN_BATCH_TRACE")) >= 2;   /* (=2: each decision to wait too) */
@@ -447,6 +462,14 @@ static void owe_paid(sk_job *j)
 	if (!j->owes) return;
 	std::lock_guard<std::recursive_mutex> g(j->bat->mu);
 	j->owes = false;
+	{   /* (round 104) a graph on one device: its callers are expected back with their next call (decode), as a pipeline's are at its first stage */
+		Batcher *b = j->bat.get();
+		auto it = b->owe_at.find(j);
+		if (!j->call && !(j->pipe && j->pipe->st.size() > 1) && b->alone() && it != b->owe_at.end() && it->second.rows > 0) {
+			if (b->back_q.size() > 4096) b->back_q.pop_front();
+			b->back_q.push_back({ it->second.ready > 0 ? it->second.ready : now_ns(), it->second.rows, it->second.tokens });   /* (from its pass's end) */
+		}
+	}
 	if (j->bat->paid(j) || !j->bat->q.empty()) { if (!j->bat->q.empty()) chan_signal(j->bat->q.front()); }   /* (round 103: every arrival may change the gather
 	                                                                                                        * rule's answer; the first waiting call decides, launch()) */
 }
@@ -1893,7 +1916,25 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 				{ std::lock_guard<std::recursive_mutex> pl(gp->mu); pb = gp->batcher; }
 				if (pb && pb != hold) hold->prev = pb;
 			}
-			if (hold->busy || hold->gathering > 0 || !hold->q.empty() || hold->owed > 0 || tl_queue || gather || (tl_call && hold->up_pending())) {   /* the device is taken (or a group of pieces): this call waits for the next batch */
+			/* (round 104) a graph on one device: a caller back, its turnaround measured (the oldest rows expected back are its); callers expected back
+			 * soon: the call queues and the gather rule decides (the first caller back ran alone: a pass of one row a step) */
+			if (tl_call && tl_call->pipe && tl_call->pipe->st.size() > 1) hold->staged = true;
+			bool alone = !tl_call && hold->alone();
+			bool expected = false;
+			if (alone && !hold->back_q.empty()) {
+				int64_t now = now_ns();
+				while (!hold->back_q.empty() && now - hold->back_q.front().ready > 1000000000) hold->back_q.pop_front();
+				if (!hold->back_q.empty()) {
+					Batcher::Back &k = hold->back_q.front();
+					double t = (double)(now - k.ready);
+					hold->back_dev = hold->back_ns == 0 ? 0 : 0.8 * hold->back_dev + 0.2 * std::fabs(t - hold->back_ns);
+					hold->back_ns = hold->back_ns == 0 ? t : 0.8 * hold->back_ns + 0.2 * t;
+					int64_t r = std::max<int64_t>(1, rows);
+					if ((k.rows -= r) <= 0) hold->back_q.pop_front(); else k.tokens = std::max<int64_t>(k.rows, k.tokens - r);
+					expected = !hold->back_q.empty() && hold->back_ns > 0;
+				}
+			}
+			if (hold->busy || hold->gathering > 0 || !hold->q.empty() || hold->owed > 0 || tl_queue || gather || (tl_call && hold->up_pending()) || expected) {   /* the device is taken (or a group of pieces): this call waits for the next batch */
 				if (rows >= 0 && (min_ns != INT64_MAX || tl_queue)) {
 					if (!chan_open(j)) { job_free(j); return fail(SK_E_IO, "Cannot create the completion channel of a job"); }
 					static std::atomic<uint64_t> serials{ 0 };

@@ -843,7 +843,8 @@ struct Plan {
 	int64_t rg_captures = 0, rg_replays = 0;
 	int64_t io_ns = 0, all_ns = 0, nruns = 0;
 	int64_t delay_us = 0;                   /* (round 103) option pass_delay_us="<device>=<us>;...": a test hook, a slower device (each run of a plan on that device
-	                                         * computes this much longer; -1: every run fails, a device that breaks; -2: every compile runs out of memory); never a default */   /* (round 103) per run: its inputs' copies in and its results' out (the link), the whole run (g_plan_info) */
+	                                         * computes this much longer; -1: every run fails, a device that breaks; -2: every compile runs out of memory); never a default */
+	int64_t delay_row_us = 0;               /* (round 104) "<device>=<us>+<us a row>": and this much more a row of its inputs (a pass's cost that grows with its rows) */   /* (round 103) per run: its inputs' copies in and its results' out (the link), the whole run (g_plan_info) */
 	int64_t part_ns = 0, part_n = 0;        /* (round 87, SKEIN_GGML_TRACE) the host's time in ggml's compute of the parts between own operations, and their number, a run */
 	int64_t pass_rows = 0;                  /* (round 87) its products of Float16 weights go in parts of this many rows past it (g_plan_info) */
 	bool attn_decode = true;                /* (round 93) option attn_decode=off: attention_kv over slot pools by the slots' gather and ggml's flash attention, not the
@@ -6259,7 +6260,11 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		if (set_threads) set_threads(pl->be, pl->threads);
 	}
 	g_mu.unlock();   /* (the device's lock is held: other devices' runs compute meanwhile) */
-	if (pl->delay_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(pl->delay_us));   /* (the test hook: a slower device) */
+	if (pl->delay_us > 0) {   /* (the test hook: a slower device) */
+		int64_t rows = 0;   /* (its inputs' first dimensions summed: a batched pass's calls come as inputs of their own) */
+		if (pl->delay_row_us > 0 && inputs) for (const InSpec &is : pl->ins) { const DLManagedTensorVersioned *t = inputs[is.index]; if (t && t->dl_tensor.ndim > 0) rows += t->dl_tensor.shape[0]; }
+		std::this_thread::sleep_for(std::chrono::microseconds(pl->delay_us + rows * pl->delay_row_us));
+	}
 	ggml_status gs = GGML_STATUS_SUCCESS;
 	bool host_ops = pl->own_ops;   /* (own operations that read on the host: the uploads done first) */
 #ifdef SKEIN_GGML_CUDA_KERNELS
@@ -6635,7 +6640,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 			std::string e = v.substr(a, c - a);
 			size_t q = e.rfind('=');
 			if (q == std::string::npos) return fail(SK_E_VALUE, "ggml: pass_delay_us is <device>=<microseconds>[,...], not '%s'", v.c_str());
-			if (e.substr(0, q) == devs[dev].name) pl->delay_us = atoll(e.c_str() + q + 1);
+			if (e.substr(0, q) == devs[dev].name) { pl->delay_us = atoll(e.c_str() + q + 1); size_t plus = e.find('+', q); pl->delay_row_us = plus == std::string::npos ? 0 : atoll(e.c_str() + plus + 1); }
 			a = c + 1;
 		}
 	}
