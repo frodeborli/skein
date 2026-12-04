@@ -748,6 +748,9 @@ final class Generator
             }
         } finally {
             $this->active--;
+            // (round 104) the batcher stops expecting this sequence's caller back at once: unsaid, the others waited for it until its guard
+            // (10 to 60 ms) each time a sequence ended
+            if (isset($seq) && ($seq->batched ?? false)) $this->project->leave($this->graph);
             $this->releaseSlots([$slot]);
         }
     }
@@ -810,6 +813,7 @@ final class Generator
     /** (round 96) one decode step of the sequence queued on the device: its token read from $tok there ([1, 1]), the next one written into $next there ([1]) */
     private function queueInSlot(object $seq, Tensor $tok, Tensor $next, ?Sampler $sampler = null): void
     {
+        $seq->batched = false;   // (the device loop: its steps are not the batcher's)
         $this->sync();
         if ($seq->position + 1 > $this->maxLen) {
             throw new \OverflowException("The context of {$this->maxLen} tokens is full: reset() the Generator, or make it with a larger maxLen (its second argument)");
@@ -1013,6 +1017,7 @@ final class Generator
         }
         $into = $seq->into[$want];
         $this->project->computeInto($this->graph, $into, $inputs);
+        $seq->batched = true;   // (its caller is expected back with its next call: leave() when it ends)
         $seq->position += $n;
         return $want === 'next' ? (int)$seq->nextT[0] : 0;
     }

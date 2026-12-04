@@ -411,6 +411,18 @@ PHP_METHOD(Skein_Project, stats)
 	json_out(return_value, json);
 }
 
+/* (round 104) leave(): a caller of the recipe's dynamic batching makes no more calls (sk_graph_batch_leave) */
+PHP_METHOD(Skein_Project, leave)
+{
+	zend_object *recipe;
+	ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_OBJ(recipe) ZEND_PARSE_PARAMETERS_END();
+	sk_graph *rt = recipe_runtime(ZEND_THIS, recipe);
+	if (!rt) RETURN_THROWS();
+	sk_status st = sk_graph_batch_leave(rt);
+	sk_graph_release(rt);
+	if (st != SK_OK) { ps_throw(); RETURN_THROWS(); }
+}
+
 /* (round 99) plan(): the recipe's plans as recorded (sk_graph_plan_json) */
 PHP_METHOD(Skein_Project, plan)
 {

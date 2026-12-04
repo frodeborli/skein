@@ -316,6 +316,10 @@ ZEND_END_ARG_INFO()
 
 #define arginfo_class_Skein_Project_plan arginfo_class_Skein_Project_stats
 
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Project_leave, 0, 1, IS_VOID, 0)
+	ZEND_ARG_OBJ_TYPE_MASK(0, recipe, Skein\\Graph|Skein\\Expression, 0, NULL)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Project_replay, 0, 2, IS_VOID, 0)
 	ZEND_ARG_OBJ_TYPE_MASK(0, recipe, Skein\\Graph|Skein\\Expression, 0, NULL)
 	ZEND_ARG_TYPE_MASK(0, plan, MAY_BE_ARRAY|MAY_BE_STRING, NULL)
@@ -455,6 +459,7 @@ ZEND_METHOD(Skein_Project, compute);
 ZEND_METHOD(Skein_Project, computeInto);
 ZEND_METHOD(Skein_Project, placement);
 ZEND_METHOD(Skein_Project, stats);
+ZEND_METHOD(Skein_Project, leave);
 ZEND_METHOD(Skein_Project, plan);
 ZEND_METHOD(Skein_Project, replay);
 ZEND_METHOD(Skein_Project, memory);
@@ -665,6 +670,7 @@ static const zend_function_entry class_Skein_Project_methods[] = {
 	ZEND_ME(Skein_Project, computeInto, arginfo_class_Skein_Project_computeInto, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, placement, arginfo_class_Skein_Project_placement, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, stats, arginfo_class_Skein_Project_stats, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Project, leave, arginfo_class_Skein_Project_leave, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, plan, arginfo_class_Skein_Project_plan, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, replay, arginfo_class_Skein_Project_replay, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, memory, arginfo_class_Skein_Project_memory, ZEND_ACC_PUBLIC)

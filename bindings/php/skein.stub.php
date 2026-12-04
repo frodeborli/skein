@@ -457,6 +457,12 @@ final class Project implements \JsonSerializable
      */
     public function stats(Graph|Expression $recipe): array {}
     /**
+     * (round 104) The caller (a fiber) makes no more calls of the recipe: its sequence ended. Dynamic batching on one device waits for the
+     * callers of a pass to come back with their next calls (decode) and gives up one that does not only far past its due time (about 10 to
+     * 60 ms), so a caller that leaves without saying so holds the others that long, once. Generator calls it when a sequence ends.
+     */
+    public function leave(Graph|Expression $recipe): void {}
+    /**
      * (round 99) The recipe's plans as recorded, once it has run here: what runs where with which kernels, fixed for good when the recipe is
      * deterministic (`deterministic: true`, or prefer 'accuracy'): no plan is made again for it (a project's budgets that change, a device that
      * fails: an error unless $replan), and its default device is chosen by what does not change between processes (the GPU with the most memory).

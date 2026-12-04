@@ -725,7 +725,12 @@ form is kept (no reshape around the product). Metal's scaling stops at B = 4 for
   at B=8 and 16 (0.8B BF16, AWQ 27B), 1 sum each; the 0.8B's decode step 6.45 ms (round 103's build 6.31-6.45); the AWQ 27B at B=8
   270 tok/s (round 103 160-174). 35B on the 3090: B=32 500/644/642 and 506/640/640, B=64 649/652/651 and 645/649/648 (two processes).
   Test: ggml/batch_compositions_stable.phpt (six projects, the second round's passes; round 103 and 36678c4 fail it). The cost: a
-  caller that leaves (its sequence ended) holds the others until its guard (about 10-60 ms), once.
+  caller that leaves (its sequence ended) holds the others until its guard (about 10-60 ms), once, unless it says so:
+  sk_graph_batch_leave() / Project::leave() (the Generator calls it when a sequence ends) drops its expectation at once (the one its
+  thread's last results made: a caller a step ahead of the others left, the newest of theirs went instead, and they waited its guard).
+  ggml/batch_leave.phpt: 16 callers, one leaves after its 4th step, each says so: no step longer than the others by 2 ms (unsaid: 30-45
+  ms). Callers back are matched to the newest pass's expectations (oldest first, one that never came was replaced each step and the
+  next pass waited for it every step).
 - ggml-rpc to black's RTX PRO 6000 over the home LAN (round 103; ggml-rpc-server built from the pinned ggml, runs/r103): the link probe
   measured 0.185 GB/s and a 149 us hop. Qwen3.8-27B Q4_K_M decode over rpc alone: B=1 26.9, B=8 93.7, B=32 121, B=64 136 tok/s (the
   3090: 37.4 / 233 / 553 / does not fit). The overhead is ggml-rpc's own, not Skein's: a pass sends the serialized graph (1.6 MB at B=1, 2.0

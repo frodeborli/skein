@@ -588,6 +588,12 @@ SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_
  * {"plans": [{"backend", "outputs", "operations", "compile_ms" (the backend's compile()), "plan_cache_hits" (later builds that found the plan),
  * "runs", "ms_per_run" (synchronous runs), "backend_info" (the backend's own: sk_backend.plan_info)}]}. Handed over; sk_free_string. */
 SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out);
+/* (round 104) A caller of the graph's dynamic batching makes no more calls (its sequence ended): the batcher stops expecting it back at once.
+ * A graph on one device waits for the callers of its passes to come back with their next calls (decode), and gives up a caller that does not
+ * only far past its due time (a failure guard: about 10 to 60 ms), so a caller that leaves without saying so holds the others that long,
+ * once. Called after the caller's last call returned (or before: the next caller's results taken are not expected back). A graph that is
+ * not batched: nothing. */
+SK_API sk_status sk_graph_batch_leave(sk_graph *g);
 /* (round 99) The graph's plans as recorded: what a deterministic graph planned, fixed for good, which the policy key "plan" replays (the
  * project setting "plan", PHP Project::replay()). JSON {"fingerprint" (a hash of all that follows but the profiles: the same plan on the same
  * hardware and builds gives the same one, in any process), "deterministic", "skein": {"version", "build"}, "plugins": {name: build} (builds:

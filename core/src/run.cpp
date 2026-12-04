@@ -172,7 +172,7 @@ struct Batcher {
 	std::weak_ptr<Batcher> next;       /* (round 103) the queue of the stage after (what this one's passes hand over to) */
 	/* (round 103) pipeline calls whose results are ready and whose callers are expected back with their next call (first stage): when the results
 	 * were ready, rows, tokens; consumed one a call, oldest first. back_ns: the time from results to the next call (an average) */
-	struct Back { int64_t ready, rows, tokens; };
+	struct Back { int64_t ready, rows, tokens; uint64_t id = 0; };   /* (id: round 104, sk_graph_batch_leave()) */
 	std::deque<Back> back_q;
 	double back_ns = 0, back_dev = 0;  /* (and its mean deviation: callers of one pass come back spread out, one host thread resuming them in turn) */
 	/* (round 104) a graph on one device: the callers of a pass come back one after another (one host thread resumes them in turn, each with its
@@ -182,6 +182,7 @@ struct Batcher {
 	double back_gap = 0;
 	int64_t arr_ready = 0, arr_n = 0, arr_last = 0;
 	int64_t last_end = 0;              /* (round 104) the last pass's end */
+	int64_t leaving = 0;               /* (round 104) callers that said they leave before their results were taken (sk_graph_batch_leave): not expected back */
 	/* (round 104) when the i-th caller of a pass that ended at ready is due back (i counted from the callers already back) */
 	double back_due(int64_t ready, int64_t i) const { return (double)ready + back_ns + (double)((ready == arr_ready ? arr_n : 0) + i) * back_gap; }
 	/* (round 104) a caller due back at due (its pass ended at ready) is given up then: a failure guard (a caller that has gone: its sequence
@@ -507,6 +508,11 @@ static pid_t my_pid()
 static inline bool job_done(const sk_job *j) { return j->done.load(std::memory_order_acquire) != 0; }
 
 /* j's caller has its results (or gave up the call): when no call is owed any more, the waiting calls go */
+/* (round 104) the caller expected back that this thread's last results taken made (sk_graph_batch_leave(): the caller that leaves is the one
+ * that took them, unless another fiber of the thread took results since) */
+static thread_local const void *tl_back_bat = nullptr;
+static thread_local uint64_t tl_back_id = 0;
+
 static void owe_paid(sk_job *j)
 {
 	if (!j->owes) return;
@@ -516,10 +522,16 @@ static void owe_paid(sk_job *j)
 		Batcher *b = j->bat.get();
 		auto it = b->owe_at.find(j);
 		if (!j->call && !(j->pipe && j->pipe->st.size() > 1) && b->alone() && it != b->owe_at.end() && it->second.rows > 0) {
+			if (b->leaving > 0) b->leaving--;   /* (a caller that said it leaves: not expected back) */
+			else {
 			if (b->back_q.size() > 4096) b->back_q.pop_front();
 			/* (from its pass's end: the owe's, else the last pass's (a coalesced pass's calls had none: each caller back was measured from when it
 			 * took its results, its own pass of one, and the spacing of a pass's callers was never measured)) */
-			b->back_q.push_back({ it->second.ready > 0 ? it->second.ready : b->last_end > 0 ? b->last_end : now_ns(), it->second.rows, it->second.tokens });
+			static std::atomic<uint64_t> back_ids{ 0 };
+			uint64_t id = ++back_ids;
+			b->back_q.push_back({ it->second.ready > 0 ? it->second.ready : b->last_end > 0 ? b->last_end : now_ns(), it->second.rows, it->second.tokens, id });
+			tl_back_bat = b; tl_back_id = id;
+			}
 		}
 	}
 	if (j->bat->paid(j) || !j->bat->q.empty()) { if (!j->bat->q.empty()) chan_signal(j->bat->q.front()); }   /* (round 103: every arrival may change the gather
@@ -558,6 +570,28 @@ static void job_complete(sk_completion *c, sk_status status, const char *message
 	}
 	chan_signal(j);
 	j->done.store(1, std::memory_order_release);   /* the job may be released from here on */
+}
+
+SK_API sk_status sk_graph_batch_leave(sk_graph *g)
+{
+	if (!g) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_batch_leave: no graph");
+	std::shared_ptr<Batcher> b;
+	{ std::lock_guard<std::recursive_mutex> gl(g->mu); b = g->batcher; }
+	if (!b) return SK_OK;
+	std::lock_guard<std::recursive_mutex> bl(b->mu);
+	/* (the one this thread's last results taken made, if it is still expected: a caller a step ahead of the others left, the newest of theirs went
+	 * instead, and they waited for it until its guard. Else the callers of a pass are alike: the newest expected one goes, else the next whose
+	 * results are taken) */
+	auto mine = tl_back_bat == b.get() ? std::find_if(b->back_q.begin(), b->back_q.end(), [](const Batcher::Back &k) { return k.id == tl_back_id; }) : b->back_q.end();
+	tl_back_bat = nullptr;
+	if (mine != b->back_q.end()) {
+		if (mine->rows > 1) { mine->rows--; mine->tokens = std::max<int64_t>(mine->rows, mine->tokens - 1); } else b->back_q.erase(mine);
+	} else if (!b->back_q.empty()) {
+		Batcher::Back &k = b->back_q.back();
+		if (k.rows > 1) { k.rows--; k.tokens = std::max<int64_t>(k.rows, k.tokens - 1); } else b->back_q.pop_back();
+	} else b->leaving++;
+	if (!b->q.empty()) chan_signal(b->q.front());   /* (the waiting calls decide again: launch()) */
+	return SK_OK;
 }
 
 namespace sk {
@@ -2001,9 +2035,10 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 					hold->back_q.pop_front();
 				}
 				if (!hold->back_q.empty()) {
-					/* (the caller back is the next of the oldest pass's: its turnaround measured, the first's or the spacing after the one before;
-					 * a sample at most at its give-up time) */
-					Batcher::Back &k = hold->back_q.front();
+					/* (the caller back is the next of the newest pass's: its turnaround measured, the first's or the spacing after the one before;
+					 * a sample at most at its give-up time. Of the newest: taken oldest first, a caller expected that never came (one that left
+					 * unsaid) was replaced each step by the newest pass's last, and the next pass waited for it until its guard, every step) */
+					Batcher::Back &k = hold->back_q.back();
 					if (k.ready != hold->arr_ready) { hold->arr_ready = k.ready; hold->arr_n = 0; }
 					double due = hold->back_due(k.ready, 0), t = (double)now;
 					if (hold->back_ns > 0) t = std::min(t, hold->back_until(k.ready, due));
@@ -2015,7 +2050,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 					}
 					hold->arr_n++; hold->arr_last = (int64_t)t;
 					int64_t r = std::max<int64_t>(1, rows);
-					if ((k.rows -= r) <= 0) hold->back_q.pop_front(); else k.tokens = std::max<int64_t>(k.rows, k.tokens - r);
+					if ((k.rows -= r) <= 0) hold->back_q.pop_back(); else k.tokens = std::max<int64_t>(k.rows, k.tokens - r);
 				}
 				/* (callers still expected: as coming() gives them up) */
 				std::vector<Batcher::Owe> v;
