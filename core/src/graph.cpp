@@ -2054,6 +2054,9 @@ sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorV
 	*wrote = dst && !builtin;
 	for (uint32_t i = 0; i < nc; i++) outs[i] = *wrote ? dst[i] : nullptr;
 	if (!nc) return SK_OK;
+	/* (round 103) a run that fails leaves no results: its destinations stay the caller's (they were handed back as its results, and a pipeline
+	 * call freed a piece's row views of its destination twice: a crash for an error) */
+	auto failed = [&](sk_status s) { for (uint32_t i = 0; i < nc; i++) if (*wrote) outs[i] = nullptr; *wrote = false; return s; };
 	clear_error();
 	/* (round 97) an input on a device other than the plan's: copied to host memory for this run (the backend uploads it), as the placement moves
 	 * tensors between devices; counted for explain(). Such a run is not deferred: the copies live until it returns */
@@ -2063,7 +2066,7 @@ sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorV
 		for (const DLManagedTensorVersioned *&in : rp.ins) {
 			if (!in || device_is_host(in->dl_tensor.device) || (in->dl_tensor.device.device_type == c->dev_type && in->dl_tensor.device.device_id == c->dev_id)) continue;
 			DLManagedTensorVersioned *h = nullptr;
-			if (sk_transfer(nullptr, in, "cpu", &h) != SK_OK) return last_status();
+			if (sk_transfer(nullptr, in, "cpu", &h) != SK_OK) return failed(last_status());
 			moved.push_back(h);
 			in = h;
 			uint64_t n = 1;
@@ -2075,7 +2078,7 @@ sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorV
 	if (!moved.empty()) rp.defer = false;
 	auto tr = std::chrono::steady_clock::now();
 	if (c->front) {   /* round 67: the rows the run looks up, from the tables in host memory */
-		if ((st = lookup_front_prepare(c->front, rp.params.data(), rp.ins.data(), rp.b->scalars.data(), rp.fr)) != SK_OK) return st;
+		if ((st = lookup_front_prepare(c->front, rp.params.data(), rp.ins.data(), rp.b->scalars.data(), rp.fr)) != SK_OK) return failed(st);
 		st = c->be->b.run(c->be->b.state, c->plan, rp.fr->params.data(), rp.fr->ins.data(), rp.fr->scalars.data(), outs);
 		rp.fr.reset();
 	} else if (rp.defer && c->be->b.struct_size >= offsetof(sk_backend, run_deferred) + sizeof(c->be->b.run_deferred) && c->be->b.run_deferred)
@@ -2092,7 +2095,7 @@ sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorV
 	}
 	if (st != SK_OK) {
 		if (last_status() == SK_OK) fail(st, "Backend '%s' failed to run the graph", c->be->name.c_str());
-		return st;
+		return failed(st);
 	}
 	{
 		uint64_t d = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
