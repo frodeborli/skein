@@ -38,7 +38,7 @@ foreach ($cases as $name => [$xs, $O, $scale]) {
         if (!($worst <= 1.0)) { $bad++; printf("%s%s: %.3g times the contract's bound\n", $name, $label, $worst); }
     }
 }
-echo $bad ? "$bad of $n products out of the contract\n" : "every product within the contract\n";
+echo $bad ? "$bad of $n products out of the contract" . vis_seed() . "\n" : "every product within the contract\n";
 echo 'own nodes: ', json_encode(array_values($own)), "\n";
 ?>
 --EXPECT--

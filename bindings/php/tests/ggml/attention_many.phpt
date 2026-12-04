@@ -82,7 +82,7 @@ foreach ([[true, true, true, true, 0], [true, false, false, false, 0], [false, t
             }
         }
     }
-echo $bad ? "$bad of $n attention cases out of tolerance\n" : "every attention case within the contract\n";
+echo $bad ? "$bad of $n attention cases out of tolerance" . vis_seed() . "\n" : "every attention case within the contract\n";
 /* (head dimensions 32, 48 and 160 are not claimed: ggml's flash attention, which the other devices run, has no kernels for them; they ran as the decomposition) */
 $claimed = count(array_filter($cases, fn($c) => in_array($c[5], [40, 64, 80, 96, 128], true)));
 echo 'own nodes: ', $own === $claimed * count($targets) ? 1 : "$own of " . $claimed * count($targets), "\n";

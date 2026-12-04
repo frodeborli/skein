@@ -30,7 +30,7 @@ foreach (Skein\backends()['ggml'] as $d) foreach ($cases as $name => [$xs, $kh, 
         foreach ($want as $j => $wv) if (vis_flat($wv) !== vis_flat($got[$j]) || $wv->shape->toArray() !== $got[$j]->shape->toArray()) { $bad++; echo "$name {$dt->name}$gn on $d: differs\n"; break; }
     }
 }
-echo $bad ? "$bad of $n upsampling cases differ\n" : "every upsampling case equals the reference\n";
+echo $bad ? "$bad of $n upsampling cases differ" . vis_seed() . "\n" : "every upsampling case equals the reference\n";
 foreach (Skein\backends()['ggml'] as $d) if (str_starts_with($d, 'ggml-cuda')) {
     $p = new Skein\Project(backend: 'ggml', options: ['device' => $d]);
     $g = new Graph(['y' => $up(new Input('x', DType::Float32, [1, 2, 3, 3]), 1, 2, 3, 3, 2, 2)]);

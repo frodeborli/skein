@@ -5,6 +5,12 @@
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Cast, Contiguous, Conv2d, Graph, GroupNorm, Input, LayerNorm, Maximum, Neg, Silu};
 
+/* The random values come from a seed drawn per run (not fixed data, so each run checks a new draw); a failing case names it, and
+ * SKEIN_TEST_SEED=<seed> draws the same values again. */
+define('VIS_SEED', (int) (getenv('SKEIN_TEST_SEED') ?: random_int(1, 2 ** 31 - 1)));
+mt_srand(VIS_SEED);
+function vis_seed(): string { return ' (seed ' . VIS_SEED . ': SKEIN_TEST_SEED=' . VIS_SEED . ' draws it again)'; }
+
 function vis_rand(array $shape, float $scale = 1.0, ?DType $dt = null, float $offset = 0.0): Tensor
 {
     $v = [];
@@ -77,7 +83,7 @@ function vis_conv_check(array $targets, array $precisions = ['medium', 'high', '
             }
         }
     }
-    echo $bad ? "$bad of $n conv2d cases out of the contract\n" : "every conv2d case within the contract\n";
+    echo $bad ? "$bad of $n conv2d cases out of the contract" . vis_seed() . "\n" : "every conv2d case within the contract\n";
 }
 
 /** group_norm cases: name => [x shape, groups, weight?, bias?, eps, the values' offset (a mean far from 0)] */
@@ -124,7 +130,7 @@ function vis_gn_check(array $targets): void
             }
         }
     }
-    echo $bad ? "$bad of $n group_norm cases out of tolerance\n" : "every group_norm case within the contract\n";
+    echo $bad ? "$bad of $n group_norm cases out of tolerance" . vis_seed() . "\n" : "every group_norm case within the contract\n";
 }
 
 /** layer_norm on each target against the reference: row lengths around a warp's 32, many rows, a large mean, no weight, Float16 */
@@ -152,5 +158,5 @@ function vis_ln_check(array $targets): void
             if (!($dmax <= $tol * $scale)) { $bad++; printf("layer_norm %s %s on %s: differs by %.3g (tolerance %.3g of the largest %.3g)\n", $name, $dt->name, $label, $dmax, $tol, $scale); }
         }
     }
-    echo $bad ? "$bad of $n layer_norm cases out of tolerance\n" : "every layer_norm case within the contract\n";
+    echo $bad ? "$bad of $n layer_norm cases out of tolerance" . vis_seed() . "\n" : "every layer_norm case within the contract\n";
 }

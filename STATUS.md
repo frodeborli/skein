@@ -866,6 +866,9 @@ Round 100 (2026-11-30/12-01), general-purpose performance and correctness on mod
 
 ## Not done yet
 
+- (round 104) f16_sums: one random draw exceeded the contract bound by 1.13× (ggml/linear_many.phpt, "[3, 100, 1] -> 5 f16_sums=on"; K = 1: a lead, the bound
+  sum |x w| leaves out the bias, the largest term at K = 1, if the bias is added in Float16); the kernel's Float16 summation error model needs checking. The vision tests'
+  draws now name their seed on failure (SKEIN_TEST_SEED reproduces one).
 - (round 101) Llama-3.1-8B Q4_K_M is outside the greedy contract against llama.cpp on long-prompt prompts 1 and 5 (gaps 0.51 and 0.37).
   Round 102 traced it: not a Skein bug. The rotary scaling agrees (ModelsTest round 102); layer 0's inputs and Q6_K product are bit-identical
   to llama.cpp's, and its batched Q4_K product is 0.5% from the float64 product where Skein's is 0.15%; with Float32 activations Skein puts

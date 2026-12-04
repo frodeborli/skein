@@ -37,7 +37,7 @@ foreach ($cases as $name => [$xs, $D, $build]) {
         if (!($d <= ($label === ' f16_sums=on' ? 2e-2 : 2e-3) * $scale) || count($got) !== count($want)) { $bad++; printf("%s%s: differs by %.3g (largest value %.3g)\n", $name, $label, $d, $scale); }
     }
 }
-echo $bad ? "$bad of $n cases out of tolerance\n" : "every case within tolerance\n";
+echo $bad ? "$bad of $n cases out of tolerance" . vis_seed() . "\n" : "every case within tolerance\n";
 echo 'own nodes: ', json_encode($own), "\n";
 ?>
 --EXPECT--
