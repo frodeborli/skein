@@ -96,9 +96,14 @@ $round = fn() => run_fibers(array_map(fn($k) => fn() => $pa->compute($g, ['x' =>
 $r1 = $round();
 $r2 = $round();
 $st = $pa->stats($g)['batching'];
-/* (calls - runs: the calls that ran with another, six pairs. Round 104: a lone call may also go through the queue when callers are expected back,
- * a run of one call: 7 runs for 13 calls) */
-echo 'deterministic: two batched rounds identical ', $r1 === $r2 ? 'yes' : 'no', ', calls that ran with another ', $st['coalesced_calls'] - $st['coalesced_runs'], "\n";
+/* The pairs: calls - runs, the calls that ran with another (six). The runs of one call: at most one, the second round's first call. Since round
+ * 104 a call on one device queues while the callers of earlier passes are expected back (within their measured turnaround and four times its
+ * deviation and a millisecond): the second round starts right after the first, whose callers (fibers that ended) cannot be told from callers
+ * that come back, so whether its first call runs at once (6 runs for 12 calls) or through the queue as a run of one (7 for 13) depends on how
+ * soon it comes against the turnaround measured in the first round: timing, not a rule. The exact count caught a lone call queued for callers
+ * long gone (stale entries, never given up); more than one run of one call here would be that again */
+echo 'deterministic: two batched rounds identical ', $r1 === $r2 ? 'yes' : 'no', ', calls that ran with another ', $st['coalesced_calls'] - $st['coalesced_runs'],
+    ', runs of one call ', in_array($st['coalesced_runs'] - 6, [0, 1], true) && $st['coalesced_calls'] - $st['coalesced_runs'] === 6 ? 'at most one' : json_encode($st), "\n";
 
 // (g) regression (round 60): two recipes in one project, its turns taken by leases. A call that waited for the next batch of g got a run that then
 // waited for its turn (the other fiber's run of g2 went first); nobody polled that run, and the fibers waited for ever (two fibers generating
@@ -117,5 +122,5 @@ after add(maxBatch: 4): runs 2 for 6 calls
 six tokens a run: runs 3 for 6 calls
 six tokens a run: runs 3 for 6 calls
 {"enabled":false,"reason":"a reduction over the batch axis","coalesced_runs":0,"coalesced_calls":0,"passes":0,"rows":0}
-deterministic: two batched rounds identical yes, calls that ran with another 6
+deterministic: two batched rounds identical yes, calls that ran with another 6, runs of one call at most one
 two recipes, two fibers: 3 and 2 runs
