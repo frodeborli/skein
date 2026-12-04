@@ -20,3 +20,11 @@ final class Device
 {
     public function __construct(string $name) {}
 }
+
+namespace Skein\node;
+
+/** (round 104) A device of a skein-node, another machine's (the backend "node": "<node name>/ggml-cuda:0"), as a Buffers\Device: tensors on it live on the node ($t->to(CpuDevice::get()) brings them here). */
+final class Device
+{
+    public function __construct(string $name) {}
+}

@@ -1164,7 +1164,11 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 	pol.apply(prog->p);
 	/* round 67: the tables the program only looks rows up in stay in host memory (a front: the backend compiles the program without those
 	 * lookups); the decision is part of the plan's key (it follows where the captured tensors are) */
+	/* (round 104: with the files the captured tensors are views of, which the front's program keeps: it lost them, and a skein-node was sent
+	 * every weight of a model with a lookup table as bytes) */
+	prog->p.param_paths = prog->param_paths.data(); prog->p.param_offsets = prog->param_offsets.data();
 	std::unique_ptr<LookupFront, void (*)(LookupFront *)> front(be != &placer_rec && be->b.run != reference_backend.run ? lookup_front_make(be, &prog->p, prog->params.data(), options) : nullptr, lookup_front_free);
+	prog->p.param_paths = nullptr; prog->p.param_offsets = nullptr;
 	if (front) { key.push_back(0); key.append(lookup_front_key(front.get())); }
 	if (be->b.flags & SK_BACKEND_CONST_PARAMS) {   /* the plan holds the values of these very tensors, and may rely on its integer scalars' ranges */
 		key.push_back(0);

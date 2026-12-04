@@ -140,6 +140,7 @@ What it means and costs per backend, measured:
 
 - **target**: a device, `ggml:ggml-cuda:0`, `cuda:0`, `vulkan:1`, `cpu` (`Skein\devices()` lists them), or `rpc://host:port`: the device of
   a ggml-rpc server the ggml plugin connected (`SKEIN_GGML_RPC`; its physical id is `rpc://host:port#index`).
+  A skein-node's device is `node:<node name>/<its device>` (`node:black/ggml-cuda:0`; see docs/design/node.md).
 - **budget**: a size (`20G`: at most that), a share (`90%` of the device's memory) or `-2G` (all but that).
 - **role**: `compute` (the default) or `overflow` (host memory that keeps weights moved off a device).
 - `''` (the default): every device found; the backends choose.

@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-/* Skein\ggml\Device and Skein\pjrt\Device: Buffers\Devices for the memory of a GPU of a backend whose tensors are kDLExtDev (ggml: id 100 + its device
- * index; pjrt: 200 + its device index). One implementation, a class per backend. */
+/* Skein\ggml\Device, Skein\pjrt\Device and Skein\node\Device: Buffers\Devices for the memory of a GPU of a backend whose tensors are kDLExtDev
+ * (ggml: id 100 + its device index; pjrt: 200 + its device index; node: 300 + its device index). One implementation, a class per backend. */
 #include "../php_skein.h"
 #include "zend_exceptions.h"
 #include "ext/spl/spl_exceptions.h"
 #include "ggml_arginfo.h"
 
 typedef struct { zend_class_entry *ce; const char *backend; int base; } dev_kind;
-static dev_kind kinds[2] = { { NULL, "ggml", 100 }, { NULL, "pjrt", 200 } };
+#define NKINDS 3
+static dev_kind kinds[NKINDS] = { { NULL, "ggml", 100 }, { NULL, "pjrt", 200 }, { NULL, "node", 300 } };
 static zend_object_handlers device_handlers;
 typedef struct { int id; char name[48]; zend_object std; } ggml_dev;
-static const dev_kind *kind_of(zend_class_entry *ce) { for (int k = 0; k < 2; k++) if (kinds[k].ce == ce) return &kinds[k]; return NULL; }
+static const dev_kind *kind_of(zend_class_entry *ce) { for (int k = 0; k < NKINDS; k++) if (kinds[k].ce == ce) return &kinds[k]; return NULL; }
 static ggml_dev *dev_from(zend_object *o) { return (ggml_dev *)((char *)o - XtOffsetOf(ggml_dev, std)); }
 
 static zend_object *device_create(zend_class_entry *ce)
@@ -62,6 +63,7 @@ static ZEND_NAMED_FUNCTION(dev_get_host) { ZEND_PARSE_PARAMETERS_NONE(); RETURN_
 
 ZEND_METHOD(Skein_ggml_Device, __construct) { device_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU); }
 ZEND_METHOD(Skein_pjrt_Device, __construct) { device_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU); }
+ZEND_METHOD(Skein_node_Device, __construct) { device_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU); }
 
 /* Tensor::to(): libskein moves it through the plugin */
 static zend_object *device_transfer(zend_object *view, zend_object *device)
@@ -83,7 +85,7 @@ static zend_object *device_for(const DLDevice *d)
 	ggml_dev tmp;
 
 	const dev_kind *k = NULL;
-	if (d->device_type == kDLExtDev) for (int j = 1; j >= 0 && !k; j--) if (d->device_id >= kinds[j].base && find_device(&kinds[j], NULL, d->device_id, &tmp)) k = &kinds[j];
+	if (d->device_type == kDLExtDev) for (int j = NKINDS - 1; j >= 0 && !k; j--) if (d->device_id >= kinds[j].base && find_device(&kinds[j], NULL, d->device_id, &tmp)) k = &kinds[j];
 	if (!k) return prev_device_object ? prev_device_object(d) : NULL;
 	object_init_ex(&z, k->ce);
 	dev_from(Z_OBJ(z))->id = tmp.id;
@@ -99,9 +101,10 @@ void ps_ggml_minit(void)
 	memcpy(&device_handlers, zend_get_std_object_handlers(), sizeof device_handlers);
 	device_handlers.offset = XtOffsetOf(ggml_dev, std);
 	device_handlers.clone_obj = NULL;
-	for (int k = 0; k < 2; k++) {
+	for (int k = 0; k < NKINDS; k++) {
 		if (k == 0) { INIT_CLASS_ENTRY(ce, "Skein\\ggml\\Device", class_Skein_ggml_Device_methods); }
-		else { INIT_CLASS_ENTRY(ce, "Skein\\pjrt\\Device", class_Skein_pjrt_Device_methods); }
+		else if (k == 1) { INIT_CLASS_ENTRY(ce, "Skein\\pjrt\\Device", class_Skein_pjrt_Device_methods); }
+		else { INIT_CLASS_ENTRY(ce, "Skein\\node\\Device", class_Skein_node_Device_methods); }
 		kinds[k].ce = zend_register_internal_class_ex(&ce, NULL);
 		kinds[k].ce->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE;
 		kinds[k].ce->create_object = device_create;

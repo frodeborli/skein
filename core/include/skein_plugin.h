@@ -280,6 +280,9 @@ typedef struct sk_backend_device {
 	                                       * kDLExtDev whatever they are). The default project runs a graph that names no device on a GPU, else
 	                                       * on a CPU device of a backend other than the reference backend (round 97) */
 	uint64_t free_memory;                 /* bytes free when the backend found the device (0: not known) */
+	uint32_t max_in_flight;               /* (round 104) the runs a project may have in flight on it at once (0, 1: one; it waits for the run to
+	                                       * end before the next starts). More: the backend queues them itself, in order (the node backend: a
+	                                       * skein-node's device, its runs sent while it computes one, so the link's latency overlaps its compute) */
 } sk_backend_device;
 
 #define SK_DEVICE_EMULATED_F32_PRODUCTS 2u  /* its Float32 products above matmul precision 'medium' are emulated (operands split into parts and several
@@ -394,6 +397,10 @@ typedef struct sk_plan_memory {
 	const uint64_t *weight_droppable;     /* per buffer: its bytes that SK_RESIDE_DROP reads again from a captured tensor (a mapped file) */
 	const uint64_t *weight_host;          /* per buffer: the bytes it keeps in host memory while away (0: on the device, or spilled) */
 } sk_plan_memory;
+
+/* (round 104) A registered backend by name ("ggml"), for a process that hosts programs itself (skein-node runs the programs a remote libskein
+ * sends it with the backends here); the first call loads the plugins (SKEIN_PLUGIN_PATH). NULL: no such backend. Valid until sk_shutdown(). */
+SK_API const sk_backend *sk_backend_get(const char *name);
 
 /* The plugin entry point. Return SK_OK after registering zero or more backends via `register_backend` (the structure and the strings
  * it points to are copied). */

@@ -375,6 +375,15 @@ SK_API sk_status sk_copy(sk_context *ctx, DLManagedTensorVersioned *dst, const D
 	return copy_any(ctx, dst, src, "the source");
 }
 
+/* (round 104) a backend of the process's registry, for a host of programs other than libskein's own runs (skein-node): its sk_backend as
+ * registered (the plugins loaded from SKEIN_PLUGIN_PATH on the first call of a process without a context yet) */
+SK_API const sk_backend *sk_backend_get(const char *name)
+{
+	backends_init(nullptr);
+	BackendRec *r = name ? backend_find(name) : nullptr;
+	return r ? &r->b : nullptr;
+}
+
 SK_API sk_status sk_plugin_symbol(sk_context *ctx, const char *backend, const char *symbol, void **out)
 {
 	BackendRec *r = backend_find(backend);

@@ -102,6 +102,19 @@ static bool device_is_gpu(const std::string &name)
 	return false;
 }
 
+/* (round 104) the runs a device takes in flight at once (sk_backend_device.max_in_flight; at least one) */
+static int in_flight_of(const std::string &name)
+{
+	for (size_t i = 0; i < backend_count(); i++) {
+		BackendRec *be = backend_at(i);
+		const sk_backend_device *ds = nullptr;
+		size_t n = 0;
+		if (be == &placer_rec || !be->b.devices || backend_devices(be, &ds, &n) != SK_OK) { clear_error(); continue; }
+		for (size_t k = 0; k < n; k++) if (ds[k].name && (name == ds[k].name || name == be->name + ":" + ds[k].name)) return ds[k].max_in_flight > 1 ? (int)ds[k].max_in_flight : 1;
+	}
+	return 1;
+}
+
 /* the free memory a backend reported for a physical device when it found it (the most any of its devices says; 0: not known) */
 static uint64_t free_found(const std::string &phys)
 {
@@ -348,6 +361,9 @@ void default_device_off(const char *reason)
  * (not the most free memory), the first found on a tie; else as default_target() */
 static std::string default_target_stable();
 
+/* a device of another machine (ggml-rpc's server, a skein-node): never a default; a placement uses it where it is named or allowed */
+static bool remote_phys(const char *ph) { return ph && (!strncmp(ph, "rpc://", 6) || !strncmp(ph, "node:", 5)); }
+
 static const std::pair<std::string, std::string> &default_target()
 {
 	static bool done;
@@ -366,7 +382,7 @@ static const std::pair<std::string, std::string> &default_target()
 		size_t n = 0;
 		if (be == &placer_rec || be->name == "reference" || !be->b.devices || backend_devices(be, &ds, &n) != SK_OK) { clear_error(); continue; }
 		for (size_t k = 0; k < n; k++) {
-			if (!ds[k].name || (ds[k].physical_id && !strncmp(ds[k].physical_id, "rpc://", 6))) continue;
+			if (!ds[k].name || remote_phys(ds[k].physical_id)) continue;
 			std::string full = be->name + ":" + ds[k].name;
 			if (ds[k].kind == SK_DEVICE_KIND_GPU) {
 				if (ds[k].physical_id && *ds[k].physical_id && !cards.insert(ds[k].physical_id).second) continue;
@@ -394,7 +410,7 @@ static std::string default_target_stable()
 		size_t n = 0;
 		if (be == &placer_rec || be->name == "reference" || !be->b.devices || backend_devices(be, &ds, &n) != SK_OK) { clear_error(); continue; }
 		for (size_t k = 0; k < n; k++)
-			if (ds[k].name && ds[k].kind == SK_DEVICE_KIND_GPU && !(ds[k].physical_id && !strncmp(ds[k].physical_id, "rpc://", 6)) && (gpu.empty() || ds[k].memory_bytes > mem)) { gpu = be->name + ":" + ds[k].name; mem = ds[k].memory_bytes; }
+			if (ds[k].name && ds[k].kind == SK_DEVICE_KIND_GPU && !remote_phys(ds[k].physical_id) && (gpu.empty() || ds[k].memory_bytes > mem)) { gpu = be->name + ":" + ds[k].name; mem = ds[k].memory_bytes; }
 	}
 	return gpu.empty() ? default_target().first : gpu;
 }
@@ -864,7 +880,9 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 				bool ahead = false;
 				for (const Waiter &w : p->waiting)
 					if (w.seq != myseq && std::find(w.phys.begin(), w.phys.end(), d) != w.phys.end() && (w.rank > rank || (w.rank == rank && w.seq < myseq && !kept_for_me))) ahead = true;   /* (in its own model's window: before those of its rank) */
-				if (p->busy[d] > 0 || ahead) {
+				int depth = 1;   /* (round 104: a device that queues runs itself takes several) */
+				for (auto &e : mine) if (turn_of(e.second) == d) depth = std::max(depth, in_flight_of(e.second.device));
+				if (p->busy[d] >= depth || ahead) {
 					for (auto &e : mine) if (turn_of(e.second) == d) why_dev = e.second.device;
 					why = "its turn on " + (why_dev.empty() ? d : why_dev);
 					can_wait = true;
