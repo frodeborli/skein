@@ -153,7 +153,7 @@ struct Batcher {
 	 * of this queue whose caller has not taken its results (it comes back with its next call: expected at the run's end and the callers'
 	 * turnaround), the rows of a done pass of the stage before (expected now), a pipeline call through the first stage (expected when it has
 	 * been through the later stages and back) */
-	struct Owe { int64_t eta = 0, rows = 0, tokens = 0, ready = 0; bool onward = false, ring = false, live = true; };   /* (onward: a piece's run, whose rows go on to the next
+	struct Owe { int64_t eta = 0, rows = 0, tokens = 0, ready = 0, until = 0; bool onward = false, ring = false, live = true; };   /* (onward: a piece's run, whose rows go on to the next
 	                                                                                           * stage, not back here: not expected) */
 	std::unordered_map<const void *, Owe> owe_at;
 	/* (round 103) the measured passes: per bucket of tokens (exact up to 64, then powers of two) the time of a pass, an average of the last ones */
@@ -175,10 +175,43 @@ struct Batcher {
 	struct Back { int64_t ready, rows, tokens; };
 	std::deque<Back> back_q;
 	double back_ns = 0, back_dev = 0;  /* (and its mean deviation: callers of one pass come back spread out, one host thread resuming them in turn) */
+	/* (round 104) a graph on one device: the callers of a pass come back one after another (one host thread resumes them in turn, each with its
+	 * host work): the i-th at the pass's end + back_ns (the first's turnaround) + i back_gap, back_dev the deviation from that. With one
+	 * turnaround for all, the Mac's 16 callers coming back over 17 ms were given up after 4 ms, the first ran alone and the groups split.
+	 * arr_*: the pass whose callers are coming back (its end), how many have, the last's arrival */
+	double back_gap = 0;
+	int64_t arr_ready = 0, arr_n = 0, arr_last = 0;
+	int64_t last_end = 0;              /* (round 104) the last pass's end */
+	/* (round 104) when the i-th caller of a pass that ended at ready is due back (i counted from the callers already back) */
+	double back_due(int64_t ready, int64_t i) const { return (double)ready + back_ns + (double)((ready == arr_ready ? arr_n : 0) + i) * back_gap; }
+	/* (round 104) a caller due back at due (its pass ended at ready) is given up then: a failure guard (a caller that has gone: its sequence
+	 * ended), far past its due time (five times its turnaround, four times the deviation and 10 ms), never a race with a caller that comes.
+	 * Given up within the deviation, the same calls ran in other compositions from run to run (other bits: the Generator's tokens of a BF16
+	 * model differed between runs) */
+	double back_until(int64_t ready, double due) const { return due + 4 * (due - (double)ready) + 4 * back_dev + 1e7; }
+	/* (round 104) the callers of a graph on one device expected back, in the order they come (those back with their results taken first, then
+	 * those taking them), each due as back_due() until back_until(); nothing before the first turnaround is measured */
+	void backs(int64_t now, std::vector<Owe> &v) const
+	{
+		if (back_ns <= 0) return;
+		/* (a pass's callers are given up together, when the last of them is: given up one by one, a round of calls that came soon after the round
+		 * before had ended found some of its callers expected and some not, by the timing: its first pass ran 2, 4 or 1 of 16 rows) */
+		std::map<int64_t, int64_t> i, n;
+		for (const Back &k : back_q) n[k.ready]++;
+		for (auto &e : owe_at) if (!e.second.onward && e.second.live && e.second.ready > 0) n[e.second.ready]++;
+		auto add = [&](Owe o, int64_t ready) {
+			double d = back_due(ready, i[ready]++), u = back_until(ready, back_due(ready, n[ready] - 1));
+			if ((double)now <= u) { o.eta = (int64_t)d; o.until = (int64_t)u; v.push_back(o); }
+		};
+		for (const Back &k : back_q) add(Owe{ 0, k.rows, k.tokens, 0 }, k.ready);
+		for (auto &e : owe_at) if (!e.second.onward && e.second.live && e.second.ready > 0) add(e.second, e.second.ready);
+	}
 	uint64_t gather_with_other = 0;    /* (round 103) decisions to wait while the stage before or after was waiting too (never, by the rule: stats) */
 	std::weak_ptr<Batcher> prev;       /* (round 103) the queue of the stage before, in a pipeline: what is on its way there comes here after its pass */
 	bool staged = false;               /* (round 104) a stage of a pipeline of several (its links to the stages before and after come later) */
-	bool alone() const { return !staged && prev.expired() && next.expired(); }   /* (round 104) a graph on one device */
+	bool det = false;                  /* (round 104) a deterministic plan's: round 103's rules (a composition must not depend on the history: the first
+	                                    * round of calls ran before the callers' turnaround was measured, the second waited for them; other bits on Metal) */
+	bool alone() const { return !staged && !det && prev.expired() && next.expired(); }   /* (round 104) a graph on one device, its rules for callers coming back */
 	int64_t busy_since = 0;            /* (the pass on the device started then) */
 	~Batcher() { for (auto &e : graphs) sk_graph_release(e.second); }
 
@@ -253,14 +286,10 @@ struct Batcher {
 	void coming(std::vector<Owe> &v, int64_t now)
 	{
 		bool one = alone();
-		for (auto &e : owe_at) if (!e.second.onward && e.second.live) {
-			Owe o = e.second;
-			/* (round 104) a graph on one device: a pass done whose callers have not taken their results yet; they are expected back with their next
-			 * call at its end and the measured turnaround (given up as below). Overdue by a pass, they were never waited for: the first caller
-			 * back of a step of 16 ran alone while 15 took their results */
-			if (one && o.ready > 0 && back_ns > 0) { if ((double)(now - o.ready) > back_ns + 4 * back_dev + 1e6) continue; o.eta = o.ready + (int64_t)back_ns; }
-			v.push_back(o);
-		}
+		/* (round 104) a graph on one device: a pass done whose callers have not taken their results yet; they are expected back with their next
+		 * call (backs()). Overdue by a pass, they were never waited for: the first caller back of a step of 16 ran alone while 15 took their results */
+		for (auto &e : owe_at) if (!e.second.onward && e.second.live && !(one && e.second.ready > 0 && back_ns > 0)) v.push_back(e.second);
+		if (one) { backs(now, v); return; }
 		/* (callers whose results are ready: due at the measured turnaround; given up past it and four times its deviation and a millisecond, or
 		 * after a second unmeasured. At twice the mean, on a Mac the last callers of a pass of 32 were given up, ran in a pass of their own, and
 		 * the groups split: 120 rows a second against 146) */
@@ -301,6 +330,27 @@ struct Batcher {
 	{
 		std::shared_ptr<Batcher> up = prev.lock();
 		if (owed <= 0 && back_q.empty() && !up) return false;
+		/* (round 104) a graph on one device: the callers of its passes expected back are waited for, all of them, while there is room (until
+		 * each is given up: back_until(), a failure guard). Not weighed by the times measured: a composition chosen by them changed with the
+		 * timing, run to run. Rows of a pass that runs are weighed as below */
+		if (alone() && room_rows > 0 && tokens <= max_rows - room_rows) {   /* (decode rows only: hold path) */
+			std::vector<Owe> v;
+			int64_t now = now_ns();
+			backs(now, v);
+			if (!v.empty()) {
+				/* (woken when the first is given up: each caller back decides again. Woken at their due times as well, the queue's calls were
+				 * resumed a few times a step, host time taken from the callers coming back: the 0.8B's decode step 6.3 -> 7.0 ms) */
+				int64_t w = INT64_MAX;
+				for (const Owe &o : v) w = std::min(w, o.until);
+				/* (a timer already set to go before it stays: a timer each caller back (its give-up time moves with each measurement) woke the
+				 * calls queued in later steps, each a resumed fiber on the host: the 0.8B's step 6.3 -> 6.9 ms) */
+				w = std::max<int64_t>(w, now + 200000);
+				wake = wake_set > now && wake_set <= w ? wake_set : w;
+				static const bool trace_backs = getenv("SKEIN_BATCH_TRACE") && atoi(getenv("SKEIN_BATCH_TRACE")) >= 2;   /* (=2: each decision to wait too) */
+				if (trace_backs) fprintf(stderr, "wait %p at %.3f ms: %lld rows here, %zu callers expected back, the first due in %.1f ms, given up in %.1f ms\n", (void *)this, now / 1e6, (long long)tokens, v.size(), (v[0].eta - now) / 1e6, (v[0].until - now) / 1e6);
+				return true;
+			}
+		}
 		double tn = est(tokens);
 		if (tn <= 0) {   /* (nothing measured: it waits for rows in a pass that is running, here or in the stage before) */
 			for (auto &e : owe_at) if (!e.second.onward && e.second.live) return true;
@@ -467,7 +517,9 @@ static void owe_paid(sk_job *j)
 		auto it = b->owe_at.find(j);
 		if (!j->call && !(j->pipe && j->pipe->st.size() > 1) && b->alone() && it != b->owe_at.end() && it->second.rows > 0) {
 			if (b->back_q.size() > 4096) b->back_q.pop_front();
-			b->back_q.push_back({ it->second.ready > 0 ? it->second.ready : now_ns(), it->second.rows, it->second.tokens });   /* (from its pass's end) */
+			/* (from its pass's end: the owe's, else the last pass's (a coalesced pass's calls had none: each caller back was measured from when it
+			 * took its results, its own pass of one, and the spacing of a pass's callers was never measured)) */
+			b->back_q.push_back({ it->second.ready > 0 ? it->second.ready : b->last_end > 0 ? b->last_end : now_ns(), it->second.rows, it->second.tokens });
 		}
 	}
 	if (j->bat->paid(j) || !j->bat->q.empty()) { if (!j->bat->q.empty()) chan_signal(j->bat->q.front()); }   /* (round 103: every arrival may change the gather
@@ -492,6 +544,7 @@ static void job_complete(sk_completion *c, sk_status status, const char *message
 		{   /* (round 103) the pass measured; its calls are expected back after their callers' turnaround */
 			int64_t t = now_ns();
 			b->record(j->pass_rows, j->pass_tokens, j->t_start, t);
+			b->last_end = t;
 			auto back = [&](const void *k) { auto it = b->owe_at.find(k); if (it != b->owe_at.end()) { it->second.ready = t; it->second.eta = t + (int64_t)b->turn_ns; } };
 			if (ms.empty()) back(j);
 			for (sk_job *m : ms) if (m) back(m);
@@ -1711,7 +1764,7 @@ static sk_status run_start(sk_job *j)
 		/* synchronously: the job is done when sk_run returns */
 		bool wrote = false;
 		st = run_sync(j->rp, j->into.empty() ? nullptr : j->dst.data(), j->outs.data(), &wrote);
-		if (Batcher *bb = hold ? hold.get() : j->bat.get()) { std::lock_guard<std::recursive_mutex> bl(bb->mu); bb->record(j->pass_rows, j->pass_tokens, j->t_start, now_ns()); }
+		if (Batcher *bb = hold ? hold.get() : j->bat.get()) { std::lock_guard<std::recursive_mutex> bl(bb->mu); int64_t t = now_ns(); bb->record(j->pass_rows, j->pass_tokens, j->t_start, t); bb->last_end = t; }
 		if (j->lease.p) lease_end(j->lease, g);
 		j->finished = true;
 		j->done = 1;
@@ -1912,6 +1965,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			}
 			std::lock_guard<std::recursive_mutex> bl(hold->mu);
 			hold->policy_rows = max_rows;   /* (round 103: 0, 'auto': measured) */
+			hold->det = j->rp.c->prog && j->rp.c->prog->p.deterministic > 0;
 			hold->pass_rows_cap = pr;
 			hold->max_rows = max_rows = hold->cap();
 			hold->max_tokens = max_tokens;
@@ -1931,26 +1985,42 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			/* (round 104) a graph on one device: a caller back, its turnaround measured (the oldest rows expected back are its); callers expected back
 			 * soon: the call queues and the gather rule decides (the first caller back ran alone: a pass of one row a step) */
 			if (tl_call && tl_call->pipe && tl_call->pipe->st.size() > 1) hold->staged = true;
-			bool alone = !tl_call && hold->alone();
+			/* (decode calls only, a token a row: a prompt's call (a prefill) comes once, not back every step. Prefills that waited for callers
+			 * expected back ran in compositions of other token counts from run to run, other kernels: the AWQ 27B's tokens differed) */
+			bool alone = !tl_call && hold->alone() && rows >= 0 && call_tokens(g, bs, rows) <= std::max<int64_t>(1, rows);
 			bool expected = false;
 			if (alone && !hold->back_q.empty()) {
 				int64_t now = now_ns();
 				while (!hold->back_q.empty() && now - hold->back_q.front().ready > 1000000000) hold->back_q.pop_front();
-				/* (a call past the give-up window is not a caller coming back: the callers expected have gone, and a lone call measured as their
-				 * turnaround made its deviation the gap itself, so the next window waited that long. Forget them and measure afresh) */
-				if (!hold->back_q.empty() && hold->back_ns > 0 && (double)(now - hold->back_q.front().ready) > hold->back_ns + 4 * hold->back_dev + 1e6) {
-					hold->back_q.clear(); hold->back_ns = hold->back_dev = 0;
+				/* (callers given up, back_until(): gone; a call now is not theirs. A lone call long after the callers had gone was measured as their
+				 * turnaround, its 300 ms gap became the deviation and the window, and a call queued for callers long gone) */
+				auto last_of = [&](int64_t ready) { int64_t c = 0; for (const Batcher::Back &k : hold->back_q) c += k.ready == ready; return hold->back_due(ready, c - 1); };
+				while (!hold->back_q.empty() && hold->back_ns > 0 && (double)now > hold->back_until(hold->back_q.front().ready, last_of(hold->back_q.front().ready))) {
+					if (hold->back_q.front().ready != hold->arr_ready) { hold->arr_ready = hold->back_q.front().ready; hold->arr_n = 0; }
+					hold->arr_n++;
+					hold->back_q.pop_front();
 				}
 				if (!hold->back_q.empty()) {
+					/* (the caller back is the next of the oldest pass's: its turnaround measured, the first's or the spacing after the one before;
+					 * a sample at most at its give-up time) */
 					Batcher::Back &k = hold->back_q.front();
-					double t = (double)(now - k.ready);
-					hold->back_dev = hold->back_ns == 0 ? 0 : 0.8 * hold->back_dev + 0.2 * std::fabs(t - hold->back_ns);
-					hold->back_ns = hold->back_ns == 0 ? t : 0.8 * hold->back_ns + 0.2 * t;
+					if (k.ready != hold->arr_ready) { hold->arr_ready = k.ready; hold->arr_n = 0; }
+					double due = hold->back_due(k.ready, 0), t = (double)now;
+					if (hold->back_ns > 0) t = std::min(t, hold->back_until(k.ready, due));
+					if (hold->back_ns == 0) hold->back_ns = t - (double)k.ready;
+					else {
+						hold->back_dev = 0.8 * hold->back_dev + 0.2 * std::fabs(t - due);
+						if (hold->arr_n == 0) hold->back_ns = 0.8 * hold->back_ns + 0.2 * (t - (double)k.ready);
+						else hold->back_gap = 0.8 * hold->back_gap + 0.2 * std::max(0.0, t - (double)hold->arr_last);
+					}
+					hold->arr_n++; hold->arr_last = (int64_t)t;
 					int64_t r = std::max<int64_t>(1, rows);
 					if ((k.rows -= r) <= 0) hold->back_q.pop_front(); else k.tokens = std::max<int64_t>(k.rows, k.tokens - r);
 				}
-				/* (callers still expected: within the turnaround and four times its deviation and a millisecond, as coming() gives them up) */
-				for (const Batcher::Back &k : hold->back_q) if (hold->back_ns > 0 && (double)(now - k.ready) <= hold->back_ns + 4 * hold->back_dev + 1e6) { expected = true; break; }
+				/* (callers still expected: as coming() gives them up) */
+				std::vector<Batcher::Owe> v;
+				hold->backs(now, v);
+				expected = !v.empty();
 			}
 			if (hold->busy || hold->gathering > 0 || !hold->q.empty() || hold->owed > 0 || tl_queue || gather || (tl_call && hold->up_pending()) || expected) {   /* the device is taken (or a group of pieces): this call waits for the next batch */
 				if (rows >= 0 && (min_ns != INT64_MAX || tl_queue)) {

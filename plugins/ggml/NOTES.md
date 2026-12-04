@@ -713,6 +713,19 @@ form is kept (no reshape around the product). Metal's scaling stops at B = 4 for
   on the device (keyed by the weight and its conversion, refcounted WBufs; 20,176 MiB shared, 0 written), and the device holds them once
   (ggml/plans_share_weights.phpt; plan_info weights_uploaded / weights_shared; SKEIN_TIMING splits a compile's time this way). Not done:
   padding a pass to a compiled size (30 and 31 rows in the 32-row plan), which would remove that compile.
+- Round 104, compositions that do not depend on the timing (the gates' gen-gates.sh: the 0.8B BF16 and the AWQ 27B gave 2 or 3 token
+  sums in 10 runs after this round's batching changes; round 103: 1). A graph on one device now waits for every caller expected back
+  (no weighing by measured times), given up only far past its due time (a failure guard: 4x its turnaround + 4x the deviation + 10 ms,
+  a pass's callers together); callers of a pass come back one after another (the first's turnaround + i x the measured spacing: the
+  Mac's 16 callers over 17 ms, ggml/batch_groups_merge.phpt); decode calls only (a prefill neither waits for nor counts as a caller back:
+  prefill compositions changed the AWQ 27B's tokens); a deterministic plan keeps round 103's rules (the first round of calls has no
+  measured history: two identical rounds ran in other compositions, other bits on Metal, batching.phpt (f)); the queue's timer is set
+  only to an earlier time (a timer a caller back woke the calls of later steps: the 0.8B's step 6.3 -> 6.9 ms); synchronous passes set
+  the pass end (callers were measured from their own take). gen-gate, class and recipe interleaved, 3+3 runs: the tokens of round 103
+  at B=8 and 16 (0.8B BF16, AWQ 27B), 1 sum each; the 0.8B's decode step 6.45 ms (round 103's build 6.31-6.45); the AWQ 27B at B=8
+  270 tok/s (round 103 160-174). 35B on the 3090: B=32 500/644/642 and 506/640/640, B=64 649/652/651 and 645/649/648 (two processes).
+  Test: ggml/batch_compositions_stable.phpt (six projects, the second round's passes; round 103 and 36678c4 fail it). The cost: a
+  caller that leaves (its sequence ended) holds the others until its guard (about 10-60 ms), once.
 - ggml-rpc to black's RTX PRO 6000 over the home LAN (round 103; ggml-rpc-server built from the pinned ggml, runs/r103): the link probe
   measured 0.185 GB/s and a 149 us hop. Qwen3.8-27B Q4_K_M decode over rpc alone: B=1 26.9, B=8 93.7, B=32 121, B=64 136 tok/s (the
   3090: 37.4 / 233 / 553 / does not fit). The overhead is ggml-rpc's own, not Skein's: a pass sends the serialized graph (1.6 MB at B=1, 2.0

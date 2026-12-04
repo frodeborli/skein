@@ -96,14 +96,9 @@ $round = fn() => run_fibers(array_map(fn($k) => fn() => $pa->compute($g, ['x' =>
 $r1 = $round();
 $r2 = $round();
 $st = $pa->stats($g)['batching'];
-/* The pairs: calls - runs, the calls that ran with another (six). The runs of one call: at most one, the second round's first call. Since round
- * 104 a call on one device queues while the callers of earlier passes are expected back (within their measured turnaround and four times its
- * deviation and a millisecond, then they are given up). The second round starts right after the first, whose callers (fibers that ended)
- * cannot be told from callers that come back, so its first call waits that window and runs alone: 7 runs for 13 calls, on every run here
- * (6 for 12 before round 104). Only timing makes it 6 for 12 (a pause between the rounds longer than the window), so the exact count is not
- * asserted. More than one run of one call would be calls queued for callers long gone; batch_lone_call.phpt guards that exactly */
-echo 'deterministic: two batched rounds identical ', $r1 === $r2 ? 'yes' : 'no', ', calls that ran with another ', $st['coalesced_calls'] - $st['coalesced_runs'],
-    ', runs of one call ', in_array($st['coalesced_runs'] - 6, [0, 1], true) && $st['coalesced_calls'] - $st['coalesced_runs'] === 6 ? 'at most one' : json_encode($st), "\n";
+/* (round 104) the same compositions both rounds: a deterministic plan's batcher keeps round 103's rules, not waiting for callers expected back
+ * from the measured turnaround (a history the first round does not have: its compositions differed from the second's, other bits on Metal) */
+echo 'deterministic: two batched rounds identical ', $r1 === $r2 ? 'yes' : 'no', ', coalesced runs ', $st['coalesced_runs'], ' for ', $st['coalesced_calls'], " calls\n";
 
 // (g) regression (round 60): two recipes in one project, its turns taken by leases. A call that waited for the next batch of g got a run that then
 // waited for its turn (the other fiber's run of g2 went first); nobody polled that run, and the fibers waited for ever (two fibers generating
@@ -122,5 +117,5 @@ after add(maxBatch: 4): runs 2 for 6 calls
 six tokens a run: runs 3 for 6 calls
 six tokens a run: runs 3 for 6 calls
 {"enabled":false,"reason":"a reduction over the batch axis","coalesced_runs":0,"coalesced_calls":0,"passes":0,"rows":0}
-deterministic: two batched rounds identical yes, calls that ran with another 6, runs of one call at most one
+deterministic: two batched rounds identical yes, coalesced runs 6 for 12 calls
 two recipes, two fibers: 3 and 2 runs

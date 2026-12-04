@@ -42,7 +42,9 @@ t("round 100: Gemma 3 12B's global layers scale their rotary positions linearly 
     $o = json_decode(shell_exec('CUDA_VISIBLE_DEVICES= ' . escapeshellarg(getenv('SKEIN_LLAMA_GREEDY')) . " " . escapeshellarg($f) . " $n " . escapeshellarg("<bos>The history of the Hanseatic League begins in the twelfth century, when merchants from Lübeck") . ' 2>/dev/null'), true);
     $np = count($o['prompt']);
     $opts = ['backend' => 'reference'];
-    foreach (Skein\backends()['ggml'] ?? [] as $d) { $opts = ['backend' => 'ggml', 'device' => $d]; break; }
+    /* (round 104) the plugin's Q4_K product with its sums in a fixed order: the same bits every run. The bound (without the scaling, twice as far
+     * from llama.cpp) failed once by 0.003 (0.407 against 2 x 0.205) under the default atomic sums, whose order changes the logits from run to run */
+    foreach (Skein\backends()['ggml'] ?? [] as $d) { $opts = ['backend' => 'ggml', 'device' => $d, 'q4k_mma_sums' => 'ordered']; break; }
     $pp = new Skein\Project();   // (prefer 'speed': llama.cpp's numerics, the weights as blocks; under the tests' 'accuracy' the 12B's weights are dense Float32, 45 GB)
     $model = Skein\models\load($f, Buffers\DType::Float32, project: $pp);
     check(($model->config['rope_scaling'] ?? null) == ['rope_type' => 'linear', 'factor' => 8.0], 'rope_scaling ' . json_encode($model->config['rope_scaling'] ?? null));
