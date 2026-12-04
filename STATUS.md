@@ -50,6 +50,12 @@ The README's 35.8 tok/s for the 27B is from round 37. The gates since round 63 m
 
 Under the default `prefer: 'speed'`, ggml-cuda's products of GGUF weights are not run-to-run identical; that is their contract, and runs are deterministic only when asked (`deterministic: true`, or `prefer: 'accuracy'`). In round 68's memory gate (`runs/r68/gates.out`), Llama-3.2-1B Q4_K_M produced different greedy tokens in two runs of the same plan. With `deterministic: true`, every row of the rerun gave identical tokens (`runs/r68/memory-rerun.out`).
 
+The greedy contract against the reference (`runs/r100/correct.sh`: greedy tokens equal until the first difference, where the reference's two
+top tokens must be within two BFloat16 ulps of its best, a near-tie) is measured for GGUF rows with `q4k_mma_sums: 'ordered'` since round 104, so it tests the numerics rather than
+the order of atomic additions: under the atomic sums qwen3-8b Q4_K_M's prompt 7 first differed at token 3 (gap 0.11) in some runs and at
+token 19 (gap 0.28, outside) in others (rounds 102 and 104). The default (atomic, `prefer: 'speed'`) is unchanged; the gate runs it once more
+and reports its first differences as informational, not counted in the contract.
+
 Not supported: chat templates, vision towers, WordPiece and Unigram tokenizers ([README-PHP.md, "Known gaps"](README-PHP.md#known-gaps)).
 
 ### Decode speed (round 83)
