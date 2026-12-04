@@ -1,7 +1,7 @@
 --TEST--
 ggml: (round 103) in a Project, turns are per device in host memory: a run on ggml-cpu (300 ms: the plugin's test hook pass_delay_us) and a run on the reference backend's CPU in another fiber compute at the same time. Before, both took their turn on the one physical device "host" (as a GPU of unified memory and the CPU do on a Mac), so the second waited for the first to end: on a Mac the two stages of a pipeline (ggml-metal, ggml-cpu) never computed at the same time
 --SKIPIF--
-<?php if (!extension_loaded('skein') || !in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [])) die('skip needs the ggml plugin with ggml-cpu:0'); ?>
+<?php if (getenv('SKEIN_PHPT_PARALLEL')) die('skip timing: runs in the serial pass'); if (!extension_loaded('skein') || !in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [])) die('skip needs the ggml plugin with ggml-cpu:0'); ?>
 --FILE--
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};

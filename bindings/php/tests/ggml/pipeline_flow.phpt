@@ -1,7 +1,7 @@
 --TEST--
 ggml: (round 103) a pipeline is not a barrier: two stages of different speeds (the second about 15 times slower: the plugin's test hook pass_delay_us), 12 callers that come 2 ms apart and make 8 one-row calls each (decode). The first stage runs what has come to it as soon as its device is free, without waiting for the calls still in the slow stage; the slow stage runs bigger passes of what has piled up in front of it; every result equals the one device's. stats() and explain() show each stage's time shares and passes
 --SKIPIF--
-<?php if (!extension_loaded('skein') || count(Skein\backends()['ggml'] ?? []) < 2) die('skip needs the ggml plugin with two devices'); ?>
+<?php if (getenv('SKEIN_PHPT_PARALLEL')) die('skip timing: runs in the serial pass'); if (!extension_loaded('skein') || count(Skein\backends()['ggml'] ?? []) < 2) die('skip needs the ggml plugin with two devices'); ?>
 --FILE--
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};

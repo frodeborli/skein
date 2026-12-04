@@ -1,7 +1,7 @@
 --TEST--
 ggml: (round 103) a pipeline of two stages whose passes have a large fixed cost (100 ms each: the plugin's test hook pass_delay_us), 32 callers that make one-row calls in a loop: the rows settle into at most 3 groups (passes of the second stage at most 3 a step), and the steady rate (after a warm-up the test measures, before the wind-down) is within 15% of the ideal (C rows a step, a step one pass of each stage at their measured mean); every result equals the one device's. On a Mac the stages idled, each waiting for rows held in the other's queue (72 rows a second against 140): a stage now waits only for rows in a pass that runs, callers coming back, or the queue of the stage before, and only when it finishes all of them sooner (summed completion times). Before, the groups merged into one when the first stage waited for the rows coming back around the pipeline (the stages then took turns idling), or fragmented when a stage measured at one size took a larger pass to cost in proportion
 --SKIPIF--
-<?php if (!extension_loaded('skein') || count(Skein\backends()['ggml'] ?? []) < 2) die('skip needs the ggml plugin with two devices'); ?>
+<?php if (getenv('SKEIN_PHPT_PARALLEL')) die('skip timing: runs in the serial pass'); if (!extension_loaded('skein') || count(Skein\backends()['ggml'] ?? []) < 2) die('skip needs the ggml plugin with two devices'); ?>
 --FILE--
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};

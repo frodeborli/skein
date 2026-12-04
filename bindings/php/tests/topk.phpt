@@ -1,7 +1,7 @@
 --TEST--
 topk(): the k largest or smallest along an axis, stable ties, NaN, integers, errors
 --SKIPIF--
-<?php if (!extension_loaded('skein')) die('skip'); ?>
+<?php if (getenv('SKEIN_PHPT_PARALLEL')) die('skip timing: runs in the serial pass'); if (!extension_loaded('skein')) die('skip'); ?>
 --FILE--
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};

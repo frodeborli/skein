@@ -1,7 +1,7 @@
 --TEST--
 ggml: (round 103) a stage measured only at one row, whose pass has a large fixed cost (100 ms: the plugin's test hook pass_delay_us; b about 0), gathers the rows close behind it: 16 callers at once through a fast first stage, and the slow stage runs them in passes of 8 rows or more (8 is the first rows-a-pass limit), at most 2 passes. Before, the time of a pass past the largest size measured was extrapolated in proportion (15 rows: 1.5 s), so the stage never waited and ran the first row alone (Qwen3.8-27B over a 3090 and a ggml-rpc device: 3.7 rows a pass)
 --SKIPIF--
-<?php if (!extension_loaded('skein') || count(Skein\backends()['ggml'] ?? []) < 2) die('skip needs the ggml plugin with two devices'); ?>
+<?php if (getenv('SKEIN_PHPT_PARALLEL')) die('skip timing: runs in the serial pass'); if (!extension_loaded('skein') || count(Skein\backends()['ggml'] ?? []) < 2) die('skip needs the ggml plugin with two devices'); ?>
 --FILE--
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType};
