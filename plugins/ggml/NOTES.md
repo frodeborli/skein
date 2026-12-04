@@ -706,6 +706,13 @@ form is kept (no reshape around the product). Metal's scaling stops at B = 4 for
   measured (its first runs grow the rows-a-pass cap from 32); B=1/8 unchanged (149, 452). B=64 is no faster than B=32 a token for this
   model: a pass of 64 rows costs 1.36 ms a token against 1.47 at 32 (nearly every expert is read at 32 rows already). Test:
   ggml/batch_groups_merge.phpt (the hook `pass_delay_us` now takes `<us>+<us a row>`).
+- Round 104, the first run at a new batch size (35B, B=32, three processes: 489/486/479 tok/s, then 602-619): the rows-a-pass cap now starts
+  at the rows waiting (ggml/batch_first_step.phpt), so the passes are full from the first step. What remains is one compile inside the
+  first run's decode, of a pass of another row count (31 or 30 rows: a plan per size, static shapes): 0.74-0.80 s, of which ordering 0.21 s
+  (graph_optimize, writes_after_reads) and ggml's memory plan 0.52 s; translation 0.02 s. It writes no weights: a graph's plans share them
+  on the device (keyed by the weight and its conversion, refcounted WBufs; 20,176 MiB shared, 0 written), and the device holds them once
+  (ggml/plans_share_weights.phpt; plan_info weights_uploaded / weights_shared; SKEIN_TIMING splits a compile's time this way). Not done:
+  padding a pass to a compiled size (30 and 31 rows in the 32-row plan), which would remove that compile.
 - ggml-rpc to black's RTX PRO 6000 over the home LAN (round 103; ggml-rpc-server built from the pinned ggml, runs/r103): the link probe
   measured 0.185 GB/s and a 149 us hop. Qwen3.8-27B Q4_K_M decode over rpc alone: B=1 26.9, B=8 93.7, B=32 121, B=64 136 tok/s (the
   3090: 37.4 / 233 / 553 / does not fit). The overhead is ggml-rpc's own, not Skein's: a pass sends the serialized graph (1.6 MB at B=1, 2.0

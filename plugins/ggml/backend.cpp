@@ -844,6 +844,7 @@ struct Plan {
 	int64_t io_ns = 0, all_ns = 0, nruns = 0;
 	int64_t delay_us = 0;                   /* (round 103) option pass_delay_us="<device>=<us>;...": a test hook, a slower device (each run of a plan on that device
 	                                         * computes this much longer; -1: every run fails, a device that breaks; -2: every compile runs out of memory); never a default */
+	uint64_t w_uploaded = 0, w_shared = 0;   /* (round 104) its weights written to the device at compile, and those of other plans it uses (plan_info) */
 	int64_t delay_row_us = 0;               /* (round 104) "<device>=<us>+<us a row>": and this much more a row of its inputs (a pass's cost that grows with its rows) */   /* (round 103) per run: its inputs' copies in and its results' out (the link), the whole run (g_plan_info) */
 	int64_t part_ns = 0, part_n = 0;        /* (round 87, SKEIN_GGML_TRACE) the host's time in ggml's compute of the parts between own operations, and their number, a run */
 	int64_t pass_rows = 0;                  /* (round 87) its products of Float16 weights go in parts of this many rows past it (g_plan_info) */
@@ -6820,6 +6821,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		for (ggml_tensor *t = ggml_get_first_tensor(pl->wctx); t; t = ggml_get_next_tensor(pl->wctx, t)) if (t->data != lazy_mark) (shared.count(t) ? by[ggml_type_name(t->type)].second : by[ggml_type_name(t->type)].first) += ggml_nbytes(t);
 		for (auto &kv : by) fprintf(stderr, "weights %-6s %9.1f MiB own %9.1f MiB shared\n", kv.first.c_str(), kv.second.first / 1048576.0, kv.second.second / 1048576.0);
 	}
+	auto t_mem = std::chrono::steady_clock::now();
 	{   /* what the graph's values take (ggml's allocator measures it without allocating), before anything is allocated: a plan that does not
 		 * fit says how much it needs (plan_memory, and the error's detail) */
 		std::weak_ptr<SharedAlloc> &wa = shared_allocs[pl->dev];
@@ -6838,6 +6840,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 			return SK_E_BACKEND;
 		}
 	}
+	auto t_up = std::chrono::steady_clock::now();
 	std::vector<ggml_tensor *> own_t;   /* the weights this plan places on the device itself */
 	for (ggml_tensor *t = ggml_get_first_tensor(pl->wctx); t; t = ggml_get_next_tensor(pl->wctx, t)) if (!t->data && !t->view_src) own_t.push_back(t);
 	bool any_own = !own_t.empty();
@@ -6913,7 +6916,15 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		}
 		pl->wdata[k].second = nullptr;
 	}
-	if (getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] ggml: translation (the host-made weights included) %.2f s, weights to the device %.2f s\n", std::chrono::duration<double>(t1 - t0).count(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count());
+	/* (round 104) what this plan wrote to the device and what it shares with the graph's other plans (plan_info: weights_uploaded, weights_shared) */
+	pl->w_uploaded = pl->wbuf ? ggml_backend_buffer_get_size(pl->wbuf) : 0;
+	pl->w_shared = 0;
+	for (ggml_tensor *t : shared) pl->w_shared += ggml_nbytes(t);
+	if (getenv("SKEIN_TIMING")) {
+		auto D = [](std::chrono::steady_clock::time_point x, std::chrono::steady_clock::time_point y) { return std::chrono::duration<double>(y - x).count(); };
+		fprintf(stderr, "[timing] ggml: translation (the host-made weights included) %.2f s, ordering %.2f s, the memory plan %.2f s, weights to the device %.2f s (%.1f MiB written, %.1f MiB shared with other plans)\n",
+			D(t0, t1), D(t1, t_mem), D(t_mem, t_up), D(t_up, std::chrono::steady_clock::now()), pl->w_uploaded / 1048576.0, pl->w_shared / 1048576.0);
+	}
 	pl->ibuf = ggml_backend_alloc_ctx_tensors(pl->ictx, pl->be);
 	if (!pl->ibuf && ggml_backend_alloc_ctx_tensors_from_buft_size(pl->ictx, ggml_backend_get_default_buffer_type(pl->be)) > 0) return oom(pl.get(), "its inputs");   /* (NULL too where every one has no elements) */
 	for (ggml_tensor *t = ggml_get_first_tensor(pl->lctx); t; t = ggml_get_next_tensor(pl->lctx, t)) t->data = lazy_mark;   /* (the graph's memory does not hold them) */
@@ -6941,8 +6952,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 		if (!o && !no_op(t) && !in) parts++;
 		if (o) in = false; else if (!no_op(t)) in = true;
 	}
-	snprintf(buf, n, "{\"nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld}", nodes, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, pl->quant_heads, (long long)pl->pass_rows,
-		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns);
+	snprintf(buf, n, "{\"nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 "}", nodes, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, pl->quant_heads, (long long)pl->pass_rows,
+		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared);
 	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
 	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */
 	std::string k = "\"kernels\":{\"mmq_from\":{";
