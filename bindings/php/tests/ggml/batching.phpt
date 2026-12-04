@@ -96,7 +96,9 @@ $round = fn() => run_fibers(array_map(fn($k) => fn() => $pa->compute($g, ['x' =>
 $r1 = $round();
 $r2 = $round();
 $st = $pa->stats($g)['batching'];
-echo 'deterministic: two batched rounds identical ', $r1 === $r2 ? 'yes' : 'no', ', coalesced runs ', $st['coalesced_runs'], ' for ', $st['coalesced_calls'], " calls\n";
+/* (calls - runs: the calls that ran with another, six pairs. Round 104: a lone call may also go through the queue when callers are expected back,
+ * a run of one call: 7 runs for 13 calls) */
+echo 'deterministic: two batched rounds identical ', $r1 === $r2 ? 'yes' : 'no', ', calls that ran with another ', $st['coalesced_calls'] - $st['coalesced_runs'], "\n";
 
 // (g) regression (round 60): two recipes in one project, its turns taken by leases. A call that waited for the next batch of g got a run that then
 // waited for its turn (the other fiber's run of g2 went first); nobody polled that run, and the fibers waited for ever (two fibers generating
@@ -115,5 +117,5 @@ after add(maxBatch: 4): runs 2 for 6 calls
 six tokens a run: runs 3 for 6 calls
 six tokens a run: runs 3 for 6 calls
 {"enabled":false,"reason":"a reduction over the batch axis","coalesced_runs":0,"coalesced_calls":0,"passes":0,"rows":0}
-deterministic: two batched rounds identical yes, coalesced runs 6 for 12 calls
+deterministic: two batched rounds identical yes, calls that ran with another 6
 two recipes, two fibers: 3 and 2 runs

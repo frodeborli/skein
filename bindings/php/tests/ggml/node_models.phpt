@@ -10,6 +10,7 @@ use Skein\{Graph, Input, Project, MatMul};
 
 $tmp = sys_get_temp_dir() . '/skein-node-models-' . getmypid();
 foreach (['models', 'outside', 'client', 'target'] as $d) @mkdir("$tmp/$d", 0777, true);
+$tmp = realpath($tmp);   /* (macOS: /tmp is /private/tmp, the real path the node names) */
 register_shutdown_function(function () use ($tmp) { foreach (['models/in.bin', 'models/link.bin', 'outside/out.bin', 'client/s.bin', 'target/t.bin'] as $f) @unlink("$tmp/$f"); foreach (['models', 'outside', 'client', 'target'] as $d) @rmdir("$tmp/$d"); @rmdir($tmp); });
 $n = 64;
 $bytes = pack('f*', ...array_map(fn($i) => sin($i) / 8, range(0, $n * $n - 1)));

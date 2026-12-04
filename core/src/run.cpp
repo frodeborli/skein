@@ -937,8 +937,9 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 	std::vector<int64_t> rows;
 	int64_t total = 0, tokens = 0;
 	bool full = false;
-	if (b->policy_rows == 0 && !b->saturated) {   /* (round 104) 'auto': the cap goes straight to the rows waiting (the next power of two), not up from 8
-		                                         * in doublings, one measured pass at a time: a user's first run at 64 sequences ran passes of 8, 16, 32 */
+	if (b->policy_rows == 0 && !b->saturated && b->alone()) {   /* (round 104) 'auto', a graph on one device: the cap goes straight to the rows waiting (the next
+		 * power of two), not up from 8 in doublings, one measured pass at a time: a user's first run at 64 sequences ran passes of 8, 16, 32. (A
+		 * pipeline's stages keep the doublings: the first stage's pass of all 15 rows left the slow stage a first row alone, pipeline_fixed_cost) */
 		int64_t waiting = 0;
 		for (sk_job *c : b->q) waiting += c->rows;
 		if (waiting > b->cap_auto) {
@@ -1942,8 +1943,9 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 					hold->back_ns = hold->back_ns == 0 ? t : 0.8 * hold->back_ns + 0.2 * t;
 					int64_t r = std::max<int64_t>(1, rows);
 					if ((k.rows -= r) <= 0) hold->back_q.pop_front(); else k.tokens = std::max<int64_t>(k.rows, k.tokens - r);
-					expected = !hold->back_q.empty() && hold->back_ns > 0;
 				}
+				/* (callers still expected: within the turnaround and four times its deviation and a millisecond, as coming() gives them up) */
+				for (const Batcher::Back &k : hold->back_q) if (hold->back_ns > 0 && (double)(now - k.ready) <= hold->back_ns + 4 * hold->back_dev + 1e6) { expected = true; break; }
 			}
 			if (hold->busy || hold->gathering > 0 || !hold->q.empty() || hold->owed > 0 || tl_queue || gather || (tl_call && hold->up_pending()) || expected) {   /* the device is taken (or a group of pieces): this call waits for the next batch */
 				if (rows >= 0 && (min_ns != INT64_MAX || tl_queue)) {
