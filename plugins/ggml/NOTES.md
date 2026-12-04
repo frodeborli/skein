@@ -748,6 +748,14 @@ form is kept (no reshape around the product). Metal's scaling stops at B = 4 for
   round-103 change: HEAD three times gave kept, kept, BROKEN (prompt 0 equal; equal; token 34), and the build before the round broke
   prompt 4 once; with q4k_mma_sums 'ordered' three runs were bit-identical and kept (643 equal positions). An earlier near-tie decided by
   the order of the sums leads to a later gap above the bound, as Qwen3-8B's did in round 102.
+- Gemma 3 12B Q4_K_M prompt 4, token 30 (round 104: correct.sh's atomic run "would be BROKEN" at a gap of 2.08): the 2.08 is llama.cpp's margin
+  there (106 over 107, its top logit 48.1), not a swing of Skein's. Teacher-forced along llama.cpp's tokens (runs/r104/logs/gemma-p4/), Skein's
+  own margin at token 30 is 0.55 with ordered sums (bit-identical run to run), 1.12 with the dense product (q4k_mma off), 0.2 to 1.5 in five
+  atomic runs (106 kept in all five; the gate's run went just below 0). The atomic runs' max |logit difference| from ordered, 0.18 to 0.56
+  per position up to 29 and 1.8 to 2.9 at 30, is the dense product's (0.26 to 0.60; 2.6), another correct order of the same sums: the
+  model amplifies rounding, the atomic path is not wrong. One Q4_K product, atomic against ordered: 1e-7 of its largest value (K 3840 and
+  15360, 1 to 600 rows, three runs each; a lost or doubled K slice would be about 1/16). Open: Skein's logits there are 1.1 to 3.7 below
+  llama.cpp's top (44.4 to 47.3 against 48.1) with every product; a degenerate stretch of the output (106 and 107 repeated).
 - Pipelines on unified memory (round 103): the project's turns were per physical device, and ggml-metal and ggml-cpu are both "host": the
   two stages of a pipeline on a Mac took turns (72 rows a second against 147). Turns are per device in host memory now (project.cpp).
 - Bugs found on the way (round 103), each with a test: a pipeline piece's row views of device tensors (generateBatch() of 16+ rows on a
