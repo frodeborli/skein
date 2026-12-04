@@ -697,10 +697,22 @@ form is kept (no reshape around the product). Metal's scaling stops at B = 4 for
   Qwen3.8-27B Q4_K_M on the 3090 alone, decode B=32: 237 -> 553 tok/s (the fixed 8 rows a pass was the limit), B=8 unchanged (233).
 - ggml-rpc to black's RTX PRO 6000 over the home LAN (round 103; ggml-rpc-server built from the pinned ggml, runs/r103): the link probe
   measured 0.185 GB/s and a 149 us hop. Qwen3.8-27B Q4_K_M decode over rpc alone: B=1 26.9, B=8 93.7, B=32 121, B=64 136 tok/s (the
-  3090: 37.4 / 233 / 553 / does not fit). The overhead grows with the rows (B=32: 264 ms a step against 58 on the 3090), which neither the
-  link probe nor the placement's per-operation cost captures. The placement over both devices put a 27B with 8+ slots on the remote device
-  alone: its memory upper bound (3.2 GB of activations for a one-token step, the pools counted as state and results) has the 3090 too small,
-  and the remote device then looks as fast. Open.
+  3090: 37.4 / 233 / 553 / does not fit). The overhead is ggml-rpc's own, not Skein's: a pass sends the serialized graph (1.6 MB at B=1, 2.0
+  MB at B=32; only token ids come back, 0.1-2 KB), and the server spends about 220 ms of a B=32 pass inside graph_compute (perf:
+  ggml_backend_cuda_synchronize, sched_yield; its build is native sm_120a, CUDA graphs off). llama.cpp's own llama-batched-bench on the same
+  pinned source shows it: the RTX PRO directly 60 / 266 / 657 tok/s at B=1/8/32, over rpc 36 / 78 / 97.
+- Placement over the 3090 and the remote device (round 103): the activation estimate was fixed (gated_delta_rule and the slot pools'
+  set_rows asked at the run's sizes, a pool written in place counted once: 27B at 8 slots 27.2 -> 23.7 GB on a 23.7 GB card), and a
+  Generator with slots over several devices times the placement's plan and each device alone once (generateBatch() of min(slots, 32) rows,
+  cached in the tuning file, Generator::stats()['placement_trial']). The 27B on both: B=1 37.2, B=8 230.4, B=32 547.6 tok/s, the 3090
+  chosen each time (the 3090 alone: 37.4 / 230.5 / 551.2): a device added does not make the default slower. Forced into two stages (the
+  remote device capped at 11 GB): 29.6 / 102.4 / 167.2 at B=1/8/32, the remote stage busy about 40% and its link most of its time;
+  ggml-rpc's per-pass cost decides, not the scheduler (a Skein-native remote stage is its own round).
+- Bugs found on the way (round 103), each with a test: a pipeline piece's row views of device tensors (generateBatch() of 16+ rows on a
+  GPU fell back to the reference backend); a Generator without slots as a pipeline (placed for each shape now); an MoE's gathered expert
+  weights counted as activations (Qwen3.8-35B-A3B "did not fit" 70 GB); a failed run that freed its caller's destinations (a pipeline
+  call's error was a crash); an out-of-memory compile retried without end (2.5 days); test hooks pass_delay_us=-1 (runs fail) and -2
+  (compiles out of memory).
 - Plan option `mmq_from=<type>:<rows>[,...]` (ggml-cuda): a product of that weight type with that many activation rows or more, up to ggml's
   MMVQ limit of 8, runs as MMQ (the activation padded to 9 rows, the padding's rows dropped). On the 3090 for Q4_K, ggml alone crosses at 4
   rows (MMQ 101 us against MMVQ 117 at 4 rows and 198 at 8; `tools/kbench/ggml_mm.cpp`, `runs/r31/xover.out`). Through Skein's path (padding,
