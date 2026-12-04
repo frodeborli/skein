@@ -10,7 +10,7 @@ use function Skein\setup_async;
 
 $x = new Input('x', DType::Float32, ['batch', 4]);
 $g = new Graph(['y' => new Tanh(new Add($x, 0.5))]);
-$p = new Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0', 'pass_delay_us' => 'ggml-cpu:0=20000', 'async_min_ns' => 0]);
+$p = new Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0', 'pass_delay_us' => 'ggml-cpu:0=100000', 'async_min_ns' => 0]);
 $row = fn(int $k) => Buffer::fromString(pack('f*', $k, $k, $k, $k))->view(DType::Float32, [1, 4]);
 $p->compute($g, ['x' => $row(0)]);
 setup_async(fn($s) => Fiber::suspend($s));
@@ -22,9 +22,10 @@ while ($streams) {
     if (!stream_select($r, $w, $e, 30)) throw new Exception('timeout');
     foreach ($r as $k => $_) { $s = $fibers[$k]->resume(); if ($fibers[$k]->isTerminated()) unset($streams[$k]); else $streams[$k] = $s; }
 }
-/* Timing by nature: the cap goes to the rows waiting when a pass launches, so the largest pass depends on how many of the 64 fibers
- * have queued by then. Under the parallel test run's load fewer had (31 + 32 rows, round 104's gates), so the test runs in the serial
- * pass with the bound unchanged. */
+/* Timing by nature: the cap goes to the rows waiting when a pass launches, so the largest pass depends on how many of the 64 callers have
+ * queued when the first (lone) caller's pass ends. Starting the 64 fibers takes 14 to 23 ms on the Linux box; with passes of 20 ms the
+ * first pass ended with 31 queued about one run in three (31 + 32 rows, round 104's gates, serially too), so the passes take 100 ms here
+ * (all 64 arrive within the first), and the test runs in the serial pass. The bound is unchanged. */
 $rows = $p->stats($g)['batching']['batch_rows'] ?? [];
 echo "the largest pass: ", max(array_keys($rows)) >= 48 ? '48 rows or more' : json_encode($rows), "\n";
 $ok = true;
