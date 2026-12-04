@@ -285,6 +285,10 @@ struct Batcher {
 			 * for it merged the groups into one, the stages then taking turns idling: two stages of 100 ms and 32 rows ran 91 rows a
 			 * second against 131) */
 			if (o->ring && d > tn / 4) continue;
+			/* (rows of the stage before half a pass away or more: in a pipeline that keeps a group in each stage, the other group, a pass
+			 * behind when this one comes. With a fixed cost a pass (b about 0) waiting for it ties with running now, and the timing noise of
+			 * the host decided: on a Mac the groups merged, and two stages of 100 ms ran 72 rows a second against 140) */
+			if (d > tn / 2) break;
 			/* (what fits the pass of a group that does not fit whole: its first rows; a group of 15 in the stage before was not waited for at
 			 * all by a stage with room for 7) */
 			int64_t r = o->rows, t = o->tokens;

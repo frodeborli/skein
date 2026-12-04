@@ -136,7 +136,9 @@ t('placement (round 103): a Generator with slots over several devices times the 
         $m = load(__DIR__ . '/data/qwen3_5-tiny', slots: 4);
         $g = new Skein\models\Generator($m, 64, $opts);
         $t = $g->stats()['placement_trial'] ?? null;
-        check(($t['taken'] ?? null) === 'ggml:ggml-cpu:0' || (($t['taken'] ?? null) === 'placed' && $t['tokens_per_second']['placed'] === $t['tokens_per_second']['ggml:ggml-cpu:0']), 'taken: ' . json_encode($t));
+        // (the slow device is not taken: the CPU alone, or the placement's plan, which keeps the work off the slow device; on a Mac the plan
+        // timed faster than the CPU alone, round 103)
+        check(in_array($t['taken'] ?? null, ['ggml:ggml-cpu:0', 'placed'], true), 'taken: ' . json_encode($t));
         check($t['cached'] === false && ($t['tokens_per_second']["ggml:$gpu[0]"] ?? 0) < $t['tokens_per_second'][$t['taken']], json_encode($t));
         $out = [];
         foreach ($g->generate([1, 2, 3], 3) as $x) $out[] = $x;
