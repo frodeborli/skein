@@ -171,8 +171,9 @@ class Llama extends CausalLM
         }
         if (($af = (float)($c['rope_attn_factor'] ?? 1.0)) != 1.0) $scaling['attn_factor'] = $af;   // (LongRoPE's magnitude scale of the rotated values)
         $out = [];
+        $attnScale = isset($c['attention_multiplier']) ? (float)$c['attention_multiplier'] : null;   // (Granite)
         $rm = (float)($c['residual_multiplier'] ?? 1.0);   // (Granite: every block's output scaled before it is added)
-        $layer = function (Expression $x, string $p, int $l) use ($rm, $b, $t, $h, $hk, $d, $eps, $theta, $pairs, $scaling, $positions, $position, $slotsIn, $docMask, $train, &$state, &$out): Expression {
+        $layer = function (Expression $x, string $p, int $l) use ($rm, $attnScale, $b, $t, $h, $hk, $d, $eps, $theta, $pairs, $scaling, $positions, $position, $slotsIn, $docMask, $train, &$state, &$out): Expression {
             $r = $x;
             $n = $this->label(new RmsNorm($x, $this->w($p . 'input_layernorm.weight'), $eps, castBeforeScale: true), $l, 'attn_norm');
             if ($this->weights->has($this->real($this->prefix . $p . 'self_attn.qkv_proj.weight')) || $this->weights->has($this->real($this->prefix . $p . 'self_attn.qkv_proj.qweight'))) {   // one product for q, k and v (Phi-3)
@@ -194,12 +195,12 @@ class Llama extends CausalLM
             $v = $this->label($vf ?? $this->linear($n, $p . 'self_attn.v_proj'), $l, 'v');
             if ($train) {   // the T tokens attend to each other only: no cache to write or read
                 $vh = new Permute(new Reshape($v, [$b, $t, $hk, $d]), [0, 2, 1, 3]);
-                $a = new Attention(new Rope($q, $positions, $theta, 0, $pairs, $scaling), new Rope($k, $positions, $theta, 0, $pairs, $scaling), $vh, $docMask, isset($c['attention_multiplier']) ? (float)$c['attention_multiplier'] : null, true);
+                $a = new Attention(new Rope($q, $positions, $theta, 0, $pairs, $scaling), new Rope($k, $positions, $theta, 0, $pairs, $scaling), $vh, $docMask, $attnScale, true);
                 $a = new Reshape(new Permute($a, [0, 2, 1, 3]), [$b, $t, $h * $d]);
             } else {
                 $q = new Reshape(new Permute(new Rope($q, $positions, $theta, 0, $pairs, $scaling), [0, 2, 1, 3]), [$b, $t, $h * $d]);
                 $k = new Reshape(new Permute(new Rope($k, $positions, $theta, 0, $pairs, $scaling), [0, 2, 1, 3]), [$b, $t, $hk * $d]);
-                $a = new AttentionKv($q, $this->toCache($k), $this->toCache($v), $state["k.$l"], $state["v.$l"], $position, $h, $hk, isset($c['attention_multiplier']) ? (float)$c['attention_multiplier'] : null, 0, $this->cacheLayout, $slotsIn);   // [B,T,h*d]; the caches are written in place where the backend can
+                $a = new AttentionKv($q, $this->toCache($k), $this->toCache($v), $state["k.$l"], $state["v.$l"], $position, $h, $hk, $attnScale, 0, $this->cacheLayout, $slotsIn);   // [B,T,h*d]; the caches are written in place where the backend can
                 [$out["out.k.$l"], $out["out.v.$l"]] = [$a->kCache, $a->vCache];
             }
             $ao = $this->label($this->linear($this->label($a, $l, 'attention'), $p . 'self_attn.o_proj'), $l, 'attn');
