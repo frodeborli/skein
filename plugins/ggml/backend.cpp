@@ -1014,6 +1014,7 @@ bool wbuf_restore(WBuf *h);
 /* ---- the translation ---- */
 
 const uint8_t *param_bytes(const sk_program *p, int32_t slot);
+bool hadamard_param(const sk_program *p, int32_t slot);
 std::shared_ptr<std::vector<uint8_t>> param_host_keep(const sk_program *p, int32_t slot);
 struct GT;
 GT *param_gt(const sk_program *p, int32_t slot);
@@ -3424,6 +3425,16 @@ bool Tr::step(uint32_t i)
 		if (!ggml_is_quantized(wt->type) && odd(wt)) wt = ggml_cont(g, wt);
 		xa = bindable(xa);
 		if (!ggml_is_quantized(wt->type)) wt = bindable(wt);
+#ifdef SKEIN_GGML_PREC_ACC
+		if (wt->type == GGML_TYPE_F32 && wt->ne[2] == 1 && wt->ne[3] == 1 && !mmq_pad && !post && hadamard_param(p, s.operands[1])) {
+			/* x H with the normalised Hadamard matrix H (symmetric: ggml's product with it as the weight is x H): ggml's fast transform */
+			r = ggml_mul_mat(g, wt, ggml_is_contiguous(xa) ? f32(xa) : ggml_cont(g, f32(xa)));
+			ggml_mul_mat_set_hint(r, GGML_HINT_SRC0_IS_HADAMARD);
+			if (flat) r = ggml_reshape_4d(g, r, r->ne[0], xne[1], xne[2], xne[3]);
+			r = as_dt(r, dt);
+			break;
+		}
+#endif
 		if (wt->ne[0] == 0 || ggml_nelements(wt) == 0 || ggml_nelements(xa) == 0) {   /* (no products to sum: zeros; no result: nothing. ggml asserts on
 			                                                                              * the first and divides by the weight's batch) */
 			int64_t zne[4] = { wt->ne[1], xa->ne[1], xa->ne[2], xa->ne[3] };   /* (the activation's batch is the result's: the weight's spans it) */
@@ -3987,6 +3998,28 @@ GT *param_gt(const sk_program *p, int32_t slot)
 
 /* the bytes of a captured tensor of the program (CONST_PARAMS): host memory, or (0.1.0-beta1) a tensor on one of ggml's devices fetched to the host
  * once (GT::host, valid until the tensor is written; param_host_keep() holds it for a fill that runs later) */
+/* (ternary round 1) whether the step is a Float32 [n, n] constant that is the normalised Sylvester-Walsh-Hadamard matrix of order n (a power of
+ * two, 64 to 4096): H[i][j] = (-1)^popcount(i & j) / sqrt(n), as Float32 rounds it. A product with it is the fast Walsh-Hadamard transform, which
+ * ggml runs without reading the matrix (GGML_HINT_SRC0_IS_HADAMARD: ggml-cuda, ggml-cpu, ggml-vulkan): n log n additions in place of n^2 products
+ * (the rotated activations of Prism ML's Hadamard-folded models, bonsai-2) */
+bool hadamard_param(const sk_program *p, int32_t slot)
+{
+	const sk_step &s = p->steps[slot];
+	if (s.kind != SK_STEP_PARAM || s.dtype != SK_FLOAT32 || s.ndim != 2 || s.dims[0] != s.dims[1]) return false;
+	const int64_t n = s.dims[0];
+	if (n < 64 || n > 4096 || (n & (n - 1))) return false;
+	const float *h = (const float *)param_bytes(p, slot);
+	if (!h) return false;
+	static std::mutex mu;
+	static std::unordered_map<const float *, bool> seen;   /* (a model's few matrices, checked once each) */
+	std::lock_guard<std::mutex> lk(mu);
+	if (auto it = seen.find(h); it != seen.end()) return it->second;
+	const float v = 1.0f / sqrtf((float)n);
+	bool ok = true;
+	for (int64_t i = 0; i < n && ok; i++) for (int64_t j = 0; j < n; j++) if (h[i * n + j] != (__builtin_popcountll((unsigned long long)(i & j)) & 1 ? -v : v)) { ok = false; break; }
+	return seen[h] = ok;
+}
+
 const uint8_t *param_bytes(const sk_program *p, int32_t slot)
 {
 	const sk_step &s = p->steps[slot];

@@ -11,8 +11,9 @@ not from running a model: the ledger's measured columns (checked against llama.c
 - Architectures with a builder (`Skein\gguf\Weights::ARCHS`): llama, qwen2, qwen3, gemma3, phi3, qwen3moe, qwen35, qwen35moe. Text only: no vision (except Qwen3.5's image input), audio; chat templates and tool/thinking parsing from widen round 2 (`Skein\chat`).
   Mistral, Mistral-Nemo, Mistral-Small 24B, Falcon3, SmolLM2, TinyLlama, CodeLlama, DeepSeek-Coder 1/6.7/33B, Dolphin, Llama-3.x and the DeepSeek-R1 distills (qwen2/llama/qwen3 arch) are all
   these architectures.
-- GGUF weight types read: F32, F16, BF16, F64, I8..I64, Q4_0, Q4_1, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K. The default tags of almost all models are Q4_K_M (Q4_K + Q6_K), Q4_0, Q8_0 or Q5_0 mixes: covered.
-  Not read: Q5_1 (gemma4 26b), IQ4_NL (inkling-2-mini), MXFP4 (gpt-oss), NVFP4 (flint 40b preview), type 42 = ternary (bonsai-2, ternary track), Q2_K/Q3_K/IQ* (non-default tags).
+- GGUF weight types read: F32, F16, BF16, F64, I8..I64, Q4_0, Q4_1, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K; since ternary round 1 also IQ4_NL, MXFP4, NVFP4, Q1_0 and Q2_0 (type 42, ternary:
+  bonsai-2; ggml's products of Q2_0 and Q1_0 need ggml 0.19, the ternary branch's build). The default tags of almost all models are Q4_K_M (Q4_K + Q6_K), Q4_0, Q8_0 or Q5_0 mixes: covered.
+  Not read: Q5_1 (gemma4 26b), Q2_K/Q3_K/IQ* but IQ4_NL (non-default tags). (The types alone: gpt-oss's and inkling's architectures have no builder.)
 - Qwen3.5 files with a multi-token-prediction block (`nextn_predict_layers`: qwen3.6, qwen3.8, ornith-1.5, qwen4) keep that block as `mtp.gguf.*` tensors.
 
 ## Reference runtimes
@@ -104,7 +105,7 @@ Sizes list every size tag of the model with the file's total parameters (MoE: to
 | 113 | **muse-glimmer** (501K) | `30b`: muse-glimmer, Q4_K+Q6_K+Q5_K | 30b 27.9B (+proj) | text, image in | no (arch muse-glimmer) | Muse Glimmer builder: dense, gated attention, SWA pattern, logit softcap + scale | archs |
 | 133 | **d3** (166K) | `4b`: qwen35, Q8_0 | 27b 26.9B (+proj); 2b 2.4B (+proj); 4b 4.8B (+proj); 9b 9.0B (+proj) | text, image in, decision model | image input works (widen round 1: runs/widen/round1.md); builder exists, all weight types read | video input; towers of other families (see widen round 1) | widen (vision) |
 | 131 | **phonon** (189K) | no GGUF | | text in, audio out | no | Ollama serves MLX safetensors only (no GGUF); a TTS model, not a text LLM | widen (audio) |
-| 121 | **bonsai-2** (259K) | `9b`: qwen35, t42 | 27b 26.9B (+proj); 2b 1.9B (+proj); 4b 4.2B (+proj); 9b 9.0B (+proj) | text, image in | builder exists; weights unreadable | weight types t42; vision tower + projector (image input) | ternary, widen (vision) |
+| 121 | **bonsai-2** (259K) | `9b`: qwen35, t42 | 27b 26.9B (+proj); 2b 1.9B (+proj); 4b 4.2B (+proj); 9b 9.0B (+proj) | text, image in | text: read (ternary round 1: Q2_0, prism.hadamard) | vision tower + projector (image input) | ternary, widen (vision) |
 
 Footnotes to the table:
 - "builder exists" means `Skein\models\load()` dispatches the architecture; it says nothing about whether the model has been run in this ledger yet. The README's verified list (Llama family, Mistral, Qwen2/3, Qwen3-MoE, Qwen3.5/3.6, Gemma 3, Phi-3.5) is the only measured claim before round 2.
