@@ -37,7 +37,7 @@ final class Weights extends \Skein\safetensors\Weights
         foreach ($this->file->tensors as $name => $t) {
             // (round 98) the blocks after the model's (Qwen3.5/3.6 files with the multi-token-prediction block, nextn_predict_layers: its
             // blk.<n>.nextn.*): kept under their GGUF names, read by nothing yet
-            $hf = ($this->arch === 'clip' ? self::visionName($name) : self::hfName($name, $this->arch)) ?? (preg_match('/^blk\.(\d+)\./', $name, $mm) && (int)$mm[1] >= $blocks ? "mtp.gguf.$name"
+            $hf = (in_array($this->arch, self::ENCODERS, true) ? $name : ($this->arch === 'clip' ? self::visionName($name) : self::hfName($name, $this->arch))) ?? (preg_match('/^blk\.(\d+)\./', $name, $mm) && (int)$mm[1] >= $blocks ? "mtp.gguf.$name"
                 : throw new \RuntimeException("$path: no mapping for the tensor '$name'"));
             $e = ['file' => $path, 'shape' => $t['shape'], 'offset' => $t['offset'], 'length' => $t['length'], 'dtypeName' => $t['typeName'], 'dtype' => self::DENSE[$t['typeName']] ?? null];
             if (isset(self::QUANT[$t['typeName']])) {
@@ -50,7 +50,9 @@ final class Weights extends \Skein\safetensors\Weights
         parent::__construct($path, $entries);
     }
 
-    private const ARCHS = ['llama', 'qwen2', 'qwen3', 'gemma3', 'phi3', 'qwen3moe', 'qwen35', 'qwen35moe', 'clip'];
+    /** the embedding encoders (Skein\models\Encoder) read their tensors under the GGUF names */
+    private const ENCODERS = ['bert', 'nomic-bert', 'clip'];
+    private const ARCHS = ['llama', 'qwen2', 'qwen3', 'gemma3', 'phi3', 'qwen3moe', 'qwen35', 'qwen35moe', 'bert', 'nomic-bert', 'clip'];
     /** per architecture, where its names differ (Gemma: a norm before and after the attention and the MLP) */
     private const LAYER_ARCH = ['gemma3' => ['ffn_norm' => 'pre_feedforward_layernorm', 'post_attention_norm' => 'post_attention_layernorm', 'post_ffw_norm' => 'post_feedforward_layernorm'],
         'phi3' => ['attn_qkv' => 'self_attn.qkv_proj', 'ffn_up' => 'mlp.gate_up_proj'],

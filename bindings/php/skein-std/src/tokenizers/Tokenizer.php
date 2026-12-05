@@ -36,12 +36,23 @@ final class Tokenizer
     /** SentencePiece BPE (llama.cpp's "llama" vocabularies: Gemma, Mistral, Phi-3): the scores of the tokens, merged highest first, with byte fallback */
     private ?array $scores = null;
     private bool $spacePrefix = true;
+    /** WordPiece (llama.cpp's "bert" vocabularies: BERT, nomic-bert, the embedding models): the id of the unknown token; a word's first piece is the vocabulary's "▁piece", the next ones bare */
+    private ?int $wordPieceUnk = null;
 
     /** @param string|array $source a tokenizer.json file, or its contents decoded (fromGguf() makes them from a GGUF file's metadata) */
     public function __construct(string|array $source)
     {
         if (is_string($source) && !is_file($source)) throw new \RuntimeException("No tokenizer file '$source'" . (str_ends_with($source, '/tokenizer.json') ? ': the model directory has no tokenizer.json' : ''));
         $json = is_array($source) ? $source : json_decode(file_get_contents($source), true, 512, JSON_THROW_ON_ERROR);
+        if (($json['model']['type'] ?? '') === 'WordPiece') {
+            $this->vocab = $json['model']['vocab'];
+            $this->wordPieceUnk = (int)$json['model']['unk'];
+            foreach ($this->vocab as $token => $id) $this->tokens[$id] = $token;
+            $this->special = array_column($json['added_tokens'], 'id', 'content');
+            $this->indexSpecial();
+            $this->template = array_merge($json['cls'] !== null ? [$json['cls']] : [], ['A'], $json['sep'] !== null ? [$json['sep']] : []);
+            return;
+        }
         if (($json['model']['type'] ?? '') === 'SPM') {
             $this->vocab = $json['model']['vocab'];
             $this->scores = $json['model']['scores'];
@@ -113,6 +124,15 @@ final class Tokenizer
             return new self(['model' => ['type' => 'SPM', 'vocab' => $vocab, 'scores' => $meta['tokenizer.ggml.scores'] ?? array_fill(0, count($tokens), 0.0),
                 'add_space_prefix' => $meta['tokenizer.ggml.add_space_prefix'] ?? true], 'added_tokens' => $added,
                 'bos' => ($meta['tokenizer.ggml.add_bos_token'] ?? true) ? ($meta['tokenizer.ggml.bos_token_id'] ?? null) : null]);
+        }
+        if (($meta['tokenizer.ggml.model'] ?? '') === 'bert') {   /* WordPiece: control tokens (type 3) are special; [CLS] text [SEP] */
+            $tokens = $meta['tokenizer.ggml.tokens'];
+            $added = [];
+            foreach ($meta['tokenizer.ggml.token_type'] ?? [] as $id => $t) if ($t === 3) $added[] = ['id' => $id, 'content' => $tokens[$id]];
+            $vocab = [];
+            foreach ($tokens as $id => $t) $vocab[$t] ??= $id;
+            return new self(['model' => ['type' => 'WordPiece', 'vocab' => $vocab, 'unk' => $meta['tokenizer.ggml.unknown_token_id'] ?? 100], 'added_tokens' => $added,
+                'cls' => $meta['tokenizer.ggml.cls_token_id'] ?? $meta['tokenizer.ggml.bos_token_id'] ?? null, 'sep' => $meta['tokenizer.ggml.seperator_token_id'] ?? $meta['tokenizer.ggml.eos_token_id'] ?? null]);
         }
         if (($meta['tokenizer.ggml.model'] ?? '') !== 'gpt2') {
             throw new \RuntimeException("Only byte-level BPE GGUF tokenizers (tokenizer.ggml.model gpt2) are supported, not '" . ($meta['tokenizer.ggml.model'] ?? '') . "'");
@@ -264,6 +284,10 @@ final class Tokenizer
                 $afterSpecial = true;
                 continue;
             }
+            if ($this->wordPieceUnk !== null) {
+                foreach ($this->wordPieceWords($part) as $word) array_push($ids, ...$this->wordPiece($word));
+                continue;
+            }
             if ($this->scores !== null) {
                 array_push($ids, ...$this->spm(str_replace(' ', "\u{2581}", ($this->spacePrefix && $afterSpecial ? ' ' : '') . $part)));
                 $afterSpecial = false;
@@ -314,6 +338,61 @@ final class Tokenizer
             }
         }
         return $bytes;
+    }
+
+    /**
+     * llama.cpp's WPM pre-tokenizer (the text NFD with its accent marks dropped, lower-cased): words are cut at whitespace; punctuation, ASCII symbols and CJK
+     * characters are words of their own; control characters and U+FFFD are dropped
+     * @return list<string>
+     */
+    private function wordPieceWords(string $text): array
+    {
+        $text = \Normalizer::normalize($text, \Normalizer::FORM_D);
+        $words = [];
+        $word = '';
+        foreach (preg_split('//u', $text === false ? '' : $text, -1, PREG_SPLIT_NO_EMPTY) as $ch) {
+            if (preg_match('/^[\p{Z}\t\n\r\x0B\f]$/u', $ch)) {
+                if ($word !== '') $words[] = $word;
+                $word = '';
+                continue;
+            }
+            $cp = \IntlChar::ord($ch);
+            if ($cp === 0 || $cp === 0xFFFD || preg_match('/^[\p{C}\p{Mn}]$/u', $ch)) continue;   // (the accents of the NFD text go: llama.cpp's strip_accents)
+            $lower = mb_strtolower($ch);
+            if (preg_match('/^\p{P}$/u', $ch) || ($cp < 0x7F && preg_match('/^\p{S}$/u', $ch)) || self::cjk($cp)) {
+                if ($word !== '') $words[] = $word;
+                $words[] = $lower;
+                $word = '';
+            } else {
+                $word .= $lower;
+            }
+        }
+        if ($word !== '') $words[] = $word;
+        return $words;
+    }
+
+    private static function cjk(int $c): bool
+    {
+        return ($c >= 0x4E00 && $c <= 0x9FFF) || ($c >= 0x3400 && $c <= 0x4DBF) || ($c >= 0x20000 && $c <= 0x2A6DF) || ($c >= 0x2A700 && $c <= 0x2B73F)
+            || ($c >= 0x2B740 && $c <= 0x2B81F) || ($c >= 0x2B920 && $c <= 0x2CEAF) || ($c >= 0xF900 && $c <= 0xFAFF) || ($c >= 0x2F800 && $c <= 0x2FA1F);
+    }
+
+    /** the longest-match-first pieces of a word ("▁" before the first), or the unknown token alone when some part has none @return list<int> */
+    private function wordPiece(string $word): array
+    {
+        $cs = preg_split('//u', "\u{2581}" . $word, -1, PREG_SPLIT_NO_EMPTY);
+        $n = count($cs);
+        $ids = [];
+        for ($i = 0; $i < $n;) {
+            $found = null;
+            for ($j = $n; $j > $i; $j--) {
+                if (isset($this->vocab[$p = implode('', array_slice($cs, $i, $j - $i))])) { $found = [$this->vocab[$p], $j]; break; }
+            }
+            if ($found === null) return [$this->wordPieceUnk];
+            $ids[] = $found[0];
+            $i = $found[1];
+        }
+        return $ids;
     }
 
     public function id(string $token): int

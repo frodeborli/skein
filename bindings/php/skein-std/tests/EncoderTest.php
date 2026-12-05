@@ -1,0 +1,26 @@
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
+/* the embedding encoders (bert, nomic-bert): the WordPiece tokenizer and, with a model file, the embeddings against llama.cpp's */
+
+t('encoder: the WordPiece tokenizer cuts as llama.cpp does (lower case, accents dropped, punctuation and CJK alone, longest piece first, an unknown word whole)', function () {
+    $vocab = ['[PAD]' => 0, '[UNK]' => 1, '[CLS]' => 2, '[SEP]' => 3, "\u{2581}the" => 4, "\u{2581}un" => 5, 'able' => 6, "\u{2581}cafe" => 7, "\u{2581}," => 8, "\u{2581}\u{65e5}" => 9, "\u{2581}\u{672c}" => 10, "\u{2581}a" => 11];
+    $tk = new Skein\tokenizers\Tokenizer(['model' => ['type' => 'WordPiece', 'vocab' => $vocab, 'unk' => 1], 'added_tokens' => [['id' => 3, 'content' => '[SEP]']], 'cls' => 2, 'sep' => 3]);
+    check($tk->encode('The unable', true) === [2, 4, 5, 6, 3], 'the unable: ' . json_encode($tk->encode('The unable', true)));
+    check($tk->encode('Caf' . "\u{e9}", false) === [7], 'accents dropped: ' . json_encode($tk->encode('Caf' . "\u{e9}")));
+    check($tk->encode('a,the') === [11, 8, 4], 'punctuation is a word of its own: ' . json_encode($tk->encode('a,the')));
+    check($tk->encode("\u{65e5}\u{672c}") === [9, 10], 'CJK characters are words of their own');
+    check($tk->encode('the zzz a') === [4, 1, 11], 'an unknown word is one unknown token: ' . json_encode($tk->encode('the zzz a')));
+    check($tk->encode('a [SEP] a') === [11, 3, 11], 'a control token in the text is the token');
+});
+
+t('encoder: all-MiniLM (bert, mean pooling) embeds as llama.cpp does (cosine 0.99999 and above)', function () {
+    $f = (getenv('SKEIN_EMBED_MODELS') ?: '') . '/all-minilm-22m.gguf';
+    if (!is_file($f)) { echo "     (skipped: set SKEIN_EMBED_MODELS to a directory with all-minilm-22m.gguf, Ollama's all-minilm:22m)\n"; return; }
+    $e = Skein\models\encoder($f, ['backend' => 'ggml', 'device' => getenv('SKEIN_DEVICE') ?: 'ggml-cpu:0']);
+    foreach (json_decode(file_get_contents(__DIR__ . '/data/embeddings-minilm.json'), true)['items'] as $i) {
+        $v = $e->embed($i['text']);
+        $dot = 0; $n = 0;
+        foreach ($v as $k => $a) { $dot += $a * $i['embedding'][$k]; $n += $a * $a; }
+        check(abs($n - 1) < 1e-4, 'normalised');
+        check($dot > 0.99999, sprintf('cosine %.7f for %s', $dot, json_encode($i['text'])));
+    }
+});

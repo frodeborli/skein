@@ -42,6 +42,7 @@ function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'au
     $rt += ['weightDtype' => $dtype];
     if (is_file($dir) && str_ends_with(strtolower($dir), '.gguf')) {   /* a GGUF file: its tensors under the Hugging Face names, its metadata as the configuration */
         $weights = new \Skein\gguf\Weights($dir);
+        if (in_array($weights->arch, ['bert', 'nomic-bert'], true)) throw new \RuntimeException("$dir is an embedding encoder ({$weights->arch}): Skein\\models\\encoder() loads those");
         $m = match ($weights->arch) {
             'gemma3' => new Gemma3($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
             'qwen3moe' => new Qwen3Moe($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
@@ -121,3 +122,9 @@ function llama3_freq_factors(int $dim, float $theta, array $rs): \Buffers\Tensor
     return \Buffers\Buffer::fromString(pack('g*', ...$out))->view(\Buffers\DType::Float32, [count($out)]);
 }
 
+
+/** The embedding model of a GGUF file of the architectures bert and nomic-bert: its embed() gives the pooled, L2-normalised embedding of a text. $options: the Project's backend and device */
+function encoder(string $gguf, array $options = ['backend' => 'ggml', 'device' => 'ggml-cuda:0']): Encoder
+{
+    return new Encoder(new \Skein\gguf\Weights($gguf), $options);
+}
