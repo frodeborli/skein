@@ -28,21 +28,21 @@ Sizes list every size tag of the model with the file's total parameters (MoE: to
 
 | # | model (pulls) | default tag: arch, weights | sizes (total params) | modalities | Skein today | missing | owner |
 |---|---|---|---|---|---|---|---|
-| 1 | **llama3.1** (121.6M) | `8b`: llama, Q4_K+Q6_K | 405b 405.9B; 70b 70.6B; 8b 8.0B | text | builder exists, all weight types read | - | - |
-| 2 | **nomic-embed-text** (100.2M) | `latest`: nomic-bert, F16 | latest 0.1B | text in, embedding out | no (arch nomic-bert) | nomic-bert encoder (rotary, SwiGLU, bidirectional, pooling) | archs (proposed; overlaps widen "classic encoders") |
-| 3 | **deepseek-r1** (95.7M) | `8b`: deepseek2,llama,qwen2,qwen3, Q4_K+Q6_K | 1.5b 1.8B; 14b 14.8B; 32b 32.8B; 671b 671.0B; 70b 70.6B; 7b 7.6B; 8b 8.2B | text | builder exists; no (arch deepseek2) | DeepSeek-V2/V3 builder: multi-head latent attention, shared + routed experts, leading dense blocks; the 671B sizes need multi-device | archs |
-| 4 | **llama3.2** (89.0M) | `3b`: llama, Q4_K+Q6_K | 1b 1.2B; 3b 3.2B | text | builder exists, all weight types read | - | - |
-| 5 | **qwen2.5** (48.6M) | `7b`: qwen2, Q4_K+Q6_K | 0.5b 0.5B; 1.5b 1.5B; 14b 14.8B; 32b 32.8B; 3b 3.1B; 72b 72.7B; 7b 7.6B | text | builder exists, all weight types read | - | - |
-| 6 | **qwen3** (45.7M) | `8b`: qwen3,qwen3moe, Q4_K+Q6_K | 0.6b 0.8B; 1.7b 2.0B; 14b 14.8B; 235b 235.1B; 30b 30.5B; 32b 32.8B; 4b 4.0B; 8b 8.2B | text | builder exists, all weight types read | - | - |
+| 1 | **llama3.1** (121.6M) | `8b`: llama, Q4_K+Q6_K | 405b 405.9B; 70b 70.6B; 8b 8.0B | text | verified round 2 (8b Q4_K_M): contract kept; decode 136 / 718 against llama.cpp 142 / 414 | - | - |
+| 2 | **nomic-embed-text** (100.2M) | `latest`: nomic-bert, F16 | latest 0.1B | text in, embedding out | built round 2: Skein\models\encoder(); cosine 0.99999 against llama.cpp | - | - |
+| 3 | **deepseek-r1** (95.7M) | `8b`: deepseek2,llama,qwen2,qwen3, Q4_K+Q6_K | 1.5b 1.8B; 14b 14.8B; 32b 32.8B; 671b 671.0B; 70b 70.6B; 7b 7.6B; 8b 8.2B | text | 7b distill (qwen2) verified round 2: contract kept, decode 141 / 753 against llama.cpp 148 / 425 (671b: deepseek2 not built) | DeepSeek-V2/V3 builder: multi-head latent attention, shared + routed experts, leading dense blocks; the 671B sizes need multi-device | archs |
+| 4 | **llama3.2** (89.0M) | `3b`: llama, Q4_K+Q6_K | 1b 1.2B; 3b 3.2B | text | verified round 2 (3b Q4_K_M): contract kept; decode 254 / 1150 against llama.cpp 251 / 826 | - | - |
+| 5 | **qwen2.5** (48.6M) | `7b`: qwen2, Q4_K+Q6_K | 0.5b 0.5B; 1.5b 1.5B; 14b 14.8B; 32b 32.8B; 3b 3.1B; 72b 72.7B; 7b 7.6B | text | checked round 2 (7b Q4_K_M): 6 of 8 prompts agree to a near-tie, 2 do not clear llama.cpp's CPU arbiter (prompt 2 token 0, prompt 5 token 46): OPEN, see round2.md | - | - |
+| 6 | **qwen3** (45.7M) | `8b`: qwen3,qwen3moe, Q4_K+Q6_K | 0.6b 0.8B; 1.7b 2.0B; 14b 14.8B; 235b 235.1B; 30b 30.5B; 32b 32.8B; 4b 4.0B; 8b 8.2B | text | verified round 2 (8b Q4_K_M): contract kept; decode 120 / 657 against llama.cpp 131 / 404 | - | - |
 | 7 | **gemma3** (42.4M) | `4b`: gemma3, Q4_K+Q6_K | 12b 11.8B (+proj); 1b 1.0B; 270m 0.3B; 27b 27.0B (+proj); 4b 3.9B (+proj) | text, image in | builder exists, all weight types read | vision tower + projector (image input) | widen (vision) |
 | 8 | **gemma2** (38.2M) | `9b`: gemma2, Q4_0+Q6_K | 27b 27.2B; 2b 2.6B; 9b 9.2B | text | no (arch gemma2) | Gemma 2 builder: logit and attention softcapping, alternating sliding-window layers, four norms per layer | archs |
-| 9 | **mistral** (34.4M) | `7b`: llama, Q4_K+Q6_K | 7b 7.2B | text | builder exists, all weight types read | - | - |
+| 9 | **mistral** (34.4M) | `7b`: llama, Q4_K+Q6_K | 7b 7.2B | text | verified round 2 (7b v0.3 Q4_K_M): contract kept under the CPU arbiter; decode 143.9 / 760 against llama.cpp 150.7 / 440 | - | - |
 | 10 | **gemma4** (30.5M) | `e4b`: gemma4, Q6_K+Q4_K | 12b 11.9B (+proj); 26b 25.2B (+proj); 31b 30.7B (+proj); e2b 4.6B (+proj); e4b 7.5B (+proj) | text, image in, audio in | no (arch gemma4) | Gemma 4 builder (per-layer head dims 256/512, SWA pattern, shared-KV layers, per-layer embeddings (e2b/e4b), layer_output_scale, logit softcap; 26b: 128-expert MoE with fused gate_up experts). Vision/audio towers; weight types Q5_1; audio tower | archs (GGUF reader), archs (text); widen (vision, audio), widen (audio) |
-| 11 | **qwen3.5** (28.4M) | `9b`: qwen35,qwen35moe, Q4_K+Q6_K | 0.8b 0.8B (+proj); 122b 125.1B; 27b 26.9B (+proj); 2b 1.9B (+proj); 35b 34.7B (+proj); 4b 4.2B (+proj); 9b 9.0B (+proj) | text, image in | builder exists, all weight types read | vision tower + projector (image input) | widen (vision) |
+| 11 | **qwen3.5** (28.4M) | `9b`: qwen35,qwen35moe, Q4_K+Q6_K | 0.8b 0.8B (+proj); 122b 125.1B; 27b 26.9B (+proj); 2b 1.9B (+proj); 35b 34.7B (+proj); 4b 4.2B (+proj); 9b 9.0B (+proj) | text, image in | image input works (widen round 1: runs/widen/round1.md); builder exists, all weight types read | video input; towers of other families (see widen round 1) | widen (vision) |
 | 12 | **llama3** (26.1M) | `8b`: llama, Q4_0+Q6_K | 70b 70.6B; 8b 8.0B | text | builder exists, all weight types read | - | - |
 | 13 | **qwen2.5-coder** (24.8M) | `7b`: qwen2, Q4_K+Q6_K | 0.5b 0.5B; 1.5b 1.5B; 14b 14.8B; 32b 32.8B; 3b 3.1B; 7b 7.6B | text | builder exists, all weight types read | - | - |
 | 14 | **phi3** (18.4M) | `3.8b`: phi3, Q4_0 | 14b 14.0B; 3.8b 3.8B | text | builder exists, all weight types read | - | - |
-| 15 | **mxbai-embed-large** (17.7M) | `335m`: bert, F16 | 335m 0.3B | text in, embedding out | no (arch bert) | BERT/XLM-R encoder (bidirectional attention, WordPiece/Unigram tokenizer, pooling, no LM head) | archs (proposed; overlaps widen "classic encoders") |
+| 15 | **mxbai-embed-large** (17.7M) | `335m`: bert, F16 | 335m 0.3B | text in, embedding out | built round 2: encoder(); cosine 0.99998 against llama.cpp | - | - |
 | 16 | **gpt-oss** (16.3M) | `20b`: gpt-oss, MXFP4+BF16 | 120b 116.8B; 20b 20.9B | text | no (arch gpt-oss) | gpt-oss builder: 32/128 experts top-4 with biases, attention sinks, alternating sliding window, yarn rope, clamped SwiGLU; GGUF MXFP4 reader; weight types MXFP4 | archs, archs (GGUF reader) |
 | 17 | **llava** (15.5M) | `7b`: llama, Q4_0 | 13b 13.0B (+proj); 34b 34.4B (+proj); 7b 7.2B (+proj) | text, image in | builder exists, all weight types read | vision tower + projector (image input) | widen (vision) |
 | 18 | **qwen3-coder** (11.7M) | `30b`: qwen3moe, Q4_K+Q6_K | 30b 30.5B; 480b 480.2B | text | builder exists, all weight types read | - | - |
@@ -51,36 +51,36 @@ Sizes list every size tag of the model with the file's total parameters (MoE: to
 | 21 | **codellama** (8.7M) | `7b`: llama, Q4_0 | 13b 13.0B; 34b 33.7B; 70b 69.0B; 7b 6.7B | text | builder exists, all weight types read | - | - |
 | 22 | **gemma** (8.5M) | `7b`: gemma, Q4_0+Q6_K | 2b 2.5B; 7b 8.5B | text | no (arch gemma) | Gemma 1 builder (MQA/MHA, GeGLU, embedding scale); small variation of Gemma3.php | archs |
 | 23 | **qwen** (8.5M) | `4b`: qwen2, Q4_0+Q6_K | 0.5b 0.6B; 1.8b 1.8B; 110b 111.2B; 14b 14.2B; 32b 32.5B; 4b 4.0B; 72b 72.3B; 7b 7.7B | text | builder exists, all weight types read | - | - |
-| 24 | **qwen3.8** (8.2M) | `27b`: qwen35, Q4_K+Q6_K | 27b 27.3B (+proj) | text, image in | builder exists, all weight types read | vision tower + projector (image input) | widen (vision) |
-| 25 | **qwen3.6** (8.0M) | `35b`: qwen35,qwen35moe, Q4_K+Q6_K | 27b 27.3B (+proj); 35b 35.5B (+proj) | text, image in | builder exists, all weight types read | vision tower + projector (image input) | widen (vision) |
-| 26 | **phi4** (7.9M) | `14b`: phi3, Q4_K+Q6_K+Q5_K | 14b 14.7B | text | builder exists, all weight types read | - | - |
-| 27 | **qwen3-vl** (7.7M) | `8b`: qwen3vl,qwen3vlmoe, Q4_K+Q6_K | 235b 235.7B; 2b 2.1B; 30b 31.1B; 32b 33.4B; 4b 4.0B (+proj); 8b 8.2B (+proj) | text, image in | no (arch qwen3vl; text path = qwen3); no (arch qwen3vlmoe; text path = qwen3moe) | text = qwen3 (+ deepstack features from the vision tower); arch alias + tensor names; vision tower; text = qwen3moe; arch alias + tensor names; vision tower | archs (alias); widen (vision) |
+| 24 | **qwen3.8** (8.2M) | `27b`: qwen35, Q4_K+Q6_K | 27b 27.3B (+proj) | text, image in | verified round 2 (27b Q4_K_M, with its MTP block): contract kept; decode 41.4 / 226.6 against llama.cpp 42.4 / 111.5 | video input; towers of other families (see widen round 1) | widen (vision) |
+| 25 | **qwen3.6** (8.0M) | `35b`: qwen35,qwen35moe, Q4_K+Q6_K | 27b 27.3B (+proj); 35b 35.5B (+proj) | text, image in | image input works (widen round 1: runs/widen/round1.md); builder exists, all weight types read | video input; towers of other families (see widen round 1) | widen (vision) |
+| 26 | **phi4** (7.9M) | `14b`: phi3, Q4_K+Q6_K+Q5_K | 14b 14.7B | text | verified round 2 (14b Q4_K_M, phi3 arch): contract kept; decode 79.3 / 392 against llama.cpp 81.1 / 240 (needed the dbrx pre-tokenizer) | - | - |
+| 27 | **qwen3-vl** (7.7M) | `8b`: qwen3vl,qwen3vlmoe, Q4_K+Q6_K | 235b 235.7B; 2b 2.1B; 30b 31.1B; 32b 33.4B; 4b 4.0B (+proj); 8b 8.2B (+proj) | text, image in | text path runs (arch qwen3vl read as qwen3, vision tensors set aside); no llama.cpp reference: it rejects Ollama's file (qwen3vl.rope.dimension_sections missing); output coherent; 2b decode 370 / 1250 | text = qwen3 (+ deepstack features from the vision tower); arch alias + tensor names; vision tower; text = qwen3moe; arch alias + tensor names; vision tower | archs (alias); widen (vision) |
 | 28 | **llama2** (7.7M) | `7b`: llama, Q4_0 | 13b 13.0B; 70b 69.0B; 7b 6.7B | text | builder exists, all weight types read | - | - |
 | 29 | **tinyllama** (7.0M) | `1.1b`: llama, Q4_0+Q6_K | 1.1b 1.1B | text | builder exists, all weight types read | - | - |
-| 30 | **qwen2.5vl** (6.8M) | `7b`: qwen25vl, Q4_K+Q6_K+F16 | 32b 33.5B; 3b 3.8B; 72b 73.4B; 7b 8.3B | text, image in | no (arch qwen25vl; text path = qwen2) | text = qwen2 with M-RoPE (equal to RoPE for text-only positions): arch alias + tensor names; vision tower | archs (alias); widen (vision) |
+| 30 | **qwen2.5vl** (6.8M) | `7b`: qwen25vl, Q4_K+Q6_K+F16 | 32b 33.5B; 3b 3.8B; 72b 73.4B; 7b 8.3B | text, image in | text path runs (arch qwen25vl read as qwen2); llama.cpp does not know the arch qwen25vl, so no reference; output coherent; 3b decode 248 / 921 | text = qwen2 with M-RoPE (equal to RoPE for text-only positions): arch alias + tensor names; vision tower | archs (alias); widen (vision) |
 | 31 | **qwen2** (6.4M) | `7b`: qwen2, Q4_0+Q6_K | 0.5b 0.5B; 1.5b 1.5B; 72b 72.7B; 7b 7.6B | text | builder exists, all weight types read | - | - |
 | 32 | **mistral-nemo** (5.8M) | `12b`: llama, Q4_0+Q6_K | 12b 12.2B | text | builder exists, all weight types read | - | - |
 | 33 | **minicpm-v** (5.8M) | `8b`: qwen2, Q4_0+Q6_K | 8b 7.6B (+proj) | text, image in | builder exists, all weight types read | vision tower + projector (image input) | widen (vision) |
 | 34 | **llama3.2-vision** (5.7M) | `11b`: mllama, Q4_K+Q6_K+F16 | 11b 10.7B; 90b 88.6B | text, image in | no (arch mllama) | Llama 3.2 Vision: cross-attention layers into a vision tower. Not in llama.cpp (reference must be Ollama itself) | widen (vision) + archs |
-| 35 | **qwen3-embedding** (5.0M) | `8b`: qwen3, Q4_K+Q6_K | 0.6b 0.6B; 4b 4.0B; 8b 7.6B | text in, embedding out | builder exists, all weight types read | - | - |
+| 35 | **qwen3-embedding** (5.0M) | `8b`: qwen3, Q4_K+Q6_K | 0.6b 0.6B; 4b 4.0B; 8b 7.6B | text in, embedding out | built round 2: decoder_embedder(); cosine 0.9998 against llama.cpp (0.6b Q8_0) | - | - |
 | 36 | **deepseek-coder** (5.0M) | `1.3b`: llama, Q4_0+Q6_K | 1.3b 1.3B; 33b 33.3B; 6.7b 6.7B | text | builder exists, all weight types read | - | - |
 | 37 | **llama3.3** (4.5M) | `70b`: llama, Q4_K+Q6_K | 70b 70.6B | text | builder exists, all weight types read | - | - |
 | 38 | **dolphin3** (4.3M) | `8b`: llama, Q4_K+Q6_K | 8b 8.0B | text | builder exists, all weight types read | - | - |
 | 39 | **smollm2** (4.3M) | `1.7b`: llama, Q8_0 | 1.7b 1.7B; 135m 0.1B; 360m 0.4B | text | builder exists, all weight types read | - | - |
-| 40 | **all-minilm** (4.0M) | `22m`: bert, F16 | 22m 0.0B; 33m 0.0B | text in, embedding out | no (arch bert) | BERT/XLM-R encoder (bidirectional attention, WordPiece/Unigram tokenizer, pooling, no LM head) | archs (proposed; overlaps widen "classic encoders") |
+| 40 | **all-minilm** (4.0M) | `22m`: bert, F16 | 22m 0.0B; 33m 0.0B | text in, embedding out | built round 2: encoder(); cosine 0.99999 against llama.cpp | - | - |
 | 41 | **deepseek-v3** (3.9M) | `671b`: deepseek2, Q4_K+Q6_K | 671b 671.0B | text | no (arch deepseek2) | DeepSeek-V2/V3 builder: multi-head latent attention, shared + routed experts, leading dense blocks; the 671B sizes need multi-device | archs |
 | 42 | **olmo2** (3.8M) | `7b`: olmo2, Q4_K+Q6_K | 13b 13.7B; 7b 7.3B | text | no (arch olmo2) | OLMo 2 builder (norm after attention and MLP outputs, q/k norm over the full width) | archs |
 | 43 | **deepseek-coder-v2** (3.5M) | `16b`: deepseek2, Q4_0 | 16b 15.7B; 236b 235.7B | text | no (arch deepseek2) | DeepSeek-V2/V3 builder: multi-head latent attention, shared + routed experts, leading dense blocks; the 671B sizes need multi-device | archs |
 | 44 | **codegemma** (3.4M) | `7b`: gemma, Q4_0+Q6_K | 2b 2.5B; 7b 8.5B | text | no (arch gemma) | Gemma 1 builder (MQA/MHA, GeGLU, embedding scale); small variation of Gemma3.php | archs |
-| 45 | **snowflake-arctic-embed** (3.3M) | `335m`: bert,nomic-bert, F16 | 110m 0.1B; 137m 0.1B; 22m 0.0B; 335m 0.3B; 33m 0.0B | text in, embedding out | no (arch bert); no (arch nomic-bert) | BERT/XLM-R encoder (bidirectional attention, WordPiece/Unigram tokenizer, pooling, no LM head); nomic-bert encoder (rotary, SwiGLU, bidirectional, pooling) | archs (proposed; overlaps widen "classic encoders") |
+| 45 | **snowflake-arctic-embed** (3.3M) | `335m`: bert,nomic-bert, F16 | 110m 0.1B; 137m 0.1B; 22m 0.0B; 335m 0.3B; 33m 0.0B | text in, embedding out | built round 2: encoder() (bert, CLS pooling); the 137m is nomic-bert | - | - |
 | 46 | **orca-mini** (3.2M) | `3b`: llama, Q4_0 | 13b 13.0B; 3b 3.4B; 70b 69.0B; 7b 6.7B | text | builder exists, all weight types read | - | - |
 | 47 | **mistral-small** (3.2M) | `24b`: llama, Q4_K+Q6_K | 22b 22.2B; 24b 23.6B | text | builder exists, all weight types read | - | - |
 | 48 | **starcoder2** (3.1M) | `3b`: starcoder2, Q4_0 | 15b 16.0B; 3b 3.0B; 7b 7.2B | text | no (arch starcoder2) | StarCoder2 builder (LayerNorm with bias, plain GELU MLP, biases everywhere) | archs |
-| 49 | **granite3.1-moe** (3.1M) | `3b`: granitemoe, Q4_K+Q6_K | 1b 1.3B; 3b 3.3B | text | no (arch granitemoe) | GraniteMoE builder (Llama blocks with Granite scalers, top-k routed experts) | archs |
+| 49 | **granite3.1-moe** (3.1M) | `3b`: granitemoe, Q4_K+Q6_K | 1b 1.3B; 3b 3.3B | text | built round 2 (granitemoe: Llama builder with Granite's four scalers + RoutedExperts); 1b and 3b contract kept under the arbiter; decode on par at B=1 (480 vs 495), 0.5x at B=8 and prefill 0.1x of llama.cpp (the expert gather): OPEN | - | - |
 | 50 | **nemotron-3-super** (3.1M) | `120b`: nemotron_h_moe, Q4_K+Q5_0+Q8_0 | 120b 123.6B | text | no (arch nemotron_h_moe) | Nemotron-H builder: Mamba2 blocks + attention blocks + shared/routed experts (squared-ReLU), MTP block | archs |
 | 51 | **embeddinggemma** (3.1M) | `300m`: gemma3, BF16 | 300m 0.3B | text in, embedding out | builder exists, all weight types read | - | - |
 | 52 | **translategemma** (3.0M) | `4b`: gemma3, Q4_K+Q6_K+F16 | 12b 12.2B; 27b 27.4B; 4b 4.3B | text, image in | builder exists, all weight types read | vision tower + projector (image input) | widen (vision) |
-| 53 | **mixtral** (3.0M) | `8x7b`: llama, Q4_0 | 8x22b 140.6B; 8x7b 46.7B | text | no (llama arch with experts: Mixtral) | Mixtral MoE in the llama builder (router, top-2 experts); tensors blk.N.ffn_*_exps | archs |
+| 53 | **mixtral** (3.0M) | `8x7b`: llama, Q4_0 | 8x22b 140.6B; 8x7b 46.7B | text | built round 2 (llama arch + experts through RoutedExperts); 26 GB does not fit the card: CPU check, see Measured status | - | - |
 | 54 | **devstral-small-2** (2.9M) | `24b`: mistral3, Q4_K+Q6_K | 24b 24.0B | text, image in | no (arch mistral3) | text: llama-shaped (check rope scaling); Pixtral vision tower | archs (text); widen (vision) |
 | 55 | **llama2-uncensored** (2.8M) | `7b`: llama, Q4_0 | 70b 69.0B; 7b 6.7B | text | builder exists, all weight types read | - | - |
 | 56 | **falcon3** (2.7M) | `7b`: llama, Q4_K+Q6_K | 10b 10.3B; 1b 1.7B; 3b 3.2B; 7b 7.5B | text | builder exists, all weight types read | - | - |
@@ -88,9 +88,9 @@ Sizes list every size tag of the model with the file's total parameters (MoE: to
 | 58 | **mistral-small3.2** (2.6M) | `24b`: mistral3, Q4_K+Q6_K | 24b 24.0B | text, image in | no (arch mistral3) | text: llama-shaped (check rope scaling); Pixtral vision tower | archs (text); widen (vision) |
 | 59 | **smollm** (2.5M) | `1.7b`: llama, Q4_0+Q6_K | 1.7b 1.7B; 135m 0.1B; 360m 0.4B | text | builder exists, all weight types read | - | - |
 | 60 | **sqlcoder** (2.5M) | `7b`: llama,starcoder, Q4_0 | 15b 15.8B; 7b 7.2B | text | builder exists; no (arch starcoder) | StarCoder 1 (multi-query, learned positions); low value | archs (late) |
-| 103 | **ornith** (838K) | `9b`: qwen35,qwen35moe, Q4_K+Q6_K | 35b 34.7B; 9b 9.0B | text | builder exists, all weight types read | - | - |
-| 109 | **ornith-1.5** (567K) | `latest`: qwen35,qwen35moe, ? | 122b 124.6B (+proj); 35b 35.5B (+proj); 397b 396.3B (+proj); 9b 9.0B (+proj) | text, image in | builder exists, all weight types read | vision tower + projector (image input) | widen (vision) |
-| 128 | **mimo-v2.6** (208K) | `9b`: qwen35, Q4_K+Q6_K | 9b 9.0B (+proj) | text, image in | builder exists, all weight types read | vision tower + projector (image input) | widen (vision) |
+| 103 | **ornith** (838K) | `9b`: qwen35,qwen35moe, Q4_K+Q6_K | 35b 34.7B; 9b 9.0B | text | verified round 2 (ornith 9b Q4_K_M): contract kept under the CPU arbiter; decode 116.7 / 605.7 tok/s (B=1/8) against llama.cpp 122 / 338 | - | - |
+| 109 | **ornith-1.5** (567K) | `latest`: qwen35,qwen35moe, ? | 122b 124.6B (+proj); 35b 35.5B (+proj); 397b 396.3B (+proj); 9b 9.0B (+proj) | text, image in | image input works (widen round 1: runs/widen/round1.md); builder exists, all weight types read | video input; towers of other families (see widen round 1) | widen (vision) |
+| 128 | **mimo-v2.6** (208K) | `9b`: qwen35, Q4_K+Q6_K | 9b 9.0B (+proj) | text, image in | verified round 2 (qwen35 9b): greedy contract kept under the CPU arbiter; decode 117.7 / 602.2 | video input; towers of other families (see widen round 1) | widen (vision) |
 | 160 | **molmo3** (3K) | no GGUF | | text, image in | no | Ollama serves MLX safetensors only (no GGUF); 4b, 8b; Qwen3 text + SigLIP2 vision (from HF). Text path = qwen3; needs vision tower and HF weights, no Ollama GGUF to compare against | widen (vision); archs (qwen3 text) |
 | 102 | **nemotron-3.5-lightning** (968K) | `30b`: nemotron_h_moe, Q5_0+Q8_0 | 30b 32.9B | text | no (arch nemotron_h_moe) | Nemotron-H builder: Mamba2 blocks + attention blocks + shared/routed experts (squared-ReLU), MTP block | archs |
 | 135 | **lfm3** (147K) | `1.7b`: lfm3, Q4_K+Q6_K | 1.7b 1.7B | text | no (arch lfm3) | LFM3 builder: gated short convolution blocks + attention with per-layer sliding window, qk-norm | archs |
@@ -102,7 +102,7 @@ Sizes list every size tag of the model with the file's total parameters (MoE: to
 | 124 | **embeddinggemma-2** (250K) | `270m`: gemma-embedding2, Q8_0 | 270m 0.3B | text in, embedding out, image in, audio in | no (arch gemma-embedding2) | Gemma 4-family embedding model (ledger: pooling head, bidirectional attention); image/audio inputs; audio tower | archs (text); widen (towers), widen (audio) |
 | 127 | **ripple-preview** (214K) | `65b`: ricursive, Q4_K+Q6_K | 65b 64.8B | text | no (arch ricursive) | Ripple builder: Llama-like dense with gated attention, value residuals, SWA/rope pattern, clamped SwiGLU, embedding scale | archs |
 | 113 | **muse-glimmer** (501K) | `30b`: muse-glimmer, Q4_K+Q6_K+Q5_K | 30b 27.9B (+proj) | text, image in | no (arch muse-glimmer) | Muse Glimmer builder: dense, gated attention, SWA pattern, logit softcap + scale | archs |
-| 133 | **d3** (166K) | `4b`: qwen35, Q8_0 | 27b 26.9B (+proj); 2b 2.4B (+proj); 4b 4.8B (+proj); 9b 9.0B (+proj) | text, image in, decision model | builder exists, all weight types read | vision tower + projector (image input) | widen (vision) |
+| 133 | **d3** (166K) | `4b`: qwen35, Q8_0 | 27b 26.9B (+proj); 2b 2.4B (+proj); 4b 4.8B (+proj); 9b 9.0B (+proj) | text, image in, decision model | image input works (widen round 1: runs/widen/round1.md); builder exists, all weight types read | video input; towers of other families (see widen round 1) | widen (vision) |
 | 131 | **phonon** (189K) | no GGUF | | text in, audio out | no | Ollama serves MLX safetensors only (no GGUF); a TTS model, not a text LLM | widen (audio) |
 | 121 | **bonsai-2** (259K) | `9b`: qwen35, t42 | 27b 26.9B (+proj); 2b 1.9B (+proj); 4b 4.2B (+proj); 9b 9.0B (+proj) | text, image in | builder exists; weights unreadable | weight types t42; vision tower + projector (image input) | ternary, widen (vision) |
 
@@ -141,4 +141,32 @@ Models waiting on other tracks: all vision / audio rows (widen), bonsai-2 (terna
 
 ## Measured status
 
-(Empty until round 2: per row, the llama.cpp comparison (first teacher-forced difference, greedy agreement) and decode/prefill tok/s at batch 1 and 8.)
+Round 2 (2026-12-05), one RTX 3090, Ollama's default-tag GGUF of each model, the pinned llama.cpp build the r100 gates use (CUDA, `-fa 1`, all layers on the GPU) as the reference.
+The greedy contract is runs/r100/correct.sh's: eight prompts (tokenised by the file's own tokenizer, `tools/benchmarks/general/gguf_prompts.php`), 128 greedy tokens each,
+Skein with `q4k_mma_sums: ordered`; a first difference must be a near-tie of llama.cpp's two best logits (two BFloat16 ulps). Where llama.cpp's GPU margin exceeds that, the same
+position is rerun on llama.cpp's own CPU backend (the "arbiter"): it counts as kept when Skein's token is the CPU run's best, or the CPU run's gap is within the tie. The CPU and
+GPU runs of llama.cpp differ by about as much as Skein does from either (ornith-9b prompt 7: 0.33 on the GPU, 0.047 on the CPU). Decode is Skein's `skein.php batch` (B sequences of 128
+tokens, 128 new each, aggregate tok/s) against `llama-batched-bench` (npp 128, ntg 128); prefill is 512 tokens. Logs: `runs/archs/<model>/`.
+
+| model file | greedy contract (8 prompts, 128 tokens) | llama.cpp CPU arbiter | Skein decode tok/s B=1 / B=8 | llama.cpp decode tok/s B=1 / B=8 | Skein prefill pp512 | llama.cpp prefill pp512 |
+|---|---|---|---|---|---|---|
+| deepseek-r1-7b | kept (428 equal positions; 5 of 8 prompts diverge) |  | 141.4 / 753.2 | 148.21 / 424.83 | 3887 | 4928.6 |
+| granite-moe-1b | kept under the arbiter (576 equal positions; 4 of 8 prompts diverge) | 1/1 | 480 / 1207.4 | 495.43 / 2274.42 | 2130.1 | 21526.4 |
+| granite-moe-3b | kept under the arbiter (561 equal positions; 7 of 8 prompts diverge) | 1/1 | 313.9 / 961.2 | 324.98 / 1333.32 | 1734.3 | 14573.0 |
+| llama3.1-8b | kept (705 equal positions; 3 of 8 prompts diverge) |  | 136 / 718.3 | 142.0 / 414.18 | 3474.2 | 4550.8 |
+| llama3.2-3b | kept (659 equal positions; 5 of 8 prompts diverge) |  | 254.3 / 1149.6 | 251.38 / 825.91 | 5847.8 | 7070.3 |
+| mimo-v2.6-9b | kept under the arbiter (486 equal positions; 6 of 8 prompts diverge) | 1/1 | 117.7 / 602.2 | 122.54 / 337.59 | 2817.6 | 3620.0 |
+| mistral-7b | kept under the arbiter (510 equal positions; 7 of 8 prompts diverge) | 1/1 | 143.9 / 760.1 | 150.73 / 439.62 | 3598.5 | 4584.5 |
+| ornith-9b | kept under the arbiter (313 equal positions; 6 of 8 prompts diverge) | 1/1 | 116.7 / 605.7 | 122.18 / 337.84 | 2884.4 | 3641.3 |
+| phi4-14b | kept (572 equal positions; 6 of 8 prompts diverge) |  | 79.3 / 392.3 | 81.08 / 240.03 | 2195.5 | 2920.4 |
+| qwen2.5-7b | BROKEN (arbiter does not clear it) (444 equal positions; 6 of 8 prompts diverge) | 0/2 | 133.2 / 724.8 | 148.37 / 430.15 | 3843 | 4970.5 |
+| qwen2.5vl-3b | no reference (see notes) |  | 248.2 / 921 | - / - | - | - |
+| qwen3-8b | kept (565 equal positions; 4 of 8 prompts diverge) |  | 120 / 656.6 | 130.86 / 404.33 | 3420.3 | 4029.2 |
+| qwen3-vl-2b | no reference (see notes) |  | 370.2 / 1249.9 | - / - | 9361.5 | - |
+| qwen3.8-27b | kept (682 equal positions; 4 of 8 prompts diverge) |  | 41.4 / 226.6 | 42.36 / 111.46 | 1049.7 | 1258.3 |
+
+
+Embedding models (`runs/archs/emb/`): cosine of Skein's L2-normalised embedding against llama.cpp's (`llama-server --embeddings`) on ten texts (ASCII, accents, Norwegian, CJK, special-token
+text, one 40-token paragraph): nomic-embed-text 0.99999+ (all ten), mxbai-embed-large 0.99998+, all-minilm 0.99999+, qwen3-embedding 0.6b 0.9998+ (Q8_0 weights; llama.cpp quantises the activations).
+
+Open from round 2: see runs/archs/round2.md. Mixtral 8x7B Q4_0 (26 GB) does not fit the card: its check is a CPU run (llama.cpp NGL=0 against Skein ggml-cpu), noted in round2.md.
