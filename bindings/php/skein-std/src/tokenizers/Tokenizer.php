@@ -138,6 +138,7 @@ final class Tokenizer
             throw new \RuntimeException("Only byte-level BPE GGUF tokenizers (tokenizer.ggml.model gpt2) are supported, not '" . ($meta['tokenizer.ggml.model'] ?? '') . "'");
         }
         $pre = $meta['tokenizer.ggml.pre'] ?? 'default';
+        $pre = ['dbrx' => 'llama-bpe', 'smaug-bpe' => 'llama-bpe', 'refact' => 'smollm', 'starcoder' => 'smollm', 'codeshell' => 'smollm'][$pre] ?? $pre;   // (llama.cpp's groups: dbrx is "same as llama3" (Phi-4); refact and starcoder cut digits singly, as smollm (Granite 3 MoE))
         $tokens = $meta['tokenizer.ggml.tokens'];
         $types = $meta['tokenizer.ggml.token_type'] ?? [];
         $added = [];

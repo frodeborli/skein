@@ -12,6 +12,8 @@ final class Weights extends \Skein\safetensors\Weights
 {
     public readonly GgufFile $file;
     public readonly string $arch;
+    /** the architecture whose builder reads the file: qwen2.5-VL, Qwen3-VL are their text models (M-RoPE with the same position in every section is the rotary embedding), the vision tensors kept under vision.gguf.* */
+    public readonly string $family;
 
     private const DENSE = ['F32' => DType::Float32, 'F16' => DType::Float16, 'BF16' => DType::BFloat16, 'F64' => DType::Float64,
         'I8' => DType::Int8, 'I16' => DType::Int16, 'I32' => DType::Int32, 'I64' => DType::Int64];
@@ -29,6 +31,7 @@ final class Weights extends \Skein\safetensors\Weights
     {
         $this->file = new GgufFile($path);
         $this->arch = (string)($this->file->metadata['general.architecture'] ?? '');
+        $this->family = self::ALIAS[$this->arch] ?? $this->arch;
         if (!in_array($this->arch, self::ARCHS, true)) {
             throw new \RuntimeException("$path: the GGUF architecture '{$this->arch}' has no mapping to a model builder here (" . implode(', ', self::ARCHS) . ")");
         }
@@ -37,7 +40,7 @@ final class Weights extends \Skein\safetensors\Weights
         foreach ($this->file->tensors as $name => $t) {
             // (round 98) the blocks after the model's (Qwen3.5/3.6 files with the multi-token-prediction block, nextn_predict_layers: its
             // blk.<n>.nextn.*): kept under their GGUF names, read by nothing yet
-            $hf = (in_array($this->arch, self::ENCODERS, true) ? $name : ($this->arch === 'clip' ? self::visionName($name) : self::hfName($name, $this->arch))) ?? (preg_match('/^blk\.(\d+)\./', $name, $mm) && (int)$mm[1] >= $blocks ? "mtp.gguf.$name"
+            $hf = (in_array($this->arch, self::ENCODERS, true) ? $name : null) ?? ($this->arch === 'clip' ? self::visionName($name) : null) ?? self::hfName($name, $this->family, isset($this->file->metadata["{$this->arch}.expert_count"])) ?? (str_starts_with($name, 'v.') || str_starts_with($name, 'mm.') ? "vision.gguf.$name" : null) ?? (preg_match('/^blk\.(\d+)\./', $name, $mm) && (int)$mm[1] >= $blocks ? "mtp.gguf.$name"
                 : throw new \RuntimeException("$path: no mapping for the tensor '$name'"));
             $e = ['file' => $path, 'shape' => $t['shape'], 'offset' => $t['offset'], 'length' => $t['length'], 'dtypeName' => $t['typeName'], 'dtype' => self::DENSE[$t['typeName']] ?? null];
             if (isset(self::QUANT[$t['typeName']])) {
@@ -51,8 +54,9 @@ final class Weights extends \Skein\safetensors\Weights
     }
 
     /** the embedding encoders (Skein\models\Encoder) read their tensors under the GGUF names */
-    private const ENCODERS = ['bert', 'nomic-bert', 'clip'];
-    private const ARCHS = ['llama', 'qwen2', 'qwen3', 'gemma3', 'phi3', 'qwen3moe', 'qwen35', 'qwen35moe', 'bert', 'nomic-bert', 'clip'];
+    private const ENCODERS = ['bert', 'nomic-bert'];
+    private const ARCHS = ['llama', 'qwen2', 'qwen3', 'gemma3', 'phi3', 'qwen3moe', 'qwen35', 'qwen35moe', 'bert', 'nomic-bert', 'qwen25vl', 'qwen3vl', 'qwen3vlmoe', 'granitemoe', 'clip'];
+    private const ALIAS = ['qwen25vl' => 'qwen2', 'qwen3vl' => 'qwen3', 'qwen3vlmoe' => 'qwen3moe'];
     /** per architecture, where its names differ (Gemma: a norm before and after the attention and the MLP) */
     private const LAYER_ARCH = ['gemma3' => ['ffn_norm' => 'pre_feedforward_layernorm', 'post_attention_norm' => 'post_attention_layernorm', 'post_ffw_norm' => 'post_feedforward_layernorm'],
         'phi3' => ['attn_qkv' => 'self_attn.qkv_proj', 'ffn_up' => 'mlp.gate_up_proj'],
@@ -88,9 +92,9 @@ final class Weights extends \Skein\safetensors\Weights
         return (int)($m["{$this->arch}.block_count"] ?? 0) - (int)($m["{$this->arch}.nextn_predict_layers"] ?? 0);
     }
 
-    private static function hfName(string $g, string $arch = 'llama'): ?string
+    private static function hfName(string $g, string $arch = 'llama', bool $experts = false): ?string
     {
-        $map = (self::LAYER_ARCH[$arch] ?? []) + ($arch === 'qwen35moe' ? self::LAYER_ARCH['qwen35'] : []) + self::LAYER;
+        $map = (self::LAYER_ARCH[$arch] ?? []) + ($experts ? self::MOE : []) + ($arch === 'qwen35moe' ? self::LAYER_ARCH['qwen35'] : []) + self::LAYER;
         if (preg_match('/^blk\.(\d+)\.(.+)$/', $g, $m) && isset($map[$m[2]])) {   // (a whole name: ssm_a, ssm_dt.bias)
             return "model.layers.{$m[1]}." . $map[$m[2]];
         }
@@ -112,10 +116,11 @@ final class Weights extends \Skein\safetensors\Weights
     {
         $m = $this->file->metadata;
         $a = $this->arch;
+        $f = $this->family;
         $hidden = (int)$m["$a.embedding_length"];
         $heads = (int)$m["$a.attention.head_count"];
         return [
-            'model_type' => $a,
+            'model_type' => $f,
             'hidden_size' => $hidden,
             'num_hidden_layers' => $this->blocks(),
             'intermediate_size' => (int)($m["$a.feed_forward_length"] ?? 0),   // (none in a mixture of experts without a dense MLP: qwen35moe)
@@ -127,19 +132,19 @@ final class Weights extends \Skein\safetensors\Weights
             'max_position_embeddings' => (int)($m["$a.context_length"] ?? 4096),
             'vocab_size' => (int)($m["$a.vocab_size"] ?? count($m['tokenizer.ggml.tokens'] ?? [])),
             'tie_word_embeddings' => !$this->has('lm_head.weight'),
-            'rope_interleaved' => $a === 'llama',
+            'rope_interleaved' => in_array($f, ['llama', 'granitemoe'], true),
             'rope_attn_factor' => (float)($m["$a.rope.scaling.attn_factor"] ?? 1.0),
             'original_max_position_embeddings' => (int)($m["$a.rope.scaling.original_context_length"] ?? ($m["$a.context_length"] ?? 4096)),
         ] + (($m["$a.rope.scaling.type"] ?? 'none') !== 'none' ? [   // (round 100) the scaling as config.json's rope_scaling (rope_freq_factors(): linear; others refused, not ignored)
             'rope_scaling' => ['rope_type' => $m["$a.rope.scaling.type"], 'factor' => (float)($m["$a.rope.scaling.factor"] ?? 1.0)],
-        ] : []) + ($a === 'gemma3' ? [   /* llama.cpp's Gemma 3: local layers at base 10,000, every sixth layer global; the norms hold w + 1 */
+        ] : []) + ($f === 'gemma3' ? [   /* llama.cpp's Gemma 3: local layers at base 10,000, every sixth layer global; the norms hold w + 1 */
             'rope_local_base_freq' => 10000.0, 'sliding_window' => (int)($m["$a.attention.sliding_window"] ?? 512), 'sliding_window_pattern' => 6, 'norm_offset' => false,
             'query_pre_attn_scalar' => (int)($m["$a.attention.key_length"] ?? intdiv($hidden, $heads)),
-        ] : []) + ($a === 'qwen3moe' || $a === 'qwen35moe' ? [
+        ] : []) + (isset($m["$a.expert_count"]) ? [   /* experts: Qwen3-MoE, Qwen3.5-MoE and Mixtral (the llama architecture with expert_count) */
             'num_experts' => (int)$m["$a.expert_count"], 'num_experts_per_tok' => (int)$m["$a.expert_used_count"],
             'moe_intermediate_size' => (int)($m["$a.expert_feed_forward_length"] ?? 0), 'norm_topk_prob' => true,
             'shared_expert_intermediate_size' => (int)($m["$a.expert_shared_feed_forward_length"] ?? 0),
-        ] : []) + ($a === 'qwen35' || $a === 'qwen35moe' ? [
+        ] : []) + ($f === 'qwen35' || $f === 'qwen35moe' ? [
             'attn_output_gate' => true, 'norm_offset' => false, 'linear_value_order' => 'tiled',
             // (the recurrent layers as the file lists them, or every full_attention_interval-th layer full attention: files without the list)
             'layer_types' => isset($m["$a.attention.recurrent_layers"])
@@ -151,7 +156,10 @@ final class Weights extends \Skein\safetensors\Weights
             'partial_rotary_factor' => (int)$m["$a.rope.dimension_count"] / (int)($m["$a.attention.key_length"] ?? intdiv($hidden, $heads)),
         ] + (isset($m["$a.rope.dimension_sections"]) ? [   // (widen round 1) M-RoPE's sections, interleaved (llama.cpp's IMROPE for these archs): Qwen3_5::mropeDecoder()
             'rope_parameters' => ['mrope_section' => array_slice(array_map('intval', $m["$a.rope.dimension_sections"]), 0, 3), 'mrope_interleaved' => true],
-        ] : []) : []) + [
+        ] : []) : []) + ($f === 'granitemoe' ? [   /* Granite: scalers of the embeddings, every block's output, the attention scores and the logits */
+            'embedding_multiplier' => (float)($m["$a.embedding_scale"] ?? 1.0), 'residual_multiplier' => (float)($m["$a.residual_scale"] ?? 1.0),
+            'attention_multiplier' => (float)$m["$a.attention.scale"], 'logits_scaling' => (float)($m["$a.logit_scale"] ?? 1.0),
+        ] : []) + [
             'bos_token_id' => $m['tokenizer.ggml.bos_token_id'] ?? null,
             'eos_token_id' => $m['tokenizer.ggml.eos_token_id'] ?? null,
         ];

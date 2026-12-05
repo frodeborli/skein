@@ -904,7 +904,7 @@ $g = Skein\load('/out/model');                       // the same Graph: inputs, 
 
 ### Supported and verified
 
-Tokenizers: byte-level BPE (tokenizer.json), SentencePiece/BPE from GGUF metadata and CLIP's BPE (vocab.json + merges.txt). All are checked against Hugging Face / llama.cpp token ids. Chat
+Tokenizers: byte-level BPE (tokenizer.json), SentencePiece/BPE and WordPiece from GGUF metadata and CLIP's BPE (vocab.json + merges.txt). All are checked against Hugging Face / llama.cpp token ids. Chat
 templates (Jinja) are not supported, so the caller formats turns.
 
 | Architecture | Source | Verified against |
@@ -915,6 +915,7 @@ templates (Jinja) are not supported, so the caller formats turns.
 | Phi-3.5 (fused qkv, LongRoPE) | GGUF | llama.cpp |
 | Qwen3-MoE (e.g. 30B-A3B) | GGUF | llama.cpp CUDA/Vulkan |
 | Qwen3.5/3.6 hybrid (gated delta rule), incl. 27B AWQ int4 and MTP speculative decoding | safetensors | transformers, vLLM (identical greedy tokens) |
+| Embedding encoders: BERT (all-MiniLM, mxbai-embed-large, snowflake-arctic-embed) and nomic-bert (nomic-embed-text), `Skein\models\encoder()`; Qwen3-Embedding, `decoder_embedder()` | GGUF | llama.cpp (cosine 0.99998 and above; 0.9998 for Qwen3-Embedding Q8_0) |
 | Stable Diffusion 1.x (CLIP text encoder, UNet, VAE decoder; DDIM) | safetensors (diffusers folder) | diffusers: bk-sdm-tiny, each part 1e-5 on the CPU; the 25-step image 0.016 mean difference on the 3090 at the default priority (Float32 products at `'medium'`); at `'accurate'` every ggml device's 4-step images are 2e-5 to 3e-4 from diffusers' CPU image, as PyTorch's own CUDA Float32 |
 
 Measured on one RTX 3090, decode tok/s:
@@ -932,7 +933,7 @@ Measured on one RTX 3090, decode tok/s:
 **Not supported yet**
 - Chat templates in Go's template language (Ollama models whose GGUF has no Jinja template).
 - Vision towers other than Qwen3.5/3.6/3.8's (`Skein\models\QwenVision`, AGENTS.md: Images in the prompt); video.
-- WordPiece/Unigram tokenizers.
+- Unigram (SentencePiece) tokenizers (bge-m3); WordPiece is supported (the embedding encoders).
 
 **Slow paths and limits**
 - ggml-cpu with K-quant models in exact numerics.

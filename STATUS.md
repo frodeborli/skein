@@ -56,7 +56,7 @@ the order of atomic additions: under the atomic sums qwen3-8b Q4_K_M's prompt 7 
 token 19 (gap 0.28, outside) in others (rounds 102 and 104). The default (atomic, `prefer: 'speed'`) is unchanged; the gate runs it once more
 and reports its first differences as informational, not counted in the contract.
 
-Not supported: Go-language chat templates, vision towers other than Qwen3.5's, video, WordPiece and Unigram tokenizers ([README-PHP.md, "Known gaps"](README-PHP.md#known-gaps)).
+Not supported: Go-language chat templates, vision towers other than Qwen3.5's, video, Unigram tokenizers and SentencePiece vocabularies with a normalisation map ([README-PHP.md, "Known gaps"](README-PHP.md#known-gaps)).
 
 ### Image input: Qwen3.5/3.6/3.8 (widen round 1, 2026-12-05)
 
