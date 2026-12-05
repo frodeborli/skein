@@ -543,6 +543,10 @@ t('project: two real models placed over the 3090 and the CPU, over the card\'s b
     file_put_contents("$cache/profile.json", json_encode(['version' => 1, 'mode' => 'quick', 'devices' => [
         "ggml:$gpu[0]" => $dev('ggml-cuda', 842.2, 25632.9, 35.6, 2.19, false), 'ggml:ggml-cpu:0' => $dev('ggml-cpu', 60.0, 480.2, 40.0, 0.0, true),
         'reference:cpu' => $dev('reference', 15.0, 3.0, 3.0, 0.0, true)]], JSON_PRETTY_PRINT));
+    // (widen round 3) $SKEIN_PROFILE, where set (a runner's SKEIN_PROFILE=none, a profile of its own), comes before a project's own cache: it
+    // made the arrangement use other numbers than these and the test's outcome depend on the runner's environment. Unset for this test.
+    $envProfile = getenv('SKEIN_PROFILE');
+    putenv('SKEIN_PROFILE');
     $p = new Project([$gpu[0] => ['budget' => '3200M'], 'ggml:ggml-cpu:0'], prefer: 'accuracy', cache: $cache);   // either fits, not both (2.8 GB and 1.8 GB of weights)
     $placed = ['backend' => 'auto', 'devices' => ["ggml:$gpu[0]", 'ggml:ggml-cpu:0']];
     putenv('SKEIN_ARRANGE_MEASURED=0');
@@ -553,12 +557,14 @@ t('project: two real models placed over the 3090 and the CPU, over the card\'s b
         $x = $p->explain();
         explain_consistent($p, $x, __LINE__ . '');
         echo preg_replace('/^/m', '     | ', rtrim($x)), "\n";
+        check(str_contains($x, 'at 2.19 GB/s, the device\'s link'), "the arrangement did not use the pinned profile (link 2.19 GB/s):\n$x");
         check(str_contains($x, 'weights moved off a device 0 times'), "models were moved on and off:\n$x");
         check(preg_match("/'chat' \\(interactive, [^\\n]*\\): all of it \\([^)]*\\) on $gpu[0]/", $x) === 1, "the chat is not all on the card:\n$x");
         check(preg_match("/'batch' \\(background, [^\\n]*the rest \\([^)]*\\) on ggml-cpu:0[^\\n]*On ggml-cpu:0: about [^\\n]*Swapping: about [^\\n]*Chose ggml-cpu:0/", $x) === 1, "the background job is not on the CPU, with the numbers:\n$x");
         check($p->memory()['refused'] === 0, 'refused');
     } finally {
         putenv('SKEIN_ARRANGE_MEASURED');
+        putenv($envProfile === false ? 'SKEIN_PROFILE' : "SKEIN_PROFILE=$envProfile");
         array_map('unlink', glob("$cache/*") ?: []);
         @rmdir($cache);
     }

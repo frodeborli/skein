@@ -185,8 +185,8 @@ echo $tok->decode($ids), "\n";
 ```
 
 One `<|image_pad|>` per image, where the chat template puts it; `prompt()` expands it to the image's tokens and computes their three-dimensional
-positions (M-RoPE). Not yet: video, slot pools (`slots:`) and `mtp` with images, a second image later in the same sequence (it is placed a gap
-of positions after the earlier tokens; transformers puts that gap after the image), other vision towers (Gemma 3, LLaVA, Pixtral).
+positions (M-RoPE). A later turn (another `generate()` without `reset()`, with or without images) continues the positions where transformers
+puts them for the whole conversation. Not yet: video, slot pools (`slots:`) and `mtp` with images, other vision towers (Gemma 3, LLaVA, Pixtral).
 
 ## Embeddings
 

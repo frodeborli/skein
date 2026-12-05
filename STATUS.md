@@ -84,8 +84,9 @@ Speed, warm (Ollama `qwen3.5:0.8b` files, icon prompt of 277 tokens): image 31 m
 410 tok/s. llama-mtmd-cli on the same files (one cold run per process): image encode 109 to 148 ms, prompt 143 to 192 ms, decode 370 tok/s;
 its tokens differ from transformers' from the first one (its own resize). Qwen3.8-27B Q4_K_M with Ollama's `qwen3.8:27b` projector, warm: a 512 × 512
 image 87 to 96 ms, prefill of 277 tokens 400 to 437 ms, decode 37.2 tok/s (llama-mtmd-cli: encode 205 ms, prefill 501 ms, 37.3 tok/s); 1280 × 640:
-image 287 to 310 ms, 821 tokens 1.08 to 1.15 s (llama.cpp 379 ms, 1.08 s). The first run of a process takes about 50 s (plans, first upload). Not yet: video, slot pools and `mtp` with images, a second image later in a
-sequence (placed after a gap of positions instead of transformers' gap after the image), other towers (Gemma 3, LLaVA, Pixtral, SigLIP).
+image 287 to 310 ms, 821 tokens 1.08 to 1.15 s (llama.cpp 379 ms, 1.08 s). The first run of a process takes about 50 s (plans, first upload). Not yet: video, slot pools and `mtp` with images, other towers (Gemma 3,
+LLaVA, Pixtral, SigLIP). (Widen round 3: a sequence continued by another prompt, with or without images, now has transformers' positions: the
+Generator keeps the earlier images' gaps as a rotary offset.)
 
 ### Chat templates, tool calls and reasoning (widen round 2, 2026-12-05)
 

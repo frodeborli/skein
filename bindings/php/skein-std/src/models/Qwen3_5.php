@@ -384,6 +384,17 @@ final class Qwen3_5 extends CausalLM
         return $this->build($maxLen, null, false, true, 0, false, 0, true);
     }
 
+    /**
+     * (widen round 3) decoder() (one sequence) whose rotary position is the cache position plus the input rope_offset (Int64 [1]). After a prompt
+     * with images the two differ: the positions after an image advance by its largest side, not by its tokens (MultimodalPrompt::shift()). The
+     * Generator runs this graph for the rest of such a sequence, decoder() otherwise.
+     */
+    public function decoderWithRopeOffset(int $maxLen, bool $embedInGraph = true, int $sampleK = 0): Graph
+    {
+        if ($this->recipe) throw new \LogicException('decoderWithRopeOffset(): the model runs a recipe (withRecipe()); images are not implemented there');
+        return $this->build($maxLen, null, $embedInGraph, true, $sampleK, false, 0, false, true);
+    }
+
     /** the cos and sin tables [T, rotary dim] of M-RoPE positions [3, T] (mropeDecoder()) */
     private function mropeTables(Expression $pos3, int|Expression $t): array
     {
@@ -423,7 +434,7 @@ final class Qwen3_5 extends CausalLM
 
     /** $train: forward(): T tokens from position 0, the recurrent states zero (constants), no key/value caches (attention() with the causal mask), the logits of every token */
     /** $slots > 0: the batch form of decoder() over slot pools of that many sequences (CausalLM::decoder()) */
-    private function build(int $maxLen, ?int $t, bool $embedInGraph, bool $head, int $sampleK = 0, bool $train = false, int $slots = 0, bool $mrope = false): Graph
+    private function build(int $maxLen, ?int $t, bool $embedInGraph, bool $head, int $sampleK = 0, bool $train = false, int $slots = 0, bool $mrope = false, bool $ropeOffset = false): Graph
     {
         $sym = $t === null;   // decoder(): T symbolic, the logits of the last token
         $position = $train ? null : ($slots ? new Input('positions', DType::Int64, ['batch']) : new Input('position', DType::Int64, [1]));
@@ -458,8 +469,9 @@ final class Qwen3_5 extends CausalLM
         } else {
             $positions = $train ? new Iota(1, 0, $t) : new Reshape($position, [1]) + ($sym ? new Arange(0, $t) : new Iota(1, 0, $t));     // [T]
         }
-        if ($mrope) $positions = $this->mropeTables(new Input('rope_positions', DType::Int64, [3, 'seq']), $t);
         $out = [];
+        if ($ropeOffset) $positions = $positions + new Reshape(new Input('rope_offset', DType::Int64, [1]), [1]);
+        if ($mrope) $positions = $this->mropeTables(new Input('rope_positions', DType::Int64, [3, 'seq']), $t);
         $pending = null;   // the MLP output of the last layer, added to the residual stream by the next norm (add_rms_norm: one kernel)
         foreach ($this->layerTypes() as $l => $type) {
             $layer = function (Expression $x, ?Expression $pending) use ($l, $type, &$state, $t, $positions, $position, $train, &$out): array {

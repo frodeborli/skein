@@ -84,6 +84,40 @@ t('vision: the Generator with a MultimodalPrompt: transformers\' last logits and
     }
 });
 
+/* (widen round 3) a sequence continued by a second MultimodalPrompt: its positions follow the first prompt's as transformers' get_rope_index puts
+ * them over the whole sequence (the second image's gap after that image). Before, the second prompt was moved by its own gap as a whole, so all of
+ * it sat that many positions too far from the first prompt's tokens. */
+t('vision: a sequence continued by a second prompt with an image has the positions of the two prompts as one (two turns with an image each, as one prompt; reference backend, every ggml device)', function () {
+    [$d, $ref, $g] = vl_tiny();
+    $backends = ['reference' => 'reference'];
+    foreach (Skein\backends()['ggml'] ?? [] as $dev) $backends[$dev] = 'ggml';
+    $a = [5, 9, 122, 120, 123, 17];
+    $b = [33, 122, 120, 123, 64, 11, 7];
+    $img = new Image($ref->get('image'));
+    foreach ($backends as $dev => $be) {
+        $p = $be === 'reference' ? P() : new Skein\Project("ggml:$dev", prefer: 'accuracy');
+        $vis = new QwenVision($d, dtype: DType::Float32, project: $p);
+        $gen = new Generator(Skein\models\load($d, DType::Float32, project: $p), 64, $be === 'reference' ? ['backend' => 'reference'] : ['device' => $dev]);
+        $logits = function (array $prompts) use ($gen) {
+            $gen->reset();
+            foreach ($prompts as $pr) foreach ($gen->generate($pr, 0) as $_) {}
+            $gen->step(13, true);
+            $l = flat($gen->logits());
+            $gen->step(21, true);   // (and a token after: the positions of the generated tokens too)
+            return [$l, flat($gen->logits())];
+        };
+        $one = $logits([$vis->prompt([...$a, ...$b], [$img, $img])]);
+        $two = $logits([$vis->prompt($a, [$img]), $vis->prompt($b, [$img])]);
+        $tol = $be === 'ggml' ? 2e-3 : 1e-5;
+        close($two[0], $one[0], $tol, "$dev: the logits after the second prompt");
+        close($two[1], $one[1], $tol, "$dev: the logits of the token after");
+        // and a text-only turn after an image turn: the text continues where the image prompt's positions left off
+        $one = $logits([$vis->prompt([...$a, 33, 64], [$img])]);
+        $two = $logits([$vis->prompt($a, [$img]), [33, 64]]);
+        close($two[0], $one[0], $tol, "$dev: a text prompt after an image prompt");
+    }
+});
+
 t('vision: a prompt that ends with an image is refused with the reason', function () {
     [$d, $ref, $g] = vl_tiny();
     $vis = new QwenVision($d, dtype: DType::Float32, project: P());

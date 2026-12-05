@@ -165,7 +165,10 @@ final class Generator
                 $set[$k] = null;
             }
         }
-        if ($set && ($args = self::addArgs($set))) $this->project->add($this->graph, ...$args);
+        if ($set && ($args = self::addArgs($set))) {
+            $this->project->add($this->graph, ...$args);
+            foreach ([$this->mgraph, $this->ograph] as $side) if ($side) $this->project->add($side, ...$args);   // (widen round 3: the graphs of image prompts too)
+        }
         $this->applied = $want;
         if ($this->slots > 0) $this->syncChunk();
     }
@@ -1037,6 +1040,7 @@ final class Generator
     public function reset(): void
     {
         $this->position = 0;
+        $this->ropeOffset = 0;
         if ($this->device && $this->io === null && $this->source->setting('project') !== null && $this->mtpK === 0 && $this->slots === 0) {
             // a model in a project: the states are zeroed by a run of the project, in its turn (a copy to the device would wait, blocking
             // every fiber, for the run in flight there)
@@ -1089,22 +1093,35 @@ final class Generator
         return $this->embedsBy[$n] ??= ($this->io ? $t->to($this->io) : $t);
     }
 
+    /** (widen round 3) a graph run beside the step graph (an image prompt's): placed as it is, with the settings sync() gave the step graph
+     * (numerics, the tuning's kernels; without them its numerics were the defaults', and a near-tie could give another token) */
+    private function side(Graph $g): Graph
+    {
+        $g = $this->model->addTo($g, $this->where);
+        if ($this->applied && ($args = self::addArgs($this->applied))) $this->project->add($g, ...$args);
+        return $g;
+    }
+
     /** (widen round 1) the graph of prompts with images (Qwen3_5::mropeDecoder()), made at the first MultimodalPrompt */
     private ?Graph $mgraph = null;
+    /** (widen round 3) the sequence's rotary position minus its cache position (the gaps of its images: MultimodalPrompt::shift()), and the
+     * decoder that takes it (Qwen3_5::decoderWithRopeOffset()), run while it is not 0 */
+    private int $ropeOffset = 0;
+    private ?Graph $ograph = null;
 
     /**
      * The head of a MultimodalPrompt (its tokens up to the end of its last image) through mropeDecoder(), a chunk at a time: the tokens' embedding rows
-     * with the images' embeddings in place of their placeholders, and the M-RoPE positions plus shift() (MultimodalPrompt: the tokens after the head are
-     * then at their index, the ordinary decoder()'s position).
+     * with the images' embeddings in place of their placeholders, and the M-RoPE positions from the sequence's position plus its offset; then the
+     * offset is lowered by shift(), and the tokens after the head run through decoderWithRopeOffset() where transformers puts them (MultimodalPrompt).
      */
     private function feedMultimodal(MultimodalPrompt $p): void
     {
         if (!$this->model instanceof Qwen3_5) throw new \LogicException('A prompt with images needs a model with M-RoPE (Qwen3_5), not ' . get_class($this->model));
         if ($this->slots > 0 || $this->mtpK > 0) throw new \LogicException('Prompts with images are not implemented for slot pools (the model\'s setting slots) or speculative decoding (the option mtp) yet: make the Generator of a model loaded without them');
         $this->sync();
-        $this->mgraph ??= $this->model->addTo($this->model->mropeDecoder($this->cacheLen), $this->where);
+        $this->mgraph ??= $this->side($this->model->mropeDecoder($this->cacheLen));
         $n = $p->headLength();
-        $s = $p->shift() + $this->position;
+        $s = $this->position + $this->ropeOffset;
         $h = $this->model->hiddenSize();
         $ref = \Skein\internal\reference();
         $f32 = fn(Tensor $t) => $t->dtype === DType::Float32 ? $t : $ref->compute(new Graph(['e' => new Cast($t, DType::Float32)]))[0];
@@ -1123,6 +1140,9 @@ final class Generator
             foreach ($p->positions as $c) $pos .= pack('q*', ...array_map(fn($v) => $v + $s, array_slice($c, $i, $len)));
             $this->run([], false, [$embeds, Buffer::fromString($pos)->view(DType::Int64, [3, $len])]);
         }
+        // the tokens after the head, and every later one, at their cache position plus the offset: where transformers' get_rope_index puts
+        // them over the whole sequence
+        $this->ropeOffset -= $p->shift();
     }
 
     /** $tokens through decoder() at the next position: the states advance by count($tokens); the outputs of the last token (see step()). $mm: the embeddings and M-RoPE positions of a MultimodalPrompt's chunk instead (mropeDecoder()) */
@@ -1170,8 +1190,15 @@ final class Generator
         } else {
             $into['next'] = $this->nextT;
         }
-        $this->project->computeInto($mm ? $this->mgraph : $this->graph, $into, $inputs);
-        if ($this->settle > 0 && !$mm) {
+        $graph = $this->graph;
+        if ($mm) $graph = $this->mgraph;
+        elseif ($this->ropeOffset !== 0) {
+            $this->ograph ??= $this->side($this->model->decoderWithRopeOffset($this->cacheLen, $this->embedInGraph, $this->sampleK));
+            $inputs['rope_offset'] = Buffer::fromString(pack('q', $this->ropeOffset))->view(DType::Int64, [1]);
+            $graph = $this->ograph;
+        }
+        $this->project->computeInto($graph, $into, $inputs);
+        if ($this->settle > 0 && $graph === $this->graph) {
             // the plan the placement runs for states already in device memory can put a stage boundary a layer away from the plan made for the
             // fresh states (the memory and the moves it counts differ): the states follow it, else one would cross between devices at every step
             $this->settle--;
