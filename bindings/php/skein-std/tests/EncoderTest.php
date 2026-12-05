@@ -24,3 +24,15 @@ t('encoder: all-MiniLM (bert, mean pooling) embeds as llama.cpp does (cosine 0.9
         check($dot > 0.99999, sprintf('cosine %.7f for %s', $dot, json_encode($i['text'])));
     }
 });
+
+t('encoder: Qwen3-Embedding 0.6B (a qwen3 decoder with last-token pooling) embeds as llama.cpp does (cosine 0.999 and above)', function () {
+    $f = (getenv('SKEIN_EMBED_MODELS') ?: '') . '/qwen3-embedding-0.6b.gguf';
+    if (!is_file($f)) { echo "     (skipped: set SKEIN_EMBED_MODELS to a directory with qwen3-embedding-0.6b.gguf, Ollama's qwen3-embedding:0.6b)\n"; return; }
+    $e = Skein\models\decoder_embedder($f, ['backend' => 'ggml', 'device' => getenv('SKEIN_DEVICE') ?: 'ggml-cpu:0']);
+    foreach (json_decode(file_get_contents(__DIR__ . '/data/embeddings-qwen3.json'), true)['items'] as $i) {
+        $v = $e->embed($i['text']);
+        $dot = 0;
+        foreach ($v as $k => $a) $dot += $a * $i['embedding'][$k];
+        check($dot > 0.999, sprintf('cosine %.7f for %s', $dot, json_encode($i['text'])));
+    }
+});

@@ -128,3 +128,9 @@ function encoder(string $gguf, array $options = ['backend' => 'ggml', 'device' =
 {
     return new Encoder(new \Skein\gguf\Weights($gguf), $options);
 }
+
+/** An embedding model that is a decoder (a GGUF qwen3 with a pooling type: Qwen3-Embedding): embed() gives the pooled, L2-normalised embedding of a text */
+function decoder_embedder(string $gguf, array $options = ['backend' => 'ggml', 'device' => 'ggml-cuda:0']): DecoderEmbedder
+{
+    return new DecoderEmbedder(load($gguf), $options);
+}
