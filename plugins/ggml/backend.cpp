@@ -4002,7 +4002,7 @@ GT *param_gt(const sk_program *p, int32_t slot)
  * two, 64 to 4096): H[i][j] = (-1)^popcount(i & j) / sqrt(n), as Float32 rounds it. A product with it is the fast Walsh-Hadamard transform, which
  * ggml runs without reading the matrix (GGML_HINT_SRC0_IS_HADAMARD: ggml-cuda, ggml-cpu, ggml-vulkan): n log n additions in place of n^2 products
  * (the rotated activations of Prism ML's Hadamard-folded models, bonsai-2) */
-bool hadamard_param(const sk_program *p, int32_t slot)
+[[maybe_unused]] bool hadamard_param(const sk_program *p, int32_t slot)
 {
 	const sk_step &s = p->steps[slot];
 	if (s.kind != SK_STEP_PARAM || s.dtype != SK_FLOAT32 || s.ndim != 2 || s.dims[0] != s.dims[1]) return false;

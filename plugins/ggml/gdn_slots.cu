@@ -14,6 +14,13 @@ static __device__ __forceinline__ void gdn_st(float *p, float x) { *p = x; }
 static __device__ __forceinline__ void gdn_st(half *p, float x) { *p = __float2half_rn(x); }
 
 /* (round 93) ST: the pool's dtype; a Float16 state is read into Float32, advanced in Float32 and stored rounded to Float16 once a run */
+/* (ggml 0.19) ggml's kernel gives a warp four columns, each reduced over a quarter of the warp's lanes (gdn_cols_per_warp): CPW, the columns a warp,
+ * as the ggml built against has it (1 before) */
+#ifdef SKEIN_GGML_GDN_COLS
+constexpr int skein_gdn_cpw = SKEIN_GGML_GDN_COLS;
+#else
+constexpr int skein_gdn_cpw = 1;
+#endif
 template <int S_v, typename ST>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
 skein_gdn_slots_kernel(const float *q, const float *k, const float *v, const float *g, const float *beta, ST *pool, const int32_t *slots,
@@ -21,16 +28,17 @@ skein_gdn_slots_kernel(const float *q, const float *k, const float *v, const flo
 {
 	const uint32_t h_idx = blockIdx.x;
 	const uint32_t sequence = blockIdx.y;
-	const int lane = threadIdx.x;
-	const int col = blockIdx.z * blockDim.y + threadIdx.y;
 	constexpr int warp_size = ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v;
 	static_assert(S_v % warp_size == 0, "S_v must be a multiple of warp_size");
-	constexpr int rows_per_lane = (S_v + warp_size - 1) / warp_size;
+	constexpr int lanes = warp_size / skein_gdn_cpw;   /* (the lanes of one column) */
+	constexpr int rows_per_lane = S_v / lanes;
+	const int lane = threadIdx.x % lanes;
+	const int col = (blockIdx.z * blockDim.y + threadIdx.y) * skein_gdn_cpw + threadIdx.x / lanes;
 	ST *state = pool + (int64_t)slots[sequence] * H * S_v * S_v + (int64_t)h_idx * S_v * S_v + (int64_t)col * S_v;
 	float *attn = dst + (sequence * n_tokens * H + h_idx) * S_v;
 	float s_shard[rows_per_lane];
 #pragma unroll
-	for (int r = 0; r < rows_per_lane; r++) s_shard[r] = gdn_ld(&state[r * warp_size + lane]);
+	for (int r = 0; r < rows_per_lane; r++) s_shard[r] = gdn_ld(&state[r * lanes + lane]);
 	for (int t = 0; t < n_tokens; t++) {
 		const int64_t qo = ((int64_t)sequence * n_tokens * H + (int64_t)t * H + h_idx) * S_v;   /* (v: [S_v, H, T, B], contiguous) */
 		/* (round 92) q, k: [S_v, Hk, T, B], value head h reads key head h / (H / Hk) (the heads were repeated into [S_v, H, T, B] before, two copies a layer) */
@@ -41,7 +49,7 @@ skein_gdn_slots_kernel(const float *q, const float *k, const float *v, const flo
 		float k_reg[rows_per_lane], q_reg[rows_per_lane];
 #pragma unroll
 		for (int r = 0; r < rows_per_lane; r++) {
-			const int i = r * warp_size + lane;
+			const int i = r * lanes + lane;
 			k_reg[r] = k_t[i];
 			q_reg[r] = q_t[i];
 		}
@@ -49,7 +57,7 @@ skein_gdn_slots_kernel(const float *q, const float *k, const float *v, const flo
 		float kv_shard = 0.0f;
 #pragma unroll
 		for (int r = 0; r < rows_per_lane; r++) kv_shard += s_shard[r] * k_reg[r];
-		const float kv_col = warp_reduce_sum<warp_size>(kv_shard);
+		const float kv_col = warp_reduce_sum<lanes>(kv_shard);
 		const float delta_col = (v_t[col] - g_val * kv_col) * beta_val;
 		float attn_partial = 0.0f;
 #pragma unroll
@@ -57,12 +65,12 @@ skein_gdn_slots_kernel(const float *q, const float *k, const float *v, const flo
 			s_shard[r] = g_val * s_shard[r] + k_reg[r] * delta_col;
 			attn_partial += s_shard[r] * q_reg[r];
 		}
-		const float attn_col = warp_reduce_sum<warp_size>(attn_partial);
+		const float attn_col = warp_reduce_sum<lanes>(attn_partial);
 		if (lane == 0) attn[col] = attn_col * scale;
 		attn += S_v * H;
 	}
 #pragma unroll
-	for (int r = 0; r < rows_per_lane; r++) gdn_st(&state[r * warp_size + lane], s_shard[r]);
+	for (int r = 0; r < rows_per_lane; r++) gdn_st(&state[r * lanes + lane], s_shard[r]);
 }
 
 extern "C" {
@@ -76,7 +84,7 @@ int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const flo
 	ggml_cuda_set_device(ctx->device);
 	cudaStream_t st = ctx->stream();
 	const int warp_size = ggml_cuda_info().devices[ctx->device].warp_size, num_warps = 4;
-	dim3 grid((unsigned)H, (unsigned)B, (unsigned)((S_v + num_warps - 1) / num_warps)), block((unsigned)(warp_size <= S_v ? warp_size : S_v), num_warps, 1);
+	dim3 grid((unsigned)H, (unsigned)B, (unsigned)((S_v + skein_gdn_cpw * num_warps - 1) / (skein_gdn_cpw * num_warps))), block((unsigned)(warp_size <= S_v ? warp_size : S_v), num_warps, 1);
 	const float scale = 1.0f / sqrtf((float)S_v);
 #define GDN_CASE(SV) case SV: if (f16) skein_gdn_slots_kernel<SV, half><<<grid, block, 0, st>>>(q, k, v, g, beta, (half *)pool, slots, dst, H, T, scale, Hk); \
 	                       else skein_gdn_slots_kernel<SV, float><<<grid, block, 0, st>>>(q, k, v, g, beta, (float *)pool, slots, dst, H, T, scale, Hk); break;
@@ -266,6 +274,41 @@ static __global__ void skein_add_rms_norm_reg(const float *a, const float *b, co
 	}
 }
 
+// (ggml 0.19) ggml-cuda's rms_norm of a row of a multiple of 4 values (its pointers 16-byte aligned) reads float4s: each thread sums the squares of
+// vpt of them, each float4's four squares first (rms_norm_f32's do_vec form, its block sizes by the row's float4s). The same here
+template <int block_size, int vpt>
+static __global__ void skein_add_rms_norm_vec(const float *a, const float *b, const float *w, float *sum, float *dst, const int ncols, const float eps)
+{
+	const int64_t row = blockIdx.x;
+	const int tid = threadIdx.x, ncols4 = ncols / 4;
+	const float4 *a4 = (const float4 *)(a + row * ncols), *b4 = (const float4 *)(b + row * ncols), *w4 = (const float4 *)w;
+	float4 *s4 = (float4 *)(sum + row * ncols), *d4 = (float4 *)(dst + row * ncols);
+	float4 xs[vpt];
+	float tmp = 0.0f;
+#pragma unroll
+	for (int q = 0; q < vpt; q++) {
+		const int i = tid + q * block_size;
+		if (i < ncols4) {
+			const float4 x = a4[i], y = b4[i];
+			xs[q] = make_float4(x.x + y.x, x.y + y.y, x.z + y.z, x.w + y.w);
+			s4[i] = xs[q];
+			tmp += xs[q].x*xs[q].x + xs[q].y*xs[q].y + xs[q].z*xs[q].z + xs[q].w*xs[q].w;
+		}
+	}
+	extern __shared__ float s_sum[];
+	tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+	const float scale = rsqrtf(tmp / ncols + eps);
+#pragma unroll
+	for (int q = 0; q < vpt; q++) {
+		const int i = tid + q * block_size;
+		if (i < ncols4) {
+			float4 r = make_float4(scale*xs[q].x, scale*xs[q].y, scale*xs[q].z, scale*xs[q].w);
+			if (w) { const float4 m = w4[i]; r.x *= m.x; r.y *= m.y; r.z *= m.z; r.w *= m.w; }
+			d4[i] = r;
+		}
+	}
+}
+
 /* (round 96) dst[r][i] = x[r][idx[r][i]]: topk()'s values (ggml's get_rows over rows of one value: a block of 256 threads per value, 0.9 ms for a
  * row of 248320) */
 static __global__ void skein_gather_rows_kernel(const float *x, const int32_t *idx, float *dst, const int64_t len, const int64_t k, const int64_t n)
@@ -308,6 +351,19 @@ extern "C" int skein_add_rms_norm(ggml_backend_t be, const float *a, const float
 	ggml_cuda_set_device(ctx->device);
 	const size_t sh = 32 * sizeof(float);
 	cudaStream_t st = ctx->stream();
+#ifdef SKEIN_GGML_RMS_NORM_VEC
+	const auto al = [](const void *p) { return p == nullptr || (uintptr_t)p % 16 == 0; };
+	if (ncols % 4 == 0 && ncols <= 4 * 4096 && al(a) && al(b) && al(w) && al(sum) && al(dst)) {   /* (ggml's choice: rms_norm_f32_dispatch) */
+		const int64_t n4 = ncols / 4;
+		if (n4 <= 32) skein_add_rms_norm_vec<32, 1><<<(unsigned)rows, 32, 0, st>>>(a, b, w, sum, dst, (int)ncols, eps);
+		else if (n4 <= 128) skein_add_rms_norm_vec<128, 1><<<(unsigned)rows, 128, sh, st>>>(a, b, w, sum, dst, (int)ncols, eps);
+		else if (n4 <= 256) skein_add_rms_norm_vec<256, 1><<<(unsigned)rows, 256, sh, st>>>(a, b, w, sum, dst, (int)ncols, eps);
+		else if (n4 <= 512) skein_add_rms_norm_vec<512, 1><<<(unsigned)rows, 512, sh, st>>>(a, b, w, sum, dst, (int)ncols, eps);
+		else if (n4 <= 1024) skein_add_rms_norm_vec<1024, 1><<<(unsigned)rows, 1024, sh, st>>>(a, b, w, sum, dst, (int)ncols, eps);
+		else skein_add_rms_norm_vec<1024, 4><<<(unsigned)rows, 1024, sh, st>>>(a, b, w, sum, dst, (int)ncols, eps);
+		return cudaGetLastError() == cudaSuccess ? 0 : 1;
+	}
+#endif
 	if (ncols < 1024) skein_add_rms_norm_reg<256, 4><<<(unsigned)rows, 256, sh, st>>>(a, b, w, sum, dst, (int)ncols, eps);   /* (ncols < 1024: at most 4 a thread) */
 	else if (ncols <= 8 * 1024) skein_add_rms_norm_reg<1024, 8><<<(unsigned)rows, 1024, sh, st>>>(a, b, w, sum, dst, (int)ncols, eps);
 	else skein_add_rms_norm_kernel<1024><<<(unsigned)rows, 1024, sh, st>>>(a, b, w, sum, dst, (int)ncols, eps);
