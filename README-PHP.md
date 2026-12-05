@@ -912,6 +912,7 @@ templates (Jinja) are not supported, so the caller formats turns.
 | Llama 3.2, Mistral 7B, Qwen3 | GGUF | llama.cpp (greedy tokens identical) |
 | Llama-family safetensors (SmolLM2, Llama, Mistral, Qwen2/3) | safetensors | SmolLM2 against transformers |
 | Gemma 3 (sliding window) | GGUF | llama.cpp, up to 1,850 tokens of context |
+| Gemma 2 (soft-capped attention and logits, alternating windows; gemma2:2b and 9b Q4_0) | GGUF | llama.cpp (greedy tokens: 9b identical or within ties; 2b under llama.cpp's CPU arbiter) |
 | Phi-3.5 (fused qkv, LongRoPE) | GGUF | llama.cpp |
 | Qwen3-MoE (e.g. 30B-A3B) | GGUF | llama.cpp CUDA/Vulkan |
 | Qwen3.5/3.6 hybrid (gated delta rule), incl. 27B AWQ int4 and MTP speculative decoding | safetensors | transformers, vLLM (identical greedy tokens) |

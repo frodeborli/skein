@@ -44,7 +44,7 @@ function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'au
         $weights = new \Skein\gguf\Weights($dir);
         if (in_array($weights->arch, ['bert', 'nomic-bert'], true)) throw new \RuntimeException("$dir is an embedding encoder ({$weights->arch}): Skein\\models\\encoder() loads those");
         $m = match ($weights->family) {
-            'gemma3' => new Gemma3($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
+            'gemma2', 'gemma3' => new Gemma3($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
             'qwen3moe' => new Qwen3Moe($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
             'qwen35', 'qwen35moe' => new Qwen3_5($weights, $weights->config(), $compute, 'model.', ...['cacheDtype' => DType::Float16] + $rt),
             default => isset($weights->file->metadata["{$weights->arch}.expert_count"]) ? new Qwen3Moe($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt)   // (Mixtral: the llama architecture with experts)

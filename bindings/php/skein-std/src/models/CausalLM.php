@@ -320,7 +320,7 @@ abstract class CausalLM
         // (round 100) a quantised layout that libskein converted to blocks (AutoAWQ, GPTQ: Q4_0, Q4_1, Q8_0; a block leaf has no Buffers dtype): the integer
         // products of its blocks as a GGUF file's (without, the weight was made dense when the plan was: 2 bytes a weight, not 0.6)
         $blocks = $this->weights->layout($n) !== null && $this->weights->quantized($n)->dtype === null;
-        if (!$blocks && !in_array($this->weights->quantFormat($n), ['q8_0', 'q4_k', 'q5_k', 'q6_k', 'q2_0', 'q1_0'], true)) return $x;
+        if (!$blocks && !in_array($this->weights->quantFormat($n), ['q4_0', 'q5_0', 'q8_0', 'q4_k', 'q5_k', 'q6_k', 'q2_0', 'q1_0'], true)) return $x;
         return $this->q8($x);
     }
 
