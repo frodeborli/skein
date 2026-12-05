@@ -957,8 +957,8 @@ Float32): the product itself is not what separates a Float16 product here from P
   the logits more than the per-token ones did: Granite-MoE 3B's prompt 5, last position: top logit 23.82 grouped, 24.11 per token, llama.cpp CUDA 24.22
   (largest difference between the two paths over the logits 1.62 of 23.8); its greedy contract went from 561 to 321 equal positions and prompt 5 token 25
   is no longer within the CPU arbiter's tie (Skein's token is neither of the CPU's two best); the 1B 576 -> 535 and the 35B stay within the contract.
-  Not explained (llama.cpp's own path for more than 8 tokens is the same ggml code). SKEIN_GGML_NO_EXPERT_GROUP=1 (read when the plan is made) gives
-  the per-token products back, for a comparison.
+  Not explained (llama.cpp's own path for more than 8 tokens is the same ggml code). The grouped products are OFF by default (coordinator, round 3 review): SKEIN_GGML_EXPERT_GROUP=1 (read when the plan is
+  made) turns them on; round 4 finds the cause of the numerics and flips the default.
   ggml-cpu: the same products (Q4_0/Q5_0/Q8_0 experts) for the CPU too: Mixtral 8x7B Q4_0 on ggml-cpu fits (the per-token gather made 90 GB of rows).
 - `attention` and `attention_kv` have a `softcap` attribute (0: none): scores = cap * tanh(scores / cap) before the mask (Gemma 2: 50). ggml's
   flash attention takes it as `logit_softcap`; ggml-cuda has it for head dimensions 128, 256 and 512 only (the other instances are not compiled:
