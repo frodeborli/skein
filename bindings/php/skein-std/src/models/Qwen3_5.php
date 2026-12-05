@@ -447,10 +447,10 @@ final class Qwen3_5 extends CausalLM
             if ($slots) {
                 $this->rows = $token->shape[0];
                 $t = $token->shape[1];
-                $x = $this->widen(new Take($this->weights->converted($this->embeddingName(), $this->weightDtype), $token, 0));    // [B, T, hidden]
+                $x = $this->embedding($token);    // [B, T, hidden]
             } else {
                 if ($sym) $t = $token->shape[0];
-                $x = new Reshape($this->widen(new Take($this->weights->converted($this->embeddingName(), $this->weightDtype), $token, 0)), [1, $t, $this->hiddenSize()]);
+                $x = new Reshape($this->embedding($token), [1, $t, $this->hiddenSize()]);
             }
         } else {
             $x = new Input('embeds', $this->dtype, [$slots ? 'batch' : 1, $t ?? 'seq', $this->hiddenSize()]);

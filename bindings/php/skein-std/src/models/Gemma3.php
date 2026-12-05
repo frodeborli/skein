@@ -57,11 +57,11 @@ class Gemma3 extends CausalLM
         if ($embedInGraph && $slots) {
             $token = new Input('tokens', DType::Int64, ['batch', 'seq']);
             [$b, $t] = [$token->shape[0], $token->shape[1]];
-            $x = $this->widen(new Take($this->weights->converted($this->embeddingName(), $this->weightDtype), $token, 0));   // [B, T, hidden]
+            $x = $this->embedding($token);   // [B, T, hidden]
         } elseif ($embedInGraph) {
             $token = new Input('tokens', DType::Int64, ['seq']);
             $t = $token->shape[0];
-            $x = new Reshape($this->widen(new Take($this->weights->converted($this->embeddingName(), $this->weightDtype), $token, 0)), [1, $t, $hid]);
+            $x = new Reshape($this->embedding($token), [1, $t, $hid]);
         } else {
             $x = new Input('embeds', $this->dtype, [$slots ? 'batch' : 1, 'seq', $hid]);
             if ($slots) $b = $x->shape[0];

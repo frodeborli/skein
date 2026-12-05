@@ -17,7 +17,8 @@ final class Weights extends \Skein\safetensors\Weights
 
     private const DENSE = ['F32' => DType::Float32, 'F16' => DType::Float16, 'BF16' => DType::BFloat16, 'F64' => DType::Float64,
         'I8' => DType::Int8, 'I16' => DType::Int16, 'I32' => DType::Int32, 'I64' => DType::Int64];
-    private const QUANT = ['Q4_0' => 'q4_0', 'Q4_1' => 'q4_1', 'Q5_0' => 'q5_0', 'Q8_0' => 'q8_0', 'Q4_K' => 'q4_k', 'Q5_K' => 'q5_k', 'Q6_K' => 'q6_k'];
+    private const QUANT = ['Q4_0' => 'q4_0', 'Q4_1' => 'q4_1', 'Q5_0' => 'q5_0', 'Q8_0' => 'q8_0', 'Q4_K' => 'q4_k', 'Q5_K' => 'q5_k', 'Q6_K' => 'q6_k',
+        'Q2_0' => 'q2_0', 'Q1_0' => 'q1_0', 'IQ4_NL' => 'iq4_nl', 'MXFP4' => 'mxfp4', 'NVFP4' => 'nvfp4'];
     /** GGUF tensor names (after blk.N.) => Hugging Face names (after model.layers.N.), for the Llama and Qwen2/Qwen3 architectures */
     private const LAYER = [
         'attn_norm' => 'input_layernorm', 'ffn_norm' => 'post_attention_layernorm',
@@ -46,11 +47,82 @@ final class Weights extends \Skein\safetensors\Weights
             if (isset(self::QUANT[$t['typeName']])) {
                 $e['quant'] = self::QUANT[$t['typeName']];
             } elseif ($e['dtype'] === null) {
-                throw new \RuntimeException("$path: '$name' is {$t['typeName']}, a format this package does not read (ledger: Q4_0, Q4_1, Q5_0, Q8_0, Q4_K, F32, F16, BF16)");
+                throw new \RuntimeException("$path: '$name' is {$t['typeName']}, a format this package does not read (ledger: " . implode(', ', array_keys(self::QUANT + self::DENSE)) . ")");
             }
             $entries[$hf] = $e;
         }
         parent::__construct($path, $entries);
+        $this->hadamard();
+    }
+
+    /** @var array{0: array<string, array>, 1: array<string, array>} rotation(): the folded weights' input transforms, and the tables' inverse ones (prism.hadamard) */
+    private array $rotations = [[], []];
+
+    public function rotation(string $name, bool $inverse = false): ?array
+    {
+        return $this->rotations[(int)$inverse][$name] ?? null;
+    }
+
+    /**
+     * Prism ML's Hadamard-folded weights (prism.hadamard.*, version 1 and 2, as llama.cpp reads them): a weight W_f = W D H stored for W, so W x = W_f (H (D x));
+     * the token embedding stores rows H D e (its lookups need D (H z)); version 2 (tied_output) reads the head from the token embedding, its input rotated too.
+     * gdn_v_grouped: the out projection of the gated delta rule was folded with its input's value heads grouped by key head ('perm' of rotation()).
+     * Refused where the file asks for what this reader does not do (another transform or axis, another inverse table than the token embedding).
+     */
+    private function hadamard(): void
+    {
+        $m = $this->file->metadata;
+        if (!isset($m['prism.hadamard.version'])) return;
+        $p = $this->path;
+        $v = (int)$m['prism.hadamard.version'];
+        $tied = (bool)($m['prism.hadamard.tied_output'] ?? false);
+        $block = (int)($m['prism.hadamard.block_size'] ?? 0);
+        if (($v !== 1 && $v !== 2) || ($v === 2) !== $tied) throw new \RuntimeException("$p: prism.hadamard version $v with tied_output " . json_encode($tied) . " (1 without, 2 with)");
+        if (($m['prism.hadamard.transform'] ?? '') !== 'normalized-sylvester-walsh-hadamard' || ($m['prism.hadamard.axis'] ?? '') !== 'input-last-dimension')
+            throw new \RuntimeException("$p: prism.hadamard transform '" . ($m['prism.hadamard.transform'] ?? '') . "' along '" . ($m['prism.hadamard.axis'] ?? '') . "' (normalized-sylvester-walsh-hadamard along input-last-dimension is read)");
+        if ($block < 1 || ($block & ($block - 1))) throw new \RuntimeException("$p: prism.hadamard.block_size $block is not a power of two");
+        $mode = $m['prism.hadamard.sign_mode'] ?? '';
+        $signs = [];
+        if ($mode === 'explicit') {
+            $vals = $m['prism.hadamard.sign_values'] ?? [];
+            $off = 0;
+            foreach ($m['prism.hadamard.sign_widths'] ?? [] as $w) {
+                if ($w <= 0 || $w % $block || $off + $w > count($vals)) throw new \RuntimeException("$p: a prism.hadamard sign width of $w");
+                $signs[$w] = array_slice($vals, $off, $w);
+                $off += $w;
+            }
+            if (!$signs || $off !== count($vals)) throw new \RuntimeException("$p: prism.hadamard.sign_values do not match the widths");
+        } elseif ($mode !== 'identity') {
+            throw new \RuntimeException("$p: prism.hadamard.sign_mode '$mode'");
+        }
+        $one = function (string $g) use ($block, $signs, $p, $mode): array {
+            $hf = self::hfName($g, $this->arch) ?? throw new \RuntimeException("$p: prism.hadamard names '$g', a tensor not mapped here");
+            $k = $this->shape($hf);
+            $k = $k[count($k) - 1];
+            if ($k % $block) throw new \RuntimeException("$p: the prism.hadamard block of $block does not divide the $k inputs of '$g'");
+            if ($mode === 'explicit' && !isset($signs[$k])) throw new \RuntimeException("$p: prism.hadamard has no signs for the $k inputs of '$g'");
+            return [$hf, ['block' => $block, 'signs' => $signs[$k] ?? null]];
+        };
+        $grouped = !empty($m['prism.hadamard.gdn_v_grouped']);
+        foreach ($m['prism.hadamard.weight_names'] ?? [] as $g) {
+            if (!$this->has(self::hfName($g, $this->arch) ?? '')) throw new \RuntimeException("$p: prism.hadamard names '$g', not in the file");
+            [$hf, $r] = $one($g);
+            if ($grouped && str_contains($g, '.ssm_out.')) {   // (gdn_v_grouped) the fold read the out projection's input with its value heads grouped by key head, [nk, rep, hd]; the graph has them tiled, [rep, nk, hd]
+                $k = $this->shape($hf)[1];
+                $nv = (int)($m["{$this->arch}.ssm.time_step_rank"] ?? 0);
+                $nk = (int)($m["{$this->arch}.ssm.group_count"] ?? 0);
+                if ($nk <= 0 || $nv <= 0 || $nv % $nk || $k % $nv) throw new \RuntimeException("$p: prism.hadamard.gdn_v_grouped with $nv value heads, $nk key heads and $k inputs of '$g'");
+                $r['perm'] = [intdiv($nv, $nk), $nk, intdiv($k, $nv)];   // [rep, nk, hd]
+            }
+            $this->rotations[0][$hf] = $r;
+        }
+        foreach ($m['prism.hadamard.inverse_weight_names'] ?? [] as $g) {
+            if ($g !== 'token_embd.weight') throw new \RuntimeException("$p: prism.hadamard inverse table '$g' (only the token embedding is read)");
+            [$hf, $r] = $one($g);
+            $this->rotations[1][$hf] = $r;
+            if ($tied) $this->rotations[0][$hf] = $r;   // (the head: the token embedding, its input rotated)
+        }
+        if ($tied && ($this->has('lm_head.weight') || !$this->rotations[1])) throw new \RuntimeException("$p: prism.hadamard.tied_output with an output weight or without a rotated token embedding");
     }
 
     /** the embedding encoders (Skein\models\Encoder) read their tensors under the GGUF names */

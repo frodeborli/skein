@@ -61,6 +61,18 @@ class Weights
         return ($this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name'"))['layout'] ?? null;
     }
 
+    /**
+     * A transform folded into a weight that its input must undergo (GGUF files with prism.hadamard: bonsai-2): null, or ['block' => B,
+     * 'signs' => ?list<int>]: the product reads H_B(D x), the input's signs flipped by D (+1/-1 per feature), then rotated per block of B
+     * features by the normalised Sylvester-Walsh-Hadamard matrix H_B (H_B H_B = I). With $inverse: the transform a row looked up in the table
+     * $name needs, D (H_B z). 'perm' => [a, b, c] (prism.hadamard.gdn_v_grouped) first reorders the input's features from [a, b, c] to [b, a, c]
+     * (row-major). Other files: none.
+     */
+    public function rotation(string $name, bool $inverse = false): ?array
+    {
+        return null;
+    }
+
     public function has(string $name): bool
     {
         return isset($this->entries[$name]);

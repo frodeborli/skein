@@ -99,3 +99,33 @@ t("gguf: Qwen3.6-35B-A3B (architecture qwen35moe: Qwen3.5's layers, routed exper
     }
     check($same >= $n - 2, "$same of $n greedy tokens are llama.cpp's");
 });
+
+t("ternary round 1: bonsai-2 2B (Prism ML, Ollama's bonsai-2:2b: Q2_0 ternary weights folded with Hadamard rotations, prism.hadamard version 2 with the head tied to the rotated token embedding): teacher-forced along llama.cpp's greedy tokens (CPU, SKEIN_LLAMA_GREEDY of a llama.cpp with Q2_0, ggml 0.19 or later) the logits follow its", function () {
+    $f = (getenv('SKEIN_GGUF_MODELS') ?: '') . '/Ternary-Bonsai-2-2B-Q2_0.gguf';
+    if (!is_file($f) || !getenv('SKEIN_LLAMA_GREEDY')) { echo "     (skipped: set SKEIN_GGUF_MODELS to a directory with Ternary-Bonsai-2-2B-Q2_0.gguf (ollama bonsai-2:2b), and SKEIN_LLAMA_GREEDY)\n"; return; }
+    $n = 16;
+    $o = json_decode((string)shell_exec('CUDA_VISIBLE_DEVICES= ' . escapeshellarg(getenv('SKEIN_LLAMA_GREEDY')) . " " . escapeshellarg($f) . " $n " . escapeshellarg("The history of the Hanseatic League begins in the twelfth century, when merchants from Lübeck") . ' 2>/dev/null'), true);
+    if (!$o) { echo "     (skipped: SKEIN_LLAMA_GREEDY does not read the file: a llama.cpp without Q2_0 or prism.hadamard)\n"; return; }
+    $np = count($o['prompt']);
+    $opts = ['backend' => 'reference'];
+    foreach (Skein\backends()['ggml'] ?? [] as $d) { $opts = ['backend' => 'ggml', 'device' => $d]; break; }
+    $model = Skein\models\load($f, Buffers\DType::Float32, project: new Skein\Project());   // (prefer 'speed': llama.cpp's numerics, the weights as blocks)
+    check($model->weights->rotation('model.layers.0.mlp.down_proj.weight') !== null && $model->weights->rotation('model.embed_tokens.weight', true) !== null, 'the folded weights and the rotated embedding are read');
+    $run = function (Skein\models\CausalLM $model) use ($o, $np, $n, $opts) {
+        $gen = new Skein\models\Generator($model, $np + $n + 8, $opts);
+        $gen->feed(array_slice($o['prompt'], 0, -1));
+        $seq = array_merge($o['prompt'], array_column($o['ids'], 0));
+        $r = [];
+        for ($k = 0; $k < $n; $k++) {
+            $gen->step($seq[$np - 1 + $k], true);
+            $l = $gen->logits()->jsonSerialize()[0];
+            $r[] = [$l[$o['ids'][$k][0]] - $o['ids'][$k][2], array_search(max($l), $l)];
+        }
+        return $r;
+    };
+    $top = array_sum(array_map('abs', array_column($o['ids'], 2))) / $n;
+    $with = $run($model);
+    $mean = array_sum(array_map('abs', array_column($with, 0))) / $n;
+    check($mean < 0.02 * $top, sprintf('the logits differ from llama.cpp\'s by %.3f on average (top logits %.1f)', $mean, $top));
+    foreach ($with as $k => [, $best]) check($best === $o['ids'][$k][0] || $o['ids'][$k][3] < 0.02 * abs($o['ids'][$k][2]), "step $k: $best, llama.cpp {$o['ids'][$k][0]} by {$o['ids'][$k][3]}");
+});

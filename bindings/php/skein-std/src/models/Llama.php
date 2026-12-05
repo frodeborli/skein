@@ -129,11 +129,11 @@ class Llama extends CausalLM
         if ($embedInGraph && $slots) {
             $token = new Input('tokens', DType::Int64, ['batch', 'seq']);
             [$b, $t] = [$token->shape[0], $token->shape[1]];
-            $x = \Skein\tap($this->widen(new Take($this->weights->converted($this->embeddingName(), $this->weightDtype), $token, 0)), 'embed');   // [B, T, hidden]
+            $x = \Skein\tap($this->embedding($token), 'embed');   // [B, T, hidden]
         } elseif ($embedInGraph) {
             $token = new Input('tokens', DType::Int64, $batch ? [$batch, $t ?? 'seq'] : [$t ?? 'seq']);
             if ($sym) $t = $token->shape[0];
-            $x = \Skein\tap(new Reshape($this->widen(new Take($this->weights->converted($this->embeddingName(), $this->weightDtype), $batch ? new Reshape($token, [$b * $t]) : $token, 0)), [$b, $t, $this->hiddenSize()]), 'embed');
+            $x = \Skein\tap(new Reshape($this->embedding($batch ? new Reshape($token, [$b * $t]) : $token), [$b, $t, $this->hiddenSize()]), 'embed');
         } else {
             $x = new Input('embeds', $this->dtype, [$slots ? 'batch' : 1, $t ?? 'seq', $this->hiddenSize()]);
             if ($slots) $b = $x->shape[0];

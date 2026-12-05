@@ -314,13 +314,70 @@ abstract class CausalLM
     /** the activation x of a product with the weight $name as the model's numerics have it (see the constructor) */
     protected function act(Tensor|Expression $x, string $name): Tensor|Expression
     {
-        if ($this->numerics === 'exact' || !is_object($x)) return $x;
         $n = $this->real($name);
+        if ($r = $this->weights->rotation($n)) $x = $this->rotated($x, $r);
+        if ($this->numerics === 'exact' || !is_object($x)) return $x;
         // (round 100) a quantised layout that libskein converted to blocks (AutoAWQ, GPTQ: Q4_0, Q4_1, Q8_0; a block leaf has no Buffers dtype): the integer
         // products of its blocks as a GGUF file's (without, the weight was made dense when the plan was: 2 bytes a weight, not 0.6)
         $blocks = $this->weights->layout($n) !== null && $this->weights->quantized($n)->dtype === null;
-        if (!$blocks && !in_array($this->weights->quantFormat($n), ['q8_0', 'q4_k', 'q5_k', 'q6_k'], true)) return $x;
+        if (!$blocks && !in_array($this->weights->quantFormat($n), ['q8_0', 'q4_k', 'q5_k', 'q6_k', 'q2_0', 'q1_0'], true)) return $x;
         return $this->q8($x);
+    }
+
+    /**
+     * x under a weight's folded transform (Weights::rotation(): prism.hadamard): the signs D, then per block of B features the normalised
+     * Hadamard matrix H_B (symmetric, H_B H_B = I), as a product with it; $inverse: H_B first, then D (a row looked up in a rotated table).
+     * A 'perm' reorders the features first (Weights::rotation()).
+     * One rotation of an activation that several products read (q, k, v; gate and up).
+     */
+    protected function rotated(Tensor|Expression $x, array $r, bool $inverse = false): Tensor|Expression
+    {
+        $this->rotatedCache ??= new \WeakMap();
+        if (!is_object($x)) return $x;
+        $key = ($inverse ? 'i' : 'f') . $r['block'] . ($r['signs'] ? '|' . md5(implode(',', $r['signs'])) : '') . (isset($r['perm']) ? '|' . implode(',', $r['perm']) : '');
+        if (isset($this->rotatedCache[$x][$key])) return $this->rotatedCache[$x][$key];
+        $x0 = $x;
+        $b = $r['block'];
+        $k = (int)$x->shape[$x->ndim - 1];
+        $d = $r['signs'] ? Tensor::fromArray($r['signs'], $this->dtype) : null;
+        $shape = [];
+        for ($i = 0; $i < $x->ndim - 1; $i++) $shape[] = $x->shape[$i];
+        $h = fn($v) => new Reshape(new MatMul(new Reshape($v, [...$shape, intdiv($k, $b), $b]), self::hadamardMatrix($b, $this->dtype)), [...$shape, $k]);
+        if (isset($r['perm'])) {   // [.., a, b, c] -> [.., b, a, c]
+            $n = count($shape);
+            $x = new Reshape(new Permute(new Reshape($x, [...$shape, ...$r['perm']]), [...range(0, $n - 1), $n + 1, $n, $n + 2]), [...$shape, $k]);
+        }
+        $y = $inverse ? ($d ? $h($x) * $d : $h($x)) : $h($d ? $x * $d : $x);
+        $c = $this->rotatedCache[$x0] ?? [];
+        $c[$key] = $y;
+        $this->rotatedCache[$x0] = $c;
+        return $y;
+    }
+
+    private ?\WeakMap $rotatedCache = null;
+
+    /** the normalised Sylvester-Walsh-Hadamard matrix of order $n (a power of two): H[i][j] = (-1)^popcount(i & j) / sqrt(n), symmetric and its own inverse */
+    public static function hadamardMatrix(int $n, DType $dtype = DType::Float32): Tensor
+    {
+        static $made = [];
+        return $made["$n|{$dtype->name}"] ??= (function () use ($n, $dtype) {
+            $s = 1 / sqrt($n);
+            $rows = [];
+            for ($i = 0; $i < $n; $i++) {
+                $row = [];
+                for ($j = 0; $j < $n; $j++) $row[] = substr_count(decbin($i & $j), '1') & 1 ? -$s : $s;
+                $rows[] = $row;
+            }
+            return Tensor::fromArray($rows, $dtype);
+        })();
+    }
+
+    /** the embedding rows of the tokens $ids ([..] => [.., hidden]) in the compute dtype: a lookup in the table, then the table's inverse transform where it has one (prism.hadamard) */
+    protected function embedding(Tensor|Expression $ids): Tensor|Expression
+    {
+        $name = $this->embeddingName();
+        $x = $this->widen(new \Skein\Take($this->weights->converted($name, $this->weightDtype), $ids, 0));
+        return ($r = $this->weights->rotation($name, true)) ? $this->rotated($x, $r, true) : $x;
     }
 
     /** x quantised to Q8_1 and read back (llama.cpp's activation quantisation; libskein drops it where the numerics resolve to 'exact') */
@@ -489,7 +546,8 @@ abstract class CausalLM
     public function embed(int $token): Tensor
     {
         $row = $this->weights->row($this->embeddingName(), $token);
-        return (new Cast(new Reshape($row, [1, 1, $this->hiddenSize()]), $this->dtype))->compute();
+        $x = new Cast(new Reshape($row, [1, 1, $this->hiddenSize()]), $this->dtype);
+        return (($r = $this->weights->rotation($this->embeddingName(), true)) ? $this->rotated($x, $r, true) : $x)->compute();
     }
 
     abstract protected function embeddingName(): string;
