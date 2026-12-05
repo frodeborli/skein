@@ -274,13 +274,12 @@ final class Qwen3_5 extends CausalLM
         foreach ($this->speculativeStateSpec($maxLen) as $name => [$dt, $shape]) {
             $state[$name] = new Input($name, $dt, $shape);
         }
-        $embT = $this->weights->converted($this->embeddingName(), $this->weightDtype);
         $headW = new Permute($this->held($this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName()), [1, 0]);
         [$d, $rd, $theta] = $this->rope();
         $rope = fn($pos, int $n) => new Reshape($pos, [1]) + new Iota(1, 0, $n);   // n positions from $pos
 
         // the target model over the k + 1 tokens
-        $x = new Reshape($this->widen(new Take($embT, $tokens, 0)), [1, $t, $hid]);
+        $x = new Reshape($this->embedding($tokens), [1, $t, $hid]);
         $positions = $rope($position, $t);
         $out = [];
         $defer = [];
@@ -329,10 +328,11 @@ final class Qwen3_5 extends CausalLM
 
         // the MTP layer over the k + 1 rows: row i is the token after token i (the accepted draft, or p_m) with the hidden state of token i
         $next = new Where(new Less(new Iota(1, 0, $t), $m), new Concat([new Slice($tokens, [[1, $t]]), new Take($p, $m, 0)], 0), new Take($p, $m, 0));   // [T]: d_{i+1} before row m, p_m at row m (rows past m are not used)
-        $mtp = function ($tok, $hiddenIn, $pos, int $n) use ($embT, $hid, $rope, $state, &$out) {
+        $mtp = function ($tok, $hiddenIn, $pos, int $n) use ($hid, $rope, $state, &$out) {
+            $emb = $this->embedding($tok);   // (the model's table: before the prefix is cleared for the mtp.* names)
             $saved = $this->prefix;
             $this->prefix = '';
-            $e = $this->norm(new Reshape($this->widen(new Take($embT, $tok, 0)), [1, $n, $hid]), 'mtp.pre_fc_norm_embedding.weight');
+            $e = $this->norm(new Reshape($emb, [1, $n, $hid]), 'mtp.pre_fc_norm_embedding.weight');
             $h = $this->norm($hiddenIn, 'mtp.pre_fc_norm_hidden.weight');
             $x = $this->linear(new Concat([$e, $h], 2), 'mtp.fc');
             $st = ['k.mtp' => $out['out.k.mtp'] ?? $state['k.mtp'], 'v.mtp' => $out['out.v.mtp'] ?? $state['v.mtp']];
