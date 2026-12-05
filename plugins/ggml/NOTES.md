@@ -944,3 +944,23 @@ Measured and not kept: attention blocks of 128 queries (8 warps; 1.82 ms against
 of 4 warps per row (0.23 ms against 0.14 ms for [2, 4096, 640]). cuBLAS's GEMM of 16-bit operands on this card: 56 to 75 TFLOP/s with a
 Float32 or a Float16 result at COMPUTE_32F, 96 to 121 with Float16 sums (COMPUTE_16F: what PyTorch's fp16 uses; not ours, the sums stay
 Float32): the product itself is not what separates a Float16 product here from PyTorch's, the Float32 activations around it are.
+
+## Archs round 3: experts grouped by expert, attention soft-capping, Q4_0 files
+
+- The mixture of experts' products (`RoutedExperts`: Take of the chosen experts' rows from the stacked tensors, then MatMul) were `ggml_mul_mat_id`
+  with the ids as one row of T * k (n_tokens = 1, n_used = T * k): a mat-vec per token and expert, every chosen expert's weights read again for
+  every token (Granite-MoE 1B prefill 2130 tok/s against llama.cpp's 21526; Qwen3.8-35B-A3B pp512 803 against 3435). The ids of a mixture are a
+  reshape of the router's top-k indices [.., T, k]: the plugin now takes the last axis of that tensor as n_used and the rest as n_tokens
+  (ids [k, T], the activation [K, k, T]), the product llama.cpp builds, which ggml-cuda and ggml-vulkan run per expert over the tokens that chose it
+  (MMQ by expert: each expert's weights read once for a prefill chunk). Granite-MoE 1B pp512 15113, Qwen3.8-35B-A3B pp512 2552 (llama.cpp 3435; the
+  last 0.74x is not the products, not looked at); decode B=8 of the 35B 458 -> 523 (llama.cpp 450); B=1 unchanged.
+- `attention` and `attention_kv` have a `softcap` attribute (0: none): scores = cap * tanh(scores / cap) before the mask (Gemma 2: 50). ggml's
+  flash attention takes it as `logit_softcap`; ggml-cuda has it for head dimensions 128, 256 and 512 only (the other instances are not compiled:
+  "no device code compatible"), so the plugin declines the operation for other head dimensions and the decomposition runs. The PJRT plugin and the
+  ONNX writer decline a softcap too (cuDNN's fused attention and GroupQueryAttention's definitions as the plugin's claim: the decomposition).
+- A Q4_0, Q4_1 or Q5_0 weight (Ollama's default files of Gemma 2 and Mixtral) was a dense Float32 weight under numerics 'auto': the model's `act()`
+  kept the activation unquantised for these formats and the plugin dequantised the weight once (Gemma 2 2B: 7.7 GB of weights, 91 tok/s). Now
+  the activation is quantised to Q8_1 (as the other block formats) and handed to ggml as its source, for any number of rows (the offset of these
+  formats is folded with the float sum of the original activation, which ggml-cuda's Q8_1 holds: the dequantised values' sum is not it): the
+  weights stay blocks, llama.cpp's product. Gemma 2 2B decode 91 -> 280 (B=1) and 589 -> 1132 (B=8) tok/s, pp512 6360 -> 11421 (llama.cpp 270,
+  1186, 10123).

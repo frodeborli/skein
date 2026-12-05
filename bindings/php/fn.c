@@ -1216,29 +1216,30 @@ ZEND_FUNCTION(Skein_attention)
 	bool scale_null = true;
 
 	bool causal = false;
+	double softcap = 0;
 
-	ZEND_PARSE_PARAMETERS_START(3, 6) Z_PARAM_ZVAL(q) Z_PARAM_ZVAL(k) Z_PARAM_ZVAL(v) Z_PARAM_OPTIONAL Z_PARAM_ZVAL_OR_NULL(m) Z_PARAM_DOUBLE_OR_NULL(scale, scale_null) Z_PARAM_BOOL(causal) ZEND_PARSE_PARAMETERS_END();
+	ZEND_PARSE_PARAMETERS_START(3, 7) Z_PARAM_ZVAL(q) Z_PARAM_ZVAL(k) Z_PARAM_ZVAL(v) Z_PARAM_OPTIONAL Z_PARAM_ZVAL_OR_NULL(m) Z_PARAM_DOUBLE_OR_NULL(scale, scale_null) Z_PARAM_BOOL(causal) Z_PARAM_DOUBLE(softcap) ZEND_PARSE_PARAMETERS_END();
 	zval *zs[4] = { q, k, v, m };
-	sk_attr at[2] = { a_bool("causal", causal), a_float("scale", scale) };
-	named(return_value, PS_OP_Attention, zs, 4, at, scale_null ? 1 : 2, 1);
+	sk_attr at[3] = { a_bool("causal", causal), a_float("softcap", softcap), a_float("scale", scale) };
+	named(return_value, PS_OP_Attention, zs, 4, at, scale_null ? 2 : 3, 1);
 }
 
 ZEND_FUNCTION(Skein_attention_kv)
 {
 	zval *q, *k, *v, *kc, *vc, *pos, *slots = NULL;
 	zend_long h, hk, window = 0;
-	double scale = 0;
+	double scale = 0, softcap = 0;
 	bool scale_null = true;
 	zend_string *layout = NULL;
 
-	ZEND_PARSE_PARAMETERS_START(8, 12) Z_PARAM_ZVAL(q) Z_PARAM_ZVAL(k) Z_PARAM_ZVAL(v) Z_PARAM_ZVAL(kc) Z_PARAM_ZVAL(vc) Z_PARAM_ZVAL(pos) Z_PARAM_LONG(h) Z_PARAM_LONG(hk)
-		Z_PARAM_OPTIONAL Z_PARAM_DOUBLE_OR_NULL(scale, scale_null) Z_PARAM_LONG(window) Z_PARAM_STR(layout) Z_PARAM_ZVAL_OR_NULL(slots) ZEND_PARSE_PARAMETERS_END();
+	ZEND_PARSE_PARAMETERS_START(8, 13) Z_PARAM_ZVAL(q) Z_PARAM_ZVAL(k) Z_PARAM_ZVAL(v) Z_PARAM_ZVAL(kc) Z_PARAM_ZVAL(vc) Z_PARAM_ZVAL(pos) Z_PARAM_LONG(h) Z_PARAM_LONG(hk)
+		Z_PARAM_OPTIONAL Z_PARAM_DOUBLE_OR_NULL(scale, scale_null) Z_PARAM_LONG(window) Z_PARAM_STR(layout) Z_PARAM_ZVAL_OR_NULL(slots) Z_PARAM_DOUBLE(softcap) ZEND_PARSE_PARAMETERS_END();
 	int cl = 0;
 	if (layout && zend_string_equals_literal(layout, "positions")) cl = 1;
 	else if (layout && !zend_string_equals_literal(layout, "heads")) { zend_argument_value_error(11, "must be \"heads\" ([B, Hk, MAX, D]) or \"positions\" ([B, MAX, Hk, D])"); RETURN_THROWS(); }
 	zval *zs[7] = { q, k, v, kc, vc, pos, slots };
-	sk_attr at[5] = { a_int("heads", h), a_int("kv_heads", hk), a_int("window", window), a_int("cache_layout", cl), a_float("scale", scale) };
-	named(return_value, PS_OP_AttentionKv, zs, slots ? 7 : 6, at, scale_null ? 4 : 5, 3);
+	sk_attr at[6] = { a_int("heads", h), a_int("kv_heads", hk), a_int("window", window), a_int("cache_layout", cl), a_float("softcap", softcap), a_float("scale", scale) };
+	named(return_value, PS_OP_AttentionKv, zs, slots ? 7 : 6, at, scale_null ? 5 : 6, 3);
 }
 
 ZEND_FUNCTION(Skein_set_rows)

@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 8fd8de595a6dc341cc4640caea0e7f2613d12113 */
+ * Stub hash: 3a44793e6619dd2293d412d9968171e648efeb91 */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_setup_async, 0, 1, IS_VOID, 0)
 	ZEND_ARG_OBJ_INFO(0, readableSuspendFn, Closure, 0)
@@ -314,11 +314,11 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Project_stats, 0, 1,
 	ZEND_ARG_OBJ_TYPE_MASK(0, recipe, Skein\\Graph|Skein\\Expression, 0, NULL)
 ZEND_END_ARG_INFO()
 
-#define arginfo_class_Skein_Project_plan arginfo_class_Skein_Project_stats
-
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Project_leave, 0, 1, IS_VOID, 0)
 	ZEND_ARG_OBJ_TYPE_MASK(0, recipe, Skein\\Graph|Skein\\Expression, 0, NULL)
 ZEND_END_ARG_INFO()
+
+#define arginfo_class_Skein_Project_plan arginfo_class_Skein_Project_stats
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Project_replay, 0, 2, IS_VOID, 0)
 	ZEND_ARG_OBJ_TYPE_MASK(0, recipe, Skein\\Graph|Skein\\Expression, 0, NULL)

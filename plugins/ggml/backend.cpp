@@ -3355,10 +3355,25 @@ bool Tr::step(uint32_t i)
 				if (k > 0 && (rows == 1 || rows == k) && W->ne[0] == K) {
 					/* (ggml-cuda's integer product for one token, MMVQ, quantises the activation's source itself: no quantise/dequantise pair; see below) */
 					ggml_tensor *src_ = aq && !float_qmm ? v[p->steps[a.operands[0]].operands[0]].t : O(0).t;
+					/* (round 3) the experts a token chose, as ggml_mul_mat_id wants them: ids [n_used, n_tokens]. The ids of a mixture are the reshape of the router's
+					 * top-k indices [.., T, n_used] to one row of T * n_used: with the router's last dimension as n_used, the product is the one llama.cpp builds,
+					 * which ggml-cuda and ggml-vulkan run per expert over the tokens that chose it (prefill reads each expert once) and not, as n_tokens = 1 with
+					 * T * n_used ids, as a mat-vec for every token and expert (every chosen expert's weights read again for every token) */
+					int64_t n_used = k;
+					{
+						const sk_step &is = p->steps[tk->operands[1]];
+						if (is.kind == SK_STEP_OP && is.op == SKOP_RESHAPE) {
+							const sk_step &rs = p->steps[is.operands[0]];
+							int64_t last = rs.ndim >= 2 ? rs.dims[rs.ndim - 1] : 0, n = 1;
+							for (int d = 0; d < rs.ndim; d++) n *= rs.dims[d];
+							if (last > 0 && n == k && k % last == 0 && rows == k) n_used = last;
+						}
+					}
+					const int64_t n_tok = k / n_used;
 					ggml_tensor *&ids2 = expert_act[{ ids, -1 }];   /* (the ids, too, one tensor for every product of the experts) */
-					if (!ids2) ids2 = ggml_reshape_2d(g, cont(ids), k, 1);
+					if (!ids2) ids2 = ggml_reshape_2d(g, cont(ids), n_used, n_tok);
 					ggml_tensor *&b2 = expert_act[{ src_, rows }];   /* (one tensor for the gate and the up products: ggml-cuda fuses them with their GLU when they read the same) */
-					if (!b2) b2 = ggml_reshape_3d(g, f32(cont(src_)), K, rows, 1);
+					if (!b2) b2 = rows == k ? ggml_reshape_3d(g, f32(cont(src_)), K, n_used, n_tok) : ggml_reshape_3d(g, f32(cont(src_)), K, rows, 1);
 					ggml_tensor *rid = runs(ggml_mul_mat_id(g, W, b2, ids2));   /* [out, k, 1] */
 					if (rid) { r = as_dt(shaped(rid, ne), dt); break; }
 				}
@@ -3405,7 +3420,10 @@ bool Tr::step(uint32_t i)
 				int64_t rows = ggml_nelements(v[s.operands[0]].t) / v[s.operands[0]].t->ne[0];
 				auto mf = pl->mmq_from.find((int)wq);
 				if (cuda && q8_dot && !float_qmm && mf != pl->mmq_from.end() && mf->second > 0 && rows >= mf->second && rows <= 8 && wt->ne[2] == 1 && wt->ne[3] == 1) mmq_pad = 9 - rows;
-				if (q8_dot && !float_qmm && (cpu || (rows <= 8 && !mmq_pad) || wq == GGML_TYPE_Q8_0 || wq == GGML_TYPE_Q6_K)) direct = true;
+				/* (archs round 3) Q4_0, Q4_1, Q5_0 too, for any number of rows: their offset is folded with the float sum of the activation (ggml-cuda's Q8_1 holds it
+				 * with the original values), which the quantised values' sum is not; ggml quantising the source itself is llama.cpp's product as it is (Gemma 2's
+				 * Q4_0 files: the greedy tokens left llama.cpp's with the dequantised activation) */
+				if (q8_dot && !float_qmm && (cpu || (rows <= 8 && !mmq_pad) || wq == GGML_TYPE_Q8_0 || wq == GGML_TYPE_Q6_K || wq == GGML_TYPE_Q4_0 || wq == GGML_TYPE_Q4_1 || wq == GGML_TYPE_Q5_0 || wq == GGML_TYPE_Q5_1)) direct = true;
 #ifdef SKEIN_GGML_CUDA_KERNELS
 				/* numerics 'exact' at matmul precision 'medium' (prefer 'speed'), ggml-cuda: a Q4_K weight stays Q4_K (as ggml holds it, 4.5 bits a weight) and the
 				 * product is the plugin's own (marlin.cu, marlin_q4k.cuh: the activation scaled per row and superblock by a power of two and rounded to fp16,
@@ -3976,6 +3994,7 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		}
 		for (int j = 0; j < 3; j++) for (int a = 0; a < 4; a++) if (dim(s.operands[j], a) < 0) NOC("attention: unknown dimensions");
 		if (!fa_head(dim(s.operands[1], 3))) NOC("attention: a head dimension of %lld (ggml-cuda's flash attention has 40, 64, 72, 80, 96, 112, 128, 192, 256, 320, 512, 576)", (long long)dim(s.operands[1], 3));
+		if (attr_f(s, "softcap", 0.0) != 0 && dim(s.operands[1], 3) != 128 && dim(s.operands[1], 3) != 256 && dim(s.operands[1], 3) != 512) NOC("attention with a softcap and a head dimension of %lld (ggml-cuda's flash attention has the cap for 128, 256 and 512): the decomposition", (long long)dim(s.operands[1], 3));
 		return true;
 	case SKOP_SOFTPLUS:   /* its decomposition, max(x, 0) + log(1 + exp(-|x|)), as ggml operations in Float32 */
 		if (!is_floatish(s.dtype)) NOC("softplus of an integer");
@@ -4015,6 +4034,7 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		for (int j = 0; j < 5; j++) for (int a = 0; a < p->steps[s.operands[j]].ndim; a++) if (dim(s.operands[j], a) < 0) NOC("attention_kv: unknown dimensions");
 		if (p->steps[s.operands[0]].dtype != SK_FLOAT16 && p->steps[s.operands[0]].dtype != SK_FLOAT32) NOC("attention_kv in dtype %d", p->steps[s.operands[0]].dtype);
 		if (!fa_head(dim(s.operands[3], 3))) NOC("attention_kv: a head dimension of %lld (ggml-cuda's flash attention has 40, 64, 72, 80, 96, 112, 128, 192, 256, 320, 512, 576)", (long long)dim(s.operands[3], 3));
+		if (attr_f(s, "softcap", 0.0) != 0 && dim(s.operands[3], 3) != 128 && dim(s.operands[3], 3) != 256 && dim(s.operands[3], 3) != 512) NOC("attention_kv with a softcap and a head dimension of %lld (ggml-cuda's flash attention has the cap for 128, 256 and 512): the decomposition", (long long)dim(s.operands[3], 3));
 		return true;
 	}
 	case SKOP_SET_ROWS: {   /* ggml_set_rows into the pool, in place: the pool an input of the program that only the operation's own operands read before it */
@@ -4618,7 +4638,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 #ifdef SKEIN_GGML_CUDA_KERNELS
 		/* many queries without a mask (a UNet's or a DiT's attention over an image's positions): the plugin's fused kernel (vision.cu), from a
 		 * block of queries (64) on; fewer, or a mask: ggml's flash attention as before */
-		if (cuda && pl->vis_attn && s.noperands == 3 && !attr_i(s, "causal", 0) && T >= 64 && Dv == qs.dims[3] && skein_vision_attention_has(Dv)
+		if (cuda && pl->vis_attn && s.noperands == 3 && attr_f(s, "softcap", 0.0) == 0 && !attr_i(s, "causal", 0) && T >= 64 && Dv == qs.dims[3] && skein_vision_attention_has(Dv)
 			&& H * T * Dv <= INT32_MAX && st(1).dims[1] * st(1).dims[2] * Dv <= INT32_MAX) {
 			VisOp op;
 			op.kind = VIS_ATTENTION; op.B = B; op.Hq = H; op.Hk = st(1).dims[1]; op.T = T; op.Sk = st(1).dims[2]; op.D = Dv; op.attn_scale = scale;
@@ -4666,7 +4686,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		} else if (mask && S < T) mf = ggml_cast(g, mask, GGML_TYPE_F32);   /* (causal with fewer keys than queries: the first rows see none) */
 		/* a row that sees no key: NaN, as the reference's softmax of nothing (flash attention gives 0 there): log(the keys it sees) * 0, -inf * 0 */
 		ggml_tensor *nan_rows = mf ? ggml_scale(g, ggml_log(g, ggml_sum_rows(g, ggml_exp(g, mf))), 0.0f) : nullptr;   /* [1, T, H or 1, B or 1]: 0, or NaN */
-		ggml_tensor *o = ggml_flash_attn_ext(g, q, k, vv, mask, scale, 0.0f, 0.0f);
+		ggml_tensor *o = ggml_flash_attn_ext(g, q, k, vv, mask, scale, 0.0f, (float)attr_f(s, "softcap", 0.0));
 		ggml_flash_attn_ext_set_prec(o, GGML_PREC_F32);
 		if (!ggml_backend_supports_op(backend_of(pl->dev), o)) {   /* not on this device (ggml-cuda: a head dimension of 512 with Float32 keys, as an SD VAE's
 			                                                         * one-head attention): the scores, their softmax and the product with v, in Float32 */
@@ -4767,7 +4787,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				pl->len_views.push_back(LenView{ gm, 0, s.operands[5], true, T, MAX });
 				if (!cuda && !cpu) gm = ggml_cont(g, gm);   /* (round 100: ggml-vulkan reads the mask's rows at their length; below) */
 			}
-			ggml_tensor *ob = ggml_flash_attn_ext(g, f32(ggml_permute(g, q4, 0, 2, 1, 3)), gk, gv, gm, scale, 0.0f, 0.0f);
+			ggml_tensor *ob = ggml_flash_attn_ext(g, f32(ggml_permute(g, q4, 0, 2, 1, 3)), gk, gv, gm, scale, 0.0f, (float)attr_f(s, "softcap", 0.0));
 			ggml_flash_attn_ext_set_prec(ob, GGML_PREC_F32);   /* [D, H, T, B] */
 			if (ggml_backend_supports_op(backend_of(pl->dev), ob)) o = ob;
 		}
@@ -4775,7 +4795,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		for (int64_t b = 0; b < B && !batched; b++) {
 			ggml_tensor *qb = ggml_permute(g, ggml_view_4d(g, q4, D, H, T, 1, q4->nb[1], q4->nb[2], q4->nb[3], (size_t)b * q4->nb[3]), 0, 2, 1, 3);   /* [D, T, H, 1] */
 			ggml_tensor *mb = aux_of(AUX_SLOT_MASK, b);
-			ggml_tensor *ob = ggml_flash_attn_ext(g, as_dt(qb, SK_FLOAT32), slot_view(kc, b), slot_view(vc, b), mb, scale, 0.0f, 0.0f);
+			ggml_tensor *ob = ggml_flash_attn_ext(g, as_dt(qb, SK_FLOAT32), slot_view(kc, b), slot_view(vc, b), mb, scale, 0.0f, (float)attr_f(s, "softcap", 0.0));
 			ggml_flash_attn_ext_set_prec(ob, GGML_PREC_F32);   /* [D, H, T, 1] */
 			o = o ? ggml_concat(g, o, ob, 3) : ob;
 		}
@@ -4857,7 +4877,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			if (!cuda && !cpu) mask = ggml_cont(g, mask);
 		}
 		ggml_tensor *q = ggml_permute(g, ggml_reshape_4d(g, cont(O(0).t), D, H, T, B), 0, 2, 1, 3);   /* [D, T, H, B]: flash attention reads q through its strides */
-		ggml_tensor *o = ggml_flash_attn_ext(g, as_dt(q, SK_FLOAT32), kf, vf, mask, (float)attr_f(s, "scale", 1.0 / std::sqrt((double)D)), 0.0f, 0.0f);
+		ggml_tensor *o = ggml_flash_attn_ext(g, as_dt(q, SK_FLOAT32), kf, vf, mask, (float)attr_f(s, "scale", 1.0 / std::sqrt((double)D)), 0.0f, (float)attr_f(s, "softcap", 0.0));
 		ggml_flash_attn_ext_set_prec(o, GGML_PREC_F32);
 		/* o: [D, H, T, B], the layout of [B, T, H * D] */
 		res[i] = { { as_dt(ggml_reshape_4d(g, o, D * H, T, B, 1), dt), dt }, { kc, st(3).dtype }, { vc, st(4).dtype } };

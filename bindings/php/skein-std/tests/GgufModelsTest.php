@@ -35,6 +35,41 @@ t("gguf: Gemma 3's local layers attend over their sliding window: beyond 512 pos
     check($mean0 > 5 * $mean, sprintf('without the window the logits differ by %.3f on average, with it by %.3f', $mean0, $mean));
 });
 
+t("gguf: Gemma 2's soft-capped attention scores and final logits (architecture gemma2: no query/key norms, a window on every other layer) follow llama.cpp's (CPU, SKEIN_LLAMA_GREEDY); with another cap they do not", function () {
+    $f = (getenv('SKEIN_GGUF_MODELS') ?: '') . '/gemma2-2b.gguf';
+    if (!is_file($f) || !getenv('SKEIN_LLAMA_GREEDY')) { echo "     (skipped: set SKEIN_GGUF_MODELS to a directory with gemma2-2b.gguf (ollama's gemma2:2b), and SKEIN_LLAMA_GREEDY)\n"; return; }
+    $n = 16;
+    $o = json_decode(shell_exec('CUDA_VISIBLE_DEVICES= ' . escapeshellarg(getenv('SKEIN_LLAMA_GREEDY')) . " " . escapeshellarg($f) . " $n " . escapeshellarg("<bos>The history of the Hanseatic League begins in the twelfth century, when merchants from") . ' 2>/dev/null'), true);
+    $np = count($o['prompt']);
+    $model = Skein\models\load($f, Buffers\DType::Float32, project: new Skein\Project());
+    check($model instanceof Skein\models\Gemma3 && $model->config['attn_logit_softcapping'] == 50.0 && $model->config['final_logit_softcapping'] == 30.0, 'the builder is Gemma3 with the caps of the file');
+    $opts = ['backend' => 'reference'];
+    foreach (Skein\backends()['ggml'] ?? [] as $d) { $opts = ['backend' => 'ggml', 'device' => $d]; break; }
+    $run = function (Skein\models\CausalLM $m) use ($o, $np, $n, $opts) {
+        $gen = new Skein\models\Generator($m, $np + $n + 8, $opts);
+        $gen->feed(array_slice($o['prompt'], 0, -1));
+        $seq = array_merge($o['prompt'], array_column($o['ids'], 0));
+        $r = [];
+        for ($k = 0; $k < $n; $k++) {
+            $gen->step($seq[$np - 1 + $k], true);
+            $l = $gen->logits()->jsonSerialize()[0];
+            $r[] = $l[$o['ids'][$k][0]] - $o['ids'][$k][2];
+        }
+        return array_sum(array_map('abs', $r)) / $n;
+    };
+    $top = array_sum(array_map('abs', array_column($o['ids'], 2))) / $n;
+    $mean = $run($model);
+    gc_collect_cycles();
+    check($mean < 0.02 * $top, sprintf('the logits differ from llama.cpp\'s by %.3f on average (top logits %.1f)', $mean, $top));
+    foreach (['attn_logit_softcapping' => 1.0, 'final_logit_softcapping' => 0.0] as $key => $other) {   // (the file's attention cap 50 hardly bites on a short prompt: a cap of 1 does)
+        $m = new Skein\models\Gemma3($model->weights, [$key => $other] + $model->config, Buffers\DType::Float32, cacheDtype: $model->cacheDtype, project: new Skein\Project());
+        $m->cacheLayout = $model->cacheLayout;
+        $mean0 = $run($m);
+        gc_collect_cycles();
+        check($mean0 > 3 * $mean, sprintf('with %s %s the logits differ by %.3f on average, with the file\'s %.3f', $key, $other, $mean0, $mean));
+    }
+});
+
 t("round 100: Gemma 3 12B's global layers scale their rotary positions linearly (the file's rope.scaling linear 8; ignored, the greedy tokens left llama.cpp's where its two best logits were 0.3 to 0.8 apart): teacher-forced along llama.cpp's greedy tokens (CPU, SKEIN_LLAMA_GREEDY) the logits follow its; without the scaling they differ more", function () {
     $f = (getenv('SKEIN_GGUF_MODELS') ?: '') . '/gemma-3-12b-it-Q4_K_M.gguf';
     if (!is_file($f) || !getenv('SKEIN_LLAMA_GREEDY')) { echo "     (skipped: set SKEIN_GGUF_MODELS to a directory with gemma-3-12b-it-Q4_K_M.gguf (ggml-org/gemma-3-12b-it-GGUF), and SKEIN_LLAMA_GREEDY)\n"; return; }

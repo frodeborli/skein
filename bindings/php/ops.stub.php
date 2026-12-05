@@ -843,10 +843,11 @@ final class RopeTables extends Operation
  * Gradient: attention_grad (a backward kernel, or the gradient of the decomposition: its definition); the mask: none
  * @param ?float $scale default 1 / sqrt(D)
  * @param bool $causal query i (of Tq) sees the keys j <= i + S - Tq (also with a mask: either masks)
+ * @param float $softcap 0: none; else the scores are cap * tanh(scores / cap) before the mask (Gemma 2)
  */
 final class Attention extends Operation
 {
-    public function __construct(\Buffers\TensorAggregate|string|null $q, \Buffers\TensorAggregate|string|null $k, \Buffers\TensorAggregate|string|null $v, \Buffers\TensorAggregate|null $masked = null, ?float $scale = null, bool $causal = false) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $q, \Buffers\TensorAggregate|string|null $k, \Buffers\TensorAggregate|string|null $v, \Buffers\TensorAggregate|null $masked = null, ?float $scale = null, bool $causal = false, float $softcap = 0.0) {}
 }
 
 /**
@@ -862,13 +863,14 @@ final class Attention extends Operation
  * Gradient: the gradient of its decomposition
  * @param ?float $scale default 1 / sqrt(D)
  * @param int $window 0: none
+ * @param float $softcap 0: none; else the scores are cap * tanh(scores / cap) before the mask (Gemma 2)
  * @property-read Expression $y result 0 ('y' of the operation table)
  * @property-read Expression $kCache result 1 ('k_cache' of the operation table)
  * @property-read Expression $vCache result 2 ('v_cache' of the operation table)
  */
 final class AttentionKv extends Operation
 {
-    public function __construct(\Buffers\TensorAggregate|string|null $q, \Buffers\TensorAggregate|string|null $k, \Buffers\TensorAggregate|string|null $v, \Buffers\TensorAggregate|string|null $kCache, \Buffers\TensorAggregate|string|null $vCache, \Buffers\TensorAggregate|string|null $position, int $heads, int $kvHeads, ?float $scale = null, int $window = 0, string $cacheLayout = 'heads', \Buffers\TensorAggregate|null $slots = null) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $q, \Buffers\TensorAggregate|string|null $k, \Buffers\TensorAggregate|string|null $v, \Buffers\TensorAggregate|string|null $kCache, \Buffers\TensorAggregate|string|null $vCache, \Buffers\TensorAggregate|string|null $position, int $heads, int $kvHeads, ?float $scale = null, int $window = 0, string $cacheLayout = 'heads', \Buffers\TensorAggregate|null $slots = null, float $softcap = 0.0) {}
 }
 
 /**

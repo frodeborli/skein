@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: f86878a3996f5cfd576b39955bff6ba59829e738 */
+ * Stub hash: 103d6bcf0acf1955212af8babfc431427007a9b5 */
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Reshape___construct, 0, 0, 2)
 	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
@@ -227,6 +227,7 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Attention___construct, 0, 0, 3)
 	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, masked, Buffers\\TensorAggregate, 1, "null")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, scale, IS_DOUBLE, 1, "null")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, causal, _IS_BOOL, 0, "false")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, softcap, IS_DOUBLE, 0, "0.0")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_AttentionKv___construct, 0, 0, 8)
@@ -242,6 +243,7 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_AttentionKv___construct, 0, 0, 8)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, window, IS_LONG, 0, "0")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, cacheLayout, IS_STRING, 0, "\'heads\'")
 	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, slots, Buffers\\TensorAggregate, 1, "null")
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, softcap, IS_DOUBLE, 0, "0.0")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_GatedDeltaRule___construct, 0, 0, 6)

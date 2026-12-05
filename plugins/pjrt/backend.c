@@ -1042,7 +1042,10 @@ static bool fmha_ok(const sk_program *p, const sk_step *s, char *why, size_t why
 	if (q->dtype != SK_FLOAT16 && q->dtype != SK_BFLOAT16) NOF("XLA compiles the decomposition (cuDNN's fused attention takes Float16 and BFloat16 only)");
 	if (k->dtype != q->dtype || v->dtype != q->dtype) NOF("attention of mixed dtypes: the decomposition");
 	if (s->noperands != (s->op == SKOP_ATTENTION ? 3u : 4u)) NOF("attention with a mask operand: the decomposition (cuDNN takes the causal mask only)");
-	for (uint32_t a = 0; a < s->nattrs; a++) if (!strcmp(s->attrs[a].name, "causal")) causal = s->attrs[a].u.b;
+	for (uint32_t a = 0; a < s->nattrs; a++) {
+		if (!strcmp(s->attrs[a].name, "causal")) causal = s->attrs[a].u.b;
+		if (!strcmp(s->attrs[a].name, "softcap") && s->attrs[a].u.f != 0) NOF("attention with a softcap: the decomposition (cuDNN has none)");
+	}
 	if (q->ndim != 4 || k->ndim != 4 || v->ndim != 4) NOF("attention not of [B, N, T, D]");
 	int64_t d = q->dims[3];
 	if (d < 8 || d > 128 || d % 8 || v->dims[3] != d || k->dims[3] != d) NOF("attention with head size %lld: cuDNN's fused attention takes up to 128 in steps of 8 (Ampere)", (long long)d);
