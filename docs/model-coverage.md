@@ -138,7 +138,7 @@ Pull counts are the sum over the models that use the architecture (the default-t
 | 8 | Mamba2/attention hybrids with experts: nemotron_h_moe; lfm2/lfm3; gemma3n | nemotron-3-super 3.1M, nemotron-3.5-lightning 1.0M, lfm2 1.2M, lfm3, gemma3n 2.6M | needs a Mamba2 scan expressed from Skein ops (the Qwen3.5 gated delta-net is the nearest existing block) |
 | 9 | newest MoE/dense: flint, muse-glimmer, ripple-preview (ricursive), qwen4exp, inkling2_loop | each 0.1 to 0.5M | no llama.cpp in this tree knows them; build fresh llama.cpp for references; qwen4exp and inkling2_loop are research-grade |
 
-Models waiting on other tracks: all vision / audio rows (widen), bonsai-2 (ternary: type 42, ternary track), chat templates and tool/thinking parsing (widen), phonon (audio generation, widen), molmo3 (vision + HF weights).
+Models waiting on other tracks: all vision / audio rows (widen), chat templates and tool/thinking parsing (widen), phonon (audio generation, widen), molmo3 (vision + HF weights).
 
 ## Measured status
 
