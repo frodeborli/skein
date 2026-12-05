@@ -38,6 +38,7 @@
 #include <chrono>
 #include <thread>
 #include <algorithm>
+#include <future>
 #include <cfloat>
 #include <cmath>
 #include <dlfcn.h>
@@ -273,19 +274,107 @@ constexpr size_t split_bytes = (size_t)256 << 20;
  * 27B made dense held 59 GB of them at once, round 37). Empty: nothing to write (another plan made it, or the plan is only checked) */
 using HostFill = std::function<void(uint8_t *)>;
 
-/* f(lo, hi) over [0, n) in parts of whole multiples of `grain`, on up to 16 threads: the weights a plan makes on the host when it is compiled
- * (dequantised, widened, repacked). One thread converted a stage of the 27B for 11 s */
-template <class F> void par_for(int64_t n, int64_t grain, F f)
+#include "par_for.h"
+
+/* (widen round 4) weights written to a device through pinned staging memory: each piece copied into one of four 64 MiB slots of the device's
+ * pinned host buffer (ggml_backend_dev_host_buffer_type(): cudaMallocHost on CUDA, pinned host-visible memory on Vulkan) by up to 16
+ * threads, then sent by an asynchronous copy on a backend of its own (its own stream: the compute backend is not shared across threads),
+ * while the next piece is staged. A slot is used again after its copy's event. Before: one synchronous copy at a time from pageable memory
+ * (the mapped file), 1.3 GB/s for the 27B's 17.8 GiB on a PCIe 3 x16 link. A device without a pinned buffer type or events (ggml-cpu,
+ * unified memory) writes as before. One upload at a time per device (the slots are the device's). */
+struct Uploader {
+	static constexpr int SLOTS = 4;
+	static constexpr size_t SLOT = (size_t)64 << 20;
+	ggml_backend_t be = nullptr;
+	ggml_backend_buffer_t buf = nullptr;
+	uint8_t *base = nullptr;
+	ggml_backend_event_t ev[SLOTS] = {};
+	bool busy[SLOTS] = {};
+	int next = 0;
+	std::mutex mu;
+	bool ok = false;
+	double staged_s = 0, waited_s = 0, sent_s = 0;   /* (SKEIN_TIMING: per upload) */
+	size_t bytes = 0;
+};
+
+/* the device's uploader, made at its first use (null: the device writes directly) */
+static Uploader *uploader_of(int d)
 {
-	int64_t units = grain > 0 ? n / grain : 0, T = std::min<int64_t>({ 16, (int64_t)std::max(1u, std::thread::hardware_concurrency()), units });
-	if (T <= 1 || n < (1 << 20)) { f(0, n); return; }
-	std::vector<std::thread> ts;
-	for (int64_t k = 0; k < T; k++) {
-		int64_t lo = units * k / T * grain, hi = k == T - 1 ? n : units * (k + 1) / T * grain;
-		try { ts.emplace_back([=] { f(lo, hi); }); } catch (...) { f(lo, hi); }
+	static auto &ups = *new std::map<int, std::unique_ptr<Uploader>>;   /* (never destroyed: its backends, events and pinned memory last as the devices do,
+	                                                                      * and are not freed at exit, after the drivers may have gone) */
+	static std::mutex ups_mu;
+	if (getenv("SKEIN_GGML_DIRECT_UPLOAD")) return nullptr;   /* (the old path: one synchronous copy at a time, for comparison) */
+	std::lock_guard<std::mutex> lk(ups_mu);
+	auto it = ups.find(d);
+	if (it != ups.end()) return it->second->ok ? it->second.get() : nullptr;
+	auto u = std::make_unique<Uploader>();
+	ggml_backend_dev_t dv = devs[d].dev;
+	ggml_backend_buffer_type_t hb = devs[d].unified ? nullptr : ggml_backend_dev_host_buffer_type(dv);
+	if (hb && (u->be = ggml_backend_dev_init(dv, nullptr))) {
+		u->buf = ggml_backend_buft_alloc_buffer(hb, Uploader::SLOTS * Uploader::SLOT);
+		u->base = u->buf ? (uint8_t *)ggml_backend_buffer_get_base(u->buf) : nullptr;
+		bool evs = true;
+		for (int k = 0; k < Uploader::SLOTS; k++) evs = evs && (u->ev[k] = ggml_backend_event_new(dv)) != nullptr;
+		u->ok = u->base && evs;
+		if (!u->ok) {   /* (what was made is let go: the device writes directly) */
+			for (int k = 0; k < Uploader::SLOTS; k++) if (u->ev[k]) ggml_backend_event_free(u->ev[k]);
+			if (u->buf) ggml_backend_buffer_free(u->buf);
+			ggml_backend_free(u->be);
+			u->be = nullptr; u->buf = nullptr;
+		}
 	}
-	for (std::thread &t : ts) t.join();
+	Uploader *r = u->ok ? u.get() : nullptr;
+	ups[d] = std::move(u);
+	return r;
 }
+
+/* the copies of one batch of weights to a device (a plan's, or memory brought back): put() each, finish() before they are read */
+struct Upload {
+	Uploader *u;
+	std::unique_lock<std::mutex> lk;
+	explicit Upload(int d) : u(d >= 0 ? uploader_of(d) : nullptr) { if (u) lk = std::unique_lock<std::mutex>(u->mu); }
+	Upload(const Upload &) = delete;
+	~Upload() { finish(); }
+	void put(ggml_tensor *t, const void *src, size_t off, size_t n)
+	{
+		if (!u) { ggml_backend_tensor_set(t, src, off, n); return; }
+		for (size_t k; n; n -= k, src = (const uint8_t *)src + k, off += k) {
+			k = std::min(n, Uploader::SLOT);
+			const int s = u->next;
+			u->next = (s + 1) % Uploader::SLOTS;
+			auto c0 = std::chrono::steady_clock::now();
+			if (u->busy[s]) { ggml_backend_event_synchronize(u->ev[s]); u->busy[s] = false; }
+			auto c1 = std::chrono::steady_clock::now();
+			uint8_t *dst = u->base + (size_t)s * Uploader::SLOT;
+			const uint8_t *from = (const uint8_t *)src;
+			par_for((int64_t)k, (int64_t)1 << 20, [&](int64_t lo, int64_t hi) { memcpy(dst + lo, from + lo, (size_t)(hi - lo)); });
+			auto c2 = std::chrono::steady_clock::now();
+			ggml_backend_tensor_set_async(u->be, t, dst, off, k);
+			ggml_backend_event_record(u->ev[s], u->be);
+			u->busy[s] = true;
+			auto c3 = std::chrono::steady_clock::now();
+			u->waited_s += std::chrono::duration<double>(c1 - c0).count();
+			u->staged_s += std::chrono::duration<double>(c2 - c1).count();
+			u->sent_s += std::chrono::duration<double>(c3 - c2).count();
+			u->bytes += k;
+		}
+	}
+	void finish()
+	{
+		if (!u) return;
+		auto c0 = std::chrono::steady_clock::now();
+		ggml_backend_synchronize(u->be);
+		u->waited_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count();
+		for (bool &b : u->busy) b = false;
+	}
+	/* (SKEIN_TIMING) where the upload's time went: copying into the slots, queueing the copies, waiting for slots and the end */
+	void report()
+	{
+		if (!u) { fprintf(stderr, "[timing] ggml: upload: written directly (no pinned staging on this device)\n"); return; }
+		fprintf(stderr, "[timing] ggml: upload through pinned staging: %.1f MiB, staged %.2f s, queued %.2f s, waited %.2f s\n", u->bytes / 1048576.0, u->staged_s, u->sent_s, u->waited_s);
+		u->bytes = 0; u->staged_s = u->sent_s = u->waited_s = 0;
+	}
+};
 
 /* the same on the host: m matrices of d x d values of es bytes (Float32; round 93: Float16 states too) */
 void heads_transpose_host(void *x, int64_t d, int64_t m, size_t es)
@@ -1055,7 +1144,10 @@ int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const flo
  * it, launches it on the backend's stream, and goes on */
 void own_op_cpu(ggml_tensor *, int, int, void *) { fprintf(stderr, "ggml plugin: an own operation reached ggml\n"); abort(); }
 extern bool g_run_graphs;
-bool own_op(const ggml_tensor *t) { return t->op == GGML_OP_CUSTOM && ((const ggml_custom_op_params *)t->op_params)->fun == own_op_cpu; }
+/* a custom node's parameters, copied out (widen round 4: they were read through a cast of op_params, an int32_t array, to the struct of pointers:
+ * a misaligned read, UBSan's report under ASan; ggml-cpu copies them too) */
+static inline ggml_custom_op_params custom_params(const ggml_tensor *t) { ggml_custom_op_params p; memcpy(&p, t->op_params, sizeof p); return p; }
+bool own_op(const ggml_tensor *t) { return t->op == GGML_OP_CUSTOM && custom_params(t).fun == own_op_cpu; }
 /* the own operation of random numbers (its userdata): float(philox(seed, offset) >> shift), srcs seed, offset, shift (scalars) */
 char philox_own;
 /* the own operation of scatter_add on a device without GET_ROWS_BACK (its userdata): srcs m [R, M] (rows of R values), u [R, N], indices [N] (I32,
@@ -2235,7 +2327,7 @@ ggml_tensor *Tr::quant_head(int32_t base, int64_t n, int64_t rows, int32_t reade
 	HostFill fill = [pb, bf16, K, N, Np, tail](uint8_t *d) {
 		std::mutex mu;
 		double worst = 0;
-		par_for(Np, 1, [&](int64_t lo, int64_t hi) { double w = skein_qhead_quant((const uint16_t *)pb, bf16, d, K, N, lo, hi); std::lock_guard<std::mutex> lk(mu); worst = std::max(worst, w); });
+		par_for(Np, 1, [&](int64_t lo, int64_t hi) { double w = skein_qhead_quant((const uint16_t *)pb, bf16, d, K, N, lo, hi); std::lock_guard<std::mutex> lk(mu); worst = std::max(worst, w); }, K);
 		memset(d + tail, 0, 256);
 		float f = (float)worst;
 		memcpy(d + tail, &f, 4);
@@ -2709,7 +2801,7 @@ bool Tr::step(uint32_t i)
 		 * writes that layout; no copy */
 		if (nd == 4 && s.niv >= 4 && s.iv[0] == 0 && s.iv[1] == 2 && s.iv[2] == 1 && s.iv[3] == 3 && uses[s.operands[0]] == 1 && O(0).t && own_op(O(0).t) && O(0).dt == SK_FLOAT32) {
 			ggml_tensor *at = O(0).t;
-			for (VisOp &ao : pl->vis_ops) if ((const void *)&ao == ((const ggml_custom_op_params *)at->op_params)->userdata && ao.kind == VIS_ATTENTION && !ao.out_rows_first) {
+			for (VisOp &ao : pl->vis_ops) if ((const void *)&ao == custom_params(at).userdata && ao.kind == VIS_ATTENTION && !ao.out_rows_first) {
 				VisOp op = ao;
 				op.out_rows_first = true;
 				pl->vis_ops.push_back(op);
@@ -2938,7 +3030,7 @@ bool Tr::step(uint32_t i)
 				ggml_tensor *lin = v[mk].t, *bt = v[bk].t;
 				while (lin && lin->op == GGML_OP_RESHAPE) lin = lin->src[0];
 				if (!lin || !bt || !own_op(lin) || uses[mk] != 1 || bst.ndim != 1 || bst.dims[0] != 2 * D || !is_floatish(bst.dtype)) continue;
-				for (VisOp &lo : pl->vis_ops) if ((const void *)&lo == ((const ggml_custom_op_params *)lin->op_params)->userdata && lo.kind == VIS_LINEAR && lo.O == 2 * D) {
+				for (VisOp &lo : pl->vis_ops) if ((const void *)&lo == custom_params(lin).userdata && lo.kind == VIS_LINEAR && lo.O == 2 * D) {
 					VisOp op;
 					op.kind = VIS_GEGLU; op.N = lo.N; op.C = lo.C; op.O = lo.O; op.wtype = lo.wtype; op.bias = true; op.sums16 = lo.sums16;
 					pl->vis_ops.push_back(op);
@@ -3333,7 +3425,7 @@ bool Tr::step(uint32_t i)
 						auto it = in_range.find({ qb, K * N });
 						if (it == in_range.end()) {
 							std::atomic<bool> ok{true};
-							par_for(N, 1, [&](int64_t lo, int64_t hi) { if (!skein_q4k_mma_in_range(qb, K, lo, hi)) ok = false; });
+							par_for(N, 1, [&](int64_t lo, int64_t hi) { if (!skein_q4k_mma_in_range(qb, K, lo, hi)) ok = false; }, K);
 							it = in_range.emplace(std::make_pair((const void *)qb, K * N), ok.load()).first;
 						}
 						fine = it->second;
@@ -3388,7 +3480,7 @@ bool Tr::step(uint32_t i)
 			HostFill f;
 			if (!check && !have_weight(gtype(dst), wne, key)) f = [pb, K, N, src, dst](uint8_t *d) {
 				const size_t sb = sk_dtype_bytes((sk_dtype)src, 1), db = sk_dtype_bytes((sk_dtype)dst, 1);
-				par_for(N, 1, [&](int64_t lo, int64_t hi) { for (int64_t n = lo; n < hi; n++) sk_convert((sk_dtype)src, pb + (size_t)n * sb, N, (sk_dtype)dst, d + (size_t)(n * K) * db, 1, K); });
+				par_for(N, 1, [&](int64_t lo, int64_t hi) { for (int64_t n = lo; n < hi; n++) sk_convert((sk_dtype)src, pb + (size_t)n * sb, N, (sk_dtype)dst, d + (size_t)(n * K) * db, 1, K); }, K);
 			};
 			wt = host_weight(gtype(dst), wne, std::move(f), key);
 		} else {
@@ -4192,7 +4284,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 								else memcpy(&hv, sp, 2);
 								memcpy(d + (size_t)(((o * CB + c / 16) * T + tp) * 16 + c % 16) * 2, &hv, 2);
 							}
-						});
+						}, C * T);
 					};
 					w16 = host_weight(GGML_TYPE_I16, ne, std::move(f), key);
 				} else if (wtype >= 0 && src.dtype != SK_FLOAT32) w16 = cont(held);   /* (the model's Float16 or BFloat16 weight as it is) */
@@ -4304,7 +4396,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 #ifdef SKEIN_GGML_CUDA_KERNELS
 		/* silu(group_norm(x)) read by nothing else: one kernel (the norm's last pass applies it) */
 		if (st(0).kind == SK_STEP_OP && st(0).op == SKOP_GROUP_NORM && uses[s.operands[0]] == 1 && O(0).t && own_op(O(0).t) && s.dtype == st(0).dtype)
-			for (VisOp &op : pl->vis_ops) if ((const void *)&op == ((const ggml_custom_op_params *)O(0).t->op_params)->userdata && op.kind == VIS_GROUP_NORM && !op.silu) {
+			for (VisOp &op : pl->vis_ops) if ((const void *)&op == custom_params(O(0).t).userdata && op.kind == VIS_GROUP_NORM && !op.silu) {
 				op.silu = true;
 				v[i] = O(0);
 				return true;
@@ -4940,7 +5032,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				const int mvr = highest ? 4 : std::min(4, pl->awq_mv_rows);
 				const int64_t Np = skein_awq_rows(K, N);
 				HostFill wf;
-				if (!check) wf = [K, N, Np, qb, sb, zb](uint8_t *d) { par_for(Np, 1, [&](int64_t lo, int64_t hi) { skein_awq_repack(qb, (const uint16_t *)sb, zb, d, K, N, lo, hi); }); };
+				if (!check) wf = [K, N, Np, qb, sb, zb](uint8_t *d) { par_for(Np, 1, [&](int64_t lo, int64_t hi) { skein_awq_repack(qb, (const uint16_t *)sb, zb, d, K, N, lo, hi); }, K); };
 				int64_t wne[4] = { (int64_t)skein_awq_bytes(K, N), 1, 1, 1 };
 				char key[96]; snprintf(key, sizeof key, "awq:%p:%p:%p", (const void *)qb, (const void *)sb, (const void *)zb);
 				ggml_tensor *wt = host_weight(GGML_TYPE_I8, wne, std::move(wf), key);
@@ -5173,6 +5265,9 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 	for (uint32_t k = 0; k < p->noutputs; k++) tr.uses[p->outputs[k]]++;
 	tr.res.resize(p->nsteps);
 	tr.find_lookups();
+	static const bool timing = getenv("SKEIN_TIMING") != nullptr;   /* (widen round 4) stderr: where a large plan's translation time goes, by step operation */
+	std::map<std::string, std::pair<double, int>> step_s;
+	auto tj = std::chrono::steady_clock::now();
 	if (!getenv("SKEIN_GGML_NO_JOIN") && !(pl->dev >= 0 && devs[pl->dev].unified)) tr.join_products();   /* (not where the weights are the host's: read
 	                                                                                                       * where they are, a joined weight would be a copy) */
 	std::map<std::string, size_t> per_op;
@@ -5182,8 +5277,15 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 	pl->gf = ggml_new_graph_custom(pl->gctx, nt, false);
 	tr.gf = pl->gf;
 	ggml_tensor *last_made = nullptr;
+	if (timing && !check) step_s["(join_products)"] = { std::chrono::duration<double>(std::chrono::steady_clock::now() - tj).count(), 1 };
 	for (uint32_t i = 0; i < p->nsteps; i++) {
+		auto ts = timing && !check ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
 		bool ok = tr.step(i);
+		if (timing && !check) {
+			auto &e = step_s[p->steps[i].op_name ? p->steps[i].op_name : "?"];
+			e.first += std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
+			e.second++;
+		}
 		if (!check) {
 			ggml_tensor *t = last_made ? ggml_get_next_tensor(tr.g, last_made) : ggml_get_first_tensor(tr.g);
 			for (; t; t = ggml_get_next_tensor(tr.g, t)) { pl->made[t] = p->steps[i].made; last_made = t; }
@@ -5199,6 +5301,12 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 			tr.v[i] = {};
 			tr.why[0] = 0;
 		}
+	}
+	if (timing && !check) {   /* the operations that took 0.1 s or more over the plan, the slowest first */
+		std::vector<std::pair<double, std::string>> v;
+		for (auto &e : step_s) if (e.second.first >= 0.1) v.push_back({ e.second.first, e.first + " (" + std::to_string(e.second.second) + ")" });
+		std::sort(v.rbegin(), v.rend());
+		for (auto &e : v) fprintf(stderr, "[timing] ggml: translation of %s %.2f s\n", e.second.c_str(), e.first);
 	}
 	for (uint32_t k = 0; k < p->noutputs; k++) {
 		int32_t sl = p->outputs[k];
@@ -5506,7 +5614,8 @@ void group_own_ops(ggml_cgraph *gf)
 		const ggml_tensor *t = ggml_graph_node(const_cast<ggml_cgraph *>(gf), k);
 		mix((uint64_t)t->op); mix((uint64_t)(uintptr_t)t->data); mix((uint64_t)t->type);
 		for (int a = 0; a < 4; a++) { mix((uint64_t)t->ne[a]); mix((uint64_t)t->nb[a]); }
-		const uint64_t *op = (const uint64_t *)t->op_params;
+		uint64_t op[GGML_MAX_OP_PARAMS / 8];   /* (copied: op_params is an int32_t array, a misaligned read as uint64_t; widen round 4, UBSan) */
+		memcpy(op, t->op_params, sizeof op);
 		for (size_t q = 0; q < GGML_MAX_OP_PARAMS / 8; q++) mix(op[q]);
 		for (int j = 0; j < GGML_MAX_SRC; j++) if (t->src[j]) { mix((uint64_t)(uintptr_t)t->src[j]->data); for (int a = 0; a < 4; a++) mix((uint64_t)t->src[j]->nb[a]); }
 	}
@@ -5523,7 +5632,7 @@ bool run_capturable(Plan *pl)
 		const ggml_tensor *t = ggml_graph_node(pl->gf, k);
 		if (t->op == GGML_OP_MUL_MAT_ID && !skein_mmid_capturable(t, dev)) return false;
 		if (own_op(t)) {
-			const void *u = ((const ggml_custom_op_params *)t->op_params)->userdata;
+			const void *u = custom_params(t).userdata;
 			if (u == &philox_own || u == &scatter_add_own || u == &scatter_max_own || u == &scatter_min_own) return false;
 		}
 	}
@@ -5555,7 +5664,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 		i0 = k + 1;
 		if (k == n) break;
 		ggml_tensor *t = ggml_graph_node(gf, k), *x = t->src[0], *w = t->src[1];
-		if (((const ggml_custom_op_params *)t->op_params)->userdata == &select_own) {
+		if (custom_params(t).userdata == &select_own) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			if (skein_select(pl->be, (const float *)t->src[0]->data, (const float *)t->src[1]->data, (const float *)t->src[2]->data, (float *)t->data, t->ne[0],
 			                 ggml_nelements(t->src[0]) == 1, ggml_nelements(t->src[1]) == 1, ggml_nelements(t->src[2]) == 1) != 0) return GGML_STATUS_FAILED;
@@ -5564,7 +5673,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 			return GGML_STATUS_FAILED;
 #endif
 		}
-		if (((const ggml_custom_op_params *)t->op_params)->userdata == &gather_own) {
+		if (custom_params(t).userdata == &gather_own) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			if (skein_gather_rows(pl->be, (const float *)t->src[0]->data, (const int32_t *)t->src[1]->data, (float *)t->data, t->src[0]->ne[0], t->src[1]->ne[0], t->src[1]->ne[1]) != 0) return GGML_STATUS_FAILED;
 			continue;
@@ -5572,7 +5681,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 			return GGML_STATUS_FAILED;
 #endif
 		}
-		if (((const ggml_custom_op_params *)t->op_params)->userdata == &add_norm_own) {
+		if (custom_params(t).userdata == &add_norm_own) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			float eps; memcpy(&eps, (const char *)t->op_params + 56, 4);
 			const int64_t H = t->ne[0], R = t->ne[1];
@@ -5582,7 +5691,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 			return GGML_STATUS_FAILED;
 #endif
 		}
-		if (const void *ud = ((const ggml_custom_op_params *)t->op_params)->userdata; ud == &quant_head_own[0] || ud == &quant_head_own[1]) {
+		if (const void *ud = custom_params(t).userdata; ud == &quant_head_own[0] || ud == &quant_head_own[1]) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			if (skein_qhead_argmax(pl->be, t->src[1]->data, t->src[2]->data, ud == &quant_head_own[1], (const float *)t->src[0]->data, (float *)t->data, t->src[0]->ne[0],
 			                       t->src[2]->ne[1], t->ne[0], pl->quant_head_sigmas) != 0) return GGML_STATUS_FAILED;
@@ -5591,7 +5700,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 			return GGML_STATUS_FAILED;
 #endif
 		}
-		if (((const ggml_custom_op_params *)t->op_params)->userdata == &argmax_own_op) {
+		if (custom_params(t).userdata == &argmax_own_op) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			if (skein_argmax(pl->be, (const float *)t->src[0]->data, (float *)t->data, t->src[0]->ne[0], t->ne[0]) != 0) return GGML_STATUS_FAILED;
 			continue;
@@ -5600,7 +5709,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 #endif
 		}
 		{
-			const char *ud = (const char *)((const ggml_custom_op_params *)t->op_params)->userdata;
+			const char *ud = (const char *)custom_params(t).userdata;
 			if (ud >= &awq_own[0][0][0] && ud < &awq_own[0][0][0] + sizeof awq_own) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
 				const int o = (int)(ud - &awq_own[0][0][0]);
@@ -5614,7 +5723,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 					for (int j = k + 1; j < n && more < 3; j++) {
 						const ggml_tensor *u = ggml_graph_node(gf, j);
 						if (no_op(u)) continue;
-						if (!own_op(u) || ((const ggml_custom_op_params *)u->op_params)->userdata != (const void *)ud || !same_x(u->src[0])) break;
+						if (!own_op(u) || custom_params(u).userdata != (const void *)ud || !same_x(u->src[0])) break;
 						more_y[more] = (float *)u->data; more_n[more] = u->ne[0]; more++;
 					}
 				if (staged) awq_left--;
@@ -5627,7 +5736,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 #endif
 			}
 		}
-		if (const void *ud = ((const ggml_custom_op_params *)t->op_params)->userdata; !pl->vis_ops.empty()) {
+		if (const void *ud = custom_params(t).userdata; !pl->vis_ops.empty()) {
 			const VisOp *op = nullptr;
 			for (const VisOp &x : pl->vis_ops) if ((const void *)&x == ud) op = &x;
 			if (op) {
@@ -5639,7 +5748,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 #endif
 			}
 		}
-		if (((const ggml_custom_op_params *)t->op_params)->userdata == &gemm_f16_own) {
+		if (custom_params(t).userdata == &gemm_f16_own) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			if (skein_gemm_f16(pl->be, w->data, (const float *)x->data, (float *)t->data, x->ne[0], t->ne[0], t->ne[1]) != 0) return GGML_STATUS_FAILED;
 			continue;
@@ -5647,7 +5756,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 			return GGML_STATUS_FAILED;
 #endif
 		}
-		if (const void *ud = ((const ggml_custom_op_params *)t->op_params)->userdata; !pl->ad_ops.empty()) {
+		if (const void *ud = custom_params(t).userdata; !pl->ad_ops.empty()) {
 			const AdOp *op = nullptr;
 			for (const AdOp &x : pl->ad_ops) if ((const void *)&x == ud) op = &x;
 			if (op) {
@@ -5661,7 +5770,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 #endif
 			}
 		}
-		if (const void *ud = ((const ggml_custom_op_params *)t->op_params)->userdata; ud == &conv_slots_own[0] || ud == &conv_slots_own[1]) {
+		if (const void *ud = custom_params(t).userdata; ud == &conv_slots_own[0] || ud == &conv_slots_own[1]) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			if (skein_conv_slots(pl->be, t->src[0]->data, t->src[1]->data, (const int32_t *)t->src[2]->data, (const float *)t->src[3]->data, (float *)t->data,
 			                     t->src[0]->type == GGML_TYPE_F16, ud == &conv_slots_own[1], t->ne[0], t->src[3]->ne[0], t->ne[2]) != 0) return GGML_STATUS_FAILED;
@@ -5670,7 +5779,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 			return GGML_STATUS_FAILED;
 #endif
 		}
-		if (((const ggml_custom_op_params *)t->op_params)->userdata == &gdn_slots_own) {
+		if (custom_params(t).userdata == &gdn_slots_own) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			const ggml_tensor *pool = t->src[5];
 			if (skein_gdn_slots(pl->be, (const float *)t->src[0]->data, (const float *)t->src[1]->data, (const float *)t->src[2]->data, (const float *)t->src[3]->data,
@@ -5682,7 +5791,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 			return GGML_STATUS_FAILED;
 #endif
 		}
-		if (((const ggml_custom_op_params *)t->op_params)->userdata == &philox_own) {   /* float(philox(seed, offset) >> shift): the scalars read when they are computed */
+		if (custom_params(t).userdata == &philox_own) {   /* float(philox(seed, offset) >> shift): the scalars read when they are computed */
 			ggml_backend_synchronize(pl->be);
 			auto scalar = [](const ggml_tensor *s) {
 				if (s->type == GGML_TYPE_I32) { int32_t v; ggml_backend_tensor_get(s, &v, 0, 4); return (int64_t)v; }
@@ -5696,8 +5805,8 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 			ggml_backend_tensor_set(t, f.data(), 0, n * sizeof(float));
 			continue;
 		}
-		if (((const ggml_custom_op_params *)t->op_params)->userdata == &scatter_max_own || ((const ggml_custom_op_params *)t->op_params)->userdata == &scatter_min_own) {
-			bool mx = ((const ggml_custom_op_params *)t->op_params)->userdata == &scatter_max_own;
+		if (custom_params(t).userdata == &scatter_max_own || custom_params(t).userdata == &scatter_min_own) {
+			bool mx = custom_params(t).userdata == &scatter_max_own;
 			ggml_backend_synchronize(pl->be);
 			const ggml_tensor *u = t->src[1], *ix = t->src[2];
 			int64_t R = x->ne[0], M = x->ne[1], N = ix->ne[0];
@@ -5724,7 +5833,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 			if (!(t->type == GGML_TYPE_I32 ? combine((int32_t)0) : combine(0.0f))) return GGML_STATUS_FAILED;
 			continue;
 		}
-		if (((const ggml_custom_op_params *)t->op_params)->userdata == &scatter_add_own) {
+		if (custom_params(t).userdata == &scatter_add_own) {
 			ggml_backend_synchronize(pl->be);
 			const ggml_tensor *u = t->src[1], *ix = t->src[2];
 			int64_t R = x->ne[0], M = x->ne[1], N = ix->ne[0];
@@ -5744,7 +5853,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 			continue;
 		}
 #ifdef SKEIN_GGML_CUDA_KERNELS
-		const bool det = ((const ggml_custom_op_params *)t->op_params)->userdata != nullptr;
+		const bool det = custom_params(t).userdata != nullptr;
 		if (skein_q4k_mma_mul(pl->be, w->data, (const float *)x->data, (float *)t->data, x->ne[0], t->ne[0], t->ne[1], det) != 0) return GGML_STATUS_FAILED;
 #else
 		(void)x; (void)w;
@@ -6981,6 +7090,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		for (auto &kv : pl->wkey) if (!shared.count(kv.first)) { wcache[kv.second] = { own, kv.first->buffer, kv.first->data }; }
 	}
 	for (auto &h : pl->held) h->users.insert(pl.get());
+	Upload up(pl->dev);   /* (widen round 4) through pinned staging memory where the device has it */
 	for (auto &wp : pl->wparams) {
 		const DLManagedTensorVersioned *t = p->params ? p->params[wp.first] : nullptr;
 		GT *gt = t ? gt_of(t) : nullptr;
@@ -6992,23 +7102,33 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		if (t->dl_tensor.device.device_type != kDLCPU || !contiguous(t->dl_tensor)) {   /* (another device's tensor, or a strided view: packed through the host) */
 			std::vector<uint8_t> b;
 			if (!host_bytes(t, b) || b.size() != ggml_nbytes(wp.second)) return fail(SK_E_UNSUPPORTED, "ggml: a weight in memory it cannot read");
-			ggml_backend_tensor_set(wp.second, b.data(), 0, b.size());
+			up.put(wp.second, b.data(), 0, b.size());
 			continue;
 		}
-		ggml_backend_tensor_set(wp.second, (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset, 0, ggml_nbytes(wp.second));
+		up.put(wp.second, (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset, 0, ggml_nbytes(wp.second));
 	}
-	for (ggml_tensor *t = ggml_get_first_tensor(pl->wctx); t; t = ggml_get_next_tensor(pl->wctx, t)) {
-		const char *nm = ggml_get_name(t);
-		if (nm[0] != 'w') continue;
-		size_t k = (size_t)atoi(nm + 1);
-		if (k >= pl->wdata.size()) continue;
-		if (pl->wdata[k].second && !shared.count(t) && t->data != lazy_mark) {   /* (written now, one weight at a time: the host holds one at most) */
-			HostBytes hb(ggml_nbytes(t));
-			pl->wdata[k].second(hb.data());
-			ggml_backend_tensor_set(t, hb.data(), 0, ggml_nbytes(t));
+	{   /* the weights made on the host: each made while the one before is copied (widen round 4: on a worker thread, one ahead, so the host holds
+		 * two at most; before, made and then written one at a time) */
+		std::vector<std::pair<ggml_tensor *, size_t>> fills;
+		for (ggml_tensor *t = ggml_get_first_tensor(pl->wctx); t; t = ggml_get_next_tensor(pl->wctx, t)) {
+			const char *nm = ggml_get_name(t);
+			if (nm[0] != 'w') continue;
+			size_t k = (size_t)atoi(nm + 1);
+			if (k >= pl->wdata.size()) continue;
+			if (pl->wdata[k].second && !shared.count(t) && t->data != lazy_mark) fills.push_back({ t, k });
+			else pl->wdata[k].second = nullptr;
 		}
-		pl->wdata[k].second = nullptr;
+		auto make = [pl = pl.get()](ggml_tensor *t, size_t k) { HostBytes hb(ggml_nbytes(t)); pl->wdata[k].second(hb.data()); pl->wdata[k].second = nullptr; return hb; };
+		std::future<HostBytes> ahead;
+		if (!fills.empty()) ahead = std::async(std::launch::async, make, fills[0].first, fills[0].second);
+		for (size_t i = 0; i < fills.size(); i++) {
+			HostBytes hb = ahead.get();
+			if (i + 1 < fills.size()) ahead = std::async(std::launch::async, make, fills[i + 1].first, fills[i + 1].second);
+			up.put(fills[i].first, hb.data(), 0, hb.size());   /* (staged before put() returns: hb can go) */
+		}
 	}
+	up.finish();
+	if (getenv("SKEIN_TIMING")) up.report();
 	/* (round 104) what this plan wrote to the device and what it shares with the graph's other plans (plan_info: weights_uploaded, weights_shared) */
 	pl->w_uploaded = pl->wbuf ? ggml_backend_buffer_get_size(pl->wbuf) : 0;
 	pl->w_shared = 0;
@@ -7425,17 +7545,20 @@ bool wbuf_restore(WBuf *h)
 	h->bytes = ggml_backend_buffer_get_size(nb);
 	FILE *sf = h->spill.empty() ? nullptr : fopen(h->spill.c_str(), "rb");
 	if (!h->spill.empty() && !sf) { fprintf(stderr, "skein ggml: the spilled weights in %s cannot be read: %s\n", h->spill.c_str(), strerror(errno)); abort(); }
-	for (size_t i = 0; i < h->tensors.size(); i++) {
-		ggml_tensor *t = h->tensors[i];
-		if (sf && h->saved_len[i]) {
-			std::vector<uint8_t> tmp(h->saved_len[i]);
-			if (fread(tmp.data(), 1, tmp.size(), sf) != tmp.size()) { fprintf(stderr, "skein ggml: the spilled weights in %s are short\n", h->spill.c_str()); abort(); }
-			ggml_backend_tensor_set(t, tmp.data(), 0, ggml_nbytes(t));
-			continue;
+	{
+		Upload up(h->dev);   /* (widen round 4) through pinned staging memory where the device has it */
+		for (size_t i = 0; i < h->tensors.size(); i++) {
+			ggml_tensor *t = h->tensors[i];
+			if (sf && h->saved_len[i]) {
+				std::vector<uint8_t> tmp(h->saved_len[i]);
+				if (fread(tmp.data(), 1, tmp.size(), sf) != tmp.size()) { fprintf(stderr, "skein ggml: the spilled weights in %s are short\n", h->spill.c_str()); abort(); }
+				up.put(t, tmp.data(), 0, ggml_nbytes(t));
+				continue;
+			}
+			if (!h->saved[i].empty()) { up.put(t, h->saved[i].data(), 0, ggml_nbytes(t)); continue; }
+			size_t off = 0;
+			for (auto &part : h->src[i]) { up.put(t, part.first, off, part.second); off += part.second; }
 		}
-		if (!h->saved[i].empty()) { ggml_backend_tensor_set(t, h->saved[i].data(), 0, ggml_nbytes(t)); continue; }
-		size_t off = 0;
-		for (auto &part : h->src[i]) { ggml_backend_tensor_set(t, part.first, off, part.second); off += part.second; }
 	}
 	for (WBuf::Ref &r : h->refs) { r.t->data = (char *)h->tensors[r.ti]->data + r.off; r.t->buffer = h->tensors[r.ti]->buffer; }
 	{

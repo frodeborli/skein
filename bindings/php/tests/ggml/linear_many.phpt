@@ -34,7 +34,9 @@ foreach ($cases as $name => [$xs, $O, $scale]) {
         if ($label === '') $own[$name] = $p->stats($g)['plans'][0]['backend_info']['own_nodes'] ?? 0;
         $n++;
         $worst = 0.0;
-        foreach ($want as $j => $v) $worst = max($worst, abs($v - $got[$j]) / ($rel * $bound[$j] + 1e-30));
+        // (widen round 4) plus the Float32 rounding of the bias's sum, outside the product's contract: with K = 1 a product can be small
+        // next to its bias, and that rounding alone was 2.02 times the product's bound (seed 1251267317, '[3, 100, 1] -> 5')
+        foreach ($want as $j => $v) $worst = max($worst, abs($v - $got[$j]) / ($rel * $bound[$j] + 2 ** -23 * abs($v) + 1e-30));
         if (!($worst <= 1.0)) { $bad++; printf("%s%s: %.3g times the contract's bound\n", $name, $label, $worst); }
     }
 }
