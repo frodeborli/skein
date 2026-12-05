@@ -54,6 +54,9 @@ const DTypeDesc dtypes[SK_DTYPE_COUNT] = {
 	{ "Q8_1", "q8_1", K_FLOAT, 8, 0, SK_DLPACK_QUANT + 7, 32, 36 },
 	{ "MXFP4", "mxfp4", K_FLOAT, 4, 0, SK_DLPACK_QUANT + 8, 32, 17 },
 	{ "NVFP4", "nvfp4", K_FLOAT, 4, 0, SK_DLPACK_QUANT + 9, 64, 36 },
+	{ "Q2_0", "q2_0", K_FLOAT, 2, 0, SK_DLPACK_QUANT + 10, 64, 18 },
+	{ "Q1_0", "q1_0", K_FLOAT, 1, 0, SK_DLPACK_QUANT + 11, 128, 18 },
+	{ "IQ4_NL", "iq4_nl", K_FLOAT, 4, 0, SK_DLPACK_QUANT + 12, 32, 18 },
 };
 
 static const double E2M1[16] = { 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6 };
@@ -94,6 +97,13 @@ static double quant_get(int dt, const uint8_t *base, int64_t i)
 		int e = (x >> 3) & 15, m = x & 7;
 		double sc = x == 0 || x == 0x7F ? 0 : e == 0 ? ldexp(m, -9) : ldexp(1 + m / 8.0, e - 7);
 		return (float)(E2M1[q] * sc);
+	}
+	case SK_Q2_0: return (float)((((b[2 + j / 4] >> (2 * (j % 4))) & 3) - 1) * h(0));   /* d, 16 bytes of 2-bit q: (q - 1) * d */
+	case SK_Q1_0: return (float)(((b[2 + j / 8] >> (j % 8)) & 1 ? 1 : -1) * h(0));      /* d, 16 bytes of bits: +d or -d */
+	case SK_IQ4_NL: {   /* d, 16 bytes as Q4_0: kvalues_iq4nl[q] * d */
+		static const int8_t kv[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+		int q = j < 16 ? (b[2 + j] & 15) : (b[2 + j - 16] >> 4);
+		return (float)(kv[q] * h(0));
 	}
 	case SK_Q4_K: {   /* d, dmin, 12 bytes of 6-bit scales and mins for 8 sub-blocks of 32, 128 bytes: chunks of 64 elements, the low nibbles the first 32 */
 		const uint8_t *sc = b + 4, *qs = b + 16;
@@ -214,7 +224,7 @@ void load(int dt, const uint8_t *p, int64_t i, wide *w)
 	case SK_BCOMPLEX32: w->cls = K_COMPLEX; w->re = buf_dec_BFLOAT16(ld<uint16_t>(p + i * 4)); w->im = buf_dec_BFLOAT16(ld<uint16_t>(p + i * 4 + 2)); return;
 	case SK_COMPLEX64: w->cls = K_COMPLEX; w->re = ld<float>(p + i * 8); w->im = ld<float>(p + i * 8 + 4); return;
 	case SK_COMPLEX128: w->cls = K_COMPLEX; w->re = ld<double>(p + i * 16); w->im = ld<double>(p + i * 16 + 8); return;
-	case SK_Q4_0: case SK_Q4_1: case SK_Q5_0: case SK_Q8_0: case SK_Q4_K: case SK_Q5_K: case SK_Q6_K: case SK_Q8_1: case SK_MXFP4: case SK_NVFP4: w->cls = K_FLOAT; w->re = quant_get(dt, p, i); return;
+	case SK_Q4_0: case SK_Q4_1: case SK_Q5_0: case SK_Q8_0: case SK_Q4_K: case SK_Q5_K: case SK_Q6_K: case SK_Q8_1: case SK_MXFP4: case SK_NVFP4: case SK_Q2_0: case SK_Q1_0: case SK_IQ4_NL: w->cls = K_FLOAT; w->re = quant_get(dt, p, i); return;
 	}
 }
 

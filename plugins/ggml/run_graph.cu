@@ -5,6 +5,9 @@
 // (GGML_CUDA_DISABLE_GRAPHS: they cannot be captured inside another capture).
 #include "common.cuh"
 #include "mmvq.cuh"
+#if __has_include("graph.cuh")
+#include "graph.cuh"   /* (ggml 0.19: ggml_cuda_graph is defined there) */
+#endif
 #include "ggml-backend-impl.h"
 
 /* whether ggml-cuda runs this MUL_MAT_ID without synchronizing its stream (ggml_cuda_graph_check_compability's rule, the same function) */

@@ -31,7 +31,7 @@
 #include "ggml-backend-impl.h"   /* (graph_optimize: ggml/src of the pinned tree) */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
-#include "ggml-impl.h"           /* (ggml_graph_view, ggml_custom_op_params) */
+#include "ggml-impl.h"           /* (struct ggml_cgraph, ggml_custom_op_params) */
 #pragma GCC diagnostic pop
 #include "vision.h"              /* (the own operations of convolutional models: conv2d, the norms, nearest upsampling, attention and products of many rows) */
 
@@ -99,6 +99,20 @@ static void sk_tensor_get_async(ggml_backend_t be, const ggml_tensor *t, void *d
 #define ggml_backend_tensor_get sk_tensor_get
 #define ggml_backend_tensor_set_async sk_tensor_set_async
 #define ggml_backend_tensor_get_async sk_tensor_get_async
+#endif
+
+/* nodes i0 .. i1 - 1 of a graph as a graph of their own, as ggml_graph_view() of ggml-impl.h makes it (not exported since ggml 0.19) */
+static ggml_cgraph graph_view(ggml_cgraph *g, int i0, int i1)
+{
+	ggml_cgraph v = *g;
+	v.size = 0; v.n_nodes = i1 - i0; v.n_leafs = 0; v.nodes = g->nodes + i0; v.grads = nullptr; v.grad_accs = nullptr; v.leafs = nullptr; v.uid = 0;
+	return v;
+}
+
+#ifdef SKEIN_GGML_PREC_ACC
+/* (ggml 0.19) one setter of an operation's accumulation precision, ggml_prec_set_acc(), in place of one per operation */
+static inline void ggml_mul_mat_set_prec(ggml_tensor *a, ggml_prec p) { ggml_prec_set_acc(a, p); }
+static inline void ggml_flash_attn_ext_set_prec(ggml_tensor *a, ggml_prec p) { ggml_prec_set_acc(a, p); }
 #endif
 
 namespace {
@@ -347,6 +361,11 @@ ggml_type gtype(int dt)
 	case SK_Q6_K: return GGML_TYPE_Q6_K;
 	case SK_MXFP4: return GGML_TYPE_MXFP4;
 	case SK_NVFP4: return GGML_TYPE_NVFP4;
+#ifdef SKEIN_GGML_HAS_Q2_0
+	case SK_Q2_0: return GGML_TYPE_Q2_0;
+	case SK_Q1_0: return GGML_TYPE_Q1_0;
+#endif
+	case SK_IQ4_NL: return GGML_TYPE_IQ4_NL;
 	}
 	return GGML_TYPE_COUNT;
 }
@@ -869,6 +888,7 @@ struct Plan {
 	float quant_head_sigmas = 6.0f;         /* option quant_head_sigmas=<x>: the candidates' bound, in standard deviations of the 4-bit copy's error */
 	bool add_norm = true;                   /* (round 96) Tr::add_norm(); option add_norm=off: the add and the norm apart */
 	bool map_lookups = false;               /* (round 96) tables only looked up in are read where they are in host memory, mapped for the device (ggml-cuda) */
+	std::vector<ggml_context *> dctxs;      /* (ggml 0.19) the views that keep tensors allocated for a fused kernel (optimize_graph) */
 	ggml_context *mctx = nullptr;           /* those tables' tensors, their buffers (the host's memory) and the ranges mapped for them */
 	std::vector<ggml_backend_buffer_t> mbufs;
 	std::vector<std::pair<const void *, size_t>> hmaps;
@@ -945,6 +965,7 @@ struct Plan {
 		if (alloc && alloc->last == this) alloc->last = nullptr;   /* (a later plan at this address is not this one) */
 		if (ibuf) ggml_backend_buffer_free(ibuf);
 		if (gctx) ggml_free(gctx);
+		for (ggml_context *c : dctxs) ggml_free(c);
 		if (ictx) ggml_free(ictx);
 		for (ggml_backend_buffer_t b : lbufs) ggml_backend_buffer_free(b);
 		if (lctx) ggml_free(lctx);
@@ -5488,7 +5509,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 		bool work = false;
 		for (int j = i0; j < k && !work; j++) work = !no_op(ggml_graph_node(gf, j));
 		if (work) {
-			ggml_cgraph part = ggml_graph_view(gf, i0, k);
+			ggml_cgraph part = graph_view(gf, i0, k);
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			if (!g_run_graphs && pl->run_graph && !g_no_run_graphs && devs[pl->dev].cuda) skein_ggml_graph_off(pl->be, part.nodes[0], pl->ggml_graphs_off);
 #endif
@@ -6544,15 +6565,55 @@ bool g_supports(void *, const sk_program *p, char *why, size_t whylen)
  * (An order changes which neighbouring kernels a backend fuses: ggml-vulkan's AdamW gradients in tests/ggml/grad.phpt moved from 5e-3 of the
  * reference to 5.8e-3, within the 1e-2 README-PHP.md gives for the GPUs' gradients.)
  * Sets compute_bytes; false: no order fits ggml's allocator */
+/* the backend's own reordering of the graph (graph_optimize). Since ggml 0.19 the backend also asks for tensors to stay allocated until a node
+ * (a fused kernel there reads them: ggml-cuda's gate + up + GLU product of MMQ): as ggml_backend_sched does, an empty view after that node
+ * takes them as sources, so the allocator frees them only after it. Where the graph has no room for those nodes, the tensors are kept as outputs */
+void optimize_graph(Plan *pl, ggml_cgraph *gf)
+{
+	if (!pl->be->iface.graph_optimize) return;
+#ifdef SKEIN_GGML_OPTIMIZE_PARAMS
+	std::vector<std::pair<ggml_tensor *, ggml_tensor *>> deps;   /* (until, kept) */
+	ggml_backend_graph_optimize_params prm = { [](void *u, ggml_tensor *t, ggml_tensor *until) { ((std::vector<std::pair<ggml_tensor *, ggml_tensor *>> *)u)->push_back({ until, t }); }, &deps };
+	pl->be->iface.graph_optimize(pl->be, gf, &prm);
+	if (deps.empty()) return;
+	std::unordered_map<ggml_tensor *, std::vector<ggml_tensor *>> keep;
+	for (auto &d : deps) { auto &k = keep[d.first]; if (std::find(k.begin(), k.end(), d.second) == k.end()) k.push_back(d.second); }
+	size_t extra = 0;
+	for (auto &k : keep) extra += (k.second.size() + GGML_MAX_SRC - 1) / GGML_MAX_SRC;
+	if ((size_t)gf->n_nodes + extra > (size_t)gf->size) {
+		for (auto &d : deps) d.second->flags |= GGML_TENSOR_FLAG_OUTPUT;
+		return;
+	}
+	ggml_init_params ip = { extra * ggml_tensor_overhead(), nullptr, true };
+	ggml_context *c = ggml_init(ip);
+	pl->dctxs.push_back(c);
+	std::vector<ggml_tensor *> order;
+	order.reserve((size_t)gf->n_nodes + extra);
+	for (int j = 0; j < gf->n_nodes; j++) {
+		order.push_back(gf->nodes[j]);
+		auto it = keep.find(gf->nodes[j]);
+		if (it == keep.end()) continue;
+		for (size_t k = 0; k < it->second.size(); k += GGML_MAX_SRC) {
+			ggml_tensor *dep = ggml_view_tensor(c, it->second[k]);
+			for (size_t s2 = 0; s2 < GGML_MAX_SRC && k + s2 < it->second.size(); s2++) dep->src[s2] = it->second[k + s2];
+			order.push_back(dep);
+		}
+	}
+	gf->n_nodes = (int)order.size();
+	std::copy(order.begin(), order.end(), gf->nodes);
+#else
+	pl->be->iface.graph_optimize(pl->be, gf);
+#endif
+}
+
 bool order_for_memory(Plan *pl)
 {
 	ggml_cgraph *gf = pl->gf;
 	std::vector<ggml_tensor *> was(gf->nodes, gf->nodes + gf->n_nodes);
 	auto rebuild = [&](const std::vector<ggml_tensor *> &order) {
-		gf->n_nodes = 0; gf->n_leafs = 0;
-		ggml_hash_set_reset(&gf->visited_hash_set);
+		ggml_graph_clear(gf);
 		for (ggml_tensor *t : order) ggml_build_forward_expand(gf, t);
-		if (pl->be->iface.graph_optimize) pl->be->iface.graph_optimize(pl->be, gf);   /* (as compile() does to the first order) */
+		optimize_graph(pl, gf);   /* (as compile() does to the first order) */
 		if (pl->own_ops) group_own_ops(gf);
 		writes_after_reads(gf, &pl->state_pairs);
 	};
@@ -6598,7 +6659,7 @@ bool order_for_memory(Plan *pl)
 		if (gf->n_nodes == (int)was.size() && measure_values(pl->alloc->ga, gf, nullptr, nullptr, &b) && (!ok || b < best)) { best = b; ok = true; pick = (int)k; }
 	}
 	if (pick != (int)orders.size() - 1) {
-		if (pick < 0) { gf->n_nodes = 0; gf->n_leafs = 0; ggml_hash_set_reset(&gf->visited_hash_set); for (ggml_tensor *t : was) ggml_build_forward_expand(gf, t); }   /* (was: optimized and grouped already) */
+		if (pick < 0) { ggml_graph_clear(gf); for (ggml_tensor *t : was) ggml_build_forward_expand(gf, t); }   /* (was: optimized and grouped already) */
 		else rebuild(orders[pick]);
 	}
 	pl->compute_bytes = best;
@@ -6759,8 +6820,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	 * fewer barriers (Llama 3.2 1B: 321 -> 354 tok/s), and keeps the fusions it knows next to each other. Not public API: ggml-backend-impl.h of the
 	 * pinned ggml tree; a tree without the member is a compile error here, not a silent loss. The translation also expands some nodes in the order
 	 * the fusions want (a rope with its view and set_rows, the experts' weighting after their product, the residual add after their sum) */
-	static_assert(sizeof(((ggml_backend_i *)nullptr)->graph_optimize) == sizeof(void (*)(ggml_backend_t, ggml_cgraph *)), "ggml_backend_i.graph_optimize");
-	if (pl->be->iface.graph_optimize) pl->be->iface.graph_optimize(pl->be, pl->gf);
+	optimize_graph(pl.get(), pl->gf);
 	if (pl->own_ops) group_own_ops(pl->gf);
 	writes_after_reads(pl->gf, &pl->state_pairs);
 

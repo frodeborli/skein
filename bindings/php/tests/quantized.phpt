@@ -1,5 +1,5 @@
 --TEST--
-quantized(): GGUF's block formats as tensors of libskein over their bytes; cast() dequantises them bit for bit as llama.cpp's to_float() does (the digests are of llama.cpp's output for these bytes), and the dequantised values compose; every other operation on them is an error
+quantized(): GGUF's block formats as tensors of libskein over their bytes; cast() dequantises them bit for bit as llama.cpp's to_float() does (the digests are of llama.cpp's output for these bytes), and the dequantised values compose; every other operation on them is an error (Q2_0, Q1_0, IQ4_NL: the digests of llama.cpp gguf-py's dequantize() of these bytes, ggml 0.19)
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip'); ?>
 --FILE--
@@ -8,7 +8,8 @@ use Buffers\{Buffer, DType};
 use Skein\Graph;
 use Skein\{Add, Cast, Contiguous, MatMul, Permute, Quantized};
 
-$fmts = ['q4_0' => [32, 18, [0]], 'q4_1' => [32, 20, [0, 2]], 'q5_0' => [32, 22, [0]], 'q8_0' => [32, 34, [0]], 'q4_k' => [256, 144, [0, 2]], 'q5_k' => [256, 176, [0, 2]], 'q6_k' => [256, 210, [208]]];
+$fmts = ['q4_0' => [32, 18, [0]], 'q4_1' => [32, 20, [0, 2]], 'q5_0' => [32, 22, [0]], 'q8_0' => [32, 34, [0]], 'q4_k' => [256, 144, [0, 2]], 'q5_k' => [256, 176, [0, 2]], 'q6_k' => [256, 210, [208]],
+    'q2_0' => [64, 18, [0]], 'q1_0' => [128, 18, [0]], 'iq4_nl' => [32, 18, [0]]];
 foreach ($fmts as $f => [$bs, $bb, $scales]) {
     mt_srand(11);
     $rows = 2; $nb = 3; $k = $nb * $bs;
@@ -36,8 +37,11 @@ q8_0 NULL tensor 12160f0641bc6a1558d2c55150bfd165286d38fe
 q4_k NULL tensor c36b8548a448322a84f4cde0f631d4df87bbc232
 q5_k NULL tensor c2b040bd05930d3872c5991e5469a7eac6be37e3
 q6_k NULL tensor 40a164279411660a3c4c61364476832dcd69d797
+q2_0 NULL tensor 60298e66af37c231a5c24e8239e4ef2c8d14253d
+q1_0 NULL tensor 16cca05fdcb85f3fa2c0720838e1fc547257f7b2
+iq4_nl NULL tensor 6677ee3bc9897df03b280ae1a25f27dae9b10ee5
 [[8,8]]
 TypeError: add() cannot read a Q4_0 tensor: cast() it to a floating point dtype (the dequantisation) first
 TypeError: a Q4_0 tensor dequantises to a floating point dtype, not Int32
 ValueError: Skein\Quantized::__construct(): Argument #3 ($shape) must end in a whole number of blocks of 32
-ValueError: Skein\Quantized::__construct(): Argument #2 ($format) must be one of q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k, mxfp4, nvfp4
+ValueError: Skein\Quantized::__construct(): Argument #2 ($format) must be one of q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k, mxfp4, nvfp4, q2_0, q1_0, iq4_nl

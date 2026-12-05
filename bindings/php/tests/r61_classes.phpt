@@ -154,7 +154,7 @@ ArgumentCountError: Skein\Reshape::__construct() expects exactly 2 arguments, 1 
 TypeError: Skein\Softmax::__construct(): Argument #2 ($axis) must be of type int, string given
 TypeError: Skein\Scan::__construct(): Argument #1 ($body) must be of type callable, string given
 ValueError: Skein\Cast::__construct(): Argument #2 ($dtype) must be a Buffers\DType or 'q8_1' (the one block format Skein quantises into)
-ValueError: Skein\Quantized::__construct(): Argument #2 ($format) must be one of q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k, mxfp4, nvfp4
+ValueError: Skein\Quantized::__construct(): Argument #2 ($format) must be one of q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k, mxfp4, nvfp4, q2_0, q1_0, iq4_nl
 -- new classes: Topk, Dim, Constant
 [[0.11999999731779099,0.10999999940395355],[0.15000000596046448,0.14000000059604645]] [[0,1],[0,1]]
 Skein\Dim Dim 2 Skein\Dim 3

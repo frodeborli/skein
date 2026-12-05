@@ -293,7 +293,7 @@ final class Parameter extends Expression
 }
 
 /**
- * A block-quantised tensor (GGUF's formats, bit for bit: "q4_0", "q4_1", "q5_0", "q8_0", "q4_k", "q5_k", "q6_k"; and ggml's "mxfp4", "nvfp4") over
+ * A block-quantised tensor (GGUF's formats, bit for bit: "q4_0", "q4_1", "q5_0", "q8_0", "q4_k", "q5_k", "q6_k"; and ggml's "mxfp4", "nvfp4", "q2_0", "q1_0", "iq4_nl") over
  * $bytes, a contiguous UInt8 Tensor of its blocks (a view of a mapped GGUF file stays one: nothing is copied). $shape: the logical shape, the last
  * dimension a whole number of blocks (32; 256 for q4_k). Only a Cast reads it: the dequantisation, whose values are llama.cpp's (Float32, then
  * rounded to the target). Its dtype is not one of Buffers\DType: $dtype is null. Every block-quantised tensor Skein makes (a GGUF model's
