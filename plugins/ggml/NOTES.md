@@ -953,12 +953,18 @@ Float32): the product itself is not what separates a Float16 product here from P
   reshape of the router's top-k indices [.., T, k]: the plugin now takes the last axis of that tensor as n_used and the rest as n_tokens
   (ids [k, T], the activation [K, k, T]), the product llama.cpp builds, which ggml-cuda and ggml-vulkan run per expert over the tokens that chose it
   (MMQ by expert: each expert's weights read once for a prefill chunk). Granite-MoE 1B pp512 15113, Qwen3.8-35B-A3B pp512 2552 (llama.cpp 3435; the
-  last 0.74x is not the products, not looked at); decode B=8 of the 35B 458 -> 523 (llama.cpp 450); B=1 unchanged.
+  last 0.74x is not the products, not looked at); decode B=8 of the 35B 458 -> 523 (llama.cpp 450); B=1 unchanged. Numerics: the grouped products move
+  the logits more than the per-token ones did: Granite-MoE 3B's prompt 5, last position: top logit 23.82 grouped, 24.11 per token, llama.cpp CUDA 24.22
+  (largest difference between the two paths over the logits 1.62 of 23.8); its greedy contract went from 561 to 321 equal positions and prompt 5 token 25
+  is no longer within the CPU arbiter's tie (Skein's token is neither of the CPU's two best); the 1B 576 -> 535 and the 35B stay within the contract.
+  Not explained (llama.cpp's own path for more than 8 tokens is the same ggml code). SKEIN_GGML_NO_EXPERT_GROUP=1 (read when the plan is made) gives
+  the per-token products back, for a comparison.
+  ggml-cpu: the same products (Q4_0/Q5_0/Q8_0 experts) for the CPU too: Mixtral 8x7B Q4_0 on ggml-cpu fits (the per-token gather made 90 GB of rows).
 - `attention` and `attention_kv` have a `softcap` attribute (0: none): scores = cap * tanh(scores / cap) before the mask (Gemma 2: 50). ggml's
   flash attention takes it as `logit_softcap`; ggml-cuda has it for head dimensions 128, 256 and 512 only (the other instances are not compiled:
   "no device code compatible"), so the plugin declines the operation for other head dimensions and the decomposition runs. The PJRT plugin and the
   ONNX writer decline a softcap too (cuDNN's fused attention and GroupQueryAttention's definitions as the plugin's claim: the decomposition).
-- A Q4_0, Q4_1 or Q5_0 weight (Ollama's default files of Gemma 2 and Mixtral) was a dense Float32 weight under numerics 'auto': the model's `act()`
+- A Q4_0 or Q5_0 weight (Ollama's default files of Gemma 2 and Mixtral; Q4_1 keeps its path: the AWQ products are bit for bit those of a Q4_1 file) was a dense Float32 weight under numerics 'auto': the model's `act()`
   kept the activation unquantised for these formats and the plugin dequantised the weight once (Gemma 2 2B: 7.7 GB of weights, 91 tok/s). Now
   the activation is quantised to Q8_1 (as the other block formats) and handed to ggml as its source, for any number of rows (the offset of these
   formats is folded with the float sum of the original activation, which ggml-cuda's Q8_1 holds: the dequantised values' sum is not it): the

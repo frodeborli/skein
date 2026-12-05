@@ -3343,7 +3343,7 @@ bool Tr::step(uint32_t i)
 		/* (the batch form: ids [B, T * k], x [B, T * k, 1, in], the permute [0, 1, 3, 2]: the same product over every id in a row) */
 		bool exp_perm = bs.kind == SK_STEP_OP && bs.op == SKOP_PERMUTE_DIMS && ((bs.ndim == 3 && bs.iv[0] == 0 && bs.iv[1] == 2 && bs.iv[2] == 1)
 			|| (bs.ndim == 4 && bs.iv[0] == 0 && bs.iv[1] == 1 && bs.iv[2] == 3 && bs.iv[3] == 2));
-		if ((float_qmm || (aq && !cpu)) && exp_perm) {
+		if ((float_qmm || aq) && exp_perm) {
 			const sk_step &cs = p->steps[bs.operands[0]];
 			const sk_step *tk = cs.kind == SK_STEP_OP && cs.op == SKOP_CAST ? &p->steps[cs.operands[0]] : &cs;
 			int nd = bs.ndim;
@@ -3352,7 +3352,10 @@ bool Tr::step(uint32_t i)
 				ggml_tensor *W = v[tk->operands[0]].t, *ids = v[tk->operands[1]].t;
 				int64_t k = 1, rows = 1, K = a.dims[nd - 1];
 				for (int d = 0; d < nd - 2; d++) { k *= p->steps[tk->operands[1]].dims[d]; rows *= a.dims[d]; }
-				if (k > 0 && (rows == 1 || rows == k) && W->ne[0] == K) {
+				/* (archs round 3) ggml-cpu's integer products quantise to Q8_0 for these types (the K-quants to Q8_K, which the Q8_1 values are not: those gather and dequantise
+				 * the chosen experts below, per token: Mixtral's 26 GB did not fit the 40 GB cap) */
+				const bool cpu_q8 = W->type == GGML_TYPE_Q4_0 || W->type == GGML_TYPE_Q5_0 || W->type == GGML_TYPE_Q8_0 || W->type == GGML_TYPE_Q4_1 || W->type == GGML_TYPE_Q5_1;
+				if (k > 0 && (rows == 1 || rows == k) && W->ne[0] == K && (!cpu || float_qmm || cpu_q8)) {
 					/* (ggml-cuda's integer product for one token, MMVQ, quantises the activation's source itself: no quantise/dequantise pair; see below) */
 					ggml_tensor *src_ = aq && !float_qmm ? v[p->steps[a.operands[0]].operands[0]].t : O(0).t;
 					/* (round 3) the experts a token chose, as ggml_mul_mat_id wants them: ids [n_used, n_tokens]. The ids of a mixture are the reshape of the router's
@@ -3366,7 +3369,7 @@ bool Tr::step(uint32_t i)
 							const sk_step &rs = p->steps[is.operands[0]];
 							int64_t last = rs.ndim >= 2 ? rs.dims[rs.ndim - 1] : 0, n = 1;
 							for (int d = 0; d < rs.ndim; d++) n *= rs.dims[d];
-							if (last > 0 && n == k && k % last == 0 && rows == k) n_used = last;
+							if (last > 0 && n == k && k % last == 0 && rows == k && !getenv("SKEIN_GGML_NO_EXPERT_GROUP")) n_used = last;
 						}
 					}
 					const int64_t n_tok = k / n_used;
@@ -3420,10 +3423,10 @@ bool Tr::step(uint32_t i)
 				int64_t rows = ggml_nelements(v[s.operands[0]].t) / v[s.operands[0]].t->ne[0];
 				auto mf = pl->mmq_from.find((int)wq);
 				if (cuda && q8_dot && !float_qmm && mf != pl->mmq_from.end() && mf->second > 0 && rows >= mf->second && rows <= 8 && wt->ne[2] == 1 && wt->ne[3] == 1) mmq_pad = 9 - rows;
-				/* (archs round 3) Q4_0, Q4_1, Q5_0 too, for any number of rows: their offset is folded with the float sum of the activation (ggml-cuda's Q8_1 holds it
-				 * with the original values), which the quantised values' sum is not; ggml quantising the source itself is llama.cpp's product as it is (Gemma 2's
-				 * Q4_0 files: the greedy tokens left llama.cpp's with the dequantised activation) */
-				if (q8_dot && !float_qmm && (cpu || (rows <= 8 && !mmq_pad) || wq == GGML_TYPE_Q8_0 || wq == GGML_TYPE_Q6_K || wq == GGML_TYPE_Q4_0 || wq == GGML_TYPE_Q4_1 || wq == GGML_TYPE_Q5_0 || wq == GGML_TYPE_Q5_1)) direct = true;
+				/* (archs round 3) Q4_0 and Q5_0 too, for any number of rows (not Q4_1: the AWQ products are bit for bit those of a Q4_1 file, awq_products.phpt). Their
+				 * offset is folded with the float sum of the original activation, which ggml-cuda's Q8_1 holds and the quantised values' sum is not: ggml quantising
+				 * the source itself is llama.cpp's product as it is (Gemma 2's Q4_0 files: the greedy tokens left llama.cpp's with the dequantised activation) */
+				if (q8_dot && !float_qmm && (cpu || (rows <= 8 && !mmq_pad) || wq == GGML_TYPE_Q8_0 || wq == GGML_TYPE_Q6_K || wq == GGML_TYPE_Q4_0 || wq == GGML_TYPE_Q5_0)) direct = true;
 #ifdef SKEIN_GGML_CUDA_KERNELS
 				/* numerics 'exact' at matmul precision 'medium' (prefer 'speed'), ggml-cuda: a Q4_K weight stays Q4_K (as ggml holds it, 4.5 bits a weight) and the
 				 * product is the plugin's own (marlin.cu, marlin_q4k.cuh: the activation scaled per row and superblock by a power of two and rounded to fp16,
