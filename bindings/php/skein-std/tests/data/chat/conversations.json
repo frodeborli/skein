@@ -1,0 +1,303 @@
+[
+ {
+  "id": "system-user",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a helpful assistant."
+   },
+   {
+    "role": "user",
+    "content": "Hello!"
+   }
+  ]
+ },
+ {
+  "id": "multi-turn",
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is 2+2?"
+   },
+   {
+    "role": "assistant",
+    "content": "4"
+   },
+   {
+    "role": "user",
+    "content": "And 3+3?"
+   }
+  ]
+ },
+ {
+  "id": "no-generation-prompt",
+  "add_generation_prompt": false,
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Name a colour."
+   },
+   {
+    "role": "assistant",
+    "content": "Blue."
+   }
+  ]
+ },
+ {
+  "id": "tools",
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "The current weather in a city",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "The city"
+       },
+       "unit": {
+        "type": "string",
+        "enum": [
+         "celsius",
+         "fahrenheit"
+        ]
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "system",
+    "content": "You can look the weather up."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Oslo?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call00001",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "Oslo",
+        "unit": "celsius"
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call00001",
+    "name": "get_weather",
+    "content": "{\"temperature\": 3, \"sky\": \"cloudy\"}"
+   }
+  ]
+ },
+ {
+  "id": "tools-no-call",
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "add",
+     "description": "Adds two numbers",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "a": {
+        "type": "number"
+       },
+       "b": {
+        "type": "number"
+       }
+      },
+      "required": [
+       "a",
+       "b"
+      ]
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "Add 2 and 3 & tell me <why>."
+   }
+  ]
+ },
+ {
+  "id": "reasoning",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "assistant",
+    "content": "Hello! How can I help?",
+    "reasoning_content": "The user greets me."
+   },
+   {
+    "role": "user",
+    "content": "Tell me a joke."
+   }
+  ]
+ },
+ {
+  "id": "no-thinking",
+  "kwargs": {
+   "enable_thinking": false
+  },
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ]
+ },
+ {
+  "id": "parts",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "image"
+     },
+     {
+      "type": "text",
+      "text": "What is in the picture? Ünïcödé ✓"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": "assistant-think-in-content",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Q1"
+   },
+   {
+    "role": "assistant",
+    "content": "<think>\nreasoning here\n</think>\n\nA1"
+   },
+   {
+    "role": "user",
+    "content": "Q2"
+   }
+  ]
+ },
+ {
+  "id": "parallel-calls-string-args",
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "The current weather in a city",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "The city"
+       },
+       "unit": {
+        "type": "string",
+        "enum": [
+         "celsius",
+         "fahrenheit"
+        ]
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Oslo and Bergen?"
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+     {
+      "id": "call00001",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Oslo\"}"
+      }
+     },
+     {
+      "id": "call00002",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Bergen\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call00001",
+    "name": "get_weather",
+    "content": "3 degrees"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call00002",
+    "name": "get_weather",
+    "content": "5 degrees"
+   },
+   {
+    "role": "assistant",
+    "content": "Oslo 3, Bergen 5."
+   },
+   {
+    "role": "user",
+    "content": "Thanks"
+   }
+  ]
+ },
+ {
+  "id": "long-system-quotes",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Rules:\n- say \"hi\"\n- use 'quotes' \\ backslash\n\n  indented"
+   },
+   {
+    "role": "user",
+    "content": "  spaced  \n"
+   }
+  ]
+ }
+]

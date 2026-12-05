@@ -1,0 +1,539 @@
+{
+ "templates": {
+  "deepseek-r1.jinja": {
+   "system-user": {
+    "output": "<s>You are a helpful assistant.<｜User｜>Hello!<｜Assistant｜>"
+   },
+   "multi-turn": {
+    "output": "<s><｜User｜>What is 2+2?<｜Assistant｜>4<｜end▁of▁sentence｜><｜User｜>And 3+3?<｜Assistant｜>"
+   },
+   "no-generation-prompt": {
+    "output": "<s>Be brief.<｜User｜>Name a colour.<｜Assistant｜>Blue.<｜end▁of▁sentence｜>"
+   },
+   "tools": {
+    "error": "TypeError: can only concatenate str (not \"dict\") to str"
+   },
+   "tools-no-call": {
+    "output": "<s><｜User｜>Add 2 and 3 & tell me <why>.<｜Assistant｜>"
+   },
+   "reasoning": {
+    "output": "<s><｜User｜>Hi<｜Assistant｜>Hello! How can I help?<｜end▁of▁sentence｜><｜User｜>Tell me a joke.<｜Assistant｜>"
+   },
+   "no-thinking": {
+    "output": "<s><｜User｜>Hi<｜Assistant｜>"
+   },
+   "parts": {
+    "error": "TypeError: can only concatenate str (not \"list\") to str"
+   },
+   "assistant-think-in-content": {
+    "output": "<s><｜User｜>Q1<｜Assistant｜>\n\nA1<｜end▁of▁sentence｜><｜User｜>Q2<｜Assistant｜>"
+   },
+   "parallel-calls-string-args": {
+    "error": "TypeError: argument of type 'NoneType' is not iterable"
+   },
+   "long-system-quotes": {
+    "output": "<s>Rules:\n- say \"hi\"\n- use 'quotes' \\ backslash\n\n  indented<｜User｜>  spaced  \n<｜Assistant｜>"
+   }
+  },
+  "deepseek-v3.jinja": {
+   "system-user": {
+    "output": "<s>You are a helpful assistant.<｜User｜>Hello!<｜Assistant｜>"
+   },
+   "multi-turn": {
+    "output": "<s><｜User｜>What is 2+2?<｜Assistant｜>4<｜end▁of▁sentence｜><｜User｜>And 3+3?<｜Assistant｜>"
+   },
+   "no-generation-prompt": {
+    "output": "<s>Be brief.<｜User｜>Name a colour.<｜Assistant｜>Blue.<｜end▁of▁sentence｜>"
+   },
+   "tools": {
+    "output": "<s>You can look the weather up.<｜User｜>Weather in Oslo?<｜Assistant｜><｜end▁of▁sentence｜><｜tool▁outputs▁begin｜><｜tool▁output▁begin｜>{\"temperature\": 3, \"sky\": \"cloudy\"}<｜tool▁output▁end｜><｜tool▁outputs▁end｜>"
+   },
+   "tools-no-call": {
+    "output": "<s><｜User｜>Add 2 and 3 & tell me <why>.<｜Assistant｜>"
+   },
+   "reasoning": {
+    "output": "<s><｜User｜>Hi<｜Assistant｜>Hello! How can I help?<｜end▁of▁sentence｜><｜User｜>Tell me a joke.<｜Assistant｜>"
+   },
+   "no-thinking": {
+    "output": "<s><｜User｜>Hi<｜Assistant｜>"
+   },
+   "parts": {
+    "error": "TypeError: can only concatenate str (not \"list\") to str"
+   },
+   "assistant-think-in-content": {
+    "output": "<s><｜User｜>Q1<｜Assistant｜><think>\nreasoning here\n</think>\n\nA1<｜end▁of▁sentence｜><｜User｜>Q2<｜Assistant｜>"
+   },
+   "parallel-calls-string-args": {
+    "output": "<s><｜User｜>Weather in Oslo and Bergen?<｜Assistant｜><｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n```json\n{\"city\": \"Oslo\"}\n```<｜tool▁call▁end｜>\n<｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n```json\n{\"city\": \"Bergen\"}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜><｜end▁of▁sentence｜><｜tool▁outputs▁begin｜><｜tool▁output▁begin｜>3 degrees<｜tool▁output▁end｜>\n<｜tool▁output▁begin｜>5 degrees<｜tool▁output▁end｜><｜tool▁outputs▁end｜>Oslo 3, Bergen 5.<｜end▁of▁sentence｜><｜User｜>Thanks<｜Assistant｜>"
+   },
+   "long-system-quotes": {
+    "output": "<s>Rules:\n- say \"hi\"\n- use 'quotes' \\ backslash\n\n  indented<｜User｜>  spaced  \n<｜Assistant｜>"
+   }
+  },
+  "granite.jinja": {
+   "system-user": {
+    "output": "<|start_of_role|>system<|end_of_role|>You are a helpful assistant.<|end_of_text|>\n<|start_of_role|>user<|end_of_role|>Hello!<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+   },
+   "multi-turn": {
+    "output": "<|start_of_role|>system<|end_of_role|>Knowledge Cutoff Date: April 2024.\nToday's Date: December 05, 2026.\nYou are Granite, developed by IBM. You are a helpful AI assistant.<|end_of_text|>\n<|start_of_role|>user<|end_of_role|>What is 2+2?<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>4<|end_of_text|>\n<|start_of_role|>user<|end_of_role|>And 3+3?<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+   },
+   "no-generation-prompt": {
+    "output": "<|start_of_role|>system<|end_of_role|>Be brief.<|end_of_text|>\n<|start_of_role|>user<|end_of_role|>Name a colour.<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>Blue.<|end_of_text|>\n"
+   },
+   "tools": {
+    "output": "<|start_of_role|>system<|end_of_role|>You can look the weather up.<|end_of_text|>\n<|start_of_role|>tools<|end_of_role|>[\n    {\n        \"type\": \"function\",\n        \"function\": {\n            \"name\": \"get_weather\",\n            \"description\": \"The current weather in a city\",\n            \"parameters\": {\n                \"type\": \"object\",\n                \"properties\": {\n                    \"city\": {\n                        \"type\": \"string\",\n                        \"description\": \"The city\"\n                    },\n                    \"unit\": {\n                        \"type\": \"string\",\n                        \"enum\": [\n                            \"celsius\",\n                            \"fahrenheit\"\n                        ]\n                    }\n                },\n                \"required\": [\n                    \"city\"\n                ]\n            }\n        }\n    }\n]<|end_of_text|>\n<|start_of_role|>user<|end_of_role|>Weather in Oslo?<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|><|end_of_text|>\n<|start_of_role|>tool<|end_of_role|>{\"temperature\": 3, \"sky\": \"cloudy\"}<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+   },
+   "tools-no-call": {
+    "output": "<|start_of_role|>system<|end_of_role|>Knowledge Cutoff Date: April 2024.\nToday's Date: December 05, 2026.\nYou are Granite, developed by IBM. You are a helpful AI assistant with access to the following tools. When a tool is required to answer the user's query, respond with <|tool_call|> followed by a JSON list of tools used. If a tool does not exist in the provided list of tools, notify the user that you do not have the ability to fulfill the request.<|end_of_text|>\n<|start_of_role|>tools<|end_of_role|>[\n    {\n        \"type\": \"function\",\n        \"function\": {\n            \"name\": \"add\",\n            \"description\": \"Adds two numbers\",\n            \"parameters\": {\n                \"type\": \"object\",\n                \"properties\": {\n                    \"a\": {\n                        \"type\": \"number\"\n                    },\n                    \"b\": {\n                        \"type\": \"number\"\n                    }\n                },\n                \"required\": [\n                    \"a\",\n                    \"b\"\n                ]\n            }\n        }\n    }\n]<|end_of_text|>\n<|start_of_role|>user<|end_of_role|>Add 2 and 3 & tell me <why>.<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+   },
+   "reasoning": {
+    "output": "<|start_of_role|>system<|end_of_role|>Knowledge Cutoff Date: April 2024.\nToday's Date: December 05, 2026.\nYou are Granite, developed by IBM. You are a helpful AI assistant.<|end_of_text|>\n<|start_of_role|>user<|end_of_role|>Hi<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>Hello! How can I help?<|end_of_text|>\n<|start_of_role|>user<|end_of_role|>Tell me a joke.<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+   },
+   "no-thinking": {
+    "output": "<|start_of_role|>system<|end_of_role|>Knowledge Cutoff Date: April 2024.\nToday's Date: December 05, 2026.\nYou are Granite, developed by IBM. You are a helpful AI assistant.<|end_of_text|>\n<|start_of_role|>user<|end_of_role|>Hi<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+   },
+   "parts": {
+    "error": "TypeError: can only concatenate str (not \"list\") to str"
+   },
+   "assistant-think-in-content": {
+    "output": "<|start_of_role|>system<|end_of_role|>Knowledge Cutoff Date: April 2024.\nToday's Date: December 05, 2026.\nYou are Granite, developed by IBM. You are a helpful AI assistant.<|end_of_text|>\n<|start_of_role|>user<|end_of_role|>Q1<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|><think>\nreasoning here\n</think>\n\nA1<|end_of_text|>\n<|start_of_role|>user<|end_of_role|>Q2<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+   },
+   "parallel-calls-string-args": {
+    "error": "TypeError: can only concatenate str (not \"NoneType\") to str"
+   },
+   "long-system-quotes": {
+    "output": "<|start_of_role|>system<|end_of_role|>Rules:\n- say \"hi\"\n- use 'quotes' \\ backslash\n\n  indented<|end_of_text|>\n<|start_of_role|>user<|end_of_role|>  spaced  \n<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+   }
+  },
+  "mistral-v0_3.jinja": {
+   "system-user": {
+    "output": "<s>[INST] You are a helpful assistant.\n\nHello![/INST]"
+   },
+   "multi-turn": {
+    "output": "<s>[INST] What is 2+2?[/INST] 4</s>[INST] And 3+3?[/INST]"
+   },
+   "no-generation-prompt": {
+    "output": "<s>[INST] Name a colour.[/INST] Blue.</s>"
+   },
+   "tools": {
+    "output": "<s>[AVAILABLE_TOOLS] [{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"The current weather in a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"The city\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][INST] Weather in Oslo?[/INST][TOOL_CALLS] [{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Oslo\", \"unit\": \"celsius\"}, \"id\": \"call00001\"}]</s>[TOOL_RESULTS] {\"content\": {\"temperature\": 3, \"sky\": \"cloudy\"}, \"call_id\": \"call00001\"}[/TOOL_RESULTS]"
+   },
+   "tools-no-call": {
+    "output": "<s>[AVAILABLE_TOOLS] [{\"type\": \"function\", \"function\": {\"name\": \"add\", \"description\": \"Adds two numbers\", \"parameters\": {\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"number\"}, \"b\": {\"type\": \"number\"}}, \"required\": [\"a\", \"b\"]}}}][/AVAILABLE_TOOLS][INST] Add 2 and 3 & tell me <why>.[/INST]"
+   },
+   "reasoning": {
+    "output": "<s>[INST] Hi[/INST] Hello! How can I help?</s>[INST] Tell me a joke.[/INST]"
+   },
+   "no-thinking": {
+    "output": "<s>[INST] Hi[/INST]"
+   },
+   "parts": {
+    "error": "TypeError: can only concatenate str (not \"list\") to str"
+   },
+   "assistant-think-in-content": {
+    "output": "<s>[INST] Q1[/INST] <think>\nreasoning here\n</think>\n\nA1</s>[INST] Q2[/INST]"
+   },
+   "parallel-calls-string-args": {
+    "output": "<s>[INST] Weather in Oslo and Bergen?[/INST][TOOL_CALLS] [{\"name\": \"get_weather\", \"arguments\": \"{\\\"city\\\": \\\"Oslo\\\"}\", \"id\": \"call00001\"}, {\"name\": \"get_weather\", \"arguments\": \"{\\\"city\\\": \\\"Bergen\\\"}\", \"id\": \"call00002\"}]</s>[TOOL_RESULTS] {\"content\": 3 degrees, \"call_id\": \"call00001\"}[/TOOL_RESULTS][TOOL_RESULTS] {\"content\": 5 degrees, \"call_id\": \"call00002\"}[/TOOL_RESULTS] Oslo 3, Bergen 5.</s>[AVAILABLE_TOOLS] [{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"The current weather in a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"The city\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][INST] Thanks[/INST]"
+   },
+   "long-system-quotes": {
+    "output": "<s>[INST] Rules:\n- say \"hi\"\n- use 'quotes' \\ backslash\n\n  indented\n\n  spaced  \n[/INST]"
+   }
+  },
+  "olmo2.jinja": {
+   "system-user": {
+    "output": "<s><|system|>\nYou are a helpful assistant.\n<|user|>\nHello!\n<|assistant|>\n"
+   },
+   "multi-turn": {
+    "output": "<s><|user|>\nWhat is 2+2?\n<|assistant|>\n4</s>\n<|user|>\nAnd 3+3?\n<|assistant|>\n"
+   },
+   "no-generation-prompt": {
+    "output": "<s><|system|>\nBe brief.\n<|user|>\nName a colour.\n<|assistant|>\nBlue.</s>"
+   },
+   "tools": {
+    "output": "<s><|system|>\nYou can look the weather up.\n<|user|>\nWeather in Oslo?\n<|assistant|>\n</s>\n<|assistant|>\n"
+   },
+   "tools-no-call": {
+    "output": "<s><|user|>\nAdd 2 and 3 & tell me <why>.\n<|assistant|>\n"
+   },
+   "reasoning": {
+    "output": "<s><|user|>\nHi\n<|assistant|>\nHello! How can I help?</s>\n<|user|>\nTell me a joke.\n<|assistant|>\n"
+   },
+   "no-thinking": {
+    "output": "<s><|user|>\nHi\n<|assistant|>\n"
+   },
+   "parts": {
+    "error": "TypeError: can only concatenate str (not \"list\") to str"
+   },
+   "assistant-think-in-content": {
+    "output": "<s><|user|>\nQ1\n<|assistant|>\n<think>\nreasoning here\n</think>\n\nA1</s>\n<|user|>\nQ2\n<|assistant|>\n"
+   },
+   "parallel-calls-string-args": {
+    "error": "TypeError: can only concatenate str (not \"NoneType\") to str"
+   },
+   "long-system-quotes": {
+    "output": "<s><|system|>\nRules:\n- say \"hi\"\n- use 'quotes' \\ backslash\n\n  indented\n<|user|>\n  spaced  \n\n<|assistant|>\n"
+   }
+  },
+  "phi3_5.jinja": {
+   "system-user": {
+    "output": "<|system|>\nYou are a helpful assistant.<|end|>\n<|user|>\nHello!<|end|>\n<|assistant|>\n"
+   },
+   "multi-turn": {
+    "output": "<|user|>\nWhat is 2+2?<|end|>\n<|assistant|>\n4<|end|>\n<|user|>\nAnd 3+3?<|end|>\n<|assistant|>\n"
+   },
+   "no-generation-prompt": {
+    "output": "<|system|>\nBe brief.<|end|>\n<|user|>\nName a colour.<|end|>\n<|assistant|>\nBlue.<|end|>\n</s>"
+   },
+   "tools": {
+    "output": "<|system|>\nYou can look the weather up.<|end|>\n<|user|>\nWeather in Oslo?<|end|>\n<|assistant|>\n<|end|>\n<|assistant|>\n"
+   },
+   "tools-no-call": {
+    "output": "<|user|>\nAdd 2 and 3 & tell me <why>.<|end|>\n<|assistant|>\n"
+   },
+   "reasoning": {
+    "output": "<|user|>\nHi<|end|>\n<|assistant|>\nHello! How can I help?<|end|>\n<|user|>\nTell me a joke.<|end|>\n<|assistant|>\n"
+   },
+   "no-thinking": {
+    "output": "<|user|>\nHi<|end|>\n<|assistant|>\n"
+   },
+   "parts": {
+    "error": "TypeError: can only concatenate str (not \"list\") to str"
+   },
+   "assistant-think-in-content": {
+    "output": "<|user|>\nQ1<|end|>\n<|assistant|>\n<think>\nreasoning here\n</think>\n\nA1<|end|>\n<|user|>\nQ2<|end|>\n<|assistant|>\n"
+   },
+   "parallel-calls-string-args": {
+    "error": "TypeError: can only concatenate str (not \"NoneType\") to str"
+   },
+   "long-system-quotes": {
+    "output": "<|system|>\nRules:\n- say \"hi\"\n- use 'quotes' \\ backslash\n\n  indented<|end|>\n<|user|>\n  spaced  \n<|end|>\n<|assistant|>\n"
+   }
+  },
+  "qwen2_5.jinja": {
+   "system-user": {
+    "output": "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nHello!<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "multi-turn": {
+    "output": "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "no-generation-prompt": {
+    "output": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nName a colour.<|im_end|>\n<|im_start|>assistant\nBlue.<|im_end|>\n"
+   },
+   "tools": {
+    "output": "<|im_start|>system\nYou can look the weather up.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"The current weather in a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"The city\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{{\"name\": <function-name>, \"arguments\": <args-json-object>}}\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Oslo?<|im_end|>\n<|im_start|>assistant\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Oslo\", \"unit\": \"celsius\"}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"temperature\": 3, \"sky\": \"cloudy\"}\n</tool_response><|im_end|>\n<|im_start|>assistant\n"
+   },
+   "tools-no-call": {
+    "output": "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add\", \"description\": \"Adds two numbers\", \"parameters\": {\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"number\"}, \"b\": {\"type\": \"number\"}}, \"required\": [\"a\", \"b\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{{\"name\": <function-name>, \"arguments\": <args-json-object>}}\n</tool_call><|im_end|>\n<|im_start|>user\nAdd 2 and 3 & tell me <why>.<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "reasoning": {
+    "output": "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello! How can I help?<|im_end|>\n<|im_start|>user\nTell me a joke.<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "no-thinking": {
+    "output": "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "parts": {
+    "error": "TypeError: can only concatenate str (not \"list\") to str"
+   },
+   "assistant-think-in-content": {
+    "output": "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nQ1<|im_end|>\n<|im_start|>assistant\n<think>\nreasoning here\n</think>\n\nA1<|im_end|>\n<|im_start|>user\nQ2<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "parallel-calls-string-args": {
+    "output": "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"The current weather in a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"The city\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{{\"name\": <function-name>, \"arguments\": <args-json-object>}}\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Oslo and Bergen?<|im_end|>\n<|im_start|>assistant\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": \"{\\\"city\\\": \\\"Oslo\\\"}\"}\n</tool_call>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": \"{\\\"city\\\": \\\"Bergen\\\"}\"}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n3 degrees\n</tool_response>\n<tool_response>\n5 degrees\n</tool_response><|im_end|>\n<|im_start|>assistant\nOslo 3, Bergen 5.<|im_end|>\n<|im_start|>user\nThanks<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "long-system-quotes": {
+    "output": "<|im_start|>system\nRules:\n- say \"hi\"\n- use 'quotes' \\ backslash\n\n  indented<|im_end|>\n<|im_start|>user\n  spaced  \n<|im_end|>\n<|im_start|>assistant\n"
+   }
+  },
+  "qwen3-coder.jinja": {
+   "system-user": {
+    "output": "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nHello!<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "multi-turn": {
+    "output": "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "no-generation-prompt": {
+    "output": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nName a colour.<|im_end|>\n<|im_start|>assistant\nBlue.<|im_end|>\n"
+   },
+   "tools": {
+    "output": "<|im_start|>system\nYou can look the weather up.\n\nYou have access to the following functions:\n\n<tools>\n<function>\n<name>get_weather</name>\n<description>The current weather in a city</description>\n<parameters>\n<parameter>\n<name>city</name>\n<type>string</type>\n<description>The city</description>\n</parameter>\n<parameter>\n<name>unit</name>\n<type>string</type>\n<enum>[`celsius`, `fahrenheit`]</enum>\n</parameter>\n<required>[`city`]</required>\n</parameters>\n</function>\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWeather in Oslo?<|im_end|>\n<|im_start|>assistant\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=unit>\ncelsius\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"temperature\": 3, \"sky\": \"cloudy\"}\n</tool_response>\n<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "tools-no-call": {
+    "output": "<|im_start|>system\nYou are Qwen, a helpful AI assistant that can interact with a computer to solve tasks.\n\nYou have access to the following functions:\n\n<tools>\n<function>\n<name>add</name>\n<description>Adds two numbers</description>\n<parameters>\n<parameter>\n<name>a</name>\n<type>number</type>\n</parameter>\n<parameter>\n<name>b</name>\n<type>number</type>\n</parameter>\n<required>[`a`, `b`]</required>\n</parameters>\n</function>\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nAdd 2 and 3 & tell me <why>.<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "reasoning": {
+    "output": "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello! How can I help?<|im_end|>\n<|im_start|>user\nTell me a joke.<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "no-thinking": {
+    "output": "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "parts": {
+    "error": "TypeError: can only concatenate str (not \"list\") to str"
+   },
+   "assistant-think-in-content": {
+    "output": "<|im_start|>user\nQ1<|im_end|>\n<|im_start|>assistant\n<think>\nreasoning here\n</think>\n\nA1<|im_end|>\n<|im_start|>user\nQ2<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "parallel-calls-string-args": {
+    "error": "TypeError: Can only get item pairs from a mapping."
+   },
+   "long-system-quotes": {
+    "output": "<|im_start|>system\nRules:\n- say \"hi\"\n- use 'quotes' \\ backslash\n\n  indented<|im_end|>\n<|im_start|>user\n  spaced  \n<|im_end|>\n<|im_start|>assistant\n"
+   }
+  },
+  "qwen3.jinja": {
+   "system-user": {
+    "output": "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nHello!<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "multi-turn": {
+    "output": "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "no-generation-prompt": {
+    "output": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nName a colour.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nBlue.<|im_end|>\n"
+   },
+   "tools": {
+    "output": "<|im_start|>system\nYou can look the weather up.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"The current weather in a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"The city\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Oslo?<|im_end|>\n<|im_start|>assistant\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Oslo\", \"unit\": \"celsius\"}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"temperature\": 3, \"sky\": \"cloudy\"}\n</tool_response><|im_end|>\n<|im_start|>assistant\n"
+   },
+   "tools-no-call": {
+    "output": "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add\", \"description\": \"Adds two numbers\", \"parameters\": {\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"number\"}, \"b\": {\"type\": \"number\"}}, \"required\": [\"a\", \"b\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\nAdd 2 and 3 & tell me <why>.<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "reasoning": {
+    "output": "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello! How can I help?<|im_end|>\n<|im_start|>user\nTell me a joke.<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "no-thinking": {
+    "output": "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   "parts": {
+    "error": "TypeError: can only concatenate str (not \"list\") to str"
+   },
+   "assistant-think-in-content": {
+    "output": "<|im_start|>user\nQ1<|im_end|>\n<|im_start|>assistant\nA1<|im_end|>\n<|im_start|>user\nQ2<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "parallel-calls-string-args": {
+    "error": "TypeError: argument of type 'NoneType' is not iterable"
+   },
+   "long-system-quotes": {
+    "output": "<|im_start|>system\nRules:\n- say \"hi\"\n- use 'quotes' \\ backslash\n\n  indented<|im_end|>\n<|im_start|>user\n  spaced  \n<|im_end|>\n<|im_start|>assistant\n"
+   }
+  },
+  "qwen3_5.jinja": {
+   "system-user": {
+    "output": "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nHello!<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   "multi-turn": {
+    "output": "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   "no-generation-prompt": {
+    "output": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nName a colour.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nBlue.<|im_end|>\n"
+   },
+   "tools": {
+    "output": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"The current weather in a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"The city\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nYou can look the weather up.<|im_end|>\n<|im_start|>user\nWeather in Oslo?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=unit>\ncelsius\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"temperature\": 3, \"sky\": \"cloudy\"}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   "tools-no-call": {
+    "output": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add\", \"description\": \"Adds two numbers\", \"parameters\": {\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"number\"}, \"b\": {\"type\": \"number\"}}, \"required\": [\"a\", \"b\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nAdd 2 and 3 & tell me <why>.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   "reasoning": {
+    "output": "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello! How can I help?<|im_end|>\n<|im_start|>user\nTell me a joke.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   "no-thinking": {
+    "output": "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   "parts": {
+    "output": "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>What is in the picture? Ünïcödé ✓<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   "assistant-think-in-content": {
+    "output": "<|im_start|>user\nQ1<|im_end|>\n<|im_start|>assistant\nA1<|im_end|>\n<|im_start|>user\nQ2<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   "parallel-calls-string-args": {
+    "error": "TypeError: Can only get item pairs from a mapping."
+   },
+   "long-system-quotes": {
+    "output": "<|im_start|>system\nRules:\n- say \"hi\"\n- use 'quotes' \\ backslash\n\n  indented<|im_end|>\n<|im_start|>user\nspaced<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   }
+  },
+  "smollm2.jinja": {
+   "system-user": {
+    "output": "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nHello!<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "multi-turn": {
+    "output": "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "no-generation-prompt": {
+    "output": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nName a colour.<|im_end|>\n<|im_start|>assistant\nBlue.<|im_end|>\n"
+   },
+   "tools": {
+    "output": "<|im_start|>system\nYou can look the weather up.<|im_end|>\n<|im_start|>user\nWeather in Oslo?<|im_end|>\n<|im_start|>assistant\n<|im_end|>\n<|im_start|>tool\n{\"temperature\": 3, \"sky\": \"cloudy\"}<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "tools-no-call": {
+    "output": "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nAdd 2 and 3 & tell me <why>.<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "reasoning": {
+    "output": "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello! How can I help?<|im_end|>\n<|im_start|>user\nTell me a joke.<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "no-thinking": {
+    "output": "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "parts": {
+    "error": "TypeError: can only concatenate str (not \"list\") to str"
+   },
+   "assistant-think-in-content": {
+    "output": "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nQ1<|im_end|>\n<|im_start|>assistant\n<think>\nreasoning here\n</think>\n\nA1<|im_end|>\n<|im_start|>user\nQ2<|im_end|>\n<|im_start|>assistant\n"
+   },
+   "parallel-calls-string-args": {
+    "error": "TypeError: can only concatenate str (not \"NoneType\") to str"
+   },
+   "long-system-quotes": {
+    "output": "<|im_start|>system\nRules:\n- say \"hi\"\n- use 'quotes' \\ backslash\n\n  indented<|im_end|>\n<|im_start|>user\n  spaced  \n<|im_end|>\n<|im_start|>assistant\n"
+   }
+  }
+ },
+ "snippets": [
+  {
+   "name": "whitespace",
+   "template": "a\n  {% if true %}\n    b\n  {% endif %}\nc {{- ' d ' -}} e\n{%- if true %} f{% endif +%}\n  {%+ if true %}g{% endif %}\n{# c #}\nh",
+   "vars": {},
+   "output": "a\n    b\nc d e f\n  gh"
+  },
+  {
+   "name": "lstrip-after-trim",
+   "template": "{% for x in [1, 2] %}\n  {% if x %}\n  {{ x }}\n  {% endif %}\n{% endfor %}end",
+   "vars": {},
+   "output": "  1\n  2\nend"
+  },
+  {
+   "name": "loop",
+   "template": "{% for x in xs if x != 3 %}{{ loop.index0 }}{{ loop.index }}{{ loop.revindex }}{{ loop.first }}{{ loop.last }}{{ loop.length }}{{ loop.previtem }}{{ loop.nextitem }}|{% else %}none{% endfor %}{% for x in [] %}a{% else %}empty{% endfor %}",
+   "vars": {
+    "xs": [
+     1,
+     2,
+     3,
+     4
+    ]
+   },
+   "output": "013TrueFalse32|122FalseFalse314|231FalseTrue32|empty"
+  },
+  {
+   "name": "loop-control",
+   "template": "{% for x in range(10) %}{% if x == 2 %}{% continue %}{% endif %}{% if x > 5 %}{% break %}{% endif %}{{ x }}{% endfor %}",
+   "vars": {},
+   "output": "01345"
+  },
+  {
+   "name": "scoping",
+   "template": "{% set a = 1 %}{% set ns = namespace(b=1) %}{% for x in [5] %}{% set a = x %}{% set ns.b = x %}{{ a }}{% endfor %}{{ a }}{{ ns.b }}{% if true %}{% set c = 7 %}{% endif %}{{ c }}",
+   "vars": {},
+   "output": "5157"
+  },
+  {
+   "name": "macro",
+   "template": "{% macro first(x, y='d', z=none) %}[{{ x }}{{ y }}{{ z }}{{ later(x) }}]{% endmacro %}{{ first(1) }}{{ first(2, 'e') }}{{ first(3, z=4) }}{% macro later(v) %}<{{ v }}>{% endmacro %}",
+   "vars": {},
+   "error": "UndefinedError: 'later' is undefined"
+  },
+  {
+   "name": "macro-defined-later",
+   "template": "{% macro first(x) %}[{{ later(x) }}]{% endmacro %}{% macro later(v) %}<{{ v }}>{% endmacro %}{{ first(1) }}",
+   "vars": {},
+   "output": "[<1>]"
+  },
+  {
+   "name": "set-block",
+   "template": "{% set s %}A{{ 1 + 1 }}B{% endset %}{{ s | length }}{{ s }}{% set p, q = [1, 2] %}{{ q }}{{ p }}",
+   "vars": {},
+   "output": "3A2B21"
+  },
+  {
+   "name": "str",
+   "template": "{{ none }} {{ true }} {{ 1.0 }} {{ 0.1 + 0.2 }} {{ [1, 'a', none, true, 2.5] }} {{ {'k': 'v', 'n': [1]} }} {{ 'it\\'s' }} {{ [\"it's\"] }} {{ 1e-5 }} {{ 10 / 4 }} {{ 7 // 2 }} {{ -7 // 2 }} {{ 7 % 3 }} {{ 2 ** 10 }}",
+   "vars": {},
+   "output": "None True 1.0 0.30000000000000004 [1, 'a', None, True, 2.5] {'k': 'v', 'n': [1]} it's [\"it's\"] 1e-05 2.5 3 -4 1 1024"
+  },
+  {
+   "name": "tojson",
+   "template": "{{ x | tojson }}|{{ x | tojson(indent=2) }}|{{ 'é\"\\\\\\n<b>&' | tojson }}|{{ [] | tojson }}{{ {} | tojson }}|{{ 1.5 | tojson }}{{ 3 | tojson }}{{ none | tojson }}",
+   "vars": {
+    "x": {
+     "a": [
+      1,
+      2.0,
+      {
+       "b": null
+      }
+     ],
+     "c": "ü",
+     "d": true
+    }
+   },
+   "output": "{\"a\": [1, 2.0, {\"b\": null}], \"c\": \"ü\", \"d\": true}|{\n  \"a\": [\n    1,\n    2.0,\n    {\n      \"b\": null\n    }\n  ],\n  \"c\": \"ü\",\n  \"d\": true\n}|\"é\\\"\\\\\\n<b>&\"|[]{}|1.53null"
+  },
+  {
+   "name": "filters",
+   "template": "{{ '  x  ' | trim }}|{{ 'abc' | upper }}{{ 'ABC' | lower }}|{{ [3, 1, 2] | sort | join(',') }}|{{ [1, 2] | first }}{{ [1, 2] | last }}|{{ 'a-b' | replace('-', '+') }}|{{ xs | map(attribute='n') | list }}|{{ xs | selectattr('n', 'equalto', 2) | list | length }}|{{ xs | rejectattr('n', 'equalto', 2) | map(attribute='n') | join }}|{{ undefined_v | default('dflt') }}{{ none | default('nd') }}{{ '' | default('e', true) }}|{% for k, v in {'b': 1, 'A': 2} | dictsort %}{{ k }}{{ v }}{% endfor %}|{% for k, v in {'x': 1} | items %}{{ k }}{{ v }}{% endfor %}|{{ [1, 1, 2] | unique | list }}|{{ [1, 2, 3] | reverse | list }}{{ 'abc' | reverse }}|{{ [1, 2, 3] | sum }}{{ [4, 2] | min }}{{ [4, 2] | max }}|{{ '3' | int + 1 }}{{ '2.5' | float }}|{{ 'a b  c' | wordcount }}|{{ 'x\\ny' | indent(2) }}|{{ [1, none, 0, 2] | select | list }}{{ [1, none] | reject('none') | list }}|{{ 'hello world' | title }}{{ 'hELLO' | capitalize }}|{{ 3.14159 | round(2) }}|{{ 'ab' | list }}|{{ '%s-%s' | format(1, 'x') }}|{{ 'x' | string ~ 1 }}|{{ 'abc' | length }}{{ [1, 2] | count }}",
+   "vars": {
+    "xs": [
+     {
+      "n": 1
+     },
+     {
+      "n": 2
+     },
+     {
+      "n": 3
+     }
+    ]
+   },
+   "output": "x|ABCabc|1,2,3|12|a+b|[1, 2, 3]|1|13|dfltNonee|A2b1|x1|[1, 2]|[3, 2, 1]cba|624|42.5|3|x\n  y|[1, 2][1]|Hello WorldHello|3.14|['a', 'b']|1-x|x1|32"
+  },
+  {
+   "name": "tests",
+   "template": "{{ x is defined }}{{ y is defined }}{{ y is undefined }}{{ none is none }}{{ 'a' is string }}{{ 1 is number }}{{ 1 is integer }}{{ 1.0 is float }}{{ true is boolean }}{{ true is true }}{{ false is false }}{{ {} is mapping }}{{ [] is mapping }}{{ [] is iterable }}{{ 'a' is iterable }}{{ [] is sequence }}{{ 3 is odd }}{{ 4 is even }}{{ 9 is divisibleby 3 }}{{ 1 is in [1] }}{{ 'a' is eq 'a' }}{{ x is not none }}",
+   "vars": {
+    "x": 1
+   },
+   "output": "TrueFalseTrueTrueTrueTrueTrueTrueTrueTrueTrueTrueFalseTrueTrueTrueTrueTrueTrueTrueTrueTrue"
+  },
+  {
+   "name": "methods",
+   "template": "{{ 'a,b,,c'.split(',') }}{{ ' a  b '.split() }}{{ 'a b c'.split(' ', 1) }}|{{ 'xxhixx'.strip('x') }}{{ '  hi'.lstrip() }}{{ 'hi  '.rstrip() }}|{{ 'abc'.startswith('ab') }}{{ 'abc'.endswith(('x', 'c')) }}|{{ d.get('a') }}{{ d.get('z', 9) }}{{ d.get('z') }}|{{ d.keys() | list }}{{ d.values() | list }}|{% for k, v in d.items() %}{{ k }}={{ v }};{% endfor %}|{{ 'abcdef'[1:4] }}{{ 'abcdef'[::-1] }}{{ [1, 2, 3, 4][-2:] }}{{ [1, 2, 3, 4][::2] }}{{ 'héllo'[1] }}|{{ 'a{}b{}'.format(1, 2) }}{{ ', '.join(['x', 'y']) }}|{{ 'aXbX'.replace('X', '-', 1) }}{{ 'abc'.find('c') }}{{ 'a\\nb'.splitlines() }}",
+   "vars": {
+    "d": {
+     "a": 1,
+     "b": 2
+    }
+   },
+   "output": "['a', 'b', '', 'c']['a', 'b']['a', 'b c']|hihihi|TrueTrue|19None|['a', 'b'][1, 2]|a=1;b=2;|bcdfedcba[3, 4][1, 3]é|a1b2x, y|a-bX2['a', 'b']"
+  },
+  {
+   "name": "ops",
+   "template": "{{ 'a' in 'cat' }}{{ 'x' not in ['y'] }}{{ 'k' in {'k': 1} }}{{ 1 if false }}|{{ 'y' if true else 'n' }}|{{ 1 ~ 2 ~ 'x' }}{{ 'a' + 'b' }}{{ [1] + [2] }}{{ 'ab' * 2 }}|{{ not none and 1 or 2 }}{{ none or 'z' }}|{{ 1 < 2 < 3 }}{{ 'a' < 'b' }}{{ 1 == 1.0 }}{{ '1' == 1 }}{{ [1, 2] == [1, 2] }}|{{ -x }}{{ (1, 2) | length }}|{{ messages[0].role }}{{ messages[0]['content'] }}{{ messages[-1].missing is defined }}",
+   "vars": {
+    "x": 3
+   },
+   "output": "TrueTrueTrue|y|12xab[1, 2]abab|1z|TrueTrueTrueFalseTrue|-32|userHiFalse"
+  },
+  {
+   "name": "undefined",
+   "template": "{{ u }}{% for i in u %}x{% endfor %}{{ u | length }}{{ 'a' in u }}{% if u %}t{% else %}f{% endif %}{{ u is none }}",
+   "vars": {},
+   "output": "0FalsefFalse"
+  },
+  {
+   "name": "strftime",
+   "template": "{{ strftime_now('%d %b %Y') }} {{ strftime_now('%Y-%m-%d %H:%M') }} {{ strftime_now('%A %B') }}",
+   "vars": {},
+   "output": "05 Dec 2026 2026-12-05 12:00 Saturday December"
+  },
+  {
+   "name": "raise",
+   "template": "{% if true %}{{ raise_exception('boom') }}{% endif %}",
+   "vars": {},
+   "error": "TemplateError: boom"
+  },
+  {
+   "name": "undefined-attribute",
+   "template": "{{ nothing.attr }}",
+   "vars": {},
+   "error": "UndefinedError: 'nothing' is undefined"
+  }
+ ]
+}
