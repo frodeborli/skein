@@ -3369,7 +3369,7 @@ bool Tr::step(uint32_t i)
 							const sk_step &rs = p->steps[is.operands[0]];
 							int64_t last = rs.ndim >= 2 ? rs.dims[rs.ndim - 1] : 0, n = 1;
 							for (int d = 0; d < rs.ndim; d++) n *= rs.dims[d];
-							if (last > 0 && n == k && k % last == 0 && rows == k && !getenv("SKEIN_GGML_NO_EXPERT_GROUP")) n_used = last;
+							if (last > 0 && n == k && k % last == 0 && rows == k && getenv("SKEIN_GGML_EXPERT_GROUP")) n_used = last;
 						}
 					}
 					const int64_t n_tok = k / n_used;
