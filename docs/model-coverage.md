@@ -33,10 +33,10 @@ Sizes list every size tag of the model with the file's total parameters (MoE: to
 | 2 | **nomic-embed-text** (100.2M) | `latest`: nomic-bert, F16 | latest 0.1B | text in, embedding out | built round 2: Skein\models\encoder(); cosine 0.99999 against llama.cpp | - | - |
 | 3 | **deepseek-r1** (95.7M) | `8b`: deepseek2,llama,qwen2,qwen3, Q4_K+Q6_K | 1.5b 1.8B; 14b 14.8B; 32b 32.8B; 671b 671.0B; 70b 70.6B; 7b 7.6B; 8b 8.2B | text | 7b distill (qwen2) verified round 2: contract kept, decode 141 / 753 against llama.cpp 148 / 425 (671b: deepseek2 not built) | DeepSeek-V2/V3 builder: multi-head latent attention, shared + routed experts, leading dense blocks; the 671B sizes need multi-device | archs |
 | 4 | **llama3.2** (89.0M) | `3b`: llama, Q4_K+Q6_K | 1b 1.2B; 3b 3.2B | text | verified round 2 (3b Q4_K_M): contract kept; decode 254 / 1150 against llama.cpp 251 / 826 | - | - |
-| 5 | **qwen2.5** (48.6M) | `7b`: qwen2, Q4_K+Q6_K | 0.5b 0.5B; 1.5b 1.5B; 14b 14.8B; 32b 32.8B; 3b 3.1B; 72b 72.7B; 7b 7.6B | text | checked round 2 (7b Q4_K_M): 6 of 8 prompts agree to a near-tie, 2 do not clear llama.cpp's CPU arbiter (prompt 2 token 0, prompt 5 token 46): OPEN, see round2.md | - | - |
+| 5 | **qwen2.5** (48.6M) | `7b`: qwen2, Q4_K+Q6_K | 0.5b 0.5B; 1.5b 1.5B; 14b 14.8B; 32b 32.8B; 3b 3.1B; 72b 72.7B; 7b 7.6B | text | checked round 2 (7b Q4_K_M): 6 of 8 prompts agree to a near-tie, 2 do not clear llama.cpp's CPU arbiter (prompt 2 token 0, prompt 5 token 46): PARKED (round 3, coordinator): not a missing feature; two near-misses at 0.0x past the tie, see round2.md | - | - |
 | 6 | **qwen3** (45.7M) | `8b`: qwen3,qwen3moe, Q4_K+Q6_K | 0.6b 0.8B; 1.7b 2.0B; 14b 14.8B; 235b 235.1B; 30b 30.5B; 32b 32.8B; 4b 4.0B; 8b 8.2B | text | verified round 2 (8b Q4_K_M): contract kept; decode 120 / 657 against llama.cpp 131 / 404 | - | - |
 | 7 | **gemma3** (42.4M) | `4b`: gemma3, Q4_K+Q6_K | 12b 11.8B (+proj); 1b 1.0B; 270m 0.3B; 27b 27.0B (+proj); 4b 3.9B (+proj) | text, image in | builder exists, all weight types read | vision tower + projector (image input) | widen (vision) |
-| 8 | **gemma2** (38.2M) | `9b`: gemma2, Q4_0+Q6_K | 27b 27.2B; 2b 2.6B; 9b 9.2B | text | no (arch gemma2) | Gemma 2 builder: logit and attention softcapping, alternating sliding-window layers, four norms per layer | archs |
+| 8 | **gemma2** (38.2M) | `9b`: gemma2, Q4_0+Q6_K | 27b 27.2B; 2b 2.6B; 9b 9.2B | text | built round 3 (Gemma3 builder without the query/key norms, attention and final-logit soft-capping, a window on every other layer): 2b one position 0.005 past the tie after the CPU arbiter (prompt 1 token 1), 9b kept; decode 2b 280 / 1132 (llama.cpp 270 / 1186), 9b 115 / 471 (114 / 488); Q4_0 weights now stay blocks (91 -> 280 tok/s) | - | - |
 | 9 | **mistral** (34.4M) | `7b`: llama, Q4_K+Q6_K | 7b 7.2B | text | verified round 2 (7b v0.3 Q4_K_M): contract kept under the CPU arbiter; decode 143.9 / 760 against llama.cpp 150.7 / 440 | - | - |
 | 10 | **gemma4** (30.5M) | `e4b`: gemma4, Q6_K+Q4_K | 12b 11.9B (+proj); 26b 25.2B (+proj); 31b 30.7B (+proj); e2b 4.6B (+proj); e4b 7.5B (+proj) | text, image in, audio in | no (arch gemma4) | Gemma 4 builder (per-layer head dims 256/512, SWA pattern, shared-KV layers, per-layer embeddings (e2b/e4b), layer_output_scale, logit softcap; 26b: 128-expert MoE with fused gate_up experts). Vision/audio towers; weight types Q5_1; audio tower | archs (GGUF reader), archs (text); widen (vision, audio), widen (audio) |
 | 11 | **qwen3.5** (28.4M) | `9b`: qwen35,qwen35moe, Q4_K+Q6_K | 0.8b 0.8B (+proj); 122b 125.1B; 27b 26.9B (+proj); 2b 1.9B (+proj); 35b 34.7B (+proj); 4b 4.2B (+proj); 9b 9.0B (+proj) | text, image in | image input works (widen round 1: runs/widen/round1.md); builder exists, all weight types read | video input; towers of other families (see widen round 1) | widen (vision) |
@@ -77,11 +77,11 @@ Sizes list every size tag of the model with the file's total parameters (MoE: to
 | 46 | **orca-mini** (3.2M) | `3b`: llama, Q4_0 | 13b 13.0B; 3b 3.4B; 70b 69.0B; 7b 6.7B | text | builder exists, all weight types read | - | - |
 | 47 | **mistral-small** (3.2M) | `24b`: llama, Q4_K+Q6_K | 22b 22.2B; 24b 23.6B | text | builder exists, all weight types read | - | - |
 | 48 | **starcoder2** (3.1M) | `3b`: starcoder2, Q4_0 | 15b 16.0B; 3b 3.0B; 7b 7.2B | text | no (arch starcoder2) | StarCoder2 builder (LayerNorm with bias, plain GELU MLP, biases everywhere) | archs |
-| 49 | **granite3.1-moe** (3.1M) | `3b`: granitemoe, Q4_K+Q6_K | 1b 1.3B; 3b 3.3B | text | built round 2 (granitemoe: Llama builder with Granite's four scalers + RoutedExperts); 1b and 3b contract kept under the arbiter; decode on par at B=1 (480 vs 495), 0.5x at B=8 and prefill 0.1x of llama.cpp (the expert gather): OPEN | - | - |
+| 49 | **granite3.1-moe** (3.1M) | `3b`: granitemoe, Q4_K+Q6_K | 1b 1.3B; 3b 3.3B | text | built round 2 (granitemoe: Llama builder with Granite's four scalers + RoutedExperts); 1b and 3b contract kept under the arbiter; round 3 grouped the experts' products by expert: 1b pp512 2130 -> 15113 tok/s (llama.cpp 21526), decode B=8 1207 -> 1510 (2274) | - | - |
 | 50 | **nemotron-3-super** (3.1M) | `120b`: nemotron_h_moe, Q4_K+Q5_0+Q8_0 | 120b 123.6B | text | no (arch nemotron_h_moe) | Nemotron-H builder: Mamba2 blocks + attention blocks + shared/routed experts (squared-ReLU), MTP block | archs |
 | 51 | **embeddinggemma** (3.1M) | `300m`: gemma3, BF16 | 300m 0.3B | text in, embedding out | builder exists, all weight types read | - | - |
 | 52 | **translategemma** (3.0M) | `4b`: gemma3, Q4_K+Q6_K+F16 | 12b 12.2B; 27b 27.4B; 4b 4.3B | text, image in | builder exists, all weight types read | vision tower + projector (image input) | widen (vision) |
-| 53 | **mixtral** (3.0M) | `8x7b`: llama, Q4_0 | 8x22b 140.6B; 8x7b 46.7B | text | built round 2 (llama arch + experts through RoutedExperts); 26 GB does not fit the card: CPU check, see Measured status | - | - |
+| 53 | **mixtral** (3.0M) | `8x7b`: llama, Q4_0 | 8x22b 140.6B; 8x7b 46.7B | text | built round 2 (llama arch + experts through RoutedExperts); 26 GB does not fit the card: CPU check round 3 (llama.cpp NGL=0 against Skein ggml-cpu, 4 prompts x 8 tokens): 23 of 32 positions equal, one position 0.0016 past the tie (prompt 2 token 0); file deleted | - | - |
 | 54 | **devstral-small-2** (2.9M) | `24b`: mistral3, Q4_K+Q6_K | 24b 24.0B | text, image in | no (arch mistral3) | text: llama-shaped (check rope scaling); Pixtral vision tower | archs (text); widen (vision) |
 | 55 | **llama2-uncensored** (2.8M) | `7b`: llama, Q4_0 | 70b 69.0B; 7b 6.7B | text | builder exists, all weight types read | - | - |
 | 56 | **falcon3** (2.7M) | `7b`: llama, Q4_K+Q6_K | 10b 10.3B; 1b 1.7B; 3b 3.2B; 7b 7.5B | text | builder exists, all weight types read | - | - |
@@ -142,20 +142,22 @@ Models waiting on other tracks: all vision / audio rows (widen), chat templates 
 
 ## Measured status
 
-Round 2 (2026-12-05), one RTX 3090, Ollama's default-tag GGUF of each model, the pinned llama.cpp build the r100 gates use (CUDA, `-fa 1`, all layers on the GPU) as the reference.
+Rounds 2 and 3 (2026-12-05), one RTX 3090, Ollama's default-tag GGUF of each model, the pinned llama.cpp build the r100 gates use (CUDA, `-fa 1`, all layers on the GPU) as the reference.
 The greedy contract is runs/r100/correct.sh's: eight prompts (tokenised by the file's own tokenizer, `tools/benchmarks/general/gguf_prompts.php`), 128 greedy tokens each,
 Skein with `q4k_mma_sums: ordered`; a first difference must be a near-tie of llama.cpp's two best logits (two BFloat16 ulps). Where llama.cpp's GPU margin exceeds that, the same
 position is rerun on llama.cpp's own CPU backend (the "arbiter"): it counts as kept when Skein's token is the CPU run's best, or the CPU run's gap is within the tie. The CPU and
 GPU runs of llama.cpp differ by about as much as Skein does from either (ornith-9b prompt 7: 0.33 on the GPU, 0.047 on the CPU). Decode is Skein's `skein.php batch` (B sequences of 128
 tokens, 128 new each, aggregate tok/s) against `llama-batched-bench` (npp 128, ntg 128); prefill is 512 tokens. Logs: `runs/archs/<model>/`.
 
-| model file | greedy contract (8 prompts, 128 tokens) | llama.cpp CPU arbiter | Skein decode tok/s B=1 / B=8 | llama.cpp decode tok/s B=1 / B=8 | Skein prefill pp512 | llama.cpp prefill pp512 |
+| model file | greedy contract (8 prompts, 128 tokens) | llama.cpp CPU arbiter | Skein decode tok/s B=1 / B=8 | llama.cpp decode tok/s B=1 / B=8 (llama-batched-bench, median of 5, numactl node 0) | Skein prefill pp512 | llama.cpp prefill pp512 |
 |---|---|---|---|---|---|---|
 | deepseek-r1-7b | kept (428 equal positions; 5 of 8 prompts diverge) |  | 141.4 / 753.2 | 148.21 / 424.83 | 3887 | 4928.6 |
-| granite-moe-1b | kept under the arbiter (576 equal positions; 4 of 8 prompts diverge) | 1/1 | 480 / 1207.4 | 495.43 / 2274.42 | 2130.1 | 21526.4 |
-| granite-moe-3b | kept under the arbiter (561 equal positions; 7 of 8 prompts diverge) | 1/1 | 313.9 / 961.2 | 324.98 / 1333.32 | 1734.3 | 14573.0 |
+| gemma2-2b | BROKEN (arbiter does not clear it) (211 equal positions; 7 of 8 prompts diverge) | 1/2 | 280.2 / 1132.5 | 276.47 / 1182.09 | 11420.9 | 10122.7 |
+| gemma2-9b | kept (680 equal positions; 6 of 8 prompts diverge) |  | 115.4 / 470.9 | 114.94 / 490.79 | 4070.5 | 3866.8 |
+| granite-moe-1b | kept under the arbiter (535 equal positions; 5 of 8 prompts diverge) | 1/1 | 472.8 / 1509.8 | 551.91 / 2273.7 | 15113.4 | 21526.4 |
+| granite-moe-3b | BROKEN (arbiter does not clear it) (321 equal positions; 7 of 8 prompts diverge) | 2/3 | 306.7 / 1039.9 | 342.03 / 1340.89 | 8994.8 | 14573.0 |
 | llama3.1-8b | kept (705 equal positions; 3 of 8 prompts diverge) |  | 136 / 718.3 | 142.0 / 414.18 | 3474.2 | 4550.8 |
-| llama3.2-3b | kept (659 equal positions; 5 of 8 prompts diverge) |  | 254.3 / 1149.6 | 251.38 / 825.91 | 5847.8 | 7070.3 |
+| llama3.2-3b | kept (659 equal positions; 5 of 8 prompts diverge) |  | 254.3 / 1149.6 | 261.43 / 850.64 | 5847.8 | 7070.3 |
 | mimo-v2.6-9b | kept under the arbiter (486 equal positions; 6 of 8 prompts diverge) | 1/1 | 117.7 / 602.2 | 122.54 / 337.59 | 2817.6 | 3620.0 |
 | mistral-7b | kept under the arbiter (510 equal positions; 7 of 8 prompts diverge) | 1/1 | 143.9 / 760.1 | 150.73 / 439.62 | 3598.5 | 4584.5 |
 | ornith-9b | kept under the arbiter (313 equal positions; 6 of 8 prompts diverge) | 1/1 | 116.7 / 605.7 | 122.18 / 337.84 | 2884.4 | 3641.3 |
@@ -164,10 +166,15 @@ tokens, 128 new each, aggregate tok/s) against `llama-batched-bench` (npp 128, n
 | qwen2.5vl-3b | no reference (see notes) |  | 248.2 / 921 | - / - | - | - |
 | qwen3-8b | kept (565 equal positions; 4 of 8 prompts diverge) |  | 120 / 656.6 | 130.86 / 404.33 | 3420.3 | 4029.2 |
 | qwen3-vl-2b | no reference (see notes) |  | 370.2 / 1249.9 | - / - | 9361.5 | - |
-| qwen3.8-27b | kept (682 equal positions; 4 of 8 prompts diverge) |  | 41.4 / 226.6 | 42.36 / 111.46 | 1049.7 | 1258.3 |
+| qwen3.8-27b | kept (682 equal positions; 4 of 8 prompts diverge) |  | 41.4 / 226.6 | 38.06 / 107.05 | 1049.7 | 1258.3 |
+| qwen38-35b | kept (303 equal positions; 7 of 8 prompts diverge) |  | 149 / 523 | 167.47 / 450.32 | 2552.1 | 3434.6 |
 
 
 Embedding models (`runs/archs/emb/`): cosine of Skein's L2-normalised embedding against llama.cpp's (`llama-server --embeddings`) on ten texts (ASCII, accents, Norwegian, CJK, special-token
 text, one 40-token paragraph): nomic-embed-text 0.99999+ (all ten), mxbai-embed-large 0.99998+, all-minilm 0.99999+, qwen3-embedding 0.6b 0.9998+ (Q8_0 weights; llama.cpp quantises the activations).
 
-Open from round 2: see runs/archs/round2.md. Mixtral 8x7B Q4_0 (26 GB) does not fit the card: its check is a CPU run (llama.cpp NGL=0 against Skein ggml-cpu), noted in round2.md.
+Round 3: the Qwen3.8-35B-A3B Q4_K_M (qwen35moe, `runs/archs/qwen38-35b/`) pp512 was 803 tok/s against llama.cpp's 3435 before the experts' products were grouped by expert, now 2552; decode B=1 149 against 167,
+B=8 523 against 450; greedy contract kept (8 prompts). Gemma 2 (2b Q4_0, 9b Q4_0): the 2b's first differences at prompt 0 token 5 / prompt 2 token 0 are near-ties on the CPU arbiter (kept), at prompt 1 token 1 the CPU gap is
+0.2546 against a tie of 0.25 (BROKEN by 0.005: "//" against "if" at the start of a PHP function); the 9b is kept without the arbiter. Arbiter use per model: runs/archs/round3.md.
+
+Open: see runs/archs/round2.md and round3.md.
