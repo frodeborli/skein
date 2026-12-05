@@ -56,7 +56,7 @@ the order of atomic additions: under the atomic sums qwen3-8b Q4_K_M's prompt 7 
 token 19 (gap 0.28, outside) in others (rounds 102 and 104). The default (atomic, `prefer: 'speed'`) is unchanged; the gate runs it once more
 and reports its first differences as informational, not counted in the contract.
 
-Not supported: chat templates, vision towers other than Qwen3.5's, video, WordPiece and Unigram tokenizers ([README-PHP.md, "Known gaps"](README-PHP.md#known-gaps)).
+Not supported: Go-language chat templates, vision towers other than Qwen3.5's, video, WordPiece and Unigram tokenizers ([README-PHP.md, "Known gaps"](README-PHP.md#known-gaps)).
 
 ### Image input: Qwen3.5/3.6/3.8 (widen round 1, 2026-12-05)
 
@@ -73,6 +73,12 @@ on the RTX 3090 (`runs/widen/round1.md`), Qwen3.5-0.8B against transformers 5.14
 | tower embeddings, Float32 weights, `prefer: 'accuracy'` | max 0.0048 (relative 1.0e-3), mean 1.5e-5 | max 0.013 (2.9e-3), mean 1.8e-5 |
 | tower embeddings, Float16 weights (the default) | max 0.081 (1.6e-2), mean 3.6e-4 | max 0.27 (6.2e-2), mean 2.8e-4 |
 | greedy tokens, safetensors, GGUF F16 + mmproj, Ollama `qwen3.5:0.8b` (Q8_0) + its projector | all 25 equal | differ at token 2, where transformers' two best logits are 0.0009 apart |
+
+The Float16 default rounds as llama.cpp's F16 mmproj does: ggml-cuda's cuBLAS matrix product (`ggml_cuda_mul_mat_cublas`) computes in
+the weight's type, converting the activations to F16, unless the node asks for F32 precision (`GGML_PREC_F32`), and llama.cpp's `clip.cpp`
+asks for it only on flash attention, not on the tower's matrix products. So its F16 projector also carries activations rounded to F16 through
+every linear layer; Skein's 6.2e-2 maximum relative error on the banner is that rounding. `new QwenVision($dir, dtype: DType::Float32)`
+keeps Float32 weights and activations (relative 1.0e-3 to 2.9e-3 against transformers in Float32, row above).
 
 Speed, warm (Ollama `qwen3.5:0.8b` files, icon prompt of 277 tokens): image 31 ms (preprocessing 18 ms, tower 16 ms), prefill 38 ms, decode
 410 tok/s. llama-mtmd-cli on the same files (one cold run per process): image encode 109 to 148 ms, prompt 143 to 192 ms, decode 370 tok/s;

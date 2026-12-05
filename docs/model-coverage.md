@@ -8,7 +8,7 @@ not from running a model: the ledger's measured columns (checked against llama.c
 
 ## What Skein reads today
 
-- Architectures with a builder (`Skein\gguf\Weights::ARCHS`): llama, qwen2, qwen3, gemma3, phi3, qwen3moe, qwen35, qwen35moe. Text only: no vision, audio, chat templates or tool/thinking parsing.
+- Architectures with a builder (`Skein\gguf\Weights::ARCHS`): llama, qwen2, qwen3, gemma3, phi3, qwen3moe, qwen35, qwen35moe. Text only: no vision (except Qwen3.5's image input), audio; chat templates and tool/thinking parsing from widen round 2 (`Skein\chat`).
   Mistral, Mistral-Nemo, Mistral-Small 24B, Falcon3, SmolLM2, TinyLlama, CodeLlama, DeepSeek-Coder 1/6.7/33B, Dolphin, Llama-3.x and the DeepSeek-R1 distills (qwen2/llama/qwen3 arch) are all
   these architectures.
 - GGUF weight types read: F32, F16, BF16, F64, I8..I64, Q4_0, Q4_1, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K. The default tags of almost all models are Q4_K_M (Q4_K + Q6_K), Q4_0, Q8_0 or Q5_0 mixes: covered.

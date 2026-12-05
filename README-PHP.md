@@ -930,7 +930,7 @@ Measured on one RTX 3090, decode tok/s:
 - Generated API documentation per binding.
 
 **Not supported yet**
-- Chat templates.
+- Chat templates in Go's template language (Ollama models whose GGUF has no Jinja template).
 - Vision towers other than Qwen3.5/3.6/3.8's (`Skein\models\QwenVision`, AGENTS.md: Images in the prompt); video.
 - WordPiece/Unigram tokenizers.
 

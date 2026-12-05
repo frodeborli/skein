@@ -17,7 +17,8 @@ use Skein\vision\Image;
  *
  * preprocess() is transformers' Qwen2VLImageProcessor: the image resized (antialiased bicubic) so both sides are multiples of 32 and its pixels
  * within min_pixels .. max_pixels (preprocessor_config.json's size; the constructor's $maxPixels lowers the maximum), scaled to -1 .. 1, and cut
- * into patches in the merger's block order. The encoder computes in Float32; the weights are held in $dtype (Float16 by default: the speed of llama.cpp's F16 mmproj; Float32 for the closest match to transformers in Float32).
+ * into patches in the merger's block order. The encoder computes in Float32; the weights are held in $dtype (Float16 by default: the speed of llama.cpp's F16 mmproj, and its rounding: its matrix products take the activations to Float16 too;
+ * Float32 for the closest match to transformers in Float32).
  */
 final class QwenVision
 {

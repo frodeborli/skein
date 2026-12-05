@@ -64,7 +64,8 @@ $model = Skein\models\load($dir, DType::Float16);                  // safetensor
 $tok   = Skein\tokenizers\load($dir);
 $gen   = new Skein\models\Generator($model, maxLen: 1024);          // on the first ggml device; options: ['device' => 'ggml-cuda:0']
 $ids   = [];
-$prompt = $tok->encode("<|im_start|>user\nName three colours.<|im_end|>\n<|im_start|>assistant\n");   // the chat template written by hand
+$chat  = Skein\chat\Template::fromModel($dir);                     // the model's chat template (GGUF metadata, chat_template.jinja, tokenizer_config.json)
+$prompt = $tok->encode($chat->render([['role' => 'user', 'content' => 'Name three colours.']], addGenerationPrompt: true, vars: ['enable_thinking' => false]));
 foreach ($gen->generate($prompt, 32, ['temperature' => 0.7, 'top_p' => 0.9, 'seed' => 1, 'stop' => [$tok->id('<|im_end|>')]]) as $id) $ids[] = $id;
 echo $tok->decode($ids), "\n";                                      // decode the whole list: one token may be part of a UTF-8 character
 ```
@@ -119,6 +120,48 @@ The second closure is optional. It is called once before a call would start a pa
 while it runs, so the calls other fibers make meanwhile join that batch. Without it, the first request starts alone and the others join the
 next step. A Generator whose slots are all taken makes a new `generate()` wait in its fiber for a free slot. Outside a fiber that is a
 `LogicException`.
+
+## Chat, tools and reasoning
+
+`chat\Template` renders the conversation with the model's own template; `chat\OutputParser` splits what the model writes into the answer,
+its reasoning and its tool calls, as the text arrives. The calls come out in the form the template takes back in the next turn.
+
+```php
+<?php
+require 'vendor/autoload.php';
+use Buffers\DType;
+use Skein\chat\{OutputParser, Template};
+
+$dir   = '/models/Qwen3.5-0.8B';
+$tok   = Skein\tokenizers\load($dir);
+$gen   = new Skein\models\Generator(Skein\models\load($dir, DType::Float16), maxLen: 2048);
+$chat  = Template::fromModel($dir);                                // GGUF metadata, chat_template.jinja or tokenizer_config.json
+$tools = [['type' => 'function', 'function' => ['name' => 'get_weather', 'description' => 'Current weather in a city',
+    'parameters' => ['type' => 'object', 'properties' => ['city' => ['type' => 'string']], 'required' => ['city']]]]];
+$msgs  = [['role' => 'user', 'content' => 'What is the weather in Oslo? Use the tool.']];
+for ($turn = 0; $turn < 2; $turn++) {
+    $text   = $chat->render($msgs, $tools, true, ['enable_thinking' => false]);
+    $parser = OutputParser::forTemplate($chat, $text, $tools);       // formats from the template; whether the output starts in <think>
+    $ids = []; $seen = ''; $reply = ['role' => 'assistant', 'content' => '', 'tool_calls' => []];
+    $gen->reset();
+    foreach ($gen->generate($tok->encode($text), 300, ['stop' => [$tok->id('<|im_end|>')]]) as $id) {
+        $ids[] = $id;
+        $all = $tok->decode($ids);                                     // events as the text arrives: content, reasoning, tool_call
+        foreach ($parser->push(substr($all, strlen($seen))) as $e) $e['type'] === 'tool_call' ? $reply['tool_calls'][] = $e['call'] : ($e['type'] === 'content' ? $reply['content'] .= $e['text'] : null);
+        $seen = $all;
+    }
+    foreach ($parser->finish() as $e) $e['type'] === 'tool_call' ? $reply['tool_calls'][] = $e['call'] : ($e['type'] === 'content' ? $reply['content'] .= $e['text'] : null);
+    $msgs[] = $reply;
+    if (!$reply['tool_calls']) break;
+    foreach ($reply['tool_calls'] as $c) $msgs[] = ['role' => 'tool', 'content' => json_encode(['city' => $c['function']['arguments']['city'] ?? '', 'sky' => 'clear', 'celsius' => -3])];
+}
+echo trim(end($msgs)['content']), "\n";
+```
+
+`$parser->parse($wholeOutput)` gives `['content', 'reasoning', 'tool_calls']` at once. Formats: `<tool_call>` with Hermes JSON or Qwen's
+`<function=...><parameter=...>` XML (parameters typed by the tools' JSON schemas), Gemma 4's `<|tool_call>call:...`, DeepSeek's
+`<｜tool▁calls▁begin｜>`, Mistral's `[TOOL_CALLS]`, Llama 3's `<|python_tag|>` or bare JSON; reasoning in `<think>` or Gemma 4's
+`<|channel>thought`. A block that does not parse (a call cut by the token limit) stays in the answer as text.
 
 ## Images in the prompt: Qwen3.5 vision
 
@@ -280,8 +323,9 @@ print_r($g->withTaps(['log_x'])->compute($in)[1]->toArray());        // a tapped
 - **The first call compiles.** A new shape compiles a plan; later calls of that shape reuse it. Benchmark after a warm-up.
 - **Async only in fibers.** Without `setup_async()` or outside a Fiber, `compute()` blocks. A `compute()` inside the readable or gather
   closure runs synchronously. `Skein\reset_async()` removes the setup. `Skein\set_waiter()` is deprecated: use `setup_async()`.
-- **No chat templates.** `tokenizers\load()` encodes text; the model's chat template is yours to apply (the format is in the model's
-  `chat_template.jinja`).
+- **Chat templates are Jinja run in PHP.** `chat\Template` renders a model's template as transformers does (jinja2 with
+  `trim_blocks`/`lstrip_blocks`, its `tojson`, Python's `str()` of values); a construct it does not know raises `chat\TemplateError`.
+  Templates written in Go's template language (some Ollama models without a Jinja template in the GGUF) are not read.
 - **Decode whole sequences.** A token can be part of a UTF-8 character, so `decode([$id])` alone may print a broken byte.
 - **GGUF is inference only.** `trainable()` (and so `Trainer`) needs a safetensors directory.
 - **Determinism and batching.** A deterministic recipe coalesces like any other; its bits depend on which calls shared the batch.
@@ -293,7 +337,7 @@ print_r($g->withTaps(['log_x'])->compute($in)[1]->toArray());        // a tapped
 
 - No pooled hidden-state or sentence-embedding API; no encoder models (BERT, CLIP's text encoder outside Stable Diffusion).
 - Vision: Qwen3.5/3.6/3.8's image input only (QwenVision: safetensors or mmproj GGUF); no video, no other vision towers (Gemma 3, LLaVA, Pixtral). `models\load()` loads the text part of a multimodal checkpoint.
-- Tokenizers: BPE (GPT-2 style, SentencePiece-BPE) only, no WordPiece or Unigram; no chat templates.
+- Tokenizers: BPE (GPT-2 style, SentencePiece-BPE) only, no WordPiece or Unigram.
 - Windows: not supported (PIE builds Linux and macOS).
 - The ggml plugin uses ggml at one pinned llama.cpp commit (built by PIE); another ggml is untested.
 - One sequence is not pipelined across several devices: the stages run one after another.
