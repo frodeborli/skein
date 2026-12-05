@@ -87,6 +87,17 @@ image 87 to 96 ms, prefill of 277 tokens 400 to 437 ms, decode 37.2 tok/s (llama
 image 287 to 310 ms, 821 tokens 1.08 to 1.15 s (llama.cpp 379 ms, 1.08 s). The first run of a process takes about 50 s (plans, first upload). Not yet: video, slot pools and `mtp` with images, a second image later in a
 sequence (placed after a gap of positions instead of transformers' gap after the image), other towers (Gemma 3, LLaVA, Pixtral, SigLIP).
 
+### Chat templates, tool calls and reasoning (widen round 2, 2026-12-05)
+
+`Skein\chat\Template` renders a model's Jinja chat template (from its GGUF, `chat_template.jinja` or `tokenizer_config.json`) as transformers
+5.14 does: 627 of 627 renderings byte-equal over 57 distinct templates of Ollama, GGUF and HF models × 11 conversations (tools, tool calls and
+results, reasoning, content parts; the 101 cases where transformers raises raise too). `Skein\chat\OutputParser` reads the answer, reasoning
+and tool calls back from the output, per token or at once: Qwen XML and Hermes JSON `<tool_call>`, GLM-style arguments, Gemma 4, DeepSeek,
+Mistral, Llama 3; `<think>` and Gemma 4's thought channel. Each template's own rendering of a reasoning + two-call turn parses back for 32 of
+33 templates (the 33rd cannot render that turn in transformers either). Two-turn tool use with greedy decoding works on Qwen3.5-0.8B,
+Qwen3.8-27B, Qwen3-8B and Llama 3.1 8B. Compile 0.1 to 5 ms per template, render 0.1 to 0.5 ms. Not read: Go-language templates (Ollama
+models without a Jinja template in the GGUF), gpt-oss's harmony channels (`runs/widen/round2.md`).
+
 ### Decode speed (round 83)
 
 Round 83 made three general changes, each with tests and without rules for one model or device. The measurements are from one RTX 3090 (`runs/r83/`). Qwen3.5-0.8B BFloat16 decode ("q08") went from 201 to 264 tok/s on ggml-cuda and from 128 to 236 tok/s on ggml-vulkan. llama.cpp's `llama-bench` on the same model in F16 runs at 310 tok/s (tg50) and 320 tok/s (tg256).
