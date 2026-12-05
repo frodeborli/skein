@@ -120,6 +120,29 @@ while it runs, so the calls other fibers make meanwhile join that batch. Without
 next step. A Generator whose slots are all taken makes a new `generate()` wait in its fiber for a free slot. Outside a fiber that is a
 `LogicException`.
 
+## Images in the prompt: Qwen3.5 vision
+
+```php
+<?php
+require 'vendor/autoload.php';
+use Buffers\DType;
+
+$dir    = '/models/Qwen3.5-0.8B';                                 // a Qwen3.5 directory with its vision tower; or a GGUF with its mmproj file:
+$model  = Skein\models\load($dir, DType::Float16);                 //   new QwenVision('mmproj.gguf', tokenizer: $tok) (Ollama's projector layer is one)
+$tok    = Skein\tokenizers\load($dir);
+$vision = new Skein\models\QwenVision($dir, maxPixels: 512 * 512); // the image resized as transformers' processor resizes it, within maxPixels
+$gen    = new Skein\models\Generator($model, maxLen: 2048);
+$image  = Skein\vision\Image::load('/images/circle.png');          // PNG, JPEG ... (ext-imagick or ext-gd; PNG also without them)
+$prompt = $vision->prompt($tok->encode("<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>What is in the picture?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"), [$image]);
+$ids = [];
+foreach ($gen->generate($prompt, 24, ['stop' => [$tok->id('<|im_end|>')]]) as $id) $ids[] = $id;
+echo $tok->decode($ids), "\n";
+```
+
+One `<|image_pad|>` per image, where the chat template puts it; `prompt()` expands it to the image's tokens and computes their three-dimensional
+positions (M-RoPE). Not yet: video, slot pools (`slots:`) and `mtp` with images, a second image later in the same sequence (it is placed a gap
+of positions after the earlier tokens; transformers puts that gap after the image), other vision towers (Gemma 3, LLaVA, Pixtral).
+
 ## Embeddings
 
 ```php
@@ -269,7 +292,7 @@ print_r($g->withTaps(['log_x'])->compute($in)[1]->toArray());        // a tapped
 ## Gaps (0.1.0-beta1)
 
 - No pooled hidden-state or sentence-embedding API; no encoder models (BERT, CLIP's text encoder outside Stable Diffusion).
-- No vision towers (Qwen3.5's image input, LLaVA); text-only checkpoints of multimodal models load their text part.
+- Vision: Qwen3.5/3.6/3.8's image input only (QwenVision: safetensors or mmproj GGUF); no video, no other vision towers (Gemma 3, LLaVA, Pixtral). `models\load()` loads the text part of a multimodal checkpoint.
 - Tokenizers: BPE (GPT-2 style, SentencePiece-BPE) only, no WordPiece or Unigram; no chat templates.
 - Windows: not supported (PIE builds Linux and macOS).
 - The ggml plugin uses ggml at one pinned llama.cpp commit (built by PIE); another ggml is untested.

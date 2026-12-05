@@ -95,7 +95,7 @@ logits 0.020 apart.
 
 ## Not done, and why
 
-See the ledger. In short: sampling beyond argmax runs in PHP; no MoE; only compressed-tensors int4 (not AutoAWQ's or GPTQ's layouts); no vision; the prompt goes through the step
+See the ledger. In short: sampling beyond argmax runs in PHP; no MoE; only compressed-tensors int4 (not AutoAWQ's or GPTQ's layouts); vision only for Qwen3.5 (QwenVision); the prompt goes through the step
 graph one token at a time unless `prefillChunk` is set (chunked prefill is a second graph and so a second set of weights on a GPU).
 
 ## Tests

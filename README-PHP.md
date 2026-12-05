@@ -931,7 +931,7 @@ Measured on one RTX 3090, decode tok/s:
 
 **Not supported yet**
 - Chat templates.
-- Vision towers.
+- Vision towers other than Qwen3.5/3.6/3.8's (`Skein\models\QwenVision`, AGENTS.md: Images in the prompt); video.
 - WordPiece/Unigram tokenizers.
 
 **Slow paths and limits**

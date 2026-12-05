@@ -56,7 +56,28 @@ the order of atomic additions: under the atomic sums qwen3-8b Q4_K_M's prompt 7 
 token 19 (gap 0.28, outside) in others (rounds 102 and 104). The default (atomic, `prefer: 'speed'`) is unchanged; the gate runs it once more
 and reports its first differences as informational, not counted in the contract.
 
-Not supported: chat templates, vision towers, WordPiece and Unigram tokenizers ([README-PHP.md, "Known gaps"](README-PHP.md#known-gaps)).
+Not supported: chat templates, vision towers other than Qwen3.5's, video, WordPiece and Unigram tokenizers ([README-PHP.md, "Known gaps"](README-PHP.md#known-gaps)).
+
+### Image input: Qwen3.5/3.6/3.8 (widen round 1, 2026-12-05)
+
+`Skein\models\QwenVision` (the Qwen3-VL/Qwen3.5 vision tower, from a model directory or llama.cpp's mmproj GGUF, which is also Ollama's
+projector layer), `Skein\vision\Image` (loading; torchvision's antialiased bicubic resize as two matrix products, each pass rounded as the
+integer kernels round) and `Generator::generate()` with a `MultimodalPrompt`: the prompt up to its last image goes through
+`Qwen3_5::mropeDecoder()` (embeddings in, M-RoPE positions [3, T]); the image's position gap is moved to the front of the prompt (a constant
+shift, which rotary attention does not see), so the rest of the prompt and every generated token run through the ordinary decoder graph. Measured
+on the RTX 3090 (`runs/widen/round1.md`), Qwen3.5-0.8B against transformers 5.14 in Float32:
+
+| | 500 × 500 icon (256 image tokens) | 1280 × 640 banner (800 image tokens) |
+|---|---|---|
+| patches (preprocessing) | 800 of 1,572,864 values one level (1/127.5) off | identical |
+| tower embeddings, Float32 weights, `prefer: 'accuracy'` | max 0.0048 (relative 1.0e-3), mean 1.5e-5 | max 0.013 (2.9e-3), mean 1.8e-5 |
+| tower embeddings, Float16 weights (the default) | max 0.081 (1.6e-2), mean 3.6e-4 | max 0.27 (6.2e-2), mean 2.8e-4 |
+| greedy tokens, safetensors, GGUF F16 + mmproj, Ollama `qwen3.5:0.8b` (Q8_0) + its projector | all 25 equal | differ at token 2, where transformers' two best logits are 0.0009 apart |
+
+Speed, warm (Ollama `qwen3.5:0.8b` files, icon prompt of 277 tokens): image 31 ms (preprocessing 18 ms, tower 16 ms), prefill 38 ms, decode
+410 tok/s. llama-mtmd-cli on the same files (one cold run per process): image encode 109 to 148 ms, prompt 143 to 192 ms, decode 370 tok/s;
+its tokens differ from transformers' from the first one (its own resize). Not yet: video, slot pools and `mtp` with images, a second image later in a
+sequence (placed after a gap of positions instead of transformers' gap after the image), other towers (Gemma 3, LLaVA, Pixtral, SigLIP).
 
 ### Decode speed (round 83)
 
