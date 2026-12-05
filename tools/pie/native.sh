@@ -14,8 +14,8 @@
 #   SKEIN_CUDA_ARCHITECTURES  CMake's CUDA architectures (default: the GPUs of this machine, else 75;80;86;89;90, and 120 with CUDA 12.8+)
 #   SKEIN_GGML_SOURCE      a llama.cpp tree at the pinned commit (no download)
 set -e
-GGML_COMMIT=1269cb1ff1598751f846241be90083ae9ad036fb   # llama.cpp (ggml 0.18.0): plugins/ggml/NOTES.md
-GGML_SHA256=64d665427a5b6f4c1d2f2cdc5701e61dfd7eda3296402952a8b47a6c03febf46   # GitHub's archive of it
+GGML_COMMIT=29b52d398b294509746ec0a3f28948a3107c0213   # llama.cpp b12600 (ggml 1.0.0): plugins/ggml/NOTES.md
+GGML_SHA256=baf317f31a6881ef02850691d1287cdfb04edd989261d8384deca7dd2b36956f   # GitHub's archive of it
 : "${ROOT:?}" "${OUT:?}" "${SKEIN_PLUGIN_DIR:?}"
 CUDA=${SKEIN_CUDA:-auto}; VULKAN=${SKEIN_VULKAN:-auto}; METAL=${SKEIN_METAL:-auto}
 os=$(uname -s)

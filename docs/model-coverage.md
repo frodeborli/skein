@@ -12,7 +12,7 @@ not from running a model: the ledger's measured columns (checked against llama.c
   Mistral, Mistral-Nemo, Mistral-Small 24B, Falcon3, SmolLM2, TinyLlama, CodeLlama, DeepSeek-Coder 1/6.7/33B, Dolphin, Llama-3.x and the DeepSeek-R1 distills (qwen2/llama/qwen3 arch) are all
   these architectures.
 - GGUF weight types read: F32, F16, BF16, F64, I8..I64, Q4_0, Q4_1, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K; since ternary round 1 also IQ4_NL, MXFP4, NVFP4, Q1_0 and Q2_0 (type 42, ternary:
-  bonsai-2; ggml's products of Q2_0 and Q1_0 need ggml 0.19, the ternary branch's build). The default tags of almost all models are Q4_K_M (Q4_K + Q6_K), Q4_0, Q8_0 or Q5_0 mixes: covered.
+  bonsai-2; ggml's products of Q2_0 and Q1_0 need ggml 1.0, the ternary branch's build). The default tags of almost all models are Q4_K_M (Q4_K + Q6_K), Q4_0, Q8_0 or Q5_0 mixes: covered.
   Not read: Q5_1 (gemma4 26b), Q2_K/Q3_K/IQ* but IQ4_NL (non-default tags). (The types alone: gpt-oss's and inkling's architectures have no builder.)
 - Qwen3.5 files with a multi-token-prediction block (`nextn_predict_layers`: qwen3.6, qwen3.8, ornith-1.5, qwen4) keep that block as `mtp.gguf.*` tensors.
 

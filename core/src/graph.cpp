@@ -867,6 +867,8 @@ bool batch_policy(sk_graph *g, int64_t *max_rows, int64_t *max_tokens, int stage
 static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require, const Policy &pol, const ShapeCtx *sc = nullptr);
 static bool specialises(const BackendRec *be);
 static bool has_symbolic(const sk_program &p);
+static void sized_steps(const Bound *cur, const ShapeCtx &sc, std::vector<int64_t> &sdims, std::vector<std::vector<int64_t>> &sivs, std::vector<sk_step> &ssteps,
+                        std::map<const sk_expr *, std::vector<int64_t>> &hint);
 
 /* the backend that runs b: the named one, else by the device of the tensors, the default backend and priority, the first that supports
  * the program it would get (its bound: the named operations it does not claim decomposed). *eb: that bound. */
@@ -1349,8 +1351,9 @@ Bound *bound_expand(sk_context *ctx, Bound *b, const std::set<const sk_expr *> &
 	return nb;
 }
 
-/* every decomposable step, until none is left (a decomposition may hold named operations); owned by b ("*") */
-static Bound *decomposed_chain(sk_context *ctx, Bound *b)
+/* every decomposable step, until none is left (a decomposition may hold named operations); owned by b ("*"). sc: a run's shapes, for a program
+ * of symbolic sizes whose decompositions need one (gated_delta_rule's number of tokens): decomposed for those shapes, owned per shape */
+static Bound *decomposed_chain(sk_context *ctx, Bound *b, const ShapeCtx *sc = nullptr)
 {
 	Bound *cur = b;
 
@@ -1361,8 +1364,18 @@ static Bound *decomposed_chain(sk_context *ctx, Bound *b)
 			if (s.decomposable && s.op != SKOP_WHILE_LOOP && s.op != SKOP_COND) nodes.insert(cur->prog->step_expr[i]);   /* (loops and branches stay: ctl_bodies_decomposed()) */
 		}
 		if (nodes.empty()) return cur;
-		std::unique_ptr<Bound> &slot = cur->expanded["*"];
-		if (!slot && !(slot.reset(bound_expand(ctx, cur, nodes)), slot)) return nullptr;
+		std::unique_ptr<Bound> &slot = cur->expanded[sc ? "*" + sc->sig : std::string("*")];
+		if (!slot) {
+			std::vector<int64_t> sdims;
+			std::vector<std::vector<int64_t>> sivs;
+			std::vector<sk_step> ssteps;
+			std::map<const sk_expr *, std::vector<int64_t>> hint;
+			if (sc) sized_steps(cur, *sc, sdims, sivs, ssteps, hint);
+			bld::tl_dim_hint = sc ? &hint : nullptr;
+			slot.reset(bound_expand(ctx, cur, nodes));
+			bld::tl_dim_hint = nullptr;
+			if (!slot) return nullptr;
+		}
 		cur = slot.get();
 	}
 	fail(SK_E_INTERNAL, "The decompositions do not end");
@@ -1530,6 +1543,31 @@ std::set<const sk_expr *> q8_1_readbacks(const Bound *b)
 	return nodes;
 }
 
+/* the steps of cur's program with the sizes and integer values of a run's shapes (sc's inputs) where they follow from them (sdims: SK_MAX_NDIM a
+ * step; ssteps point into sdims and sivs), and hint: each step's expression -> those sizes (bld::tl_dim_hint, for decompositions that need a
+ * size: gated_delta_rule's number of tokens) */
+static void sized_steps(const Bound *cur, const ShapeCtx &sc, std::vector<int64_t> &sdims, std::vector<std::vector<int64_t>> &sivs, std::vector<sk_step> &ssteps,
+                        std::map<const sk_expr *, std::vector<int64_t>> &hint)
+{
+	const sk_program *p = &cur->prog->p;
+	std::vector<const DLManagedTensorVersioned *> prm;
+	for (sk_expr *e : cur->params) prm.push_back(e->tensor);
+	propagate(p, prm.empty() ? nullptr : prm.data(), cur->scalars.empty() ? nullptr : cur->scalars.data(),
+		[&](const sk_step &s, int a) -> int64_t {
+			const DLManagedTensorVersioned *t = (size_t)s.index < cur->names.size() ? sc.input(cur->names[(size_t)s.index]) : nullptr;
+			return t && a < t->dl_tensor.ndim ? t->dl_tensor.shape[a] : -1;
+		}, sdims, &sivs);
+	ssteps.assign(p->steps, p->steps + p->nsteps);
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		sk_step &s = ssteps[i];
+		int64_t *d = &sdims[(size_t)i * SK_MAX_NDIM];
+		for (int a = 0; a < s.ndim && a < SK_MAX_NDIM; a++) if (d[a] < 0) d[a] = s.dims[a];
+		if (s.ndim > 0) s.dims = d;
+		if (!sivs[i].empty()) { s.iv = sivs[i].data(); s.niv = (uint32_t)sivs[i].size(); }
+		if (i < cur->prog->step_expr.size() && cur->prog->step_expr[i]) hint[cur->prog->step_expr[i]] = std::vector<int64_t>(d, d + (s.ndim > 0 ? s.ndim : 0));
+	}
+}
+
 /* the bound backend `be` runs: the steps it does not claim replaced by their decompositions, again on the result until it claims every
  * named step left. require: the decomposition of a named operation is an error (require_kernels). Cached per backend. */
 static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require, const Policy &pol, const ShapeCtx *sc)
@@ -1559,22 +1597,7 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 		std::vector<std::vector<int64_t>> sivs;
 		std::map<const sk_expr *, std::vector<int64_t>> hint;
 		if (sc) {
-			std::vector<const DLManagedTensorVersioned *> prm;
-			for (sk_expr *e : cur->params) prm.push_back(e->tensor);
-			propagate(p, prm.empty() ? nullptr : prm.data(), cur->scalars.empty() ? nullptr : cur->scalars.data(),
-				[&](const sk_step &s, int a) -> int64_t {
-					const DLManagedTensorVersioned *t = (size_t)s.index < cur->names.size() ? sc->input(cur->names[(size_t)s.index]) : nullptr;
-					return t && a < t->dl_tensor.ndim ? t->dl_tensor.shape[a] : -1;
-				}, sdims, &sivs);
-			ssteps.assign(p->steps, p->steps + p->nsteps);
-			for (uint32_t i = 0; i < p->nsteps; i++) {
-				sk_step &s = ssteps[i];
-				int64_t *d = &sdims[(size_t)i * SK_MAX_NDIM];
-				for (int a = 0; a < s.ndim && a < SK_MAX_NDIM; a++) if (d[a] < 0) d[a] = s.dims[a];
-				if (s.ndim > 0) s.dims = d;
-				if (!sivs[i].empty()) { s.iv = sivs[i].data(); s.niv = (uint32_t)sivs[i].size(); }
-				if (i < cur->prog->step_expr.size() && cur->prog->step_expr[i]) hint[cur->prog->step_expr[i]] = std::vector<int64_t>(d, d + (s.ndim > 0 ? s.ndim : 0));
-			}
+			sized_steps(cur, *sc, sdims, sivs, ssteps, hint);
 			sp = *p;
 			sp.steps = ssteps.data();
 			p = &sp;
@@ -2030,7 +2053,22 @@ static sk_status run_reference(RunPrep &rp, DLManagedTensorVersioned **outs)
 	void *plan = nullptr;
 	{
 		std::lock_guard<std::mutex> g(c->ref_mu);
-		if (rb->has_named && !(rb = decomposed_chain(rp.ctx, rp.b))) return last_status();   /* owned by rp.b */
+		/* (ternary round 2) of a program of symbolic sizes, for this run's shapes: the decomposition of gated_delta_rule needs its number of
+		 * tokens, and a run handed back by a backend that refused it (ggml 1.0's ggml-vulkan, a split decode's Float32 products) failed here
+		 * with "the number of tokens of gated_delta_rule() must be known when the graph is built" */
+		ShapeCtx sc;
+		if (rb->has_named && has_symbolic(rb->prog->p)) {
+			char buf[32];
+			for (size_t i = 0; i < rb->names.size() && i < rp.ins.size(); i++) {
+				sc.sig += ";" + rb->names[i] + ":";
+				for (int a = 0; rp.ins[i] && a < rp.ins[i]->dl_tensor.ndim; a++) { snprintf(buf, sizeof buf, "%" PRId64 ",", rp.ins[i]->dl_tensor.shape[a]); sc.sig += buf; }
+			}
+			sc.input = [&](const std::string &name) -> const DLManagedTensorVersioned * {
+				for (size_t k = 0; k < rp.b->names.size() && k < rp.ins.size(); k++) if (rp.b->names[k] == name) return rp.ins[k];
+				return nullptr;
+			};
+		}
+		if (rb->has_named && !(rb = decomposed_chain(rp.ctx, rp.b, sc.sig.empty() ? nullptr : &sc))) return last_status();   /* owned by rp.b */
 		/* (the plan of this program: round 56 ran one bound's program with the plan of another's, freed with it) */
 		for (auto &e : c->ref_plans) if (e.first == rb->prog) plan = e.second;
 		if (!plan) {

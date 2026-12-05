@@ -77,7 +77,7 @@ export PATH="$PWD/tools/bin:$PATH"
 mkdir skein-src && cd skein-src
 git clone https://github.com/frodeborli/skein.git libskein
 git clone https://github.com/frodeborli/php-ext-buffers.git ext-buffers && git -C ext-buffers checkout 0.2.0-beta2
-git clone https://github.com/ggml-org/llama.cpp.git && git -C llama.cpp checkout 1269cb1ff
+git clone https://github.com/ggml-org/llama.cpp.git && git -C llama.cpp checkout 29b52d398
 ```
 
 **3. ggml**, from llama.cpp. CPU only:

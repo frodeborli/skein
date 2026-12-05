@@ -6,7 +6,7 @@
 #include "common.cuh"
 #include "mmvq.cuh"
 #if __has_include("graph.cuh")
-#include "graph.cuh"   /* (ggml 0.19: ggml_cuda_graph is defined there) */
+#include "graph.cuh"   /* (ggml 1.0: ggml_cuda_graph is defined there) */
 #endif
 #include "ggml-backend-impl.h"
 

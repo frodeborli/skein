@@ -40,10 +40,11 @@ foreach ([1, 3, 8, 12, 16, 32, 40] as $T) {
         $got = nop_flat((new Project(backend: 'ggml', options: ['device' => $name]))->compute($g, ['x' => $x])[0]);
         $dense = nop_flat((new Project(backend: 'ggml', options: ['device' => $name, 'q4k_mma' => 'off']))->compute($g, ['x' => $x])[0]);
         $high = nop_flat((new Project(backend: 'ggml', options: ['device' => $name], matmulPrecision: 'high'))->compute($g, ['x' => $x])[0]);
-        $staged16 = str_contains($name, 'vulkan') || str_contains($name, 'metal');   // (their batched products stage the activation as Float16: rows beyond its range or below its normals are their known limit, NOTES.md)
+        $staged16 = str_contains($name, 'vulkan') || str_contains($name, 'metal');   // (their batched products stage the activation as Float16: rows beyond its range or below its normals are their known limit, NOTES.md;
+        // batched from 9 rows on ggml-metal and ggml-vulkan before ggml 1.0, from 5 on ggml 1.0's ggml-vulkan where the device has cooperative matrices 2)
         $worst = 0.0;
         foreach ($want as $i => $v) {
-            if ($staged16 && $T > 8 && in_array(intdiv($i, $N), [1, 2, 3], true)) continue;
+            if ($staged16 && $T > 4 && in_array(intdiv($i, $N), [1, 2, 3], true)) continue;
             foreach ([$got[$i], $dense[$i]] as $u) $worst = max($worst, $s[$i] > 0 ? abs($u - $v) / $s[$i] : ($u == $v ? 0.0 : INF));
         }
         if (!($worst <= $tol)) $bad[] = "$name: |error| / S up to $worst";
