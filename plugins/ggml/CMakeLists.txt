@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # The ggml backend: links ggml (libggml, libggml-base; its CUDA, Vulkan and HIP backends are whatever that build of ggml has: the plugin enumerates
-# ggml's devices at run time). GGML_LIB_DIR: the directory of libggml (.so, .dylib on macOS) (llama.cpp's build/bin), GGML_INCLUDE_DIR: ggml/include of the same tree. Tested against llama.cpp 1269cb1ff (ggml 0.18.0): plugins/ggml/NOTES.md.
+# ggml's devices at run time). GGML_LIB_DIR: the directory of libggml (.so, .dylib on macOS) (llama.cpp's build/bin), GGML_INCLUDE_DIR: ggml/include of the same tree. Tested against llama.cpp 29b52d398 (ggml 1.0.0), and still builds against 1269cb1ff (ggml 0.18.0): plugins/ggml/NOTES.md.
 # With ggml-cuda in GGML_LIB_DIR and a CUDA compiler, the plugin has kernels of its own on ggml-cuda's stream (marlin.cu: the Q4_K product), built
 # from the same ggml sources (GGML_INCLUDE_DIR/../src/ggml-cuda) for CMAKE_CUDA_ARCHITECTURES (default: the GPUs of the build machine).
 # SKEIN_GGML_CUDA_KERNELS=OFF leaves them out.
@@ -24,7 +24,7 @@ if(SKEIN_GGML_CUDA_KERNELS AND EXISTS ${ggml_cuda_lib})
 endif()
 add_library(skein-backend-ggml MODULE backend.cpp)
 target_include_directories(skein-backend-ggml PRIVATE ${GGML_INCLUDE_DIR} ${GGML_INCLUDE_DIR}/../src)   # (../src: ggml-backend-impl.h, graph_optimize)
-# ggml 0.19 and later (llama.cpp from about 2026-10) have the Q1_0 and Q2_0 blocks (the ternary models: bonsai-2)
+# ggml with the Q1_0 and Q2_0 blocks (llama.cpp 29b52d3, ggml 1.0.0; the ternary models: bonsai-2)
 file(READ ${GGML_INCLUDE_DIR}/ggml.h skein_ggml_h)
 if(skein_ggml_h MATCHES "GGML_TYPE_Q2_0")
   target_compile_definitions(skein-backend-ggml PRIVATE SKEIN_GGML_HAS_Q2_0=1)
@@ -51,7 +51,7 @@ if(skein_ggml_cuda)
     target_compile_definitions(skein-backend-ggml PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:GGML_CUDA_USE_GRAPHS>)
   endif()
   target_include_directories(skein-backend-ggml PRIVATE ${GGML_INCLUDE_DIR}/../src/ggml-cuda)
-  # (ggml 0.19) the orders gdn_slots.cu keeps ggml's in: rms_norm's float4 rows, the gated delta rule's columns a warp
+  # (ggml 1.0) the orders gdn_slots.cu keeps ggml's in: rms_norm's float4 rows, the gated delta rule's columns a warp
   file(READ ${GGML_INCLUDE_DIR}/../src/ggml-cuda/norm.cu skein_ggml_norm_cu)
   if(skein_ggml_norm_cu MATCHES "rms_norm_load4")
     target_compile_definitions(skein-backend-ggml PRIVATE SKEIN_GGML_RMS_NORM_VEC=1)

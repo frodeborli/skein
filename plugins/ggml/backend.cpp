@@ -102,7 +102,7 @@ static void sk_tensor_get_async(ggml_backend_t be, const ggml_tensor *t, void *d
 #define ggml_backend_tensor_get_async sk_tensor_get_async
 #endif
 
-/* nodes i0 .. i1 - 1 of a graph as a graph of their own, as ggml_graph_view() of ggml-impl.h makes it (not exported since ggml 0.19) */
+/* nodes i0 .. i1 - 1 of a graph as a graph of their own, as ggml_graph_view() of ggml-impl.h makes it (not exported since ggml 1.0) */
 static ggml_cgraph graph_view(ggml_cgraph *g, int i0, int i1)
 {
 	ggml_cgraph v = *g;
@@ -111,7 +111,7 @@ static ggml_cgraph graph_view(ggml_cgraph *g, int i0, int i1)
 }
 
 #ifdef SKEIN_GGML_PREC_ACC
-/* (ggml 0.19) one setter of an operation's accumulation precision, ggml_prec_set_acc(), in place of one per operation */
+/* (ggml 1.0) one setter of an operation's accumulation precision, ggml_prec_set_acc(), in place of one per operation */
 static inline void ggml_mul_mat_set_prec(ggml_tensor *a, ggml_prec p) { ggml_prec_set_acc(a, p); }
 static inline void ggml_flash_attn_ext_set_prec(ggml_tensor *a, ggml_prec p) { ggml_prec_set_acc(a, p); }
 #endif
@@ -182,7 +182,8 @@ struct Dev {
 	/* the precision of its batched Float32 x Float32 products (sk_precision): measured on the device when it is first planned for
 	 * (product_class()), not taken from its name. ggml-cpu: Float32. ggml-cuda (RTX 3090): its inputs truncated to 11 bits (TF32), Float32 range:
 	 * 'high'. ggml-vulkan (RTX 3090, round 40; rounds 27-28 measured TF32-class): products of more than 8 rows stage the inputs as Float16 (INF for
-	 * inputs over 65504), those of 8 rows or fewer are Float32, as ggml-metal's (Apple M-series): 0, chunk_rows 8 */
+	 * inputs over 65504), those of 8 rows or fewer are Float32, as ggml-metal's (Apple M-series): 0, chunk_rows 8. ggml 1.0's ggml-vulkan on the
+	 * 3090: products of more than 4 rows Float16-staged: 0, chunk_rows 4 */
 	int precision = SK_PRECISION_HIGHEST;
 	int chunk_rows = 0;     /* products of at most this many rows are Float32 on a device whose batched ones are below 'high' (product_class()) */
 	bool measured = false;
@@ -239,8 +240,8 @@ bool product_exact(int d, int64_t rows, int64_t B, float v, int k, int64_t N = 4
 	return ok;
 }
 /* the class of a GPU's batched Float32 products, measured once: Float32 ('highest'), 11-bit inputs in Float32 range ('high'; 'highest' by
- * mul_mat_exact()), or less (0: Float16-staged), then whether products of at most 8 rows are Float32 (chunk_rows 8: ggml's matrix-vector
- * kernels; Tr::mul_mat_rows()) */
+ * mul_mat_exact()), or less (0: Float16-staged), then the most rows (8, 4, 2 or 1) whose products are Float32 (chunk_rows: ggml's
+ * matrix-vector kernels; Tr::mul_mat_rows()) */
 void product_class(int d)
 {
 	static std::mutex probe_mu;
@@ -257,7 +258,11 @@ void product_class(int d)
 	else if (every(big, 10) && every(tf, 10)) x.precision = SK_PRECISION_HIGH;
 	else {
 		x.precision = 0;
-		x.chunk_rows = product_exact(d, 8, 1, big, 20) && product_exact(d, 8, 1, fine, 20) ? 8 : 0;
+		/* (ggml 1.0: ggml-vulkan's matrix-vector kernels take up to 4 columns where the device has cooperative matrices 2, 8 elsewhere; more
+		 * columns are Float16-staged) the most rows, of 8, 4, 2, 1, whose products are Float32 */
+		x.chunk_rows = 0;
+		for (int r : { 8, 4, 2, 1 })
+			if (product_exact(d, r, 1, big, 20) && product_exact(d, r, 1, fine, 20)) { x.chunk_rows = r; break; }
 	}
 	x.measured = true;
 }
@@ -977,7 +982,7 @@ struct Plan {
 	float quant_head_sigmas = 6.0f;         /* option quant_head_sigmas=<x>: the candidates' bound, in standard deviations of the 4-bit copy's error */
 	bool add_norm = true;                   /* (round 96) Tr::add_norm(); option add_norm=off: the add and the norm apart */
 	bool map_lookups = false;               /* (round 96) tables only looked up in are read where they are in host memory, mapped for the device (ggml-cuda) */
-	std::vector<ggml_context *> dctxs;      /* (ggml 0.19) the views that keep tensors allocated for a fused kernel (optimize_graph) */
+	std::vector<ggml_context *> dctxs;      /* (ggml 1.0) the views that keep tensors allocated for a fused kernel (optimize_graph) */
 	ggml_context *mctx = nullptr;           /* those tables' tensors, their buffers (the host's memory) and the ranges mapped for them */
 	std::vector<ggml_backend_buffer_t> mbufs;
 	std::vector<std::pair<const void *, size_t>> hmaps;
@@ -6834,11 +6839,22 @@ bool g_supports(void *, const sk_program *p, char *why, size_t whylen)
  * (An order changes which neighbouring kernels a backend fuses: ggml-vulkan's AdamW gradients in tests/ggml/grad.phpt moved from 5e-3 of the
  * reference to 5.8e-3, within the 1e-2 README-PHP.md gives for the GPUs' gradients.)
  * Sets compute_bytes; false: no order fits ggml's allocator */
-/* the backend's own reordering of the graph (graph_optimize). Since ggml 0.19 the backend also asks for tensors to stay allocated until a node
+/* the backend's own reordering of the graph (graph_optimize). Since ggml 1.0 the backend also asks for tensors to stay allocated until a node
  * (a fused kernel there reads them: ggml-cuda's gate + up + GLU product of MMQ): as ggml_backend_sched does, an empty view after that node
  * takes them as sources, so the allocator frees them only after it. Where the graph has no room for those nodes, the tensors are kept as outputs */
 void optimize_graph(Plan *pl, ggml_cgraph *gf)
 {
+#ifdef SKEIN_GGML_PREC_ACC
+	/* (ggml 1.0) a device whose block-quantised products multiply in floating point (Dev::float_qmm) is told so per product: its activation
+	 * may be Float16, not quantised. ggml 1.0's ggml-vulkan may quantise it to Q8_1 in its batched products where the device has integer dot
+	 * products and the product does not say otherwise (GGML_VK_DISABLE_MMVQ covers only its matrix-vector products) */
+	if (pl->dev >= 0 && devs[pl->dev].float_qmm)
+		for (int i = 0; i < gf->n_nodes; i++) {
+			ggml_tensor *n = gf->nodes[i];
+			if ((n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) && ggml_is_quantized(n->src[0]->type) && ggml_prec_get_src(n, 1) == GGML_PREC_UNDEFINED)
+				ggml_prec_set_src(n, GGML_PREC_F16, 1);
+		}
+#endif
 	if (!pl->be->iface.graph_optimize) return;
 #ifdef SKEIN_GGML_OPTIMIZE_PARAMS
 	std::vector<std::pair<ggml_tensor *, ggml_tensor *>> deps;   /* (until, kept) */

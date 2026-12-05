@@ -113,7 +113,7 @@ typedef enum sk_dtype {
  * MXFP4 and NVFP4 are ggml's blocks of the OCP microscaling FP4 formats: MXFP4 blocks of 32 Float4E2M1FN with one Float8E8M0FNU scale (1 + 16 bytes);
  * NVFP4 blocks of 64 in four sub-blocks of 16, each with an unsigned E4M3 scale (4 + 32 bytes). In both a block's (or sub-block's) bytes hold element j
  * in the low nibble of byte j and element j + half in the high nibble. Their value: the FP4 element times the scale (exact in Float32).
- * Q2_0, Q1_0 and IQ4_NL are ggml's too (ggml 0.19 and later): Q2_0 blocks of 64 with one Float16 scale d and 2 bits a value (element j in bits
+ * Q2_0, Q1_0 and IQ4_NL are ggml's too (ggml 1.0 and later): Q2_0 blocks of 64 with one Float16 scale d and 2 bits a value (element j in bits
  * 2 (j % 4) of byte j / 4), the value (q - 1) d, q 0..3, so -d, 0, d, 2d: ternary weights (-1, 0, +1) are q 0..2. Q1_0 blocks of 128 with d and
  * one bit a value (bit j % 8 of byte j / 8): +d or -d. IQ4_NL blocks of 32 with d and nibbles laid out as Q4_0's, the value
  * kvalues_iq4nl[q] d (a fixed table of 16 int8). */

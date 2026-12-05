@@ -36,8 +36,12 @@ values differ, by up to 0.7 % of a scale step. Exact instead: (q - z) s = (q - 8
 `libskein-backend-ggml.so`, dlopen'd like the other plugins (`-DSKEIN_PLUGIN_GGML=ON -DGGML_LIB_DIR=... -DGGML_INCLUDE_DIR=...`; built here against
 llama.cpp's ggml with CUDA (arch 86) and Vulkan). Devices `ggml-vulkan:N`, `ggml-cuda:N` (`ggml-hip:N` when ggml has HIP); PHP `Skein\ggml\Device`.
 
-**The ggml it is built and tested against (round 25): upstream llama.cpp `1269cb1ff1598751f846241be90083ae9ad036fb` (tag b10259, 2026-08-04;
-ggml 0.18.0)**, a clean clone in `/home-lvm/frode/skein/third_party/llama.cpp`, built in `third_party/ggml-build`:
+**The ggml it is built and tested against (ternary round 2): upstream llama.cpp `29b52d398b294509746ec0a3f28948a3107c0213` (tag b12600,
+2026-11-20; ggml 1.0.0: the Q2_0/Q1_0 blocks, the fast Walsh-Hadamard transform, ggml_prec_set_acc/src)**, here a clone in
+`/home-lvm/frode/skein/build/ternary-llama.cpp`, built in `build/ternary-ggml` (as below, plus `-DGGML_RPC=ON`). The plugin still builds against
+the previous pin, `1269cb1ff1598751f846241be90083ae9ad036fb` (tag b10259, 2026-08-04; ggml 0.18.0; round 25), what the API differences are
+detected from (CMakeLists.txt: SKEIN_GGML_HAS_Q2_0, SKEIN_GGML_PREC_ACC, SKEIN_GGML_OPTIMIZE_PARAMS, SKEIN_GGML_RMS_NORM_VEC, SKEIN_GGML_GDN_COLS),
+a clean clone in `/home-lvm/frode/skein/third_party/llama.cpp`, built in `third_party/ggml-build`:
 
     cmake -S third_party/llama.cpp -B third_party/ggml-build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=ON -DGGML_VULKAN=ON \
       -DCMAKE_CUDA_ARCHITECTURES=86 -DLLAMA_CURL=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_MTMD=OFF \
@@ -252,6 +256,13 @@ Matmul precision on ggml-metal (round 28, measured on the Mac against sum |a b|)
 (2^-25 .. 2^-27); the batched kernel (mul_mm) stages Float32 inputs as Float16: 2^-14 .. 2^-16 within Float16's range, INF for inputs of 1e5,
 a relative error of 1.6e-3 for inputs of 1e-6 (Float16 subnormals). That meets no level of the contract ('medium' and 'high' keep Float32's range),
 so ggml-metal declines a Float32 x Float32 product of more than 8 rows at every level; products with quantised or Float16 weights are not concerned.
+ggml 1.0 (llama.cpp 29b52d3, ternary round 2) on the 3090's ggml-vulkan (a device with cooperative matrices 2): the matrix-vector kernels take 4
+columns, not 8, so Float32 x Float32 products of 5 rows or more are Float16-staged (measured: (1 + 2^-20)^2 summed 20 times is 20 from 5 rows,
+exact up to 4; runs/ternary/r1/vkprobe). The plugin measures the most rows of 8, 4, 2, 1 whose products are Float32 (product_class(): chunk_rows)
+and computes products above 'medium' on that device in parts of that many rows; at 'medium' and below the batched products run as they are (the
+Float16 staging is what 'medium' allowed there before). ggml_prec_set_src(F32) on the product does not help: ggml-vulkan then declines it, and
+ggml-cuda declines it on Ampere. Block-quantised products on ggml-vulkan say their activation may be Float16, not quantised
+(ggml_prec_set_src(F16) on devices with float_qmm), since ggml 1.0's batched Vulkan products may quantise it to Q8_1 otherwise.
 **Open (not built):** (1) ggml-metal has no GET_ROWS_BACK, so scatter_add (the gradient of take: an embedding's gradient) does not run on Metal;
 (2) Gemma 3 on ggml-cpu (NEON) with numerics "llama.cpp" differs from llama.cpp at step 0; lead: NEON's Float16 dot products accumulate in half.
 
@@ -787,7 +798,7 @@ form is kept (no reshape around the product). Metal's scaling stops at B = 4 for
 - Weights the graph does not read are not uploaded: a dequantised (or repacked) weight's block-quantised original used to stay on the device too.
 - Found, not fixed: ggml-vulkan's batched products (more than 8 rows) of a block-quantised weight stage the activation as Float16: rows beyond its
   range (1e5) or below its normals (1e-30) come out wrong (|error| / sum |w x| 0.2-0.26). As Metal's; tests/ggml/q4k_products.phpt leaves those
-  rows out for vulkan and metal.
+  rows out for vulkan and metal. (ggml 1.0 on the 3090: from 5 rows, the test's limit moved with it.)
 
 ## Round 34: numerics 'mixed'; the ONNX op models on ggml; weights folded once
 

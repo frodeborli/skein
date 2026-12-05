@@ -239,7 +239,7 @@ t("gguf: Qwen3.6-35B-A3B (architecture qwen35moe: Qwen3.5's layers, routed exper
     check($same >= $n - 2, "$same of $n greedy tokens are llama.cpp's");
 });
 
-t("ternary round 1: bonsai-2 2B (Prism ML, Ollama's bonsai-2:2b: Q2_0 ternary weights folded with Hadamard rotations, prism.hadamard version 2 with the head tied to the rotated token embedding): teacher-forced along llama.cpp's greedy tokens (CPU, SKEIN_LLAMA_GREEDY of a llama.cpp with Q2_0, ggml 0.19 or later) the logits follow its", function () {
+t("ternary round 1: bonsai-2 2B (Prism ML, Ollama's bonsai-2:2b: Q2_0 ternary weights folded with Hadamard rotations, prism.hadamard version 2 with the head tied to the rotated token embedding): teacher-forced along llama.cpp's greedy tokens (CPU, SKEIN_LLAMA_GREEDY of a llama.cpp with Q2_0, ggml 1.0 or later) the logits follow its", function () {
     $f = (getenv('SKEIN_GGUF_MODELS') ?: '') . '/Ternary-Bonsai-2-2B-Q2_0.gguf';
     if (!is_file($f) || !getenv('SKEIN_LLAMA_GREEDY')) { echo "     (skipped: set SKEIN_GGUF_MODELS to a directory with Ternary-Bonsai-2-2B-Q2_0.gguf (ollama bonsai-2:2b), and SKEIN_LLAMA_GREEDY)\n"; return; }
     $n = 16;

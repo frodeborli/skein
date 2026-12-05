@@ -1,5 +1,5 @@
 --TEST--
-quantized(): GGUF's block formats as tensors of libskein over their bytes; cast() dequantises them bit for bit as llama.cpp's to_float() does (the digests are of llama.cpp's output for these bytes), and the dequantised values compose; every other operation on them is an error (Q2_0, Q1_0, IQ4_NL: the digests of llama.cpp gguf-py's dequantize() of these bytes, ggml 0.19)
+quantized(): GGUF's block formats as tensors of libskein over their bytes; cast() dequantises them bit for bit as llama.cpp's to_float() does (the digests are of llama.cpp's output for these bytes), and the dequantised values compose; every other operation on them is an error (Q2_0, Q1_0, IQ4_NL: the digests of llama.cpp gguf-py's dequantize() of these bytes, ggml 1.0)
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip'); ?>
 --FILE--

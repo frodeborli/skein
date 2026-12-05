@@ -14,7 +14,7 @@ static __device__ __forceinline__ void gdn_st(float *p, float x) { *p = x; }
 static __device__ __forceinline__ void gdn_st(half *p, float x) { *p = __float2half_rn(x); }
 
 /* (round 93) ST: the pool's dtype; a Float16 state is read into Float32, advanced in Float32 and stored rounded to Float16 once a run */
-/* (ggml 0.19) ggml's kernel gives a warp four columns, each reduced over a quarter of the warp's lanes (gdn_cols_per_warp): CPW, the columns a warp,
+/* (ggml 1.0) ggml's kernel gives a warp four columns, each reduced over a quarter of the warp's lanes (gdn_cols_per_warp): CPW, the columns a warp,
  * as the ggml built against has it (1 before) */
 #ifdef SKEIN_GGML_GDN_COLS
 constexpr int skein_gdn_cpw = SKEIN_GGML_GDN_COLS;
@@ -274,7 +274,7 @@ static __global__ void skein_add_rms_norm_reg(const float *a, const float *b, co
 	}
 }
 
-// (ggml 0.19) ggml-cuda's rms_norm of a row of a multiple of 4 values (its pointers 16-byte aligned) reads float4s: each thread sums the squares of
+// (ggml 1.0) ggml-cuda's rms_norm of a row of a multiple of 4 values (its pointers 16-byte aligned) reads float4s: each thread sums the squares of
 // vpt of them, each float4's four squares first (rms_norm_f32's do_vec form, its block sizes by the row's float4s). The same here
 template <int block_size, int vpt>
 static __global__ void skein_add_rms_norm_vec(const float *a, const float *b, const float *w, float *sum, float *dst, const int ncols, const float eps)

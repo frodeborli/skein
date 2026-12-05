@@ -5,7 +5,7 @@
 # usage: tools/macos-bringup.sh [stage ...]      stages, in order: check brew llama greedy patch core php tests tokens bench   (default: all of them)
 #   env: SKEIN=~/skein  LLAMA=~/llama.cpp  BUFFERS_SRC=~/ext-buffers  MODELS=~/models  BUILD=~/skein-build  DTYPE=float32|float16  PHP_BIN=<dir with php, phpize, php-config>
 #
-# Assumes the source trees were copied to the Mac: ~/skein (the repo), ~/llama.cpp (upstream llama.cpp 1269cb1ff, ggml 0.18.0: the pin of plugins/ggml/NOTES.md), ~/ext-buffers
+# Assumes the source trees were copied to the Mac: ~/skein (the repo), ~/llama.cpp (upstream llama.cpp 29b52d398, ggml 1.0.0: the pin of plugins/ggml/NOTES.md), ~/ext-buffers
 # (from ~/dev/frodeborli/ext-buffers), and the GGUF files in ~/models. Nothing here touches the Linux box.
 #
 # The blocker labels ([B1] etc.) refer to the macOS audit of 2026-11-07; the repo has the fixes (the `patch` stage is a no-op, kept so old command lines work).
