@@ -144,7 +144,9 @@ for ($turn = 0; $turn < 2; $turn++) {
     $parser = OutputParser::forTemplate($chat, $text, $tools);       // formats from the template; whether the output starts in <think>
     $ids = []; $seen = ''; $reply = ['role' => 'assistant', 'content' => '', 'tool_calls' => []];
     $gen->reset();
-    foreach ($gen->generate($tok->encode($text), 300, ['stop' => [$tok->id('<|im_end|>')]]) as $id) {
+    $end = $tok->id('<|im_end|>');
+    foreach ($gen->generate($tok->encode($text), 300, ['stop' => [$end]]) as $id) {
+        if ($id === $end) break;                                       // (the stop token is yielded too)
         $ids[] = $id;
         $all = $tok->decode($ids);                                     // events as the text arrives: content, reasoning, tool_call
         foreach ($parser->push(substr($all, strlen($seen))) as $e) $e['type'] === 'tool_call' ? $reply['tool_calls'][] = $e['call'] : ($e['type'] === 'content' ? $reply['content'] .= $e['text'] : null);
