@@ -17,8 +17,8 @@ function qwen3_5(Weights $weights, array $config, DType $dtype = DType::Float32)
 }
 
 /**
- * The model of a model directory (config.json and safetensors), or of a GGUF file (llama, qwen2, qwen3, qwen3moe, gemma3, qwen35, qwen35moe: Skein\gguf\Weights): dispatches on "model_type". Text only:
- * the vision tower of a multimodal checkpoint is ignored.
+ * The model of a model directory (config.json and safetensors), or of a GGUF file (llama, qwen2, qwen3, qwen3moe, gemma3, qwen35, qwen35moe: Skein\gguf\Weights): dispatches on "model_type". The
+ * language model only: a Qwen3.5 checkpoint's vision tower is QwenVision's (images in the prompt: QwenVision::prompt()); other towers are ignored.
  *
  * @param DType $dtype the dtype the dense weights are held in (a checkpoint's other dtypes converted once) and of the key/value caches; the activations are
  *        Float32 whatever it is (round 83, llama.cpp's definition of an F16 model: the products read the narrow weights as they are). A GGUF model keeps

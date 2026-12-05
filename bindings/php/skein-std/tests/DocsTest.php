@@ -198,6 +198,7 @@ t('docs: every ```php program of AGENTS.md runs (model paths and devices of this
     $paths = [
         '/models/Qwen3.5-0.8B' => getenv('QWEN35_DIR') ?: "$models/qwen35-0.8b-bf16",
         '/models/bk-sdm-tiny' => "$models/bk-sdm-tiny",
+        '/images/circle.png' => "$data/vision/circle.png",   // (widen round 1: the vision example)
         '/models/SmolLM2-135M' => "$data/llama-tiny",
     ];
     $dev = docs_devices();

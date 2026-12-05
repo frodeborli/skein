@@ -2,18 +2,18 @@
 namespace Skein\models;
 
 use Buffers\{DType, Tensor};
-use Skein\{AddRmsNorm, Arange, Argmax, Attention, AttentionKv, Cast, CausalConv1d, Checkpoint, Concat, Equal, Exp, Expression, Full, GatedDeltaRule, Graph, Input, Iota, Less, MatMul, Neg, Permute, Reshape, RmsNorm, Rope, SetRows, Sigmoid, Silu, Slice, Softplus, Sum, Take, Topk, Where};
+use Skein\{AddRmsNorm, Arange, Argmax, Attention, AttentionKv, Cast, CausalConv1d, Checkpoint, Concat, Cos, Equal, Exp, Expression, Full, GatedDeltaRule, Graph, Input, Iota, Less, MatMul, Neg, Permute, Reshape, RmsNorm, Rope, RopeTables, SetRows, Sigmoid, Silu, Sin, Slice, Softplus, Sum, Take, Topk, Where};
 
 /**
  * Qwen3.5 (text): a hybrid of gated delta-rule linear attention layers (a short causal convolution and a recurrent matrix state per layer) and full attention layers (grouped query
- * attention with an output gate, QK norm and partial rotary embeddings), a SwiGLU MLP, and RMSNorm with the (1 + weight) convention. The vision tower and the multi-token-prediction head are ignored.
+ * attention with an output gate, QK norm and partial rotary embeddings), a SwiGLU MLP, and RMSNorm with the (1 + weight) convention. The vision tower is QwenVision's; the multi-token-prediction head drafts in speculative().
  *
  * Every layer type is plain operations with its state in and out of the graph: the key/value caches [1, Hk, MAX, D], the convolution state [1, conv_dim, K-1] and the delta-rule state
  * [1, Hv, Dk, Dv] (Float32). decoder() takes T tokens: gated_delta_rule and causal_conv1d choose their form for T (the recurrent one for a token, the chunked one for a
  * chunk) inside the operation, attention_kv attends the T tokens against the cache.
  *
- * The multimodal rotary embedding has three position components (time, height, width); for text all three are the position of the token, which is the ordinary rotary embedding, so the
- * interleaved layout of mrope_section does not matter here.
+ * The multimodal rotary embedding (M-RoPE) has three position components (time, row, column); for text all three are the position of the token, which is the ordinary rotary embedding:
+ * decoder() takes the position. mropeDecoder() takes the three components of every token instead (rope_positions), for a prompt with images (QwenVision::prompt()).
  */
 final class Qwen3_5 extends CausalLM
 {
@@ -198,6 +198,7 @@ final class Qwen3_5 extends CausalLM
         $h = (int)$c['num_attention_heads'];
         $hk = (int)$c['num_key_value_heads'];
         [$d, $rd, $theta] = $this->rope();
+        $rope = fn(Expression $x) => is_array($positions) ? new RopeTables($x, $positions[0], $positions[1], $rd) : new Rope($x, $positions, $theta, $rd);   // (mropeDecoder(): the cos and sin tables)
         $nb = $this->rows;
         $qg = new Reshape($this->linear($x, $p . 'q_proj'), [$nb, $t, $h, 2 * $d]);
         $q = new Slice($qg, [[null, null], [null, null], [null, null], [0, $d]]);
@@ -207,11 +208,11 @@ final class Qwen3_5 extends CausalLM
         $v = $this->linear($x, $p . 'v_proj');
         if ($position === null) {   // (forward(): the T tokens attend to each other only)
             $vh = new Permute(new Reshape($v, [$nb, $t, $hk, $d]), [0, 2, 1, 3]);
-            $a = new Reshape(new Permute(new Attention(new Rope($q, $positions, $theta, $rd), new Rope($k, $positions, $theta, $rd), $vh, null, null, true), [0, 2, 1, 3]), [$nb, $t, $h * $d]);
+            $a = new Reshape(new Permute(new Attention($rope($q), $rope($k), $vh, null, null, true), [0, 2, 1, 3]), [$nb, $t, $h * $d]);
             $kc = $vc = null;
         } else {
-            $q = new Reshape(new Permute(new Rope($q, $positions, $theta, $rd), [0, 2, 1, 3]), [$nb, $t, $h * $d]);
-            $k = new Reshape(new Permute(new Rope($k, $positions, $theta, $rd), [0, 2, 1, 3]), [$nb, $t, $hk * $d]);
+            $q = new Reshape(new Permute($rope($q), [0, 2, 1, 3]), [$nb, $t, $h * $d]);
+            $k = new Reshape(new Permute($rope($k), [0, 2, 1, 3]), [$nb, $t, $hk * $d]);
             $a = new AttentionKv($q, $this->toCache($k), $this->toCache($v), $state["k.$ck"], $state["v.$ck"], $position, $h, $hk, null, 0, $this->cacheLayout, $this->slotsIn);
             [$kc, $vc] = [$a->kCache, $a->vCache];
         }
@@ -371,6 +372,42 @@ final class Qwen3_5 extends CausalLM
         }
     }
 
+    /**
+     * decoder() for prompts with images (Generator::generate() with a MultimodalPrompt): the T tokens' embeddings in (embeds [1, T, hidden]: the
+     * images' spliced in), their M-RoPE positions rope_positions (Int64 [3, T]: time, row, column) and the position in the caches (position),
+     * the states in and out as decoder()'s. The rotary frequency i takes its angle from the component mrope_section gives it: interleaved
+     * (mrope_interleaved, Qwen3.5: T H W T H W ..., then T) or in three runs (Qwen2-VL).
+     */
+    public function mropeDecoder(int $maxLen): Graph
+    {
+        if ($this->recipe) throw new \LogicException('mropeDecoder(): the model runs a recipe (withRecipe()); images are not implemented there');
+        return $this->build($maxLen, null, false, true, 0, false, 0, true);
+    }
+
+    /** the cos and sin tables [T, rotary dim] of M-RoPE positions [3, T] (mropeDecoder()) */
+    private function mropeTables(Expression $pos3, int|Expression $t): array
+    {
+        [, $rd, $theta] = $this->rope();
+        $rp = $this->config['rope_parameters'] ?? $this->config['rope_scaling'] ?? [];
+        $sec = $rp['mrope_section'] ?? throw new \RuntimeException('The configuration has no mrope_section (rope_parameters): not a multimodal Qwen');
+        $f = intdiv($rd, 2);
+        $sel = array_fill(0, 3 * $f, 0.0);
+        $inv = [];
+        for ($i = 0; $i < $f; $i++) {
+            $inv[] = 1.0 / $theta ** (2 * $i / $rd);
+            if ($rp['mrope_interleaved'] ?? false) {
+                $c = ($i % 3 === 1 && $i < 3 * $sec[1]) ? 1 : (($i % 3 === 2 && $i < 3 * $sec[2]) ? 2 : 0);
+            } else {
+                $c = $i < $sec[0] ? 0 : ($i < $sec[0] + $sec[1] ? 1 : 2);
+            }
+            $sel[$c * $f + $i] = 1.0;
+        }
+        $w = \Buffers\Tensor::fromArray(array_chunk($sel, $f), DType::Float32);                            // [3, F]: which component each frequency reads
+        $ang = new Sum(new Reshape(new Cast($pos3, DType::Float32), [3, $t, 1]) * new Reshape(\Buffers\Tensor::fromArray($inv, DType::Float32), [1, 1, $f]) * new Reshape($w, [3, 1, $f]), 0);   // [T, F]
+        $ang = new Concat([$ang, $ang], -1);
+        return [new Cos($ang), new Sin($ang)];
+    }
+
     public function checkpointable(): bool
     {
         return count($this->layerTypes()) > 1;
@@ -386,7 +423,7 @@ final class Qwen3_5 extends CausalLM
 
     /** $train: forward(): T tokens from position 0, the recurrent states zero (constants), no key/value caches (attention() with the causal mask), the logits of every token */
     /** $slots > 0: the batch form of decoder() over slot pools of that many sequences (CausalLM::decoder()) */
-    private function build(int $maxLen, ?int $t, bool $embedInGraph, bool $head, int $sampleK = 0, bool $train = false, int $slots = 0): Graph
+    private function build(int $maxLen, ?int $t, bool $embedInGraph, bool $head, int $sampleK = 0, bool $train = false, int $slots = 0, bool $mrope = false): Graph
     {
         $sym = $t === null;   // decoder(): T symbolic, the logits of the last token
         $position = $train ? null : ($slots ? new Input('positions', DType::Int64, ['batch']) : new Input('position', DType::Int64, [1]));
@@ -421,6 +458,7 @@ final class Qwen3_5 extends CausalLM
         } else {
             $positions = $train ? new Iota(1, 0, $t) : new Reshape($position, [1]) + ($sym ? new Arange(0, $t) : new Iota(1, 0, $t));     // [T]
         }
+        if ($mrope) $positions = $this->mropeTables(new Input('rope_positions', DType::Int64, [3, 'seq']), $t);
         $out = [];
         $pending = null;   // the MLP output of the last layer, added to the residual stream by the next norm (add_rms_norm: one kernel)
         foreach ($this->layerTypes() as $l => $type) {

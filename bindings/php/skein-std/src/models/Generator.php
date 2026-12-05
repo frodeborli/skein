@@ -1089,20 +1089,59 @@ final class Generator
         return $this->embedsBy[$n] ??= ($this->io ? $t->to($this->io) : $t);
     }
 
-    /** $tokens through decoder() at the next position: the states advance by count($tokens); the outputs of the last token (see step()) */
-    private function run(array $tokens, bool $logits = false): ?int
+    /** (widen round 1) the graph of prompts with images (Qwen3_5::mropeDecoder()), made at the first MultimodalPrompt */
+    private ?Graph $mgraph = null;
+
+    /**
+     * The head of a MultimodalPrompt (its tokens up to the end of its last image) through mropeDecoder(), a chunk at a time: the tokens' embedding rows
+     * with the images' embeddings in place of their placeholders, and the M-RoPE positions plus shift() (MultimodalPrompt: the tokens after the head are
+     * then at their index, the ordinary decoder()'s position).
+     */
+    private function feedMultimodal(MultimodalPrompt $p): void
+    {
+        if (!$this->model instanceof Qwen3_5) throw new \LogicException('A prompt with images needs a model with M-RoPE (Qwen3_5), not ' . get_class($this->model));
+        if ($this->slots > 0 || $this->mtpK > 0) throw new \LogicException('Prompts with images are not implemented for slot pools (the model\'s setting slots) or speculative decoding (the option mtp) yet: make the Generator of a model loaded without them');
+        $this->sync();
+        $this->mgraph ??= $this->model->addTo($this->model->mropeDecoder($this->cacheLen), $this->where);
+        $n = $p->headLength();
+        $s = $p->shift() + $this->position;
+        $h = $this->model->hiddenSize();
+        $ref = \Skein\internal\reference();
+        $f32 = fn(Tensor $t) => $t->dtype === DType::Float32 ? $t : $ref->compute(new Graph(['e' => new Cast($t, DType::Float32)]))[0];
+        for ($i = 0; $i < $n; $i += $len) {
+            $len = min($this->chunk, $n - $i);
+            $bytes = (new Contiguous($f32($this->model->weights->rows($this->model->embeddingTable(), array_slice($p->ids, $i, $len), [1, $len, $h]))))->compute()->buffer->toString();
+            foreach ($p->images as [$at, $e]) {   // the image rows that fall in this chunk
+                [$a, $b] = [max($at, $i), min($at + $e->shape[0], $i + $len)];
+                if ($a >= $b) continue;
+                $img = (new Contiguous($f32($e)))->compute()->buffer->toString();
+                $bytes = substr_replace($bytes, substr($img, 4 * $h * ($a - $at), 4 * $h * ($b - $a)), 4 * $h * ($a - $i), 4 * $h * ($b - $a));
+            }
+            $embeds = Buffer::fromString($bytes)->view(DType::Float32, [1, $len, $h]);
+            if ($this->model->dtype !== DType::Float32) $embeds = $ref->compute(new Graph(['e' => new Cast($embeds, $this->model->dtype)]))[0];
+            $pos = '';
+            foreach ($p->positions as $c) $pos .= pack('q*', ...array_map(fn($v) => $v + $s, array_slice($c, $i, $len)));
+            $this->run([], false, [$embeds, Buffer::fromString($pos)->view(DType::Int64, [3, $len])]);
+        }
+    }
+
+    /** $tokens through decoder() at the next position: the states advance by count($tokens); the outputs of the last token (see step()). $mm: the embeddings and M-RoPE positions of a MultimodalPrompt's chunk instead (mropeDecoder()) */
+    private function run(array $tokens, bool $logits = false, ?array $mm = null): ?int
     {
         if ($this->slots > 0) {
             throw new \LogicException("step() and feed() drive one sequence, and this Generator serves a pool of {$this->slots} slots (the model's setting slots): use generate(), or make the Generator of a model loaded without slots");
         }
         $this->sync();
-        $n = count($tokens);
+        $n = $mm ? $mm[0]->shape[1] : count($tokens);
         if ($this->position + $n > $this->maxLen) {
             throw new \OverflowException("The context of {$this->maxLen} tokens is full: reset() the Generator, or make it with a larger maxLen (its second argument)");
         }
         $this->put($this->positionT, self::scalar($this->position));
         $inputs = ['position' => $this->positionT] + $this->state;
-        if ($this->embedInGraph) {
+        if ($mm) {
+            $inputs['embeds'] = $mm[0];
+            $inputs['rope_positions'] = $mm[1];
+        } elseif ($this->embedInGraph) {
             $this->put($this->tokensOf($n), Buffer::fromString(pack('q*', ...$tokens))->view(DType::Int64, [$n]));
             $inputs['tokens'] = $this->tokensOf($n);
         } else {
@@ -1131,8 +1170,8 @@ final class Generator
         } else {
             $into['next'] = $this->nextT;
         }
-        $this->project->computeInto($this->graph, $into, $inputs);
-        if ($this->settle > 0) {
+        $this->project->computeInto($mm ? $this->mgraph : $this->graph, $into, $inputs);
+        if ($this->settle > 0 && !$mm) {
             // the plan the placement runs for states already in device memory can put a stage boundary a layer away from the plan made for the
             // fresh states (the memory and the moves it counts differ): the states follow it, else one would cross between devices at every step
             $this->settle--;
@@ -1205,14 +1244,22 @@ final class Generator
     /**
      * Generates up to $maxNew tokens after $prompt (a list of token ids).
      *
+     * @param list<int>|MultimodalPrompt $prompt token ids, or a prompt with images (QwenVision::prompt(); its tokens up to the last image are prefilled through
+     *     Qwen3_5::mropeDecoder(), not yet for slot pools or the option mtp)
      * @param array{temperature?: float, top_p?: float, top_k?: int, min_p?: float, seed?: int, stop?: list<int>} $sampling temperature 0 (default) is greedy
      *     and stays on the device; otherwise the token is sampled (temperature, then top_k, top_p, min_p; Sampler) on a ggml-cuda device (round 96;
      *     SKEIN_HOST_SAMPLING=1: in PHP), in PHP from the logits elsewhere. A seed gives the same tokens on every run (the random number is the
      *     position's: Sampler::uniform()). Generation stops after a token of `stop` (it is yielded) or after $maxNew tokens
      * @return \Generator<int, int> the new token ids
      */
-    public function generate(array $prompt, int $maxNew, array $sampling = []): \Generator
+    public function generate(array|MultimodalPrompt $prompt, int $maxNew, array $sampling = []): \Generator
     {
+        if ($prompt instanceof MultimodalPrompt) {   // the head with its images through mropeDecoder(), the rest as tokens
+            $mm = $prompt;
+            $prompt = array_slice($mm->ids, $mm->headLength());
+            if (!$prompt) throw new \InvalidArgumentException('generate(): the prompt ends with an image: give at least one token after it (<|vision_end|>, as the chat template writes)');
+            $this->feedMultimodal($mm);
+        }
         $temp = (float)($sampling['temperature'] ?? 0.0);
         $stop = $sampling['stop'] ?? [];
         $sampler = $temp > 0 ? new Sampler($temp, (float)($sampling['top_p'] ?? 1.0), (int)($sampling['top_k'] ?? 0), $sampling['seed'] ?? null, (float)($sampling['min_p'] ?? 0.0)) : null;

@@ -37,7 +37,7 @@ final class Weights extends \Skein\safetensors\Weights
         foreach ($this->file->tensors as $name => $t) {
             // (round 98) the blocks after the model's (Qwen3.5/3.6 files with the multi-token-prediction block, nextn_predict_layers: its
             // blk.<n>.nextn.*): kept under their GGUF names, read by nothing yet
-            $hf = self::hfName($name, $this->arch) ?? (preg_match('/^blk\.(\d+)\./', $name, $mm) && (int)$mm[1] >= $blocks ? "mtp.gguf.$name"
+            $hf = ($this->arch === 'clip' ? self::visionName($name) : self::hfName($name, $this->arch)) ?? (preg_match('/^blk\.(\d+)\./', $name, $mm) && (int)$mm[1] >= $blocks ? "mtp.gguf.$name"
                 : throw new \RuntimeException("$path: no mapping for the tensor '$name'"));
             $e = ['file' => $path, 'shape' => $t['shape'], 'offset' => $t['offset'], 'length' => $t['length'], 'dtypeName' => $t['typeName'], 'dtype' => self::DENSE[$t['typeName']] ?? null];
             if (isset(self::QUANT[$t['typeName']])) {
@@ -50,7 +50,7 @@ final class Weights extends \Skein\safetensors\Weights
         parent::__construct($path, $entries);
     }
 
-    private const ARCHS = ['llama', 'qwen2', 'qwen3', 'gemma3', 'phi3', 'qwen3moe', 'qwen35', 'qwen35moe'];
+    private const ARCHS = ['llama', 'qwen2', 'qwen3', 'gemma3', 'phi3', 'qwen3moe', 'qwen35', 'qwen35moe', 'clip'];
     /** per architecture, where its names differ (Gemma: a norm before and after the attention and the MLP) */
     private const LAYER_ARCH = ['gemma3' => ['ffn_norm' => 'pre_feedforward_layernorm', 'post_attention_norm' => 'post_attention_layernorm', 'post_ffw_norm' => 'post_feedforward_layernorm'],
         'phi3' => ['attn_qkv' => 'self_attn.qkv_proj', 'ffn_up' => 'mlp.gate_up_proj'],
@@ -63,6 +63,21 @@ final class Weights extends \Skein\safetensors\Weights
         'qwen35moe' => self::MOE + ['ffn_gate_shexp' => 'mlp.shared_expert.gate_proj', 'ffn_up_shexp' => 'mlp.shared_expert.up_proj', 'ffn_down_shexp' => 'mlp.shared_expert.down_proj',
             'ffn_gate_inp_shexp' => 'mlp.shared_expert_gate']];
     private const MOE = ['ffn_gate_inp' => 'mlp.gate', 'ffn_gate_exps' => 'mlp.experts.gate_proj', 'ffn_up_exps' => 'mlp.experts.up_proj', 'ffn_down_exps' => 'mlp.experts.down_proj'];
+
+    /**
+     * (widen round 1) llama.cpp's mmproj files (architecture clip) of the projector type qwen3vl_merger (Qwen3-VL, Qwen3.5/3.6/3.8): the vision tower
+     * under transformers' names (model.visual.*, what QwenVision reads). The two frames of the patch embedding are two tensors there:
+     * patch_embed.proj.weight and patch_embed.proj.weight.1.
+     */
+    private static function visionName(string $g): ?string
+    {
+        $blk = ['attn_qkv' => 'attn.qkv', 'attn_out' => 'attn.proj', 'ffn_up' => 'mlp.linear_fc1', 'ffn_down' => 'mlp.linear_fc2', 'ln1' => 'norm1', 'ln2' => 'norm2'];
+        $glob = ['v.patch_embd.weight' => 'patch_embed.proj.weight', 'v.patch_embd.weight.1' => 'patch_embed.proj.weight.1', 'v.patch_embd.bias' => 'patch_embed.proj.bias',
+            'v.position_embd.weight' => 'pos_embed.weight', 'v.post_ln.weight' => 'merger.norm.weight', 'v.post_ln.bias' => 'merger.norm.bias',
+            'mm.0.weight' => 'merger.linear_fc1.weight', 'mm.0.bias' => 'merger.linear_fc1.bias', 'mm.2.weight' => 'merger.linear_fc2.weight', 'mm.2.bias' => 'merger.linear_fc2.bias'];
+        if (preg_match('/^v\.blk\.(\d+)\.([a-z0-9_]+)\.(weight|bias)$/', $g, $m)) return isset($blk[$m[2]]) ? "model.visual.blocks.{$m[1]}.{$blk[$m[2]]}.{$m[3]}" : null;
+        return isset($glob[$g]) ? 'model.visual.' . $glob[$g] : null;
+    }
 
     /** the model's blocks: block_count without the multi-token-prediction blocks counted in it (nextn_predict_layers: Qwen3.5/3.6 files with them) */
     private function blocks(): int
@@ -132,7 +147,9 @@ final class Weights extends \Skein\safetensors\Weights
             'linear_key_head_dim' => (int)$m["$a.ssm.state_size"], 'linear_value_head_dim' => intdiv((int)$m["$a.ssm.inner_size"], (int)$m["$a.ssm.time_step_rank"]),
             'linear_conv_kernel_dim' => (int)$m["$a.ssm.conv_kernel"],
             'partial_rotary_factor' => (int)$m["$a.rope.dimension_count"] / (int)($m["$a.attention.key_length"] ?? intdiv($hidden, $heads)),
-        ] : []) + [
+        ] + (isset($m["$a.rope.dimension_sections"]) ? [   // (widen round 1) M-RoPE's sections, interleaved (llama.cpp's IMROPE for these archs): Qwen3_5::mropeDecoder()
+            'rope_parameters' => ['mrope_section' => array_slice(array_map('intval', $m["$a.rope.dimension_sections"]), 0, 3), 'mrope_interleaved' => true],
+        ] : []) : []) + [
             'bos_token_id' => $m['tokenizer.ggml.bos_token_id'] ?? null,
             'eos_token_id' => $m['tokenizer.ggml.eos_token_id'] ?? null,
         ];
