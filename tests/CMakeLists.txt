@@ -9,6 +9,11 @@ add_test(NAME mapped_share COMMAND mapped_share)
 add_executable(lang_states core/lang_states.cpp)   # (round 86) a SkeinLang state equal to its input kept in the target's memory
 target_link_libraries(lang_states skein)
 add_test(NAME lang_states_reference COMMAND lang_states reference)   # (round 87) its reference part alone, in every build (tools/asan.sh runs it too)
+add_executable(ggml_par_for core/ggml_par_for.cpp)   # (widen round 4) the ggml plugin's parallel loop: by the work's size, not the count of rows
+target_include_directories(ggml_par_for PRIVATE ${PROJECT_SOURCE_DIR}/plugins/ggml)
+find_package(Threads REQUIRED)
+target_link_libraries(ggml_par_for Threads::Threads)
+add_test(NAME ggml_par_for COMMAND ggml_par_for)
 add_test(NAME asan_count COMMAND sh ${PROJECT_SOURCE_DIR}/tests/asan_count.sh)   # (round 84) the ASan gate's count of report lines naming skein code
 # SkeinLang: the reference interpreter's CLI (tools/skl) and the conformance suite (skeinlang/conformance)
 add_executable(skl ${PROJECT_SOURCE_DIR}/tools/skl/skl.cpp)
