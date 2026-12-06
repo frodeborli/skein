@@ -908,7 +908,8 @@ Round 99 (2026-11-30), deterministic plans, a free-memory note, and a load-indep
 - **LoRA, checkpoints and resume**: `examples/finetune_lora.php` fine-tunes Llama 3.2 1B on pjrt, stops, resumes and exports GGUF. `DocsTest` runs it.
 - **Speed** (widen rounds 5 to 7, [docs/benchmarks/training-3090.md](docs/benchmarks/training-3090.md)): against PyTorch on a 3090,
   SmolLM2-135M at 4096 tokens a step runs 13,782 tokens/s in BF16 (torch eager 24,227, torch.compile 32,634) and 17,552 in Float32
-  (torch 12,851). LoRA on Llama 3.2 1B runs 6,618 tokens/s without checkpointing and 2,432 with (torch 9,299 and 7,131), ResNet-50
+  (torch 12,851). LoRA on Llama 3.2 1B runs 6,618 tokens/s without checkpointing and 5,671 with (torch 9,299 and 7,131; 2,432 before round 8, whose
+  placed stages lost the policy when they unrolled a checkpointed model's layers and ran its attention as the decomposition), ResNet-50
   64 images/s (torch 395 at Float32), ViT-B/16 117 images/s (torch 139). Round 5 took the BF16 step from 1.95 to 0.72 s, round 6 to
   0.51 s (Float16 losses with and without checkpointing, the LoRA estimate, transposed copies, BF16 element-wise chains in Float32).
   Round 7 took it to 0.30 s: attention_grad as one fused kernel on ggml-cuda (FlashAttention-2's backward; option

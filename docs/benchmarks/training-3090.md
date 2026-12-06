@@ -56,10 +56,10 @@ SmolLM2-135M, B = 4, T = 1024 (s/step, tokens/s; card memory over idle):
 
 Llama 3.2 1B LoRA, B = 4, T = 512:
 
-| Checkpointing | Skein before | Skein round 5 | Skein round 6 | Skein round 7 | torch eager | torch.compile |
-|---|---|---|---|---|---|---|
-| off | | does not fit (estimate: weights 9.67 GB, activations 18.45 GB) | 0.824 s, 2,485 tok/s, 12.1 GB | **0.309 s, 6,618 tok/s**, 10.1 GB | 0.220 s, 9,299 tok/s, 9.3 GB | 0.197 s, 10,418, 8.1 GB |
-| on | 1.031 s, 1,987 tok/s, 8.7 GB | 1.015 s, 2,018, 8.3 GB | 0.963 s, 2,128, 8.2 GB | **0.842 s, 2,432**, 6.5 GB | 0.287 s, 7,131, 6.5 GB | 0.250 s, 8,200, 6.5 GB |
+| Checkpointing | Skein before | Skein round 5 | Skein round 6 | Skein round 7 | Skein round 8 | torch eager | torch.compile |
+|---|---|---|---|---|---|---|---|
+| off | | does not fit (estimate: weights 9.67 GB, activations 18.45 GB) | 0.824 s, 2,485 tok/s, 12.1 GB | 0.309 s, 6,618 tok/s, 10.1 GB | **0.310 s, 6,599**, 10.1 GB | 0.220 s, 9,299 tok/s, 9.3 GB | 0.197 s, 10,418, 8.1 GB |
+| on | 1.031 s, 1,987 tok/s, 8.7 GB | 1.015 s, 2,018, 8.3 GB | 0.963 s, 2,128, 8.2 GB | 0.842 s, 2,432, 6.5 GB | **0.361 s, 5,671**, 6.2 GB | 0.287 s, 7,131, 6.5 GB | 0.250 s, 8,200, 6.5 GB |
 
 ResNet-50 and ViT-B/16, batch 32 (images/s; Skein computes an `Expression`'s layers in their Parameters' dtype: Float32, TF32 products):
 
@@ -232,6 +232,23 @@ Each has a test that fails without it.
 5. **A Trainer on one named device dropped its backend options** (`Trainer::target()`). Test: TrainerTest "Trainer on one device keeps its
    backend options".
 
+## Fixed in round 8
+
+1. **LoRA with checkpointing ran its attention as the decomposition** (0.842 s against 0.309 s without): a checkpointed model is a scan,
+   which ggml has no loop for, so the placed stage unrolls it and decomposes in turn what the body brings that ggml does not claim. The
+   bound made for that had no policy (fused kernels off), and the plugin claims attention and attention_grad only with fused kernels: 16
+   layers' attention forward, recomputation and backward ran over [B, H, T, T] (nsys: no flash_attn_ext, no vag_*, but 176 exp, 224 div,
+   99 abs and 48 argmax launches a step). The bound now gets the stage's policy: **0.842 -> 0.361 s** (losses unchanged, 12.3204).
+   tests/ggml/scan_checkpoint_kernels.phpt; placement()'s `ran` lists what a decomposition brought and how it ran.
+2. **The activation estimate of the LoRA step** (13.5 GB against about 7 GB held): the margin for weight-sized values (five times the
+   largest) took the logits [4, 512, 128256] for the frozen embedding [128256, 2048] by element count (B T = hidden). A weight's count now
+   counts in as many dimensions other than 1: **8.25 GB** estimated (3.98 GB with checkpointing, 3.7 GB held).
+   tests/ggml/estimate_param_sized.phpt.
+
+The memory gate (runs/r67/memory.sh) has two rows that fail on main as well: SmolLM2 with checkpointing at 4096 tokens holds 7.45 GB
+against 6.59 GB estimated (round 100: 9.18 GB estimated, when its scan's attention and cross entropy were counted as decompositions), and
+Qwen3-0.6B with checkpointing at 2048 tokens is killed at the 40 GB host cap. Open.
+
 ## Where the time goes after round 7
 
 nsys, `runs/widen/r7/prof/f-*` (per step: the trace's 7 steps divided by 7).
@@ -253,7 +270,7 @@ recomputation costs more than the step without; not looked into this round.
 Open:
 - **BF16 autocast for Expressions** (the vision models compute in their Parameters' dtype).
 - **ResNet-50**: the strided convolutions' gradient copies; batch norm's broadcast passes.
-- **The activation estimate**: 13.6 GB on the LoRA step against about 7 GB held.
+- **The activation estimate**: 13.6 GB on the LoRA step against about 7 GB held (fixed in round 8: 8.25 GB).
 
 ## Where the time went after round 6, and what was not fixed
 
