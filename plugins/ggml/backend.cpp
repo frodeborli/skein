@@ -302,12 +302,15 @@ struct Uploader {
 	size_t bytes = 0;
 };
 
+/* the devices' uploaders (never destroyed as statics: their backends, events and pinned memory are not freed at exit, after the drivers may have
+ * gone; g_shutdown() frees them while the devices are there: ggml 1.0's ggml-vulkan frees what its device still holds when its instance is destroyed
+ * at exit, and the pinned staging buffer held there crashed every process that had uploaded to ggml-vulkan on the way out) */
+static auto &ups = *new std::map<int, std::unique_ptr<Uploader>>;
+static std::mutex ups_mu;
+
 /* the device's uploader, made at its first use (null: the device writes directly) */
 static Uploader *uploader_of(int d)
 {
-	static auto &ups = *new std::map<int, std::unique_ptr<Uploader>>;   /* (never destroyed: its backends, events and pinned memory last as the devices do,
-	                                                                      * and are not freed at exit, after the drivers may have gone) */
-	static std::mutex ups_mu;
 	if (getenv("SKEIN_GGML_DIRECT_UPLOAD")) return nullptr;   /* (the old path: one synchronous copy at a time, for comparison) */
 	std::lock_guard<std::mutex> lk(ups_mu);
 	auto it = ups.find(d);
@@ -7795,6 +7798,19 @@ sk_status oom(const Plan *pl, const char *what)
 
 void g_shutdown(void *)
 {
+	{
+		std::lock_guard<std::mutex> lk(ups_mu);
+		for (auto &e : ups) {
+			Uploader *u = e.second.get();
+			std::lock_guard<std::mutex> ul(u->mu);
+			if (!u->ok) continue;
+			if (u->be) ggml_backend_synchronize(u->be);
+			for (int k = 0; k < Uploader::SLOTS; k++) if (u->ev[k]) { ggml_backend_event_free(u->ev[k]); u->ev[k] = nullptr; }
+			if (u->buf) { ggml_backend_buffer_free(u->buf); u->buf = nullptr; u->base = nullptr; }
+			if (u->be) { ggml_backend_free(u->be); u->be = nullptr; }
+			u->ok = false;
+		}
+	}
 	{
 		std::lock_guard<std::mutex> lk(gt_mu);
 		for (auto &e : pool) ggml_backend_buffer_free(e.second);
