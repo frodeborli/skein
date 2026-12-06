@@ -4385,10 +4385,16 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		return true;
 	}
 	case SKOP_CROSS_ENTROPY: case SKOP_CROSS_ENTROPY_GRAD: {   /* ggml's CROSS_ENTROPY_LOSS(_BACK) (CUDA, CPU; elsewhere the same with ggml's softmax) */
+		/* (widen round 7) logits of any rank (the leading axes are the rows: a language model's [B, T, V]), the mean or the sum, ignore_index:
+		 * before, [N, V], the mean and no ignore_index only, so a model's loss always ran as its decomposition over the full vocabulary */
 		const sk_step &l = p->steps[s.operands[s.op == SKOP_CROSS_ENTROPY ? 0 : 1]];
-		if (l.dtype != SK_FLOAT32 || l.ndim != 2 || l.dims[0] < 1 || l.dims[1] < 1) NOC("%s: Float32 logits [N, V]", s.op_name);
-		if (l.dims[1] >= (1 << 24)) NOC("%s: a vocabulary over 2^24 (the labels are made with Float32 indices)", s.op_name);
-		if (attr_i(s, "reduction", 0) != 0 || attr_i(s, "ignore_index", SK_NO_IGNORE_INDEX) != SK_NO_IGNORE_INDEX) NOC("%s: ggml's kernel takes the mean without ignore_index", s.op_name);
+		bool known = l.ndim >= 2 && l.ndim <= 4;
+		for (int a = 0; known && a < l.ndim; a++) known = l.dims[a] >= 1;
+		if (l.dtype != SK_FLOAT32 || !known) NOC("%s: Float32 logits [..., V] of 2 to 4 axes of known sizes", s.op_name);
+		if (l.dims[l.ndim - 1] >= (1 << 24)) NOC("%s: a vocabulary over 2^24 (the labels are made with Float32 indices)", s.op_name);
+		if (attr_i(s, "reduction", 0) == 2) NOC("%s: ggml's kernel gives the mean, not every row's loss", s.op_name);
+		const int64_t ig = attr_i(s, "ignore_index", SK_NO_IGNORE_INDEX);
+		if (ig != SK_NO_IGNORE_INDEX && (ig <= -(1 << 24) || ig >= (1 << 24))) NOC("%s: an ignore_index beyond 2^24 (compared in Float32)", s.op_name);
 		return true;
 	}
 	case SKOP_ADAMW:   /* ggml's OPT_STEP_ADAMW on copies of p, m, v */
@@ -4850,13 +4856,28 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		return true;
 	}
 	case SKOP_CROSS_ENTROPY: case SKOP_CROSS_ENTROPY_GRAD: {   /* the labels one-hot [V, N] (Float32: indices below 2^24, the claim checks it) */
+		/* (widen round 7) the leading axes as rows; ignore_index: the row's labels all 0 (no loss, no gradient) and out of the mean's count.
+		 * ggml's kernels give the mean over every row: times N for the sum, N / (the rows that count) for the mean with ignore_index */
 		bool fwd = s.op == SKOP_CROSS_ENTROPY;
-		ggml_tensor *l = f32(cont(O(fwd ? 0 : 1).t)), *t = f32(cont(O(fwd ? 1 : 2).t));
-		int64_t V = l->ne[0], N = l->ne[1];
+		ggml_tensor *lc = f32(cont(O(fwd ? 0 : 1).t)), *t = f32(cont(O(fwd ? 1 : 2).t));
+		int64_t V = lc->ne[0], N = ggml_nelements(lc) / V;
+		ggml_tensor *l = ggml_reshape_2d(g, lc, V, N);
+		t = ggml_reshape_1d(g, t, N);
+		const int64_t red = attr_i(s, "reduction", 0), ig = attr_i(s, "ignore_index", SK_NO_IGNORE_INDEX);
+		ggml_tensor *keep = nullptr;   /* [1, N]: 1 where the target counts */
+		if (ig != SK_NO_IGNORE_INDEX) {
+			keep = ggml_reshape_2d(g, ggml_step(g, ggml_abs(g, ggml_scale_bias(g, t, 1.0f, -(float)ig))), 1, N);
+			t = ggml_mul(g, t, ggml_reshape_1d(g, keep, N));   /* (an ignored target as class 0, its labels zeroed below) */
+		}
 		t = guard(t, 0.0, (double)(V - 1), "cross_entropy(): a target is not a class (0 .. " + std::to_string(V - 1) + ")");   /* (the decomposition: a NaN loss there) */
 		ggml_tensor *iota = rep(ggml_arange(g, 0.0f, (float)V, 1.0f), l);
 		ggml_tensor *tt = rep(ggml_reshape_2d(g, t, 1, N), l);
 		ggml_tensor *lab = ggml_scale_bias(g, ggml_step(g, ggml_abs(g, ggml_sub(g, iota, tt))), -1.0f, 1.0f);
+		if (keep) lab = ggml_mul(g, lab, keep);
+		int64_t one[4] = { 1, 1, 1, 1 };
+		ggml_tensor *factor = nullptr;   /* [1]: what turns ggml's mean over every row into the result */
+		if (red == 1) factor = ggml_reshape_1d(g, filled(one, (float)N), 1);
+		else if (keep) factor = ggml_div(g, ggml_reshape_1d(g, filled(one, (float)N), 1), ggml_reshape_1d(g, ggml_sum(g, keep), 1));
 		if (fwd) {
 			ggml_tensor *r = runs(ggml_cross_entropy_loss(g, l, lab));
 			if (!r) {   /* mean(logsumexp(l) - l[target]) with ggml's operations: the row maximum by argmax */
@@ -4864,14 +4885,20 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				ggml_tensor *mx = ggml_reshape_2d(g, get_rows(g, ggml_reshape_3d(g, l, 1, V, N), ggml_reshape_2d(g, am, 1, N)), 1, N);
 				ggml_tensor *lse = ggml_add(g, ggml_log(g, ggml_sum_rows(g, ggml_exp(g, ggml_sub(g, l, rep(mx, l))))), mx);
 				ggml_tensor *pick = ggml_sum_rows(g, ggml_mul(g, l, lab));
-				r = ggml_scale(g, ggml_sum(g, ggml_sub(g, lse, pick)), 1.0f / (float)N);
+				ggml_tensor *row = ggml_sub(g, lse, pick);
+				if (keep) row = ggml_mul(g, row, keep);
+				r = ggml_scale(g, ggml_sum(g, row), 1.0f / (float)N);
 			}
-			v[i] = { ggml_reshape_1d(g, r, 1), SK_FLOAT32 };
-		} else {
-			ggml_tensor *dy = f32(cont(O(0).t));
-			ggml_tensor *r = runs(ggml_cross_entropy_loss_back(g, ggml_reshape_1d(g, dy, 1), l, lab)   /* (ggml.c: a the gradient, b the logits, c the labels; ggml.h names them otherwise) */);
-			if (!r) r = ggml_scale(g, ggml_mul(g, ggml_sub(g, ggml_soft_max(g, l), lab), rep(ggml_reshape_1d(g, dy, 1), l)), 1.0f / (float)N);   /* (softmax - one-hot) dy / N */
+			r = ggml_reshape_1d(g, r, 1);
+			if (factor) r = ggml_mul(g, r, factor);
 			v[i] = { r, SK_FLOAT32 };
+		} else {
+			ggml_tensor *dy = ggml_reshape_1d(g, f32(cont(O(0).t)), 1);
+			if (factor) dy = ggml_mul(g, dy, factor);
+			ggml_tensor *r = runs(ggml_cross_entropy_loss_back(g, dy, l, lab)   /* (ggml.c: a the gradient, b the logits, c the labels; ggml.h names them otherwise) */);
+			if (!r) r = ggml_scale(g, ggml_mul(g, ggml_sub(g, ggml_soft_max(g, l), lab), rep(dy, l)), 1.0f / (float)N);   /* (softmax - one-hot) dy / N */
+			if (keep) r = ggml_mul(g, r, keep);   /* (an ignored row: softmax - 0, no gradient) */
+			v[i] = { ggml_reshape(g, r, lc), SK_FLOAT32 };
 		}
 		return true;
 	}
