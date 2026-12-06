@@ -26,7 +26,7 @@ final class Weights extends \Skein\safetensors\Weights
         'attn_q_norm' => 'self_attn.q_norm', 'attn_k_norm' => 'self_attn.k_norm',
         'ffn_gate' => 'mlp.gate_proj', 'ffn_up' => 'mlp.up_proj', 'ffn_down' => 'mlp.down_proj',
     ];
-    private const GLOBAL = ['token_embd' => 'model.embed_tokens', 'output_norm' => 'model.norm', 'output' => 'lm_head', 'rope_freqs' => 'model.rope_freqs', 'rope_factors_short' => 'model.rope_factors_short', 'rope_factors_long' => 'model.rope_factors_long'];
+    private const GLOBAL = ['token_embd' => 'model.embed_tokens', 'output_norm' => 'model.norm', 'output' => 'lm_head', 'rope_freqs' => 'model.rope_freqs', 'per_layer_token_embd' => 'model.embed_tokens_per_layer', 'per_layer_model_proj' => 'model.per_layer_model_projection', 'per_layer_proj_norm' => 'model.per_layer_projection_norm', 'rope_factors_short' => 'model.rope_factors_short', 'rope_factors_long' => 'model.rope_factors_long'];
 
     public function __construct(string $path)
     {
@@ -127,11 +127,12 @@ final class Weights extends \Skein\safetensors\Weights
 
     /** the embedding encoders (Skein\models\Encoder) read their tensors under the GGUF names */
     private const ENCODERS = ['bert', 'nomic-bert'];
-    private const ARCHS = ['llama', 'qwen2', 'qwen3', 'gemma2', 'gemma3', 'phi3', 'qwen3moe', 'qwen35', 'qwen35moe', 'bert', 'nomic-bert', 'qwen25vl', 'qwen3vl', 'qwen3vlmoe', 'granitemoe', 'clip'];
+    private const ARCHS = ['llama', 'qwen2', 'qwen3', 'gemma2', 'gemma3', 'gemma4', 'phi3', 'qwen3moe', 'qwen35', 'qwen35moe', 'bert', 'nomic-bert', 'qwen25vl', 'qwen3vl', 'qwen3vlmoe', 'granitemoe', 'clip'];
     private const ALIAS = ['qwen25vl' => 'qwen2', 'qwen3vl' => 'qwen3', 'qwen3vlmoe' => 'qwen3moe'];
     /** per architecture, where its names differ (Gemma: a norm before and after the attention and the MLP) */
     private const GEMMA_LAYER = ['ffn_norm' => 'pre_feedforward_layernorm', 'post_attention_norm' => 'post_attention_layernorm', 'post_ffw_norm' => 'post_feedforward_layernorm'];
     private const LAYER_ARCH = ['gemma3' => self::GEMMA_LAYER, 'gemma2' => self::GEMMA_LAYER,
+        'gemma4' => self::GEMMA_LAYER + ['inp_gate' => 'per_layer_input_gate', 'proj' => 'per_layer_projection', 'post_norm' => 'per_layer_post_norm', 'layer_output_scale' => 'layer_scalar'],
         'phi3' => ['attn_qkv' => 'self_attn.qkv_proj', 'ffn_up' => 'mlp.gate_up_proj'],
         'qwen3moe' => self::MOE,
         /* Qwen3.5/3.6 (llama.cpp's converter: A as -exp(A_log) in ssm_a, the norms but the gated one as 1 + w, the value heads in tiled order: Qwen3_5's config) */
@@ -191,14 +192,15 @@ final class Weights extends \Skein\safetensors\Weights
         $a = $this->arch;
         $f = $this->family;
         $hidden = (int)$m["$a.embedding_length"];
-        $heads = (int)$m["$a.attention.head_count"];
+        $first = fn($v) => is_array($v) ? (int)max($v) : (int)$v;   // (Gemma 4: per-layer arrays)
+        $heads = $first($m["$a.attention.head_count"]);
         return [
             'model_type' => $f,
             'hidden_size' => $hidden,
             'num_hidden_layers' => $this->blocks(),
-            'intermediate_size' => (int)($m["$a.feed_forward_length"] ?? 0),   // (none in a mixture of experts without a dense MLP: qwen35moe)
+            'intermediate_size' => $first($m["$a.feed_forward_length"] ?? 0),   // (none in a mixture of experts without a dense MLP: qwen35moe)
             'num_attention_heads' => $heads,
-            'num_key_value_heads' => (int)($m["$a.attention.head_count_kv"] ?? $heads),
+            'num_key_value_heads' => $first($m["$a.attention.head_count_kv"] ?? $heads),
             'head_dim' => (int)($m["$a.attention.key_length"] ?? intdiv($hidden, $heads)),
             'rms_norm_eps' => (float)($m["$a.attention.layer_norm_rms_epsilon"] ?? 1e-6),
             'rope_theta' => (float)($m["$a.rope.freq_base"] ?? 10000.0),
@@ -218,6 +220,11 @@ final class Weights extends \Skein\safetensors\Weights
             'rope_local_base_freq' => (float)($m["$a.rope.freq_base"] ?? 10000.0), 'sliding_window' => (int)($m["$a.attention.sliding_window"] ?? 4096), 'sliding_window_pattern' => 2, 'norm_offset' => false,
             'query_pre_attn_scalar' => $this->blocks() === 46 ? intdiv($hidden, $heads) : (int)($m["$a.attention.key_length"] ?? intdiv($hidden, $heads)),
             'attn_logit_softcapping' => (float)($m["$a.attn_logit_softcapping"] ?? 0.0), 'final_logit_softcapping' => (float)($m["$a.final_logit_softcapping"] ?? 0.0),
+        ] : []) + ($f === 'gemma4' ? [   /* Gemma 4: per-layer feed-forward widths and sliding-window flags, head dimensions 256 (sliding) and 512, the last layers sharing the KV of earlier ones, per-layer embeddings */
+            'layer_ff' => array_map('intval', (array)$m["$a.feed_forward_length"]), 'layer_sliding' => array_map('boolval', (array)$m["$a.attention.sliding_window_pattern"]),
+            'head_dim_swa' => (int)($m["$a.attention.key_length_swa"] ?? $m["$a.attention.key_length"]), 'num_kv_shared_layers' => (int)($m["$a.attention.shared_kv_layers"] ?? 0),
+            'hidden_size_per_layer_input' => (int)($m["$a.embedding_length_per_layer_input"] ?? 0), 'rope_local_base_freq' => (float)($m["$a.rope.freq_base_swa"] ?? 10000.0),
+            'sliding_window' => (int)$m["$a.attention.sliding_window"], 'norm_offset' => false, 'final_logit_softcapping' => (float)($m["$a.final_logit_softcapping"] ?? 0.0),
         ] : []) + (isset($m["$a.expert_count"]) ? [   /* experts: Qwen3-MoE, Qwen3.5-MoE and Mixtral (the llama architecture with expert_count) */
             'num_experts' => (int)$m["$a.expert_count"], 'num_experts_per_tok' => (int)$m["$a.expert_used_count"],
             'moe_intermediate_size' => (int)($m["$a.expert_feed_forward_length"] ?? 0), 'norm_topk_prob' => true,

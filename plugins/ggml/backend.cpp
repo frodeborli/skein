@@ -4041,6 +4041,7 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		for (int j = 0; j < 5; j++) for (int a = 0; a < p->steps[s.operands[j]].ndim; a++) if (dim(s.operands[j], a) < 0) NOC("attention_kv: unknown dimensions");
 		if (p->steps[s.operands[0]].dtype != SK_FLOAT16 && p->steps[s.operands[0]].dtype != SK_FLOAT32) NOC("attention_kv in dtype %d", p->steps[s.operands[0]].dtype);
 		if (!fa_head(dim(s.operands[3], 3))) NOC("attention_kv: a head dimension of %lld (ggml-cuda's flash attention has 40, 64, 72, 80, 96, 112, 128, 192, 256, 320, 512, 576)", (long long)dim(s.operands[3], 3));
+		if (dim(s.operands[3], 3) >= 512) NOC("attention_kv with a head dimension of %lld: ggml-cuda's flash attention takes it only over key lengths that are multiples of 256 (llama.cpp pads its cache), the used keys are not: the decomposition", (long long)dim(s.operands[3], 3));
 		if (attr_f(s, "softcap", 0.0) != 0 && dim(s.operands[3], 3) != 128 && dim(s.operands[3], 3) != 256 && dim(s.operands[3], 3) != 512) NOC("attention_kv with a softcap and a head dimension of %lld (ggml-cuda's flash attention has the cap for 128, 256 and 512): the decomposition", (long long)dim(s.operands[3], 3));
 		return true;
 	}
