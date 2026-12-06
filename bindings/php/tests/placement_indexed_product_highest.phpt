@@ -12,9 +12,9 @@ use Skein\{Graph, Input, Cast, MatMul, Permute, Reshape, Take};
 function acts(int $T): int {
     [$k, $E, $I, $H] = [8, 64, 512, 256];
     $w = Buffer::fromString(str_repeat("\0", $E * $I * $H * 2))->view(DType::Float16, [$E, $I, $H]);
-    $x = new Input('x', DType::Float32, [$T, 1, 1, $H]);
-    $ids = new Input('ids', DType::Int32, [$T * $k]) + 0;
-    $g = new Permute(new Reshape(new Cast(new Take($w, $ids, 0), DType::Float32), [$T, $k, $I, $H]), [0, 1, 3, 2]);
+    $x = new Cast(new Cast(new Input('x', DType::Float32, [1, $T * $k, 1, $H]), 'q8_1'), DType::Float32);   /* (the model's form: what the ggml plugin runs as mul_mat_id) */
+    $ids = new Input('ids', DType::Int32, [1, $T * $k]) + 0;
+    $g = new Permute(new Cast(new Take($w, $ids, 0), DType::Float32), [0, 1, 3, 2]);
     $p = (new Skein\Project(backend: 'ggml', matmulPrecision: 'highest', options: ['devices' => ['ggml:ggml-cuda:0' => '1G']]))->placement(new Graph(['y' => new MatMul($x, $g)]));
     return $p['stages'][0]['activations'];
 }
