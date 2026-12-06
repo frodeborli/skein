@@ -8,6 +8,7 @@ development machine). The tests are in the repository.
 
 - **reference**: libskein's own CPU backend, the definition every other backend is checked against. It runs every operation.
 - **ggml plugin** (`plugins/ggml`): ggml-cpu, ggml-cuda, ggml-vulkan, ggml-metal (Apple) and ggml-rpc devices.
+  - The pinned ggml is 1.0.0 (llama.cpp 29b52d3, since ternary round 2; before, 1269cb1ff with ggml 0.18.0). The GGUF greedy oracles are those of llama.cpp 29b52d3 (`runs/ternary/r2/refs-ggml1.0`; the old ones are archived in `runs/r100/correct-gate`). A fact about llama.cpp, not about Skein: its two versions disagree with each other on Qwen3 8B Q4_K_M, past the greedy contract's line. Prompt 7 differs at token 19 with gap 0.282 (`runs/ternary/r2/refs.out`). The other models stay within the contract between the versions.
 - **pjrt plugin** (`plugins/pjrt`): XLA through its PJRT C API. Tested with XLA's CUDA plugin, and with its CPU plugin for SPMD.
 - **Placement**: a graph runs on one backend or across several (backend, device) targets. [README-PHP.md, "Backends and placement"](README-PHP.md#backends-and-placement) covers it.
 - **Formats** ([README-PHP.md, "Tensor and model files"](README-PHP.md#tensor-and-model-files)):
