@@ -34,7 +34,8 @@ typedef struct {
 	int32_t *op_step;                  /* position -> program step */
 	int32_t *step_pos;                 /* program step -> position (-1: not an op in the list) */
 	uint64_t *bytes_max, *bytes_typ;   /* per position: bytes of the result */
-	uint64_t *pel; uint32_t npel;      /* the element counts of the weights and of the inputs given back (training state), sorted (a value of one of these sizes: a gradient, an optimizer's new state) */
+	uint64_t *pel; uint32_t npel;      /* the element counts of the inputs given back (training state), sorted (a value of one of these sizes: a gradient, an optimizer's new state) */
+	uint64_t *wel; uint32_t nwel;      /* the weights' count_key()s, sorted (their element count in as many dimensions other than 1) */
 	uint64_t *cross_typ;               /* per cut position p (0..n): activation bytes alive across a cut before position p (typical sizes) */
 	uint64_t *cross_max;
 	uint64_t *out_res;                 /* per step: the bytes of its results the program returns that are steps of their own (SKOP_RESULT: an optimizer's update, a node of several results) */
@@ -106,12 +107,23 @@ static bool op_in_list(const sk_step *s) { return s->kind == SK_STEP_OP && s->op
 static int cmp_u64(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
 
 /* whether a value has the element count of a weight or of training state passed in */
+/* a value's element count, and with with_nd its number of dimensions other than 1 too (the low 3 bits; 0 when the count does not fit above them) */
+static uint64_t count_key(const pctx *c, const sk_step *s, bool with_nd)
+{
+	uint64_t n = 1, nd = 0;
+	for (int a = 0; a < s->ndim; a++) { uint64_t d = dim_size(c, s, a, true); n *= d; nd += d != 1; }
+	if (!with_nd) return n;
+	return n >> 60 ? 0 : (n << 3) | (nd & 7);
+}
+
+/* a value of the element count of an input given back (training state: a gradient, an optimizer's new state), or of a weight's in as many
+ * dimensions other than 1. (widen round 8) A weight's count alone took a LoRA step's logits [4, 512, 128256] for the frozen embedding
+ * [128256, 2048] (B T = hidden), and five times their 1.05 GB went into Llama 3.2 1B's estimate: 13.5 GB of activations, about 7 GB held */
 static bool param_sized(const pctx *c, const sk_step *s)
 {
-	uint64_t n = 1;
-	if (s->ndim < 0 || !c->npel) return false;
-	for (int a = 0; a < s->ndim; a++) n *= dim_size(c, s, a, true);
-	return bsearch(&n, c->pel, c->npel, sizeof(uint64_t), cmp_u64) != NULL;
+	if (s->ndim < 0 || (!c->npel && !c->nwel)) return false;
+	uint64_t n = count_key(c, s, false), k = count_key(c, s, true);
+	return bsearch(&n, c->pel, c->npel, sizeof(uint64_t), cmp_u64) || (k && bsearch(&k, c->wel, c->nwel, sizeof(uint64_t), cmp_u64));
 }
 
 
@@ -255,6 +267,7 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 	}
 	efree(to_loop);
 	c->pel = ecalloc(p->nsteps + 1, sizeof(uint64_t)); c->npel = 0;
+	c->wel = ecalloc(p->nsteps + 1, sizeof(uint64_t)); c->nwel = 0;
 	{   /* the weights, and the inputs given back as an output of their size (training state: a weight passed in, an optimizer's moments; not
 		 * a batch, whose activations are of its size) */
 		uint64_t *oel = ecalloc(p->noutputs + 1, sizeof(uint64_t));
@@ -273,11 +286,13 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 			if ((s->kind != SK_STEP_PARAM && s->kind != SK_STEP_INPUT) || s->ndim < 0) continue;
 			for (int a = 0; a < s->ndim; a++) n *= dim_size(c, s, a, true);
 			if (s->kind == SK_STEP_INPUT && !bsearch(&n, oel, no, sizeof(uint64_t), cmp_u64)) continue;
-			c->pel[c->npel++] = n;
+			if (s->kind == SK_STEP_PARAM) c->wel[c->nwel++] = count_key(c, s, true);
+			else c->pel[c->npel++] = n;
 		}
 		efree(oel);
 	}
 	qsort(c->pel, c->npel, sizeof(uint64_t), cmp_u64);
+	qsort(c->wel, c->nwel, sizeof(uint64_t), cmp_u64);
 	for (uint32_t q = 0; q < c->n; q++) {
 		const sk_step *s = &p->steps[c->op_step[q]];
 
@@ -374,7 +389,7 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 
 static void pctx_free(pctx *c)
 {
-	efree(c->step_pos); efree(c->op_step); efree(c->bytes_max); efree(c->bytes_typ); efree(c->cross_typ); efree(c->cross_max); if (c->out_res) efree(c->out_res); efree(c->param_bytes); efree(c->param_extra); efree(c->folded); efree(c->prod_only); efree(c->view_of); efree(c->to_off); efree(c->pel);
+	efree(c->step_pos); efree(c->op_step); efree(c->bytes_max); efree(c->bytes_typ); efree(c->cross_typ); efree(c->cross_max); if (c->out_res) efree(c->out_res); efree(c->param_bytes); efree(c->param_extra); efree(c->folded); efree(c->prod_only); efree(c->view_of); efree(c->to_off); efree(c->pel); efree(c->wel);
 }
 
 /* ---- the memory of a stage ---- */
