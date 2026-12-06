@@ -277,6 +277,11 @@ Round 91 (2026-11-22), Skein's own quantised product for 1 to 16 rows (docs/desi
   | llama.cpp 29b52d3 | 119.6 | 343.9 | 461.7 | 846.6 | 1020.0 | 4452 |
 
   Open: B = 1 to 4 and prefill trail llama.cpp on Blackwell (the time outside the products, and prefill's products).
+- Prefill figures (from ternary round 3): `tools/benchmarks/general/skein.php prefill` runs the prompt five times and reports the mean of
+  the third to fifth runs as `prompt_tok_s`, as llama-bench measures after its warm-up. The first run compiles (`first_run_s`, the cold
+  figure, reported apart), and the second captures the CUDA graph (`second_run_s`). Before, `prompt_tok_s` was the second run, which still
+  paid the capture. 3090, prefill of 512, warm, Skein against llama-bench -r 5: Llama 3.1 8B Q4_K_M 4,866 against 4,965 tok/s (cold 0.82 s);
+  bonsai-2 27B 1,579 against 1,574 (cold 2.54 s).
   Kernel times, 5120 -> 17408 (51.5 MB; the plain read 60 us): 1 row 63.9 us, 2 67.5, 4 68.0, 8 69.6, 16 83.9 (ggml: MMVQ of the Q4_1
   copy 65.7 us at 1 row, MMQ about 115 at 8; round 32). All the AWQ products of a decode step, us (GB/s on the format's bytes):
 

@@ -3,7 +3,9 @@
  * Skein on any model, with its default options (the plain model classes and the Generator), on one ggml device (SKEIN_DEVICE, default ggml-cuda:0):
  *   php skein.php batch <model> <prompts.json> <B list, e.g. 1,4,8> [new tokens, 128]   per B: B sequences of their own 128-token prompt, 128 new tokens each,
  *        each a generate() in a fiber (B = 1: outside one), after a warm-up round: the aggregate tokens/s of the decode phase (from the moment every sequence has its first token)
- *   php skein.php prefill <model> <prompts.json> <512 | 4096>   the prompt fed twice (reset between), then one token: the second run's prompt tok/s
+ *   php skein.php prefill <model> <prompts.json> <512 | 4096>   the prompt fed, then one token, five times (reset between; PREFILL_RUNS=n: n times):
+ *        prompt_tok_s is the mean of the warm runs, as llama-bench measures it (it warms up first). The first run compiles (first_run_s, the
+ *        cold figure) and the second captures the run's CUDA graph (second_run_s), so the warm runs are the third on (with 2 runs: the second)
  *   php skein.php greedy <model> <prompts.json> [new tokens, 128]   the greedy tokens of each of the eight greedy prompts
  * <model>: a GGUF file (Float32 activations, its own block formats) or a model directory, its dense weights held in the checkpoint's dtype (bfloat16:
  * BFloat16; a 4-bit checkpoint: Float16, its scales' dtype). PLAN_OPTS='{"...": ...}' adds plan options (the specialised kernels switched off).
@@ -55,11 +57,13 @@ if ($mode === 'batch') {
     $model = Skein\models\load($file, $dtype);
     $gen = new Skein\models\Generator($model, $n + 16, $opts);
     $runs = [];
-    for ($r = 0; $r < max(2, (int)getenv('PREFILL_RUNS')); $r++) {   // (PREFILL_RUNS=n: n runs, for a profile's difference of two counts)
+    $nr = max(2, (int)(getenv('PREFILL_RUNS') ?: 5));   // (PREFILL_RUNS=n: n runs, for a profile's difference of two counts)
+    for ($r = 0; $r < $nr; $r++) {
         $gen->reset();
         $s = microtime(true); foreach ($gen->generate($p, 1) as $_) {} $runs[] = microtime(true) - $s;   // (the prompt to its first token: round 101)
     }
-    echo json_encode(['contender' => 'skein', 'prefill' => $n, 'prompt_tok_s' => round($n / $runs[1], 1), 'ttft_s' => round($runs[1], 4), 'first_run_s' => round($runs[0], 3)]), "\n";
+    $warm = $nr > 2 ? array_sum(array_slice($runs, 2)) / ($nr - 2) : $runs[1];
+    echo json_encode(['contender' => 'skein', 'prefill' => $n, 'prompt_tok_s' => round($n / $warm, 1), 'ttft_s' => round($warm, 4), 'first_run_s' => round($runs[0], 3), 'second_run_s' => round($runs[1], 4), 'warm_runs' => max(1, $nr - 2)]), "\n";
 } elseif ($mode === 'greedy') {
     $new = (int)($argv[4] ?? 128);
     $model = Skein\models\load($file, $dtype);
