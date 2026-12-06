@@ -41,7 +41,7 @@ t("gguf: Gemma 2's soft-capped attention scores and final logits (architecture g
     $n = 16;
     $o = json_decode(shell_exec('CUDA_VISIBLE_DEVICES= ' . escapeshellarg(getenv('SKEIN_LLAMA_GREEDY')) . " " . escapeshellarg($f) . " $n " . escapeshellarg("<bos>The history of the Hanseatic League begins in the twelfth century, when merchants from") . ' 2>/dev/null'), true);
     $np = count($o['prompt']);
-    $model = Skein\models\load($f, Buffers\DType::Float32, project: new Skein\Project());
+    $model = Skein\models\load($f, Buffers\DType::Float32, project: new Skein\Project(matmulPrecision: 'highest'));
     check($model instanceof Skein\models\Gemma3 && $model->config['attn_logit_softcapping'] == 50.0 && $model->config['final_logit_softcapping'] == 30.0, 'the builder is Gemma3 with the caps of the file');
     $opts = ['backend' => 'reference'];
     foreach (Skein\backends()['ggml'] ?? [] as $d) { $opts = ['backend' => 'ggml', 'device' => $d]; break; }
@@ -62,7 +62,7 @@ t("gguf: Gemma 2's soft-capped attention scores and final logits (architecture g
     gc_collect_cycles();
     check($mean < 0.02 * $top, sprintf('the logits differ from llama.cpp\'s by %.3f on average (top logits %.1f)', $mean, $top));
     foreach (['attn_logit_softcapping' => 1.0, 'final_logit_softcapping' => 0.0] as $key => $other) {   // (the file's attention cap 50 hardly bites on a short prompt: a cap of 1 does)
-        $m = new Skein\models\Gemma3($model->weights, [$key => $other] + $model->config, Buffers\DType::Float32, cacheDtype: $model->cacheDtype, project: new Skein\Project());
+        $m = new Skein\models\Gemma3($model->weights, [$key => $other] + $model->config, Buffers\DType::Float32, cacheDtype: $model->cacheDtype, project: new Skein\Project(matmulPrecision: 'highest'));
         $m->cacheLayout = $model->cacheLayout;
         $mean0 = $run($m);
         gc_collect_cycles();
@@ -78,7 +78,7 @@ t("gguf: Gemma 4 E2B (architecture gemma4: per-layer head dimensions, the last 2
     $text = "The history of the Hanseatic League begins in the twelfth century, when merchants from Norwegian: Blåbærsyltetøy på brød,\n\n日本語 🎉";
     $o = json_decode(shell_exec('CUDA_VISIBLE_DEVICES= ' . escapeshellarg(getenv('SKEIN_LLAMA_GREEDY')) . " " . escapeshellarg($f) . " $n " . escapeshellarg($text) . ' 2>/dev/null'), true);
     $np = count($o['prompt']);
-    $model = Skein\models\load($f, Buffers\DType::Float32, project: new Skein\Project());
+    $model = Skein\models\load($f, Buffers\DType::Float32, project: new Skein\Project(matmulPrecision: 'highest'));
     check($model instanceof Skein\models\Gemma4, 'the builder is Gemma4');
     $tok = Skein\tokenizers\Tokenizer::fromGguf($model->weights->file->metadata);
     check($tok->encode($text) === $o['prompt'], 'the prompt tokens differ from llama.cpp\'s: ' . json_encode($tok->encode($text)) . ' against ' . json_encode($o['prompt']));
@@ -100,7 +100,7 @@ t("gguf: Gemma 4 E2B (architecture gemma4: per-layer head dimensions, the last 2
     $mean = $run($model);
     gc_collect_cycles();
     check($mean < 0.07 * $top, sprintf('the logits differ from llama.cpp\'s by %.3f on average (top logits %.1f)', $mean, $top));
-    $m = new Skein\models\Gemma4($model->weights, ['num_kv_shared_layers' => 0] + $model->config, Buffers\DType::Float32, cacheDtype: $model->cacheDtype, project: new Skein\Project());
+    $m = new Skein\models\Gemma4($model->weights, ['num_kv_shared_layers' => 0] + $model->config, Buffers\DType::Float32, cacheDtype: $model->cacheDtype, project: new Skein\Project(matmulPrecision: 'highest'));
     $m->cacheLayout = $model->cacheLayout;
     $mean0 = $run($m);
     check($mean0 > 3 * $mean, sprintf('with every layer keeping its own keys and values the logits differ by %.3f on average, with the shared ones by %.3f', $mean0, $mean));
