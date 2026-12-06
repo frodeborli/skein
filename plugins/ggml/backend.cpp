@@ -1291,7 +1291,7 @@ int skein_scatter_add_rows(ggml_backend_t be, const float *m, const float *u, co
 int skein_attn_decode(ggml_backend_t be, const float *q, const void *k, const void *v, const int32_t *sp, float *out, int B, int T, int H, int Hk, int D,
                       int64_t MAX, int64_t s_slot, int64_t s_pos, int64_t s_head, bool f16, float scale, int window);
 int skein_conv_slots(ggml_backend_t be, const void *x, void *pool, const int32_t *slots, const float *w, float *dst, int f16, int silu, int64_t C, int64_t K, int64_t B);
-int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const float *v, const float *g, const float *beta, void *pool, bool f16, const int32_t *slots, float *dst, int64_t S_v, int64_t H, int64_t T, int64_t B, int64_t Hk);
+int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const float *v, const float *g, const float *beta, void *pool, bool f16, const int32_t *slots, float *dst, int64_t S_v, int64_t H, int64_t T, int64_t B, int64_t Hk, bool tiled);
 }
 #endif
 /* a node of the graph that the plugin runs itself (a ggml_custom_4d placeholder: ggml-cuda has no custom operations): run() computes the graph up to
@@ -1317,7 +1317,7 @@ char scatter_add_own;
 char scatter_max_own, scatter_min_own;
 /* the own operation of the gated delta rule of several rows whose states sit in a slot pool (gdn_slots.cu, ggml-cuda): srcs q, k ([dk, Hk, T, B]: key head h / (Hv / Hk) for value head h), v, g, beta, the
  * pool ([dk, dv, H, S], ggml's order), the rows' slots (I32 [B]); the result the rule's output [dv, H, T, B], the states advanced in the pool */
-char gdn_slots_own;
+char gdn_slots_own, gdn_slots_own_tiled;   /* (the key heads grouped over the value heads, or tiled: ternary round 3) */
 /* (round 92) the own operation of one token's causal convolution of several rows whose states sit in a slot pool (gdn_slots.cu, skein_conv_slots):
  * srcs x [C, 1, B] and the pool ([K - 1, C, S], ggml's order) in one dtype (Float16 or Float32), the rows' slots (I32 [B]), w [K, C] (Float32); the
  * result y [C, 1, B] (Float32, ggml's ssm_conv sum, through silu or not), each row's window moved on by its token in the pool */
@@ -5539,8 +5539,9 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			ggml_tensor *pool_t = v[tks.operands[0]].t, *ixs = v[tks.operands[1]].t;
 			if (pool_t && ixs && (pool_t->type == GGML_TYPE_F32 || pool_t->type == GGML_TYPE_F16) && ggml_is_contiguous(pool_t) && !pool_t->view_src) {
 				ggml_tensor *ix = ixs->type == GGML_TYPE_I32 ? cont(ixs) : ggml_cast(g, ixs, GGML_TYPE_I32);
-				ggml_tensor *args[7] = { cont(q_hk), cont(k_hk), vv, cont(gg), cont(bb), pool_t, ix };
-				ggml_tensor *o = ggml_custom_4d(g, GGML_TYPE_F32, dv, Hv, T, B, args, 7, own_op_cpu, 1, &gdn_slots_own);
+				/* (ternary round 3) key heads tiled by the graph: the untiled ones, each value head reading key head h mod Hk */
+				ggml_tensor *args[7] = { cont(q_t ? q_t : q_hk), cont(k_t ? k_t : k_hk), vv, cont(gg), cont(bb), pool_t, ix };
+				ggml_tensor *o = ggml_custom_4d(g, GGML_TYPE_F32, dv, Hv, T, B, args, 7, own_op_cpu, 1, q_t ? &gdn_slots_own_tiled : &gdn_slots_own);
 				pl->own_ops = true;
 				pl->slot_checks.push_back({ tks.operands[1], p->steps[tks.operands[0]].dims[0] });
 				gdn_in_place.insert(pool_set_rows);
@@ -6382,11 +6383,11 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 			return GGML_STATUS_FAILED;
 #endif
 		}
-		if (custom_params(t).userdata == &gdn_slots_own) {
+		if (custom_params(t).userdata == &gdn_slots_own || custom_params(t).userdata == &gdn_slots_own_tiled) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			const ggml_tensor *pool = t->src[5];
 			if (skein_gdn_slots(pl->be, (const float *)t->src[0]->data, (const float *)t->src[1]->data, (const float *)t->src[2]->data, (const float *)t->src[3]->data,
-			                    (const float *)t->src[4]->data, pool->data, pool->type == GGML_TYPE_F16, (const int32_t *)t->src[6]->data, (float *)t->data, t->ne[0], t->ne[1], t->ne[2], t->ne[3], t->src[0]->ne[1]) != 0)
+			                    (const float *)t->src[4]->data, pool->data, pool->type == GGML_TYPE_F16, (const int32_t *)t->src[6]->data, (float *)t->data, t->ne[0], t->ne[1], t->ne[2], t->ne[3], t->src[0]->ne[1], custom_params(t).userdata == &gdn_slots_own_tiled) != 0)
 				return GGML_STATUS_FAILED;
 			(void)pool;
 			continue;

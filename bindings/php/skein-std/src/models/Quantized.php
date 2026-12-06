@@ -25,7 +25,7 @@ final class Quantized
     /** @return array{Tensor, Tensor, ?Tensor, int, int, int} B (UInt4 [N, K]), scales, zero points (UInt4 [N, nb]), N, K, block */
     public static function operands(Weights $w, string $name, DType $dtype): array
     {
-        $key = $w->path . '|' . $name . '|' . $dtype->name;
+        $key = $w->path . '|' . $name . '|' . $dtype->name . '|' . $w->variant("$name.weight_packed") . $w->variant("$name.weight_scale") . $w->variant("$name.weight_zero_point");
         if (isset(self::$cache[$key])) {
             return self::$cache[$key];
         }

@@ -198,3 +198,70 @@ t('round 101: a BFloat16 checkpoint keeps its key/value caches in Float16 when a
     $g32 = new Skein\models\Generator($f32, 64, ['backend' => 'ggml', 'device' => $dev]);
     check(iterator_to_array($g32->generate([5, 17, 3, 42], 12), false) === $toks, 'Float16 caches: other tokens than Float32 caches');
 });
+
+/** qwen3_5-tiny with in_proj_qkv, in_proj_z and out_proj of its linear attention layers quantised to compressed-tensors' pack-quantized layout (4 bits, groups of $group, zero points) in $dir */
+function make_pack_qwen35(string $dir, int $group): void
+{
+    $src = __DIR__ . '/data/qwen3_5-tiny';
+    $w = new Weights($src);
+    $out = [];
+    foreach ($w->names() as $name) {
+        $t = $w->get($name);
+        if (!preg_match('/linear_attn\.(in_proj_qkv|in_proj_z|out_proj)\.weight$/', $name)) { $out[$name] = $t; continue; }
+        [$n, $k] = $t->shape;
+        $v = array_values(unpack('g*', (new Skein\Contiguous($t))->compute()->buffer->toString()));
+        $G = intdiv($k, $group);
+        $q = $z = $s = [];
+        for ($o = 0; $o < $n; $o++) for ($g = 0; $g < $G; $g++) {
+            $blk = array_slice($v, $o * $k + $g * $group, $group);
+            $lo = min(0.0, min($blk)); $hi = max(0.0, max($blk));
+            $sc = ($hi - $lo) / 15 ?: 1e-3;
+            $zp = (int)max(0, min(15, round(-$lo / $sc)));
+            $s[$o][$g] = $sc; $z[$o][$g] = $zp;
+            foreach ($blk as $j => $x) $q[$o][$g * $group + $j] = (int)max(0, min(15, round($x / $sc) + $zp));
+        }
+        $word = function (array $nib) { $x = 0; foreach ($nib as $e => $v) $x |= $v << (4 * $e); return $x > 0x7fffffff ? $x - 0x100000000 : $x; };
+        $packed = $zw = [];
+        for ($o = 0; $o < $n; $o++) for ($c = 0; $c < $k; $c += 8) $packed[] = $word(array_slice($q[$o], $c, 8));
+        for ($o = 0; $o < $n; $o += 8) for ($g = 0; $g < $G; $g++) $zw[] = $word(array_map(fn($r) => $z[$o + $r][$g], range(0, 7)));
+        $base = substr($name, 0, -strlen('.weight'));
+        $out["$base.weight_packed"] = Buffer::fromString(pack('l*', ...$packed))->view(DType::Int32, [$n, intdiv($k, 8)]);
+        $out["$base.weight_scale"] = Buffer::fromString(pack('g*', ...array_merge(...$s)))->view(DType::Float32, [$n, $G]);
+        $out["$base.weight_zero_point"] = Buffer::fromString(pack('l*', ...$zw))->view(DType::Int32, [intdiv($n, 8), $G]);
+        $out["$base.weight_shape"] = Buffer::fromString(pack('q*', $n, $k))->view(DType::Int64, [2]);
+    }
+    @mkdir($dir);
+    save($out, "$dir/model.safetensors");
+    copy("$src/config.json", "$dir/config.json");
+}
+
+t('ternary round 3: a Qwen3.5 checkpoint with its value heads grouped (Hugging Face\'s order) loads with them reordered to the tiled order (Qwen3_5::tiled(): ggml-cuda runs the delta rule of a chunk on its tensor cores in that order) and is the same model: the logits of a prompt fed in chunks and of a step after it are the grouped order\'s (SKEIN_GDN_GROUPED=1), with dense weights and 4-bit compressed-tensors ones, on the reference backend and ggml', function () {
+    $tmp = sys_get_temp_dir() . '/gdnt' . getmypid();
+    make_pack_qwen35($tmp, 16);
+    $exp = json_decode(file_get_contents(__DIR__ . '/data/qwen3_5-tiny/expected.json'), true);
+    $backends = isset(Skein\backends()['ggml']) ? ['reference', 'ggml'] : ['reference'];
+    foreach (['dense' => __DIR__ . '/data/qwen3_5-tiny', 'pack-quantized' => $tmp] as $what => $dir) {
+        foreach ($backends as $backend) {
+            $run = function (bool $grouped) use ($dir, $backend, $exp) {
+                putenv($grouped ? 'SKEIN_GDN_GROUPED=1' : 'SKEIN_GDN_GROUPED');
+                try { $m = mload($dir, $backend); } finally { putenv('SKEIN_GDN_GROUPED'); }
+                $g = new Skein\models\Generator($m, 16, ['backend' => $backend, 'prefillChunk' => 4]);
+                $g->feed(array_slice($exp['tokens'], 0, -1));
+                $g->step(end($exp['tokens']), true);
+                return [$m, flat($g->logits())];
+            };
+            [$mg, $lg] = $run(true);
+            [$mt, $lt] = $run(false);
+            $p = 'model.layers.0.linear_attn.';
+            check(!isset($mg->config['linear_value_order']) && ($mt->config['linear_value_order'] ?? null) === 'tiled', "$what: the order " . json_encode($mt->config['linear_value_order'] ?? null));
+            check($mt->weights->variant($p . 'dt_bias') !== '' && $mt->weights->variant($p . ($what === 'dense' ? 'out_proj.weight' : 'out_proj.weight_zero_point')) !== '', "$what: the reordered tensors");
+            close($lt, $lg, $backend === 'ggml' ? 1e-3 : 1e-5, "$what on $backend: tiled against grouped");
+        }
+    }
+    // the reorder itself: value head i Hk + h of the tiled order is head h r + i of the grouped (Hk 2, r 2: heads 0 2 1 3)
+    $w = new Weights(__DIR__ . '/data/qwen3_5-tiny');
+    [$wt] = Skein\models\Qwen3_5::tiled($w, json_decode(file_get_contents(__DIR__ . '/data/qwen3_5-tiny/config.json'), true), 'model.');
+    $a = flat($w->get('model.layers.0.linear_attn.in_proj_a.weight'));
+    check(flat($wt->get('model.layers.0.linear_attn.in_proj_a.weight')) === [...array_slice($a, 0, 64), ...array_slice($a, 128, 64), ...array_slice($a, 64, 64), ...array_slice($a, 192, 64)], 'in_proj_a rows 0 2 1 3');
+    array_map('unlink', glob("$tmp/*")); rmdir($tmp);
+});

@@ -33,6 +33,51 @@ final class Qwen3_5 extends CausalLM
     }
 
     /**
+     * (ternary round 3) A checkpoint whose value heads are in the grouped order (Hugging Face's: value head j reads key head j / (Hv / Hk)) as the same
+     * model with them in the tiled order (value head i Hk + h reads key head h: llama.cpp's GGUF order, linear_value_order "tiled"), through
+     * Weights::reordered(): every value-head slice of the linear attention layers moves with its head (the v rows of in_proj_qkv and conv1d, in_proj_z,
+     * in_proj_a, in_proj_b, A_log or A, dt_bias, out_proj's input columns; norm.weight is per feature of a head, shared). The model is the same function;
+     * the delta rule then reads the Hk key heads tiled over the value heads, which ggml-cuda runs on its tensor-core form for a chunk (the grouped order
+     * repeats each key head Hv / Hk times and does not). The reordered tensors are copies kept in the cache directory. 4-bit compressed-tensors
+     * weights are reordered through their stored parts. Unchanged: a configuration with the order already given, Hv = Hk, and a checkpoint with a
+     * slice the reorder cannot take (a layout libskein reads whole, a quantisation group across two heads). @return array{Weights, array} the weights and configuration
+     */
+    public static function tiled(\Skein\safetensors\Weights $w, array $config, string $prefix): array
+    {
+        $hv = (int)($config['linear_num_value_heads'] ?? 0);
+        $hk = (int)($config['linear_num_key_heads'] ?? 0);
+        if (isset($config['linear_value_order']) || $hk < 1 || $hv === $hk || $hv % $hk) return [$w, $config];
+        $dv = (int)$config['linear_value_head_dim'];
+        $lead = 2 * $hk * (int)$config['linear_key_head_dim'];   // the q and k features before the v ones in in_proj_qkv and conv1d
+        $r = intdiv($hv, $hk);
+        $heads = [];
+        for ($i = 0; $i < $r; $i++) for ($h = 0; $h < $hk; $h++) $heads[] = $h * $r + $i;
+        $orders = [];
+        // $name's axis holds $lead features, then $hv heads of $per features each: its order in blocks of a head's elements (a stored part packs or groups features: as many elements as the axis has)
+        $add = function (string $name, int $axis, int $lead, int $per) use ($w, $hv, $heads, &$orders): bool {
+            if (!$w->has($name) || $w->layout($name) !== null || $w->quantFormat($name) !== null) return false;
+            $n = $w->shape($name)[$axis] ?? 0;
+            $features = $lead + $hv * $per;
+            if ($n < 1 || ($per * $n) % $features || $lead % $per) return false;
+            $before = intdiv($lead, $per);
+            $orders[$name] = [$axis, intdiv($per * $n, $features), [...($before ? range(0, $before - 1) : []), ...array_map(fn($j) => $before + $j, $heads)]];
+            return true;
+        };
+        $linear = fn(string $p, int $axis, int $lead, int $per) => $w->has("$p.weight_packed")
+            ? $add("$p.weight_packed", $axis, $lead, $per) && $add("$p.weight_scale", $axis, $lead, $per) && (!$w->has("$p.weight_zero_point") || $add("$p.weight_zero_point", $axis, $lead, $per))
+            : $add("$p.weight", $axis, $lead, $per);
+        foreach ($config['layer_types'] ?? [] as $l => $type) {
+            if ($type !== 'linear_attention') continue;
+            $p = "{$prefix}layers.$l.linear_attn.";
+            $ok = $linear($p . 'in_proj_qkv', 0, $lead, $dv) && $linear($p . 'in_proj_z', 0, 0, $dv) && $linear($p . 'in_proj_a', 0, 0, 1) && $linear($p . 'in_proj_b', 0, 0, 1)
+                && $linear($p . 'out_proj', 1, 0, $dv) && $add($p . 'conv1d.weight', 0, $lead, $dv) && $add($p . 'dt_bias', 0, 0, 1)
+                && ($add($p . 'A_log', 0, 0, 1) || $add($p . 'A', 0, 0, 1));
+            if (!$ok) return [$w, $config];
+        }
+        return $orders ? [$w->reordered($orders), ['linear_value_order' => 'tiled'] + $config] : [$w, $config];
+    }
+
+    /**
      * The configuration may also say how llama.cpp's GGUF files hold the weights (Skein\gguf\Weights::config()): norm_offset false (the norms hold 1 + w),
      * linear_value_order "tiled" (value head j reads key head j mod Hk, instead of j / (Hv / Hk)), and the decay A itself (linear_attn.A) instead of A_log.
      */

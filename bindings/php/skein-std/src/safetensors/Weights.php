@@ -164,6 +164,41 @@ class Weights
         return $this->quantized[$name] ??= new Quantized(Buffer::fromFile($e['file'], $e['offset'], $e['length'])->view(DType::UInt8, [$e['length']]), $e['quant'], $e['shape']);
     }
 
+    /**
+     * (ternary round 3) These weights with tensors of the file reordered along an axis, block by block: name => [axis, block, order], where block is
+     * the elements of the axis a block has and order lists, for each block of the new tensor, the block of the file's tensor it is (a permutation).
+     * A new object; get() gives the reordered copy, made once and kept in the cache directory (derived()), as are the conversions and repacks of it,
+     * under keys that carry the order (variant()). For a stored tensor (a dense one, or a stored part of a quantised layout read by get()); not for
+     * a GGUF block format or a layout libskein reads whole.
+     */
+    public function reordered(array $orders): static
+    {
+        $c = clone $this;
+        foreach ($orders as $name => [$axis, $block, $order]) {
+            $e = $this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name' in {$this->path}");
+            if (isset($e['quant']) || isset($e['layout']) || isset($e['reorder']) || isset($this->replaced[$name])) {
+                throw new \LogicException("reordered(): '$name' is not a stored tensor of the file (a block format, a layout, replaced or reordered already)");
+            }
+            $sorted = $order;
+            sort($sorted);
+            if ($block < 1 || !isset($e['shape'][$axis]) || count($order) * $block !== $e['shape'][$axis] || $sorted !== range(0, count($order) - 1)) {
+                throw new \ValueError("reordered(): '$name' (shape " . json_encode($e['shape']) . ") has no permutation of " . count($order) . " blocks of $block along axis $axis");
+            }
+            $c->entries[$name]['reorder'] = [$axis, $block, $order];
+            $c->entries[$name]['variant'] = 'r' . md5(json_encode([$axis, $block, $order]));
+            unset($c->cache[$name]);
+            foreach (array_keys($c->converted) as $k) if (str_starts_with($k, "$name|")) unset($c->converted[$k]);
+        }
+        $c->stackedCache = [];
+        return $c;
+    }
+
+    /** what tells this tensor from the file's when it is not read as it is there ('' when it is): reordered()'s order; part of the keys of what is made from it */
+    public function variant(string $name): string
+    {
+        return $this->entries[$name]['variant'] ?? '';
+    }
+
     /** @var array<string, true> tensors given by withTensors() (not the file's: never in the conversion cache) */
     private array $replaced = [];
 
@@ -200,6 +235,15 @@ class Weights
         $t = $buf->view($dt, $e['shape']);
         $size = $dt->byteSize();
         if ($size !== null && $size > 1 && $e['offset'] % $size !== 0) $t = $t->convert($dt);   /* (a file that places it off its element size's alignment: an aligned copy) */
+        if (isset($e['reorder'])) {   /* reordered(): the blocks taken in their new order, once (kept in the cache directory) */
+            [$axis, $block, $order] = $e['reorder'];
+            $shape = $e['shape'];
+            $view = [(int)array_product(array_slice($shape, 0, $axis)), count($order), $block * (int)array_product(array_slice($shape, $axis + 1))];
+            $idx = Buffer::fromString(pack('q*', ...$order))->view(DType::Int64, [count($order)]);
+            $raw = $t;
+            $t = $this->derived($name, 'reordered', (int)array_product($shape) * $size,
+                fn() => \Skein\internal\reference()->compute(new \Skein\Graph(['r' => new Take(new Reshape($raw, $view), $idx, 1)]))[0]->buffer)->view($dt, $shape);
+        }
         return $this->cache[$name] = $t;
     }
 
@@ -240,7 +284,7 @@ class Weights
      */
     public function stacked(array $names, DType $dtype): Tensor|Expression
     {
-        $key = implode(',', $names) . '|' . $dtype->name;
+        $key = implode(',', $names) . '|' . $dtype->name . implode('', array_map($this->variant(...), $names));
         if (isset($this->stackedCache[$key])) return $this->stackedCache[$key];
         $shape = $this->shape($names[0]);
         foreach ($names as $n) if ($this->shape($n) !== $shape) throw new \ValueError("stacked(): '$n' has another shape than '{$names[0]}'");
@@ -284,7 +328,7 @@ class Weights
         if ($bytes < 4096 || (!is_dir($dir) && !@mkdir($dir, 0777, true) && !is_dir($dir))) {
             return $make()->readOnly();
         }
-        $file = $dir . '/' . sha1(implode("\0", [realpath($e['file']), filesize($e['file']), filemtime($e['file']), $e['offset'], $name, $kind])) . '.bin';
+        $file = $dir . '/' . sha1(implode("\0", [realpath($e['file']), filesize($e['file']), filemtime($e['file']), $e['offset'], $name, $kind . (isset($e['variant']) ? '|' . $e['variant'] : '')])) . '.bin';
         if (!is_file($file) || filesize($file) !== $bytes) {
             $buf = $make();
             $tmp = $file . '.' . getmypid() . '.tmp';
@@ -310,6 +354,11 @@ class Weights
     public function rows(string $name, array $rows, ?array $shape = null): Tensor
     {
         $e = $this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name' in {$this->path}");
+        if (isset($e['reorder'])) {   /* reordered(): its rows of the reordered copy */
+            $idx = Buffer::fromString(pack('q*', ...$rows))->view(DType::Int64, [count($rows)]);
+            $v = \Skein\internal\reference()->compute(new \Skein\Graph(['r' => new Take($this->get($name), $idx, 0)]))[0];
+            return $shape === null ? $v : (new Contiguous(new Reshape($v, $shape)))->compute();
+        }
         if (isset($e['layout'])) {   /* a quantised layout: its rows of the Expression */
             $idx = Buffer::fromString(pack('q*', ...$rows))->view(DType::Int64, [count($rows)]);
             $v = \Skein\internal\reference()->compute(new \Skein\Graph(['r' => new Cast(new Take($this->quantized($name), $idx, 0), DType::Float32)]))[0];

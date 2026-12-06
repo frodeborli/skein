@@ -24,7 +24,7 @@ constexpr int skein_gdn_cpw = 1;
 template <int S_v, typename ST>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
 skein_gdn_slots_kernel(const float *q, const float *k, const float *v, const float *g, const float *beta, ST *pool, const int32_t *slots,
-                       float *dst, int64_t H, int64_t n_tokens, float scale, int64_t Hk)
+                       float *dst, int64_t H, int64_t n_tokens, float scale, int64_t Hk, bool tiled)
 {
 	const uint32_t h_idx = blockIdx.x;
 	const uint32_t sequence = blockIdx.y;
@@ -41,8 +41,9 @@ skein_gdn_slots_kernel(const float *q, const float *k, const float *v, const flo
 	for (int r = 0; r < rows_per_lane; r++) s_shard[r] = gdn_ld(&state[r * lanes + lane]);
 	for (int t = 0; t < n_tokens; t++) {
 		const int64_t qo = ((int64_t)sequence * n_tokens * H + (int64_t)t * H + h_idx) * S_v;   /* (v: [S_v, H, T, B], contiguous) */
-		/* (round 92) q, k: [S_v, Hk, T, B], value head h reads key head h / (H / Hk) (the heads were repeated into [S_v, H, T, B] before, two copies a layer) */
-		const int64_t ko = ((int64_t)sequence * n_tokens * Hk + (int64_t)t * Hk + h_idx / (uint32_t)(H / Hk)) * S_v;
+		/* (round 92) q, k: [S_v, Hk, T, B], value head h reads key head h / (H / Hk) (the heads were repeated into [S_v, H, T, B] before, two copies a layer);
+		 * (ternary round 3) tiled: key head h mod Hk */
+		const int64_t ko = ((int64_t)sequence * n_tokens * Hk + (int64_t)t * Hk + (tiled ? h_idx % (uint32_t)Hk : h_idx / (uint32_t)(H / Hk))) * S_v;
 		const float *q_t = q + ko, *k_t = k + ko, *v_t = v + qo;
 		const int64_t gb = (int64_t)sequence * n_tokens * H + (int64_t)t * H + h_idx;    /* (g, beta: [1, H, T, B]) */
 		const float beta_val = beta[gb];
@@ -75,10 +76,10 @@ skein_gdn_slots_kernel(const float *q, const float *k, const float *v, const flo
 
 extern "C" {
 
-/* q, k [S_v, Hk, T, B] (Hk divides H), v [S_v, H, T, B]; dst [S_v, H, T, B] = the rule's output; the states of the B rows at pool[slots[b]] ([S_v, S_v, H] each, ggml's order) advanced in place; on be's
+/* q, k [S_v, Hk, T, B] (Hk divides H; value head h reads key head h / (H / Hk), or h mod Hk when tiled), v [S_v, H, T, B]; dst [S_v, H, T, B] = the rule's output; the states of the B rows at pool[slots[b]] ([S_v, S_v, H] each, ggml's order) advanced in place; on be's
  * stream, not waited for. 0 on success */
 int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const float *v, const float *g, const float *beta, void *pool, bool f16,
-                    const int32_t *slots, float *dst, int64_t S_v, int64_t H, int64_t T, int64_t B, int64_t Hk)
+                    const int32_t *slots, float *dst, int64_t S_v, int64_t H, int64_t T, int64_t B, int64_t Hk, bool tiled)
 {
 	ggml_backend_cuda_context *ctx = (ggml_backend_cuda_context *)be->context;
 	ggml_cuda_set_device(ctx->device);
@@ -86,8 +87,8 @@ int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const flo
 	const int warp_size = ggml_cuda_info().devices[ctx->device].warp_size, num_warps = 4;
 	dim3 grid((unsigned)H, (unsigned)B, (unsigned)((S_v + skein_gdn_cpw * num_warps - 1) / (skein_gdn_cpw * num_warps))), block((unsigned)(warp_size <= S_v ? warp_size : S_v), num_warps, 1);
 	const float scale = 1.0f / sqrtf((float)S_v);
-#define GDN_CASE(SV) case SV: if (f16) skein_gdn_slots_kernel<SV, half><<<grid, block, 0, st>>>(q, k, v, g, beta, (half *)pool, slots, dst, H, T, scale, Hk); \
-	                       else skein_gdn_slots_kernel<SV, float><<<grid, block, 0, st>>>(q, k, v, g, beta, (float *)pool, slots, dst, H, T, scale, Hk); break;
+#define GDN_CASE(SV) case SV: if (f16) skein_gdn_slots_kernel<SV, half><<<grid, block, 0, st>>>(q, k, v, g, beta, (half *)pool, slots, dst, H, T, scale, Hk, tiled); \
+	                       else skein_gdn_slots_kernel<SV, float><<<grid, block, 0, st>>>(q, k, v, g, beta, (float *)pool, slots, dst, H, T, scale, Hk, tiled); break;
 	switch (S_v) {
 	GDN_CASE(16) GDN_CASE(32) GDN_CASE(64) GDN_CASE(128)
 	default: return 2;

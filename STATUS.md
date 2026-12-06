@@ -282,6 +282,16 @@ Round 91 (2026-11-22), Skein's own quantised product for 1 to 16 rows (docs/desi
   figure, reported apart), and the second captures the CUDA graph (`second_run_s`). Before, `prompt_tok_s` was the second run, which still
   paid the capture. 3090, prefill of 512, warm, Skein against llama-bench -r 5: Llama 3.1 8B Q4_K_M 4,866 against 4,965 tok/s (cold 0.82 s);
   bonsai-2 27B 1,579 against 1,574 (cold 2.54 s).
+- Qwen3.5 checkpoints in Hugging Face's order (ternary round 3): their value heads are grouped (value head j reads key head j / (Hv / Hk)),
+  and ggml-cuda's tensor-core delta rule takes only the tiled order (key head j mod Hk, llama.cpp's GGUF order). `models\load()` now
+  reorders such a checkpoint's value heads once (`Qwen3_5::tiled()` through `safetensors\Weights::reordered()`: the v rows of in_proj_qkv
+  and conv1d, in_proj_z, in_proj_a/b, A_log, dt_bias, out_proj's columns; 4-bit compressed-tensors weights through their stored parts;
+  the copies kept in the cache directory) and sets linear_value_order 'tiled'. It is the same function (QuantizedTest 'ternary round 3':
+  dense and 4-bit tiny models, reference and ggml, the grouped order's logits). Off: SKEIN_GDN_GROUPED=1. Qwen3.8-27B AWQ on the 3090:
+  prefill of 512 1,195 -> 1,228 tok/s warm (the delta rule 28.0 -> 16.9 ms a prefill, the key-head repeats 2.2 ms gone; GPU 420 -> 410 ms);
+  greedy tokens against vLLM's as before (660 equal positions, contract kept). gdn_slots reads the key heads of a tiled graph untiled
+  (key head h mod Hk; `tests/ggml/gdn_slots_tiled.phpt`). Decode is level within the noise (B = 8: 277-278 tiled, 279-280 grouped).
+  The rest of the AWQ prefill: the per-product Q5_0 copy (`awq_to_q5_0`) is 108 ms of the 410, the MMQ products 232.
   Kernel times, 5120 -> 17408 (51.5 MB; the plain read 60 us): 1 row 63.9 us, 2 67.5, 4 68.0, 8 69.6, 16 83.9 (ggml: MMVQ of the Q4_1
   copy 65.7 us at 1 row, MMQ about 115 at 8; round 32). All the AWQ products of a decode step, us (GB/s on the format's bytes):
 
