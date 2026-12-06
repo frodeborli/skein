@@ -807,6 +807,7 @@ Round 98 (2026-11-29), the 27B past vLLM at one sequence, with and without MTP; 
   | vLLM 0.26.0 | AWQ 4-bit | 43.8 | 158.9 | 295.5 | 298.4 | does not start (23 cache blocks) |
   | Skein | Q4_K_M | 37.7 | | | | |
   | llama.cpp (batched-bench) | Q4_K_M | 37.4 | 120.4 | 205.2 | 321.3 | |
+  | (round 5 note) | | | | | | the llama.cpp row above (205.2 / 120.4 / 321.3) is not reproducible: the same invocation re-measured under NUMA pinning gives 100-107 tok/s at B=8 (27B, B=1 agrees); see runs/archs/round4.md |
   | ExLlamaV3 1.3.0, Frode's production flags, no MTP | EXL3 3.5 bpw | 46.6 | | | | |
   | ExLlamaV3, MTP 6 drafts | EXL3 3.5 bpw | 88.2 | 120.3 | 126.5 | 147.5 | does not fit (out of memory) |
   | Skein, MTP k = 3 | AWQ 4-bit | 90.1 (acceptance 0.63) | | | | |

@@ -44,6 +44,7 @@ class Gemma4 extends CausalLM
     public function stateSpec(int $maxLen): array
     {
         $spec = [];
+        $maxLen = intdiv($maxLen + 255, 256) * 256;   // (ggml-cuda's flash attention for a head dimension of 512 wants key lengths in multiples of 256: the caches are that long, the mask hides the rest)
         $hk = (int)$this->cfg('num_key_value_heads');
         for ($l = 0; $l < (int)$this->cfg('num_hidden_layers'); $l++) {
             if ($this->kvSource($l) !== $l) continue;
