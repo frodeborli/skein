@@ -970,3 +970,7 @@ Float32): the product itself is not what separates a Float16 product here from P
   formats is folded with the float sum of the original activation, which ggml-cuda's Q8_1 holds: the dequantised values' sum is not it): the
   weights stay blocks, llama.cpp's product. Gemma 2 2B decode 91 -> 280 (B=1) and 589 -> 1132 (B=8) tok/s, pp512 6360 -> 11421 (llama.cpp 270,
   1186, 10123).
+
+## Archs round 5: head dimension 512 attention_kv
+
+ggml-cuda's flash attention takes a head dimension of 512 only over key lengths that are multiples of 256 (llama.cpp pads its cache). The slot form of attention_kv is now claimed for such heads when the cache has MAX a multiple of 256; Gemma4's stateSpec rounds the cache length up to 256 (the mask hides the padding). Other forms keep the decomposition. Gemma 4 E2B on the 3090: decode 153 -> 197 tok/s at B=1, 725 -> 1125 at B=8; prefill 512 5232 -> 4960.
