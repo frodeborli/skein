@@ -201,6 +201,9 @@ std::vector<OpDef> &defs()
 			{ "group_norm", SK_OP_NAMED, "group normalisation of x [N, C, ...] (torch.nn.functional.group_norm): the channels in groups, each sample's group (x - mean) * rsqrt(var + eps) with its own mean and (biased) variance, times weight [C], plus bias [C]; statistics in Float32 (Float64 for Float64), the result in the dtype of x",
 				{ P("x", "float"), P("weight", "float", true), P("bias", "float", true) }, { A("groups", SK_ATTR_INT, "the number of groups (divides C)"), AF("eps", "", 1e-5) }, { "y" },
 				"float: relative 1e-5 of the Float32 statistics (a sum of many values: its order is the kernel's)", "GroupNormalization", "(decomposition)" },
+			{ "ssm_scan", SK_OP_NAMED, "the Mamba2 state space recurrence over T tokens (ggml's ssm_scan): per head h (group g = h / (H / G)) S_t = exp(dt_t A) S_{t-1} + dt_t x_t (x) B_t, y_t = S_t C_t with dt_t = softplus(the operand dt): x [B, T, H, P], dt [B, T, H] (before the softplus), A [H] (negative), B and C [B, T, G, N], the state [B, H, P, N]; results: y [B, T, H, P] and the new state, Float32 (Float64 for Float64). The skip connection D x is the caller's",
+				{ P("x", "float"), P("dt", "float"), P("A", "float"), P("B", "float"), P("C", "float"), P("state", "float") }, {}, { "y", "state" },
+				"float: relative 1e-4 (the dual form's and the recurrence's sums differ in order)", "", "(decomposition)" },
 			{ "tensor", SK_OP_PSEUDO, "a captured tensor (sk_constant)", {}, {}, { "y" }, "", "", "" },
 		};
 	});

@@ -286,7 +286,15 @@ inline int dial(const std::string &addr, int timeout_ms, std::string &why)
 /* ---- tensors ---- */
 inline uint64_t numel(const DLTensor &t) { uint64_t n = 1; for (int i = 0; i < t.ndim; i++) n *= (uint64_t)t.shape[i]; return n; }
 inline uint64_t elem_bytes(const DLDataType &d) { return ((uint64_t)d.bits * d.lanes + 7) / 8; }
-inline uint64_t nbytes(const DLTensor &t) { return numel(t) * elem_bytes(t.dtype); }
+/* the bytes of n elements of d: the block-quantised formats (DLPack code SK_DLPACK_QUANT + k, bits per weight) are whole blocks, not bits / 8 each (Q5_0: 22 bytes a 32 weights;
+ * a table of them counted at one byte a weight was 1.5 times its size: "a captured tensor past the end of the file", archs round 6) */
+inline uint64_t dtype_bytes(const DLDataType &d, uint64_t n)
+{
+	sk_dtype t;
+	if (d.code >= SK_DLPACK_QUANT && sk_dtype_from_dlpack(d, &t) == SK_OK) return sk_dtype_bytes(t, (int64_t)n);
+	return n * elem_bytes(d);
+}
+inline uint64_t nbytes(const DLTensor &t) { return dtype_bytes(t.dtype, numel(t)); }
 inline bool contiguous(const DLTensor &t)
 {
 	if (!t.strides) return true;
@@ -299,7 +307,7 @@ inline void strided_copy(const DLTensor &t, char *dense, bool to_dense)
 {
 	uint64_t es = elem_bytes(t.dtype), n = numel(t);
 	char *base = (char *)t.data + t.byte_offset;
-	if (contiguous(t)) { if (to_dense) memcpy(dense, base, n * es); else memcpy(base, dense, n * es); return; }
+	if (contiguous(t)) { const uint64_t nb = dtype_bytes(t.dtype, n); if (to_dense) memcpy(dense, base, nb); else memcpy(base, dense, nb); return; }
 	std::vector<int64_t> idx((size_t)t.ndim, 0);
 	for (uint64_t k = 0; k < n; k++) {
 		int64_t off = 0;
@@ -312,7 +320,7 @@ inline void strided_copy(const DLTensor &t, char *dense, bool to_dense)
 struct Meta { DLDataType dtype{}; std::vector<int64_t> shape; };
 inline void put_meta(Out &o, const DLTensor &t) { o.u8(t.dtype.code); o.u8(t.dtype.bits); o.u32(t.dtype.lanes); o.u32((uint32_t)t.ndim); for (int i = 0; i < t.ndim; i++) o.i64(t.shape[i]); }
 inline Meta get_meta(In &in) { Meta m; m.dtype.code = in.u8(); m.dtype.bits = in.u8(); m.dtype.lanes = (uint16_t)in.u32(); uint32_t n = in.u32(); if (n > 64) throw std::runtime_error("a tensor of more than 64 dimensions"); for (uint32_t i = 0; i < n; i++) m.shape.push_back(in.i64()); return m; }
-inline uint64_t meta_bytes(const Meta &m) { uint64_t n = 1; for (int64_t d : m.shape) n *= (uint64_t)d; return n * elem_bytes(m.dtype); }
+inline uint64_t meta_bytes(const Meta &m) { uint64_t n = 1; for (int64_t d : m.shape) n *= (uint64_t)d; return dtype_bytes(m.dtype, n); }
 
 /* a host tensor of its own (dense): the shape, the bytes; its deleter frees it */
 struct HostTensor { DLManagedTensorVersioned m{}; std::vector<int64_t> shape; std::vector<char> data; };

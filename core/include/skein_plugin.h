@@ -98,6 +98,7 @@ typedef enum sk_program_op {
 	SKOP_CONV2D,                          /* x [N, C, H, W] convolved with w [O, C / groups, KH, KW] (+ bias [O]): attributes stride_h, stride_w, pad_h, pad_w,
 	                                       * dilation_h, dilation_w, groups; its products at the step's matmul precision (sk_step_precision) */
 	SKOP_GROUP_NORM,                      /* x [N, C, ...] normalised per sample over each of `groups` groups of channels (+ weight [C], bias [C]); attribute eps */
+	SKOP_SSM_SCAN,                        /* the Mamba2 state space recurrence over T tokens: x [B, T, H, P], dt [B, T, H] (before softplus), A [H], B and C [B, T, G, N], the state [B, H, P, N] -> y [B, T, H, P], the new state */
 	SKOP_COUNT
 } sk_program_op;
 #define SKOP_FIRST_NAMED SKOP_RMS_NORM

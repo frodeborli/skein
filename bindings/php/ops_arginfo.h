@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 103d6bcf0acf1955212af8babfc431427007a9b5 */
+ * Stub hash: 38ec92064a57a84d550588c90c760faf07ab21a1 */
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Reshape___construct, 0, 0, 2)
 	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
@@ -418,6 +418,15 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_GroupNorm___construct, 0, 0, 2)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, eps, IS_DOUBLE, 0, "1.0E-5")
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_SsmScan___construct, 0, 0, 6)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, dt, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, a, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, b, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, c, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, state, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+ZEND_END_ARG_INFO()
+
 ZEND_METHOD(Skein_Reshape, __construct);
 ZEND_METHOD(Skein_Permute, __construct);
 ZEND_METHOD(Skein_BroadcastTo, __construct);
@@ -501,6 +510,7 @@ ZEND_METHOD(Skein_Clamp, __construct);
 ZEND_METHOD(Skein_Topk, __construct);
 ZEND_METHOD(Skein_Conv2d, __construct);
 ZEND_METHOD(Skein_GroupNorm, __construct);
+ZEND_METHOD(Skein_SsmScan, __construct);
 
 static const zend_function_entry class_Skein_Reshape_methods[] = {
 	ZEND_ME(Skein_Reshape, __construct, arginfo_class_Skein_Reshape___construct, ZEND_ACC_PUBLIC)
@@ -914,5 +924,10 @@ static const zend_function_entry class_Skein_Conv2d_methods[] = {
 
 static const zend_function_entry class_Skein_GroupNorm_methods[] = {
 	ZEND_ME(Skein_GroupNorm, __construct, arginfo_class_Skein_GroupNorm___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_SsmScan_methods[] = {
+	ZEND_ME(Skein_SsmScan, __construct, arginfo_class_Skein_SsmScan___construct, ZEND_ACC_PUBLIC)
 	ZEND_FE_END
 };

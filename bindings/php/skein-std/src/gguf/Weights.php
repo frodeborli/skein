@@ -127,8 +127,8 @@ final class Weights extends \Skein\safetensors\Weights
 
     /** the embedding encoders (Skein\models\Encoder) read their tensors under the GGUF names */
     private const ENCODERS = ['bert', 'nomic-bert'];
-    private const ARCHS = ['llama', 'qwen2', 'qwen3', 'gemma2', 'gemma3', 'gemma4', 'lfm3', 'nemotron_h', 'phi3', 'qwen3moe', 'qwen35', 'qwen35moe', 'bert', 'nomic-bert', 'qwen25vl', 'qwen3vl', 'qwen3vlmoe', 'granitemoe', 'clip'];
-    private const ALIAS = ['qwen25vl' => 'qwen2', 'qwen3vl' => 'qwen3', 'qwen3vlmoe' => 'qwen3moe'];
+    private const ARCHS = ['llama', 'qwen2', 'qwen3', 'gemma2', 'gemma3', 'gemma4', 'lfm3', 'nemotron_h', 'nemotron_h_moe', 'phi3', 'qwen3moe', 'qwen35', 'qwen35moe', 'bert', 'nomic-bert', 'qwen25vl', 'qwen3vl', 'qwen3vlmoe', 'granitemoe', 'clip'];
+    private const ALIAS = ['nemotron_h_moe' => 'nemotron_h', 'qwen25vl' => 'qwen2', 'qwen3vl' => 'qwen3', 'qwen3vlmoe' => 'qwen3moe'];
     /** per architecture, where its names differ (Gemma: a norm before and after the attention and the MLP) */
     private const GEMMA_LAYER = ['ffn_norm' => 'pre_feedforward_layernorm', 'post_attention_norm' => 'post_attention_layernorm', 'post_ffw_norm' => 'post_feedforward_layernorm'];
     private const LAYER_ARCH = ['gemma3' => self::GEMMA_LAYER, 'gemma2' => self::GEMMA_LAYER,
@@ -136,7 +136,8 @@ final class Weights extends \Skein\safetensors\Weights
         /* LFM3: Gemma-style sandwich norms, a gated attention output (one gate per head), and the short-convolution blocks of the layers without keys and values */
         'lfm3' => self::GEMMA_LAYER + ['attn_gate' => 'self_attn.gate', 'shortconv.conv.weight' => 'shortconv.conv.weight', 'shortconv.in_proj.weight' => 'shortconv.in_proj.weight', 'shortconv.out_proj.weight' => 'shortconv.out_proj.weight'],
         /* Nemotron-H (Mamba2 / attention / MLP blocks, one norm each): the Mamba2 mixer's tensors */
-        'nemotron_h' => ['ssm_in' => 'mixer.in_proj', 'ssm_conv1d' => 'mixer.conv1d', 'ssm_dt.bias' => 'mixer.dt_bias', 'ssm_a' => 'mixer.A', 'ssm_d' => 'mixer.D', 'ssm_norm' => 'mixer.norm', 'ssm_out' => 'mixer.out_proj'],
+        'nemotron_h' => ['ssm_in' => 'mixer.in_proj', 'ssm_conv1d' => 'mixer.conv1d', 'ssm_dt.bias' => 'mixer.dt_bias', 'ssm_a' => 'mixer.A', 'ssm_d' => 'mixer.D', 'ssm_norm' => 'mixer.norm', 'ssm_out' => 'mixer.out_proj',
+            'exp_probs_b' => 'mlp.exp_probs', 'ffn_up_shexp' => 'mlp.shared_experts.up_proj', 'ffn_down_shexp' => 'mlp.shared_experts.down_proj'],
         'phi3' => ['attn_qkv' => 'self_attn.qkv_proj', 'ffn_up' => 'mlp.gate_up_proj'],
         'qwen3moe' => self::MOE,
         /* Qwen3.5/3.6 (llama.cpp's converter: A as -exp(A_log) in ssm_a, the norms but the gated one as 1 + w, the value heads in tiled order: Qwen3_5's config) */
@@ -238,6 +239,7 @@ final class Weights extends \Skein\safetensors\Weights
             'layer_ff' => array_map('intval', is_array($m["$a.feed_forward_length"]) ? $m["$a.feed_forward_length"] : array_fill(0, $this->blocks(), $m["$a.feed_forward_length"])),
             'ssm_conv_kernel' => (int)$m["$a.ssm.conv_kernel"], 'ssm_inner' => (int)$m["$a.ssm.inner_size"], 'ssm_state' => (int)$m["$a.ssm.state_size"],
             'ssm_heads' => (int)$m["$a.ssm.time_step_rank"], 'ssm_groups' => (int)$m["$a.ssm.group_count"], 'norm_offset' => false,
+            'expert_weights_norm' => (bool)($m["$a.expert_weights_norm"] ?? false), 'expert_weights_scale' => (float)($m["$a.expert_weights_scale"] ?? 1.0),
         ] : []) + (isset($m["$a.expert_count"]) ? [   /* experts: Qwen3-MoE, Qwen3.5-MoE and Mixtral (the llama architecture with expert_count) */
             'num_experts' => (int)$m["$a.expert_count"], 'num_experts_per_tok' => (int)$m["$a.expert_used_count"],
             'moe_intermediate_size' => (int)($m["$a.expert_feed_forward_length"] ?? 0), 'norm_topk_prob' => true,

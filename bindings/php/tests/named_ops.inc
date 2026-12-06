@@ -5,7 +5,7 @@
 use Buffers\{Buffer, DType, Tensor};
 const ROPE_TOL = 1e-6 * (1 + 4096) * 1.19;   /* rope(): a kernel computing its own angles: 1e-6 (1 + position) attn_factor max|x| (op_schema("rope")), positions up to 4096 here */
 use Skein\{Graph, Input};
-use Skein\{Arange, Attention, AttentionKv, Cast, CausalConv1d, Contiguous, Exp, GatedDeltaRule, Gelu, LayerNorm, Less, MatMulNbits, Neg, Reshape, RmsNorm, Rope, RopeTables, Sigmoid, Silu, Softmax, Softplus};
+use Skein\{Arange, Attention, AttentionKv, Cast, CausalConv1d, Contiguous, Exp, GatedDeltaRule, Gelu, SsmScan, LayerNorm, Less, MatMulNbits, Neg, Reshape, RmsNorm, Rope, RopeTables, Sigmoid, Silu, Softmax, Softplus};
 
 function nop_rand(array $shape, float $scale = 1.0, ?DType $dt = null): Tensor
 {
@@ -72,6 +72,9 @@ function nop_cases(): array
             $c["causal_conv1d $n T=$T"] = [['x' => nop_rand([1, $T, 24], 2, $dt), 's' => nop_rand([1, 24, 3], 2, $dt), 'w' => nop_rand([24, 4], 1, $dt)],
                 fn($i) => array_values((new CausalConv1d($i['x'], $i['s'], $i['w'], true))->results), $t];
     }
+    foreach ([[1, 1], [1, 5], [2, 1], [2, 3]] as [$B, $T])   /* the Mamba2 recurrence: 4 heads of 16 over 2 groups of 128 states */
+        $c["ssm_scan Float32 B=$B T=$T"] = [['x' => nop_rand([$B, $T, 4, 16], 1), 'dt' => nop_rand([$B, $T, 4], 1), 'a' => nop_rand([4], 0.7), 'b' => nop_rand([$B, $T, 2, 128], 1), 'c' => nop_rand([$B, $T, 2, 128], 1), 's' => nop_rand([$B, 4, 16, 128], 0.5)],
+            fn($i) => array_values((new SsmScan($i['x'], $i['dt'], new Neg(new Exp($i['a'])), $i['b'], $i['c'], $i['s']))->results), 1e-4];
     $nb = ''; for ($i = 0; $i < 16 * 64 / 2; $i++) $nb .= chr(mt_rand(0, 255));
     $zb = ''; for ($i = 0; $i < 16 * 2 / 2; $i++) $zb .= chr(mt_rand(0, 255));
     $W = Buffer::fromString($nb, false)->view(DType::UInt4, [16, 64]);

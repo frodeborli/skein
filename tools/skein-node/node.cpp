@@ -325,7 +325,7 @@ bool get_param(Client &c, In &in, Plan &P, std::string &why)
 		std::shared_ptr<Mapped> f = find_file(path, size, sample, full, why);
 		if (!f) return false;
 		uint64_t span = meta_bytes(md);
-		if (off > f->size || span > f->size - off) { why = "a captured tensor past the end of " + path; return false; }
+		if (off > f->size || span > f->size - off) { why = "a captured tensor past the end of " + path + " (offset " + std::to_string(off) + ", " + std::to_string(span) + " bytes, file " + std::to_string(f->size) + ")"; return false; }
 		std::shared_ptr<DLManagedTensorVersioned> t(file_view(f, off, md, strides), [](DLManagedTensorVersioned *m) { m->deleter(m); });
 		P.params.push_back(t);
 		P.paths.push_back(f->path); P.offsets.push_back(off);

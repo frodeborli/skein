@@ -65,6 +65,7 @@ const NOp &nop(int op)
 		{ "conv2d", 2, 3, 1, { { "stride_h", SK_ATTR_INT, 1, false }, { "stride_w", SK_ATTR_INT, 1, false }, { "pad_h", SK_ATTR_INT, 0, false }, { "pad_w", SK_ATTR_INT, 0, false },
 			{ "dilation_h", SK_ATTR_INT, 1, false }, { "dilation_w", SK_ATTR_INT, 1, false }, { "groups", SK_ATTR_INT, 1, false } } },
 		{ "group_norm", 1, 3, 1, { { "groups", SK_ATTR_INT, 0, true }, { "eps", SK_ATTR_FLOAT, 1e-5, false } } },
+		{ "ssm_scan", 6, 6, 2, {} },
 	};
 	return t[op - SKOP_FIRST_NAMED];
 }
@@ -245,6 +246,16 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		outs.push_back(x->t);
 		outs.push_back(in[3]->t);
 		outs.push_back(in[4]->t);
+		return true;
+	}
+	case SKOP_SSM_SCAN: {
+		if (!rank(d, in[0], 4, "x") || !rank(d, in[1], 3, "dt") || !rank(d, in[2], 1, "A") || !rank(d, in[3], 4, "B") || !rank(d, in[4], 4, "C") || !rank(d, in[5], 4, "the state")) return false;
+		int64_t h = dim(in[0], 2), g = dim(in[3], 2);
+		if (h > 0 && g > 0 && h % g) { fail(SK_E_VALUE, "ssm_scan(): %" PRId64 " heads are not a multiple of %" PRId64 " groups", h, g); return false; }
+		int f = in[0]->t.dtype == SK_FLOAT64 ? SK_FLOAT64 : SK_FLOAT32;
+		outs.push_back(like(x->t, f, { dim(in[0], 0), dim(in[0], 1), h, dim(in[0], 3) }));
+		Type s = in[5]->t; s.dtype = f;
+		outs.push_back(s);
 		return true;
 	}
 	case SKOP_GATED_DELTA_RULE: {
@@ -999,6 +1010,35 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 			y = b.add(y, yd >= 0 && dtype(bias) != yd ? b.cast(bias, yd) : bias);
 		}
 		return { y };
+	}
+	case SKOP_SSM_SCAN: {   /* Mamba2's state space duality over the T tokens of a run (quadratic in T): decays exp(cs_i - cs_j) of the running sums of dt A, y = (L o C B^T)(dt x) + the state read by C, decayed */
+		Ref x = o[0], dt = o[1], aa = o[2], bm = o[3], cm = o[4], st = o[5];
+		Items xd = b.dims(x);
+		const int f = compute_of(dtype(x));
+		int64_t t = b.known(xd[1], "the number of tokens of ssm_scan()"), h = b.known(xd[2], "the heads"), g = b.known(b.dims(bm)[2], "the groups");
+		Item bb = xd[0];
+		x = b.cast(x, f); dt = b.cast(dt, f); aa = b.cast(aa, f); bm = b.cast(bm, f); cm = b.cast(cm, f); st = b.cast(st, f);
+		Ref xh = b.permute(x, { 0, 2, 1, 3 });                                                      /* [B, H, T, P] */
+		Ref dtp = b.un("softplus", Ref(dt));
+		Ref a = b.permute(b.mul(dtp, b.reshape(aa, { 1, 1, h })), { 0, 2, 1 });                     /* [B, H, T]: dt A */
+		Ref dtt = b.permute(dtp, { 0, 2, 1 });
+		Ref bh = b.permute(h == g ? bm : b.repeat_interleave(bm, h / g, 2), { 0, 2, 1, 3 });        /* [B, H, T, N] */
+		Ref ch = b.permute(h == g ? cm : b.repeat_interleave(cm, h / g, 2), { 0, 2, 1, 3 });
+		Ref upper = b.reshape(b.cast(b.less(b.iota(2, 0, t), b.add(b.iota(2, 1, t), 1)), f), { 1, 1, t, t });
+		Ref gc = b.reshape(b.matmul(b.reshape(a, { bb, h, 1, t }), upper), { bb, h, t });          /* the running sums */
+		Ref lower = b.less(b.iota(2, 1, t), b.add(b.iota(2, 0, t), 1));
+		Ref diff = b.sub(b.reshape(gc, { bb, h, t, 1 }), b.reshape(gc, { bb, h, 1, t }));
+		Ref decay = b.ex(b.where(lower, diff, -INFINITY));
+		Ref cb = b.matmul(ch, b.permute(bh, { 0, 1, 3, 2 }));                                       /* [B, H, T, T]: C_i . B_j */
+		Ref xdt = b.mul(xh, b.reshape(dtt, { bb, h, t, 1 }));
+		Ref y = b.add(b.matmul(b.mul(decay, cb), xdt), b.mul(b.matmul(ch, b.permute(st, { 0, 1, 3, 2 })), b.reshape(b.ex(gc), { bb, h, t, 1 })));
+		std::vector<Range> lr = b.all(2);
+		lr.push_back(b.rng(-1, bld::Bound()));
+		Ref lastg = b.slice(gc, lr);                                                                 /* [B, H, 1] */
+		Ref wj = b.mul(b.ex(b.sub(lastg, gc)), dtt);
+		Ref s = b.add(b.mul(st, b.reshape(b.ex(lastg), { bb, h, 1, 1 })),
+			b.matmul(b.permute(b.mul(xh, b.reshape(wj, { bb, h, t, 1 })), { 0, 1, 3, 2 }), bh));
+		return { b.permute(y, { 0, 2, 1, 3 }), s };
 	}
 	case SKOP_GROUP_NORM: {   /* each sample's group of channels with its own mean and variance (no running statistics), in Float32 */
 		Items xd = b.dims(o[0]);

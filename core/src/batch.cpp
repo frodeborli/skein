@@ -197,7 +197,7 @@ struct Walk {
 			axis[x] = a + (R - x->in[0]->t.ndim);
 			return true;
 		}
-		case SKOP_ROPE: case SKOP_ATTENTION: case SKOP_CAUSAL_CONV1D: case SKOP_GATED_DELTA_RULE:
+		case SKOP_ROPE: case SKOP_ATTENTION: case SKOP_CAUSAL_CONV1D: case SKOP_GATED_DELTA_RULE: case SKOP_SSM_SCAN:
 			/* per sequence: the batch is the leading axis of every batched operand (and of the results) */
 			for (uint32_t j = 0; j < x->n; j++) if (oa[j] > 0) return refuse(x, "the batch is not the leading axis of its operands");
 			if (oa[0] != 0) return refuse(x, "its first operand is not batched");

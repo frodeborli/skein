@@ -107,6 +107,8 @@ final class Tokenizer
             ['type' => 'ByteLevel', 'add_prefix_space' => false, 'use_regex' => false]]],
         'qwen35' => ['type' => 'Sequence', 'pretokenizers' => [['type' => 'Split', 'pattern' => ['Regex' => "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"], 'behavior' => 'Isolated', 'invert' => false],
             ['type' => 'ByteLevel', 'add_prefix_space' => false, 'use_regex' => false]]],
+        'tekken' => ['type' => 'Sequence', 'pretokenizers' => [['type' => 'Split', 'pattern' => ['Regex' => "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"], 'behavior' => 'Isolated', 'invert' => false],
+            ['type' => 'ByteLevel', 'add_prefix_space' => false, 'use_regex' => false]]],
         'llama-bpe' => ['type' => 'Sequence', 'pretokenizers' => [['type' => 'Split', 'pattern' => ['Regex' => "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"], 'behavior' => 'Isolated', 'invert' => false],
             ['type' => 'ByteLevel', 'add_prefix_space' => false, 'use_regex' => false]]],
     ];
@@ -149,8 +151,9 @@ final class Tokenizer
         }
         $pre = $meta['tokenizer.ggml.pre'] ?? 'default';
         $pre = ['dbrx' => 'llama-bpe', 'smaug-bpe' => 'llama-bpe', 'refact' => 'smollm', 'starcoder' => 'smollm', 'codeshell' => 'smollm'][$pre] ?? $pre;   // (llama.cpp's groups: dbrx is "same as llama3" (Phi-4); refact and starcoder cut digits singly, as smollm (Granite 3 MoE))
-        $ignoreMerges = $pre === 'lfm2';   // (llama.cpp: Llama 3's pre-tokenizer, a word that is a token whole is that token)
-        if ($ignoreMerges) $pre = 'llama-bpe';
+        if ($pre === 'pixtral') $pre = 'tekken';   // (Nemotron-H 30B: llama.cpp's tekken, which also takes a word that is a token whole as that token)
+        $ignoreMerges = $pre === 'lfm2' || $pre === 'tekken';   // (llama.cpp: Llama 3's pre-tokenizer, a word that is a token whole is that token)
+        if ($pre === 'lfm2') $pre = 'llama-bpe';
         $tokens = $meta['tokenizer.ggml.tokens'];
         $types = $meta['tokenizer.ggml.token_type'] ?? [];
         $added = [];
