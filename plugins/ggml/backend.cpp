@@ -1065,6 +1065,7 @@ struct Plan {
 	int conv_implicit = 0, conv_staged = 0;  /* (round 99) the own convolutions by kernel: the implicit one, the staged columns and a product (g_plan_info) */
 	int vis_conv_kind = 0;                  /* option conv2d_kernel=gemm | implicit: the staged columns and cuBLAS's product, or the implicit kernel, whatever the shape */
 	bool vis_conv = true, vis_norm = true, vis_up = true, vis_attn = true, vis_linear = true;
+	bool vis_ce = true;                      /* option cross_entropy_kernel=off: cross_entropy and its gradient through ggml's kernels and one-hot labels, not vision.cu's */
 	bool vis_attn_grad = true;               /* option attention_grad_kernel=off: attention_grad as its decomposition (scores, softmax, SOFT_MAX_BACK, four products), not vision.cu's fused backward */
 	bool f16_sums = false;                  /* option f16_sums=on: the Float16 products of many rows summed in Float16 (vision.cu), not Float32 */  /* options conv2d_kernel=off, group_norm_kernel=off, upsample_kernel=off, attention_kernel=off: ggml's operations instead of the plugin's own (vision.cu) */
 	bool conv_slots = true;                 /* option conv_slots=off: a slot pool's convolution states gathered, windowed and written back (no skein_conv_slots) */
@@ -4391,7 +4392,7 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		const sk_step &l = p->steps[s.operands[s.op == SKOP_CROSS_ENTROPY ? 0 : 1]];
 		bool known = l.ndim >= 2 && l.ndim <= 4;
 		for (int a = 0; known && a < l.ndim; a++) known = l.dims[a] >= 1;
-		if (l.dtype != SK_FLOAT32 || !known) NOC("%s: Float32 logits [..., V] of 2 to 4 axes of known sizes", s.op_name);
+		if ((l.dtype != SK_FLOAT32 && l.dtype != SK_BFLOAT16 && l.dtype != SK_FLOAT16) || !known) NOC("%s: Float32, BFloat16 or Float16 logits [..., V] of 2 to 4 axes of known sizes", s.op_name);
 		if (l.dims[l.ndim - 1] >= (1 << 24)) NOC("%s: a vocabulary over 2^24 (the labels are made with Float32 indices)", s.op_name);
 		if (attr_i(s, "reduction", 0) == 2) NOC("%s: ggml's kernel gives the mean, not every row's loss", s.op_name);
 		const int64_t ig = attr_i(s, "ignore_index", SK_NO_IGNORE_INDEX);
@@ -4889,6 +4890,30 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			t = ggml_mul(g, t, ggml_reshape_1d(g, keep, N));   /* (an ignored target as class 0, its labels zeroed below) */
 		}
 		t = guard(t, 0.0, (double)(V - 1), "cross_entropy(): a target is not a class (0 .. " + std::to_string(V - 1) + ")");   /* (the decomposition: a NaN loss there) */
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		/* (widen round 7) on ggml-cuda the plugin's kernels (vision.cu): from the targets as they are, the logits read in their dtype; the
+		 * one-hot labels below took five passes over the logits' size before ggml's two (option cross_entropy_kernel=off: those) */
+		if (cuda && pl->vis_ce && N <= INT32_MAX) {
+			ggml_tensor *tk = t;   /* (the target, -1 where it does not count) */
+			if (keep) { ggml_tensor *k1 = ggml_reshape_1d(g, keep, N); tk = ggml_add(g, ggml_mul(g, t, k1), ggml_scale_bias(g, k1, 1.0f, -1.0f)); }
+			ggml_tensor *raw = cont(O(fwd ? 0 : 1).t);
+			ggml_tensor *L = raw->type == GGML_TYPE_BF16 || raw->type == GGML_TYPE_F32 ? ggml_reshape_2d(g, raw, V, N) : l;
+			VisOp op;
+			op.kind = fwd ? VIS_CROSS_ENTROPY : VIS_CROSS_ENTROPY_GRAD; op.N = N; op.ce_V = V; op.ce_sum = red == 1;
+			pl->vis_ops.push_back(op);
+			pl->own_ops = true;
+			if (fwd) {
+				ggml_tensor *args[2] = { L, tk };
+				ggml_tensor *r = ggml_custom_4d(g, GGML_TYPE_F32, N + 1, 1, 1, 1, args, 2, own_op_cpu, 1, &pl->vis_ops.back());   /* [the rows' losses | the result] */
+				v[i] = { as_dt(ggml_view_1d(g, r, 1, (size_t)N * sizeof(float)), s.dtype), s.dtype };
+			} else {
+				ggml_tensor *args[3] = { ggml_reshape_1d(g, f32(cont(O(0).t)), 1), L, tk };
+				ggml_tensor *r = ggml_custom_4d(g, GGML_TYPE_F32, N * V + 1, 1, 1, 1, args, 3, own_op_cpu, 1, &pl->vis_ops.back());   /* [the gradient | its scale] */
+				v[i] = { as_dt(ggml_reshape(g, ggml_view_1d(g, r, N * V, 0), lc), s.dtype), s.dtype };
+			}
+			return true;
+		}
+#endif
 		ggml_tensor *iota = rep(ggml_arange(g, 0.0f, (float)V, 1.0f), l);
 		ggml_tensor *tt = rep(ggml_reshape_2d(g, t, 1, N), l);
 		ggml_tensor *lab = ggml_scale_bias(g, ggml_step(g, ggml_abs(g, ggml_sub(g, iota, tt))), -1.0f, 1.0f);
@@ -4910,14 +4935,14 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			}
 			r = ggml_reshape_1d(g, r, 1);
 			if (factor) r = ggml_mul(g, r, factor);
-			v[i] = { r, SK_FLOAT32 };
+			v[i] = { as_dt(r, s.dtype), s.dtype };
 		} else {
 			ggml_tensor *dy = ggml_reshape_1d(g, f32(cont(O(0).t)), 1);
 			if (factor) dy = ggml_mul(g, dy, factor);
 			ggml_tensor *r = runs(ggml_cross_entropy_loss_back(g, dy, l, lab)   /* (ggml.c: a the gradient, b the logits, c the labels; ggml.h names them otherwise) */);
 			if (!r) r = ggml_scale(g, ggml_mul(g, ggml_sub(g, ggml_soft_max(g, l), lab), rep(dy, l)), 1.0f / (float)N);   /* (softmax - one-hot) dy / N */
 			if (keep) r = ggml_mul(g, r, keep);   /* (an ignored row: softmax - 0, no gradient) */
-			v[i] = { ggml_reshape(g, r, lc), SK_FLOAT32 };
+			v[i] = { as_dt(ggml_reshape(g, r, lc), s.dtype), s.dtype };
 		}
 		return true;
 	}
@@ -7391,6 +7416,11 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		(name[0] == 'c' ? pl->vis_conv : name[0] == 'g' ? pl->vis_norm : name[0] == 'a' ? pl->vis_attn : name[0] == 'l' ? pl->vis_linear : pl->vis_up) = !(v == "off" || v == "false" || v == "0");
 		if (name[0] == 'c') pl->vis_conv_kind = v == "gemm" ? 1 : v == "implicit" ? 2 : 0;
 	}
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "cross_entropy_kernel=", 21)) {
+		std::string v = options[i] + 21;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		pl->vis_ce = !(v == "off" || v == "false" || v == "0");
+	}
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "attention_grad_kernel=", 22)) {
 		std::string v = options[i] + 22;
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
@@ -7710,8 +7740,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	snprintf(b, sizeof b, "},\"q2s_rows\":\"%lld:%lld\",\"q4k_mma_rows\":\"%lld:%lld\",\"awq_mmq_from\":%lld,\"quant_head\":%s,\"quant_head_sigmas\":%g,\"f16_sums\":%s,\"q4k_mma_sums\":\"%s\",", (long long)pl->q2s_from, (long long)pl->q2s_to, (long long)pl->mma_from, (long long)pl->mma_to,
 		(long long)pl->awq_mmq_from, pl->quant_head ? "true" : "false", (double)pl->quant_head_sigmas, pl->f16_sums ? "true" : "false", pl->q4k_ordered ? "ordered" : "atomic");
 	k += b;
-	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"vision\":\"%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
-		pl->conv_implicit, pl->conv_staged, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->attn_decode ? "true" : "false");
+	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"vision\":\"%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
+		pl->conv_implicit, pl->conv_staged, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->attn_decode ? "true" : "false");
 	k += b;
 	snprintf(b, sizeof b, "\"slots\":\"%d%d\",\"add_norm\":%s,\"run_graph\":%s,\"map_lookups\":%s,", pl->conv_slots, pl->gdn_slots, pl->add_norm ? "true" : "false", pl->run_graph ? "true" : "false", pl->map_lookups ? "true" : "false");
 	k += b;

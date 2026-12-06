@@ -8,7 +8,7 @@
 struct ggml_backend;
 struct ggml_tensor;
 
-enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6, VIS_GEGLU = 7, VIS_ATTENTION_GRAD = 8 };
+enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6, VIS_GEGLU = 7, VIS_ATTENTION_GRAD = 8, VIS_CROSS_ENTROPY = 9, VIS_CROSS_ENTROPY_GRAD = 10 };
 enum { VIS_W_F16 = 0, VIS_W_BF16 = 1 };
 
 struct VisOp {
@@ -43,6 +43,10 @@ struct VisOp {
 	/* attention_grad (the fused backward, widen round 7): srcs q [B, H, T, D], k and v [B, Hk, S, D], dy [B, H, T, D] (Float32, contiguous), causal or
 	 * no mask; the result one buffer [dq | dk | dv | lse and Dr [B, H, T] | [B, Hk, 64] (the largest |dy|, in pieces)] (Float32): the fields of attention, Sk the keys S */
 	bool causal = false;
+	/* cross_entropy and its gradient (widen round 7): N rows of ce_V logits (Float32 or BFloat16), the targets as Float32 (below 0: a row that does
+	 * not count); the mean over the rows that count, or the sum (ce_sum). The layouts of the results: vision.cu, cross_entropy() */
+	int64_t ce_V = 0;
+	bool ce_sum = false;
 };
 
 /* whether the implicit convolution kernel takes this geometry */

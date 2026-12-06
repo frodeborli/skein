@@ -926,6 +926,101 @@ int attention_grad(ggml_backend_cuda_context *ctx, const VisOp &o, const float *
 	return 0;
 }
 
+/* ---- cross entropy over a vocabulary (widen round 7): the loss and its gradient of logits [N rows][V] from the targets as they are ----
+ * ggml's kernels take the labels one-hot ([V, N] Float32), which the graph built in five passes over the logits' size (a repeat of the
+ * class indices, a subtraction, abs, step, scale) before ggml's own two: SmolLM2's 4096 x 49152 logits spent about 40 ms of a 0.33 s step there.
+ * Here a block a row: its maximum and sum of exp(x - max) online (one read), then the loss lse - x[target], or for the gradient a second read
+ * writing (exp(x - lse) - [v = target]) times dy / (the rows that count) (the mean) or dy (the sum). A target below 0 is a row that does not
+ * count (ignore_index: no loss, no gradient, not in the mean's count). The rows' losses are summed by one block in a fixed order (the same
+ * bits every run). Float32 throughout; logits in Float32 or BFloat16 (read as they are, no widened copy). */
+template <typename T> __device__ __forceinline__ float vce_ld(const T *p, int64_t i);
+template <> __device__ __forceinline__ float vce_ld<float>(const float *p, int64_t i) { return p[i]; }
+template <> __device__ __forceinline__ float vce_ld<uint16_t>(const uint16_t *p, int64_t i) { return __uint_as_float((uint32_t)p[i] << 16); }
+
+/* the row's log-sum-exp, every thread of the block (256 threads) */
+template <typename T> __device__ float vce_lse(const T *x, int64_t V)
+{
+	float m = -INFINITY, s = 0.0f;
+	for (int64_t v = threadIdx.x; v < V; v += blockDim.x) {
+		const float y = vce_ld(x, v);
+		if (y > m) { s = s * expf(m - y) + 1.0f; m = y; } else s += expf(y - m);   /* (m = -inf at first: 0 * 0 + 1) */
+	}
+	__shared__ float sm[32], ss[32];
+	for (int o = 16; o; o /= 2) {
+		const float m2 = __shfl_xor_sync(0xffffffffu, m, o), s2 = __shfl_xor_sync(0xffffffffu, s, o), n = fmaxf(m, m2);
+		s = (n == -INFINITY ? 0.0f : s * expf(m - n) + s2 * expf(m2 - n)); m = n;
+	}
+	if (threadIdx.x % 32 == 0) { sm[threadIdx.x / 32] = m; ss[threadIdx.x / 32] = s; }
+	__syncthreads();
+	if (threadIdx.x < 32) {
+		const int w = blockDim.x / 32;
+		m = threadIdx.x < w ? sm[threadIdx.x] : -INFINITY; s = threadIdx.x < w ? ss[threadIdx.x] : 0.0f;
+		for (int o = 16; o; o /= 2) {
+			const float m2 = __shfl_xor_sync(0xffffffffu, m, o), s2 = __shfl_xor_sync(0xffffffffu, s, o), n = fmaxf(m, m2);
+			s = (n == -INFINITY ? 0.0f : s * expf(m - n) + s2 * expf(m2 - n)); m = n;
+		}
+		if (threadIdx.x == 0) sm[0] = m + logf(s);
+	}
+	__syncthreads();
+	const float r = sm[0];
+	__syncthreads();   /* (sm is read before a later call writes it) */
+	return r;
+}
+
+template <typename T> __global__ void vce_rows(const T *l, const float *tk, float *loss, int64_t V)
+{
+	const T *x = l + (int64_t)blockIdx.x * V;
+	const float lse = vce_lse(x, V), t = tk[blockIdx.x];
+	if (threadIdx.x == 0) loss[blockIdx.x] = t >= 0.0f ? lse - vce_ld(x, (int64_t)t) : 0.0f;
+}
+
+/* one block: the rows that count, and out = (the sum of the rows' losses, or dy) times 1 (the sum) or 1 / the count (the mean) */
+__global__ void vce_total(const float *loss, const float *tk, const float *dy, float *out, int64_t N, bool sum)
+{
+	float a = 0.0f, c = 0.0f;
+	for (int64_t r = threadIdx.x; r < N; r += blockDim.x) { if (loss) a += loss[r]; c += tk[r] >= 0.0f ? 1.0f : 0.0f; }
+	__shared__ float sa[32], sc[32];
+	for (int o = 16; o; o /= 2) { a += __shfl_xor_sync(0xffffffffu, a, o); c += __shfl_xor_sync(0xffffffffu, c, o); }
+	if (threadIdx.x % 32 == 0) { sa[threadIdx.x / 32] = a; sc[threadIdx.x / 32] = c; }
+	__syncthreads();
+	if (threadIdx.x == 0) {
+		for (int i = 1; i < (int)blockDim.x / 32; i++) { a += sa[i]; c += sc[i]; }
+		out[0] = (loss ? a : dy[0]) * (sum ? 1.0f : 1.0f / c);
+	}
+}
+
+template <typename T> __global__ void vce_grad(const T *l, const float *tk, const float *scale, float *g, int64_t V)
+{
+	const T *x = l + (int64_t)blockIdx.x * V;
+	float *y = g + (int64_t)blockIdx.x * V;
+	const float t = tk[blockIdx.x];
+	if (t < 0.0f) { for (int64_t v = threadIdx.x; v < V; v += blockDim.x) y[v] = 0.0f; return; }
+	const float lse = vce_lse(x, V), sc = scale[0];
+	const int64_t ti = (int64_t)t;
+	for (int64_t v = threadIdx.x; v < V; v += blockDim.x) y[v] = (expf(vce_ld(x, v) - lse) - (v == ti ? 1.0f : 0.0f)) * sc;
+}
+
+/* forward: srcs logits [N][V] (Float32 or BFloat16), tk [N] (Float32: the target, below 0 a row that does not count); out [N + 1]: the rows'
+ * losses, then the result. Gradient: srcs dy [1], logits, tk; out [N V + 1]: the gradient, then dy / the count (or dy) */
+int cross_entropy(ggml_backend_cuda_context *ctx, const VisOp &o, const ggml_tensor *t)
+{
+	cudaStream_t st = ctx->stream();
+	const bool grad = o.kind == VIS_CROSS_ENTROPY_GRAD, bf = t->src[grad ? 1 : 0]->type == GGML_TYPE_BF16;
+	const void *l = t->src[grad ? 1 : 0]->data;
+	const float *tk = (const float *)t->src[grad ? 2 : 1]->data;
+	float *out = (float *)t->data;
+	const int64_t N = o.N, V = o.ce_V;
+	if (N > INT32_MAX) return 1;
+	if (!grad) {
+		if (bf) vce_rows<<<(unsigned)N, 256, 0, st>>>((const uint16_t *)l, tk, out, V); else vce_rows<<<(unsigned)N, 256, 0, st>>>((const float *)l, tk, out, V);
+		vce_total<<<1, 1024, 0, st>>>(out, tk, nullptr, out + N, N, o.ce_sum);
+	} else {
+		vce_total<<<1, 1024, 0, st>>>(nullptr, tk, (const float *)t->src[0]->data, out + N * V, N, o.ce_sum);
+		if (bf) vce_grad<<<(unsigned)N, 256, 0, st>>>((const uint16_t *)l, tk, out + N * V, out, V); else vce_grad<<<(unsigned)N, 256, 0, st>>>((const float *)l, tk, out + N * V, out, V);
+	}
+	return 0;
+}
+
 }
 
 /* whether the implicit kernel takes a convolution of this geometry (its staged patch and weights fit the block's shared memory) */
@@ -969,6 +1064,9 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		break;
 	case VIS_ATTENTION_GRAD:
 		rc = attention_grad(ctx, *op, (const float *)t->src[0]->data, (const float *)t->src[1]->data, (const float *)t->src[2]->data, (const float *)t->src[3]->data, (float *)t->data);
+		break;
+	case VIS_CROSS_ENTROPY: case VIS_CROSS_ENTROPY_GRAD:
+		rc = cross_entropy(ctx, *op, t);
 		break;
 	case VIS_GEGLU:
 		rc = geglu(ctx, *op, (const float *)t->src[0]->data, t->src[1]->data, op->bias ? (const float *)t->src[2]->data : nullptr, (float *)t->data);
