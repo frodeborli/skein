@@ -181,6 +181,7 @@ text, one 40-token paragraph): nomic-embed-text 0.99999+ (all ten), mxbai-embed-
 
 Round 3: the Qwen3.8-35B-A3B Q4_K_M (qwen35moe, `runs/archs/qwen38-35b/`) pp512 was 803 tok/s against llama.cpp's 3435 before the experts' products were grouped by expert, now 2552; decode B=1 149 against 167,
 B=8 523 against 450; greedy contract kept (8 prompts). Gemma 2 (2b Q4_0, 9b Q4_0): the 2b's first differences at prompt 0 token 5 / prompt 2 token 0 are near-ties on the CPU arbiter (kept), at prompt 1 token 1 the CPU gap is
+Gemma 2 numerics (the gemma2-2b greedy test against llama.cpp CPU that flipped once on a busy card): not reproduced since the precision-class fix (4313105); it passes on an idle 3090 and with a 4096x4096 matmul loop running on the same card (round 6, one run under load).
 0.2546 against a tie of 0.25 (BROKEN by 0.005: "//" against "if" at the start of a PHP function); the 9b is kept without the arbiter. Arbiter use per model: runs/archs/round3.md.
 
 llama.cpp B=8 of the 27B: 107 here (llama-batched-bench -c 4096 npl 1,8, numactl node 0, median of 5) against 205.2 in STATUS.md round 98: unresolved, round 4 reproduces round 98's invocation.
