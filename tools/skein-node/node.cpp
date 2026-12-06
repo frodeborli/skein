@@ -84,6 +84,29 @@ bool budget_take(uint64_t n, std::string &why)
 	return true;
 }
 void budget_give(uint64_t n) { std::lock_guard<std::mutex> g(budget_mu); held -= std::min(held, n); }
+/* (archs round 6) the weights of a plan are held once however many plans read them (a model's prefill and decode plans, one buffer an id: sk_plan_memory): the budget takes a
+ * weight buffer's bytes with its first plan and gives them back with its last. Taking each plan's whole memory refused the second plan of a 25 GB model on a 43 GB node */
+std::map<uint64_t, std::pair<uint64_t, int>> wheld;   /* a weight buffer's id: its bytes, the plans reading it (under budget_mu) */
+bool budget_take_plan(uint64_t working, const std::vector<std::pair<uint64_t, uint64_t>> &w, std::string &why)
+{
+	std::lock_guard<std::mutex> g(budget_mu);
+	uint64_t n = working;
+	for (auto &x : w) if (!wheld.count(x.first)) n += x.second;
+	if (cfg.memory && held + n > cfg.memory) {
+		why = "skein-node " + cfg.name + ": its memory budget (" + gb(cfg.memory) + ") is full: " + gb(held) + " held, " + gb(n) + " more asked";
+		return false;
+	}
+	for (auto &x : w) { auto &e = wheld[x.first]; e.first = x.second; e.second++; }
+	held += n;
+	return true;
+}
+void budget_give_plan(uint64_t working, const std::vector<std::pair<uint64_t, uint64_t>> &w)
+{
+	std::lock_guard<std::mutex> g(budget_mu);
+	uint64_t n = working;
+	for (auto &x : w) { auto it = wheld.find(x.first); if (it != wheld.end() && --it->second.second <= 0) { n += it->second.first; wheld.erase(it); } }
+	held -= std::min(held, n);
+}
 
 /* ---- weight files: mapped once, found by path or in the model directories ---- */
 struct Mapped { std::string path; uint64_t size = 0; char *base = nullptr; };
@@ -241,7 +264,8 @@ int option_dev(const std::vector<std::string> &opts)
 
 /* ---- a client ---- */
 struct Plan {
-	void *plan = nullptr; int dev = 0; uint64_t mem = 0;
+	void *plan = nullptr; int dev = 0; uint64_t mem = 0;   /* mem: what the plan holds alone; wids: its weight buffers (id, bytes), held once for all plans */
+	std::vector<std::pair<uint64_t, uint64_t>> wids;
 	std::unique_ptr<Program> prog;
 	std::vector<std::shared_ptr<DLManagedTensorVersioned>> params;   /* (views of files, inline tables) */
 	std::vector<const DLManagedTensorVersioned *> param_ptrs;
@@ -363,7 +387,17 @@ void compile_task(const std::shared_ptr<Client> &cp, uint64_t id, std::shared_pt
 	if (be->plan_memory) be->plan_memory(be->state, plan, &mem);
 	if (be->plan_memory_shared) be->plan_memory_shared(be->state, plan, &shared);
 	std::string why;
-	if (!budget_take(mem, why)) { be->free_plan(be->state, plan); c.error(id, SK_E_OUT_OF_MEMORY, why); return; }
+	{
+		sk_plan_memory m;
+		memset(&m, 0, sizeof m);
+		m.struct_size = sizeof m;
+		if (be->struct_size >= offsetof(sk_backend, plan_memory_kinds) + sizeof be->plan_memory_kinds && be->plan_memory_kinds && be->plan_memory_kinds(be->state, plan, &m) == SK_OK) {
+			uint64_t wsum = 0;
+			for (size_t i = 0; i < m.nweights; i++) { P->wids.push_back({ m.weight_ids[i], m.weight_bytes[i] }); wsum += m.weight_bytes[i]; }
+			mem = mem > wsum ? mem - wsum : 0;
+		}
+	}
+	if (!budget_take_plan(mem, P->wids, why)) { be->free_plan(be->state, plan); c.error(id, SK_E_OUT_OF_MEMORY, why); return; }
 	P->plan = plan; P->mem = mem;
 	{ std::lock_guard<std::mutex> g(c.mu); c.plans[plan_id] = P; }
 	Out r;
@@ -433,7 +467,7 @@ void handle(const std::shared_ptr<Client> &cp, Frame &f)
 			uint64_t pid = in.u64();
 			std::shared_ptr<Plan> P;
 			{ std::lock_guard<std::mutex> g(c.mu); auto it = c.plans.find(pid); if (it != c.plans.end()) { P = it->second; c.plans.erase(it); } }
-			if (P) { c.busy++; workers[P->dev]->push([cp, P] { be->free_plan(be->state, P->plan); budget_give(P->mem); cp->busy--; }); }
+			if (P) { c.busy++; workers[P->dev]->push([cp, P] { be->free_plan(be->state, P->plan); budget_give_plan(P->mem, P->wids); cp->busy--; }); }
 			return;
 		}
 		case M_RUN: {
@@ -598,7 +632,7 @@ void drop_client(const std::shared_ptr<Client> &cp)
 	std::unordered_map<uint64_t, Tensor> tensors;
 	{ std::lock_guard<std::mutex> g(cp->mu); plans.swap(cp->plans); tensors.swap(cp->tensors); }
 	for (auto &e : tensors) { Tensor t = e.second; if (t.t) workers[t.dev >= 0 ? t.dev : 0]->push([t] { t.t->deleter(t.t); budget_give(t.bytes); }); }
-	for (auto &e : plans) { std::shared_ptr<Plan> P = e.second; workers[P->dev]->push([P] { be->free_plan(be->state, P->plan); budget_give(P->mem); }); }
+	for (auto &e : plans) { std::shared_ptr<Plan> P = e.second; workers[P->dev]->push([P] { be->free_plan(be->state, P->plan); budget_give_plan(P->mem, P->wids); }); }
 }
 
 void serve(int fd, std::string peer)
