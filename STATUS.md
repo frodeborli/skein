@@ -871,6 +871,14 @@ Round 99 (2026-11-30), deterministic plans, a free-memory note, and a load-indep
 - **Precision**: Float32 master weights with BFloat16 or Float16 compute. Float16 uses dynamic loss scaling. The dtype is chosen by measuring the device (`train\training_precision()`).
 - **Activation checkpointing**: per layer, or turned on automatically when a step would not fit otherwise. In round 67's gate, SmolLM2-135M at 1024 tokens used 4817 MB with it and 5835 MB without; at 4096 tokens, 7528 MB and 10905 MB. The losses were the same either way.
 - **LoRA, checkpoints and resume**: `examples/finetune_lora.php` fine-tunes Llama 3.2 1B on pjrt, stops, resumes and exports GGUF. `DocsTest` runs it.
+- **Speed** (widen round 5, [docs/benchmarks/training-3090.md](docs/benchmarks/training-3090.md)): against PyTorch on a 3090, SmolLM2-135M at
+  4096 tokens a step runs 5,677 tokens/s in BF16 (torch eager 24,227, torch.compile 32,634) and 7,244 in Float32 (torch 12,851). LoRA on
+  Llama 3.2 1B runs 2,018 tokens/s (torch 7,131), ResNet-50 51 images/s (torch 395 at Float32), ViT-B/16 65 images/s (torch 139). The round
+  took the BF16 step from 1.95 to 0.72 s: the optimizer's state stays on the device; a stacked weight's slice gradients are one concat;
+  attention_grad runs as ggml's softmax, SOFT_MAX_BACK and products; the plugin's own kernel computes the embedding gradient. It also
+  fixed ggml-cuda's flash attention reading past a mask that a batch's sequences share, which made checkpointed steps abort. What remains is
+  ranked there: BF16 rounding between operations, row reductions, the attention gradient's transposes, the vocabulary-sized passes, and the
+  strided copies of the convolutions' gradients.
 
 ## Memory and placement
 
@@ -915,9 +923,14 @@ Round 100 (2026-11-30/12-01), general-purpose performance and correctness on mod
 
 ## Not done yet
 
-- (round 104) f16_sums: one random draw exceeded the contract bound by 1.13× (ggml/linear_many.phpt, "[3, 100, 1] -> 5 f16_sums=on"; K = 1: a lead, the bound
-  sum |x w| leaves out the bias, the largest term at K = 1, if the bias is added in Float16); the kernel's Float16 summation error model needs checking. The vision tests'
-  draws now name their seed on failure (SKEIN_TEST_SEED reproduces one).
+- (widen round 5) Training speed: see the ranked list of [docs/benchmarks/training-3090.md](docs/benchmarks/training-3090.md). Also open: FP16
+  training with activation checkpointing gives other losses than without (the loss scaler's skips differ; BF16 and Float32 are identical);
+  Llama 3.2 1B LoRA without checkpointing is estimated at 9.67 GB of weights and does not fit; no BF16 autocast for Expressions; the
+  Trainer's placement() throws on a single device.
+
+- (round 104, closed in widen round 4) linear_many.phpt's draw `[3, 100, 1] -> 5` was the bias add's Float32 rounding at K = 1, outside a bound
+  that covered the product only; the bound now allows one rounding of the output (2^-23 |y|), and that draw sits at 0.60 of it (0.52 with
+  f16_sums). The vision tests' draws name their seed on failure (SKEIN_TEST_SEED reproduces one).
 - (round 101) Llama-3.1-8B Q4_K_M is outside the greedy contract against llama.cpp on long-prompt prompts 1 and 5 (gaps 0.51 and 0.37).
   Round 102 traced it: not a Skein bug. The rotary scaling agrees (ModelsTest round 102); layer 0's inputs and Q6_K product are bit-identical
   to llama.cpp's, and its batched Q4_K product is 0.5% from the float64 product where Skein's is 0.15%; with Float32 activations Skein puts

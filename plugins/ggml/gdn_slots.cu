@@ -345,6 +345,28 @@ extern "C" int skein_select(ggml_backend_t be, const float *c, const float *a, c
 	return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }
 
+/* (widen round 5) dst = m, then the rows of u added into rows idx[i] of dst (scatter_add along the outer axis: an embedding table's gradient), one
+ * thread an element with atomicAdd (sums in no fixed order: deterministic plans keep ggml's GET_ROWS_BACK, whose kernel takes 93 ms for 4096 rows
+ * of 576 into a 49152-row table, a thread per column over every index) */
+static __global__ void skein_scatter_add_rows_kernel(const float *u, const int32_t *idx, float *dst, const int64_t R, const int64_t M, const int64_t n)
+{
+	const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+	if (i >= n) return;
+	const int64_t j = idx[i / R];
+	if (j < 0 || j >= M) return;   /* (out of range: the plan's index checks report it) */
+	atomicAdd(&dst[j * R + i % R], u[i]);
+}
+
+extern "C" int skein_scatter_add_rows(ggml_backend_t be, const float *m, const float *u, const int32_t *idx, float *dst, int64_t R, int64_t M, int64_t N)
+{
+	ggml_backend_cuda_context *ctx = (ggml_backend_cuda_context *)be->context;
+	ggml_cuda_set_device(ctx->device);
+	if (dst != m && R * M > 0 && cudaMemcpyAsync(dst, m, (size_t)(R * M) * sizeof(float), cudaMemcpyDeviceToDevice, ctx->stream()) != cudaSuccess) return 1;
+	const int64_t n = R * N;
+	if (n > 0) skein_scatter_add_rows_kernel<<<(unsigned)((n + 255) / 256), 256, 0, ctx->stream()>>>(u, idx, dst, R, M, n);
+	return cudaGetLastError() == cudaSuccess ? 0 : 1;
+}
+
 extern "C" int skein_add_rms_norm(ggml_backend_t be, const float *a, const float *b, const float *w, float *sum, float *dst, int64_t ncols, int64_t rows, float eps)
 {
 	ggml_backend_cuda_context *ctx = (ggml_backend_cuda_context *)be->context;

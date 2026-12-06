@@ -175,3 +175,26 @@ t('Trainer: activation checkpointing (checkpointLayers): the same losses on and 
     $ex = implode("\n", $roomy->placement()['explain']);
     check(!$roomy->model->checkpointLayers && str_contains($ex, 'Activation checkpointing is off: the step fits the devices'), $ex);
 });
+
+t('Trainer on one GPU (widen round 5): the Parameters and the optimizer\'s state stay in its memory between steps (in host memory they went to the device and back with every step), with the losses of the reference backend', function () {
+    $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));
+    if (!$gpu) { echo "     (skipped: no GPU of the ggml plugin)\n"; return; }
+    $host = fn(array $ts) => array_keys(array_filter($ts, fn($v) => $v->buffer->device->hostAccessible));
+    $data = Skein\data\two_moons(n: 64, noise: 0.1, seed: 1);
+    $l = [];
+    foreach (['reference', 'gpu'] as $where) {
+        $rng = new Skein\train\Rng(seed: 7);
+        $m = new Skein\nn\Linear(16, 2, new Tanh(new Skein\nn\Linear(2, 16, 'points', rng: $rng, name: 'l1')), rng: $rng, name: 'l2');
+        $t = new Trainer($m, ...['loss' => fn($s, $b) => new CrossEntropy($s, $b['labels']), 'optimizer' => new AdamW(lr: 0.05), 'project' => P()]
+            + ($where === 'reference' ? ['backend' => 'reference'] : ['devices' => ["ggml:$gpu[0]"]]));
+        for ($k = 0; $k < 5; $k++) $l[$where][] = $t->step($data);
+        if ($where === 'gpu') {
+            check(!$host($t->values()), 'the Parameters in host memory: ' . json_encode($host($t->values())));
+            check(!$host((fn() => $this->state)->call($t)), 'the state in host memory: ' . json_encode($host((fn() => $this->state)->call($t))));
+        }
+    }
+    close($l['gpu'], $l['reference'], 1e-4, 'the losses on the GPU and on the reference backend');
+    $t = new Trainer(load(__DIR__ . '/data/llama-tiny'), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-2), precision: DType::Float32, devices: ["ggml:$gpu[0]"], project: P());
+    $t->step(next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 5]));
+    check(!$host($t->values()) && !$host((fn() => $this->state)->call($t)), 'a CausalLM: ' . json_encode([$host($t->values()), $host((fn() => $this->state)->call($t))]));
+});

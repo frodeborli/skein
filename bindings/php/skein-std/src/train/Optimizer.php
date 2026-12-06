@@ -180,7 +180,7 @@ abstract class Optimizer
         return (new Graph($this->updates($params, $grads)));
     }
 
-    /** zeros for the state of the parameters' values */
+    /** zeros for the state of the parameters' values, each in the memory of its value (a device's: the steps update it there, never moved) */
     public function state(array $values): array
     {
         $s = [];
@@ -191,7 +191,10 @@ abstract class Optimizer
     protected static function zeros(Tensor $like, ?array $shape = null): Tensor
     {
         $shape ??= $like->shape->toArray();
-        return (new Buffer(max(1, (int)array_product($shape)) * $like->dtype->byteSize()))->view($like->dtype, $shape);
+        $z = (new Buffer(max(1, (int)array_product($shape)) * $like->dtype->byteSize()))->view($like->dtype, $shape);
+        /* (widen round 5) where the value is: a state in host memory went to the device and back with every step (SmolLM2-135M at 256 tokens:
+         * 0.72 s a step, 0.49 s with its moments on the card) */
+        return $like->buffer->device->hostAccessible ? $z : $z->to($like->buffer->device);
     }
 
     /**

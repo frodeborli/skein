@@ -13,6 +13,7 @@
 #include "core.h"
 #include "graph.h"
 #include "build.h"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -379,10 +380,64 @@ std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &se
 		}
 	}
 	std::unordered_map<const sk_expr *, Ref> grads;
+	/* (widen round 5) the gradients of slices of one value (a model's layers reading their weights from one [layers, ...] stack) are kept as
+	 * pieces and put together when the value's gradient is read: one concat where they tile it along one axis (each a block of that axis, the
+	 * other axes whole, no two overlapping; zeros in the gaps), else their sum as before. The sum was a tensor of the stack's size per layer
+	 * (zeros, the slice placed, added): SmolLM2-135M's step moved 30 GB on the device for it */
+	std::unordered_set<const sk_expr *> placed;   /* update_slice(zeros, g, start) made by the slice rule */
+	std::unordered_map<const sk_expr *, std::vector<Ref>> pieces;
 	auto acc = [&](sk_expr *e, Ref g) {
+		if (placed.count(g.p)) { pieces[e].push_back(std::move(g)); return; }
 		auto it = grads.find(e);
 		if (it == grads.end()) grads[e] = std::move(g);
 		else it->second = b.add(it->second, g);
+	};
+	auto settle = [&](const sk_expr *e) {
+		auto pit = pieces.find(e);
+		if (pit == pieces.end()) return;
+		std::vector<Ref> ps = std::move(pit->second);
+		pieces.erase(pit);
+		for (const Ref &p : ps) placed.erase(p.p);   /* (an address freed later may come back as another value) */
+		Ref r;
+		if (ps.size() > 1) {
+			Items fd = b.dims(ps[0]);
+			const int nd = (int)fd.size();
+			int axis = -1;
+			bool ok = true;
+			struct Box { int64_t lo, hi; Ref v; };
+			std::vector<Box> bx;
+			for (const Ref &p : ps) {
+				Ref v = b.ref(p.p->in[1]);
+				Items vd = b.dims(v);
+				if ((int)vd.size() != nd || p.p->iv.size() < 2 * (size_t)nd) { ok = false; break; }
+				for (int a = 0; a < nd && ok; a++) {
+					if (p.p->iv[2 * a + 1] || !vd[a].is_int || !fd[a].is_int) { ok = false; break; }
+					if (p.p->iv[2 * a] == 0 && vd[a].v == fd[a].v) continue;
+					if (axis < 0) axis = a;
+					else if (axis != a) ok = false;
+				}
+				if (!ok) break;
+				bx.push_back({ 0, 0, v });
+			}
+			if (ok && axis >= 0) {
+				for (size_t k = 0; k < ps.size(); k++) { bx[k].lo = ps[k].p->iv[2 * axis]; bx[k].hi = bx[k].lo + b.dims(bx[k].v)[(size_t)axis].v; }
+				std::stable_sort(bx.begin(), bx.end(), [](const Box &x, const Box &y) { return x.lo < y.lo; });
+				for (size_t k = 1; k < bx.size(); k++) ok = ok && bx[k].lo >= bx[k - 1].hi;
+			}
+			if (ok && axis >= 0) {
+				std::vector<Ref> parts;
+				int64_t pos = 0;
+				auto gap = [&](int64_t n) { Items d = fd; d[(size_t)axis] = Item(n); parts.push_back(b.full(d, 0.0, dtype(bx[0].v))); };
+				for (Box &x : bx) { if (x.lo > pos) gap(x.lo - pos); parts.push_back(x.v); pos = x.hi; }
+				if (pos < fd[(size_t)axis].v) gap(fd[(size_t)axis].v - pos);
+				r = b.concat(parts, axis);
+				if (dtype(r) != dtype(ps[0])) r = b.cast(r, dtype(ps[0]));
+			}
+		}
+		if (!r.p) { r = ps[0]; for (size_t k = 1; k < ps.size(); k++) r = b.add(r, ps[k]); }
+		auto it = grads.find(e);
+		if (it == grads.end()) grads[e] = std::move(r);
+		else it->second = b.add(it->second, r);
 	};
 	for (auto &sd : seeds) acc(sd.first, sd.second);
 	std::unordered_map<const sk_expr *, std::vector<Ref>> parts;   /* a named operation of several results: the gradient of each */
@@ -397,6 +452,7 @@ std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &se
 	for (size_t i = order.size(); i-- > 0;) {
 		sk_expr *x = order[i];
 		if (stop.count(x) || x->n == 0) continue;
+		settle(x);
 		if (x->op == SKOP_RESULT && SKOP_IS_NAMED(x->in[0]->op)) {
 			auto it = grads.find(x);
 			if (it == grads.end()) continue;
@@ -477,6 +533,7 @@ std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &se
 			auto it = grads.find(x);
 			if (it == grads.end()) continue;
 			rule(b, x, it->second, share);
+			if (x->op == SKOP_SLICE && x->n && share.size() && share[0].p && share[0].p->op == SKOP_UPDATE_SLICE) placed.insert(share[0].p);
 		}
 		for (uint32_t k = 0; k < x->n && k < share.size(); k++) {
 			if (!share[k].p) continue;
@@ -487,7 +544,7 @@ std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &se
 		if (!asked.count(x)) grads.erase(x);
 	}
 	std::vector<Ref> r;
-	for (sk_expr *w : wrt) { auto it = grads.find(w); r.push_back(it != grads.end() ? it->second : Ref()); }
+	for (sk_expr *w : wrt) { settle(w); auto it = grads.find(w); r.push_back(it != grads.end() ? it->second : Ref()); }
 	return r;
 }
 

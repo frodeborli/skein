@@ -106,6 +106,19 @@ final class Trainer
             if ($lost = self::onlyThroughCallbacks($model, $this->parameters))
                 trigger_error('Trainer: the Parameters ' . implode(', ', $lost) . ' reach the model\'s output only through a callback: gradients stop there, so they would never learn (build that part as a stage of the chain, $this->f() instead of $this->f(...))', E_USER_WARNING);
         }
+        /* (widen round 5) a step on one device keeps the Parameters there: in host memory they went to the device and back with every step
+         * (the optimizer's state follows its value: Optimizer::state()). A CausalLM's values are made on the default device: moved when the
+         * step runs on another backend's (pjrt). */
+        $dev = match (true) {
+            $this->backend === 'ggml' && isset($this->options['device']) => new \Skein\ggml\Device($this->options['device']),
+            $this->backend === 'pjrt' && isset($this->options['device']) => new \Skein\pjrt\Device($this->options['device']),
+            default => null,
+        };
+        $away = fn(Tensor $v) => $v->buffer->device->hostAccessible || get_class($v->buffer->device) !== get_class($dev);   /* (in host memory, or another backend's) */
+        if ($dev && !$dev->hostAccessible) {
+            foreach ($this->parameters + $this->buffers as $p) if ($away($p->value)) $p->value = $p->value->to($dev);
+            if ($this->model instanceof CausalLM) foreach ($this->model->weights->values as $k => $v) if ($away($v)) $this->model->weights->values[$k] = $v->to($dev);
+        }
         $this->state = $this->optimizer->state($this->values());
     }
 
