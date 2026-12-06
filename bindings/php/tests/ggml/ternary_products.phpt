@@ -1,5 +1,5 @@
 --TEST--
-ggml: Q2_0, Q1_0 and IQ4_NL weights (GGUF types 42, 41, 20: the ternary bonsai-2 files are Q2_0) on every ggml device: a product with the dequantised weight equals the reference backend's within 1e-6 (one and five rows); with llama.cpp's Q8_1 activation (numerics 'llama.cpp': ggml's integer products) within 1e-5 of the reference's product of the same quantised activation; a lookup of rows in a Q2_0 table is the reference's dequantisation bit for bit
+ggml: Q2_0, Q1_0 and IQ4_NL weights (GGUF types 42, 41, 20: the ternary bonsai-2 files are Q2_0) on every ggml device: a product with the dequantised weight equals the reference backend's within 1e-6 (one, five and forty rows); with llama.cpp's Q8_1 activation (numerics 'llama.cpp': ggml's integer products) within 1e-5 of the reference's product of the same quantised activation (forty rows: 1e-3, ggml-cuda's MMQ quantising a Q2_0 product's activation itself, its d in Float32, as llama.cpp; it was held as Q8_0 and dequantised first, ternary round 2); a lookup of rows in a Q2_0 table is the reference's dequantisation bit for bit
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !(Skein\backends()['ggml'] ?? [])) die('skip needs the ggml plugin'); ?>
 --FILE--
@@ -21,7 +21,7 @@ foreach (['q2_0' => [64, 18], 'q1_0' => [128, 18], 'iq4_nl' => [32, 18]] as $f =
     }
     $w = new Quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [strlen($bytes)]), $f, [$N, $K]);
     $wt = new Permute(new Cast($w, DType::Float32), [1, 0]);
-    foreach ([1, 5] as $T) {
+    foreach ([1, 5, 40] as $T) {   // (40: ggml-cuda's MMQ; a Q2_0 product there takes the activation's source, ternary round 2)
         $x = nop_rand([$T, $K], 2);
         $in = new Input('x', DType::Float32, [$T, $K]);
         $g = new Graph(['y' => new MatMul($in, $wt)]);
@@ -31,13 +31,15 @@ foreach (['q2_0' => [64, 18], 'q1_0' => [128, 18], 'iq4_nl' => [32, 18]] as $f =
         $m = max(array_map('abs', $want));
         $bad = [];
         foreach ($devs as $dev) {
-            foreach (['exact' => [$g, $want, 1e-6], 'llama.cpp' => [$q, $wantq, 1e-5]] as $num => [$gr, $ref, $tol]) {
+            /* (40 rows, ggml-cuda: MMQ quantises the Q2_0 product's activation itself, as llama.cpp, and keeps d in Float32 where the Q8_1 cast
+             * of the reference holds it as Float16: 2^-11 of d, within Q8_1's contract) */
+            foreach (['exact' => [$g, $want, 1e-6], 'llama.cpp' => [$q, $wantq, $T > 8 ? 1e-3 : 1e-5]] as $num => [$gr, $ref, $tol]) {
                 $got = nop_flat((new Project(backend: 'ggml', options: ['device' => $dev], numerics: $num))->compute($gr, ['x' => $x])[0]);
                 $d = 0; foreach ($ref as $i => $v) $d = max($d, abs($v - $got[$i]));
                 if ($d > $tol * $m) $bad[] = "$dev $num differs by $d of $m";
             }
         }
-        echo "$f T=$T: ", $bad ? implode('; ', $bad) : 'exact within 1e-6, llama.cpp within 1e-5 on every device', "\n";
+        echo "$f T=$T: ", $bad ? implode('; ', $bad) : 'exact within 1e-6, llama.cpp within ' . ($T > 8 ? '1e-3' : '1e-5') . ' on every device', "\n";
     }
     if ($f === 'q2_0') {   // the embedding of a ternary model: rows of the table
         $ids = Tensor::fromArray([3, 0, 47, 3], DType::Int64);
@@ -52,8 +54,11 @@ foreach (['q2_0' => [64, 18], 'q1_0' => [128, 18], 'iq4_nl' => [32, 18]] as $f =
 --EXPECT--
 q2_0 T=1: exact within 1e-6, llama.cpp within 1e-5 on every device
 q2_0 T=5: exact within 1e-6, llama.cpp within 1e-5 on every device
+q2_0 T=40: exact within 1e-6, llama.cpp within 1e-3 on every device
 q2_0 rows: bit for bit on every device
 q1_0 T=1: exact within 1e-6, llama.cpp within 1e-5 on every device
 q1_0 T=5: exact within 1e-6, llama.cpp within 1e-5 on every device
+q1_0 T=40: exact within 1e-6, llama.cpp within 1e-3 on every device
 iq4_nl T=1: exact within 1e-6, llama.cpp within 1e-5 on every device
 iq4_nl T=5: exact within 1e-6, llama.cpp within 1e-5 on every device
+iq4_nl T=40: exact within 1e-6, llama.cpp within 1e-3 on every device

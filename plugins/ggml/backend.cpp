@@ -3664,7 +3664,14 @@ bool Tr::step(uint32_t i)
 				/* (archs round 3) Q4_0 and Q5_0 too, for any number of rows (not Q4_1: the AWQ products are bit for bit those of a Q4_1 file, awq_products.phpt). Their
 				 * offset is folded with the float sum of the original activation, which ggml-cuda's Q8_1 holds and the quantised values' sum is not: ggml quantising
 				 * the source itself is llama.cpp's product as it is (Gemma 2's Q4_0 files: the greedy tokens left llama.cpp's with the dequantised activation) */
-				if (q8_dot && !float_qmm && (cpu || (rows <= 8 && !mmq_pad) || wq == GGML_TYPE_Q8_0 || wq == GGML_TYPE_Q6_K || wq == GGML_TYPE_Q4_0 || wq == GGML_TYPE_Q5_0)) direct = true;
+				/* (ternary round 2) Q2_0 too: ggml's MMQ reads its codes as the signed values (-1 .. 2, no offset, no sum of the activation), so
+				 * ggml quantising the source is the product of the Q8_1 cast's q and d. It was quantised, held as Q8_0 and dequantised first: 26 + 10
+				 * ms of copies in the 27B's prefill of 512 tokens (768 cpy_f32_q8_0 and get_rows), then quantised again by MMQ */
+				bool q2 = false;
+#ifdef SKEIN_GGML_HAS_Q2_0
+				q2 = wq == GGML_TYPE_Q2_0;
+#endif
+				if (q8_dot && !float_qmm && (cpu || (rows <= 8 && !mmq_pad) || q2 || wq == GGML_TYPE_Q8_0 || wq == GGML_TYPE_Q6_K || wq == GGML_TYPE_Q4_0 || wq == GGML_TYPE_Q5_0)) direct = true;
 #if defined(SKEIN_GGML_CUDA_KERNELS) && defined(SKEIN_GGML_HAS_Q2_0)
 				/* (ternary round 2) a Q2_0 weight under the Q8_1 products ('llama.cpp', 'mixed'), q2s_rows activation rows, ggml-cuda: the plugin's own
 				 * product (ternary.cu): the same Q8_1 quantisation of the activation's source and integer sums, by the int8 tensor cores, the blocks
@@ -5294,6 +5301,25 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		double fix = scale * std::sqrt((double)dv);   /* ggml scales the output by 1 / sqrt(dv) */
 		if (std::fabs(fix - 1.0) > 1e-12) q = ggml_scale(g, q, (float)fix);
 		[[maybe_unused]] ggml_tensor *q_hk = q, *k_hk = k;   /* ([dk, Hk, T, B]: gdn_slots_own reads the key heads by index) */
+		/* (ternary round 2) key heads tiled over the value heads by the graph (Qwen3.5's GGUF files: q and k each a concat of n copies of the
+		 * same Hk / n heads along the heads, value head j reading key head j mod (Hk / n)) are ggml's own order: ggml gets the Hk / n heads.
+		 * Its chunked tensor-core path (gated-delta-net-mma.cu) takes only 16 key heads, so the repeated 48 sent the 27B's prefill to the
+		 * per-token kernel (28 ms of 362 in a prefill of 512 tokens; llama.cpp 17) */
+		ggml_tensor *q_t = nullptr, *k_t = nullptr;
+		if (Hv == Hk) {
+			auto tiled = [&](int32_t op) -> int32_t {   /* the step repeated, or -1 */
+				const sk_step &c = p->steps[op];
+				if (c.kind != SK_STEP_OP || c.op != SKOP_CONCAT || c.ndim != 4 || c.iv[0] != 2 || c.noperands < 2) return -1;
+				for (uint32_t j = 1; j < c.noperands; j++) if (c.operands[j] != c.operands[0]) return -1;
+				return c.operands[0];
+			};
+			const int32_t tq = tiled(s.operands[0]), tk = tiled(s.operands[1]);
+			if (tq >= 0 && tk >= 0 && p->steps[tq].dims[2] == p->steps[tk].dims[2] && v[tq].t && v[tk].t) {
+				q_t = f32(cont(v[tq].t)); k_t = f32(cont(v[tk].t));
+				if (l2) { q_t = norm(q_t); k_t = norm(k_t); }
+				if (std::fabs(scale * std::sqrt((double)dv) - 1.0) > 1e-12) q_t = ggml_scale(g, q_t, (float)(scale * std::sqrt((double)dv)));
+			}
+		}
 		if (Hv != Hk) {   /* our heads are grouped (key head h / (Hv / Hk)); ggml's would be tiled: repeat each key head in place */
 			int64_t rep = Hv / Hk;
 			ggml_tensor *tq = ggml_new_tensor_4d(g, GGML_TYPE_F32, dk, rep, Hk, T * B);
@@ -5386,7 +5412,8 @@ bool Tr::named(uint32_t i, const sk_step &s)
 #endif
 		const int st_dt = ss.dtype == SK_FLOAT16 ? SK_FLOAT16 : SK_FLOAT32;
 		ggml_tensor *s0 = sin ? f32(cont(O(5).t)) : copy(ggml_transpose(g, ggml_reshape_4d(g, f32(cont(O(5).t)), dv, dk, Hv, B)));
-		ggml_tensor *r = runs(ggml_gated_delta_net(g, q, k, vv, gg, bb, s0, 1));
+		ggml_tensor *r = q_t ? runs(ggml_gated_delta_net(g, q_t, k_t, vv, gg, bb, s0, 1)) : nullptr;
+		if (!r) r = runs(ggml_gated_delta_net(g, q, k, vv, gg, bb, s0, 1));
 		if (!r) return no("gated_delta_rule: ggml's GATED_DELTA_NET does not run these shapes here");
 		ggml_tensor *o = ggml_view_4d(g, r, dv, Hv, T, B, dv * 4, dv * Hv * 4, dv * Hv * T * 4, 0);
 		ggml_tensor *sn = ggml_view_4d(g, r, dk, dv, Hv, B, dk * 4, dk * dv * 4, dk * dv * Hv * 4, (size_t)dv * Hv * T * B * 4);
