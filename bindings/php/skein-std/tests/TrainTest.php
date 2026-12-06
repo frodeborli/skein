@@ -240,8 +240,8 @@ t('train: training_precision() is the same on every run on a machine: the first 
             $other[$oid] = ['target' => 'ggml:ggml-cpu:0', 'speeds' => $bf];
         }
         file_put_contents($f, json_encode(['format' => 1, 'devices' => [], 'measurements' => [], 'models' => [], 'precision' => $other]));
-        $c = Skein\train\training_precision('ggml', ['device' => 'ggml-cpu:0'], cache: $f);
-        check($c['source'] === 'measured' && $c['dtype'] === $a['dtype'], "another device's, driver's or version's entry: $c[source], " . $c['dtype']->name);
+        $c = Skein\train\training_precision('ggml', ['device' => 'ggml-cpu:0'], cache: $f);   // (not measured again: this process's first measurement, kept in the file again)
+        check($c['source'] === 'measured earlier in this process' && $c['speeds'] === $a['speeds'], "another device's, driver's or version's entry: $c[source], " . json_encode($c['speeds']));
         /* the device's own entry is used as it is (here one that says BFloat16) */
         $data = json_decode(file_get_contents($f), true);
         $data['precision'][$a['device']]['speeds'] = $bf;
@@ -249,7 +249,7 @@ t('train: training_precision() is the same on every run on a machine: the first 
         $d = Skein\train\training_precision('ggml', ['device' => 'ggml-cpu:0'], cache: $f);
         check($d['source'] === 'cached' && $d['dtype'] === DType::BFloat16, "its own entry: $d[source], " . $d['dtype']->name);
         $e = Skein\train\training_precision('ggml', ['device' => 'ggml-cpu:0'], cache: '');
-        check($e['source'] === 'measured' && $e['dtype'] === $a['dtype'], 'no cache: measured');
+        check($e['source'] === 'measured earlier in this process' && $e['dtype'] === $a['dtype'], "no cache: $e[source]");
         /* a Trainer says which in placement()'s explanation */
         putenv("SKEIN_TUNE=$f");
         $t = new Skein\train\Trainer(load(__DIR__ . '/data/llama-tiny'), loss: fn($o, $b) => new CrossEntropy($o['logits'], $b['targets']), devices: ['ggml:ggml-cpu:0' => '4G'], project: P(), settings: ['prefer' => 'speed']);   // (the tests' project prefers accuracy)   // (a map: a placement, which placement() explains)
@@ -258,6 +258,30 @@ t('train: training_precision() is the same on every run on a machine: the first 
         check($t->precision === DType::BFloat16 && count($why) === 1 && str_contains($why[0], 'cached'), json_encode($why));
     } finally {
         putenv('SKEIN_TUNE');
+        @unlink($f); @unlink("$f.lock");
+    }
+});
+
+t('train: training_precision() decides once per device under measurement noise (widen round 9): with SKEIN_PRECISION_NOISE (each measured speed scaled at random by 1/8 .. 8) every later call in the process and every run with the cache gives the first decision; before, a call without a cache or without the device\'s entry measured again, and on a loaded host (load average 12) chose another dtype', function () {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu device)\n"; return; }
+    $code = 'require ' . var_export(dirname(__DIR__) . '/vendor/autoload.php', true) . '; mt_srand((int)$argv[2]); $out = [];'
+        . ' foreach ([$argv[1], "", $argv[1], ""] as $c) { $r = Skein\train\training_precision("ggml", ["device" => "ggml-cpu:0"], cache: $c); $out[] = $r["dtype"]->name . " " . json_encode($r["speeds"]); }'
+        . ' echo json_encode(array_values(array_unique($out))), "\n";';
+    $cmd = is_readable('/proc/self/cmdline') ? explode("\0", rtrim((string)file_get_contents('/proc/self/cmdline'), "\0"))
+        : preg_split('/\s+/', trim((string)shell_exec('ps -o args= -p ' . getmypid())));   // (this process's -n, -d extension=..., for the children)
+    $args = [];
+    for ($i = 1; $i < count($cmd) && !str_ends_with($cmd[$i], '.php'); $i++) $args[] = $cmd[$i];
+    $f = sys_get_temp_dir() . '/skein-precision-noise-' . getmypid() . '.json';
+    @unlink($f);
+    try {
+        $runs = [];
+        foreach ([1, 2, 3] as $seed) {   // three processes, each its own noise: the first measures, the others read the cache; within each, one decision
+            $p = proc_open([PHP_BINARY, ...$args, '-r', $code, $f, (string)$seed], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, ['SKEIN_PRECISION_NOISE' => '1'] + getenv());
+            $runs[] = trim(stream_get_contents($pipes[1]) . stream_get_contents($pipes[2]));
+            proc_close($p);
+        }
+        check(count(array_unique($runs)) === 1 && count(json_decode($runs[0], true) ?? []) === 1, 'one decision in every call and run: ' . implode(' / ', $runs));
+    } finally {
         @unlink($f); @unlink("$f.lock");
     }
 });

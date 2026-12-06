@@ -71,6 +71,8 @@ function product_speeds(string $backend, array $options = [], int $reps = 7): ar
             $d = 0.0; $m = 0.0;
             foreach ($want as $i => $w) { $d = max($d, abs($vals[$i] - $w)); $m = max($m, abs($w)); }
             $out[$name] = $d <= 0.01 * $m ? 2.0 * $n ** 3 / $ns : null;   /* (FLOP per ns = GFLOP/s) */
+            /* (test hook) SKEIN_PRECISION_NOISE=1: each speed scaled at random by 1/8 .. 8 (a measurement on a loaded host, exaggerated) */
+            if ($out[$name] !== null && getenv('SKEIN_PRECISION_NOISE')) $out[$name] *= 8 ** (mt_rand(-1000, 1000) / 1000);
         } catch (\Throwable) {
             $out[$name] = null;
         }
@@ -92,7 +94,8 @@ function product_speeds(string $backend, array $options = [], int $reps = 7): ar
  * The speeds are kept in the cache of the device profile (Tune::defaultFile(): $SKEIN_TUNE, else <cache dir>/tune.json, "precision") by the
  * device's identity (target, physical id, memory, driver series, a hash of the plugin) and Skein's version: a later run on the machine reuses
  * them and chooses the same, and the measuring is paid once; another device, driver or Skein build measures again. 'source' says which:
- * 'measured', 'measured longer' (a close first measurement, or one where a dtype failed: a dtype that fails once and runs once is not kept), 'cached', 'given' ($speeds), or "prefer 'balance'" / "prefer 'accuracy'".
+ * 'measured', 'measured longer' (a close first measurement, or one where a dtype failed: a dtype that fails once and runs once is not kept), 'cached', 'measured earlier in this process' (no cache, or no entry
+ * for the device in it: the process's own first measurement, never a second one), 'given' ($speeds), or "prefer 'balance'" / "prefer 'accuracy'".
  *
  * @param ?array $speeds product_speeds()'s result (null: the cache's, else measured now); pass one to decide for a device that is not present
  * @param ?string $cache the cache file (null: Tune::defaultFile(); '' or $SKEIN_TUNE=none: none)
@@ -101,6 +104,7 @@ function product_speeds(string $backend, array $options = [], int $reps = 7): ar
 function training_precision(string $backend, array $options = [], ?array $speeds = null, ?string $cache = null, string $prefer = 'speed'): array
 {
     if ($prefer !== 'speed') return ['dtype' => \Buffers\DType::Float32, 'loss_scaler' => null, 'speeds' => null, 'source' => "prefer '$prefer'", 'device' => null];
+    static $decided = [];   /* (device identity => the speeds this process decided by) */
     $source = 'given';
     $id = null;
     if ($speeds === null) {
@@ -114,6 +118,16 @@ function training_precision(string $backend, array $options = [], ?array $speeds
         }
         $speeds = $cache !== '' && $id !== null ? (\Skein\models\Tune::read($cache)['precision'][$id]['speeds'] ?? null) : null;
         $source = 'cached';
+        /* (widen round 9) a device this process measured already: that measurement, never a new one (without a cache, or with an entry gone,
+         * a second measurement on a loaded host chose another dtype: a measured decision is the same on every run for one device and build) */
+        if ($speeds === null && $id !== null && isset($decided[$id])) {
+            $speeds = $decided[$id];
+            $source = 'measured earlier in this process';
+            if ($cache !== '') {
+                try { \Skein\models\Tune::update($cache, function (array $d) use ($id, $target, $speeds) { $d['precision'][$id] ??= ['target' => $target, 'speeds' => $speeds]; return $d; }); }
+                catch (\RuntimeException) {}
+            }
+        }
         if ($speeds === null) {
             $speeds = product_speeds($backend, $options);
             $source = 'measured';
@@ -140,6 +154,7 @@ function training_precision(string $backend, array $options = [], ?array $speeds
             }
         }
     }
+    if ($id !== null && $source !== 'given') $decided[$id] ??= $speeds;
     $dtype = precision_choice($speeds)['dtype'];
     return ['dtype' => $dtype, 'loss_scaler' => $dtype === \Buffers\DType::Float16 ? new LossScaler() : null, 'speeds' => $speeds, 'source' => $source, 'device' => $id];
 }
