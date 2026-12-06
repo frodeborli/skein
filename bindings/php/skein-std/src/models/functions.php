@@ -44,6 +44,7 @@ function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'au
         $weights = new \Skein\gguf\Weights($dir);
         if (in_array($weights->arch, ['bert', 'nomic-bert'], true)) throw new \RuntimeException("$dir is an embedding encoder ({$weights->arch}): Skein\\models\\encoder() loads those");
         $m = match ($weights->family) {
+            'nemotron_h' => new NemotronH($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
             'lfm3' => new Lfm3($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
             'gemma4' => new Gemma4($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
             'gemma2', 'gemma3' => new Gemma3($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
