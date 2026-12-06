@@ -976,12 +976,26 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 	for (sk_expr *r : res) release(r);
 	if (!b) return last_status();
 	Bound *cur = b.get();
+	const size_t named0 = st->named.size();
 	for (int round = 0; round < 16; round++) {   /* what the decompositions brought: claimed, or decomposed in turn */
 		std::set<const sk_expr *> more;
+		/* (widen round 8) the claims under the stage's policy: a bound made here has none (prefer unset, fused kernels off), so an unrolled loop's
+		 * attention and attention_grad (a checkpointed model's layers) ran as their decompositions: a LoRA step with checkpointing 0.84 s, 0.31 s without */
+		sk_program &cp = cur->prog->p;
+		cp.prefer = p->prefer; cp.matmul_precision = p->matmul_precision; cp.deterministic = p->deterministic; cp.fused_kernels = p->fused_kernels; cp.numerics = p->numerics;
 		for (uint32_t i = 0; i < cur->prog->p.nsteps; i++) {
 			const sk_step &s = cur->prog->steps[i];
 			char why[200];
-			if (!s.decomposable || backend_claims(st->be, &cur->prog->p, i, why, sizeof why)) continue;
+			if (!s.decomposable) continue;
+			bool ok = backend_claims(st->be, &cur->prog->p, i, why, sizeof why);
+			if (SKOP_IS_NAMED(s.op)) {   /* (the report: the named operations a decomposition brought that the stage had not, once per operation and outcome) */
+				std::string r = std::string(s.op_name) + (ok ? ": kernel (in a decomposition)" : std::string(": decomposed (in a decomposition: ") + why + ")"), own = std::string(s.op_name) + ": ";
+				bool had = false;
+				for (size_t k = 0; k < named0 && !had; k++) had = st->named[k].compare(0, own.size(), own) == 0;
+				if (!had && std::find(st->named.begin(), st->named.end(), r) == st->named.end()) st->named.push_back(r);
+				if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u round %d: %s\n", si, round, r.c_str());
+			}
+			if (ok) continue;
 			if (pl->require_kernels && SKOP_IS_NAMED(s.op)) return pfail(SK_E_VALUE, "require_kernels: %s in stage %u would be decomposed on %s: %s", s.op_name, si, st->t->name, why);
 			more.insert(cur->prog->step_expr[i]);
 		}

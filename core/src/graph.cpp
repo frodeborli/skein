@@ -1630,6 +1630,7 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 			if (SKOP_IS_NAMED(s.op)) why_all.push_back(std::string(s.op_name) + " on " + be->name + ": " + (why[0] ? why : "not claimed"));
 		}
 		if (nodes.empty()) break;
+		if (getenv("SKEIN_PLACE_DEBUG")) for (const std::string &w : why_all) fprintf(stderr, "decomposed (round %d, policy %s): %s\n", round, rp.key().c_str(), w.c_str());
 		std::unique_ptr<Bound> &slot = cur->expanded[be->name + (sc ? sc->sig : std::string())];
 		if (!slot) {
 			bld::tl_dim_hint = sc ? &hint : nullptr;
