@@ -1,5 +1,5 @@
 --TEST--
-ggml-cuda: numerics 'mixed' (what 'auto' resolves to under prefer 'speed' on a device with integer products of Q8_1 activations): a Q4_K product of a Q8_1 activation with q4k_mma_rows rows (default 3 to 32) is the plugin's own product of the activation's source, other row counts ggml's MMVQ/MMQ bit for bit as under 'llama.cpp' (a plan of one row has no own nodes: one part; a plan of only the own product: no part); within matmul precision 'medium' of the reference's unquantised product; the option q4k_mma_rows sets the rows (none: never); deterministic: identical bits run after run (the K slices' sums added in order), also under 'exact'
+ggml-cuda: numerics 'mixed' (what 'auto' resolves to under prefer 'speed' on a device with integer products of Q8_1 activations): a Q4_K product of a Q8_1 activation with q4k_mma_rows rows (default 3 to 32) is the plugin's own product of the activation's source, other row counts ggml's MMVQ/MMQ bit for bit as under 'llama.cpp' (a plan of one row has no own nodes: one part; a plan of only the own product: no part); within matmul precision 'medium' of the reference's unquantised product; the option q4k_mma_rows sets the rows (none: never; above 8 rows MMQ reads the activation dequantised by the plugin's one own node, q8_round); deterministic: identical bits run after run (the K slices' sums added in order), also under 'exact'
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) die('skip needs ggml-cuda'); ?>
 --FILE--
@@ -35,7 +35,7 @@ foreach ([1, 2, 3, 8, 32] as $T) {
     $err = 0; $mv = nop_flat($m); $sc = max(array_map('abs', $plain));
     foreach ($plain as $i => $v) $err = max($err, abs($v - $mv[$i]) / $sc);
     printf("T=%d: mixed %s, %s llama.cpp's; parts %d%s; q4k_mma_rows=none: %s\n", $T, $own ? 'own product' : 'ggml', $bits($m) === $bits($l) ? 'bits of' : 'not', $mi['parts'],
-        $own ? '; within \'medium\' of the unquantised product: ' . ($err < 2 ** -8 ? 'yes' : "no ($err)") : '', $ni['own_nodes'] === 0 && $bits($n) === $bits($l) ? "llama.cpp's" : 'own');
+        $own ? '; within \'medium\' of the unquantised product: ' . ($err < 2 ** -8 ? 'yes' : "no ($err)") : '', $ni['own_nodes'] === ($T > 8 ? 1 : 0) && $bits($n) === $bits($l) ? "llama.cpp's" : 'own');
     if ($T === 8) {
         foreach (['mixed', 'exact'] as $num) {
             $seen = [];

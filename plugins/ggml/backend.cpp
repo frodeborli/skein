@@ -1112,6 +1112,7 @@ struct Plan {
 	bool add_norm = true;                   /* (round 96) Tr::add_norm(); option add_norm=off: the add and the norm apart */
 	bool map_lookups = false;               /* (round 96) tables only looked up in are read where they are in host memory, mapped for the device (ggml-cuda) */
 	std::vector<ggml_context *> dctxs;      /* (ggml 1.0) the views that keep tensors allocated for a fused kernel (optimize_graph) */
+	std::unordered_set<const ggml_tensor *> keep_views;   /* (those views: not readers of what they keep, recount_uses()) */
 	ggml_context *mctx = nullptr;           /* those tables' tensors, their buffers (the host's memory) and the ranges mapped for them */
 	std::vector<ggml_backend_buffer_t> mbufs;
 	std::vector<std::pair<const void *, size_t>> hmaps;
@@ -1278,6 +1279,7 @@ double skein_qhead_quant(const uint16_t *w, int bf16, uint8_t *dst, int64_t K, i
 int skein_qhead_argmax(ggml_backend_t be, const void *wq, const void *wf, int bf16, const float *x, float *out, int64_t K, int64_t N, int64_t rows, float sigmas);
 int skein_add_rms_norm(ggml_backend_t be, const float *a, const float *b, const float *w, float *sum, float *dst, int64_t ncols, int64_t rows, float eps);
 int skein_gather_rows(ggml_backend_t be, const float *x, const int32_t *idx, float *dst, int64_t len, int64_t k, int64_t rows);
+int skein_q8_round(ggml_backend_t be, const float *x, float *dst, int64_t n);
 int skein_select(ggml_backend_t be, const float *c, const float *a, const float *b, float *dst, int64_t n, int c1, int a1, int b1);
 int skein_scatter_add_rows(ggml_backend_t be, const float *m, const float *u, const int32_t *idx, float *dst, int64_t R, int64_t M, int64_t N);
 int skein_attn_decode(ggml_backend_t be, const float *q, const void *k, const void *v, const int32_t *sp, float *out, int B, int T, int H, int Hk, int D,
@@ -1322,6 +1324,7 @@ char quant_head_own[2];
 static_assert(sizeof(ggml_custom_op_params) <= 56 && GGML_MAX_OP_PARAMS >= 60, "add_norm_own's eps after ggml's custom parameters");
 char scatter_rows_own;   /* (widen round 5) srcs m [R, M], u [R, N], indices [N] (I32) as scatter_add_own's, on ggml-cuda: atomicAdd (gdn_slots.cu, skein_scatter_add_rows) */
 char select_own;   /* (round 96) srcs c, a, b (Float32, each n values or one): [n], c != 0 ? a : b (where() on ggml-cuda, from 65536 values) */
+char q8_round_own;   /* (ternary round 2) srcs x (Float32, contiguous): x through ggml-cuda's Q8_0 quantisation and back (the Q8_1 cast's values, read dequantised) */
 char gather_own;   /* (round 96) srcs x [len, rows] (Float32), idx [k, rows] (Int32): [1, k, rows], x's values at idx per row (topk()'s values on ggml-cuda) */
 char add_norm_own;   /* (round 96) srcs a, b [H, rows] (Float32), the weight [H] or none: [H, rows, 2], the sum a + b and rms_norm(sum) * weight (gdn_slots.cu,
                       * skein_add_rms_norm); eps at op_params + 56 */
@@ -1639,6 +1642,13 @@ struct Tr {
 				}
 			}); };
 			return c = host_weight(GGML_TYPE_F32, ne, std::move(f), key);
+		}
+		if (cuda && own_kernels && t->type == GGML_TYPE_Q8_0 && t->op == GGML_OP_CPY && t->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(t->src[0]) && ggml_is_contiguous(t)) {
+			/* (ternary round 2) the Q8_1 cast (ggml_cast to Q8_0 of a Float32 value) dequantised: one kernel of ggml's arithmetic, not the copy to Q8_0
+			 * (a thread a block of 32) and get_rows (7.5 + 2.9 ms of Llama 3.1 8B's prefill of 512, before MMQ's Q4_K products) */
+			ggml_tensor *args[1] = { t->src[0] };
+			pl->own_ops = true;
+			return c = ggml_custom_4d(g, GGML_TYPE_F32, t->ne[0], t->ne[1], t->ne[2], t->ne[3], args, 1, own_op_cpu, 1, &q8_round_own);
 		}
 		if (ggml_is_quantized(t->type) && ggml_is_contiguous(t)) {   /* a quantised activation (Q8_1 as Q8_0) dequantised by get_rows of every row: ggml-cuda's
 		                                                               * copy from a block type is a slow generic kernel (3.7 ms for 512 x 17408), its get_rows a fast one */
@@ -6195,6 +6205,14 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 			return GGML_STATUS_FAILED;
 #endif
 		}
+		if (custom_params(t).userdata == &q8_round_own) {
+#ifdef SKEIN_GGML_CUDA_KERNELS
+			if (skein_q8_round(pl->be, (const float *)t->src[0]->data, (float *)t->data, ggml_nelements(t)) != 0) return GGML_STATUS_FAILED;
+			continue;
+#else
+			return GGML_STATUS_FAILED;
+#endif
+		}
 		if (custom_params(t).userdata == &gather_own) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			if (skein_gather_rows(pl->be, (const float *)t->src[0]->data, (const int32_t *)t->src[1]->data, (float *)t->data, t->src[0]->ne[0], t->src[1]->ne[0], t->src[1]->ne[1]) != 0) return GGML_STATUS_FAILED;
@@ -7273,6 +7291,25 @@ bool g_supports(void *, const sk_program *p, char *why, size_t whylen)
  * (An order changes which neighbouring kernels a backend fuses: ggml-vulkan's AdamW gradients in tests/ggml/grad.phpt moved from 5e-3 of the
  * reference to 5.8e-3, within the 1e-2 README-PHP.md gives for the GPUs' gradients.)
  * Sets compute_bytes; false: no order fits ggml's allocator */
+/* (ternary round 2) the uses of every value counted again from the graph's nodes as they are, the views that keep tensors allocated for a fused
+ * kernel not counted (they read nothing). ggml counts them as readers when the graph is expanded again in another order (order_for_memory), and
+ * a fusion needs its intermediates read only inside it: ggml-cuda's MMQ of the gate and up products with their GLU (Llama 3.1 8B's prefill
+ * ran all 32 GLUs as kernels of their own, 3.3 ms, their products counted twice) */
+void recount_uses(Plan *pl, ggml_cgraph *gf)
+{
+	auto slot = [&](const ggml_tensor *t) -> int32_t * {
+		size_t h = ggml_hash_find(&gf->visited_hash_set, t);
+		return h != GGML_HASHSET_FULL && ggml_bitset_get(gf->visited_hash_set.used, h) ? &gf->use_counts[h] : nullptr;
+	};
+	for (int i = 0; i < gf->n_nodes; i++)
+		for (int k = -1; k < GGML_MAX_SRC; k++)
+			if (ggml_tensor *t = k < 0 ? gf->nodes[i] : gf->nodes[i]->src[k]) if (int32_t *c = slot(t)) *c = 0;
+	for (int i = 0; i < gf->n_nodes; i++) {
+		if (pl->keep_views.count(gf->nodes[i])) continue;
+		for (int k = 0; k < GGML_MAX_SRC; k++)
+			if (ggml_tensor *t = gf->nodes[i]->src[k]) if (int32_t *c = slot(t)) (*c)++;
+	}
+}
 /* the backend's own reordering of the graph (graph_optimize). Since ggml 1.0 the backend also asks for tensors to stay allocated until a node
  * (a fused kernel there reads them: ggml-cuda's gate + up + GLU product of MMQ): as ggml_backend_sched does, an empty view after that node
  * takes them as sources, so the allocator frees them only after it. Where the graph has no room for those nodes, the tensors are kept as outputs */
@@ -7314,12 +7351,14 @@ void optimize_graph(Plan *pl, ggml_cgraph *gf)
 		if (it == keep.end()) continue;
 		for (size_t k = 0; k < it->second.size(); k += GGML_MAX_SRC) {
 			ggml_tensor *dep = ggml_view_tensor(c, it->second[k]);
+			pl->keep_views.insert(dep);
 			for (size_t s2 = 0; s2 < GGML_MAX_SRC && k + s2 < it->second.size(); s2++) dep->src[s2] = it->second[k + s2];
 			order.push_back(dep);
 		}
 	}
 	gf->n_nodes = (int)order.size();
 	std::copy(order.begin(), order.end(), gf->nodes);
+	recount_uses(pl, gf);
 #else
 	pl->be->iface.graph_optimize(pl->be, gf);
 #endif
@@ -7381,6 +7420,7 @@ bool order_for_memory(Plan *pl)
 		if (pick < 0) { ggml_graph_clear(gf); for (ggml_tensor *t : was) ggml_build_forward_expand(gf, t); }   /* (was: optimized and grouped already) */
 		else rebuild(orders[pick]);
 	}
+	recount_uses(pl, gf);
 	pl->compute_bytes = best;
 	return ok;
 }

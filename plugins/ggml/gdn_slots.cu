@@ -328,6 +328,29 @@ extern "C" int skein_gather_rows(ggml_backend_t be, const float *x, const int32_
 	return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }
 
+/* (ternary round 2) dst = x quantised as ggml-cuda's copy to Q8_0 does it (cpy-utils.cuh: d = amax / 127 held as Float16, q = roundf(x * (1 / d)) of the
+ * Float32 d) and dequantised as its get_rows does (q * d): a warp a block of 32 */
+static __global__ void skein_q8_round_kernel(const float *__restrict__ x, float *__restrict__ dst, const int64_t n)
+{
+	const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+	const float v = i < n ? x[i] : 0.0f;
+	float amax = fabsf(v);
+	for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+	if (i >= n) return;
+	const float d = amax / 127;
+	const float id = d ? 1.0f / d : 0.0f;
+	const int8_t q = (int8_t)roundf(v * id);
+	dst[i] = (float)q * __half2float(__float2half(d));
+}
+
+extern "C" int skein_q8_round(ggml_backend_t be, const float *x, float *dst, int64_t n)
+{
+	ggml_backend_cuda_context *ctx = (ggml_backend_cuda_context *)be->context;
+	ggml_cuda_set_device(ctx->device);
+	if (n > 0) skein_q8_round_kernel<<<(unsigned)((n + 255) / 256), 256, 0, ctx->stream()>>>(x, dst, n);
+	return cudaGetLastError() == cudaSuccess ? 0 : 1;
+}
+
 /* (round 96) dst[i] = c[i] != 0 ? a[i] : b[i], an operand of one value read for every i (where(): ggml has no select; the plugin's pairs and
  * get_rows read one value a row, 0.43 ms for 248320) */
 static __global__ void skein_select_kernel(const float *c, const float *a, const float *b, float *dst, const int64_t n, const bool c1, const bool a1, const bool b1)
