@@ -1155,6 +1155,11 @@ void own_op_cpu(ggml_tensor *, int, int, void *) { fprintf(stderr, "ggml plugin:
 extern bool g_run_graphs;
 /* a custom node's parameters, copied out (widen round 4: they were read through a cast of op_params, an int32_t array, to the struct of pointers:
  * a misaligned read, UBSan's report under ASan; ggml-cpu copies them too) */
+#ifdef SKEIN_GGML_CUDA_KERNELS
+constexpr bool own_kernels = true;   /* (the plugin was built with its CUDA kernels: marlin.cu, gdn_slots.cu, ...) */
+#else
+constexpr bool own_kernels = false;  /* (not: a plan must not hold a node its run cannot compute) */
+#endif
 static inline ggml_custom_op_params custom_params(const ggml_tensor *t) { ggml_custom_op_params p; memcpy(&p, t->op_params, sizeof p); return p; }
 bool own_op(const ggml_tensor *t) { return t->op == GGML_OP_CUSTOM && custom_params(t).fun == own_op_cpu; }
 /* the own operation of random numbers (its userdata): float(philox(seed, offset) >> shift), srcs seed, offset, shift (scalars) */
@@ -3851,7 +3856,7 @@ bool Tr::step(uint32_t i)
 		ggml_tensor *idx = memo.second ? memo.second : ggml_cont(g, ggml_argsort_top_k(g, s.iv[2] ? key : ggml_neg(g, key), (int)k));   /* I32 [k, rows] */
 		memo = { xf, idx };
 		if (s.op == SKOP_TOPK_INDICES) r = idx;
-		else if (cuda && !check) {   /* (round 96: an own gather, not get_rows over rows of one value) */
+		else if (cuda && !check && own_kernels) {   /* (round 96: an own gather, not get_rows over rows of one value; archs round 6: only where the plugin has its kernels: built without them, ggml's get_rows) */
 			ggml_tensor *args[2] = { ggml_reshape_2d(g, xf, len, rows), idx };
 			r = as_dt(ggml_custom_4d(g, GGML_TYPE_F32, 1, k, rows, 1, args, 2, own_op_cpu, 1, &gather_own), dt);
 			pl->own_ops = true;
@@ -4005,6 +4010,13 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		for (int j = 0; j < 3; j++) for (int a = 0; a < p->steps[s.operands[j]].ndim; a++) if (dim(s.operands[j], a) < 0) NOC("causal_conv1d: unknown dimensions");
 		if (!is_floatish(p->steps[s.operands[0]].dtype)) NOC("causal_conv1d of an integer");
 		return true;
+	case SKOP_SSM_SCAN: {   /* ggml_ssm_scan (Mamba2): x [B, T, H, P], dt [B, T, H], A [H], B and C [B, T, G, N], the state [B, H, P, N]; ggml-cuda runs d_state 128 or 256 and head dimensions in 16s */
+		for (int j = 0; j < 6; j++) for (int a = 0; a < p->steps[s.operands[j]].ndim; a++) if (dim(s.operands[j], a) < 0) NOC("ssm_scan: unknown dimensions");
+		if (!is_floatish(p->steps[s.operands[0]].dtype)) NOC("ssm_scan of an integer");
+		const int64_t N = dim(s.operands[5], 3), P = dim(s.operands[0], 3);
+		if ((N != 128 && N != 256) || P % 16) NOC("ssm_scan with d_state %lld and head dimension %lld: ggml's kernel takes d_state 128 or 256 and head dimensions in 16s", (long long)N, (long long)P);
+		return true;
+	}
 	case SKOP_CAST: {   /* (placement's report: the casts absorbed into their readers) */
 		const sk_step &x = p->steps[s.operands[0]];
 		if (s.dtype == SK_FLOAT32 && x.dtype == SK_FLOAT16) { if (why && n) snprintf(why, n, "a Float16 value its readers widen on load"); return true; }
@@ -4327,6 +4339,25 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		ggml_tensor *wv = win_own ? win_own : win_orig;
 		ggml_tensor *ns = ggml_cont(g, ggml_view_3d(g, wv, K1, C, B, wv->nb[1], wv->nb[2], (size_t)T * wv->nb[0]));
 		res[i] = { { as_dt(y, xs.dtype), xs.dtype }, { as_dt(ns, ss.dtype), ss.dtype } };
+		return true;
+	}
+	case SKOP_SSM_SCAN: {   /* ggml_ssm_scan over a state [B, H, P, N] taken as the pool of B rows (ids 0 .. B-1): its result is y then the new states, flat */
+		const sk_step &xs = st(0), &ss = st(5), &bs = st(3);
+		const int64_t Bn = xs.dims[0], T = xs.dims[1], H = xs.dims[2], P = xs.dims[3], N = ss.dims[3], G = bs.dims[2];
+		auto plain = [&](ggml_tensor *t) { return t->nb[0] == ggml_element_size(t) && t->nb[1] == t->ne[0] * t->nb[0] ? t : ggml_cont(g, t); };   /* (what ggml_ssm_scan asserts of x, B, C) */
+		ggml_tensor *x = plain(f32(O(0).t)), *dtt = f32(cont(O(1).t)), *A = ggml_reshape_2d(g, f32(cont(O(2).t)), 1, H), *Bm = plain(f32(O(3).t)), *Cm = plain(f32(O(4).t)), *s0 = f32(cont(O(5).t));
+		(void)G;
+		ggml_tensor *ids = ggml_cast(g, ggml_arange(g, 0.0f, (float)Bn, 1.0f), GGML_TYPE_I32);
+		ggml_tensor *r = runs(ggml_ssm_scan(g, s0, x, ggml_reshape_3d(g, dtt, H, T, Bn), A, Bm, Cm, ids
+#ifdef SKEIN_GGML_SSM_SCAN_K
+				, 1   /* (ggml 1.0: the states kept for a rollback: only the last) */
+#endif
+				));
+		if (!r) return false;
+		const size_t e = sizeof(float);
+		ggml_tensor *y = ggml_view_4d(g, r, P, H, T, Bn, P * e, P * H * e, P * H * T * e, 0);
+		ggml_tensor *ns = ggml_view_4d(g, r, N, P, H, Bn, N * e, N * P * e, N * P * H * e, (size_t)(P * H * T * Bn) * e);
+		res[i] = { { y, SK_FLOAT32 }, { ns, SK_FLOAT32 } };
 		return true;
 	}
 	case SKOP_CONV2D: {
@@ -5343,7 +5374,7 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 				R = s.dims[s.ndim - 2] > 0 ? (uint64_t)s.dims[s.ndim - 2] : 1;
 				for (uint32_t d = 0; d + 2 < (uint32_t)s.ndim; d++) B *= s.dims[d] > 0 ? (uint64_t)s.dims[d] : 1;
 			} else continue;
-			nt += (size_t)(B * ((R + tr.chunk_rows - 1) / tr.chunk_rows) * 5 + 8);
+			nt += (size_t)(B * ((R + tr.chunk_rows - 1) / tr.chunk_rows) * 7 + 16);   /* (archs round 6: 5 and 8 fell one tensor short of a mixture's 1024 matrices at 'highest': ggml aborted in ggml_new_object) */
 		}
 	if (nt > ((size_t)1 << 26)) {   /* (a batch of products beyond any device's memory: ggml_init() of that would fail, and ggml aborts) */
 		if (why && whylen) snprintf(why, whylen, "a graph of more than 2^26 ggml tensors (products of batches larger than a device holds)");

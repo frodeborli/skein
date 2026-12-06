@@ -1233,3 +1233,22 @@ final class GroupNorm extends Operation
 {
     public function __construct(\Buffers\TensorAggregate|string|null $x, int $groups, \Buffers\TensorAggregate|null $weight = null, \Buffers\TensorAggregate|null $bias = null, float $eps = 1.0E-5) {}
 }
+
+/**
+ * The Mamba2 state space recurrence over T tokens (ggml's ssm_scan): per head h (group g = h / (H / G)) S_t = exp(dt_t A) S_{t-1} + dt_t x_t
+ * (x) B_t, y_t = S_t C_t with dt_t = softplus(the operand dt): x [B, T, H, P], dt [B, T, H] (before the softplus), A [H] (negative), B and C
+ * [B, T, G, N], the state [B, H, P, N]; results: y [B, T, H, P] and the new state, Float32 (Float64 for Float64). The skip connection D x is
+ * the caller's.
+ *
+ * One operation: $e->op is Op::SsmScan; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
+ * Its results: ->y, ->state (each an object of this class; $results has them all by name). The object is the first, ->y.
+ * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x, dt, a, b, c, state).
+ * Numerics: float: relative 1e-4 (the dual form's and the recurrence's sums differ in order)
+ * Gradient: the gradient of its decomposition
+ * @property-read Expression $y result 0 ('y' of the operation table)
+ * @property-read Expression $state result 1 ('state' of the operation table)
+ */
+final class SsmScan extends Operation
+{
+    public function __construct(\Buffers\TensorAggregate|string|null $x, \Buffers\TensorAggregate|string|null $dt, \Buffers\TensorAggregate|string|null $a, \Buffers\TensorAggregate|string|null $b, \Buffers\TensorAggregate|string|null $c, \Buffers\TensorAggregate|string|null $state) {}
+}

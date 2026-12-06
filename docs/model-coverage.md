@@ -149,6 +149,10 @@ position is rerun on llama.cpp's own CPU backend (the "arbiter"): it counts as k
 GPU runs of llama.cpp differ by about as much as Skein does from either (ornith-9b prompt 7: 0.33 on the GPU, 0.047 on the CPU). Decode is Skein's `skein.php batch` (B sequences of 128
 tokens, 128 new each, aggregate tok/s) against `llama-batched-bench` (npp 128, ntg 128); prefill is 512 tokens. Logs: `runs/archs/<model>/`.
 
+Spread check (round 6, for noise-sensitive models where the arbiter fails): teacher-forced over the contexts prompt + the first k reference tokens (8 prompts, stride 16), Skein's |dlogit| against llama.cpp CPU
+(`runs/archs/spread.php`), next to llama.cpp's own GPU-vs-CPU |dlogit| over the same positions. "Within reference spread" means Skein-vs-CPU mean <= 1.25x and max <= 1.5x llama.cpp's own GPU-vs-CPU mean and max
+(coordinator's rule, round 6). LFM3 1.7B: Skein mean 0.176 / max 1.150 against llama.cpp 0.186 / 0.881 (limits 0.233 / 1.32): within. Nemotron-H 4B: 0.072 / 0.249 against 0.066 / 0.223 (limits 0.083 / 0.335): within.
+
 | model file | greedy contract (8 prompts, 128 tokens) | llama.cpp CPU arbiter | Skein decode tok/s B=1 / B=8 | llama.cpp decode tok/s B=1 / B=8 (llama-batched-bench, median of 5, numactl node 0) | Skein prefill pp512 | llama.cpp prefill pp512 |
 |---|---|---|---|---|---|---|
 | deepseek-r1-7b | kept (428 equal positions; 5 of 8 prompts diverge) |  | 141.4 / 753.2 | 147.81 / 423.67 | 3887 | 4928.6 |
@@ -182,3 +186,7 @@ B=8 523 against 450; greedy contract kept (8 prompts). Gemma 2 (2b Q4_0, 9b Q4_0
 llama.cpp B=8 of the 27B: 107 here (llama-batched-bench -c 4096 npl 1,8, numactl node 0, median of 5) against 205.2 in STATUS.md round 98: unresolved, round 4 reproduces round 98's invocation.
 
 Open: see runs/archs/round2.md and round3.md.
+
+Round 6 (2026-12-06): Mamba2 as the named operation `ssm_scan` (ggml_ssm_scan on ggml-cuda for d_state 128 or 256 and head dimensions in 16s, the quadratic dual form elsewhere); Nemotron-H 4B (Q4_K_M, 3090): decode 173 / 584 tok/s (B=1 / 8), prefill 512 5431 against llama.cpp 228 / 697 / 6856 (expression before: 128 / 307 / 2985), greedy contract kept on 8 prompts (666 equal positions).
+Nemotron-H MoE 30B (nemotron-3.5-lightning, Q5_0+Q8_0 experts, 25.4 GB; reference llama.cpp CPU, black's RTX PRO 6000 inside the 40 GB share, Skein native there): the greedy contract has three breaks outside the tie (prompt 1 token 50, gap 0.283; prompt 2 token 1, 0.377; prompt 7 token 106, 0.471), all inside the reference spread: Skein vs llama.cpp CPU mean 0.216, max 1.083 |dlogit| against llama.cpp GPU vs CPU 0.191, 1.916 (limits 1.25x and 1.5x: 0.239, 2.87): within reference spread, the three breaks count as noise. Decode 218.3 / 802.6 tok/s (B=1 / 8), prefill 512 6635.9 against llama.cpp 318.1 / 988.5 / 11983.9 (0.69x, 0.81x, 0.55x).
+Within reference spread (rule of round 6, for noise-sensitive models where the CPU arbiter fails): Skein vs llama.cpp CPU mean <= 1.25x and max <= 1.5x of llama.cpp's own GPU vs CPU over the same positions (8 prompts, stride 16). LFM3 1.7B and Nemotron-H 4B pass (method section above).

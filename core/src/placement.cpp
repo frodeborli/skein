@@ -738,7 +738,22 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 			 * times each operand and five times the result, beyond the program's values. Round 59: ggml-cuda's products at 'highest' became
 			 * emulated (they had been TF32) and the memory gate's CUDA rows at the prefer 'accuracy' held up to 1.44 times the estimate */
 			auto sz = [&](int32_t k) { const sk_step &x = p->steps[k]; uint64_t n = 4; for (int a = 0; a < x.ndim && a < SK_MAX_NDIM; a++) n *= (uint64_t)(dmax[(size_t)k * SK_MAX_NDIM + a] > 0 ? dmax[(size_t)k * SK_MAX_NDIM + a] : 1); return n; };
-			uint64_t extra = 3 * (sz(s.operands[0]) + sz(s.operands[1])) + 5 * sz((int32_t)i);
+			/* (archs round 6) an operand that is a gather of weights (a take from a weight, cast, reshaped and permuted: ggml's mul_mat_id) is never made, the product
+			 * reads the selected rows where they are (the stage's own estimate leaves it out, round 103); counted here, a 128-expert MoE's 512-token chunk came to
+			 * 21.5 GB of activations on a Float32 'highest' project on a card whose Float32 products are emulated, and Nemotron-H 30B "did not fit" 40 GB */
+			auto gathered = [&](int32_t k) {
+				for (int g = 0; g < 8; g++) {
+					const sk_step &x = p->steps[k];
+					if (x.kind != SK_STEP_OP) return false;
+					if (x.op == SKOP_TAKE) return x.noperands >= 2 && p->steps[x.operands[0]].kind == SK_STEP_PARAM;
+					if (x.op != SKOP_CAST && x.op != SKOP_RESHAPE && x.op != SKOP_PERMUTE_DIMS) return false;
+					k = x.operands[0];
+				}
+				return false;
+			};
+			/* and an indexed product (an operand that is such a gather) is one kernel of ggml's, mul_mat_id, over the weights as they are: no emulation, nothing beyond its values
+			 * (measured, a mixture of 64 experts: about 0.3 of the estimate at 512 tokens with the emulated extra) */
+			uint64_t extra = gathered(s.operands[0]) || gathered(s.operands[1]) ? 0 : 3 * (sz(s.operands[0]) + sz(s.operands[1])) + 5 * sz((int32_t)i);
 			for (size_t d = 0; d < nd; d++) if (ac.devs[d]->emulated_f32) peak[(size_t)i * nd + d] = extra;
 			continue;
 		}
@@ -1405,7 +1420,9 @@ sk_status gather_rows(const DLManagedTensorVersioned *tab, const DLManagedTensor
 	sk_dtype odt = to_dtype >= 0 ? (sk_dtype)to_dtype : tdt;
 	sk_dtype_info oi;
 	sk_dtype_describe(odt, &oi);
-	if (nd > SK_MAX_NDIM || oi.size == 0 || (ti.size == 0 && (!ti.block_elems || rowelems % ti.block_elems || to_dtype < 0))) { if (moved) moved->deleter(moved); return pfail(SK_E_VALUE, "placement: a gather of this shape or dtype cannot run in place"); }
+	/* (archs round 6) a block-quantised table's rows without a conversion (to_dtype < 0: the experts of an MoE gathered to a device that cannot index them in place): whole blocks, copied as they are */
+	const bool whole_blocks = ti.block_elems && rowelems % ti.block_elems == 0;
+	if (nd > SK_MAX_NDIM || (oi.size == 0 && !(to_dtype < 0 && whole_blocks)) || (ti.size == 0 && (!whole_blocks))) { if (moved) moved->deleter(moved); return pfail(SK_E_VALUE, "placement: a gather of this shape or dtype cannot run in place (table %s, %d dimensions, rows of %lld elements, into %s, %d dimensions of the result)", ti.name, tab->dl_tensor.ndim, (long long)rowelems, to_dtype >= 0 ? oi.name : "no conversion", nd); }
 	std::vector<int64_t> id((size_t)(n ? n : 1));
 	{   /* the indices, contiguous, as int64 */
 		int64_t idx[SK_MAX_NDIM] = { 0 }, off = 0, acc = 1, strd[SK_MAX_NDIM];
@@ -1419,7 +1436,7 @@ sk_status gather_rows(const DLManagedTensorVersioned *tab, const DLManagedTensor
 		}
 	}
 	HostOut *h = new HostOut();
-	size_t rowbytes = (size_t)sk_dtype_bytes(tdt, rowelems), outbytes = (size_t)rowelems * oi.size;
+	size_t rowbytes = (size_t)sk_dtype_bytes(tdt, rowelems), outbytes = odt == tdt ? rowbytes : (size_t)rowelems * oi.size;
 	h->mem = (uint8_t *)malloc((size_t)n * outbytes + 1);
 	const uint8_t *tb = (const uint8_t *)tab->dl_tensor.data + tab->dl_tensor.byte_offset;
 	for (int64_t k = 0; k < n; k++) {

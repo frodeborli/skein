@@ -2,17 +2,18 @@
 namespace Skein\models;
 
 use Buffers\DType;
-use Skein\{Arange, Argmax, AttentionKv, BroadcastTo, Cast, CausalConv1d, Equal, Exp, Graph, Input, Less, MatMul, Maximum, Permute, Relu, Reshape, RmsNorm, SetRows, Silu, Slice, Softplus, Take, Topk, Where};
+use Skein\{Argmax, AttentionKv, BroadcastTo, Cast, CausalConv1d, Equal, Graph, Input, MatMul, Permute, Relu, Reshape, RmsNorm, SetRows, Sigmoid, Silu, Slice, SsmScan, Sum, Take, Topk, Where};
 
 /**
  * Nemotron-H (NVIDIA; text): a stack of blocks, each `x + mixer(rms_norm(x))` with one of three mixers by the layer's head_count_kv and feed-forward length:
  *  - Mamba2 (head_count_kv 0, no feed-forward): in_proj gives z (inner), the convolved features xBC (inner + 2 * groups * state) and dt (heads); xBC goes through a
  *    causal depthwise convolution (bias, silu) and splits into x [heads, head dim], B and C [groups, state]; the state space recurrence per head
  *    S_t = exp(dt_t A) S_{t-1} + dt_t x_t B_t^T, y_t = S_t C_t + D x_t (dt = softplus(dt + bias), A < 0 per head, head h reads group h / (heads / groups)) is computed
- *    in its quadratic dual form over the T tokens of a run, y = (L o C B^T) (dt x) + the decayed incoming state read by C, with L the decays exp(cs_i - cs_j) of the
- *    cumulative sums of dt A (the state after the run likewise); then y * silu(z), a grouped RMS norm (weight [groups, inner / groups]) and out_proj;
+ *    by the named operation ssm_scan (ggml's; its decomposition is the quadratic dual form over the T tokens of a run); then y * silu(z), a grouped RMS norm (weight [groups, inner / groups]) and out_proj;
  *  - attention (head_count_kv > 0): grouped query attention without rotary embeddings, no norms of queries and keys, scale 1 / sqrt(head dim);
- *  - feed-forward: up_proj, relu squared, down_proj.
+ *  - feed-forward: up_proj, relu squared, down_proj;
+ *  - mixture of experts (the 30B): a sigmoid router whose top num_experts_per_tok (picked by sigmoid + a bias, weighted by the sigmoid alone, renormalised and
+ *    scaled) choose experts of up_proj, relu squared, down_proj (no gate), plus a shared expert of the same form.
  * No block has a post norm; the head is tied or its own.
  */
 class NemotronH extends CausalLM
@@ -27,7 +28,8 @@ class NemotronH extends CausalLM
     private function kind(int $l): string
     {
         if ($this->cfg('layer_kv_heads')[$l] > 0) return 'attention';
-        return $this->cfg('layer_ff')[$l] > 0 ? 'mlp' : 'mamba';
+        if ($this->cfg('layer_ff')[$l] > 0) return $this->cfg('num_experts', 0) > 0 ? 'moe' : 'mlp';
+        return 'mamba';
     }
 
     private function convChannels(): int
@@ -84,9 +86,6 @@ class NemotronH extends CausalLM
             if ($slots) $shape[0] = $slots;
             $state[$name] = new Input($name, $dt, $shape);
         }
-        $idx = new Arange(0, $t);
-        $causal = new Less(new Reshape($idx, [1, $t]), new Reshape($idx, [$t, 1]) + 1);   // [T, T]: true where column <= row
-        $tri = new Cast($causal, DType::Float32);
         $out = [];
         for ($l = 0; $l < $nl; $l++) {
             $p = "layers.$l.";
@@ -105,8 +104,11 @@ class NemotronH extends CausalLM
                     $r = new Relu($this->linear($n, $p . 'mlp.up_proj'));
                     $mix = $this->linear($r * $r, $p . 'mlp.down_proj');
                     break;
+                case 'moe':
+                    $mix = $this->moe($n, $p . 'mlp.', $b, $t);
+                    break;
                 default:
-                    [$mix, $conv, $ssm] = $this->mamba($l, $n, $state, $b, $t, $tri, $causal, $slotsIn, $position);
+                    [$mix, $conv, $ssm] = $this->mamba($l, $n, $state, $b, $t, $slotsIn, $position);
                     $out["out.conv.$l"] = $conv;
                     $out["out.ssm.$l"] = $ssm;
             }
@@ -124,7 +126,7 @@ class NemotronH extends CausalLM
     }
 
     /** the Mamba2 mixer of layer $l over x [B, T, hidden]: [output, new conv state, new ssm state] */
-    private function mamba(int $l, $x, array $state, $b, $t, $tri, $causal, $slotsIn, $position): array
+    private function mamba(int $l, $x, array $state, $b, $t, $slotsIn, $position): array
     {
         $p = "layers.$l.mixer.";
         $inner = (int)$this->cfg('ssm_inner');
@@ -151,31 +153,41 @@ class NemotronH extends CausalLM
         $xs = new Cast(new Slice($xbc, [[null, null], [null, null], [0, $inner]]), $f);
         $B = new Cast(new Slice($xbc, [[null, null], [null, null], [$inner, $inner + $groups * $dState]]), $f);
         $C = new Cast(new Slice($xbc, [[null, null], [null, null], [$inner + $groups * $dState, $cc]]), $f);
-        $dt = new Softplus(new Cast($dtRaw, $f) + $this->w($p . 'dt_bias'));   // [B, T, H]
-        $A = new Reshape($this->w($p . 'A'), [1, 1, $heads]);
-        $perHead = intdiv($heads, $groups);
-        $toHeads = fn($e) => new Reshape(new BroadcastTo(new Reshape($e, [$b, $groups, 1, $t, $dState]), [$b, $groups, $perHead, $t, $dState]), [$b, $heads, $t, $dState]);
-        $Bh = $toHeads(new Permute(new Reshape($B, [$b, $t, $groups, $dState]), [0, 2, 1, 3]));    // [B, H, T, N]
-        $Ch = $toHeads(new Permute(new Reshape($C, [$b, $t, $groups, $dState]), [0, 2, 1, 3]));
-        $xh = new Permute(new Reshape($xs, [$b, $t, $heads, $hd]), [0, 2, 1, 3]);                   // [B, H, T, P]
-        $a = new Permute($dt * $A, [0, 2, 1]);                                                       // [B, H, T]: dt A
-        $dtT = new Permute($dt, [0, 2, 1]);                                                          // [B, H, T]
-        $cum = new MatMul($a, new Permute($tri, [1, 0]));                                            // [B, H, T]: the running sums over the tokens
-        $diff = new Reshape($cum, [$b, $heads, $t, 1]) - new Reshape($cum, [$b, $heads, 1, $t]);     // [B, H, T, T]: cs_i - cs_j
-        $L = new Where($causal, new Exp(new Where($causal, $diff, 0.0)), 0.0);
-        $cb = new MatMul($Ch, new Permute($Bh, [0, 1, 3, 2]));                                       // [B, H, T, T]: C_i . B_j
-        $xdt = $xh * new Reshape($dtT, [$b, $heads, $t, 1]);
-        $y = new MatMul($L * $cb, $xdt);                                                             // [B, H, T, P]
-        $y = $y + new MatMul($Ch, new Permute($ss, [0, 1, 3, 2])) * new Exp(new Reshape($cum, [$b, $heads, $t, 1]));   // the state read by C, decayed
-        $last = new Take($cum, new Reshape($t - 1, [1]), 2);                                          // [B, H, 1]: the run's total decay
-        $w = new Exp($last - $cum) * $dtT;                                                           // [B, H, T]: exp(cs_T - cs_j) dt_j
-        $newSsm = $ss * new Reshape(new Exp($last), [$b, $heads, 1, 1]) + new MatMul(new Permute($xh * new Reshape($w, [$b, $heads, $t, 1]), [0, 1, 3, 2]), $Bh);   // [B, H, P, N]
-        $newSsm = $slotsIn !== null ? new SetRows($state["ssm.$l"], $slotsIn, $newSsm) : $newSsm;
-        $y = $y + $xh * new Reshape($this->w($p . 'D'), [1, $heads, 1, 1]);
-        $y = new Reshape(new Permute($y, [0, 2, 1, 3]), [$b, $t, $inner]) * new Silu(new Cast($z, $f));
+        $scan = new SsmScan(new Reshape($xs, [$b, $t, $heads, $hd]), new Cast($dtRaw, $f) + $this->w($p . 'dt_bias'), new Reshape($this->w($p . 'A'), [$heads]),
+            new Reshape($B, [$b, $t, $groups, $dState]), new Reshape($C, [$b, $t, $groups, $dState]), $ss);   // the recurrence (dt through softplus inside); y [B, T, H, P]
+        $newSsm = $slotsIn !== null ? new SetRows($state["ssm.$l"], $slotsIn, $scan->state) : $scan->state;
+        $y = $scan + new Reshape($xs, [$b, $t, $heads, $hd]) * new Reshape($this->w($p . 'D'), [1, 1, $heads, 1]);
+        $y = new Reshape($y, [$b, $t, $inner]) * new Silu(new Cast($z, $f));
         $y = new Reshape($y, [$b, $t, $groups, intdiv($inner, $groups)]);
         $y = new RmsNorm($y, null, (float)$this->cfg('rms_norm_eps', 1e-5)) * $this->w($p . 'norm.weight');
         $y = new Cast(new Reshape($y, [$b, $t, $inner]), $this->dtype);
         return [$this->linear($y, $p . 'out_proj'), $newConv, $newSsm];
+    }
+
+    /** the experts of layer prefix $p over x [B, T, hidden]: the routed ones and the shared one */
+    private function moe($x, string $p, $b, $t)
+    {
+        $c = $this->config;
+        $k = (int)$c['num_experts_per_tok'];
+        $hid = $this->hiddenSize();
+        $probs = new Sigmoid(new Cast(new Reshape($this->linear($x, $p . 'gate'), [$b, $t, (int)$c['num_experts']]), DType::Float32));
+        $bias = $this->w($p . 'exp_probs.bias');
+        $top = new Topk($probs + $bias, $k, -1);   // chosen by the biased scores
+        $idx = $top->indices;
+        $w = $top - new Take($bias, $idx, 0);       // weighted by the sigmoid alone
+        if ($c['expert_weights_norm'] ?? false) $w = $w / new Sum($w, -1, true);
+        $w = $w * (float)($c['expert_weights_scale'] ?? 1.0);
+        $idx = new Reshape($idx, [$b, -1]);
+        $e = function (string $n) use ($p, $idx) {   // [B, T * k, out, in]: the chosen experts' rows of the stored tensor, then the compute dtype
+            $name = $this->prefix . $p . "experts.$n.weight";
+            return new Cast(new Take($this->weights->quantFormat($name) !== null || $this->weights->layout($name) !== null ? $this->weights->quantized($name) : $this->weights->get($name), $idx, 0), $this->dtype);
+        };
+        $xb = new Reshape(new BroadcastTo(new Reshape($x, [$b, $t, 1, $hid]), [$b, $t, $k, $hid]), [$b, -1, 1, $hid]);
+        $a = fn($v, string $n) => $this->act($v, $this->prefix . $p . "experts.$n.weight");
+        $r = new Relu(new MatMul($a($xb, 'up_proj'), new Permute($e('up_proj'), [0, 1, 3, 2])));
+        $y = new MatMul($a($r * $r, 'down_proj'), new Permute($e('down_proj'), [0, 1, 3, 2]));
+        $routed = new Sum(new Reshape($y, [$b, $t, $k, $hid]) * new Reshape(new Cast($w, $this->dtype), [$b, $t, $k, 1]), 2);
+        $sh = new Relu($this->linear($x, $p . 'shared_experts.up_proj'));
+        return $routed + $this->linear($sh * $sh, $p . 'shared_experts.down_proj');
     }
 }

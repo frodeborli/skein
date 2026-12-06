@@ -182,6 +182,8 @@ function philox(\Buffers\TensorAggregate|int $seed, \Buffers\TensorAggregate|int
 function adamw(\Buffers\TensorAggregate $p, \Buffers\TensorAggregate $g, \Buffers\TensorAggregate $m, \Buffers\TensorAggregate $v, \Buffers\TensorAggregate $t, float|\Buffers\TensorAggregate $lr = 1e-3, float|\Buffers\TensorAggregate $beta1 = 0.9, float|\Buffers\TensorAggregate $beta2 = 0.999, float|\Buffers\TensorAggregate $eps = 1e-8, float|\Buffers\TensorAggregate $weightDecay = 1e-2): array {}
 /** a short causal depthwise convolution over T tokens: x [B, T, C], the state [B, C, K-1], the taps [C, K]: [y [B, T, C] (through silu with $silu), the new state] */
 function causal_conv1d(\Buffers\TensorAggregate $x, \Buffers\TensorAggregate $state, \Buffers\TensorAggregate $weight, bool $silu = false): array {}
+/** the Mamba2 state space recurrence over T tokens: x [B, T, H, P], $dt [B, T, H] (before the softplus), $a [H] (negative), $b and $c [B, T, G, N], the $state [B, H, P, N]: [y [B, T, H, P], the new state]; a named operation (ggml: ssm_scan) */
+function ssm_scan(\Buffers\TensorAggregate $x, \Buffers\TensorAggregate $dt, \Buffers\TensorAggregate $a, \Buffers\TensorAggregate $b, \Buffers\TensorAggregate $c, \Buffers\TensorAggregate $state): array {}
 /** x [.., K] times the transpose of a 4-bit block-quantised weight: B UInt4 [N, K], scales [N, K/block], zero points UInt4 [N, K/block] or null (8) */
 function matmul_nbits(\Buffers\TensorAggregate $x, \Buffers\TensorAggregate $b, \Buffers\TensorAggregate $scales, \Buffers\TensorAggregate|null $zeros, int $n, int $k, int $blockSize = 32): Expression {}
 /*

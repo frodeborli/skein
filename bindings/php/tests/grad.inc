@@ -5,7 +5,7 @@
 use Buffers\{Buffer, DType, Tensor};
 use Skein\Input;
 
-use Skein\{Adamw, Arange, Attention, AttentionKv, Cast, CausalConv1d, Concat, Contiguous, CrossEntropy, Erf, Exp, GatedDeltaRule, Gelu, LayerNorm, Less, Log, MatMul, Max, Maximum, Mul, Neg, Pad, Pow, Reduction, Reshape, RmsNorm, Rope, Sigmoid, Silu, Sin, Slice, Softmax, Sum, Take, UpdateSlice, Where};
+use Skein\{Adamw, Arange, Attention, AttentionKv, Cast, CausalConv1d, Concat, Contiguous, CrossEntropy, Erf, Exp, GatedDeltaRule, SsmScan, Gelu, LayerNorm, Less, Log, MatMul, Max, Maximum, Mul, Neg, Pad, Pow, Reduction, Reshape, RmsNorm, Rope, Sigmoid, Silu, Sin, Slice, Softmax, Sum, Take, UpdateSlice, Where};
 
 function gfd_rand(array $shape, float $scale = 1.0, float $off = 0.0): Tensor
 {
@@ -87,6 +87,7 @@ function gfd_backend_cases(): array
 {
     mt_srand(9);
     $x = fn($s, $sc = 1.0, $o = 0.0) => (new Cast(gfd_rand($s, $sc, $o), DType::Float32))->compute();
+    $sn = fn(array $shape, float $scale, int $seed) => (function () use ($shape, $scale, $seed) { $v = []; for ($q = 0, $n = array_product($shape); $q < $n; $q++) $v[] = $scale * sin(1.7 * $q + 2.3 * $seed); return Buffers\Buffer::fromString(pack('g*', ...$v))->view(DType::Float32, $shape); })();
     $pos = gfd_ints([1], [4]);
     $cases = [
         'slices, pads, concat' => [['a' => $x([5, 6])], fn($i) => [new Slice($i['a'], [[1, 4], [null, null, 2]]), new Pad($i['a'], [[1, 0], [0, 2]], 0.5), new Concat([$i['a'], new Exp($i['a'])], 1)]],
@@ -110,6 +111,9 @@ function gfd_backend_cases(): array
         'causal_conv1d' => [['a' => $x([1, 3, 6]), 's' => $x([1, 6, 3]), 'w' => $x([6, 4])], fn($i) => array_values((new CausalConv1d($i['a'], $i['s'], $i['w'], true))->results)],
         'gated_delta_rule' => [['q' => $x([1, 3, 2, 8]), 'k' => $x([1, 3, 2, 8]), 'v' => $x([1, 3, 4, 8]), 'g' => $x([1, 3, 4], 0.5), 'b' => $x([1, 3, 4], 0.5), 's' => $x([1, 4, 8, 8], 0.3)],
             fn($i) => array_values((new GatedDeltaRule($i['q'], $i['k'], $i['v'], new Neg(new Exp($i['g'])), new Sigmoid($i['b']), $i['s']))->results)],
+        /* (its inputs come from a sine, not from mt_rand: the draws of the cases before it, and the loss weights drawn after them, stay as they were) */
+        'ssm_scan' => [['x' => $sn([1, 3, 4, 8], 1.0, 1), 'dt' => $sn([1, 3, 4], 0.5, 2), 'a' => $sn([4], 0.5, 3), 'b' => $sn([1, 3, 2, 6], 1.0, 4), 'c' => $sn([1, 3, 2, 6], 1.0, 5), 's' => $sn([1, 4, 8, 6], 0.3, 6)],
+            fn($i) => array_values((new SsmScan($i['x'], $i['dt'], new Neg(new Exp($i['a'])), $i['b'], $i['c'], $i['s']))->results)],
     ];
     return $cases;
 }
