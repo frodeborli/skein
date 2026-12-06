@@ -149,12 +149,14 @@ final class Tokenizer
         }
         $pre = $meta['tokenizer.ggml.pre'] ?? 'default';
         $pre = ['dbrx' => 'llama-bpe', 'smaug-bpe' => 'llama-bpe', 'refact' => 'smollm', 'starcoder' => 'smollm', 'codeshell' => 'smollm'][$pre] ?? $pre;   // (llama.cpp's groups: dbrx is "same as llama3" (Phi-4); refact and starcoder cut digits singly, as smollm (Granite 3 MoE))
+        $ignoreMerges = $pre === 'lfm2';   // (llama.cpp: Llama 3's pre-tokenizer, a word that is a token whole is that token)
+        if ($ignoreMerges) $pre = 'llama-bpe';
         $tokens = $meta['tokenizer.ggml.tokens'];
         $types = $meta['tokenizer.ggml.token_type'] ?? [];
         $added = [];
         foreach ($types as $id => $t) if ($t === 3 || $t === 4) $added[] = ['id' => $id, 'content' => $tokens[$id]];
         return new self([
-            'model' => ['type' => 'BPE', 'vocab' => array_flip($tokens), 'merges' => $meta['tokenizer.ggml.merges'] ?? []],
+            'model' => ['type' => 'BPE', 'vocab' => array_flip($tokens), 'merges' => $meta['tokenizer.ggml.merges'] ?? [], 'ignore_merges' => $ignoreMerges],
             'added_tokens' => $added,
             'pre_tokenizer' => self::GGUF_PRE[$pre] ?? throw new \RuntimeException("The GGUF pre-tokenizer '$pre' is not known here"),
             'post_processor' => ($meta['tokenizer.ggml.add_bos_token'] ?? true) && isset($meta['tokenizer.ggml.bos_token_id'])   /* a BOS before the text, as the file says (llama.cpp adds one where the file does not say: Llama 3) */

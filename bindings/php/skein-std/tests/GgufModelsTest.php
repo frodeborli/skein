@@ -70,6 +70,40 @@ t("gguf: Gemma 2's soft-capped attention scores and final logits (architecture g
     }
 });
 
+t("gguf: LFM3 1.7B (architecture lfm3: short-convolution layers and gated sliding-window / global attention layers, sandwich norms) follows llama.cpp's logits (CPU, SKEIN_LLAMA_GREEDY, a llama.cpp with lfm3); with another rotary base on the sliding layers it does not", function () {
+    ini_set('memory_limit', '-1');
+    $f = (getenv('SKEIN_GGUF_MODELS') ?: '') . '/lfm3-1.7b.gguf';
+    if (!is_file($f) || !getenv('SKEIN_LLAMA_GREEDY')) { echo "     (skipped: set SKEIN_GGUF_MODELS to a directory with lfm3-1.7b.gguf (ollama's lfm3:1.7b-q4_K_M), and SKEIN_LLAMA_GREEDY)\n"; return; }
+    $n = 12;
+    $o = json_decode((string)shell_exec('CUDA_VISIBLE_DEVICES= ' . escapeshellarg(getenv('SKEIN_LLAMA_GREEDY')) . " " . escapeshellarg($f) . " $n " . escapeshellarg("The history of the Hanseatic League begins in the twelfth century, when merchants from") . ' 2>/dev/null'), true);
+    if (!is_array($o) || !isset($o['ids'])) { echo "     (skipped: SKEIN_LLAMA_GREEDY has no lfm3)\n"; return; }
+    $np = count($o['prompt']);
+    $model = Skein\models\load($f, Buffers\DType::Float32, project: new Skein\Project(matmulPrecision: 'highest'));
+    check($model instanceof Skein\models\Lfm3 && $model->config['conv_L_cache'] == 7, 'the builder is Lfm3 with the file\'s convolution length');
+    $opts = ['backend' => 'reference'];
+    foreach (Skein\backends()['ggml'] ?? [] as $d) { $opts = ['backend' => 'ggml', 'device' => $d]; break; }
+    $run = function (Skein\models\CausalLM $m) use ($o, $np, $n, $opts) {
+        $gen = new Skein\models\Generator($m, $np + $n + 8, $opts);
+        $gen->feed(array_slice($o['prompt'], 0, -1));
+        $seq = array_merge($o['prompt'], array_column($o['ids'], 0));
+        $r = [];
+        for ($k = 0; $k < $n; $k++) {
+            $gen->step($seq[$np - 1 + $k], true);
+            $l = $gen->logits()->jsonSerialize()[0];
+            $r[] = $l[$o['ids'][$k][0]] - $o['ids'][$k][2];
+        }
+        return array_sum(array_map('abs', $r)) / $n;
+    };
+    $top = array_sum(array_map('abs', array_column($o['ids'], 2))) / $n;
+    $mean = $run($model);
+    gc_collect_cycles();
+    check($mean < 0.02 * $top, sprintf('the logits differ from llama.cpp\'s by %.3f on average (top logits %.1f)', $mean, $top));
+    $m = new Skein\models\Lfm3($model->weights, ['rope_local_base_freq' => 1000000.0] + $model->config, Buffers\DType::Float32, cacheDtype: $model->cacheDtype, project: new Skein\Project(matmulPrecision: 'highest'));
+    $m->cacheLayout = $model->cacheLayout;
+    $mean0 = $run($m);
+    check($mean0 > 3 * $mean, sprintf('with the sliding layers at the global base the logits differ by %.3f on average, with the file\'s %.3f', $mean0, $mean));
+});
+
 t("gguf: Gemma 4 E2B (architecture gemma4: per-layer head dimensions, the last 20 layers sharing the keys and values of earlier ones, per-layer embeddings, the gemma4 tokenizer) follows llama.cpp's tokens and logits (CPU, SKEIN_LLAMA_GREEDY); without the shared keys and values it does not", function () {
     $f = (getenv('SKEIN_GGUF_MODELS') ?: '') . '/gemma4-e2b.gguf';
     if (!is_file($f) || !getenv('SKEIN_LLAMA_GREEDY')) { echo "     (skipped: set SKEIN_GGUF_MODELS to a directory with gemma4-e2b.gguf (ollama's gemma4:e2b), and SKEIN_LLAMA_GREEDY)\n"; return; }

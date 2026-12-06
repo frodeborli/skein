@@ -14,7 +14,7 @@ $bytes = fn($t) => ($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\Cpu
 foreach (array_filter(Skein\backends()['ggml'], fn($d) => str_starts_with($d, 'ggml-cuda')) as $name) {
     $dev = new Skein\ggml\Device($name);
     $bad = 0; $n = 0;
-    foreach ([[DType::Float16, 4, 384, true], [DType::Float32, 4, 384, true], [DType::Float16, 3, 256, false], [DType::Float32, 5, 128, false], [DType::Float16, 4, 1024, true], [DType::Float16, 4, 200, true]] as [$dt, $K, $C, $silu]) {
+    foreach ([[DType::Float16, 7, 2048, true], [DType::Float32, 7, 256, false], [DType::Float16, 4, 384, true], [DType::Float32, 4, 384, true], [DType::Float16, 3, 256, false], [DType::Float32, 5, 128, false], [DType::Float16, 4, 1024, true], [DType::Float16, 4, 200, true]] as [$dt, $K, $C, $silu]) {
         foreach (['in order' => [0, 1, 2], 'permuted' => [2, 0, 1], 'with gaps' => [5, 1, 3], 'every slot' => [3, 1, 0, 2, 5, 4]] as $what => $slots) {
             foreach ([false, true] as $fresh) {
                 $B = count($slots);
@@ -50,4 +50,4 @@ foreach (array_filter(Skein\backends()['ggml'], fn($d) => str_starts_with($d, 'g
 }
 ?>
 --EXPECTREGEX--
-(ggml-cuda:\d+: 48 cases, 0 wrong\n?)+
+(ggml-cuda:\d+: 64 cases, 0 wrong\n?)+

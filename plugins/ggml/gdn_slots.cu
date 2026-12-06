@@ -135,7 +135,7 @@ extern "C" int skein_conv_slots(ggml_backend_t be, const void *x, void *pool, co
 		if (f16) { if (silu) SKEIN_CONV_SLOTS_T(half, k, true); else SKEIN_CONV_SLOTS_T(half, k, false); } \
 		else { if (silu) SKEIN_CONV_SLOTS_T(float, k, true); else SKEIN_CONV_SLOTS_T(float, k, false); } break;
 	switch (K) {
-	SKEIN_CONV_SLOTS(3) SKEIN_CONV_SLOTS(4) SKEIN_CONV_SLOTS(5) SKEIN_CONV_SLOTS(9) SKEIN_CONV_SLOTS(15)
+	SKEIN_CONV_SLOTS(3) SKEIN_CONV_SLOTS(4) SKEIN_CONV_SLOTS(5) SKEIN_CONV_SLOTS(6) SKEIN_CONV_SLOTS(7) SKEIN_CONV_SLOTS(8) SKEIN_CONV_SLOTS(9) SKEIN_CONV_SLOTS(15)
 	default: return 2;
 	}
 #undef SKEIN_CONV_SLOTS
