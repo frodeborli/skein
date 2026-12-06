@@ -793,6 +793,14 @@ static bool resolve_policy(sk_context *ctx, std::vector<std::string> &opts, Poli
 	return true;
 }
 
+bool apply_policy_of(std::vector<std::string> opts, sk_program &p)
+{
+	Policy pol;
+	if (!resolve_policy(nullptr, opts, pol)) return false;
+	pol.apply(p);
+	return true;
+}
+
 static std::string option_of(const std::vector<std::string> &opts, const char *key)
 {
 	size_t n = strlen(key);

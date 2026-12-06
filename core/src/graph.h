@@ -287,6 +287,9 @@ void devices_rpc_env();                   /* SKEIN_DEVICES' rpc:// servers into 
 /* placement (placement.cpp) */
 struct PlacedStage { std::string target, device, phys; uint64_t total = 0; BackendRec *be = nullptr; void *plan = nullptr; uint64_t w = 0, s = 0, a = 0, ws = 0; };
 void placed_stages(void *plan, std::vector<PlacedStage> &out);
+/* the policy the options resolve to (prefer, matmul_precision, deterministic, fused_kernels, numerics: what plan_for() gives a program it compiles)
+ * written into p; false when an option's value is not valid */
+bool apply_policy_of(std::vector<std::string> opts, sk_program &p);
 sk_status placement_estimate(const Prog &prog, const std::vector<sk_scalar> &scalars, const std::vector<std::string> &opts, const std::string &caps, double *seconds,
 	std::map<std::string, double> *links, std::map<std::string, uint64_t> *bytes = nullptr, std::map<std::string, uint64_t> *workspace = nullptr, std::map<std::string, uint64_t> *working = nullptr);   /* step 8: seconds per run of a placement planned with caps (nothing compiled) */   /* the stages of the current placement (on the host: left out) */
 

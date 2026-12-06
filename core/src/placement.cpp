@@ -807,7 +807,11 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 			}
 			ops[(size_t)i * nd + d] = o > 1 ? o - 1 : 0;
 			bytes[(size_t)i * nd + d] = b;
-			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: %s decomposes step %u (%s): %u operations, %" PRIu64 " bytes, peak %" PRIu64 "\n", ac.devs[d]->name, i, s.op_name, o, b, (uint64_t)pk);
+			if (getenv("SKEIN_PLACE_DEBUG")) {
+				char why[256] = "";
+				backend_claims(be, ask, i, why, sizeof why);
+				fprintf(stderr, "placement: %s decomposes step %u (%s): %u operations, %" PRIu64 " bytes, peak %" PRIu64 " (%s)\n", ac.devs[d]->name, i, s.op_name, o, b, (uint64_t)pk, why);
+			}
 			peak[(size_t)i * nd + d] = ac.devs[d]->emulated_f32 ? std::max(pk, pke) : pk;   /* (a loop's Float32 products, emulated on that device) */
 		}
 	}
@@ -1964,6 +1968,10 @@ sk_status placement_estimate(const Prog &prog, const std::vector<sk_scalar> &sca
 	q.p.param_paths = prog.param_paths.data();
 	q.p.param_offsets = prog.param_offsets.data();
 	q.p.nparams = (uint32_t)prog.params.size();
+	/* (widen round 7) the policy of the graph's options, as plan_for() applies it: prog's own is that of whichever plan was made of it last, or
+	 * none (prefer unset, fused kernels off). Without it, the claims that depend on it (attention and attention_grad need fused kernels) were
+	 * refused here, and the arrangement counted a LoRA step's attention as its decomposition over [B, H, T, T] */
+	if (!apply_policy_of(opts, q.p)) return last_status();
 	void *plan = nullptr;
 	sk_status st = p_compile(nullptr, &q.p, ov.data(), ov.size(), &plan);
 	if (st != SK_OK) return st;

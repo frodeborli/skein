@@ -1505,6 +1505,14 @@ std::string project_caps(const sk_graph *g)
 				if (!prog || m > est) { est = m; prog = e.second->prog; scalars = e.second->scalars; }
 			}
 		}
+		/* (widen round 7) its options with the policy its plans are made under (the project's settings, the graph's own, its config: as
+		 * graph_options(), without the budgets, which are this): the estimate applies that policy (placement_estimate) */
+		std::vector<std::string> opts = project_policy(g);
+		opts.insert(opts.end(), g->options.begin(), g->options.end());
+		{
+			std::lock_guard<std::mutex> cl(g->config->mu);
+			opts.insert(opts.end(), g->config->kv.begin(), g->config->kv.end());
+		}
 		std::lock_guard<std::mutex> l(p->mu);
 		auto it = p->members.find(g);
 		if (it == p->members.end()) {
@@ -1512,7 +1520,7 @@ std::string project_caps(const sk_graph *g)
 			m.name = graph_name(g); m.rank = g->proj_rank; m.ts = ts; m.seq = p->member_seq++; m.est = est;
 			it = p->members.emplace(g, m).first;
 		} else if (est > it->second.est) it->second.est = est;
-		if (prog && (!it->second.prog || est >= it->second.est)) { it->second.prog = prog; it->second.scalars = scalars; it->second.opts = g->options;
+		if (prog && (!it->second.prog || est >= it->second.est)) { it->second.prog = prog; it->second.scalars = scalars; it->second.opts = opts;
 			/* (round 99) the project's own cache with it: the arrangement's estimates read the device profile its placements read (they read
 			 * the default one: a project's profile left out of the choice) */
 			if (!p->cache_dir.empty()) it->second.opts.push_back("project_cache=\"" + p->cache_dir + "\""); }
