@@ -425,6 +425,7 @@ void handle(const std::shared_ptr<Client> &cp, Frame &f)
 			Program P; get_program(in, P);
 			char why[1024] = "";
 			bool ok = !be->supports || be->supports(be->state, &P.p, why, sizeof why);
+			if (!ok) say("%s: ERROR: the backend does not take a program of %u steps: %s%s", c.peer.c_str(), P.p.nsteps, why, strstr(why, "ggml refused the shapes") ? " (a ggml assert caught while translating: a bug to report, not a normal refusal)" : "");
 			Out o; o.u8(ok); o.str(why); c.send(M_OK, id, o.b); return;
 		}
 		case M_CLAIMS: {

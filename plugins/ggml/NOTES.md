@@ -999,3 +999,18 @@ ggml-cuda's flash attention takes a head dimension of 512 only over key lengths 
 
 ggml-cuda's ssm_conv takes kernel sizes 3, 4, 5, 9 and 15 only (it asserts on the others while supports_op says yes; LFM3's short convolution has 7 taps). causal_conv1d on CUDA now makes a kernel of fewer taps one of those sizes with zero taps in front of the taps and of the window (the same sums, in the same order); the slot-pool kernel (gdn_slots.cu) also takes 6, 7 and 8. Tests: tests/ggml/conv_kernel_sizes.phpt, conv_slots.phpt (K 7).
 LFM3 1.7B Q4_K_M on the 3090: decode B=1 382 tok/s (llama.cpp 378), B=8 1506 (llama.cpp 2387, not investigated), prefill 512 10377 (llama.cpp 12993). The model is noise-sensitive: llama.cpp's own CPU and GPU runs differ at every one of the eight prompts; against its GPU run Skein has 3 broken positions (the CPU arbiter keeps 1, 2 stay), against its CPU run 1 (gap 0.26); Skein's free-run tokens equal llama.cpp's CPU run on prompt 5.
+
+## Archs round 6: ggml asserts while translating are refusals (skein-node)
+
+A program arrives at a skein-node from a client, so a shape ggml asserts on must not abort the node. While translate() runs, ggml's abort
+callback throws `GgmlRefused` (gated by a thread_local, so an assert on any other thread aborts as before); translate() catches it and answers
+"unsupported" with the step, operation, dims and operand dims, and the node logs it as an ERROR. The plan's contexts are the plan's own (no
+backend buffers exist before compile), so a refused translation leaves nothing behind but a freed Plan.
+
+- It relies on unwind tables in libggml (the GCC and Clang defaults on x86-64 and aarch64; a build without them terminates as before), and on
+  no ggml lock being held at the assert (true for the graph builders, not for ggml_init).
+- The primary defence is the fix itself. An assert caught here is a bug to report and fix, not a normal path. The one found this way:
+  translate's dequantised-weight memo was keyed by the weight's host bytes, null when a node checks a program without them, so every
+  block-quantised product took the first one's weight (Nemotron-H 30B prefill; node_quantised_products.phpt). Keys made from pointers must have
+  a step-based form when there are no bytes.
+- Tests: node_refuses_bad_shapes.phpt (the hook SKEIN_GGML_TEST_REFUSE; a good program runs on the same node afterwards).

@@ -981,6 +981,12 @@ std::map<int, std::weak_ptr<SharedAlloc>> shared_allocs;   /* device -> its memo
 
 /* the address of a large input before it is bound or uploaded (never read: every run binds or uploads it first) */
 alignas(256) char lazy_mark[256];
+/* (archs round 6) translate() runs where a client's program arrives (skein-node's supports and compile): a shape ggml refuses (its GGML_ASSERT in a reshape, a view) must not abort the
+ * process. While translating, ggml's abort callback throws: translate() answers "unsupported" with ggml's message and the step */
+thread_local bool tl_translating = false;
+thread_local int32_t tl_translating_step = -1;
+thread_local const sk_step *tl_translating_at = nullptr;
+struct GgmlRefused : std::runtime_error { using std::runtime_error::runtime_error; };
 
 struct InSpec { int32_t step; int index; ggml_tensor *leaf = nullptr; int dt = -1; bool alias_target = false; int layout = 0;
                 int64_t bound = 0; };   /* bound: integer arithmetic here takes its values within it (exact_ints()): checked when uploaded; 0: none */
@@ -2829,7 +2835,12 @@ bool Tr::step(uint32_t i)
 {
 	const sk_step &s = p->steps[i];
 	int64_t ne[4];
+	tl_translating_step = (int32_t)i;
+	tl_translating_at = &s;
 
+	if (s.kind == SK_STEP_INPUT && s.dim_names && getenv("SKEIN_GGML_TEST_REFUSE")) {   /* (a test hook: an input with a dimension named __refuse__ makes ggml assert here, as a program with shapes it refuses) */
+		for (int d = 0; d < s.ndim; d++) if (s.dim_names[d] && !strcmp(s.dim_names[d], "__refuse__")) { ggml_tensor *t = ggml_new_tensor_1d(in, GGML_TYPE_F32, 4); ggml_reshape_1d(g, t, 5); }
+	}
 	if (s.kind == SK_STEP_INPUT) {
 		if (!ne_of(s, ne)) return false;
 		ggml_type t = gtype(s.dtype);   /* (a Float64 scalar input, AdamW's hyperparameters: held as Float32) */
@@ -3776,7 +3787,9 @@ bool Tr::step(uint32_t i)
 					if (!qb && !check) return no("a block-quantised weight that is not in host memory");
 					int64_t wne[4] = { wt->ne[0], wt->ne[1], wt->ne[2], wt->ne[3] }, n = ggml_nelements(wt);
 					bool half = src.dtype == SK_FLOAT16;
-					char key[48]; snprintf(key, sizeof key, "dq:%p%s", (const void *)qb, half ? "h" : "");
+					char key[48];   /* (checking, without the bytes: the step, not a null pointer that every weight would share, whatever its shape) */
+					if (qb) snprintf(key, sizeof key, "dq:%p%s", (const void *)qb, half ? "h" : "");
+					else snprintf(key, sizeof key, "dq:step%d%s", (int)src.operands[0], half ? "h" : "");
 					auto memo = dq_made.find(key);
 					if (memo != dq_made.end()) { wt = memo->second; goto dq_done; }   /* (a weight read by several products of the plan: dequantised once) */
 					{
@@ -5712,7 +5725,7 @@ void squeeze(const sk_program *src, Squeezed &q)
 }
 
 /* builds the graph of p into pl (check: only whether it can) */
-bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t whylen)
+bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_t whylen)
 {
 	Squeezed sq;
 	squeeze(p0, sq);
@@ -5907,6 +5920,29 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 		if (!own_op(t) && !ggml_backend_supports_op(backend_of(pl->dev), t)) { snprintf(why, whylen, "ggml on %s does not run %s of %s [%lld, %lld, %lld, %lld] (from %s)", devs[pl->dev].name.c_str(), ggml_op_desc(t), ggml_type_name(t->type), (long long)t->ne[0], (long long)t->ne[1], (long long)t->ne[2], (long long)t->ne[3], t->src[0] ? ggml_type_name(t->src[0]->type) : "-"); return false; }
 	}
 	return true;
+}
+
+bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t whylen)
+{
+	tl_translating = true; tl_translating_step = -1; tl_translating_at = nullptr;
+	try {
+		bool ok = translate_impl(pl, p0, check, why, whylen);
+		tl_translating = false;
+		return ok;
+	} catch (const GgmlRefused &e) {
+		tl_translating = false;
+		const sk_step *s = tl_translating_at;
+		std::string dims;
+		for (int d = 0; s && d < s->ndim && d < SK_MAX_NDIM; d++) dims += (d ? "," : "") + std::to_string(s->dims ? s->dims[d] : -1);
+		for (int k = 0; s && k < (int)s->noperands; k++) {   /* (and its operands': what ggml was handed) */
+			const sk_step &o = p0->steps[s->operands[k]];
+			dims += k ? "; " : "] from [";
+			for (int d = 0; d < o.ndim && d < SK_MAX_NDIM; d++) dims += (d ? "," : "") + std::to_string(o.dims ? o.dims[d] : -1);
+			if (k + 1 == (int)s->noperands) dims += "]";
+		}
+		snprintf(why, whylen, "ggml refused the shapes of step %d (operation %d, dims [%s], %d operands): %s", tl_translating_step, s ? (int)s->op : -1, dims.c_str(), s ? (int)s->noperands : 0, e.what());
+		return false;
+	}
 }
 
 /* ---- run ---- */
@@ -8386,7 +8422,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	 * handler (GGML_NO_BACKTRACE) */
 	if (!getenv("GGML_BACKTRACE")) {
 		setenv("GGML_NO_BACKTRACE", "1", 0);
-		ggml_set_abort_callback([](const char *message) { fprintf(stderr, "ggml: %s\n", message); fflush(stderr); });
+		ggml_set_abort_callback([](const char *message) { if (tl_translating) throw GgmlRefused(message); fprintf(stderr, "ggml: %s\n", message); fflush(stderr); });
 	}
 	ggml_log_set([](ggml_log_level level, const char *text, void *) { if (level >= GGML_LOG_LEVEL_WARN) fputs(text, stderr); }, nullptr);   /* ggml's chatter off */   /* products with quantised weights in floating point: the activation is not quantised */
 	/* SKEIN_GGML_RPC=host:port[,host:port...]: the devices of those ggml-rpc servers (ggml-rpc-server) as devices "ggml-rpc:N", when ggml was
