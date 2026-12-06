@@ -1484,7 +1484,8 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 				(*ops)++;
 				if (s.dtype >= 0 && s.ndim >= 0) {
 					for (int a = 0; a < s.ndim; a++) n *= s.dims[a] > 0 ? (uint64_t)s.dims[a] : 1;
-					n = (n * desc(s.dtype).bits + 7) / 8;
+					/* (widen round 9) a Float16 or BFloat16 product: held as ggml makes it, in Float32 (its readers widen it anyway) */
+					n = s.op == SKOP_MATMUL && (s.dtype == SK_BFLOAT16 || s.dtype == SK_FLOAT16) ? 4 * n : (n * desc(s.dtype).bits + 7) / 8;
 					*bytes += n;
 					largest = std::max(largest, n);
 					bool view = s.op == SKOP_RESHAPE || s.op == SKOP_PERMUTE_DIMS || s.op == SKOP_SLICE || s.op == SKOP_BROADCAST_TO;   /* (backends make these views, or read them as they are) */
@@ -1498,6 +1499,20 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 				}
 			}
 			*peak = std::max(*peak, live);
+			if (s.kind == SK_STEP_OP && (s.dtype == SK_BFLOAT16 || s.dtype == SK_FLOAT16) && s.ndim >= 0 && (s.op == SKOP_MATMUL || elementwise_op(s.op) || SKOP_IS_NAMED(s.op))) {
+				/* (widen round 9) a Float16 or BFloat16 product, element-wise operation or kernel computed in Float32 (ggml's products write Float32,
+				 * its element-wise kernels read it): while it runs, its result in Float32 and its 16-bit operands widened, beyond the values (place.c's
+				 * bf16_staging() for a stage's own steps; the loop's were not counted: a checkpointed BFloat16 loop held 1.3 times its estimate) */
+				uint64_t w = s.op == SKOP_MATMUL ? 0 : 2 * n;
+				for (uint32_t j = 0; j < s.noperands; j++) {
+					const sk_step &o = st[s.operands[j]];
+					if (o.dtype != SK_BFLOAT16 && o.dtype != SK_FLOAT16) continue;
+					uint64_t m = 4;
+					for (int a = 0; a < o.ndim; a++) m *= o.dims[a] > 0 ? (uint64_t)o.dims[a] : 1;
+					w += m;
+				}
+				*peak = std::max(*peak, live + w);
+			}
 			if (peak_emulated && s.kind == SK_STEP_OP && s.op == SKOP_MATMUL && s.noperands == 2 && st[s.operands[0]].dtype == SK_FLOAT32 && st[s.operands[1]].dtype == SK_FLOAT32
 				&& sk_step_precision(policy ? policy : &d->prog->p, &s) > SK_PRECISION_MEDIUM) {
 				auto by = [&](uint32_t k) { uint64_t m = 4; for (int a = 0; a < st[k].ndim; a++) m *= st[k].dims[a] > 0 ? (uint64_t)st[k].dims[a] : 1; return m; };

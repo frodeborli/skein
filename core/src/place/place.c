@@ -641,6 +641,9 @@ static void fit_error(const pctx *c, const pdev *devs, uint32_t nd, const bool *
 			if (c->in->decomp_peak && nd && c->in->decomp_peak[(size_t)c->op_step[q] * nd] > xm) xm = c->in->decomp_peak[(size_t)c->op_step[q] * nd];
 		}
 		mx = sacc_acts(&a, c, c->n) + xm;
+		if (getenv("SKEIN_PLACE_DEBUG"))
+			fprintf(stderr, "placement: does not fit: weights %" PRIu64 ", state %" PRIu64 " + results %" PRIu64 ", activations %" PRIu64 " = exec %" PRIu64 " peak %" PRIu64 " end %" PRIu64 " fused %" PRIu64 " largest %" PRIu64 " param-sized %" PRIu64 " (x%d) ops %u decompositions %" PRIu64 "\n",
+				w, st, outb, mx, a.exec, a.peak, c->cross_max[c->n] + a.outs, a.fused, a.maxstep, a.named, SK_PLACE_MARGIN_PARAM_SIZED, a.nops, xm);
 		sacc_free(&a);
 	}
 	for (uint32_t i = 0; i < nd; i++) {
