@@ -169,9 +169,9 @@ Spread check (round 6, for noise-sensitive models where the arbiter fails): teac
 | ornith-9b | kept under the arbiter (313 equal positions; 6 of 8 prompts diverge) | 1/1 | 116.7 / 605.7 | 122.18 / 337.84 | 2884.4 | 3641.3 |
 | phi4-14b | kept (572 equal positions; 6 of 8 prompts diverge) |  | 79.3 / 392.3 | 81.08 / 240.03 | 2195.5 | 2920.4 |
 | qwen2.5-7b | BROKEN (arbiter does not clear it) (444 equal positions; 6 of 8 prompts diverge) | 0/2 | 133.2 / 724.8 | 148 / 423.67 | 3843 | 4970.5 |
-| qwen2.5vl-3b | no reference (see notes) |  | 248.2 / 921 | - / - | - | - |
+| qwen2.5vl-3b | no llama.cpp reference; against vLLM's text model on the HF checkpoint, bf16: kept (705 equal positions, the 3 differences at exact ties, gap 0) |  | 248.2 / 921 | - / - | - | - |
 | qwen3-8b | kept (565 equal positions; 4 of 8 prompts diverge) |  | 120 / 656.6 | 131.22 / 407.26 | 3420.3 | 4029.2 |
-| qwen3-vl-2b | no reference (see notes) |  | 370.2 / 1249.9 | - / - | 9361.5 | - |
+| qwen3-vl-2b | no llama.cpp reference; against vLLM's text model on the HF checkpoint, bf16: kept (472 equal positions, the 6 differences at exact ties, gap 0) |  | 370.2 / 1249.9 | - / - | 9361.5 | - |
 | qwen3.8-27b | kept (682 equal positions; 4 of 8 prompts diverge) |  | 41.4 / 226.6 | 38.06 / 107.05 | 1049.7 | 1258.3 |
 | qwen38-35b | kept (303 equal positions; 7 of 8 prompts diverge) |  | 149 / 523 | 146.52 / 421.32 | 2552.1 | 3434.6 |
 
@@ -191,3 +191,5 @@ Open: see runs/archs/round2.md and round3.md.
 Round 6 (2026-12-06): Mamba2 as the named operation `ssm_scan` (ggml_ssm_scan on ggml-cuda for d_state 128 or 256 and head dimensions in 16s, the quadratic dual form elsewhere); Nemotron-H 4B (Q4_K_M, 3090): decode 173 / 584 tok/s (B=1 / 8), prefill 512 5431 against llama.cpp 228 / 697 / 6856 (expression before: 128 / 307 / 2985), greedy contract kept on 8 prompts (666 equal positions).
 Nemotron-H MoE 30B (nemotron-3.5-lightning, Q5_0+Q8_0 experts, 25.4 GB; reference llama.cpp CPU, black's RTX PRO 6000 inside the 40 GB share, Skein native there): the greedy contract has three breaks outside the tie (prompt 1 token 50, gap 0.283; prompt 2 token 1, 0.377; prompt 7 token 106, 0.471), all inside the reference spread: Skein vs llama.cpp CPU mean 0.216, max 1.083 |dlogit| against llama.cpp GPU vs CPU 0.191, 1.916 (limits 1.25x and 1.5x: 0.239, 2.87): within reference spread, the three breaks count as noise. Decode 218.3 / 802.6 tok/s (B=1 / 8), prefill 512 6635.9 against llama.cpp 318.1 / 988.5 / 11983.9 (0.69x, 0.81x, 0.55x).
 Within reference spread (rule of round 6, for noise-sensitive models where the CPU arbiter fails): Skein vs llama.cpp CPU mean <= 1.25x and max <= 1.5x of llama.cpp's own GPU vs CPU over the same positions (8 prompts, stride 16). LFM3 1.7B and Nemotron-H 4B pass (method section above).
+
+Qwen-VL text references (archs round 6): llama.cpp cannot serve ollama's qwen25vl/qwen3vl GGUFs, so the reference is vLLM's text model (TEXT_ONLY=1, the greedy protocol of compare.php) on the Hugging Face checkpoints Qwen/Qwen2.5-VL-3B-Instruct and Qwen/Qwen3-VL-2B-Instruct, bf16, and Skein runs the same directories: load() now builds the text model of model_type qwen2_5_vl, qwen3_vl_text and qwen3_vl (M-RoPE with equal positions is plain RoPE; the vision tower's tensors are not read; skein-std test 'the text model of a qwen3_vl / qwen2_5_vl checkpoint'). Skein on the Q4/Q6 GGUFs against the bf16 reference breaks the contract (171 and 209 equal positions, first differences 0..2 logits apart): quantisation, not the builder.

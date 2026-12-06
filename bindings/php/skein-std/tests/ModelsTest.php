@@ -702,3 +702,40 @@ t('round 102: a Llama 3.1 GGUF (LLAMA31_Q4_GGUF; LLAMA31_DIR: the checkpoint) sc
     check($worst < 1e-6, "rope_freqs and rope_freq_factors() differ by $worst");
     check(min($a) === 1.0 && max($a) === 8.0, 'the factors are divisors from 1 to the scaling factor 8: ' . min($a) . ' .. ' . max($a));
 });
+
+foreach (['qwen3_vl', 'qwen2_5_vl'] as $vl) {
+    t("models: (archs round 6) the text model of a $vl checkpoint (a multimodal model's layout and configuration) runs as the Llama it is: llama-tiny's tensors under the $vl names give transformers' logits and greedy tokens", function () use ($vl) {
+        $src = __DIR__ . '/data/llama-tiny';
+        $d = sys_get_temp_dir() . "/skein-$vl-" . getmypid();
+        @mkdir($d);
+        register_shutdown_function(function () use ($d) { array_map('unlink', glob("$d/*")); @rmdir($d); });
+        $raw = file_get_contents("$src/model.safetensors");
+        $n = unpack('P', substr($raw, 0, 8))[1];
+        $h = json_decode(substr($raw, 8, $n), true);
+        if ($vl === 'qwen3_vl') {   /* the language model under model.language_model., a vision tower's tensor next to it */
+            $h2 = [];
+            foreach ($h as $k => $v) $h2[str_starts_with($k, 'model.') ? 'model.language_model.' . substr($k, 6) : $k] = $v;
+            $h = $h2;
+        }
+        $hj = json_encode($h);
+        $hj .= str_repeat(' ', (8 - strlen($hj) % 8) % 8);
+        file_put_contents("$d/model.safetensors", pack('P', strlen($hj)) . $hj . substr($raw, 8 + $n));
+        $c = json_decode(file_get_contents("$src/config.json"), true);
+        unset($c['rope_parameters']);
+        if ($vl === 'qwen3_vl') {
+            $c['model_type'] = 'qwen3_vl_text';
+            $c['rope_theta'] = 10000.0;
+            $c['rope_scaling'] = ['mrope_interleaved' => true, 'mrope_section' => [2, 3, 3], 'rope_type' => 'default'];
+            $c = ['model_type' => 'qwen3_vl', 'tie_word_embeddings' => true, 'text_config' => $c];
+        } else {
+            $c['model_type'] = 'qwen2_5_vl';
+            $c['rope_theta'] = 10000.0;
+            $c['rope_scaling'] = ['type' => 'mrope', 'mrope_section' => [2, 3, 3]];
+        }
+        file_put_contents("$d/config.json", json_encode($c));
+        copy("$src/expected.json", "$d/expected.json");
+        [$logits, $greedy, $exp] = run_tiny($d, 'reference');
+        close($logits, $exp['last_logits'], 2e-4, "$vl last logits");
+        check($greedy === array_slice($exp['argmax'], 0, count($greedy)), "$vl greedy: " . json_encode($greedy));
+    });
+}

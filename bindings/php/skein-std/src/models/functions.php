@@ -63,6 +63,13 @@ function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'au
     $m = match (true) {
         in_array($type, ['qwen3_5', 'qwen3_5_text'], true) => new Qwen3_5($weights, $config, $compute, $weights->has('model.language_model.embed_tokens.weight') ? 'model.language_model.' : 'model.', ...['cacheDtype' => $dtype] + $rt),
         in_array($type, ['llama', 'mistral', 'qwen2', 'qwen3', 'smollm3'], true) => new Llama($weights, $config, $compute, ...['cacheDtype' => kv_cache_dtype($dtype, $weights, $config, $note)] + $rt),
+        /* (archs round 6) the text model of Qwen2.5-VL (model.layers.*) and Qwen3-VL (model.language_model.layers.*, its configuration under text_config): a text prompt gives M-RoPE the same position
+         * in all three of its streams, which is plain RoPE; the vision tower's tensors are not read */
+        in_array($type, ['qwen2_5_vl', 'qwen3_vl_text', 'qwen3_vl'], true) => (function () use ($type, $weights, $config, $compute, $dtype, $rt, &$note) {
+            if ($type !== 'qwen2_5_vl') $weights = $weights->renamed('model.language_model.', 'model.');
+            $config = ['rope_scaling' => null, 'rope_parameters' => null] + $config;
+            return new Llama($weights, $config, $compute, ...['cacheDtype' => kv_cache_dtype($dtype, $weights, $config, $note)] + $rt);
+        })(),
         default => throw new \RuntimeException("No model builder for the model_type '$type'"),
     };
     $m->source = $dir;

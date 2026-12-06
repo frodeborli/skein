@@ -49,6 +49,20 @@ class Weights
         $this->names = array_keys($info['tensors']);
     }
 
+    /**
+     * (archs round 6) the tensors of the names that start with $from, as $to followed by the rest (the language model of a multimodal checkpoint, 'model.language_model.' as 'model.'), and the
+     * tensors outside 'model.' (lm_head) as they are; the others (the vision tower) are left out
+     */
+    public function renamed(string $from, string $to): static
+    {
+        $e = [];
+        foreach ($this->entries as $n => $t) {
+            if (str_starts_with($n, $from)) $e[$to . substr($n, strlen($from))] = $t;
+            elseif (!str_starts_with($n, 'model.')) $e[$n] = $t;
+        }
+        return new static($this->path, $e);
+    }
+
     /** @return list<string> */
     public function names(): array
     {
