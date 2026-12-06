@@ -229,6 +229,12 @@ t('Trainer (widen round 6): Float32 training keeps Float32 products (matmulPreci
     check($prec($t) !== 'high', 'BFloat16: ' . json_encode($prec($t)));
 });
 
+t('Trainer on one device keeps its backend options (widen round 7: they were dropped when devices named one device)', function () {
+    $t = new Trainer(load(__DIR__ . '/data/llama-tiny'), trainer_loss(), devices: ['ggml:ggml-cpu:0'], options: ['attention_grad_kernel' => 'off'], precision: DType::Float32, project: P());
+    $o = (new ReflectionProperty(Trainer::class, 'options'))->getValue($t);
+    check(($o['attention_grad_kernel'] ?? null) === 'off' && ($o['device'] ?? null) === 'ggml-cpu:0', json_encode($o));
+});
+
 t('Trainer on one device (widen round 6): placement() gives the plan of the one-device placement (it threw: "the graph\'s backend options list no \'devices\'"), on a GPU and on the reference backend', function () {
     $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));
     $data = next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 5]);

@@ -373,7 +373,7 @@ final class Trainer
         if (!$devices) return ['reference', [], null];
         $names = array_is_list($devices) ? $devices : array_keys($devices);   /* (a map: target => memory cap) */
         $measure = array_map(function ($t) { [$b, $d] = explode(':', $t, 2); return [$b, ['device' => $d]]; }, $names);
-        if (count($devices) === 1 && array_is_list($devices)) return [$measure[0][0], $measure[0][1], $measure];
+        if (count($devices) === 1 && array_is_list($devices)) return [$measure[0][0], $options + $measure[0][1], $measure];   /* (widen round 7: the options were dropped here) */
         return ['auto', $options + ['devices' => $devices], $measure];
     }
 
