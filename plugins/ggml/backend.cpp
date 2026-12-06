@@ -4711,9 +4711,10 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			}
 #endif
 		v[i] = { un(s.dtype, O(0).t, [&](ggml_tensor *x) { return ggml_silu(g, x); }), s.dtype };
-		/* (widen round 6) a Float16 or BFloat16 silu under prefer 'accuracy' (no fused kernels): kept in its dtype, so that ggml-cuda does not
-		 * fuse it with the product that reads it (its UNARY + MUL kernel keeps the silu unrounded) */
-		if (p->fused_kernels <= 0 && (s.dtype == SK_FLOAT16 || s.dtype == SK_BFLOAT16) && cuda && v[i].t->op == GGML_OP_UNARY) ggml_set_output(v[i].t);
+		/* (widen round 6) a Float16 or BFloat16 silu under prefer 'accuracy' (no fused kernels): marked an output, which ggml never fuses, so
+		 * that the device does not take it with the product that reads it (ggml-cuda's UNARY + MUL kernel, and ggml-vulkan's since ggml 1.0,
+		 * keep the silu unrounded) */
+		if (p->fused_kernels <= 0 && (s.dtype == SK_FLOAT16 || s.dtype == SK_BFLOAT16) && v[i].t->op == GGML_OP_UNARY) ggml_set_output(v[i].t);
 		return true;
 	case SKOP_GELU: case SKOP_SOFTMAX: {
 		ggml_tensor *x = f32(cont(O(0).t)), *r;
