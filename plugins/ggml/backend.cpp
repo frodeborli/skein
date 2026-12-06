@@ -3587,6 +3587,7 @@ bool Tr::step(uint32_t i)
 							if (last > 0 && n == k && k % last == 0 && rows == k && !getenv("SKEIN_GGML_NO_EXPERT_GROUP")) n_used = last;
 						}
 					}
+					if (n_used > 1023) n_used = 1;   /* (archs round 6: ggml-cuda's id helper keeps the experts a token uses in 10 bits and asserts above; each of the k rows has its own expert and activation, so any split of k into [n_used, n_tok] is the same product) */
 					const int64_t n_tok = k / n_used;
 					/* grouped products of more than 8 tokens: ggml-cuda's MMQ for Q4_K/Q5_K sums the minimums with the float sum of the activation it is given; given the
 					 * dequantised Q8_1 values (as a dense Q4_K product of many rows is, above) it is the definition's product, given the source it differs from it by
@@ -7758,6 +7759,28 @@ void g_units(void *, const sk_program *p, int32_t *unit_of)
 		g.push_back(ix);
 		if (p->steps[wh].noperands > 2 && p->steps[p->steps[wh].operands[2]].kind == SK_STEP_OP && p->steps[p->steps[wh].operands[2]].op == SKOP_CONSTANT) g.push_back(p->steps[wh].operands[2]);
 		for (int32_t k : g) unit_of[k] = (int32_t)i;
+	}
+	/* (archs round 6) the indexed products of a mixture, which build_step runs as ggml_mul_mat_id over the weights as they are (no gathered copy): matmul(x, permute(cast?(take(W, ids, 0)),
+	 * [0, 2, 1] or [0, 1, 3, 2])) with a 3-D weight, ids one dimension of the activation's batch, the activation one row per id (or one row). A placement folds a gather only
+	 * where it is such a group (asked of the plugin, not guessed from the program's shape), and keeps it in one stage */
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		if (!is((int32_t)i, SKOP_MATMUL) || p->steps[i].noperands < 2) continue;
+		const sk_step &m = p->steps[i];
+		int32_t pm = m.operands[1], ct = p->steps[pm].noperands ? p->steps[pm].operands[0] : -1;
+		if (!is(pm, SKOP_PERMUTE_DIMS) || ct < 0) continue;
+		const sk_step &bs = p->steps[pm], &a = p->steps[m.operands[0]];
+		bool perm_ok = (bs.ndim == 3 && bs.iv[0] == 0 && bs.iv[1] == 2 && bs.iv[2] == 1) || (bs.ndim == 4 && bs.iv[0] == 0 && bs.iv[1] == 1 && bs.iv[2] == 3 && bs.iv[3] == 2);
+		int32_t tk = is(ct, SKOP_CAST) ? p->steps[ct].operands[0] : ct;
+		if (!perm_ok || !is(tk, SKOP_TAKE) || p->steps[tk].noperands < 2 || p->steps[tk].iv[0] != 0) continue;
+		const sk_step &t = p->steps[tk];
+		int nd = bs.ndim;
+		if (p->steps[t.operands[0]].kind != SK_STEP_PARAM || p->steps[t.operands[0]].ndim != 3 || p->steps[t.operands[1]].ndim != nd - 2 || a.ndim != nd || a.dims[nd - 2] != 1) continue;
+		int64_t k = 1, rows = 1;
+		bool known = true;   /* (a symbolic dimension: the plugin checks it on the program it compiles) */
+		for (int d = 0; d < nd - 2; d++) { k *= p->steps[t.operands[1]].dims[d]; rows *= a.dims[d]; known = known && p->steps[t.operands[1]].dims[d] > 0 && a.dims[d] > 0; }
+		if ((known && (rows != 1 && rows != k)) || unit_of[tk] >= 0 || unit_of[pm] >= 0 || unit_of[i] >= 0) continue;
+		unit_of[tk] = unit_of[pm] = unit_of[i] = (int32_t)i;
+		if (ct != tk) unit_of[ct] = (int32_t)i;
 	}
 	/* random numbers (philox_as_floats): philox with its shifts, their scalars' casts and the casts to floats, which the plugin computes as one */
 	for (uint32_t i = 0; i < p->nsteps; i++) {

@@ -294,7 +294,7 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 		for (uint32_t q = 0; q < c->n; q++) {
 			int32_t t = c->op_step[q];
 			const sk_step *s = &p->steps[t];
-			if (s->kind != SK_STEP_OP || s->op != SKOP_TAKE || s->noperands < 2 || lk[t]) continue;
+			if (s->kind != SK_STEP_OP || s->op != SKOP_TAKE || s->noperands < 2 || lk[t] || !in->unit || in->unit[t] < 0) continue;   /* (only a gather a backend runs as an indexed product: its units) */
 			int32_t w = s->operands[0];
 			if (!(p->steps[w].kind == SK_STEP_PARAM || c->folded[w])) continue;
 			uint32_t n = 0, done = 0;
@@ -984,6 +984,37 @@ static bool lookup_take(const sk_program *p, const bool *is_out, uint32_t i, int
 	return ax == 0 && (front ? lookup_input(p, s->operands[1]) >= 0 : p->steps[s->operands[1]].kind == SK_STEP_INPUT);
 }
 
+/* (archs round 6) a take from a weight read only through casts, reshapes and permutes by products (and no output): an indexed product (ggml's mul_mat_id) reads the
+ * chosen rows where the weights are, wherever the backend computes. Not a lookup to do on the host: copying the rows of the experts a mixture chose (the indices
+ * computed on the device, a stage before) to the host and back sent a 30B model's experts over a node's link and filled the node's memory */
+static bool indexed_product_take(const sk_program *p, uint32_t take)
+{
+	int32_t *chain = emalloc((p->nsteps + 1) * sizeof(int32_t));
+	uint32_t n = 0, done = 0;
+	bool ok = true;
+
+	chain[n++] = (int32_t)take;
+	while (ok && done < n) {
+		int32_t x = chain[done++];
+		bool read = false;
+
+		for (uint32_t k = 0; ok && k < p->noutputs; k++) if (p->outputs[k] == x) ok = false;
+		for (int32_t r = x + 1; ok && r < (int32_t)p->nsteps; r++) {
+			const sk_step *rs = &p->steps[r];
+			for (uint32_t j = 0; ok && j < rs->noperands; j++) {
+				if (rs->operands[j] != x) continue;
+				read = true;
+				if (rs->kind == SK_STEP_OP && rs->op == SKOP_MATMUL) continue;
+				if (rs->kind == SK_STEP_OP && (rs->op == SKOP_CAST || rs->op == SKOP_RESHAPE || rs->op == SKOP_PERMUTE_DIMS) && n < p->nsteps) { chain[n++] = r; break; }
+				ok = false;
+			}
+		}
+		if (!read) ok = false;
+	}
+	efree(chain);
+	return ok;
+}
+
 uint32_t pl_lookup_only(const sk_program *p, const DLManagedTensorVersioned *const *params, bool front, bool *take)
 {
 	uint8_t *bad = ecalloc(p->nparams + 1, 1), *used = ecalloc(p->nparams + 1, 1), *direct = ecalloc(p->nparams + 1, 1), *cbad = ecalloc(p->nsteps + 1, 1), *cused = ecalloc(p->nsteps + 1, 1);
@@ -1149,7 +1180,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 				int ax = (int)s->iv[0];
 
 				if (ax < 0) ax += tab->ndim;
-				if (ax == 0 && tab->ndim >= 1 && param_on_host(in->params[tab->index]) && ((c.param_bytes[tab->index] >= HOST_TAKE_MIN && !gpu_holds_all) || pin_host[s->op] || (pin_dev[s->op] >= 0 && devs[pin_dev[s->op]].dev == in->host && c.param_bytes[tab->index] >= (1ull << 20)))) {
+				if (ax == 0 && tab->ndim >= 1 && param_on_host(in->params[tab->index]) && ((c.param_bytes[tab->index] >= HOST_TAKE_MIN && !gpu_holds_all && !indexed_product_take(p, c.op_step[q])) || pin_host[s->op] || (pin_dev[s->op] >= 0 && devs[pin_dev[s->op]].dev == in->host && c.param_bytes[tab->index] >= (1ull << 20)))) {
 					host_take[c.op_step[q]] = true;
 					m = 1u << nd;
 					allow[q] = m;

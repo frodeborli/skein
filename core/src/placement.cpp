@@ -745,7 +745,7 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 				for (int g = 0; g < 8; g++) {
 					const sk_step &x = p->steps[k];
 					if (x.kind != SK_STEP_OP) return false;
-					if (x.op == SKOP_TAKE) return x.noperands >= 2 && p->steps[x.operands[0]].kind == SK_STEP_PARAM;
+					if (x.op == SKOP_TAKE) return x.noperands >= 2 && p->steps[x.operands[0]].kind == SK_STEP_PARAM && pl->unit_of[k] >= 0;   /* (and a plugin runs it as an indexed product: its units) */
 					if (x.op != SKOP_CAST && x.op != SKOP_RESHAPE && x.op != SKOP_PERMUTE_DIMS) return false;
 					k = x.operands[0];
 				}
