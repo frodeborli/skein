@@ -3153,20 +3153,22 @@ bool Tr::step(uint32_t i)
 			if (r) r = as_dt(r, dt);
 			if (r) break;
 		}
-		if (same && s.noperands > 2 && dt == SK_FLOAT32 && ne_of(s, ne)) {   /* (widen round 5) many parts: the first padded to the result's size, the
-			                                                                     * others set into it in place, each part copied once (a chain of
-			                                                                     * concats of two copies the first parts again with each: a stack of
-			                                                                     * 30 layers' gradients was 15 times its size) */
-			ggml_tensor *p0 = cont(O(0).t);
+		if (s.noperands > 2 && (dt == SK_FLOAT32 || dt == SK_FLOAT16 || dt == SK_BFLOAT16) && ne_of(s, ne)) {
+			/* (widen round 5) many parts: the first padded to the result's size, the others set into it in place, each part copied once (a chain
+			 * of concats of two copies the first parts again with each: a stack of 30 layers' gradients was 15 times its size). (widen round 9)
+			 * Float16 and BFloat16 too, in Float32 (ggml pads and sets Float32) and rounded back, exact: a BFloat16 step's stacked gradients
+			 * took the chain, 270 concat nodes in SmolLM2's step */
+			ggml_tensor *p0 = f32(cont(O(0).t));
 			int pad[4] = { 0, 0, 0, 0 };
 			pad[k] = (int)(ne[k] - p0->ne[k]);
 			r = runs(ggml_pad(g, p0, pad[0], pad[1], pad[2], pad[3]));
 			size_t off = r ? (size_t)p0->ne[k] * r->nb[k] : 0;
 			for (uint32_t j = 1; j < s.noperands && r; j++) {
-				ggml_tensor *pj = cont(O(j).t);
+				ggml_tensor *pj = f32(cont(O(j).t));
 				r = runs(ggml_set_inplace(g, r, pj, r->nb[1], r->nb[2], r->nb[3], off));
 				off += (size_t)pj->ne[k] * (r ? r->nb[k] : 0);
 			}
+			if (r) r = as_dt(r, dt);
 			if (r) break;
 		}
 		if (same) {
@@ -4423,7 +4425,16 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		return true;
 	}
 	case SKOP_RMS_NORM_GRAD: case SKOP_SOFTMAX_GRAD: case SKOP_SILU_GRAD: {   /* ggml's RMS_NORM_BACK, SOFT_MAX_BACK, SILU_BACK: Float32 */
-		for (uint32_t j = 0; j < s.noperands; j++) if (p->steps[s.operands[j]].dtype != SK_FLOAT32) NOC("%s: Float32 only (ggml's backward kernels)", s.op_name);
+		/* (widen round 9) BFloat16 and Float16 operands too, under fused kernels: widened, the kernel in Float32, the results rounded once to their
+		 * dtypes; the decomposition rounds every step (SmolLM2's BF16 step ran its SwiGLU's silu_grad as 9 passes of [4096, 1536]).
+		 * SKEIN_GGML_NO_NARROW_GRAD=1: Float32 only, as before (A/B) */
+		static const bool narrow_off = getenv("SKEIN_GGML_NO_NARROW_GRAD") != nullptr;
+		for (uint32_t j = 0; j < s.noperands; j++) {
+			const int dt = p->steps[s.operands[j]].dtype;
+			if (dt == SK_FLOAT32) continue;
+			if ((dt != SK_BFLOAT16 && dt != SK_FLOAT16) || narrow_off) NOC("%s: Float32 only (ggml's backward kernels)", s.op_name);
+			if (!p->fused_kernels) NOC("%s: %s operands with fused kernels only (the kernel sums in Float32, the decomposition rounds every step)", s.op_name, sk_dtype_name((sk_dtype)dt));
+		}
 		if (s.op == SKOP_SOFTMAX_GRAD) { int64_t ax = attr_i(s, "axis", -1), nd = p->steps[s.operands[1]].ndim; if (ax != -1 && ax != nd - 1) NOC("softmax_grad: the last axis only"); }
 		return true;
 	}
@@ -4433,7 +4444,13 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		for (int a = 0; a < 4; a++) if (x.dims[a] < 0) NOC("rope_grad: unknown dimensions");
 		if (ps.ndim != 1 || ps.dims[0] != x.dims[2]) NOC("rope_grad: positions [T] (the same for every sequence)");
 		if (x.dims[3] % 2) NOC("rope_grad: an odd feature dimension (ggml's kernels take pairs of features)");
-		if (x.dtype != SK_FLOAT32 || p->steps[s.operands[0]].dtype != SK_FLOAT32) NOC("rope_grad: Float32 only");
+		for (int j = 0; j < 2; j++) {   /* (widen round 9: BFloat16 and Float16 under fused kernels, as rms_norm_grad's) */
+			static const bool narrow_off = getenv("SKEIN_GGML_NO_NARROW_GRAD") != nullptr;
+			const int dt = p->steps[s.operands[j]].dtype;
+			if (dt == SK_FLOAT32) continue;
+			if ((dt != SK_BFLOAT16 && dt != SK_FLOAT16) || narrow_off) NOC("rope_grad: Float32 only");
+			if (!p->fused_kernels) NOC("rope_grad: %s operands with fused kernels only", sk_dtype_name((sk_dtype)dt));
+		}
 		return true;
 	}
 	case SKOP_CROSS_ENTROPY: case SKOP_CROSS_ENTROPY_GRAD: {   /* ggml's CROSS_ENTROPY_LOSS(_BACK) (CUDA, CPU; elsewhere the same with ggml's softmax) */
@@ -4847,14 +4864,15 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		ggml_tensor *dw = ggml_reshape_1d(g, ggml_sum_rows(g, copy(ggml_transpose(g, pr))), D);
 		int64_t nw[4];
 		if (!ne_of(st(2), nw)) return false;
-		res[i] = { { dx, SK_FLOAT32 }, { ggml_reshape_4d(g, dw, nw[0], nw[1], nw[2], nw[3]), SK_FLOAT32 } };
+		const int dxt = p->steps[s.operands[1]].dtype, dwt = p->steps[s.operands[2]].dtype;   /* (narrow operands: the results rounded once to their dtypes) */
+		res[i] = { { as_dt(dx, dxt), dxt }, { as_dt(ggml_reshape_4d(g, dw, nw[0], nw[1], nw[2], nw[3]), dwt), dwt } };
 		return true;
 	}
 	case SKOP_SOFTMAX_GRAD: {   /* dy, x: SOFT_MAX_BACK(dy, softmax(x)) */
 		ggml_tensor *dy = f32(cont(O(0).t)), *x = f32(cont(O(1).t));
 		ggml_tensor *y = ggml_soft_max(g, x), *r = runs(ggml_soft_max_ext_back(g, dy, y, 1.0f, 0.0f));
 		if (!r) r = ggml_mul(g, y, ggml_sub(g, dy, ggml_sum_rows(g, ggml_mul(g, y, dy))));   /* (ggml-metal has no SOFT_MAX_BACK) y (dy - sum(y dy)) per row */
-		v[i] = { r, SK_FLOAT32 };
+		v[i] = { as_dt(r, s.dtype), s.dtype };
 		return true;
 	}
 	case SKOP_ATTENTION_GRAD: {   /* (widen round 5) q [B, Hq, T, D], k [B, Hk, S, D], v [B, Hk, S, Dv], dy [B, Hq, T, Dv]: the probabilities P again (the
@@ -4911,7 +4929,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		return true;
 	}
 	case SKOP_SILU_GRAD:   /* dy, x: SILU_BACK */
-		v[i] = { ggml_silu_back(g, f32(cont(O(0).t)), f32(cont(O(1).t))), SK_FLOAT32 };
+		v[i] = { as_dt(ggml_silu_back(g, f32(cont(O(0).t)), f32(cont(O(1).t))), s.dtype), s.dtype };
 		return true;
 	case SKOP_ROPE_GRAD: {   /* dy, x, positions, freq_factors: ROPE_BACK of dy ([D, H, T] in ggml, as the forward ROPE), the same parameters */
 		ggml_tensor *dy = copy(ggml_permute(g, f32(O(0).t), 0, 2, 1, 3));   /* [D, H, T, 1] */
@@ -4922,7 +4940,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		ggml_tensor *r = ggml_rope_ext_back(g, dy, ggml_n_dims(pos) == 1 ? pos : ggml_reshape_1d(g, pos, ggml_nelements(pos)), ff, (int)(rd ? rd : D), il ? 0 : GGML_ROPE_TYPE_NEOX, 0,
 			(float)attr_f(s, "theta", 10000.0), 1.0f, 0.0f, (float)attr_f(s, "attn_factor", 1.0), 0.0f, 0.0f);
 		if (!runs(r)) return no("rope_grad: ggml's ROPE_BACK does not run these shapes here");
-		v[i] = { copy(ggml_permute(g, r, 0, 2, 1, 3)), SK_FLOAT32 };
+		v[i] = { as_dt(copy(ggml_permute(g, r, 0, 2, 1, 3)), s.dtype), s.dtype };
 		return true;
 	}
 	case SKOP_CROSS_ENTROPY: case SKOP_CROSS_ENTROPY_GRAD: {   /* the labels one-hot [V, N] (Float32: indices below 2^24, the claim checks it) */
@@ -5886,7 +5904,8 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 			ggml_tensor *t = ggml_graph_node(pl->gf, k);
 			if (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) continue;
 			auto it = made_by.find(t);
-			per_op[std::string(it == made_by.end() ? "?" : p->steps[it->second].op_name) + " -> " + ggml_op_desc(t)]++;
+			per_op[std::string(it == made_by.end() ? "?" : p->steps[it->second].op_name) + " -> " + ggml_op_desc(t) + " " + ggml_type_name(t->type)
+				+ (t->src[0] ? std::string(" <- ") + ggml_type_name(t->src[0]->type) + (t->src[1] ? std::string(",") + ggml_type_name(t->src[1]->type) : std::string()) : std::string())]++;
 		}
 		for (auto &e : per_op) fprintf(stderr, "op %5zu %s\n", e.second, e.first.c_str());
 	}
@@ -7450,7 +7469,9 @@ bool order_for_memory(Plan *pl)
 		size_t b = 0;
 		if (orders[k].size() != was.size()) continue;
 		rebuild(orders[k]);
-		if (gf->n_nodes == (int)was.size() && measure_values(pl->alloc->ga, gf, nullptr, nullptr, &b) && (!ok || b < best)) { best = b; ok = true; pick = (int)k; }
+		bool m = gf->n_nodes == (int)was.size() && measure_values(pl->alloc->ga, gf, nullptr, nullptr, &b);
+		if (getenv("SKEIN_GGML_MEMDUMP")) fprintf(stderr, "[memdump] order %zu: %s %.1f MiB (as built: %.1f MiB)\n", k, m ? "measured" : "failed", b / 1048576.0, best / 1048576.0);
+		if (m && (!ok || b < best)) { best = b; ok = true; pick = (int)k; }
 	}
 	if (pick != (int)orders.size() - 1) {
 		if (pick < 0) { ggml_graph_clear(gf); for (ggml_tensor *t : was) ggml_build_forward_expand(gf, t); }   /* (was: optimized and grouped already) */
@@ -7817,6 +7838,32 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		BoundMark bm(pl.get());
 		if (!ggml_gallocr_reserve(pl->alloc->ga, pl->gf)) return oom(pl.get(), "the graph's values");
 	}
+	if (getenv("SKEIN_GGML_MEMDUMP")) {   /* (debug) the graph's values alive at the peak of a walk in node order (views: their source's) */
+		ggml_cgraph *gf = pl->gf;
+		int nn = ggml_graph_n_nodes(gf);
+		std::unordered_map<ggml_tensor *, int> born, last;
+		auto root = [](ggml_tensor *t) { while (t->view_src) t = t->view_src; return t; };
+		for (int k = 0; k < nn; k++) {
+			ggml_tensor *t = ggml_graph_node(gf, k), *r = root(t);
+			if (r == t && !born.count(t)) born[t] = k;
+			last[r] = std::max(last[r], k);
+			for (int j = 0; j < GGML_MAX_SRC; j++) if (t->src[j]) { ggml_tensor *q = root(t->src[j]); if (born.count(q)) last[q] = std::max(last[q], k); }
+		}
+		size_t cur = 0, peak = 0; int at = 0;
+		std::vector<std::vector<ggml_tensor *>> dies(nn);
+		for (auto &kv : last) if (born.count(kv.first) && !(kv.first->flags & GGML_TENSOR_FLAG_OUTPUT)) dies[kv.second].push_back(kv.first);
+		for (int k = 0; k < nn; k++) {
+			ggml_tensor *t = ggml_graph_node(gf, k);
+			if (born.count(t) && born[t] == k) cur += ggml_nbytes(t);
+			if (cur > peak) { peak = cur; at = k; }
+			for (ggml_tensor *d : dies[k]) cur -= ggml_nbytes(d);
+		}
+		fprintf(stderr, "[memdump] %d nodes, gallocr %.1f MiB, walk peak %.1f MiB at node %d; alive there (>= 8 MiB):\n", nn, ggml_gallocr_get_buffer_size(pl->alloc->ga, 0) / 1048576.0, peak / 1048576.0, at);
+		for (auto &kv : born) if (kv.second <= at && (last[kv.first] >= at || (kv.first->flags & GGML_TENSOR_FLAG_OUTPUT)) && ggml_nbytes(kv.first) >= ((size_t)(getenv("SKEIN_GGML_MEMDUMP_MIN") ? atoi(getenv("SKEIN_GGML_MEMDUMP_MIN")) : 8) << 20))
+			fprintf(stderr, "[memdump]   %8.1f MiB node %5d..%5d %-14s %-5s [%lld %lld %lld %lld] %s%s <- %s %s\n", ggml_nbytes(kv.first) / 1048576.0, kv.second, last[kv.first], ggml_op_desc(kv.first), ggml_type_name(kv.first->type),
+				(long long)kv.first->ne[0], (long long)kv.first->ne[1], (long long)kv.first->ne[2], (long long)kv.first->ne[3], kv.first->name, (kv.first->flags & GGML_TENSOR_FLAG_OUTPUT) ? " (output)" : "",
+				kv.first->src[0] ? ggml_op_desc(kv.first->src[0]) : "-", kv.first->src[1] ? ggml_op_desc(kv.first->src[1]) : "-");
+	}
 	*plan_out = pl.release();
 	return SK_OK;
 }
@@ -7827,16 +7874,17 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	Plan *pl = (Plan *)plan;
 	DevLock dl(pl->dev);
 	std::lock_guard<std::recursive_mutex> lk(g_mu);
-	int nodes = pl->gf ? ggml_graph_n_nodes(pl->gf) : 0, own = 0, parts = 0;
+	int nodes = pl->gf ? ggml_graph_n_nodes(pl->gf) : 0, own = 0, parts = 0, concats = 0;
 	bool in = false;   /* (parts as compute_own_ops gives them to ggml: those with a node that computes) */
 	for (int k = 0; k < nodes; k++) {
 		const ggml_tensor *t = ggml_graph_node(pl->gf, k);
 		bool o = own_op(t);
+		concats += t->op == GGML_OP_CONCAT;
 		own += o;
 		if (!o && !no_op(t) && !in) parts++;
 		if (o) in = false; else if (!no_op(t)) in = true;
 	}
-	snprintf(buf, n, "{\"nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 "}", nodes, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, pl->quant_heads, (long long)pl->pass_rows,
+	snprintf(buf, n, "{\"nodes\":%d,\"concat_nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 "}", nodes, concats, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, pl->quant_heads, (long long)pl->pass_rows,
 		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared);
 	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
 	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */
