@@ -46,6 +46,7 @@
 #include <link.h>
 #endif
 #include <unistd.h>
+#include <sys/utsname.h>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -187,6 +188,8 @@ struct Dev {
 	int precision = SK_PRECISION_HIGHEST;
 	int chunk_rows = 0;     /* products of at most this many rows are Float32 on a device whose batched ones are below 'high' (product_class()) */
 	bool measured = false;
+	const char *class_from = "";   /* "measured" in this process, "cache": read from the cache of earlier processes (plan_info) */
+	int probe_retries = 0;         /* probes that could not run (each tried again, up to four times; plan_info, a notice) */
 	uint64_t total = 0;
 	uint64_t free = 0;      /* free when found (ggml_backend_dev_memory) */
 	sk_backend_device info{};
@@ -205,8 +208,9 @@ ggml_backend_t backend_of(int d)
 /* Whether the device's Float32 product of `rows` rows (a batch of B) gives the Float32 result for an operand value v at x[0] and 1 + 2^-k at
  * w[0] (the rest of w ones, of x zero but for a 1 in each other row; K = 256: a device may pick its kernel by K, ggml-metal its batched one from K = 64 on, which K = 32 never reached, so that
  * ggml-metal measured as Float32 and its products of more rows were not exact, round 46): within 2^-22 of it. v = 2^17 tests the range (Float16 staging: INF), v = 1 + 2^-20 the inputs' bits (TF32
- * truncates them to 11), v = 1 + 2^-10 with k = 10 whether 11-bit inputs multiply and add exactly (what mul_mat_exact() needs) */
-bool product_exact(int d, int64_t rows, int64_t B, float v, int k, int64_t N = 4)
+ * truncates them to 11), v = 1 + 2^-10 with k = 10 whether 11-bit inputs multiply and add exactly (what mul_mat_exact() needs). 1: exact, 0: not,
+ * -1: the probe did not run (no memory on a shared GPU at that moment): no answer, never 'not exact' (product_class()) */
+int product_exact(int d, int64_t rows, int64_t B, float v, int k, int64_t N = 4)
 {
 	const int64_t K = 256;
 	ggml_init_params ip = { 8 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
@@ -216,9 +220,15 @@ bool product_exact(int d, int64_t rows, int64_t B, float v, int k, int64_t N = 4
 	ggml_mul_mat_set_prec(r, GGML_PREC_F32);
 	ggml_cgraph *gf = ggml_new_graph(c);
 	ggml_build_forward_expand(gf, r);
+	static std::map<int, int> fail_left;   /* (test hook: SKEIN_GGML_PROBE_FAIL=n, the first n probes of each device fail as an allocation does;
+	                                        * product_class() holds its lock around every call) */
+	if (const char *e = getenv("SKEIN_GGML_PROBE_FAIL")) {
+		auto it = fail_left.emplace(d, atoi(e)).first;
+		if (it->second > 0) { it->second--; ggml_free(c); return -1; }
+	}
 	ggml_backend_t be = ggml_backend_dev_init(devs[d].dev, nullptr);   /* (its own instance: no lock of the plugin's is needed, whatever runs) */
 	ggml_backend_buffer_t buf = be ? ggml_backend_alloc_ctx_tensors(c, be) : nullptr;
-	bool ok = false;
+	int ok = -1;   /* (-1: the probe did not run: no backend, no memory, a failed compute; it says nothing of the products) */
 	if (buf) {
 		std::vector<float> wv(K * N, 1.0f), xv(K * rows * B, 0.0f), rv(N * rows * B);   /* (the rest of x zero: the result is the one product, whose bits
 		                                                                                     * Float32 keeps; next to a sum of 255 ones it could not show
@@ -231,7 +241,7 @@ bool product_exact(int d, int64_t rows, int64_t B, float v, int k, int64_t N = 4
 		if (ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS) {
 			ggml_backend_tensor_get(r, rv.data(), 0, rv.size() * 4);
 			double want = (double)v * wv[0];
-			ok = std::fabs(rv[0] - want) <= std::ldexp(std::fabs(want), -22);
+			ok = std::fabs(rv[0] - want) <= std::ldexp(std::fabs(want), -22) ? 1 : 0;
 		}
 		ggml_backend_buffer_free(buf);
 	}
@@ -239,32 +249,114 @@ bool product_exact(int d, int64_t rows, int64_t B, float v, int k, int64_t N = 4
 	ggml_free(c);
 	return ok;
 }
-/* the class of a GPU's batched Float32 products, measured once: Float32 ('highest'), 11-bit inputs in Float32 range ('high'; 'highest' by
- * mul_mat_exact()), or less (0: Float16-staged), then the most rows (8, 4, 2 or 1) whose products are Float32 (chunk_rows: ggml's
- * matrix-vector kernels; Tr::mul_mat_rows()) */
-void product_class(int d)
+/* the identity a device's product class is cached under: the device (its description, its PCI id), the drivers (the kernel's release, NVIDIA's
+ * module), this plugin's build and the ggml backend library's (an upgrade of either measures again) */
+static std::string file_hash(const void *sym)
+{
+	Dl_info di;
+	if (!sym || !dladdr(sym, &di) || !di.dli_fname) return "?";
+	uint64_t x = 1469598103934665603ull;
+	if (FILE *f = fopen(di.dli_fname, "rb")) {
+		char buf[1 << 16];
+		size_t n;
+		while ((n = fread(buf, 1, sizeof buf, f)) > 0) for (size_t i = 0; i < n; i++) { x ^= (uint8_t)buf[i]; x *= 1099511628211ull; }
+		fclose(f);
+	}
+	char h[17];
+	snprintf(h, sizeof h, "%016" PRIx64, x);
+	return h;
+}
+static std::string class_key(int d)
+{
+	ggml_backend_dev_props props{};
+	ggml_backend_dev_get_props(devs[d].dev, &props);
+	std::string k = devs[d].name + "|" + (ggml_backend_dev_description(devs[d].dev) ? ggml_backend_dev_description(devs[d].dev) : "") + "|" + (props.device_id ? props.device_id : "");
+	struct utsname u;
+	if (uname(&u) == 0) k += std::string("|") + u.release;
+	if (FILE *f = fopen("/proc/driver/nvidia/version", "r")) {
+		char line[512];
+		if (fgets(line, sizeof line, f)) { std::string l = line; while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back(); k += "|" + l; }
+		fclose(f);
+	}
+	static std::string own = file_hash((const void *)&file_hash);
+	k += "|plugin " + own + "|ggml " + file_hash((const void *)devs[d].dev->iface.get_props);
+	for (char &c : k) if (c == '\t' || c == '\n') c = ' ';
+	return k;
+}
+static std::string class_file() { const char *c = host->cache_dir ? host->cache_dir() : nullptr; return c && *c ? std::string(c) + "/ggml-f32-products.tsv" : std::string(); }
+
+/* the class of a GPU's batched Float32 products: Float32 ('highest'), 11-bit inputs in Float32 range ('high'; 'highest' by mul_mat_exact()), or
+ * less (0: Float16-staged), then the most rows (8, 4, 2 or 1) whose products are Float32 (chunk_rows: ggml's matrix-vector kernels;
+ * Tr::mul_mat_rows()). A function of the device: measured by exact bits (never timed), once per device identity (class_key()) and kept in
+ * <cache dir>/ggml-f32-products.tsv, which later processes read. A probe that cannot run (no memory at that moment on a GPU other processes
+ * use) is tried again, three times more; one that still cannot is an error, never a lower class (it was: the device measured 0, or a
+ * chunk_rows of fewer rows, and its products changed from one process to the next). false: why says so. */
+bool product_class(int d, char *why = nullptr, size_t whylen = 0)
 {
 	static std::mutex probe_mu;
 	std::lock_guard<std::mutex> lk(probe_mu);
 	Dev &x = devs[d];
-	if (x.measured || x.cpu) { x.measured = true; return; }
+	if (x.measured || x.cpu) { x.measured = true; return true; }
+	const std::string key = class_key(d), file = class_file();
+	if (!file.empty() && !getenv("SKEIN_GGML_PROBE_FAIL"))
+		if (FILE *f = fopen(file.c_str(), "r")) {   /* (the last line of this identity) */
+			char line[4096];
+			while (fgets(line, sizeof line, f)) {
+				char *t1 = strchr(line, '\t'), *t2 = t1 ? strchr(t1 + 1, '\t') : nullptr;
+				if (!t2 || std::string(line, t1 - line) != key) continue;
+				x.precision = atoi(t1 + 1);
+				x.chunk_rows = atoi(t2 + 1);
+				x.measured = true;
+				x.class_from = "cache";
+			}
+			fclose(f);
+			if (x.measured) return true;
+		}
 	const float big = 131072.0f, fine = 1.0f + std::ldexp(1.0f, -20), tf = 1.0f + std::ldexp(1.0f, -10);   /* (big: 2^17, beyond Float16's range, one bit) */
+	bool failed = false;
+	auto probe = [&](int64_t rows, int64_t B, float v, int k, int64_t N) {
+		for (int a = 0; a < 4; a++) {
+			int r = product_exact(d, rows, B, v, k, N);
+			if (r >= 0) return r == 1;
+			x.probe_retries++;
+			std::this_thread::sleep_for(std::chrono::milliseconds(50 << (2 * a)));   /* (50, 200, 800 ms: another process's memory may be let go) */
+		}
+		failed = true;
+		return false;
+	};
 	/* the worst of a few sizes: a device picks its kernel by size (round 59: ggml-cuda's product of 4 weight rows and 16 x 2 rows took an exact
 	 * Float32 kernel, larger ones cuBLAS with TF32 math, so ggml-cuda measured 'highest' and its products of 'highest' were TF32: a Float32 model
 	 * on CUDA computed below Float32, Stable Diffusion's images 0.06 from the CPU's) */
 	const int64_t shapes[][3] = { { 4, 16, 2 }, { 64, 64, 1 }, { 256, 512, 1 } };   /* (weight rows N, rows, batch) */
-	auto every = [&](float v, int k) { for (auto &sh : shapes) if (!product_exact(d, sh[1], sh[2], v, k, sh[0])) return false; return true; };
-	if (every(big, 20) && every(fine, 20)) x.precision = SK_PRECISION_HIGHEST;
-	else if (every(big, 10) && every(tf, 10)) x.precision = SK_PRECISION_HIGH;
+	auto every = [&](float v, int k) { for (auto &sh : shapes) if (!probe(sh[1], sh[2], v, k, sh[0])) return false; return true; };
+	int prec, rows = 0;
+	if (every(big, 20) && every(fine, 20)) prec = SK_PRECISION_HIGHEST;
+	else if (!failed && every(big, 10) && every(tf, 10)) prec = SK_PRECISION_HIGH;
 	else {
-		x.precision = 0;
+		prec = 0;
 		/* (ggml 1.0: ggml-vulkan's matrix-vector kernels take up to 4 columns where the device has cooperative matrices 2, 8 elsewhere; more
 		 * columns are Float16-staged) the most rows, of 8, 4, 2, 1, whose products are Float32 */
-		x.chunk_rows = 0;
 		for (int r : { 8, 4, 2, 1 })
-			if (product_exact(d, r, 1, big, 20) && product_exact(d, r, 1, fine, 20)) { x.chunk_rows = r; break; }
+			if (!failed && probe(r, 1, big, 20, 4) && probe(r, 1, fine, 20, 4)) { rows = r; break; }
 	}
+	if (x.probe_retries) host->log(failed ? SK_HINT_WARNING : SK_HINT_INFO, (x.name + ": the probe of its Float32 products could not run " + std::to_string(x.probe_retries) + " time(s) (no memory on the device at that moment)" + (failed ? "; no class is assumed" : "; it ran when tried again")).c_str());
+	if (failed) {
+		if (why && whylen) snprintf(why, whylen, "%s: the class of its Float32 products could not be measured (the probe, a few kilobytes, found no memory on the device, four times): no plan is made on an assumed class", x.name.c_str());
+		return false;
+	}
+	x.precision = prec;
+	x.chunk_rows = rows;
 	x.measured = true;
+	x.class_from = "measured";
+	if (!file.empty() && !getenv("SKEIN_GGML_PROBE_FAIL")) {
+		int fd = open(file.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+		if (fd >= 0) {   /* (one write of one line, O_APPEND: whole lines whoever else appends) */
+			std::string l = key + "\t" + std::to_string(prec) + "\t" + std::to_string(rows) + "\n";
+			if (write(fd, l.data(), l.size()) < 0) {}
+			close(fd);
+		}
+	}
+	return true;
 }
 
 /* the bytes of a weight made on the host: not zeroed first (gigabytes; every byte is written) */
@@ -5359,7 +5451,7 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 	tr.cpu = pl->dev >= 0 && devs[pl->dev].cpu;
 	tr.cuda = pl->dev >= 0 && devs[pl->dev].cuda;
 	tr.metal = pl->dev >= 0 && devs[pl->dev].metal;
-	if (pl->dev >= 0) product_class(pl->dev);
+	if (pl->dev >= 0 && !product_class(pl->dev, why, whylen)) return false;
 	tr.prod_prec = pl->dev >= 0 ? devs[pl->dev].precision : SK_PRECISION_HIGHEST;
 	tr.chunk_rows = pl->dev >= 0 ? devs[pl->dev].chunk_rows : 0;
 	if (tr.chunk_rows > 0)   /* exact products in parts of chunk_rows rows (mul_mat_rows()): per part a view, a copy, a product and a join, per matrix of the batch */
@@ -5400,7 +5492,6 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 			if (q.kind != SK_STEP_OP || q.op != SKOP_MATMUL || p0->steps[q.operands[0]].dtype != SK_FLOAT32 || p0->steps[q.operands[1]].dtype != SK_FLOAT32) continue;
 			if (widened(q.operands[0]) || widened(q.operands[1])) continue;
 			int want = sk_step_precision(p0, &q);
-			product_class(pl->dev);
 			const Dev &dv = devs[pl->dev];
 			/* 'highest' where the batched products are 'high': three products (mul_mat_exact()); 'high' and 'highest' where they are less but
 			 * products of a few rows are Float32: in parts of that many rows (mul_mat_rows()) */
@@ -7356,7 +7447,13 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"vision\":\"%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
 		pl->conv_implicit, pl->conv_staged, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->attn_decode ? "true" : "false");
 	k += b;
-	snprintf(b, sizeof b, "\"slots\":\"%d%d\",\"add_norm\":%s,\"run_graph\":%s,\"map_lookups\":%s}}", pl->conv_slots, pl->gdn_slots, pl->add_norm ? "true" : "false", pl->run_graph ? "true" : "false", pl->map_lookups ? "true" : "false");
+	snprintf(b, sizeof b, "\"slots\":\"%d%d\",\"add_norm\":%s,\"run_graph\":%s,\"map_lookups\":%s,", pl->conv_slots, pl->gdn_slots, pl->add_norm ? "true" : "false", pl->run_graph ? "true" : "false", pl->map_lookups ? "true" : "false");
+	k += b;
+	/* the device's Float32 product class (product_class(): in the record, so a plan made on another class is another plan), where it came from and
+	 * the probes that had to be tried again (run_: not in the record) */
+	const Dev *dv = pl->dev >= 0 ? &devs[pl->dev] : nullptr;
+	snprintf(b, sizeof b, "\"f32_products\":{\"precision\":\"%s\",\"chunk_rows\":%d}},\"run_f32_class_from\":\"%s\",\"run_f32_probe_retries\":%d}",
+		!dv ? "highest" : dv->precision ? sk_precision_name((sk_precision)dv->precision) : "below medium", dv ? dv->chunk_rows : 0, dv && !dv->cpu ? dv->class_from : "cpu", dv ? dv->probe_retries : 0);
 	k += b;
 	size_t len = strlen(buf);
 	if (len > 1 && len + k.size() + 1 < n) { buf[len - 1] = ','; memcpy(buf + len, k.c_str(), k.size() + 1); }
