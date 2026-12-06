@@ -229,3 +229,16 @@ t('docs: every ```php program of AGENTS.md runs (model paths and devices of this
     }
     echo '     (', count($ran), ' ran', $skipped ? '; skipped: ' . implode('; ', $skipped) : '', ")\n";
 });
+
+t('skein-std: every class, interface, enum and trait of src/ is in the file PSR-4 names for it (composer autoloads it by name: a class in another class\'s file exists only once that file is loaded; widen round 5: OutputParser read Python literals with Template.php\'s JinjaExpr, and swallowed the missing class until a Template had been made)', function () {
+    $src = dirname(__DIR__) . '/src';
+    $bad = [];
+    foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($src, FilesystemIterator::SKIP_DOTS)) as $f) {
+        if ($f->getExtension() !== 'php') continue;
+        $want = basename($f->getFilename(), '.php');   /* (declarations at the start of a line: the files' style; tests run without ext-tokenizer) */
+        preg_match_all('/^(?:(?:final|abstract|readonly)\s+)*(?:class|interface|enum|trait)\s+(\w+)/m', file_get_contents($f->getPathname()), $m);
+        foreach ($m[1] as $name) if ($name !== $want) $bad[] = substr($f->getPathname(), strlen($src) + 1) . ': ' . $name;
+    }
+    sort($bad);
+    check(!$bad, 'not in their own files: ' . implode(', ', $bad));
+});

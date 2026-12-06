@@ -256,7 +256,7 @@ final class OutputParser
         $j = json_decode($v, true);
         if (json_last_error() === JSON_ERROR_NONE && !is_string($j)) return $j;
         if (in_array($type, ['object', 'array', 'boolean', 'null'], true)) {   // a Python literal ({'k': 'v'}, True, None: templates that print values with str())
-            try { $p = self::pyLiteral(trim($v)); if (!is_string($p)) return $p; } catch (\Throwable) {}
+            try { $p = self::pyLiteral(trim($v)); if (!is_string($p)) return $p; } catch (\RuntimeException|\ValueError) {}   // (not a literal: TemplateError, ValueError; a missing class is an Error, not swallowed)
         }
         return $v;
     }
