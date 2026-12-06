@@ -182,6 +182,55 @@ sk_expr *build(sk_context *ctx, int op, const Operand *ops, uint32_t n, const in
 		fail_err(err);
 		return nullptr;
 	}
+	/* (widen round 9) where() of a condition that is one known value (a constant, or one value of a captured host tensor: a layer's 'training'
+	 * hole filled with true by Graph::withInputs(), as the Trainer fills it): the branch it picks, when that branch is already the result's type.
+	 * Both branches were computed and selected, and grad() gave each a masked gradient: a ResNet's 53 batch norms ran their running-statistics
+	 * branch too, forward and backward */
+	if (op == SKOP_WHERE && n == 3) {
+		int on = -1;
+		const sk_expr *c0 = res[0];
+		if (c0->op == SKOP_CONSTANT && c0->iv.size() >= 2) on = c0->iv[1] == 2 ? c0->fv != 0.0 : c0->iv[0] != 0;
+		else if (c0->op == OP_TENSOR && c0->tensor) {
+			const DLTensor &d = c0->tensor->dl_tensor;
+			int64_t cnt = 1;
+			for (int a = 0; a < d.ndim; a++) cnt *= d.shape[a];
+			if (cnt == 1 && d.data && device_is_host(d.device) && d.dtype.lanes == 1 && (d.dtype.bits == 8 || d.dtype.bits == 16 || d.dtype.bits == 32 || d.dtype.bits == 64)
+				&& (d.dtype.code == kDLBool || d.dtype.code == kDLInt || d.dtype.code == kDLUInt || (d.dtype.code == kDLFloat && d.dtype.bits >= 32))) {
+				const uint8_t *b = (const uint8_t *)d.data + d.byte_offset;
+				bool v = false;
+				if (d.dtype.code == kDLFloat) v = d.dtype.bits == 32 ? *(const float *)b != 0.0f : *(const double *)b != 0.0;
+				else for (int k = 0; k < d.dtype.bits / 8; k++) v = v || b[k];
+				on = v;
+			}
+		}
+		if (on >= 0 && res[on ? 1 : 2]->op == SKOP_CONSTANT && out.ndim == 0) on = -1;   /* (a scalar result that would be a constant stays a where: the eager
+		                                                                                  * interpreter, SkeinLang's `j <= i ? 0 : -inf`, holds no tensor for a constant) */
+		if (on >= 0) {
+			/* the branch in the result's dtype and shape (broadcast where the condition or the other branch was larger) */
+			bool known = out.dtype >= 0 && out.ndim >= 0;
+			for (int a = 0; known && a < out.ndim; a++) known = out.dims[a] >= 0;
+			if (known) {
+				sk_expr *e = retain(res[on ? 1 : 2]);
+				if (e && (e->t.weak || e->t.dtype != out.dtype)) {
+					Operand o1; o1.e = e;
+					sk_expr *c = build(ctx, SKOP_CAST, &o1, 1, nullptr, 0, 0, out.dtype);
+					release(e); e = c;
+				}
+				bool same = e && e->t.ndim == out.ndim;
+				for (int a = 0; same && a < out.ndim; a++) same = e->t.dims[a] == out.dims[a];
+				if (e && !same) {
+					Operand o1; o1.e = e;
+					sk_expr *b = build(ctx, SKOP_BROADCAST_TO, &o1, 1, out.dims, (uint32_t)out.ndim, 0, -1);
+					release(e); e = b;
+				}
+				if (e) {
+					for (uint32_t i = 0; i < n; i++) release(res[i]);
+					return e;
+				}
+				clear_error();
+			}
+		}
+	}
 	return expr_new(ctx, op, out, res, n, iv, niv, fv);
 }
 
