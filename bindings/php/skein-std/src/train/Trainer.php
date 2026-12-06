@@ -93,6 +93,12 @@ final class Trainer
         if ($precision !== null) [$this->precision, $this->precisionWhy] = [$precision, "Training precision: {$precision->name} (given)."];
         elseif ($measure && $model instanceof CausalLM) [$this->precision, $this->precisionWhy] = self::measuredPrecision($measure, $settings['prefer'] ?? $this->project->settings()['prefer']['value'] ?? 'speed');
         else [$this->precision, $this->precisionWhy] = [DType::Float32, 'Training precision: Float32' . ($model instanceof CausalLM ? ' (the reference backend).' : ' (an Expression: its Parameters decide).')];
+        /* (widen round 6) Float32 training keeps Float32 products: at the default matmul precision ('medium') a device may compute a large product
+         * of activations in BFloat16 (ggml-cuda: cuBLAS's BFloat16 product, as autocast's), which took SmolLM2's 13-step Float32 loss from
+         * 11.807 (torch's Float32: 11.806) to 12.365. A project's or add()'s own matmulPrecision stays; an Expression without a precision keeps
+         * the default (its large products in BFloat16: autocast) */
+        if ($this->precision === DType::Float32 && ($precision !== null || $model instanceof CausalLM) && !isset($this->settings['matmulPrecision'])
+            && !isset($this->project->settings()['matmul_precision'])) $this->settings['matmulPrecision'] = 'high';
         $this->lossScaler = $lossScaling instanceof LossScaler ? $lossScaling : ($lossScaling === false || ($lossScaling === null && $this->precision !== DType::Float16) ? null : new LossScaler());
         $this->optimizer->lossScaler = $this->lossScaler;
         $this->model = $model instanceof CausalLM ? $model->trainable($this->precision) : $model;

@@ -222,7 +222,7 @@ final class Generator
         if ($backend === 'ggml' || $backend === 'pjrt') {   // the states live on its device (round 84, pjrt: in host memory, about 22 MB went up and down at every step of Qwen3.5-0.8B)
             $this->device = self::deviceOf($backend, $options['device'] ?? (\Skein\backends()[$backend][0] ?? throw new \RuntimeException("The $backend plugin has no device")));
         }
-        $opts = array_diff_key($options, ['backend' => 1, 'embedInGraph' => 1, 'prefillChunk' => 1, 'sampleK' => 1, 'mtp' => 1, 'mtpDraft' => 1, 'gdn_state' => 1, '_trial' => 1]);
+        $opts = array_diff_key($options, ['backend' => 1, 'embedInGraph' => 1, 'prefillChunk' => 1, 'sampleK' => 1, 'mtp' => 1, 'mtpDraft' => 1, 'gdn_state' => 1, '_trial' => 1, '_trial_rates' => 1]);
         if (($backend === 'ggml' || $backend === 'pjrt') && !isset($opts['devices'])) $opts['device'] = $this->device->name;   // (the device the states are on: the graph's too)
         if ($backend === 'ggml' && !isset($opts['mmq_from']) && ($mf = $model->tuned()[array_key_first($this->tuneAt)]['mmq_from'] ?? [])) {   // (the tuning's kernel choice: plan options)
             $opts['mmq_from'] = implode(',', array_map(fn($t, $b) => Tune::ggmlType($t) . ":$b", array_keys($mf), $mf));
@@ -432,7 +432,8 @@ final class Generator
             unset($options['measure']);
             return $options;
         }
-        unset($options['measure']);
+        $given = $options['_trial_rates'] ?? [];   // (tests: the rates of these candidates given, not timed; the others timed)
+        unset($options['measure'], $options['_trial_rates']);
         $targets = array_is_list($devs) ? $devs : array_keys($devs);
         $key = $model->tuneKey() . '|' . implode(',', $targets) . "|slots $slots|maxLen $maxLen|trial 3";   // (trial n: how it was timed)
         $file = Tune::defaultFile();
@@ -454,6 +455,7 @@ final class Generator
         $rate = $why = [];
         $seen = [];
         foreach ($cands as $name => $o) {
+            if (isset($given[$name])) { $rate[$name] = (float)$given[$name]; continue; }
             try {
                 $g = new self($model, $maxLen, $o + ['_trial' => true]);
                 $where = isset($o['devices']) ? array_map(fn($st) => $st['target'] ?? $st['device'], $g->project->placement($g->graph, (fn() => $this->slotPlanInputs(1))->call($g))['stages'] ?? []) : [$name];

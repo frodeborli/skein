@@ -198,3 +198,46 @@ t('Trainer on one GPU (widen round 5): the Parameters and the optimizer\'s state
     $t->step(next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 5]));
     check(!$host($t->values()) && !$host((fn() => $this->state)->call($t)), 'a CausalLM: ' . json_encode([$host($t->values()), $host((fn() => $this->state)->call($t))]));
 });
+
+t('Trainer in Float16 on a GPU (widen round 6): activation checkpointing changes the losses only within Float16\'s rounding, under prefer \'speed\' and \'accuracy\'. It decides which values a layer keeps for the backward pass, and so where the plugin rounds to Float16 (a value kept is rounded; one read once may be read as computed: ggml\'s GLU, under fused kernels). Round 5 saw 12.28 against 11.98 after 13 AdamW steps of SmolLM2; one step\'s gradients with and without differ by 0.6% at most, each as far from Float32\'s (2.6% to 2.7% for the embedding) as the other', function () {
+    $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));
+    if (!$gpu) { echo "     (skipped: it needs a GPU of the ggml plugin)\n"; return; }
+    $data = next_token_batch([[5, 17, 3, 42, 8, 99, 1, 23, 5, 61, 7, 14, 88, 2, 40, 9, 33], [9, 33, 2, 71, 6, 18, 4, 50, 12, 3, 27, 81, 5, 44, 19, 60, 8]]);
+    foreach (['accuracy', 'speed'] as $prefer) {
+        $l = [];
+        foreach ([false, true] as $ck) {
+            $t = new Trainer(load(__DIR__ . '/data/llama-tiny'), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-2), precision: DType::Float16, devices: ["ggml:$gpu[0]"],
+                checkpointLayers: $ck, project: new Skein\Project(prefer: $prefer));
+            for ($k = 0; $k < 4; $k++) $l[(int)$ck][] = $t->step($data);
+        }
+        close([$l[1][0]], [$l[0][0]], 1e-5, "prefer $prefer, the first step");
+        close($l[1], $l[0], 5e-3, "prefer $prefer");
+    }
+});
+
+t('Trainer (widen round 6): Float32 training keeps Float32 products (matmulPrecision \'high\' for its step unless the project or the settings say otherwise): at the default (\'medium\') ggml-cuda computes large products in BFloat16, which took SmolLM2\'s 13-step Float32 loss from 11.807 to 12.365; a half-precision Trainer keeps the default', function () {
+    $data = next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 5]);
+    $prec = function (Trainer $t) { $g = (fn() => end($this->graphs))->call($t); return $t->project->settings($g)['matmul_precision']['value'] ?? null; };
+    $t = new Trainer(load(__DIR__ . '/data/llama-tiny'), loss: trainer_loss(), precision: DType::Float32, backend: 'reference', project: new Skein\Project());
+    $t->step($data);
+    check($prec($t) === 'high', 'Float32: ' . json_encode($prec($t)));
+    $t = new Trainer(load(__DIR__ . '/data/llama-tiny'), loss: trainer_loss(), precision: DType::Float32, backend: 'reference', project: new Skein\Project(matmulPrecision: 'medium'));
+    $t->step($data);
+    check($prec($t) === 'medium', "the project's own: " . json_encode($prec($t)));
+    $t = new Trainer(load(__DIR__ . '/data/llama-tiny'), loss: trainer_loss(), precision: DType::BFloat16, backend: 'reference', project: new Skein\Project());
+    $t->step($data);
+    check($prec($t) !== 'high', 'BFloat16: ' . json_encode($prec($t)));
+});
+
+t('Trainer on one device (widen round 6): placement() gives the plan of the one-device placement (it threw: "the graph\'s backend options list no \'devices\'"), on a GPU and on the reference backend', function () {
+    $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));
+    $data = next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 5]);
+    foreach ($gpu ? ['gpu' => ['devices' => ["ggml:$gpu[0]"]], 'reference' => ['backend' => 'reference']] : ['reference' => ['backend' => 'reference']] as $where => $a) {
+        $t = new Trainer(...[load(__DIR__ . '/data/llama-tiny'), trainer_loss()] + $a + ['precision' => DType::Float32, 'project' => P()]);
+        $t->step($data);
+        $p = $t->placement();
+        $st = $p['stages'] ?? [];
+        check(count($st) === 1 && $st[0]['target'] === ($where === 'gpu' ? "ggml:$gpu[0]" : 'reference:cpu') && $st[0]['state'] > 0 && $st[0]['activations'] > 0, "$where: " . json_encode(array_map(fn($s) => array_diff_key($s, ['op_counts' => 1]), $st)));
+        check(str_contains(implode("\n", $p['explain']), 'Training precision'), "$where: explain " . json_encode($p['explain']));
+    }
+});

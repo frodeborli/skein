@@ -1625,9 +1625,66 @@ struct Tr {
 			int64_t tne[4] = { t->ne[0], t->ne[1], t->ne[2], t->ne[3] };
 			t = select(nan01(t), qnan(), t, tne);
 		}
-		return t->type == gt_ ? t : ggml_cast(g, t, gt_);
+		if (t->type == gt_) return t;
+		ggml_tensor *r = ggml_cast(g, t, gt_);
+		/* (widen round 6) under fused_kernels a Float32 value rounded to Float16 or BFloat16 is read back by the readers that compute in Float32 as
+		 * it was, not rounded: a chain of element-wise operations keeps Float32 between its steps, as a fused kernel does (torch.compile's), and the
+		 * rounding is made only where a value is kept or read in its dtype. SmolLM2-135M's BFloat16 step at 4,096 tokens spent 135 ms of 722 in
+		 * the conversions there and back */
+		if (t->type == GGML_TYPE_F32 && (gt_ == GGML_TYPE_BF16 || gt_ == GGML_TYPE_F16) && p->fused_kernels > 0) as_f32.emplace(r, t);
+		return r;
 	}
-	ggml_tensor *cont(ggml_tensor *t) { return ggml_is_contiguous(t) ? t : ggml_cont(g, t); }
+	ggml_tensor *cont(ggml_tensor *t)
+	{
+		if (ggml_is_contiguous(t)) return t;
+		if (ggml_tensor *r = cuda ? cont_transposed(t) : nullptr) return r;
+		return ggml_cont(g, t);
+	}
+	/* a contiguous copy of t (ggml_cont's: never t itself), by the tiled transpose where it is one */
+	ggml_tensor *copy(ggml_tensor *t)
+	{
+		if (ggml_tensor *r = cuda && !ggml_is_contiguous(t) ? cont_transposed(t) : nullptr) return r;
+		return ggml_cont(g, t);
+	}
+	/* (widen round 6) a view of contiguous bytes whose axes, adjacent ones in memory merged, are [b][a] or [b][a][c] of the bytes' [a][b][c]: made
+	 * contiguous as the transpose of a 3-dimensional view of the bytes, which ggml-cuda copies with its tiled transpose kernel. Its condition
+	 * (a source of ne[3] 1, the matrices packed) left the transposes of 4-dimensional values, [S, T, H, B] probabilities and the permutes of
+	 * images, to the element-by-element copy: 48 ms of SmolLM2's step at 4,096 tokens, most of ResNet-50's 241 ms of copies */
+	ggml_tensor *cont_transposed(ggml_tensor *t)
+	{
+		/* the node whose bytes t views, through t's own views, reshapes, permutes and transposes: not t->view_src, the tensor at the root, which
+		 * the result of a copy into a tensor (ggml_cast's) or of an in-place operation is a view of too: a view of the root skipped that operation
+		 * in the graph's order, and read the tensor before it was written (zeros from the ONNX convolutions, wrong gradients of take: caught by
+		 * tests/ggml/r38_regressions.phpt's gradient of take along the last axis, onnx_ops.phpt and grad.phpt) */
+		ggml_tensor *x = t;
+		while (x->op == GGML_OP_VIEW || x->op == GGML_OP_RESHAPE || x->op == GGML_OP_PERMUTE || x->op == GGML_OP_TRANSPOSE) x = x->src[0];
+		const size_t es = ggml_type_size(t->type);
+		if (x == t || !t->view_src || t->view_offs != x->view_offs || x->type != t->type || !ggml_is_contiguous(x) || ggml_nelements(x) != ggml_nelements(t) || ggml_blck_size(t->type) != 1
+			|| !(t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_I32)) return nullptr;
+		int ax[4], n = 0;   /* t's axes of more than one element, in t's order */
+		for (int i = 0; i < 4; i++) if (t->ne[i] > 1) ax[n++] = i;
+		/* their order in memory: dense (each stride the product of the sizes below it) */
+		int mem[4];
+		for (int k = 0; k < n; k++) mem[k] = ax[k];
+		std::sort(mem, mem + n, [&](int a, int b) { return t->nb[a] < t->nb[b]; });
+		size_t want = es;
+		for (int k = 0; k < n; k++) { if ((size_t)t->nb[mem[k]] != want) return nullptr; want *= (size_t)t->ne[mem[k]]; }
+		int pos[4];   /* per t axis (of ax): its place in memory */
+		for (int k = 0; k < n; k++) for (int q = 0; q < n; q++) if (mem[q] == ax[k]) pos[k] = q;
+		/* groups of t's axes adjacent in memory too: [first place in memory, size] in t's order */
+		int64_t gsz[4]; int gpos[4], ng = 0;
+		for (int k = 0; k < n; k++) {
+			if (ng && pos[k] == pos[k - 1] + 1) { gsz[ng - 1] *= t->ne[ax[k]]; continue; }
+			gpos[ng] = pos[k]; gsz[ng++] = t->ne[ax[k]];
+		}
+		int64_t A, B, C = 1;   /* the bytes as [A][B][C] (A innermost); t is [B][A][C] */
+		if (ng == 2 && gpos[0] > gpos[1]) { B = gsz[0]; A = gsz[1]; }
+		else if (ng == 3 && gpos[1] == 0 && gpos[0] < gpos[2]) { B = gsz[0]; A = gsz[1]; C = gsz[2]; }
+		else return nullptr;
+		ggml_tensor *v = ggml_view_3d(g, x, A, B, C, (size_t)A * es, (size_t)A * B * es, 0);
+		ggml_tensor *r = ggml_cont(g, ggml_transpose(g, v));
+		return ggml_reshape_4d(g, r, t->ne[0], t->ne[1], t->ne[2], t->ne[3]);
+	}
 	/* (widen round 5) a flash attention mask that every sequence shares (ne[3] 1, q's ne[3] more) as a view whose stride along the sequences is 0:
 	 * ggml-cuda's scan of the mask (flash_attn_mask_to_KV_max in launch_fattn) steps by the mask's nb[3] per sequence whatever its ne[3], so the
 	 * second and later sequences read past the mask's end: SmolLM2-135M's checkpointed step at B = 2, T = 1024 faulted ("illegal memory access"),
@@ -1710,7 +1767,7 @@ struct Tr {
 	{
 		int pa[4];
 		for (int j = 0; j < 4; j++) pa[j] = j < k ? j : j == k ? 3 : j - 1;
-		ggml_tensor *y = ggml_cont(g, ggml_permute(g, x, pa[0], pa[1], pa[2], pa[3]));
+		ggml_tensor *y = copy(ggml_permute(g, x, pa[0], pa[1], pa[2], pa[3]));
 		for (int j = 0; j < 4; j++) nek[j] = y->ne[j];
 		return ggml_reshape_2d(g, y, nek[0] * nek[1] * nek[2], nek[3]);
 	}
@@ -1719,7 +1776,7 @@ struct Tr {
 		ggml_tensor *y = ggml_reshape_4d(g, cont(m), nek[0], nek[1], nek[2], m->ne[1]);
 		int pa[4];
 		for (int j = 0; j < 4; j++) pa[j] = j < k ? j : j == 3 ? k : j + 1;
-		return ggml_cont(g, ggml_permute(g, y, pa[0], pa[1], pa[2], pa[3]));
+		return copy(ggml_permute(g, y, pa[0], pa[1], pa[2], pa[3]));
 	}
 	/* t, or a contiguous copy where its elements are not adjacent (ggml-cpu's REPEAT asserts adjacent source elements) */
 	ggml_tensor *unit_stride(ggml_tensor *t) { return t->nb[0] != ggml_type_size(t->type) ? ggml_cont(g, t) : t; }
@@ -3182,6 +3239,10 @@ bool Tr::step(uint32_t i)
 			if (sl.kind != SK_STEP_OP || (sl.op != SKOP_SILU && !gl) || uses[s.operands[j]] != 1) continue;
 			ggml_tensor *a = v[sl.operands[0]].t, *b = O(1 - j).t;
 			if (!a || !b || !ggml_are_same_shape(a, b) || (dt != SK_FLOAT16 && dt != SK_FLOAT32)) break;
+			/* (widen round 6) in Float16 the GLU keeps silu(a) unrounded: a fused kernel's contract, not the decomposition's exact steps (prefer
+			 * 'accuracy'). Taken there, a Float16 training step gave other losses with activation checkpointing than without: the checkpointed
+			 * layer reads its silu once (the GLU), the other keeps it for the backward pass (rounded, two kernels) */
+			if (dt == SK_FLOAT16 && p->fused_kernels <= 0) break;
 			auto glu = [&](ggml_tensor *x, ggml_tensor *y) {
 				return sl.op == SKOP_SILU ? ggml_swiglu_split(g, x, y) : attr_i(sl, "approximate", 0) ? ggml_geglu_split(g, x, y) : ggml_geglu_erf_split(g, x, y);
 			};
@@ -3378,13 +3439,35 @@ bool Tr::step(uint32_t i)
 		int xn = x.ndim;
 		if (all) for (int a = 0; a < xn; a++) red[a] = true;
 		else for (uint32_t k = 2; k < s.niv; k++) red[s.iv[k]] = true;
+		/* (widen round 6) reduced axes innermost in memory, with others reduced too: those first, as the rows of the value where it lies (no copy),
+		 * and the rest of the sum on that smaller result. Permuted whole first, batch norm's sums over (N, H, W) per channel copied every
+		 * activation of ResNet-50's backward pass (most of its 147 ms of element-by-element copies) */
+		const int64_t *xd = x.dims;
+		int64_t dims2[SK_MAX_NDIM];
+		ggml_tensor *src = f32(O(0).t);
+		{
+			int tail = 0;
+			while (tail < xn && red[xn - 1 - tail]) tail++;
+			bool more = false;
+			for (int a = 0; a < xn - tail; a++) more = more || red[a];
+			if (tail > 0 && more && xn <= 4 && ggml_nelements(src) > 0 && ggml_is_contiguous(src)) {
+				int64_t inner = 1, rest = 1;
+				for (int a = 0; a < xn; a++) { if (a >= xn - tail) inner *= x.dims[a]; else rest *= x.dims[a]; }
+				src = ggml_sum_rows(g, ggml_reshape_2d(g, src, inner, rest));
+				xn -= tail;
+				int64_t gne[4] = { 1, 1, 1, 1 };
+				for (int a = 0; a < xn; a++) { dims2[a] = x.dims[a]; gne[xn - 1 - a] = x.dims[a]; }
+				src = ggml_reshape_4d(g, src, gne[0], gne[1], gne[2], gne[3]);
+				xd = dims2;
+			}
+		}
 		/* the reduced axes innermost, then one sum of rows */
 		int64_t axes[SK_MAX_NDIM] = { 0, 1, 2, 3 }; int na = 0;
 		for (int a = 0; a < xn; a++) if (!red[a]) axes[na++] = a;
 		for (int a = 0; a < xn; a++) if (red[a]) axes[na++] = a;
-		ggml_tensor *t = permute(*this, f32(O(0).t), xn, axes, x.dims);
+		ggml_tensor *t = permute(*this, src, xn, axes, xd);
 		int64_t kept = 1, n = 1;
-		for (int a = 0; a < xn; a++) { if (red[a]) n *= x.dims[a]; else kept *= x.dims[a]; }
+		for (int a = 0; a < xn; a++) { if (red[a]) n *= xd[a]; else kept *= xd[a]; }
 		if (n == 0) { r = as_dt(filled(ne, 0.0f), dt); break; }   /* (a sum of nothing: ggml-metal's SUM_ROWS writes nothing for rows of length 0, round 46) */
 		t = ggml_sum_rows(g, ggml_reshape_2d(g, t, n, kept));
 		r = as_dt(shaped(t, ne), dt);
@@ -3456,7 +3539,7 @@ bool Tr::step(uint32_t i)
 			if (bs.ndim > 2 || (bs.ndim == 2 && a.ndim != 1)) return no("a product of a vector and a batch of matrices");
 			ggml_tensor *xa = f32(cont(O(0).t)), *bt = f32(cont(O(1).t));
 			int64_t K = a.dims[a.ndim - 1];
-			ggml_tensor *w = bs.ndim == 1 ? ggml_reshape_2d(g, bt, K, 1) : ggml_cont(g, ggml_transpose(g, bt));
+			ggml_tensor *w = bs.ndim == 1 ? ggml_reshape_2d(g, bt, K, 1) : copy(ggml_transpose(g, bt));
 			ggml_tensor *x2 = K == 0 ? nullptr : ggml_reshape_2d(g, xa, K, ggml_nelements(xa) / K);
 			r = K == 0 || ggml_nelements(w) == 0 || ggml_nelements(x2) == 0 ? filled(ne, 0.0f) : exact ? mul_mat_exact(w, x2) : ggml_mul_mat(g, w, x2);
 			r = as_dt(shaped(r, ne), dt);
@@ -3642,9 +3725,10 @@ bool Tr::step(uint32_t i)
 			wt = host_weight(gtype(dst), wne, std::move(f), key);
 		} else {
 			ggml_tensor *b = f32(v[s.operands[1]].t);
-			wt = ggml_cont(g, ggml_transpose(g, b));
+			wt = copy(ggml_transpose(g, b));
 		}
 		ggml_tensor *xa = cont(direct ? v[p->steps[a.operands[0]].operands[0]].t : O(0).t);   /* a Float16 activation as it is: the product accumulates in Float32 either way */
+		bool bf16_product = false;   /* (below: a large product at precision medium on the tensor cores in BFloat16) */
 		/* (ggml-cuda gives every product of a Float16 activation to cuBLAS, which at Float32 precision first copies the whole weight to Float32: a
 		 * Float32 activation keeps few rows on its own kernels. Not under numerics 'llama.cpp': there a Float16 product stays as llama.cpp's
 		 * kernels take it, one row and several alike, the batch-identity gate's contract) */
@@ -3701,8 +3785,17 @@ bool Tr::step(uint32_t i)
 			if (post) r = post_div ? ggml_div(g, r, post) : ggml_mul(g, r, post);
 			r = as_dt(r, dt);
 			break;
+		} else if (cuda && sk_step_precision(p, &s) <= SK_PRECISION_MEDIUM && xa->type == GGML_TYPE_F32 && (wt->type == GGML_TYPE_F32 || wt->type == GGML_TYPE_BF16)
+		           && !param_of.count(wt) && !(wt->view_src && param_of.count(wt->view_src)) && wt->ne[0] >= 64 && wt->ne[1] >= 64
+		           && xa->ne[1] * xa->ne[2] * xa->ne[3] >= 64 && ggml_is_contiguous(wt) && ggml_is_contiguous(xa)) {
+			/* (widen round 6) a large product of computed values (a training step's: activations, gradients, the weights cast from their masters) at
+			 * precision medium (prefer 'speed''s default, measured within PyTorch's bfloat16 autocast): cuBLAS's BFloat16 product on the tensor
+			 * cores, accumulated in Float32, its result rounded to BFloat16 as autocast's is. Held to Float32 (GGML_PREC_F32) it was a TF32 or
+			 * Float32 product, a BFloat16 operand widened to Float32 for every product. A model's own weights keep their products (inference) */
+			r = ggml_mul_mat(g, wt->type == GGML_TYPE_BF16 ? wt : ggml_cast(g, wt, GGML_TYPE_BF16), xa);
+			bf16_product = true;
 		} else r = ggml_mul_mat(g, wt, xa);
-		if (r->op == GGML_OP_MUL_MAT) ggml_mul_mat_set_prec(r, GGML_PREC_F32);
+		if (r->op == GGML_OP_MUL_MAT && !bf16_product) ggml_mul_mat_set_prec(r, GGML_PREC_F32);
 		if (r->op == GGML_OP_MUL_MAT && xa->type != GGML_TYPE_F32 && !runs(r)) { r = ggml_mul_mat(g, wt, f32(xa)); ggml_mul_mat_set_prec(r, GGML_PREC_F32); }
 		if (r->op == GGML_OP_MUL_MAT && !runs(r) && !ggml_is_quantized(wt->type) && (wt->ne[2] != xa->ne[2] || wt->ne[3] != xa->ne[3])) {   /* (a device without this
 			                                                                                                                       * broadcast: the weight repeated over the batch) */
@@ -4398,12 +4491,12 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		}
 #endif
 		if (x0->type == s0->type && x0->type == GGML_TYPE_F16) {   /* the window in the dtype of x and the state: the new state is a part of it, exactly */
-			ggml_tensor *xt16 = ggml_cont(g, ggml_transpose(g, ggml_reshape_3d(g, x0, C, T, B)));
+			ggml_tensor *xt16 = copy(ggml_transpose(g, ggml_reshape_3d(g, x0, C, T, B)));
 			win_own = runs(ggml_concat(g, s0, xt16, 0));
 			if (win_own) win = f32(win_own);
 		}
 		if (!win) {
-			ggml_tensor *xt = ggml_cont(g, ggml_transpose(g, ggml_reshape_3d(g, f32(x0), C, T, B)));   /* [T, C, B] in ggml's order: ours [B, C, T] */
+			ggml_tensor *xt = copy(ggml_transpose(g, ggml_reshape_3d(g, f32(x0), C, T, B)));   /* [T, C, B] in ggml's order: ours [B, C, T] */
 			win = ggml_concat(g, f32(s0), xt, 0);   /* [K-1+T, C, B] */
 		}
 		ggml_tensor *win_orig = win;   /* (the new state is a part of it) */
@@ -4425,7 +4518,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				ggml_tensor *term = ggml_mul(g, ggml_cont(g, xj), ggml_reshape_3d(g, ggml_cont(g, wj), 1, C, 1));
 				y = y ? ggml_add(g, y, term) : term;
 			}
-			y = ggml_cont(g, ggml_permute(g, y, 1, 0, 2, 3));   /* [T, C, B] -> [C, T, B] */
+			y = copy(ggml_permute(g, y, 1, 0, 2, 3));   /* [T, C, B] -> [C, T, B] */
 		}
 		if (attr_i(s, "silu", 0)) y = ggml_silu(g, y);
 		ggml_tensor *wv = win_own ? win_own : win_orig;
@@ -4536,7 +4629,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			ggml_tensor *r;
 			if (exact) r = mul_mat_exact(w2, x2);
 			else { r = ggml_mul_mat(g, w2, x2); ggml_mul_mat_set_prec(r, GGML_PREC_F32); }
-			r = ggml_cont(g, ggml_permute(g, ggml_reshape_4d(g, r, Oc, Wo, Ho, N), 2, 0, 1, 3));   /* [O, Wo, Ho, N] -> [Wo, Ho, O, N] */
+			r = copy(ggml_permute(g, ggml_reshape_4d(g, r, Oc, Wo, Ho, N), 2, 0, 1, 3));   /* [O, Wo, Ho, N] -> [Wo, Ho, O, N] */
 			if (bias) r = ggml_add(g, r, ggml_reshape_4d(g, bias, 1, 1, Oc, 1));
 			v[i] = { as_dt(r, s.dtype), s.dtype };
 			return true;
@@ -4618,6 +4711,9 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			}
 #endif
 		v[i] = { un(s.dtype, O(0).t, [&](ggml_tensor *x) { return ggml_silu(g, x); }), s.dtype };
+		/* (widen round 6) a Float16 or BFloat16 silu under prefer 'accuracy' (no fused kernels): kept in its dtype, so that ggml-cuda does not
+		 * fuse it with the product that reads it (its UNARY + MUL kernel keeps the silu unrounded) */
+		if (p->fused_kernels <= 0 && (s.dtype == SK_FLOAT16 || s.dtype == SK_BFLOAT16) && cuda && v[i].t->op == GGML_OP_UNARY) ggml_set_output(v[i].t);
 		return true;
 	case SKOP_GELU: case SKOP_SOFTMAX: {
 		ggml_tensor *x = f32(cont(O(0).t)), *r;
@@ -4640,7 +4736,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			dx = ggml_div(g, ggml_sub(g, dz, ggml_mul(g, n, ggml_mean(g, ggml_mul(g, n, dz)))), rms);
 		}
 		ggml_tensor *pr = ggml_reshape_2d(g, ggml_mul(g, dy, ggml_rms_norm(g, x, eps)), D, R);
-		ggml_tensor *dw = ggml_reshape_1d(g, ggml_sum_rows(g, ggml_cont(g, ggml_transpose(g, pr))), D);
+		ggml_tensor *dw = ggml_reshape_1d(g, ggml_sum_rows(g, copy(ggml_transpose(g, pr))), D);
 		int64_t nw[4];
 		if (!ne_of(st(2), nw)) return false;
 		res[i] = { { dx, SK_FLOAT32 }, { ggml_reshape_4d(g, dw, nw[0], nw[1], nw[2], nw[3]), SK_FLOAT32 } };
@@ -4676,13 +4772,13 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		ggml_tensor *dP = ggml_mul_mat(g, vv, dy);   /* [S, T, Hq, B] */
 		ggml_tensor *dS = runs(ggml_soft_max_ext_back(g, dP, P, scale, 0.0f));
 		if (!dS) dS = ggml_scale(g, ggml_mul(g, P, ggml_sub(g, dP, ggml_sum_rows(g, ggml_mul(g, P, dP)))), scale);   /* (no SOFT_MAX_BACK: ggml-metal) */
-		ggml_tensor *dq = ggml_mul_mat(g, ggml_cont(g, ggml_transpose(g, k)), dS);   /* [D, T, Hq, B] */
-		ggml_tensor *dk = ggml_mul_mat(g, ggml_cont(g, ggml_transpose(g, q)), ggml_cont(g, ggml_transpose(g, dS)));   /* [D, S, Hq, B] */
-		ggml_tensor *dv = ggml_mul_mat(g, ggml_cont(g, ggml_transpose(g, dy)), ggml_cont(g, ggml_transpose(g, P)));   /* [Dv, S, Hq, B] */
+		ggml_tensor *dq = ggml_mul_mat(g, copy(ggml_transpose(g, k)), dS);   /* [D, T, Hq, B] */
+		ggml_tensor *dk = ggml_mul_mat(g, copy(ggml_transpose(g, q)), copy(ggml_transpose(g, dS)));   /* [D, S, Hq, B] */
+		ggml_tensor *dv = ggml_mul_mat(g, copy(ggml_transpose(g, dy)), copy(ggml_transpose(g, P)));   /* [Dv, S, Hq, B] */
 		auto heads = [&](ggml_tensor *x, int64_t n0) {   /* [n0, S, Hq, B] -> [n0, S, Hk, B]: the sum over each key head's G query heads (h = hk G + j) */
 			if (G == 1) return x;
 			ggml_tensor *r = ggml_reshape_3d(g, x, n0 * S, G, Hk * B);
-			r = ggml_sum_rows(g, ggml_cont(g, ggml_permute(g, r, 1, 0, 2, 3)));   /* [1, n0 S, Hk B] */
+			r = ggml_sum_rows(g, copy(ggml_permute(g, r, 1, 0, 2, 3)));   /* [1, n0 S, Hk B] */
 			return ggml_reshape_4d(g, r, n0, S, Hk, B);
 		};
 		res[i] = { { dq, SK_FLOAT32 }, { heads(dk, D), SK_FLOAT32 }, { heads(dv, Dv), SK_FLOAT32 } };
@@ -4692,7 +4788,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		v[i] = { ggml_silu_back(g, f32(cont(O(0).t)), f32(cont(O(1).t))), SK_FLOAT32 };
 		return true;
 	case SKOP_ROPE_GRAD: {   /* dy, x, positions, freq_factors: ROPE_BACK of dy ([D, H, T] in ggml, as the forward ROPE), the same parameters */
-		ggml_tensor *dy = ggml_cont(g, ggml_permute(g, f32(O(0).t), 0, 2, 1, 3));   /* [D, H, T, 1] */
+		ggml_tensor *dy = copy(ggml_permute(g, f32(O(0).t), 0, 2, 1, 3));   /* [D, H, T, 1] */
 		int64_t D = dy->ne[0], rd = attr_i(s, "rotary_dim", 0);
 		ggml_tensor *pos = cont(O(2).t), *ff = s.noperands > 3 ? f32(cont(O(3).t)) : nullptr;
 		if (pos->type != GGML_TYPE_I32) return no("rope_grad: positions of type %s", ggml_type_name(pos->type));
@@ -4700,7 +4796,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		ggml_tensor *r = ggml_rope_ext_back(g, dy, ggml_n_dims(pos) == 1 ? pos : ggml_reshape_1d(g, pos, ggml_nelements(pos)), ff, (int)(rd ? rd : D), il ? 0 : GGML_ROPE_TYPE_NEOX, 0,
 			(float)attr_f(s, "theta", 10000.0), 1.0f, 0.0f, (float)attr_f(s, "attn_factor", 1.0), 0.0f, 0.0f);
 		if (!runs(r)) return no("rope_grad: ggml's ROPE_BACK does not run these shapes here");
-		v[i] = { ggml_cont(g, ggml_permute(g, r, 0, 2, 1, 3)), SK_FLOAT32 };
+		v[i] = { copy(ggml_permute(g, r, 0, 2, 1, 3)), SK_FLOAT32 };
 		return true;
 	}
 	case SKOP_CROSS_ENTROPY: case SKOP_CROSS_ENTROPY_GRAD: {   /* the labels one-hot [V, N] (Float32: indices below 2^24, the claim checks it) */
@@ -4921,13 +5017,13 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		if (!ggml_backend_supports_op(backend_of(pl->dev), o)) {   /* not on this device (ggml-cuda: a head dimension of 512 with Float32 keys, as an SD VAE's
 			                                                         * one-head attention): the scores, their softmax and the product with v, in Float32 */
 			ggml_tensor *kq = ggml_soft_max_ext(g, ggml_mul_mat(g, f32(k), q), mask, scale, 0.0f);   /* [S, T, H, B] */
-			ggml_tensor *r = ggml_mul_mat(g, ggml_cont(g, ggml_transpose(g, f32(vv))), kq);   /* [Dv, T, H, B]: ours [B, H, T, Dv] */
+			ggml_tensor *r = ggml_mul_mat(g, copy(ggml_transpose(g, f32(vv))), kq);   /* [Dv, T, H, B]: ours [B, H, T, Dv] */
 			if (nan_rows) r = ggml_add(g, r, nan_rows);
 			v[i] = { as_dt(r, dt), dt };
 			return true;
 		}
 		/* o: [Dv, H, T, B] -> ours [B, H, T, Dv] */
-		o = ggml_cont(g, ggml_permute(g, o, 0, 2, 1, 3));
+		o = copy(ggml_permute(g, o, 0, 2, 1, 3));
 		if (nan_rows) o = ggml_add(g, o, nan_rows);
 		v[i] = { as_dt(ggml_reshape_4d(g, o, Dv, T, H, B), dt), dt };
 		return true;
@@ -5246,12 +5342,12 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		}
 #endif
 		const int st_dt = ss.dtype == SK_FLOAT16 ? SK_FLOAT16 : SK_FLOAT32;
-		ggml_tensor *s0 = sin ? f32(cont(O(5).t)) : ggml_cont(g, ggml_transpose(g, ggml_reshape_4d(g, f32(cont(O(5).t)), dv, dk, Hv, B)));
+		ggml_tensor *s0 = sin ? f32(cont(O(5).t)) : copy(ggml_transpose(g, ggml_reshape_4d(g, f32(cont(O(5).t)), dv, dk, Hv, B)));
 		ggml_tensor *r = runs(ggml_gated_delta_net(g, q, k, vv, gg, bb, s0, 1));
 		if (!r) return no("gated_delta_rule: ggml's GATED_DELTA_NET does not run these shapes here");
 		ggml_tensor *o = ggml_view_4d(g, r, dv, Hv, T, B, dv * 4, dv * Hv * 4, dv * Hv * T * 4, 0);
 		ggml_tensor *sn = ggml_view_4d(g, r, dk, dv, Hv, B, dk * 4, dk * dv * 4, dk * dv * Hv * 4, (size_t)dv * Hv * T * B * 4);
-		ggml_tensor *sout = pooled ? sn : sin ? ggml_cont(g, sn) : ggml_cont(g, ggml_transpose(g, sn));   /* (back to dv fastest) */
+		ggml_tensor *sout = pooled ? sn : sin ? ggml_cont(g, sn) : copy(ggml_transpose(g, sn));   /* (back to dv fastest) */
 		if (sin) heads_t.insert(sout);
 		res[i] = { { ggml_is_contiguous(o) ? o : ggml_cont(g, o), SK_FLOAT32 }, { as_dt(sout, st_dt), st_dt } };   /* (the output: a view of the first part; round 93: a Float16
 		                                                                                                                 * state's new value rounded to Float16) */

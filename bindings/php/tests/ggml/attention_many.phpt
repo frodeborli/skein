@@ -45,7 +45,9 @@ foreach ($cases as $name => [$B, $H, $Hk, $T, $S, $D, $sc]) {
     $want = vis_flat($ref->compute($g, $in)[0]);
     foreach ($targets as $label => $opts) foreach ([[]] as $more) {
         $n++;
-        $p = new Skein\Project(backend: 'ggml', options: $opts + $more);
+        /* (widen round 6) the head dimensions the kernel does not claim run as the decomposition, whose products follow matmul precision: at the
+         * default ('medium': BFloat16 inputs, Float32 sums) D 160's scores were 3e-3 of the largest off, outside this kernel's bound; 'high' for them */
+        $p = new Skein\Project(backend: 'ggml', options: $opts + $more, matmulPrecision: in_array($D, [40, 64, 80, 96, 128], true) ? null : 'high');
         try { $got = vis_flat($p->compute($g, $in)[0]); }
         catch (Throwable $e) { $bad++; echo "$name on $label: ", get_class($e), ': ', substr($e->getMessage(), 0, 300), "\n"; continue; }
         if (!$more) $own += $p->stats($g)['plans'][0]['backend_info']['own_nodes'] ?? 0;

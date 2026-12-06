@@ -3040,7 +3040,12 @@ SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_
 {
 	if (!g || !json_out || (n && !inputs)) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_placement(): NULL argument");
 	*json_out = nullptr;
-	if (!placement_requested(g->options)) return fail(SK_E_VALUE, "placement(): the graph's backend options list no 'devices'");
+	/* a graph on one device (a backend and its option device): the plan of the one-device placement (what the device holds, by kind) */
+	std::string one = placement_requested(g->options) ? std::string() : option_of(g->options, "device");
+	if (one.empty() && !placement_requested(g->options)) {
+		if (g->backend == "reference") one = "cpu";
+		else return fail(SK_E_VALUE, "placement(): the graph names no device (backend options 'devices' or 'device')");
+	}
 	HintScope hs(g->ctx);
 	std::lock_guard<std::recursive_mutex> lock(g->mu);
 	std::vector<uint32_t> req;
@@ -3064,6 +3069,7 @@ SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_
 	}
 	std::vector<std::string> opts = graph_options(g);
 	opts.push_back("__backend=\"" + g->backend + "\"");
+	if (!one.empty()) opts.push_back("devices=[\"" + g->backend + ":" + one + "\"]");
 	std::shared_ptr<Compiled> c = plan_for(g->ctx, b, &placer_rec, g->opt_key + g->backend, opts);
 	if (!c) return last_status();
 	std::vector<const DLManagedTensorVersioned *> ins(b->names.size(), nullptr);

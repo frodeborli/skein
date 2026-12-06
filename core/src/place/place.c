@@ -45,6 +45,7 @@ typedef struct {
 	                                    * reads: the backend makes a view, no memory of its own; round 58: weights passed as Parameters, inputs of the run,
 	                                    * counted their transposes as activations), else -1. A loop takes its operands into buffers of its own */
 	bool *to_off;                      /* per program step: read by a step of a stage apart (in->off): handed over like a result */
+	bool *prod_only;                   /* per folded step: read only by products, directly or through folded permutes and reshapes (fold_param) */
 } pctx;
 
 /* the size of dimension `ax` of `s`: its declared size, the named bound, or what the actual input had, or the assumed extent */
@@ -224,6 +225,17 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 		}
 		c->folded[i] = f && s->dtype >= 0 && s->ndim >= 0;
 	}
+	c->prod_only = emalloc(p->nsteps + 1);
+	for (uint32_t i = 0; i < p->nsteps; i++) c->prod_only[i] = c->folded[i];
+	for (uint32_t i = p->nsteps; i-- > 0;) {   /* (readers come after what they read) */
+		const sk_step *s = &p->steps[i];
+		for (uint32_t j = 0; j < s->noperands; j++) {
+			int32_t o = s->operands[j];
+			if (o < 0 || !c->folded[o]) continue;
+			bool ok = s->kind == SK_STEP_OP && (s->op == SKOP_MATMUL || (c->folded[i] && c->prod_only[i] && (s->op == SKOP_PERMUTE_DIMS || s->op == SKOP_RESHAPE)));
+			if (!ok) c->prod_only[o] = false;
+		}
+	}
 	c->view_of = emalloc((p->nsteps + 1) * sizeof(int32_t));
 	bool *to_loop = ecalloc(p->nsteps + 1, sizeof(bool));   /* read by a loop or a callback: it takes its operands into buffers of its own (no view) */
 	for (uint32_t i = 0; i < p->nsteps; i++) {
@@ -362,7 +374,7 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 
 static void pctx_free(pctx *c)
 {
-	efree(c->step_pos); efree(c->op_step); efree(c->bytes_max); efree(c->bytes_typ); efree(c->cross_typ); efree(c->cross_max); if (c->out_res) efree(c->out_res); efree(c->param_bytes); efree(c->param_extra); efree(c->folded); efree(c->view_of); efree(c->to_off); efree(c->pel);
+	efree(c->step_pos); efree(c->op_step); efree(c->bytes_max); efree(c->bytes_typ); efree(c->cross_typ); efree(c->cross_max); if (c->out_res) efree(c->out_res); efree(c->param_bytes); efree(c->param_extra); efree(c->folded); efree(c->prod_only); efree(c->view_of); efree(c->to_off); efree(c->pel);
 }
 
 /* ---- the memory of a stage ---- */
@@ -416,6 +428,30 @@ static uint64_t folded_bytes(const pctx *c, int32_t i)
 	return step_bytes(c, &p->steps[i], true);
 }
 
+/* (widen round 6) the param a folded step i is, as the products that read it hold it: permutes and reshapes of a param, with at most one widening of
+ * a Float16 or BFloat16 param to Float32, read only by products (directly or through such steps). A backend's products read the weight as it is
+ * held (ggml: the narrow weight, or a transposed copy for the run); counted as the param, once. -1: another constant. Counted at the size of
+ * each folded step, LoRA's frozen BFloat16 base of Llama 3.2 1B in a Float32 training step (its forward's widened weights, its backward's, their
+ * permutes) was 9.67 GB of weights for a model of 2.47 GB, and the step did not fit a 24 GB card */
+static int32_t fold_param(const pctx *c, int32_t i)
+{
+	const sk_program *p = c->in->p;
+	int32_t k = i;
+	bool widened = false;
+	if (!c->prod_only[i]) return -1;
+	while (k >= 0 && p->steps[k].kind == SK_STEP_OP) {
+		const sk_step *s = &p->steps[k];
+		if (s->noperands != 1) return -1;
+		const sk_step *o = &p->steps[s->operands[0]];
+		if (s->op == SKOP_CAST && s->dtype != o->dtype) {
+			if (widened || s->dtype != SK_FLOAT32 || (o->dtype != SK_FLOAT16 && o->dtype != SK_BFLOAT16)) return -1;
+			widened = true;
+		} else if (s->op != SKOP_CAST && s->op != SKOP_PERMUTE_DIMS && s->op != SKOP_RESHAPE) return -1;
+		k = s->operands[0];
+	}
+	return k >= 0 && p->steps[k].kind == SK_STEP_PARAM ? (int32_t)p->steps[k].index : -1;
+}
+
 /* what a BFloat16 elementwise operation needs while it runs beyond its values: a backend without BFloat16 kernels for it (ggml-cuda's
  * binary, unary and activation kernels take Float32 and Float16) computes it in Float32, its operands and result copied to Float32 first and
  * the result rounded back, so twice their bytes. Round 63: a BFloat16 training step of SmolLM2-135M held 906 MB more on ggml-cuda than the
@@ -449,6 +485,8 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
 		const sk_step *o = &p->steps[c->view_of[s->operands[j]] >= 0 ? c->view_of[s->operands[j]] : s->operands[j]];   /* (a view: the input it shows) */
 
 		if (c->folded[s->operands[j]]) {   /* a converted constant: its converted size, once per stage (the original counts only where it is used as it is) */
+			int32_t fp = fold_param(c, s->operands[j]);
+			if (fp >= 0) { if (!a->param_in[fp]) { a->param_in[fp] = true; a->weights += c->param_bytes[fp]; } continue; }
 			if (!a->param_in[p->nparams + s->operands[j]]) { a->param_in[p->nparams + s->operands[j]] = true; a->weights += folded_bytes(c, s->operands[j]); }
 			continue;
 		}
@@ -568,6 +606,7 @@ static void fit_error(const pctx *c, const pdev *devs, uint32_t nd, const bool *
 		for (uint32_t j = 0; j < s->noperands; j++) {
 			const sk_step *o = &p->steps[c->view_of[s->operands[j]] >= 0 ? c->view_of[s->operands[j]] : s->operands[j]];
 
+			if (c->folded[s->operands[j]] && fold_param(c, s->operands[j]) >= 0) { int32_t fp = fold_param(c, s->operands[j]); if (!seen[fp]) { seen[fp] = true; w += c->param_bytes[fp]; } continue; }
 			if (c->folded[s->operands[j]]) { if (!fseen[s->operands[j]]) { fseen[s->operands[j]] = true; w += folded_bytes(c, s->operands[j]); } continue; }
 			if (host_take[c->op_step[q]] && o->kind == SK_STEP_PARAM) continue;
 			if (o->kind == SK_STEP_PARAM && !seen[o->index]) { seen[o->index] = true; w += c->param_bytes[o->index]; }
