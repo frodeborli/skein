@@ -843,6 +843,12 @@ struct Xfer {
 	std::vector<Read> reads;
 	bool pending = false;
 	int64_t nsets = 0;   /* the copies to the device made through set() */
+	int64_t nreads = 0;   /* the copies from the device made through get_held() */
+	/* (archs round 6) results that are views of one small device tensor (a coalesced run's per-call slices of a batched result: 8 rows' tokens) are read with one copy of the
+	 * tensor, the rows then taken out of it */
+	struct Slice { size_t k, off, n; void *dst; int dt; int64_t nel, row; bool conv; };
+	std::vector<Slice> slices;
+	std::map<const ggml_tensor *, size_t> groups;   /* the tensor read whole: its place in keep */
 	explicit Xfer(ggml_backend_t b) : be(b), own(ggml_backend_get_default_buffer_type(b)) {}
 	bool async(const ggml_tensor *t) const { const ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer; return buf && buf->buft == own; }
 	void set(ggml_tensor *t, const void *src, size_t off, size_t n)   /* src valid until the run ends (a caller's input) */
@@ -867,7 +873,21 @@ struct Xfer {
 	}
 	void get_held(ggml_tensor *t, int dt, void *dst, int64_t row, bool heads_t)
 	{
-		if (!async(t)) { ::get_held(t, dt, dst, row); if (heads_t) heads_transpose_host(dst, t->ne[0], ggml_nelements(t) / (t->ne[0] * t->ne[0]), dt == SK_FLOAT16 ? 2 : 4); return; }
+		if (!heads_t && t->view_src && ggml_is_contiguous(t) && ggml_nbytes(t->view_src) <= 65536 && t->view_offs + ggml_nbytes(t) <= ggml_nbytes(t->view_src)) {
+			const ggml_tensor *S = t->view_src;
+			auto g = groups.find(S);
+			if (g == groups.end()) {
+				keep.emplace_back(ggml_nbytes(S));
+				if (async(t)) ggml_backend_tensor_get_async(be, S, keep.back().data(), 0, ggml_nbytes(S)); else ggml_backend_tensor_get(S, keep.back().data(), 0, ggml_nbytes(S));
+				nreads++;
+				g = groups.emplace(S, keep.size() - 1).first;
+			}
+			slices.push_back({ g->second, (size_t)t->view_offs, ggml_nbytes(t), dst, dt, ggml_nelements(t), row, held(dt) != dt });
+			if (async(t)) pending = true;
+			return;
+		}
+		if (!async(t)) { nreads++; ::get_held(t, dt, dst, row); if (heads_t) heads_transpose_host(dst, t->ne[0], ggml_nelements(t) / (t->ne[0] * t->ne[0]), dt == SK_FLOAT16 ? 2 : 4); return; }
+		nreads++;
 		if (held(dt) == dt) { ggml_backend_tensor_get_async(be, t, dst, 0, ggml_nbytes(t)); reads.push_back({ t, dt, dst, row, heads_t, SIZE_MAX }); }
 		else { keep.emplace_back(ggml_nbytes(t)); ggml_backend_tensor_get_async(be, t, keep.back().data(), 0, ggml_nbytes(t)); reads.push_back({ t, dt, dst, row, heads_t, keep.size() - 1 }); }
 		pending = true;
@@ -887,6 +907,9 @@ struct Xfer {
 			if (r.heads_t) heads_transpose_host(r.dst, r.t->ne[0], ggml_nelements(r.t) / (r.t->ne[0] * r.t->ne[0]), r.dt == SK_FLOAT16 ? 2 : 4);
 		}
 		reads.clear();
+		for (const Slice &sl : slices) { if (sl.conv) from_held(sl.dt, keep[sl.k].data() + sl.off, sl.dst, sl.nel, sl.row); else memcpy(sl.dst, keep[sl.k].data() + sl.off, sl.n); }
+		slices.clear();
+		groups.clear();
 	}
 };
 
@@ -1100,6 +1123,7 @@ struct Plan {
 	/* (archs round 6) the small inputs a run uploads (a decode's positions, slots and tokens of its rows: 3 x 8 of 4 bytes) share one buffer: made on the host, one copy a run */
 	ggml_backend_buffer_t spool = nullptr;
 	size_t spool_cap = 0, spool_used = 0, spool_dirty = 0;
+	int64_t last_reads = 0;   /* the copies of the last run's results from the device (plan_info: run_result_reads) */
 	int64_t last_sets = 0;   /* the copies of the last run's inputs to the device (plan_info: run_input_copies) */
 	std::vector<uint8_t> shost;
 	std::map<const ggml_tensor *, size_t> spooled;   /* a pooled leaf: its offset in the buffer */
@@ -7140,6 +7164,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		set_range(n);
 		outputs[k] = &n->m;
 	}
+	pl->last_reads = xf.nreads;
 	for (size_t k = 0; k < made.size() && defer; k++) defer = !made[k];
 	if (defer && st == SK_OK) {   /* (round 96) queued: the event of the run on every device tensor it reads or writes, no wait */
 		auto ev = std::make_shared<GEv>();
@@ -7748,8 +7773,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	/* the device's Float32 product class (product_class(): in the record, so a plan made on another class is another plan), where it came from and
 	 * the probes that had to be tried again (run_: not in the record) */
 	const Dev *dv = pl->dev >= 0 ? &devs[pl->dev] : nullptr;
-	snprintf(b, sizeof b, "\"f32_products\":{\"precision\":\"%s\",\"chunk_rows\":%d}},\"run_f32_class_from\":\"%s\",\"run_f32_probe_retries\":%d,\"run_input_copies\":%lld}",
-		!dv ? "highest" : dv->precision ? sk_precision_name((sk_precision)dv->precision) : "below medium", dv ? dv->chunk_rows : 0, dv && !dv->cpu ? dv->class_from : "cpu", dv ? dv->probe_retries : 0, (long long)pl->last_sets);
+	snprintf(b, sizeof b, "\"f32_products\":{\"precision\":\"%s\",\"chunk_rows\":%d}},\"run_f32_class_from\":\"%s\",\"run_f32_probe_retries\":%d,\"run_input_copies\":%lld,\"run_result_reads\":%lld}",
+		!dv ? "highest" : dv->precision ? sk_precision_name((sk_precision)dv->precision) : "below medium", dv ? dv->chunk_rows : 0, dv && !dv->cpu ? dv->class_from : "cpu", dv ? dv->probe_retries : 0, (long long)pl->last_sets, (long long)pl->last_reads);
 	k += b;
 	size_t len = strlen(buf);
 	if (len > 1 && len + k.size() + 1 < n) { buf[len - 1] = ','; memcpy(buf + len, k.c_str(), k.size() + 1); }
