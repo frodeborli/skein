@@ -1043,9 +1043,10 @@ final class Generator
     {
         $this->position = 0;
         $this->ropeOffset = 0;
-        if ($this->device && $this->io === null && $this->source->setting('project') !== null && $this->mtpK === 0 && $this->slots === 0) {
-            // a model in a project: the states are zeroed by a run of the project, in its turn (a copy to the device would wait, blocking
-            // every fiber, for the run in flight there)
+        if ($this->device && $this->io === null && $this->mtpK === 0 && $this->slots === 0) {
+            // the states are zeroed by a run of the model's project, in its turn (a copy to the device would wait, blocking every fiber, for
+            // the run in flight there). (ternary round 2) Every model on a device, not only one in a project of its own: a copy per state
+            // (128 on the 27B: two per layer) was a synchronous upload each, 128 of a prefill's 230 stream synchronisations
             $this->zeroGraph ??= $this->model->addTo(new Graph(array_map(fn(Tensor $t) => new Full($t->shape->toArray(), 0, $t->dtype), $this->state)),
                 ['backend' => $this->device instanceof \Skein\pjrt\Device ? 'pjrt' : 'ggml', 'options' => ['device' => $this->device->name]]);
             $this->project->computeInto($this->zeroGraph, $this->state, []);

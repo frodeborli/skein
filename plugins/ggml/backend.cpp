@@ -586,9 +586,12 @@ struct GT {
 	std::shared_ptr<std::vector<uint8_t>> host;
 	uint64_t serial = 0;    /* (never reused, as its address is: what names a weight converted from its host copy) */
 	uint64_t wver = 0;      /* (0.1.0-beta2) its writes so far (gt_written()): a plan that copied it as a weight copies it again when this moved */
-	bool written = false;   /* written after it was made (a run into it, a copy): its values change, so no plan reads them on the host (param_bytes()) */
+	bool zero = false;      /* (ternary round 2) its values are zeros, as a plan's constant output wrote them (a Generator's states reset): in either layout, so a
+	                         * plan that reads it in another one takes it without turning it around (48 transposes, 96 stream synchronisations a
+	                         * prefill of the 27B). Any other write clears it (gt_written()) */
+		bool written = false;   /* written after it was made (a run into it, a copy): its values change, so no plan reads them on the host (param_bytes()) */
 };
-static inline void gt_written(GT *g) { if (g) { g->written = true; g->wver++; } }   /* (its host copy stays while it lives: plans and weight caches name it by address) */
+static inline void gt_written(GT *g) { if (g) { g->written = true; g->wver++; g->zero = false; } }   /* (its host copy stays while it lives: plans and weight caches name it by address) */
 struct GEv { ggml_backend_event_t e = nullptr; ~GEv() { if (e) ggml_backend_event_free(e); } };
 void gt_wait_w(GT *g) { if (g && g->ev) { std::shared_ptr<GEv> e = std::move(g->ev); ggml_backend_event_synchronize(e->e); } }   /* (before reading it) */
 void gt_wait(GT *g) { gt_wait_w(g); if (g && g->ev_r) { std::shared_ptr<GEv> e = std::move(g->ev_r); ggml_backend_event_synchronize(e->e); } }   /* (before writing or freeing it) */
@@ -963,7 +966,7 @@ struct Val { ggml_tensor *t = nullptr; int dt = -1; };
 struct Plan;
 
 /* how a result is written: a value of the graph (copied into the destination), or the memory of a bound input that the graph updated in place */
-struct OutSpec { int32_t step; ggml_tensor *t = nullptr; int dt = -1; int alias_input = -1; int layout = 0; ggml_tensor *into = nullptr; int32_t into_flags = 0; bool no_into = false; bool ranged = false; int64_t rlo = 0, rhi = 0; int32_t range_k = -1; /* (round 96: Tr::out_range()) */ /* (round 84: a state computed in place as ggml's copy into this view; the node's flags before) */ };
+struct OutSpec { int32_t step; ggml_tensor *t = nullptr; bool zero = false; /* (a constant 0: any layout means it) */ int dt = -1; int alias_input = -1; int layout = 0; ggml_tensor *into = nullptr; int32_t into_flags = 0; bool no_into = false; bool ranged = false; int64_t rlo = 0, rhi = 0; int32_t range_k = -1; /* (round 96: Tr::out_range()) */ /* (round 84: a state computed in place as ggml's copy into this view; the node's flags before) */ };
 
 /* an input leaf bound per run: the program input index, its leaf, how it arrives */
 /* the graphs' own memory (activations), one per device for every plan: the plans run one at a time (g_mu), so they share it, as large as the largest
@@ -5836,6 +5839,7 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 		o.t = v.t->type == gtype(want) ? (ggml_is_contiguous(v.t) ? v.t : ggml_cont(pl->gctx, v.t)) : ggml_cast(pl->gctx, v.t, gtype(want));
 		o.dt = p->steps[sl].dtype;
 		o.layout = tr.heads_t.count(v.t) ? LAYOUT_HEADS_T : LAYOUT_PLAIN;
+		o.zero = p->steps[sl].kind == SK_STEP_OP && p->steps[sl].op == SKOP_FULL && is_floatish(want) && p->steps[sl].fv == 0.0;
 		ggml_set_output(o.t);
 		ggml_build_forward_expand(pl->gf, o.t);
 		/* a cache updated in place: its result is a view of the bound input */
@@ -6440,7 +6444,8 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		const DLManagedTensorVersioned *t = inputs[is.index];
 		GT *gt = gt_of(t);
 		ggml_tensor *leaf = is.leaf;
-		if (gt && gt->layout != is.layout && gt->dev == pl->dev) { gt_wait(gt); heads_transpose(gt->t, gt->dev); gt->layout = is.layout; }   /* (a state crossing into or out of ggml's order: once) */
+		if (gt && gt->layout != is.layout && gt->dev == pl->dev && gt->zero) gt->layout = is.layout;   /* (zeros: the same in either order) */
+		else if (gt && gt->layout != is.layout && gt->dev == pl->dev) { gt_wait(gt); heads_transpose(gt->t, gt->dev); gt->layout = is.layout; }   /* (a state crossing into or out of ggml's order: once) */
 		else if (gt && gt->dev != pl->dev && gt->layout != LAYOUT_PLAIN) { heads_transpose(gt->t, gt->dev); gt->layout = LAYOUT_PLAIN; }   /* (another device's: read as it means) */
 		/* a cache updated in place: the output's memory, which holds the input's contents first */
 		if (is.alias_target) {
@@ -7113,6 +7118,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			if (!same_memory(dg->t, o.t)) xf.copy(o.t, dg->t);
 			gt_written(dg);   /* (a destination: its values changed) */
 			dg->layout = o.layout;
+			dg->zero = o.zero;
 			set_range(dg);
 			continue;
 		}
