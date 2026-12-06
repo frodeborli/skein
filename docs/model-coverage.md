@@ -38,7 +38,7 @@ Sizes list every size tag of the model with the file's total parameters (MoE: to
 | 7 | **gemma3** (42.4M) | `4b`: gemma3, Q4_K+Q6_K | 12b 11.8B (+proj); 1b 1.0B; 270m 0.3B; 27b 27.0B (+proj); 4b 3.9B (+proj) | text, image in | builder exists, all weight types read | vision tower + projector (image input) | widen (vision) |
 | 8 | **gemma2** (38.2M) | `9b`: gemma2, Q4_0+Q6_K | 27b 27.2B; 2b 2.6B; 9b 9.2B | text | built round 3 (Gemma3 builder without the query/key norms, attention and final-logit soft-capping, a window on every other layer): 2b one position 0.005 past the tie after the CPU arbiter (prompt 1 token 1; accepted as noise), 9b kept; decode 2b 280 / 1132 (llama.cpp 270 / 1186), 9b 115 / 471 (114 / 488); Q4_0 weights now stay blocks (91 -> 280 tok/s) | - | - |
 | 9 | **mistral** (34.4M) | `7b`: llama, Q4_K+Q6_K | 7b 7.2B | text | verified round 2 (7b v0.3 Q4_K_M): contract kept under the CPU arbiter; decode 143.9 / 760 against llama.cpp 150.7 / 440 | - | - |
-| 10 | **gemma4** (30.5M) | `e4b`: gemma4, Q6_K+Q4_K | 12b 11.9B (+proj); 26b 25.2B (+proj); 31b 30.7B (+proj); e2b 4.6B (+proj); e4b 7.5B (+proj) | text, image in, audio in | no (arch gemma4) | Gemma 4 builder (per-layer head dims 256/512, SWA pattern, shared-KV layers, per-layer embeddings (e2b/e4b), layer_output_scale, logit softcap; 26b: 128-expert MoE with fused gate_up experts). Vision/audio towers; weight types Q5_1; audio tower | archs (GGUF reader), archs (text); widen (vision, audio), widen (audio) |
+| 10 | **gemma4** (30.5M) | `e4b`: gemma4, Q6_K+Q4_K | 12b 11.9B (+proj); 26b 25.2B (+proj); 31b 30.7B (+proj); e2b 4.6B (+proj); e4b 7.5B (+proj) | text, image in, audio in | built round 4 (Gemma4 builder: per-layer head dims 256/512, shared KV layers, per-layer embeddings, the gemma4 tokenizer); e2b: 400 equal positions, 2 of 3 outside-tie positions cleared by the CPU arbiter, the third (prompt 7 token 0) is a token whose logit llama.cpp itself gives 4.0 on the GPU and about 4.6 on the CPU against Skein 3.5; decode 153 / 725 (llama.cpp 203 / 836), pp512 5232 (7143); e4b: kept, 646 equal positions, decode 103 / 423 (136 / 520); the dense 12b/31b use the same code (no per-layer inputs, no shared layers) and are not downloaded; the 26b MoE waits on Q5_1 and fused gate_up experts | - | - |
 | 11 | **qwen3.5** (28.4M) | `9b`: qwen35,qwen35moe, Q4_K+Q6_K | 0.8b 0.8B (+proj); 122b 125.1B; 27b 26.9B (+proj); 2b 1.9B (+proj); 35b 34.7B (+proj); 4b 4.2B (+proj); 9b 9.0B (+proj) | text, image in | image input works (widen round 1: runs/widen/round1.md); builder exists, all weight types read | video input; towers of other families (see widen round 1) | widen (vision) |
 | 12 | **llama3** (26.1M) | `8b`: llama, Q4_0+Q6_K | 70b 70.6B; 8b 8.0B | text | builder exists, all weight types read | - | - |
 | 13 | **qwen2.5-coder** (24.8M) | `7b`: qwen2, Q4_K+Q6_K | 0.5b 0.5B; 1.5b 1.5B; 14b 14.8B; 32b 32.8B; 3b 3.1B; 7b 7.6B | text | builder exists, all weight types read | - | - |
@@ -151,23 +151,25 @@ tokens, 128 new each, aggregate tok/s) against `llama-batched-bench` (npp 128, n
 
 | model file | greedy contract (8 prompts, 128 tokens) | llama.cpp CPU arbiter | Skein decode tok/s B=1 / B=8 | llama.cpp decode tok/s B=1 / B=8 (llama-batched-bench, median of 5, numactl node 0) | Skein prefill pp512 | llama.cpp prefill pp512 |
 |---|---|---|---|---|---|---|
-| deepseek-r1-7b | kept (428 equal positions; 5 of 8 prompts diverge) |  | 141.4 / 753.2 | 148.21 / 424.83 | 3887 | 4928.6 |
+| deepseek-r1-7b | kept (428 equal positions; 5 of 8 prompts diverge) |  | 141.4 / 753.2 | 147.81 / 423.67 | 3887 | 4928.6 |
 | gemma2-2b | BROKEN (arbiter does not clear it) (211 equal positions; 7 of 8 prompts diverge) | 1/2 | 280.2 / 1132.5 | 276.47 / 1182.09 | 11420.9 | 10122.7 |
 | gemma2-9b | kept (680 equal positions; 6 of 8 prompts diverge) |  | 115.4 / 470.9 | 114.94 / 490.79 | 4070.5 | 3866.8 |
-| granite-moe-1b | kept under the arbiter (535 equal positions; 5 of 8 prompts diverge) | 1/1 | 472.8 / 1509.8 | 551.91 / 2273.7 | 15113.4 | 21526.4 |
-| granite-moe-3b | BROKEN (arbiter does not clear it) (321 equal positions; 7 of 8 prompts diverge) | 2/3 | 306.7 / 1039.9 | 342.03 / 1340.89 | 8994.8 | 14573.0 |
-| llama3.1-8b | kept (705 equal positions; 3 of 8 prompts diverge) |  | 136 / 718.3 | 142.0 / 414.18 | 3474.2 | 4550.8 |
+| gemma4-e2b | BROKEN (arbiter does not clear it) (400 equal positions; 7 of 8 prompts diverge) | 2/3 | 152.7 / 724.6 | 202.85 / 836.27 | 5231.7 | 7143.5 |
+| gemma4-e4b | kept (646 equal positions; 3 of 8 prompts diverge) |  | 103.2 / 423.3 | 135.84 / 519.61 | 3374.3 | 4958.1 |
+| granite-moe-1b | kept under the arbiter (535 equal positions; 5 of 8 prompts diverge) | 1/1 | 487.1 / 1460.6 | 551.91 / 2273.7 | 16356.3 | 21526.4 |
+| granite-moe-3b | kept (404 equal positions; 7 of 8 prompts diverge) |  | 317.6 / 1052.4 | 342.03 / 1340.89 | 7246.4 | 14573.0 |
+| llama3.1-8b | kept (705 equal positions; 3 of 8 prompts diverge) |  | 136 / 718.3 | 142.83 / 422.55 | 3474.2 | 4550.8 |
 | llama3.2-3b | kept (659 equal positions; 5 of 8 prompts diverge) |  | 254.3 / 1149.6 | 261.43 / 850.64 | 5847.8 | 7070.3 |
 | mimo-v2.6-9b | kept under the arbiter (486 equal positions; 6 of 8 prompts diverge) | 1/1 | 117.7 / 602.2 | 122.54 / 337.59 | 2817.6 | 3620.0 |
-| mistral-7b | kept under the arbiter (510 equal positions; 7 of 8 prompts diverge) | 1/1 | 143.9 / 760.1 | 150.73 / 439.62 | 3598.5 | 4584.5 |
+| mistral-7b | kept under the arbiter (510 equal positions; 7 of 8 prompts diverge) | 1/1 | 143.9 / 760.1 | 151.72 / 444.07 | 3598.5 | 4584.5 |
 | ornith-9b | kept under the arbiter (313 equal positions; 6 of 8 prompts diverge) | 1/1 | 116.7 / 605.7 | 122.18 / 337.84 | 2884.4 | 3641.3 |
 | phi4-14b | kept (572 equal positions; 6 of 8 prompts diverge) |  | 79.3 / 392.3 | 81.08 / 240.03 | 2195.5 | 2920.4 |
-| qwen2.5-7b | BROKEN (arbiter does not clear it) (444 equal positions; 6 of 8 prompts diverge) | 0/2 | 133.2 / 724.8 | 148.37 / 430.15 | 3843 | 4970.5 |
+| qwen2.5-7b | BROKEN (arbiter does not clear it) (444 equal positions; 6 of 8 prompts diverge) | 0/2 | 133.2 / 724.8 | 148 / 423.67 | 3843 | 4970.5 |
 | qwen2.5vl-3b | no reference (see notes) |  | 248.2 / 921 | - / - | - | - |
-| qwen3-8b | kept (565 equal positions; 4 of 8 prompts diverge) |  | 120 / 656.6 | 130.86 / 404.33 | 3420.3 | 4029.2 |
+| qwen3-8b | kept (565 equal positions; 4 of 8 prompts diverge) |  | 120 / 656.6 | 131.22 / 407.26 | 3420.3 | 4029.2 |
 | qwen3-vl-2b | no reference (see notes) |  | 370.2 / 1249.9 | - / - | 9361.5 | - |
 | qwen3.8-27b | kept (682 equal positions; 4 of 8 prompts diverge) |  | 41.4 / 226.6 | 38.06 / 107.05 | 1049.7 | 1258.3 |
-| qwen38-35b | kept (303 equal positions; 7 of 8 prompts diverge) |  | 149 / 523 | 167.47 / 450.32 | 2552.1 | 3434.6 |
+| qwen38-35b | kept (303 equal positions; 7 of 8 prompts diverge) |  | 149 / 523 | 146.52 / 421.32 | 2552.1 | 3434.6 |
 
 
 Embedding models (`runs/archs/emb/`): cosine of Skein's L2-normalised embedding against llama.cpp's (`llama-server --embeddings`) on ten texts (ASCII, accents, Norwegian, CJK, special-token
