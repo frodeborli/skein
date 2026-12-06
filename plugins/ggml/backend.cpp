@@ -4230,7 +4230,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				}
 			ggml_tensor *pool_t = sr >= 0 ? v[pool].t : nullptr, *ixs = sr >= 0 ? v[t.operands[1]].t : nullptr;
 			int64_t K = K1 + 1;
-			if (pool_t && ixs && pool_t->type == x0->type && ggml_is_contiguous(pool_t) && !pool_t->view_src && wf->ne[0] == K && (K == 3 || K == 4 || K == 5 || K == 9 || K == 15)) {
+			if (pool_t && ixs && pool_t->type == x0->type && ggml_is_contiguous(pool_t) && !pool_t->view_src && wf->ne[0] == K && (K == 3 || K == 4 || K == 5 || K == 6 || K == 7 || K == 8 || K == 9 || K == 15)) {   /* (the sum in the order of ggml's, whose kernel takes 3, 4, 5, 9, 15: a kernel of fewer taps is those with zero taps in front, the same sum) */
 				ggml_tensor *ix = ixs->type == GGML_TYPE_I32 ? cont(ixs) : ggml_cast(g, ixs, GGML_TYPE_I32);
 				ggml_tensor *args[4] = { x0, pool_t, ix, wf };
 				ggml_tensor *o = ggml_custom_4d(g, GGML_TYPE_F32, C, T, B, 1, args, 4, own_op_cpu, 1, &conv_slots_own[attr_i(s, "silu", 0) ? 1 : 0]);
@@ -4251,6 +4251,16 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			ggml_tensor *xt = ggml_cont(g, ggml_transpose(g, ggml_reshape_3d(g, f32(x0), C, T, B)));   /* [T, C, B] in ggml's order: ours [B, C, T] */
 			win = ggml_concat(g, f32(s0), xt, 0);   /* [K-1+T, C, B] */
 		}
+		ggml_tensor *win_orig = win;   /* (the new state is a part of it) */
+		if (cuda) {   /* ggml-cuda's ssm_conv takes the kernel sizes 3, 4, 5, 9 and 15 only (and asserts on the others, supports_op says yes): a kernel of fewer taps is made one of the next such size by zero taps in front (the window in front likewise: the same sums) */
+			int64_t K = wf->ne[0], kp = K <= 3 ? 3 : K <= 5 ? K : K <= 9 ? 9 : K <= 15 ? 15 : K;
+			if (kp != K && kp - K <= K && kp - K <= win->ne[0]) {
+				ggml_tensor *zw = ggml_scale(g, ggml_cont(g, ggml_view_3d(g, win, kp - K, C, B, win->nb[1], win->nb[2], 0)), 0.0f);
+				ggml_tensor *zk = ggml_scale(g, ggml_cont(g, ggml_view_2d(g, wf, kp - K, C, wf->nb[1], 0)), 0.0f);
+				win = ggml_concat(g, zw, win, 0);
+				wf = ggml_concat(g, zk, wf, 0);
+			}
+		}
 		ggml_tensor *y = runs(ggml_ssm_conv(g, win, wf));   /* [C, T, B] */
 		if (!y) {   /* (ggml-cuda's kernel takes other shapes): the taps as products and sums, in Float32 */
 			int64_t K = wf->ne[0];
@@ -4263,7 +4273,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			y = ggml_cont(g, ggml_permute(g, y, 1, 0, 2, 3));   /* [T, C, B] -> [C, T, B] */
 		}
 		if (attr_i(s, "silu", 0)) y = ggml_silu(g, y);
-		ggml_tensor *wv = win_own ? win_own : win;
+		ggml_tensor *wv = win_own ? win_own : win_orig;
 		ggml_tensor *ns = ggml_cont(g, ggml_view_3d(g, wv, K1, C, B, wv->nb[1], wv->nb[2], (size_t)T * wv->nb[0]));
 		res[i] = { { as_dt(y, xs.dtype), xs.dtype }, { as_dt(ns, ss.dtype), ss.dtype } };
 		return true;

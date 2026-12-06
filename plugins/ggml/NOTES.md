@@ -974,3 +974,8 @@ Float32): the product itself is not what separates a Float16 product here from P
 ## Archs round 5: head dimension 512 attention_kv
 
 ggml-cuda's flash attention takes a head dimension of 512 only over key lengths that are multiples of 256 (llama.cpp pads its cache). The slot form of attention_kv is now claimed for such heads when the cache has MAX a multiple of 256; Gemma4's stateSpec rounds the cache length up to 256 (the mask hides the padding). Other forms keep the decomposition. Gemma 4 E2B on the 3090: decode 153 -> 197 tok/s at B=1, 725 -> 1125 at B=8; prefill 512 5232 -> 4960.
+
+### Archs round 5: LFM3 and ggml-cuda's ssm_conv kernel sizes
+
+ggml-cuda's ssm_conv takes kernel sizes 3, 4, 5, 9 and 15 only (it asserts on the others while supports_op says yes; LFM3's short convolution has 7 taps). causal_conv1d on CUDA now makes a kernel of fewer taps one of those sizes with zero taps in front of the taps and of the window (the same sums, in the same order); the slot-pool kernel (gdn_slots.cu) also takes 6, 7 and 8. Tests: tests/ggml/conv_kernel_sizes.phpt, conv_slots.phpt (K 7).
+LFM3 1.7B Q4_K_M on the 3090: decode B=1 382 tok/s (llama.cpp 378), B=8 1506 (llama.cpp 2387, not investigated), prefill 512 10377 (llama.cpp 12993). The model is noise-sensitive: llama.cpp's own CPU and GPU runs differ at every one of the eight prompts; against its GPU run Skein has 3 broken positions (the CPU arbiter keeps 1, 2 stay), against its CPU run 1 (gap 0.26); Skein's free-run tokens equal llama.cpp's CPU run on prompt 5.
