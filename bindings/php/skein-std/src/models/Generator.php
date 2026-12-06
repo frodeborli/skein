@@ -294,6 +294,9 @@ final class Generator
         if ($backend === 'pjrt') {
             return new \Skein\pjrt\Device($device);
         }
+        if ($backend === 'node') {   // (archs round 6) another machine's device: its states stay there (a null here shipped them to the node and back every step: 0.1 tok/s)
+            return new \Skein\node\Device($device);
+        }
         return null;
     }
 
@@ -1048,7 +1051,7 @@ final class Generator
             // the run in flight there). (ternary round 2) Every model on a device, not only one in a project of its own: a copy per state
             // (128 on the 27B: two per layer) was a synchronous upload each, 128 of a prefill's 230 stream synchronisations
             $this->zeroGraph ??= $this->model->addTo(new Graph(array_map(fn(Tensor $t) => new Full($t->shape->toArray(), 0, $t->dtype), $this->state)),
-                ['backend' => $this->device instanceof \Skein\pjrt\Device ? 'pjrt' : 'ggml', 'options' => ['device' => $this->device->name]]);
+                ['backend' => $this->device instanceof \Skein\pjrt\Device ? 'pjrt' : ($this->device instanceof \Skein\node\Device ? 'node' : 'ggml'), 'options' => ['device' => $this->device->name]]);
             $this->project->computeInto($this->zeroGraph, $this->state, []);
             return;
         }
