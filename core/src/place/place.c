@@ -294,7 +294,7 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 		for (uint32_t q = 0; q < c->n; q++) {
 			int32_t t = c->op_step[q];
 			const sk_step *s = &p->steps[t];
-			if (s->kind != SK_STEP_OP || s->op != SKOP_TAKE || s->noperands < 2 || lk[t] || !in->unit || in->unit[t] < 0) continue;   /* (only a gather a backend runs as an indexed product: its units) */
+			if (s->kind != SK_STEP_OP || s->op != SKOP_TAKE || s->noperands < 2 || lk[t] || (in->units_asked && (!in->unit || in->unit[t] < 0))) continue;   /* (with a backend's units(): only a gather it runs as an indexed product) */
 			int32_t w = s->operands[0];
 			if (!(p->steps[w].kind == SK_STEP_PARAM || c->folded[w])) continue;
 			uint32_t n = 0, done = 0;

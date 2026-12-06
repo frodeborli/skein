@@ -125,6 +125,7 @@ typedef struct {
 	pl_target *(*find)(void *ctx, const char *name);   /* a target by name (pins) */
 	const char *const *input_names;    /* optional, ninputs: the inputs' names (the explanation of the plan names them) */
 	bool no_apart;                     /* program-order stages only: nothing kept apart (the option keep_apart => false) */
+	bool units_asked;                  /* a target's backend answered units(): a gather of weights is folded out of the estimate only where it says a group (an indexed product) */
 	bool lookups_on_device;            /* the option lookup_tables: "device": tables only looked up in stay with the work (round 67; default: host memory) */
 	const bool *off;                   /* internal (pl_place): nsteps, steps that another stage of the plan computes (the planner leaves them out) */
 	void (*probe)(void *ctx, pl_target *t);

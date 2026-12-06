@@ -262,6 +262,7 @@ struct PPlan {
 	std::map<std::pair<BackendRec *, uint32_t>, bool> allow_cache;
 	BackendRec *refused_be = nullptr;          /* build_stages(): the backend that refused a stage it was given (supports()), and the stage's steps */
 	std::vector<int32_t> refused_steps;
+	bool units_asked = false;                  /* a target's backend has units(): its groups decide which gathers of weights run in place (archs round 6) */
 	std::vector<int32_t> unit_of;              /* per step: the group it stays with (units of the targets' backends, Q8_1 pairs), -1 none */
 	bool require_kernels = false;              /* the decomposition of a named operation is an error */
 	std::string replay;                        /* (round 99) a recorded plan's stages (sk_graph_plan_json): the placement must give them again */
@@ -745,7 +746,7 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 				for (int g = 0; g < 8; g++) {
 					const sk_step &x = p->steps[k];
 					if (x.kind != SK_STEP_OP) return false;
-					if (x.op == SKOP_TAKE) return x.noperands >= 2 && p->steps[x.operands[0]].kind == SK_STEP_PARAM && pl->unit_of[k] >= 0;   /* (and a plugin runs it as an indexed product: its units) */
+					if (x.op == SKOP_TAKE) return x.noperands >= 2 && p->steps[x.operands[0]].kind == SK_STEP_PARAM && (!pl->units_asked || pl->unit_of[k] >= 0);   /* (with a plugin's units(): only a group it runs as an indexed product) */
 					if (x.op != SKOP_CAST && x.op != SKOP_RESHAPE && x.op != SKOP_PERMUTE_DIMS) return false;
 					k = x.operands[0];
 				}
@@ -860,6 +861,7 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		for (pl_target *t : ac.devs) {
 			BackendRec *be = (BackendRec *)t->user;
 			if (!be || !seen.insert(be).second || be->b.struct_size < offsetof(sk_backend, units) + sizeof be->b.units || !be->b.units) continue;
+			pl->units_asked = true;
 			std::vector<int32_t> uo(p->nsteps, -1);
 			be->b.units(be->b.state, p, uo.data());
 			std::map<int32_t, int32_t> first;
@@ -871,6 +873,7 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		for (uint32_t i = 0; i < p->nsteps; i++) if (grouped[i] && members[root((int32_t)i)] > 1) pl->unit_of[i] = root((int32_t)i);   /* (not a group of one) */
 	}
 	in.unit = pl->unit_of.data();
+	in.units_asked = pl->units_asked;
 	in.find = find_target;
 	in.probe = probe_target;
 	in.ctx = &ac;
