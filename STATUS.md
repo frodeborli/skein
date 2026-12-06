@@ -262,11 +262,21 @@ Round 91 (2026-11-22), Skein's own quantised product for 1 to 16 rows (docs/desi
 
   | B | 1 | 4 | 8 | 16 | 32 |
   |---|---|---|---|---|---|
-  | Skein, own Q2_0 product | 68.1 | 201.1 | 347.4 | 448.4 | 577.4 |
+  | Skein, own Q2_0 product | 68.1 | 201.1 | 347.4 | 512.3 (8-16 warps a CTA above 8 rows; 448.4 with 4) | 577.4 |
   | Skein, ggml's MMVQ/MMQ (`q2s_rows=none`) | 67.3 | 161.5 | 220.5 | 405.5 | 579.1 |
   | llama.cpp 29b52d3 (round 1) | 69.4 | | 202.2 | | 491.5 |
 
   The greedy contract against llama.cpp is kept (846 equal positions; `runs/ternary/r2/q2s/`). Option: q2s_rows=<from>:<to> | none.
+  On black's RTX PRO 6000 (Blackwell, sm_120; Skein built there against ggml 1.0 for sm_120, before the 8-16 warp CTAs), decode tok/s and prefill
+  of 512 tokens:
+
+  | B | 1 | 4 | 8 | 16 | 32 | prefill 512 |
+  |---|---|---|---|---|---|---|
+  | Skein, own Q2_0 product | 105.4 | 327.6 | 610.9 | 902.7 | 1288.2 | 3152 |
+  | Skein, `q2s_rows=none` | 110.2 | 317.7 | 458.8 | 787.3 | 1313.7 | |
+  | llama.cpp 29b52d3 | 119.6 | 343.9 | 461.7 | 846.6 | 1020.0 | 4452 |
+
+  Open: B = 1 to 4 and prefill trail llama.cpp on Blackwell (the time outside the products, and prefill's products).
   Kernel times, 5120 -> 17408 (51.5 MB; the plain read 60 us): 1 row 63.9 us, 2 67.5, 4 68.0, 8 69.6, 16 83.9 (ggml: MMVQ of the Q4_1
   copy 65.7 us at 1 row, MMQ about 115 at 8; round 32). All the AWQ products of a decode step, us (GB/s on the format's bytes):
 

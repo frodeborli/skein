@@ -62,15 +62,17 @@ __global__ void k_quant(const float *__restrict__ x, int8_t *__restrict__ xq, fl
 
 __device__ __forceinline__ uint32_t spread4(uint32_t b) { uint32_t x = b | (b << 6); x |= x << 12; return x & 0x03030303u; }
 
-/* a CTA: 4 warps, 64 rows (two 32-row groups), one K chunk; the chunk's activations (q, d, s of NT*8 rows) staged in shared memory, padded;
- * the next block's codes loaded while this one is multiplied */
-template <int NT>
-__global__ void __launch_bounds__(128) k_q2s(const uint4 *__restrict__ wq, const __half *__restrict__ dw, const int8_t *__restrict__ xq,
+/* a CTA: W warps, 16 rows each (W/2 32-row groups), one K chunk; the chunk's activations (q, d, s of NT*8 rows) staged in shared memory,
+ * padded; the next block's codes loaded while this one is multiplied. More than 8 rows: 8 or 16 warps share the staging (its shared
+ * memory then allows one CTA an SM; 4 warps an SM left the 3090's 16 and 32 rows at 284 and 106 GB/s on the 27B's gate/up, 16 warps 430
+ * and 229: runs/ternary/r2/tbench6.out). The order of the sums is the warp's, whatever W */
+template <int NT, int W>
+__global__ void __launch_bounds__(W * 32) k_q2s(const uint4 *__restrict__ wq, const __half *__restrict__ dw, const int8_t *__restrict__ xq,
 	const float *__restrict__ dx, const int32_t *__restrict__ sx, float *__restrict__ part, int N, int K, int S, int chunk, int B)
 {
 	extern __shared__ int4 smem[];
 	const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
-	const int ctas = (N + 63) / 64, cta = blockIdx.x % ctas, c = blockIdx.x / ctas;
+	const int ctas = (N + W * 16 - 1) / (W * 16), cta = blockIdx.x % ctas, c = blockIdx.x / ctas;
 	const int nb = K / 64, k0 = c * chunk, k1 = min(nb, k0 + chunk), kn = k1 - k0;
 	const int XS = chunk * 64 + 16, DS = chunk * 2 + 1;
 	int8_t *xs = (int8_t *)smem;
@@ -87,7 +89,7 @@ __global__ void __launch_bounds__(128) k_q2s(const uint4 *__restrict__ wq, const
 	}
 	__syncthreads();
 	const int gid = lane >> 2, tig = lane & 3;
-	const int tile = cta * 4 + wid, grp = tile >> 1, r0 = (tile & 1) * 16 + gid;
+	const int tile = cta * W + wid, grp = tile >> 1, r0 = (tile & 1) * 16 + gid;
 	if (grp * 32 >= N) return;
 	const uint4 *wp = wq + (size_t)grp * nb * 32;
 	const __half *dp = dw + (size_t)grp * nb * 32;
@@ -213,14 +215,16 @@ int skein_q2s_mul(ggml_backend_t be, const void *w, const float *x, float *y, in
 	const uint4 *wq = (const uint4 *)w;
 	const __half *dw = (const __half *)((const char *)w + L.codes);
 	float *out = S > 1 ? part : y;
-	const unsigned grid = (unsigned)(((N + 63) / 64) * S);
-	auto launch = [&](auto kern, int NT) {
+	auto launch = [&](auto kern, int NT, int W) {
 		const size_t sm = (size_t)NT * 8 * ((size_t)chunk * 64 + 16 + ((size_t)chunk * 2 + 1) * 8);
 		if (sm > 48 * 1024 && cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) != cudaSuccess) { cudaGetLastError(); return false; }
-		kern<<<grid, 128, sm, st>>>(wq, dw, xq, dx, sx, out, (int)N, (int)K, S, chunk, (int)B);
+		kern<<<(unsigned)(((N + W * 16 - 1) / (W * 16)) * S), W * 32, sm, st>>>(wq, dw, xq, dx, sx, out, (int)N, (int)K, S, chunk, (int)B);
 		return true;
 	};
-	const bool ok = B <= 8 ? launch(k_q2s<1>, 1) : B <= 16 ? launch(k_q2s<2>, 2) : launch(k_q2s<4>, 4);
+	const bool wide = N >= 16384;   /* (16 warps where there are rows for them: 8 below, which held 357-402 GB/s where 16 gave 349-394) */
+	const bool ok = B <= 8 ? launch(k_q2s<1, 4>, 1, 4)
+	              : B <= 16 ? (wide ? launch(k_q2s<2, 16>, 2, 16) : launch(k_q2s<2, 8>, 2, 8))
+	              : (wide ? launch(k_q2s<4, 16>, 4, 16) : launch(k_q2s<4, 8>, 4, 8));
 	if (!ok) return 1;
 	if (S > 1) k_chunks<<<(unsigned)((N * B + 255) / 256), 256, 0, st>>>(part, y, N * B, S);
 	return cudaGetLastError() == cudaSuccess ? 0 : 1;
