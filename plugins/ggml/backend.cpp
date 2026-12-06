@@ -3369,10 +3369,14 @@ bool Tr::step(uint32_t i)
 							const sk_step &rs = p->steps[is.operands[0]];
 							int64_t last = rs.ndim >= 2 ? rs.dims[rs.ndim - 1] : 0, n = 1;
 							for (int d = 0; d < rs.ndim; d++) n *= rs.dims[d];
-							if (last > 0 && n == k && k % last == 0 && rows == k && getenv("SKEIN_GGML_EXPERT_GROUP")) n_used = last;
+							if (last > 0 && n == k && k % last == 0 && rows == k && !getenv("SKEIN_GGML_NO_EXPERT_GROUP")) n_used = last;
 						}
 					}
 					const int64_t n_tok = k / n_used;
+					/* grouped products of more than 8 tokens: ggml-cuda's MMQ for Q4_K/Q5_K sums the minimums with the float sum of the activation it is given; given the
+					 * dequantised Q8_1 values (as a dense Q4_K product of many rows is, above) it is the definition's product, given the source it differs from it by
+					 * about 1% of the largest value (Granite 3B's experts, measured: runs/archs/round4.md) */
+					if (n_tok > 8 && (W->type == GGML_TYPE_Q4_K || W->type == GGML_TYPE_Q5_K)) src_ = O(0).t;
 					ggml_tensor *&ids2 = expert_act[{ ids, -1 }];   /* (the ids, too, one tensor for every product of the experts) */
 					if (!ids2) ids2 = ggml_reshape_2d(g, cont(ids), n_used, n_tok);
 					ggml_tensor *&b2 = expert_act[{ src_, rows }];   /* (one tensor for the gate and the up products: ggml-cuda fuses them with their GLU when they read the same) */

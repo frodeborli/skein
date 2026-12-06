@@ -953,12 +953,12 @@ Float32): the product itself is not what separates a Float16 product here from P
   reshape of the router's top-k indices [.., T, k]: the plugin now takes the last axis of that tensor as n_used and the rest as n_tokens
   (ids [k, T], the activation [K, k, T]), the product llama.cpp builds, which ggml-cuda and ggml-vulkan run per expert over the tokens that chose it
   (MMQ by expert: each expert's weights read once for a prefill chunk). Granite-MoE 1B pp512 15113, Qwen3.8-35B-A3B pp512 2552 (llama.cpp 3435; the
-  last 0.74x is not the products, not looked at); decode B=8 of the 35B 458 -> 523 (llama.cpp 450); B=1 unchanged. Numerics: the grouped products move
-  the logits more than the per-token ones did: Granite-MoE 3B's prompt 5, last position: top logit 23.82 grouped, 24.11 per token, llama.cpp CUDA 24.22
-  (largest difference between the two paths over the logits 1.62 of 23.8); its greedy contract went from 561 to 321 equal positions and prompt 5 token 25
-  is no longer within the CPU arbiter's tie (Skein's token is neither of the CPU's two best); the 1B 576 -> 535 and the 35B stay within the contract.
-  Not explained (llama.cpp's own path for more than 8 tokens is the same ggml code). The grouped products are OFF by default (coordinator, round 3 review): SKEIN_GGML_EXPERT_GROUP=1 (read when the plan is
-  made) turns them on; round 4 finds the cause of the numerics and flips the default.
+  last 0.74x is not the products, not looked at); decode B=8 of the 35B 458 -> 523 (llama.cpp 450); B=1 unchanged. Numerics (round 4): given the original activation, ggml-cuda's MMQ for Q4_K/Q5_K (more than 8 tokens in the group) sums the minimums with the float sum of
+  that activation: 0.8-1.1% of the largest value off the definition (the product of the dequantised Q8_1 activation; the per-token MMVQ product is that to 1e-7),
+  measured on Granite 3B's layer-0 and layer-5 experts (runs/archs/expt2.php). Given the dequantised Q8_1 values (as a dense product of many rows is) it is 0.1%.
+  The grouped branch hands the dequantised values for Q4_K/Q5_K above 8 tokens: Granite 3B's contract is kept (404 equal positions, no arbiter), the top-logit
+  distance to llama.cpp over its 8 prompts is the same for both paths (0.22 per-token, 0.24 grouped with the source). On by default; SKEIN_GGML_NO_EXPERT_GROUP=1
+  gives the per-token products. Test: tests/ggml/experts_grouped.phpt.
   ggml-cpu: the same products (Q4_0/Q5_0/Q8_0 experts) for the CPU too: Mixtral 8x7B Q4_0 on ggml-cpu fits (the per-token gather made 90 GB of rows).
 - `attention` and `attention_kv` have a `softcap` attribute (0: none): scores = cap * tanh(scores / cap) before the mask (Gemma 2: 50). ggml's
   flash attention takes it as `logit_softcap`; ggml-cuda has it for head dimensions 128, 256 and 512 only (the other instances are not compiled:
