@@ -53,6 +53,14 @@ The README's 35.8 tok/s for the 27B is from round 37. The gates since round 63 m
 
 Under the default `prefer: 'speed'`, ggml-cuda's products of GGUF weights are not run-to-run identical; that is their contract, and runs are deterministic only when asked (`deterministic: true`, or `prefer: 'accuracy'`). In round 68's memory gate (`runs/r68/gates.out`), Llama-3.2-1B Q4_K_M produced different greedy tokens in two runs of the same plan. With `deterministic: true`, every row of the rerun gave identical tokens (`runs/r68/memory-rerun.out`).
 
+Since widen round 6, Float32 products of two activations (neither a weight) follow matmul precision 'medium', the default under
+`prefer: 'speed'`, as docs/design/project.md defines it: on ggml-cuda a product of at least 64 × 64 × 64 runs as cuBLAS's BFloat16
+product (BFloat16 inputs, Float32 sums). Before, the plugin computed every product at Float32 precision whatever the setting. This
+changes model numerics: attention scores of a decomposed attention, and the attention and weight gradients of training, are computed
+from BFloat16 inputs. `matmulPrecision: 'high'` (or `prefer: 'balance'`/`'accuracy'`) keeps Float32-class products; the `Trainer` sets
+'high' for a Float32 step unless a precision is named (at 'medium', SmolLM2's 13-step Float32 loss went from 11.807 to 12.365). The greedy
+contract (`runs/r100/correct.sh`, widen round 6): kept on Llama 3.1 8B (GGUF Q4_K_M, 762 equal positions; BF16, 584), Qwen3 8B (GGUF, 734; BF16, 751) and Gemma 3 12B GGUF (564), against the ggml-1.0 llama.cpp and vLLM references (`runs/widen/r6/correct.out`).
+
 The greedy contract against the reference (`runs/r100/correct.sh`: greedy tokens equal until the first difference, where the reference's two
 top tokens must be within two BFloat16 ulps of its best, a near-tie) is measured for GGUF rows with `q4k_mma_sums: 'ordered'` since round 104, so it tests the numerics rather than
 the order of atomic additions: under the atomic sums qwen3-8b Q4_K_M's prompt 7 first differed at token 3 (gap 0.11) in some runs and at
@@ -874,14 +882,15 @@ Round 99 (2026-11-30), deterministic plans, a free-memory note, and a load-indep
 - **Precision**: Float32 master weights with BFloat16 or Float16 compute. Float16 uses dynamic loss scaling. The dtype is chosen by measuring the device (`train\training_precision()`).
 - **Activation checkpointing**: per layer, or turned on automatically when a step would not fit otherwise. In round 67's gate, SmolLM2-135M at 1024 tokens used 4817 MB with it and 5835 MB without; at 4096 tokens, 7528 MB and 10905 MB. The losses were the same either way.
 - **LoRA, checkpoints and resume**: `examples/finetune_lora.php` fine-tunes Llama 3.2 1B on pjrt, stops, resumes and exports GGUF. `DocsTest` runs it.
-- **Speed** (widen round 5, [docs/benchmarks/training-3090.md](docs/benchmarks/training-3090.md)): against PyTorch on a 3090, SmolLM2-135M at
-  4096 tokens a step runs 5,677 tokens/s in BF16 (torch eager 24,227, torch.compile 32,634) and 7,244 in Float32 (torch 12,851). LoRA on
-  Llama 3.2 1B runs 2,018 tokens/s (torch 7,131), ResNet-50 51 images/s (torch 395 at Float32), ViT-B/16 65 images/s (torch 139). The round
-  took the BF16 step from 1.95 to 0.72 s: the optimizer's state stays on the device; a stacked weight's slice gradients are one concat;
-  attention_grad runs as ggml's softmax, SOFT_MAX_BACK and products; the plugin's own kernel computes the embedding gradient. It also
-  fixed ggml-cuda's flash attention reading past a mask that a batch's sequences share, which made checkpointed steps abort. What remains is
-  ranked there: BF16 rounding between operations, row reductions, the attention gradient's transposes, the vocabulary-sized passes, and the
-  strided copies of the convolutions' gradients.
+- **Speed** (widen rounds 5 and 6, [docs/benchmarks/training-3090.md](docs/benchmarks/training-3090.md)): against PyTorch on a 3090,
+  SmolLM2-135M at 4096 tokens a step runs 8,034 tokens/s in BF16 (torch eager 24,227, torch.compile 32,634) and 9,199 in Float32
+  (torch 12,851). LoRA on Llama 3.2 1B runs 2,128 tokens/s with checkpointing and 2,485 without (torch 7,131 and 9,299), ResNet-50
+  64 images/s (torch 395 at Float32), ViT-B/16 111 images/s (torch 139). Round 5 took the BF16 step from 1.95 to 0.72 s (optimizer
+  state on the device, stacked weights' gradients as one concat, attention_grad and the embedding gradient claimed by the plugin). Round 6
+  fixed Float16 losses with and without checkpointing, the LoRA estimate (9.67 to 2.47 GB of weights), Trainer::placement() on one
+  device, and sped up the step: a batched product's weight gradient as one product, transposed copies through ggml-cuda's tiled kernel,
+  BF16 element-wise chains in Float32, large activation products in BF16 at 'medium' (Float32 training sets 'high'), sums over the
+  innermost axes first. What remains is ranked there.
 
 ## Memory and placement
 
@@ -926,11 +935,10 @@ Round 100 (2026-11-30/12-01), general-purpose performance and correctness on mod
 
 ## Not done yet
 
-- (widen round 5) Training speed: see the ranked list of [docs/benchmarks/training-3090.md](docs/benchmarks/training-3090.md). Also open: FP16
-  training with activation checkpointing gives other losses than without (the loss scaler's skips differ; BF16 and Float32 are identical);
-  Llama 3.2 1B LoRA without checkpointing is estimated at 9.67 GB of weights and does not fit; no BF16 autocast for Expressions; the
-  Trainer's placement() throws on a single device.
-
+- (widen round 6) Training speed: see the ranked list of [docs/benchmarks/training-3090.md](docs/benchmarks/training-3090.md). Also open:
+  no BF16 autocast for Expressions (the vision models compute in their Parameters' dtype); the LoRA plan's activations estimate counts
+  cross_entropy's decomposition over the full-vocabulary logits, which the plugin runs as its own kernels; FP16 losses with and without
+  checkpointing agree within Float16's rounding, not exactly.
 - (round 104, closed in widen round 4) linear_many.phpt's draw `[3, 100, 1] -> 5` was the bias add's Float32 rounding at K = 1, outside a bound
   that covered the product only; the bound now allows one rounding of the output (2^-23 |y|), and that draw sits at 0.60 of it (0.52 with
   f16_sums). The vision tests' draws name their seed on failure (SKEIN_TEST_SEED reproduces one).
