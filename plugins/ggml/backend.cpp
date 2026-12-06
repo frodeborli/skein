@@ -842,6 +842,7 @@ struct Xfer {
 	struct Read { ggml_tensor *t; int dt; void *dst; int64_t row; bool heads_t; size_t k; };   /* k: its bytes in keep, or SIZE_MAX: read into dst */
 	std::vector<Read> reads;
 	bool pending = false;
+	int64_t nsets = 0;   /* the copies to the device made through set() */
 	explicit Xfer(ggml_backend_t b) : be(b), own(ggml_backend_get_default_buffer_type(b)) {}
 	bool async(const ggml_tensor *t) const { const ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer; return buf && buf->buft == own; }
 	void set(ggml_tensor *t, const void *src, size_t off, size_t n)   /* src valid until the run ends (a caller's input) */
@@ -849,6 +850,7 @@ struct Xfer {
 		if (!async(t)) { ggml_backend_tensor_set(t, src, off, n); return; }
 		ggml_backend_tensor_set_async(be, t, src, off, n);
 		pending = true;
+		nsets++;
 	}
 	void set_bytes(ggml_tensor *t, std::vector<uint8_t> &&b, size_t off = 0)   /* bytes made here */
 	{
@@ -1093,6 +1095,12 @@ struct Plan {
 	ggml_context *lctx = nullptr;               /* the program's inputs: no memory of their own until a run uploads one */
 	ggml_context *xctx = nullptr;               /* (round 84) the views states computed in place are copied into (OutSpec::into) */
 	std::vector<ggml_backend_buffer_t> lbufs;   /* the memory of those that a run uploaded */
+	/* (archs round 6) the small inputs a run uploads (a decode's positions, slots and tokens of its rows: 3 x 8 of 4 bytes) share one buffer: made on the host, one copy a run */
+	ggml_backend_buffer_t spool = nullptr;
+	size_t spool_cap = 0, spool_used = 0, spool_dirty = 0;
+	int64_t last_sets = 0;   /* the copies of the last run's inputs to the device (plan_info: run_input_copies) */
+	std::vector<uint8_t> shost;
+	std::map<const ggml_tensor *, size_t> spooled;   /* a pooled leaf: its offset in the buffer */
 	ggml_backend_buffer_t wbuf = nullptr, ibuf = nullptr;
 	size_t compute_bytes = 0;                   /* what this graph's values take in the device's graph memory (ggml_gallocr_reserve_n_size) */
 	ggml_cgraph *gf = nullptr;
@@ -6400,6 +6408,23 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			leaf->data = at; leaf->buffer = hb;
 			continue;
 		}
+		if (leaf->data == lazy_mark && !pl->host_mem && is.layout == LAYOUT_PLAIN && ggml_nbytes(leaf) <= 256) {   /* a small input: its place in the plan's shared buffer */
+			const size_t al = std::max<size_t>(32, ggml_backend_get_alignment(pl->be));
+			if (!pl->spool) {
+				size_t cap = 0;
+				for (const InSpec &o : pl->ins) if (o.leaf->data == lazy_mark && o.layout == LAYOUT_PLAIN && ggml_nbytes(o.leaf) > 0 && ggml_nbytes(o.leaf) <= 256) cap += (ggml_nbytes(o.leaf) + al - 1) / al * al;
+				pl->spool = cap ? ggml_backend_alloc_buffer(pl->be, cap) : nullptr;
+				if (pl->spool) { pl->spool_cap = cap; pl->shost.assign(cap, 0); pl->lbufs.push_back(pl->spool); }
+			}
+			const size_t nbq = (ggml_nbytes(leaf) + al - 1) / al * al;
+			if (pl->spool && pl->spool_used + nbq <= pl->spool_cap) {
+				leaf->data = nullptr;
+				ggml_backend_tensor_alloc(pl->spool, leaf, (uint8_t *)ggml_backend_buffer_get_base(pl->spool) + pl->spool_used);
+				pl->spooled[leaf] = pl->spool_used;
+				pl->spool_used += nbq;
+				uploaded.insert(leaf);
+			}
+		}
 		if (leaf->data == lazy_mark) {   /* an input uploaded: memory of its own from now on (its views follow) */
 			ggml_backend_buffer_t lb = ggml_backend_alloc_buffer(pl->be, ggml_nbytes(leaf));
 			if (!lb) { for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; } for (auto *m : made) if (m) m->deleter(m); return fail(SK_E_OUT_OF_MEMORY, "ggml: no memory for an input"); }
@@ -6421,7 +6446,12 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 				}
 			}
 		}
-		if (held(is.dt) != is.dt) xf.set_held(leaf, is.dt, src, last_dim(t->dl_tensor));   /* (Int64 positions and token ids as Int32, ...) */
+		if (auto po = pl->spooled.find(leaf); po != pl->spooled.end() && leaf->buffer == pl->spool) {   /* (made on the host, uploaded with the others below) */
+			uint8_t *dst = pl->shost.data() + po->second;
+			if (held(is.dt) != is.dt) to_held(is.dt, src, dst, ggml_nelements(leaf), last_dim(t->dl_tensor)); else memcpy(dst, src, ggml_nbytes(leaf));
+			pl->spool_dirty = std::max(pl->spool_dirty, po->second + ggml_nbytes(leaf));
+		}
+		else 		if (held(is.dt) != is.dt) xf.set_held(leaf, is.dt, src, last_dim(t->dl_tensor));   /* (Int64 positions and token ids as Int32, ...) */
 		else if (is.layout != LAYOUT_HEADS_T) xf.set(leaf, src, 0, ggml_nbytes(leaf));
 		else {
 			xf.finish();
@@ -6429,6 +6459,17 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			heads_transpose(leaf, pl->dev);   /* from the host: into ggml's order */
 		}
 	}
+	if (pl->spool_dirty) {   /* the small inputs made above: one copy */
+		ggml_tensor pt;
+		memset(&pt, 0, sizeof pt);
+		pt.type = GGML_TYPE_I8;
+		pt.ne[0] = (int64_t)pl->spool_dirty; pt.ne[1] = pt.ne[2] = pt.ne[3] = 1;
+		pt.nb[0] = 1; pt.nb[1] = pt.nb[2] = pt.nb[3] = pl->spool_dirty;
+		pt.buffer = pl->spool; pt.data = ggml_backend_buffer_get_base(pl->spool);
+		xf.set(&pt, pl->shost.data(), 0, pl->spool_dirty);
+		pl->spool_dirty = 0;
+	}
+	pl->last_sets = xf.nsets;
 	if (!uploaded.empty())   /* (the views of the inputs that got memory of their own) */
 		for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) {
 			ggml_tensor *n = ggml_graph_node(pl->gf, k);
@@ -7599,8 +7640,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	/* the device's Float32 product class (product_class(): in the record, so a plan made on another class is another plan), where it came from and
 	 * the probes that had to be tried again (run_: not in the record) */
 	const Dev *dv = pl->dev >= 0 ? &devs[pl->dev] : nullptr;
-	snprintf(b, sizeof b, "\"f32_products\":{\"precision\":\"%s\",\"chunk_rows\":%d}},\"run_f32_class_from\":\"%s\",\"run_f32_probe_retries\":%d}",
-		!dv ? "highest" : dv->precision ? sk_precision_name((sk_precision)dv->precision) : "below medium", dv ? dv->chunk_rows : 0, dv && !dv->cpu ? dv->class_from : "cpu", dv ? dv->probe_retries : 0);
+	snprintf(b, sizeof b, "\"f32_products\":{\"precision\":\"%s\",\"chunk_rows\":%d}},\"run_f32_class_from\":\"%s\",\"run_f32_probe_retries\":%d,\"run_input_copies\":%lld}",
+		!dv ? "highest" : dv->precision ? sk_precision_name((sk_precision)dv->precision) : "below medium", dv ? dv->chunk_rows : 0, dv && !dv->cpu ? dv->class_from : "cpu", dv ? dv->probe_retries : 0, (long long)pl->last_sets);
 	k += b;
 	size_t len = strlen(buf);
 	if (len > 1 && len + k.size() + 1 < n) { buf[len - 1] = ','; memcpy(buf + len, k.c_str(), k.size() + 1); }
