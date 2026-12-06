@@ -70,6 +70,42 @@ t("gguf: Gemma 2's soft-capped attention scores and final logits (architecture g
     }
 });
 
+t("gguf: Gemma 4 E2B (architecture gemma4: per-layer head dimensions, the last 20 layers sharing the keys and values of earlier ones, per-layer embeddings, the gemma4 tokenizer) follows llama.cpp's tokens and logits (CPU, SKEIN_LLAMA_GREEDY); without the shared keys and values it does not", function () {
+    $f = (getenv('SKEIN_GGUF_MODELS') ?: '') . '/gemma4-e2b.gguf';
+    if (!is_file($f) || !getenv('SKEIN_LLAMA_GREEDY')) { echo "     (skipped: set SKEIN_GGUF_MODELS to a directory with gemma4-e2b.gguf (ollama's gemma4:e2b), and SKEIN_LLAMA_GREEDY)\n"; return; }
+    ini_set('memory_limit', '-1');
+    $n = 16;
+    $text = "The history of the Hanseatic League begins in the twelfth century, when merchants from Norwegian: Blåbærsyltetøy på brød,\n\n日本語 🎉";
+    $o = json_decode(shell_exec('CUDA_VISIBLE_DEVICES= ' . escapeshellarg(getenv('SKEIN_LLAMA_GREEDY')) . " " . escapeshellarg($f) . " $n " . escapeshellarg($text) . ' 2>/dev/null'), true);
+    $np = count($o['prompt']);
+    $model = Skein\models\load($f, Buffers\DType::Float32, project: new Skein\Project());
+    check($model instanceof Skein\models\Gemma4, 'the builder is Gemma4');
+    $tok = Skein\tokenizers\Tokenizer::fromGguf($model->weights->file->metadata);
+    check($tok->encode($text) === $o['prompt'], 'the prompt tokens differ from llama.cpp\'s: ' . json_encode($tok->encode($text)) . ' against ' . json_encode($o['prompt']));
+    $opts = ['backend' => 'reference'];
+    foreach (Skein\backends()['ggml'] ?? [] as $d) { $opts = ['backend' => 'ggml', 'device' => $d]; break; }
+    $run = function (Skein\models\CausalLM $m) use ($o, $np, $n, $opts) {
+        $gen = new Skein\models\Generator($m, $np + $n + 8, $opts);
+        $gen->feed(array_slice($o['prompt'], 0, -1));
+        $seq = array_merge($o['prompt'], array_column($o['ids'], 0));
+        $r = [];
+        for ($k = 0; $k < $n; $k++) {
+            $gen->step($seq[$np - 1 + $k], true);
+            $l = $gen->logits()->jsonSerialize()[0];
+            $r[] = $l[$o['ids'][$k][0]] - $o['ids'][$k][2];
+        }
+        return array_sum(array_map('abs', $r)) / $n;
+    };
+    $top = array_sum(array_map('abs', array_column($o['ids'], 2))) / $n;
+    $mean = $run($model);
+    gc_collect_cycles();
+    check($mean < 0.07 * $top, sprintf('the logits differ from llama.cpp\'s by %.3f on average (top logits %.1f)', $mean, $top));
+    $m = new Skein\models\Gemma4($model->weights, ['num_kv_shared_layers' => 0] + $model->config, Buffers\DType::Float32, cacheDtype: $model->cacheDtype, project: new Skein\Project());
+    $m->cacheLayout = $model->cacheLayout;
+    $mean0 = $run($m);
+    check($mean0 > 3 * $mean, sprintf('with every layer keeping its own keys and values the logits differ by %.3f on average, with the shared ones by %.3f', $mean0, $mean));
+});
+
 t("round 100: Gemma 3 12B's global layers scale their rotary positions linearly (the file's rope.scaling linear 8; ignored, the greedy tokens left llama.cpp's where its two best logits were 0.3 to 0.8 apart): teacher-forced along llama.cpp's greedy tokens (CPU, SKEIN_LLAMA_GREEDY) the logits follow its; without the scaling they differ more", function () {
     $f = (getenv('SKEIN_GGUF_MODELS') ?: '') . '/gemma-3-12b-it-Q4_K_M.gguf';
     if (!is_file($f) || !getenv('SKEIN_LLAMA_GREEDY')) { echo "     (skipped: set SKEIN_GGUF_MODELS to a directory with gemma-3-12b-it-Q4_K_M.gguf (ggml-org/gemma-3-12b-it-GGUF), and SKEIN_LLAMA_GREEDY)\n"; return; }

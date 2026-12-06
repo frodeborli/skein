@@ -33,6 +33,8 @@ final class Tokenizer
     /** @var list<int|string> the template of a single sequence: ids of special tokens and the string 'A' for the text */
     private array $template = ['A'];
     private bool $ignoreMerges = false;
+    /** llama.cpp's "gemma4" vocabulary: BPE merges on the raw UTF-8 characters of the text with its spaces made U+2581, split at newlines only; bytes of unknown characters are the <0xXX> tokens */
+    private bool $raw = false;
     /** SentencePiece BPE (llama.cpp's "llama" vocabularies: Gemma, Mistral, Phi-3): the scores of the tokens, merged highest first, with byte fallback */
     private ?array $scores = null;
     private bool $spacePrefix = true;
@@ -71,6 +73,7 @@ final class Tokenizer
             throw new \RuntimeException('Tokenizers with byte fallback are not supported');
         }
         $this->ignoreMerges = (bool)($json['model']['ignore_merges'] ?? false);
+        $this->raw = (bool)($json['model']['raw'] ?? false);
         $this->vocab = $json['model']['vocab'];
         foreach ($this->vocab as $token => $id) {
             $this->tokens[$id] = $token;
@@ -133,6 +136,13 @@ final class Tokenizer
             foreach ($tokens as $id => $t) $vocab[$t] ??= $id;
             return new self(['model' => ['type' => 'WordPiece', 'vocab' => $vocab, 'unk' => $meta['tokenizer.ggml.unknown_token_id'] ?? 100], 'added_tokens' => $added,
                 'cls' => $meta['tokenizer.ggml.cls_token_id'] ?? $meta['tokenizer.ggml.bos_token_id'] ?? null, 'sep' => $meta['tokenizer.ggml.seperator_token_id'] ?? $meta['tokenizer.ggml.eos_token_id'] ?? null]);
+        }
+        if (($meta['tokenizer.ggml.model'] ?? '') === 'gemma4') {   /* BPE on raw characters (llama.cpp: a BOS is always added, whatever the file says) */
+            $tokens = $meta['tokenizer.ggml.tokens'];
+            $added = [];
+            foreach ($meta['tokenizer.ggml.token_type'] ?? [] as $id => $t) if ($t === 3 || $t === 4) $added[] = ['id' => $id, 'content' => $tokens[$id]];
+            return new self(['model' => ['type' => 'BPE', 'raw' => true, 'vocab' => array_flip($tokens), 'merges' => $meta['tokenizer.ggml.merges']], 'added_tokens' => $added,
+                'post_processor' => ['type' => 'TemplateProcessing', 'single' => [['SpecialToken' => ['id' => 'BOS']], ['Sequence' => ['id' => 'A']]], 'special_tokens' => ['BOS' => ['ids' => [$meta['tokenizer.ggml.bos_token_id']]]]]]);
         }
         if (($meta['tokenizer.ggml.model'] ?? '') !== 'gpt2') {
             throw new \RuntimeException("Only byte-level BPE GGUF tokenizers (tokenizer.ggml.model gpt2) are supported, not '" . ($meta['tokenizer.ggml.model'] ?? '') . "'");
@@ -294,6 +304,13 @@ final class Tokenizer
                 $afterSpecial = false;
                 continue;
             }
+            if ($this->raw) {
+                foreach (preg_split('/([^\n]+|\n+)/u', $part, -1, PREG_SPLIT_DELIM_CAPTURE | PREG_SPLIT_NO_EMPTY) as $word) {
+                    if (isset($this->vocab[$word])) { $ids[] = $this->vocab[$word]; continue; }   // (llama.cpp: a run of newlines that is a token)
+                    foreach ($this->cache[$word] ??= $this->rawBpe(str_replace(' ', "\u{2581}", $word)) as $id) $ids[] = $id;
+                }
+                continue;
+            }
             foreach ($this->pieces($this->normalize($part)) as $word) {
                 foreach ($this->cache[$word] ??= $this->bpe($word) as $id) {
                     $ids[] = $id;
@@ -319,6 +336,14 @@ final class Tokenizer
     {
         $bytes = '';
         if ($this->scores !== null) {   /* SentencePiece: U+2581 is a space, <0xXX> a byte */
+            foreach ($ids as $id) {
+                $t = $this->tokens[$id] ?? throw new \InvalidArgumentException("Unknown token id $id");
+                if (in_array($id, $this->special, true)) { if (!$skipSpecial) $bytes .= $t; continue; }
+                $bytes .= preg_match('/^<0x([0-9A-Fa-f]{2})>$/', $t, $m) ? chr(hexdec($m[1])) : str_replace("\u{2581}", ' ', $t);
+            }
+            return $bytes;
+        }
+        if ($this->raw) {   /* U+2581 is a space, <0xXX> a byte */
             foreach ($ids as $id) {
                 $t = $this->tokens[$id] ?? throw new \InvalidArgumentException("Unknown token id $id");
                 if (in_array($id, $this->special, true)) { if (!$skipSpecial) $bytes .= $t; continue; }
@@ -473,10 +498,16 @@ final class Tokenizer
     }
 
     /** @return list<int> */
-    private function bpe(string $word): array
+    /** @return list<int> the BPE of text taken as its UTF-8 characters (the "gemma4" vocabulary); a symbol that is no token is its bytes' <0xXX> tokens */
+    private function rawBpe(string $word): array
     {
-        $symbols = [];
-        foreach (str_split($word) as $byte) {
+        return $this->bpe($word, preg_split('//u', $word, -1, PREG_SPLIT_NO_EMPTY));
+    }
+
+    private function bpe(string $word, ?array $chars = null): array
+    {
+        $symbols = $chars ?? [];
+        if ($chars === null) foreach (str_split($word) as $byte) {
             $symbols[] = $this->byteToChar[ord($byte)];
         }
         if ($this->ignoreMerges && isset($this->vocab[implode('', $symbols)])) {
@@ -507,6 +538,12 @@ final class Tokenizer
             }
             $symbols = $out;
         }
-        return array_map(fn($s) => $this->vocab[$s], $symbols);
+        $ids = [];
+        foreach ($symbols as $s) {
+            if (isset($this->vocab[$s])) { $ids[] = $this->vocab[$s]; continue; }
+            if ($chars !== null) foreach (str_split($s) as $b) $ids[] = $this->vocab[sprintf('<0x%02X>', ord($b))] ?? throw new \RuntimeException('No byte token for ' . bin2hex($b));
+            else $ids[] = $this->vocab[$s];
+        }
+        return $ids;
     }
 }
