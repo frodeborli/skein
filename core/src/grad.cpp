@@ -291,7 +291,18 @@ void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
 			break;
 		}
 		if (diff(0)) out[0] = b.cast(b.unbroadcast(b.matmul(g, b.transpose2(c)), a), grad_dtype(x->in[0]->t.dtype));
-		if (diff(1)) out[1] = b.cast(b.unbroadcast(b.matmul(b.transpose2(a), g), c), grad_dtype(x->in[1]->t.dtype));
+		Items ad = b.dims(a), gd = b.dims(g);
+		bool known = true;
+		for (int k = 0; k < na - 1; k++) known = known && ad[k].is_int;
+		if (diff(1) && nc == 2 && na > 2 && known) {   /* (widen round 6) a matrix c (a weight) under a batched a of known sizes: the batch axes folded
+			                                            * into the contraction, a^T g of [rows, K] and [rows, M], one product. As the batched product
+			                                            * summed over the batch it was B weight-sized products and a weight-sized sum (ViT-B: 3/4 of
+			                                            * its row reductions). (A symbolic batch keeps the sum: the reshape's size would be computed in
+			                                            * the run, which a backend of static shapes cannot build) */
+			int64_t rows = 1;
+			for (int k = 0; k < na - 1; k++) rows = wmul(rows, ad[k].v);
+			out[1] = b.cast(b.matmul(b.transpose2(b.reshape(a, { Item(rows), ad[na - 1] })), b.reshape(g, { Item(rows), gd[gd.size() - 1] })), grad_dtype(x->in[1]->t.dtype));
+		} else if (diff(1)) out[1] = b.cast(b.unbroadcast(b.matmul(b.transpose2(a), g), c), grad_dtype(x->in[1]->t.dtype));
 		break;
 	}
 	case SKOP_TAKE: if (diff(0)) out[0] = b.apply("scatter_add", { b.zeros(in(0)), in(1), g }, { Builder::a_int("axis", x->iv[0]) }); break;

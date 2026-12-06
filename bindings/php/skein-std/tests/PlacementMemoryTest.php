@@ -133,8 +133,11 @@ t('placement (round 103): a Generator with slots over several devices times the 
     putenv("SKEIN_TUNE=$file");
     try {
         $opts = ['backend' => 'auto', 'devices' => ["ggml:$gpu[0]", 'ggml:ggml-cpu:0'], 'stage_options' => ['ggml' => ['pass_delay_us' => "$gpu[0]=30000"]]];
+        // (widen round 6) the slow device's rate is given, not timed: timed, a loaded CPU (4.8 tokens/s) lost to the delayed GPU (194.7); the
+        // placement's plan and the CPU are timed
+        $trial = $opts + ['_trial_rates' => ["ggml:$gpu[0]" => 1.0]];
         $m = load(__DIR__ . '/data/qwen3_5-tiny', slots: 4);
-        $g = new Skein\models\Generator($m, 64, $opts);
+        $g = new Skein\models\Generator($m, 64, $trial);
         $t = $g->stats()['placement_trial'] ?? null;
         // (the slow device is not taken: the CPU alone, or the placement's plan, which keeps the work off the slow device; on a Mac the plan
         // timed faster than the CPU alone, round 103)
