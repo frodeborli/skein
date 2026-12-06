@@ -335,6 +335,9 @@ struct Client {
 };
 
 void run_task(const std::shared_ptr<Client> &c, uint64_t id, std::string body);
+/* SKEIN_NODE_TRACE=1: every input of a run that comes from the client and every result that goes to it, of 1 kB or more (what a step moves over the wire) */
+bool trace_runs() { static const bool t = getenv("SKEIN_NODE_TRACE") != nullptr; return t; }
+std::string shape_str(const std::vector<int64_t> &sh) { std::string r = "["; for (size_t i = 0; i < sh.size(); i++) r += (i ? "," : "") + std::to_string(sh[i]); return r + "]"; }
 
 /* a captured tensor of a COMPILE: a view of a file here, or the bytes the client sent */
 bool get_param(Client &c, In &in, Plan &P, std::string &why)
@@ -580,7 +583,7 @@ void run_task(const std::shared_ptr<Client> &cp, uint64_t id, std::string body)
 		for (uint32_t k = 0; k < ni; k++) {
 			uint8_t kind = in.u8();
 			if (kind == 0) { Tensor t = c.take_tensor(in.u64()); if (!t.t) { cleanup(); c.error(id, SK_E_STATE, "skein-node: a run reads a tensor it does not have (freed, or its making failed)"); return; } ins[k] = t.t; }
-			else if (kind == 1) { Meta md = get_meta(in); uint64_t n; const char *b = in.bytes(&n); if (n != meta_bytes(md)) { cleanup(); c.error(id, SK_E_INVALID_ARGUMENT, "an input of the wrong size"); return; } own.push_back(host_tensor(md, b)); ins[k] = own.back(); }
+			else if (kind == 1) { Meta md = get_meta(in); uint64_t n; const char *b = in.bytes(&n); if (trace_runs() && n >= 1024) say("run of plan %llu: input %u from the client, %llu bytes, shape %s", (unsigned long long)pid, k, (unsigned long long)n, shape_str(md.shape).c_str()); if (n != meta_bytes(md)) { cleanup(); c.error(id, SK_E_INVALID_ARGUMENT, "an input of the wrong size"); return; } own.push_back(host_tensor(md, b)); ins[k] = own.back(); }
 			else if (kind == 4) {   /* a view of a tensor here (a pipeline piece's rows): its byte offset, shape and strides over the tensor's memory */
 				Tensor t = c.take_tensor(in.u64()); uint64_t off = in.u64(); Meta md = get_meta(in); uint32_t nst = in.u32(); std::vector<int64_t> st; for (uint32_t q = 0; q < nst; q++) st.push_back(in.i64());
 				if (!t.t) { cleanup(); c.error(id, SK_E_STATE, "skein-node: a run reads a tensor it does not have"); return; }
@@ -614,6 +617,7 @@ void run_task(const std::shared_ptr<Client> &cp, uint64_t id, std::string body)
 				o.u8(0); put_meta(o, t->dl_tensor);
 				c.put_tensor(oh[k], t, P->dev, n);
 			} else if ((okind[k] == 0 || okind[k] == 3) && t) {
+				if (trace_runs() && nbytes(t->dl_tensor) >= 1024) say("run of plan %llu: result %u to the client, %llu bytes", (unsigned long long)pid, k, (unsigned long long)nbytes(t->dl_tensor));
 				o.u8(1); put_meta(o, t->dl_tensor);
 				std::vector<char> d((size_t)nbytes(t->dl_tensor)); strided_copy(t->dl_tensor, d.data(), true); o.bytes(d.data(), d.size());
 				if (okind[k] == 0) t->deleter(t);

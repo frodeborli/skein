@@ -2308,8 +2308,8 @@ const sk_backend_device *backend_device(BackendRec *be, const std::vector<std::s
 	const sk_backend_device *ds = nullptr;
 	size_t nd = 0;
 	if (backend_devices(be, &ds, &nd) != SK_OK || !nd) { clear_error(); return nullptr; }
-	for (size_t i = 0; i < nd; i++) if (dev.empty() ? i == 0 : dev == ds[i].name) return &ds[i];
-	return nullptr;
+	int d = device_index(be, ds, nd, dev);
+	return d >= 0 ? &ds[d] : nullptr;
 }
 
 /* (round 96) take step i reads a table that a device with SK_DEVICE_MAPPED_LOOKUPS reads where it is: a matrix of Float32, Float16 or BFloat16 (or

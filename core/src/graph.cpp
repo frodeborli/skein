@@ -680,7 +680,8 @@ bool keeps_q8_1(int32_t num, int32_t prio, BackendRec *be, const std::string &de
 	const sk_backend_device *ds = nullptr;
 	size_t n = 0;
 	if (backend_devices(be, &ds, &n) != SK_OK) { clear_error(); return false; }
-	for (size_t i = 0; i < n; i++) if (device.empty() || (ds[i].name && device == ds[i].name)) return (ds[i].flags & SK_DEVICE_Q8_1_PRODUCTS) != 0;
+	int d = device_index(be, ds, n, device);
+	if (d >= 0) return (ds[d].flags & SK_DEVICE_Q8_1_PRODUCTS) != 0;
 	return false;
 }
 
