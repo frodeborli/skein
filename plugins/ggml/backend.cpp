@@ -1065,6 +1065,7 @@ struct Plan {
 	int conv_implicit = 0, conv_staged = 0;  /* (round 99) the own convolutions by kernel: the implicit one, the staged columns and a product (g_plan_info) */
 	int vis_conv_kind = 0;                  /* option conv2d_kernel=gemm | implicit: the staged columns and cuBLAS's product, or the implicit kernel, whatever the shape */
 	bool vis_conv = true, vis_norm = true, vis_up = true, vis_attn = true, vis_linear = true;
+	bool vis_attn_grad = true;               /* option attention_grad_kernel=off: attention_grad as its decomposition (scores, softmax, SOFT_MAX_BACK, four products), not vision.cu's fused backward */
 	bool f16_sums = false;                  /* option f16_sums=on: the Float16 products of many rows summed in Float16 (vision.cu), not Float32 */  /* options conv2d_kernel=off, group_norm_kernel=off, upsample_kernel=off, attention_kernel=off: ggml's operations instead of the plugin's own (vision.cu) */
 	bool conv_slots = true;                 /* option conv_slots=off: a slot pool's convolution states gathered, windowed and written back (no skein_conv_slots) */
 	bool gdn_slots = true;                  /* option gdn_slots=off: a slot pool's gated delta states gathered and written back (no gdn_slots.cu) */
@@ -4258,12 +4259,12 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		if (s.dtype == SK_Q8_1) { if (why && n) snprintf(why, n, "held as Q8_0 by ggml's quantiser: ggml's integer products requantise it exactly, the others dequantise it on load"); return true; }
 		NOC("a cast of its own");
 	}
-	case SKOP_ROPE: {   /* ggml's ROPE (NEOX for halves, NORM for pairs; freq_factors; attn_factor as its mscale): x [B, H, T, D] (B 1), positions [T] */
+	case SKOP_ROPE: {   /* ggml's ROPE (NEOX for halves, NORM for pairs; freq_factors; attn_factor as its mscale): x [B, H, T, D], positions [T] or [B, 1, T] */
 		const sk_step &x = p->steps[s.operands[0]], &ps = p->steps[s.operands[1]];
 		if (x.ndim != 4) NOC("rope: x [B, H, T, D]");
 		for (int a = 0; a < 4; a++) if (x.dims[a] < 0) NOC("rope: unknown dimensions");
-		if (!(x.dims[0] == 1 && ps.ndim == 1 && ps.dims[0] == x.dims[2]) && !(ps.ndim == 3 && ps.dims[0] == x.dims[0] && ps.dims[1] == 1 && ps.dims[2] == x.dims[2]))
-			NOC("rope: positions [T] (one sequence) or [B, 1, T]");
+		if (!(ps.ndim == 1 && ps.dims[0] == x.dims[2]) && !(ps.ndim == 3 && ps.dims[0] == x.dims[0] && ps.dims[1] == 1 && ps.dims[2] == x.dims[2]))
+			NOC("rope: positions [T] (the same for every sequence) or [B, 1, T]");
 		if (!is_floatish(s.dtype)) NOC("rope of an integer");
 		if (x.dims[3] % 2) NOC("rope: an odd feature dimension (ggml's kernels take pairs of features: ggml-cuda aborted, ggml-cpu differed, round 73)");
 		return true;
@@ -4377,9 +4378,9 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 	}
 	case SKOP_ROPE_GRAD: {   /* ggml's ROPE_BACK: as rope's claim */
 		const sk_step &x = p->steps[s.operands[1]], &ps = p->steps[s.operands[2]];
-		if (x.ndim != 4 || x.dims[0] != 1) NOC("rope_grad: x [1, H, T, D]");
-		for (int a = 1; a < 4; a++) if (x.dims[a] < 0) NOC("rope_grad: unknown dimensions");
-		if (ps.ndim != 1 || ps.dims[0] != x.dims[2]) NOC("rope_grad: positions [T]");
+		if (x.ndim != 4) NOC("rope_grad: x [B, H, T, D]");
+		for (int a = 0; a < 4; a++) if (x.dims[a] < 0) NOC("rope_grad: unknown dimensions");
+		if (ps.ndim != 1 || ps.dims[0] != x.dims[2]) NOC("rope_grad: positions [T] (the same for every sequence)");
 		if (x.dims[3] % 2) NOC("rope_grad: an odd feature dimension (ggml's kernels take pairs of features)");
 		if (x.dtype != SK_FLOAT32 || p->steps[s.operands[0]].dtype != SK_FLOAT32) NOC("rope_grad: Float32 only");
 		return true;
@@ -4814,6 +4815,24 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		const int64_t B = qs.dims[0], Hq = qs.dims[1], T = qs.dims[2], D = qs.dims[3], Hk = ks.dims[1], S = ks.dims[2], Dv = vs.dims[3], G = Hq / Hk;
 		const float scale = (float)attr_f(s, "scale", 1.0 / std::sqrt((double)D));
 		ggml_tensor *q = f32(cont(O(0).t)), *k = f32(cont(O(1).t)), *vv = f32(cont(O(2).t)), *dy = f32(cont(O(3).t));   /* ggml: [D, T, Hq, B] ... */
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		/* (widen round 7) the plugin's fused backward (vision.cu: FlashAttention-2's, the probabilities never in memory), causal or no mask; the
+		 * decomposition below is its reference (option attention_grad_kernel=off) and what runs elsewhere */
+		if (cuda && pl->vis_attn_grad && s.noperands == 4 && D == Dv && skein_vision_attention_grad_has(D) && Hq * T * D <= INT32_MAX && Hk * S * D <= INT32_MAX) {
+			VisOp op;
+			op.kind = VIS_ATTENTION_GRAD; op.B = B; op.Hq = Hq; op.Hk = Hk; op.T = T; op.Sk = S; op.D = D; op.attn_scale = scale; op.causal = attr_i(s, "causal", 0) != 0;
+			pl->vis_ops.push_back(op);
+			pl->own_ops = true;
+			ggml_tensor *args[4] = { q, k, vv, dy };
+			const int64_t nq = B * Hq * T * D, nk = B * Hk * S * D;
+			ggml_tensor *r = ggml_custom_4d(g, GGML_TYPE_F32, nq + 2 * nk + 2 * B * Hq * T + B * Hk, 1, 1, 1, args, 4, own_op_cpu, 1, &pl->vis_ops.back());   /* [dq | dk | dv | lse, Dr | c] */
+			const size_t f = sizeof(float);
+			res[i] = { { ggml_view_4d(g, r, D, T, Hq, B, D * f, T * D * f, Hq * T * D * f, 0), SK_FLOAT32 },
+			           { ggml_view_4d(g, r, D, S, Hk, B, D * f, S * D * f, Hk * S * D * f, nq * f), SK_FLOAT32 },
+			           { ggml_view_4d(g, r, D, S, Hk, B, D * f, S * D * f, Hk * S * D * f, (nq + nk) * f), SK_FLOAT32 } };
+			return true;
+		}
+#endif
 		ggml_tensor *mask = nullptr;
 		if (attr_i(s, "causal", 0)) {
 			for (Aux &x : pl->aux) if (x.kind == AUX_CAUSAL && x.T == T && x.MAX == S) mask = x.t;
@@ -4962,7 +4981,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		}
 		if (pos->type != GGML_TYPE_I32) return no("rope: positions of type %s", ggml_type_name(pos->type));
 		bool il = attr_i(s, "interleaved", 0) != 0;
-		int64_t Bx = X->ne[3];
+		int64_t Bx = ggml_nelements(pos) == X->ne[2] ? 1 : X->ne[3];   /* (positions [T]: ggml's ROPE gives every sequence (ne[3]) the same positions) */
 		if (Bx > 1) X = ggml_reshape_4d(g, X, X->ne[0], X->ne[1], X->ne[2] * Bx, 1);   /* (a batch with positions per row [B, 1, T]: the B * T tokens as one sequence of positions) */
 		ggml_tensor *r = ggml_rope_ext(g, X, ggml_n_dims(pos) == 1 ? pos : ggml_reshape_1d(g, pos, ggml_nelements(pos)), ff, (int)(rd ? rd : D), il ? 0 : GGML_ROPE_TYPE_NEOX, 0,
 			(float)attr_f(s, "theta", 10000.0), 1.0f, 0.0f, (float)attr_f(s, "attn_factor", 1.0), 0.0f, 0.0f);
@@ -7372,6 +7391,11 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		(name[0] == 'c' ? pl->vis_conv : name[0] == 'g' ? pl->vis_norm : name[0] == 'a' ? pl->vis_attn : name[0] == 'l' ? pl->vis_linear : pl->vis_up) = !(v == "off" || v == "false" || v == "0");
 		if (name[0] == 'c') pl->vis_conv_kind = v == "gemm" ? 1 : v == "implicit" ? 2 : 0;
 	}
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "attention_grad_kernel=", 22)) {
+		std::string v = options[i] + 22;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		pl->vis_attn_grad = !(v == "off" || v == "false" || v == "0");
+	}
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "quant_head=", 11)) {
 		std::string v = options[i] + 11;
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
@@ -7686,8 +7710,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	snprintf(b, sizeof b, "},\"q2s_rows\":\"%lld:%lld\",\"q4k_mma_rows\":\"%lld:%lld\",\"awq_mmq_from\":%lld,\"quant_head\":%s,\"quant_head_sigmas\":%g,\"f16_sums\":%s,\"q4k_mma_sums\":\"%s\",", (long long)pl->q2s_from, (long long)pl->q2s_to, (long long)pl->mma_from, (long long)pl->mma_to,
 		(long long)pl->awq_mmq_from, pl->quant_head ? "true" : "false", (double)pl->quant_head_sigmas, pl->f16_sums ? "true" : "false", pl->q4k_ordered ? "ordered" : "atomic");
 	k += b;
-	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"vision\":\"%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
-		pl->conv_implicit, pl->conv_staged, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->attn_decode ? "true" : "false");
+	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"vision\":\"%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
+		pl->conv_implicit, pl->conv_staged, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->attn_decode ? "true" : "false");
 	k += b;
 	snprintf(b, sizeof b, "\"slots\":\"%d%d\",\"add_norm\":%s,\"run_graph\":%s,\"map_lookups\":%s,", pl->conv_slots, pl->gdn_slots, pl->add_norm ? "true" : "false", pl->run_graph ? "true" : "false", pl->map_lookups ? "true" : "false");
 	k += b;

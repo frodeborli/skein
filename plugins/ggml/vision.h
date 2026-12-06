@@ -8,7 +8,7 @@
 struct ggml_backend;
 struct ggml_tensor;
 
-enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6, VIS_GEGLU = 7 };
+enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6, VIS_GEGLU = 7, VIS_ATTENTION_GRAD = 8 };
 enum { VIS_W_F16 = 0, VIS_W_BF16 = 1 };
 
 struct VisOp {
@@ -40,6 +40,9 @@ struct VisOp {
 	/* q, k, v or the result as [B, T, H, D] (the layout a model has them in before its permute to heads first and after its permute back):
 	 * the kernel reads and writes them there, no copy */
 	bool q_rows_first = false, k_rows_first = false, v_rows_first = false, out_rows_first = false;
+	/* attention_grad (the fused backward, widen round 7): srcs q [B, H, T, D], k and v [B, Hk, S, D], dy [B, H, T, D] (Float32, contiguous), causal or
+	 * no mask; the result one buffer [dq | dk | dv | lse and Dr [B, H, T] | c [B, Hk]] (Float32): the fields of attention, Sk the keys S */
+	bool causal = false;
 };
 
 /* whether the implicit convolution kernel takes this geometry */
@@ -47,6 +50,9 @@ extern "C" bool skein_vision_conv_implicit(int64_t KH, int64_t KW, int64_t sh, i
 
 /* whether vision.cu has the attention kernel for this head dimension (q, k and v alike) */
 extern "C" bool skein_vision_attention_has(int64_t D);
+
+/* whether vision.cu has the fused attention backward for this head dimension (q, k and v alike) */
+extern "C" bool skein_vision_attention_grad_has(int64_t D);
 
 /* frees vision.cu's scratch buffers and cuBLAS handles (the plugin's shutdown) */
 extern "C" void skein_vision_shutdown(void);

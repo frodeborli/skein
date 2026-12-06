@@ -932,9 +932,18 @@ the step's precision, group_norm and layer_norm as their sums. All written from 
   enter the graph's memory (SDXL's 64 x 64 blocks: 2.4 ms to 1.4 ms).
 
 Options (a Project's backend options): `conv2d_kernel=off|gemm|implicit`, `group_norm_kernel=off` (group_norm and layer_norm),
-`upsample_kernel=off`, `attention_kernel=off`, `linear_kernel=off` (the products and GEGLU): ggml's operations instead.
+`upsample_kernel=off`, `attention_kernel=off`, `linear_kernel=off` (the products and GEGLU): ggml's operations instead;
+`attention_grad_kernel=off`: attention_grad as its decomposition (below).
 
-Tests: tests/ggml/conv2d.phpt, group_norm.phpt, upsample.phpt, attention_many.phpt, linear_many.phpt, geglu.phpt (against the reference within each contract; the cases in
+**attention_grad, fused** (widen round 7, vision.cu): FlashAttention-2's backward (the paper's algorithm) on the tensor cores, head
+dimensions 32 to 128 (q, k and v alike), causal or no mask; a mask operand or a softcap is declined to the decomposition. Four kernels:
+a power of two c per sample and key head that brings the largest |dy| to (1/2, 1] (the gradients are linear in dy: a loss's dy keeps
+Float16's precision), the row statistics (lse and Dr = rowsum(dy o) computed as sum P dP, the forward's output not being an operand),
+dk and dv per block of 64 keys over the query heads of its key head (summed in registers, no atomics), and dq per block of 64 queries
+(its own pass, not atomic sums: the same bits on every run). The decomposition (scores, softmax, SOFT_MAX_BACK, four products) stays
+its reference and what other devices run. Test: tests/ggml/attention_grad_fused.phpt.
+
+Tests: tests/ggml/conv2d.phpt, group_norm.phpt, upsample.phpt, attention_many.phpt, attention_grad_fused.phpt, linear_many.phpt, geglu.phpt (against the reference within each contract; the cases in
 tests/vision.inc). Benchmarks: tools/benchmarks/diffusion (ops.php / ops.py per operation at Stable Diffusion's shapes; sd.php / sd.py a
 UNet step and the VAE decoder; unet_check.php against diffusers' outputs).
 

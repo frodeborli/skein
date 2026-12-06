@@ -634,6 +634,287 @@ int attention(ggml_backend_cuda_context *ctx, const VisOp &o, const float *q, co
 	return 0;
 }
 
+/* ---- attention's gradient, fused (widen round 7): dq, dk and dv of softmax(q k^T scale) v without the probabilities in memory ----
+ * The algorithm of FlashAttention-2's backward (Dao, 2023), in four kernels on the stream, each on the tensor cores (m16n8k16, Float16 operands,
+ * Float32 sums), the scores as the forward kernel computes them (q and k rounded to Float16, their sum times scale log2(e) in Float32):
+ * 0. c: per sample and key head, a power of two that brings the largest |dy| of its query heads into (1/2, 1]. The gradients are linear in dy,
+ *    so dy c is what is rounded to Float16 and the results are divided by c: a loss's dy (a mean over many tokens: 1e-6 and less) keeps
+ *    Float16's precision instead of falling into its subnormals.
+ * 1. per block of 64 queries, over the keys: the online row maximum m and sum l of 2^(s - m) (as the forward), and alongside them
+ *    sum_j 2^(s_j - m) dP_j with dP = dy v^T (rescaled with l). Out: lse = m + log2(l) and Dr = sum_j P_j dP_j, which is rowsum(dy o) without o.
+ * 2. per block of 64 keys (a warp 16), over the query heads of its key head and their queries in tiles of 32: P^T = 2^(s^T - lse) again,
+ *    dP^T = v dy^T, dS^T = P^T (dP^T - Dr); dv += P^T dy, dk += dS^T q. A key head's dk and dv are summed over its query heads in the block's
+ *    registers: written once, no atomics.
+ * 3. per block of 64 queries, over the keys again: P and dS as in 2 by rows, dq += dS k. dq has its own pass (three products again instead
+ *    of one product and atomic sums in 2): the same sums in the same order on every run, deterministic plans or not.
+ * The causal mask (key j seen by query i where j <= i + S - T) skips the tiles above the diagonal. lse, Dr and c are kept after dq, dk and dv
+ * in the node's result (one buffer: [dq | dk | dv | lse | Dr | c]). */
+struct AgArgs { const float *q, *k, *v, *dy; float *dq, *dk, *dv, *lse, *dr, *cs; int H, Hk, T, S, causal; float scale_log2, scale; };
+
+__global__ void vag_scale(const float *dy, float *cs, int64_t n)   /* a block per sample and key head: its query heads' dy are n values in a row */
+{
+	const float *p = dy + (int64_t)blockIdx.x * n;
+	float m = 0.0f;
+	for (int64_t i = threadIdx.x; i < n; i += blockDim.x) m = fmaxf(m, fabsf(p[i]));
+	for (int o = 16; o; o /= 2) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+	__shared__ float w[32];
+	if (threadIdx.x % 32 == 0) w[threadIdx.x / 32] = m;
+	__syncthreads();
+	if (threadIdx.x == 0) {
+		for (int i = 1; i < (int)blockDim.x / 32; i++) m = fmaxf(m, w[i]);
+		/* (0, Inf or NaN: 1, and Inf or NaN reach the results as in the decomposition) */
+		cs[blockIdx.x] = m > 0.0f && m < INFINITY ? exp2f(-fminf(fmaxf(ceilf(log2f(m)), -126.0f), 126.0f)) : 1.0f;
+	}
+}
+
+/* passes 1 (DQ false: lse and Dr) and 3 (DQ true: dq) */
+template <int NV, bool DQ> __global__ void __launch_bounds__(128) vag_rows(const AgArgs a)
+{
+	constexpr int D = 8 * NV, KS = (NV + 1) / 2, KR = 16 * KS + 8, VR = AT_KT + 8;
+	const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, g = lane / 4, t = lane % 4;
+	const int qblocks = (a.T + 63) / 64;
+	const int qb = blockIdx.x % qblocks, bh = blockIdx.x / qblocks, h = bh % a.H, b = bh / a.H, hk = h / (a.H / a.Hk);
+	const int64_t qo = ((int64_t)b * a.H + h) * a.T, ko = ((int64_t)b * a.Hk + hk) * a.S * D;
+	const float *q = a.q + qo * D, *dy = a.dy + qo * D, *k = a.k + ko, *v = a.v + ko;
+	const float c = a.cs[b * a.Hk + hk];
+	__shared__ __align__(16) half sk[AT_KT * KR];
+	__shared__ __align__(16) half sv[AT_KT * KR];
+	__shared__ __align__(16) half skt[DQ ? D * VR : 2];
+	const int r0 = (qb * 4 + warp) * 16 + g, r1 = r0 + 8, off = a.S - a.T;
+	uint32_t qa[KS][4], da[KS][4];   /* q and dy c: A operands of the rows r0 and r1 */
+#pragma unroll
+	for (int ks = 0; ks < KS; ks++) {
+#pragma unroll
+		for (int e = 0; e < 4; e++) {
+			const int row = e & 1 ? r1 : r0, d = 16 * ks + 2 * t + (e & 2 ? 8 : 0);
+			float2 x = make_float2(0.0f, 0.0f), y = x;
+			if (row < a.T && d < D) { x = *(const float2 *)(q + row * D + d); y = *(const float2 *)(dy + row * D + d); }
+			qa[ks][e] = vis_h2(x.x, x.y); da[ks][e] = vis_h2(y.x * c, y.y * c);
+		}
+	}
+	float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f, e0 = 0.0f, e1 = 0.0f;   /* (pass 1) */
+	float L0 = INFINITY, L1 = INFINITY, D0 = 0.0f, D1 = 0.0f;                           /* (pass 3: rows past T have no probabilities) */
+	float o[DQ ? NV : 1][4];
+	if (DQ) {
+		if (r0 < a.T) { L0 = a.lse[qo + r0]; D0 = a.dr[qo + r0]; }
+		if (r1 < a.T) { L1 = a.lse[qo + r1]; D1 = a.dr[qo + r1]; }
+#pragma unroll
+		for (int n = 0; n < (DQ ? NV : 1); n++) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
+	}
+	const int kend = a.causal ? min(a.S, min(a.T, qb * 64 + 64) + off) : a.S;   /* (the keys the block's last row sees) */
+	for (int kt = 0; kt < kend; kt += AT_KT) {
+		__syncthreads();
+		for (int i = threadIdx.x; i < AT_KT * D / 2; i += 128) {
+			const int key = i / (D / 2), d = (i % (D / 2)) * 2;
+			float2 kv = make_float2(0.0f, 0.0f), vv = kv;
+			if (kt + key < a.S) { kv = *(const float2 *)(k + (kt + key) * D + d); vv = *(const float2 *)(v + (kt + key) * D + d); }
+			*(uint32_t *)&sk[key * KR + d] = vis_h2(kv.x, kv.y);
+			*(uint32_t *)&sv[key * KR + d] = vis_h2(vv.x, vv.y);
+			if (DQ) { skt[d * VR + key] = __float2half(kv.x); skt[(d + 1) * VR + key] = __float2half(kv.y); }
+		}
+		if (16 * KS > D) for (int i = threadIdx.x; i < AT_KT * (16 * KS - D); i += 128) {
+			const int at = (i / (16 * KS - D)) * KR + D + i % (16 * KS - D);
+			sk[at] = sv[at] = __float2half(0.0f);
+		}
+		__syncthreads();
+#pragma unroll
+		for (int j = 0; j < AT_KT; j += 16) {
+			if (kt + j >= kend) break;
+			float sa[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, sb[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, pa[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, pb[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll
+			for (int ks = 0; ks < KS; ks++) {
+				const uint32_t *ka = (const uint32_t *)&sk[(j + g) * KR + 16 * ks + 2 * t], *kb = (const uint32_t *)&sk[(j + 8 + g) * KR + 16 * ks + 2 * t];
+				const uint32_t *va = (const uint32_t *)&sv[(j + g) * KR + 16 * ks + 2 * t], *vb = (const uint32_t *)&sv[(j + 8 + g) * KR + 16 * ks + 2 * t];
+				vis_mma(sa, qa[ks], ka[0], ka[4]); vis_mma(sb, qa[ks], kb[0], kb[4]);
+				vis_mma(pa, da[ks], va[0], va[4]); vis_mma(pb, da[ks], vb[0], vb[4]);
+			}
+			/* row r0: [0..3], row r1: [4..7]; the keys kt + j + 2 t (+ 1), + 8 (+ 9) */
+			float x[8] = { sa[0], sa[1], sb[0], sb[1], sa[2], sa[3], sb[2], sb[3] }, y[8] = { pa[0], pa[1], pb[0], pb[1], pa[2], pa[3], pb[2], pb[3] };
+			const int c0 = kt + j + 2 * t, keys[4] = { c0, c0 + 1, c0 + 8, c0 + 9 };
+#pragma unroll
+			for (int i = 0; i < 4; i++) {
+				x[i] *= a.scale_log2; x[4 + i] *= a.scale_log2;
+				if (keys[i] >= a.S || (a.causal && keys[i] > r0 + off)) x[i] = -INFINITY;
+				if (keys[i] >= a.S || (a.causal && keys[i] > r1 + off)) x[4 + i] = -INFINITY;
+			}
+			if (!DQ) {
+				float t0 = fmaxf(fmaxf(x[0], x[1]), fmaxf(x[2], x[3])), t1 = fmaxf(fmaxf(x[4], x[5]), fmaxf(x[6], x[7]));
+				t0 = fmaxf(t0, __shfl_xor_sync(0xffffffffu, t0, 1)); t0 = fmaxf(t0, __shfl_xor_sync(0xffffffffu, t0, 2));
+				t1 = fmaxf(t1, __shfl_xor_sync(0xffffffffu, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(0xffffffffu, t1, 2));
+				const float n0 = fmaxf(m0, t0), n1 = fmaxf(m1, t1), f0 = exp2f(m0 - n0), f1 = exp2f(m1 - n1);   /* (key 0 is seen by every row: n finite from the first tile) */
+				float s0 = 0.0f, s1 = 0.0f, w0 = 0.0f, w1 = 0.0f;
+#pragma unroll
+				for (int i = 0; i < 4; i++) {
+					const float p0 = exp2f(x[i] - n0), p1 = exp2f(x[4 + i] - n1);
+					s0 += p0; s1 += p1;
+					if (p0 != 0.0f) w0 += p0 * y[i];   /* (a key not seen adds nothing, also where its dP is not finite) */
+					if (p1 != 0.0f) w1 += p1 * y[4 + i];
+				}
+				l0 = l0 * f0 + s0; l1 = l1 * f1 + s1; e0 = e0 * f0 + w0; e1 = e1 * f1 + w1;
+				m0 = n0; m1 = n1;
+			} else {
+				float ds[8];
+#pragma unroll
+				for (int i = 0; i < 4; i++) {
+					const float p0 = exp2f(x[i] - L0), p1 = exp2f(x[4 + i] - L1);
+					ds[i] = p0 != 0.0f ? p0 * (y[i] - D0) : 0.0f;
+					ds[4 + i] = p1 != 0.0f ? p1 * (y[4 + i] - D1) : 0.0f;
+				}
+				const uint32_t fa[4] = { vis_h2(ds[0], ds[1]), vis_h2(ds[4], ds[5]), vis_h2(ds[2], ds[3]), vis_h2(ds[6], ds[7]) };
+#pragma unroll
+				for (int n = 0; n < (DQ ? NV : 1); n++) {
+					const uint32_t *kb = (const uint32_t *)&skt[(8 * n + g) * VR + j + 2 * t];
+					vis_mma(o[n], fa, kb[0], kb[4]);
+				}
+			}
+		}
+	}
+	if (!DQ) {
+		l0 += __shfl_xor_sync(0xffffffffu, l0, 1); l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+		l1 += __shfl_xor_sync(0xffffffffu, l1, 1); l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+		e0 += __shfl_xor_sync(0xffffffffu, e0, 1); e0 += __shfl_xor_sync(0xffffffffu, e0, 2);
+		e1 += __shfl_xor_sync(0xffffffffu, e1, 1); e1 += __shfl_xor_sync(0xffffffffu, e1, 2);
+		if (t == 0 && r0 < a.T) { a.lse[qo + r0] = m0 + log2f(l0); a.dr[qo + r0] = e0 / l0; }
+		if (t == 0 && r1 < a.T) { a.lse[qo + r1] = m1 + log2f(l1); a.dr[qo + r1] = e1 / l1; }
+	} else {
+		const float f = a.scale / c;
+		float *dq = a.dq + qo * D;
+#pragma unroll
+		for (int n = 0; n < (DQ ? NV : 1); n++) {
+			if (r0 < a.T) *(float2 *)(dq + r0 * D + 8 * n + 2 * t) = make_float2(o[n][0] * f, o[n][1] * f);
+			if (r1 < a.T) *(float2 *)(dq + r1 * D + 8 * n + 2 * t) = make_float2(o[n][2] * f, o[n][3] * f);
+		}
+	}
+}
+
+/* pass 2: dk and dv, a block per 64 keys of a sample's key head */
+constexpr int AG_QT = 32;
+template <int NV> __global__ void __launch_bounds__(128) vag_cols(const AgArgs a)
+{
+	constexpr int D = 8 * NV, KS = (NV + 1) / 2, KR = 16 * KS + 8, QR = AG_QT + 8;
+	const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, g = lane / 4, t = lane % 4;
+	const int kblocks = (a.S + 63) / 64;
+	const int kb = blockIdx.x % kblocks, bh = blockIdx.x / kblocks, hk = bh % a.Hk, b = bh / a.Hk, G = a.H / a.Hk;
+	const int64_t ko = ((int64_t)b * a.Hk + hk) * a.S * D;
+	const float c = a.cs[b * a.Hk + hk];
+	__shared__ __align__(16) half sq[AG_QT * KR];
+	__shared__ __align__(16) half sd[AG_QT * KR];
+	__shared__ __align__(16) half sqt[D * QR];
+	__shared__ __align__(16) half sdt[D * QR];
+	__shared__ float slse[AG_QT], sdr[AG_QT];
+	const int k0 = (kb * 4 + warp) * 16 + g, k1 = k0 + 8, off = a.S - a.T;
+	uint32_t ka[KS][4], va[KS][4];   /* this warp's keys and values: A operands of the rows k0 and k1 */
+#pragma unroll
+	for (int ks = 0; ks < KS; ks++) {
+#pragma unroll
+		for (int e = 0; e < 4; e++) {
+			const int row = e & 1 ? k1 : k0, d = 16 * ks + 2 * t + (e & 2 ? 8 : 0);
+			float2 x = make_float2(0.0f, 0.0f), y = x;
+			if (row < a.S && d < D) { x = *(const float2 *)(a.k + ko + (int64_t)row * D + d); y = *(const float2 *)(a.v + ko + (int64_t)row * D + d); }
+			ka[ks][e] = vis_h2(x.x, x.y); va[ks][e] = vis_h2(y.x, y.y);
+		}
+	}
+	float dk[NV][4], dv[NV][4];
+#pragma unroll
+	for (int n = 0; n < NV; n++) for (int e = 0; e < 4; e++) dk[n][e] = dv[n][e] = 0.0f;
+	const int q0 = a.causal ? max(0, kb * 64 - off) / AG_QT * AG_QT : 0;   /* (the first query that sees one of the block's keys) */
+	for (int hh = 0; hh < G; hh++) {
+		const int64_t qo = ((int64_t)b * a.H + (int64_t)hk * G + hh) * a.T;
+		const float *q = a.q + qo * D, *dy = a.dy + qo * D;
+		for (int qt = q0; qt < a.T; qt += AG_QT) {
+			__syncthreads();
+			for (int i = threadIdx.x; i < AG_QT * D / 2; i += 128) {
+				const int row = i / (D / 2), d = (i % (D / 2)) * 2;
+				float2 x = make_float2(0.0f, 0.0f), y = x;
+				if (qt + row < a.T) { x = *(const float2 *)(q + (qt + row) * D + d); y = *(const float2 *)(dy + (qt + row) * D + d); y.x *= c; y.y *= c; }
+				*(uint32_t *)&sq[row * KR + d] = vis_h2(x.x, x.y);
+				*(uint32_t *)&sd[row * KR + d] = vis_h2(y.x, y.y);
+				sqt[d * QR + row] = __float2half(x.x); sqt[(d + 1) * QR + row] = __float2half(x.y);
+				sdt[d * QR + row] = __float2half(y.x); sdt[(d + 1) * QR + row] = __float2half(y.y);
+			}
+			if (16 * KS > D) for (int i = threadIdx.x; i < AG_QT * (16 * KS - D); i += 128) {
+				const int at = (i / (16 * KS - D)) * KR + D + i % (16 * KS - D);
+				sq[at] = sd[at] = __float2half(0.0f);
+			}
+			for (int i = threadIdx.x; i < AG_QT; i += 128) {
+				slse[i] = qt + i < a.T ? a.lse[qo + qt + i] : INFINITY;   /* (no probabilities past T) */
+				sdr[i] = qt + i < a.T ? a.dr[qo + qt + i] : 0.0f;
+			}
+			__syncthreads();
+#pragma unroll
+			for (int j = 0; j < AG_QT; j += 16) {
+				if (qt + j >= a.T) break;
+				float sa[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, sb[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, pa[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, pb[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll
+				for (int ks = 0; ks < KS; ks++) {
+					const uint32_t *qa = (const uint32_t *)&sq[(j + g) * KR + 16 * ks + 2 * t], *qb = (const uint32_t *)&sq[(j + 8 + g) * KR + 16 * ks + 2 * t];
+					const uint32_t *da = (const uint32_t *)&sd[(j + g) * KR + 16 * ks + 2 * t], *db = (const uint32_t *)&sd[(j + 8 + g) * KR + 16 * ks + 2 * t];
+					vis_mma(sa, ka[ks], qa[0], qa[4]); vis_mma(sb, ka[ks], qb[0], qb[4]);
+					vis_mma(pa, va[ks], da[0], da[4]); vis_mma(pb, va[ks], db[0], db[4]);
+				}
+				/* key k0: [0..3], key k1: [4..7]; the queries qt + j + 2 t (+ 1), + 8 (+ 9) */
+				const float x[8] = { sa[0], sa[1], sb[0], sb[1], sa[2], sa[3], sb[2], sb[3] }, y[8] = { pa[0], pa[1], pb[0], pb[1], pa[2], pa[3], pb[2], pb[3] };
+				const int cq[4] = { j + 2 * t, j + 2 * t + 1, j + 2 * t + 8, j + 2 * t + 9 };
+				float p[8], ds[8];
+#pragma unroll
+				for (int i = 0; i < 4; i++) {
+					const float L = slse[cq[i]], Dd = sdr[cq[i]];
+					const int qr = qt + cq[i];
+					p[i] = a.causal && k0 > qr + off ? 0.0f : exp2f(x[i] * a.scale_log2 - L);
+					p[4 + i] = a.causal && k1 > qr + off ? 0.0f : exp2f(x[4 + i] * a.scale_log2 - L);
+					ds[i] = p[i] != 0.0f ? p[i] * (y[i] - Dd) : 0.0f;
+					ds[4 + i] = p[4 + i] != 0.0f ? p[4 + i] * (y[4 + i] - Dd) : 0.0f;
+				}
+				const uint32_t fp[4] = { vis_h2(p[0], p[1]), vis_h2(p[4], p[5]), vis_h2(p[2], p[3]), vis_h2(p[6], p[7]) };
+				const uint32_t fs[4] = { vis_h2(ds[0], ds[1]), vis_h2(ds[4], ds[5]), vis_h2(ds[2], ds[3]), vis_h2(ds[6], ds[7]) };
+#pragma unroll
+				for (int n = 0; n < NV; n++) {
+					const uint32_t *db = (const uint32_t *)&sdt[(8 * n + g) * QR + j + 2 * t], *qb = (const uint32_t *)&sqt[(8 * n + g) * QR + j + 2 * t];
+					vis_mma(dv[n], fp, db[0], db[4]);
+					vis_mma(dk[n], fs, qb[0], qb[4]);
+				}
+			}
+		}
+	}
+	const float fk = a.scale / c, fv = 1.0f / c;
+	float *dko = a.dk + ko, *dvo = a.dv + ko;
+#pragma unroll
+	for (int n = 0; n < NV; n++) {
+		if (k0 < a.S) { *(float2 *)(dko + (int64_t)k0 * D + 8 * n + 2 * t) = make_float2(dk[n][0] * fk, dk[n][1] * fk); *(float2 *)(dvo + (int64_t)k0 * D + 8 * n + 2 * t) = make_float2(dv[n][0] * fv, dv[n][1] * fv); }
+		if (k1 < a.S) { *(float2 *)(dko + (int64_t)k1 * D + 8 * n + 2 * t) = make_float2(dk[n][2] * fk, dk[n][3] * fk); *(float2 *)(dvo + (int64_t)k1 * D + 8 * n + 2 * t) = make_float2(dv[n][2] * fv, dv[n][3] * fv); }
+	}
+}
+
+template <int NV> void attention_grad_launch(const AgArgs &a, int64_t B, cudaStream_t st)
+{
+	const unsigned rows = (unsigned)(B * a.H * ((a.T + 63) / 64)), cols = (unsigned)(B * a.Hk * ((a.S + 63) / 64));
+	vag_rows<NV, false><<<rows, 128, 0, st>>>(a);
+	vag_cols<NV><<<cols, 128, 0, st>>>(a);
+	vag_rows<NV, true><<<rows, 128, 0, st>>>(a);
+}
+
+/* q [B, H, T, D], k and v [B, Hk, S, D], dy [B, H, T, D] (Float32, contiguous); out: dq, dk, dv in their shapes, then lse and Dr [B, H, T], c [B, Hk] */
+int attention_grad(ggml_backend_cuda_context *ctx, const VisOp &o, const float *q, const float *k, const float *v, const float *dy, float *out)
+{
+	const int64_t D = o.D, nq = o.B * o.Hq * o.T * D, nk = o.B * o.Hk * o.Sk * D, nr = o.B * o.Hq * o.T;
+	if (o.Hq * o.T * D > INT32_MAX || o.Hk * o.Sk * D > INT32_MAX || o.Hq % o.Hk) return 1;
+	AgArgs a = { q, k, v, dy, out, out + nq, out + nq + nk, out + nq + 2 * nk, out + nq + 2 * nk + nr, out + nq + 2 * nk + 2 * nr,
+		(int)o.Hq, (int)o.Hk, (int)o.T, (int)o.Sk, o.causal ? 1 : 0, o.attn_scale * 1.4426950408889634f, o.attn_scale };
+	cudaStream_t st = ctx->stream();
+	vag_scale<<<(unsigned)(o.B * o.Hk), 1024, 0, st>>>(dy, a.cs, (o.Hq / o.Hk) * o.T * D);
+	switch (o.D) {
+	case 32: attention_grad_launch<4>(a, o.B, st); break;
+	case 40: attention_grad_launch<5>(a, o.B, st); break;
+	case 48: attention_grad_launch<6>(a, o.B, st); break;
+	case 64: attention_grad_launch<8>(a, o.B, st); break;
+	case 80: attention_grad_launch<10>(a, o.B, st); break;
+	case 96: attention_grad_launch<12>(a, o.B, st); break;
+	case 128: attention_grad_launch<16>(a, o.B, st); break;
+	default: return 1;
+	}
+	return 0;
+}
+
 }
 
 /* whether the implicit kernel takes a convolution of this geometry (its staged patch and weights fit the block's shared memory) */
@@ -643,6 +924,8 @@ extern "C" bool skein_vision_conv_implicit(int64_t KH, int64_t KW, int64_t sh, i
 }
 
 extern "C" bool skein_vision_attention_has(int64_t D) { return D == 32 || D == 40 || D == 48 || D == 64 || D == 80 || D == 96 || D == 128 || D == 160; }
+
+extern "C" bool skein_vision_attention_grad_has(int64_t D) { return D == 32 || D == 40 || D == 48 || D == 64 || D == 80 || D == 96 || D == 128; }
 
 extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_tensor *t)
 {
@@ -672,6 +955,9 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 	}
 	case VIS_ATTENTION:
 		rc = attention(ctx, *op, (const float *)t->src[0]->data, (const float *)t->src[1]->data, (const float *)t->src[2]->data, (float *)t->data);
+		break;
+	case VIS_ATTENTION_GRAD:
+		rc = attention_grad(ctx, *op, (const float *)t->src[0]->data, (const float *)t->src[1]->data, (const float *)t->src[2]->data, (const float *)t->src[3]->data, (float *)t->data);
 		break;
 	case VIS_GEGLU:
 		rc = geglu(ctx, *op, (const float *)t->src[0]->data, t->src[1]->data, op->bias ? (const float *)t->src[2]->data : nullptr, (float *)t->data);
