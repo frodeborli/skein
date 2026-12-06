@@ -906,15 +906,14 @@ Round 99 (2026-11-30), deterministic plans, a free-memory note, and a load-indep
 - **Precision**: Float32 master weights with BFloat16 or Float16 compute. Float16 uses dynamic loss scaling. The dtype is chosen by measuring the device (`train\training_precision()`).
 - **Activation checkpointing**: per layer, or turned on automatically when a step would not fit otherwise. In round 67's gate, SmolLM2-135M at 1024 tokens used 4817 MB with it and 5835 MB without; at 4096 tokens, 7528 MB and 10905 MB. The losses were the same either way.
 - **LoRA, checkpoints and resume**: `examples/finetune_lora.php` fine-tunes Llama 3.2 1B on pjrt, stops, resumes and exports GGUF. `DocsTest` runs it.
-- **Speed** (widen rounds 5 and 6, [docs/benchmarks/training-3090.md](docs/benchmarks/training-3090.md)): against PyTorch on a 3090,
-  SmolLM2-135M at 4096 tokens a step runs 8,034 tokens/s in BF16 (torch eager 24,227, torch.compile 32,634) and 9,199 in Float32
-  (torch 12,851). LoRA on Llama 3.2 1B runs 2,128 tokens/s with checkpointing and 2,485 without (torch 7,131 and 9,299), ResNet-50
-  64 images/s (torch 395 at Float32), ViT-B/16 111 images/s (torch 139). Round 5 took the BF16 step from 1.95 to 0.72 s (optimizer
-  state on the device, stacked weights' gradients as one concat, attention_grad and the embedding gradient claimed by the plugin). Round 6
-  fixed Float16 losses with and without checkpointing, the LoRA estimate (9.67 to 2.47 GB of weights), Trainer::placement() on one
-  device, and sped up the step: a batched product's weight gradient as one product, transposed copies through ggml-cuda's tiled kernel,
-  BF16 element-wise chains in Float32, large activation products in BF16 at 'medium' (Float32 training sets 'high'), sums over the
-  innermost axes first. What remains is ranked there.
+- **Speed** (widen rounds 5 to 7, [docs/benchmarks/training-3090.md](docs/benchmarks/training-3090.md)): against PyTorch on a 3090,
+  SmolLM2-135M at 4096 tokens a step runs 13,782 tokens/s in BF16 (torch eager 24,227, torch.compile 32,634) and 17,552 in Float32
+  (torch 12,851). LoRA on Llama 3.2 1B runs 6,618 tokens/s without checkpointing and 2,432 with (torch 9,299 and 7,131), ResNet-50
+  64 images/s (torch 395 at Float32), ViT-B/16 117 images/s (torch 139). Round 5 took the BF16 step from 1.95 to 0.72 s, round 6 to
+  0.51 s (Float16 losses with and without checkpointing, the LoRA estimate, transposed copies, BF16 element-wise chains in Float32).
+  Round 7 took it to 0.30 s: attention_grad as one fused kernel on ggml-cuda (FlashAttention-2's backward; option
+  `attention_grad_kernel=off` for the decomposition), cross_entropy as the plugin's kernels from the targets (`cross_entropy_kernel=off`),
+  rope of a batch claimed. What remains is ranked there.
 
 ## Memory and placement
 

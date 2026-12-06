@@ -8,6 +8,10 @@ Widen round 6, 2026-12-06, fixed round 5's open correctness items (Float16 with 
 on one device) and made general speed fixes: SmolLM2 BF16 0.72 to 0.51 s a step, ResNet-50 51 to 64 images/s, ViT-B/16 66 to 111. Its
 numbers are on main 12ec955 (ggml 1.0); logs in `runs/widen/r6/m/`, the table in `runs/widen/r6/matrix-f.out`.
 
+Widen round 7, 2026-12-06: the attention's backward as one fused kernel, cross_entropy as the plugin's kernels from the targets as they
+are, rope of a batch claimed by the plugin: SmolLM2 BF16 0.51 to 0.30 s a step, Float32 0.45 to 0.23, the LoRA step 0.82 to 0.31 s. Logs
+in `runs/widen/r7/m/`, the table in `runs/widen/r7/matrix-f.out` (main 21af4bd plus the round).
+
 ## Setup
 
 - **Card and host**: RTX 3090 (24 GB, driver 580.196.07) on a Xeon E5-2697 v3. Every run took the GPU lock, NUMA node 0 and MemoryMax 40G.
@@ -41,33 +45,40 @@ Workloads:
 
 SmolLM2-135M, B = 4, T = 1024 (s/step, tokens/s; card memory over idle):
 
-| Compute | Checkpointing | Skein before | Skein round 5 | Skein round 6 | torch eager | torch.compile |
-|---|---|---|---|---|---|---|
-| BF16 | off | 1.952 s, 2,098 tok/s, 9.6 GB | 0.722 s, 5,677 tok/s, 9.7 GB | **0.510 s, 8,034**, 9.8 GB | 0.169 s, 24,227, 8.3 GB | 0.126 s, 32,634, 7.1 GB |
-| BF16 | on | aborts (illegal memory access) | 0.803 s, 5,099, 7.8 GB | **0.565 s, 7,247**, 7.7 GB | 0.302 s, 13,578, 5.0 GB | 0.148 s, 27,660, 4.9 GB |
-| FP16 | off | | 0.685 s, 5,979, 8.9 GB | **0.551 s, 7,437**, 9.0 GB | 0.169 s, 24,212, 8.3 GB | 0.127 s, 32,309, 7.1 GB |
-| FP16 | on | | 0.745 s, 5,501, 8.1 GB | **0.601 s, 6,811**, 6.8 GB | 0.298 s, 13,731, 5.0 GB | 0.151 s, 27,106, 4.9 GB |
-| Float32 | off | aborts (illegal memory access) | 0.565 s, 7,244, 10.4 GB | **0.445 s, 9,199**, 10.3 GB | 0.319 s, 12,851, 14.9 GB | 0.299 s, 13,686, 9.4 GB |
-| Float32 | on | | 0.607 s, 6,743, 7.6 GB | **0.492 s, 8,328**, 7.5 GB | 0.425 s, 9,648, 5.5 GB | 0.368 s, 11,133, 5.0 GB |
+| Compute | Checkpointing | Skein before | Skein round 5 | Skein round 6 | Skein round 7 | torch eager | torch.compile |
+|---|---|---|---|---|---|---|---|
+| BF16 | off | 1.952 s, 2,098 tok/s, 9.6 GB | 0.722 s, 5,677 tok/s, 9.7 GB | 0.510 s, 8,034, 9.8 GB | **0.297 s, 13,782**, 8.4 GB | 0.169 s, 24,227, 8.3 GB | 0.126 s, 32,634, 7.1 GB |
+| BF16 | on | aborts (illegal memory access) | 0.803 s, 5,099, 7.8 GB | 0.565 s, 7,247, 7.7 GB | **0.353 s, 11,609**, 7.0 GB | 0.302 s, 13,578, 5.0 GB | 0.148 s, 27,660, 4.9 GB |
+| FP16 | off | | 0.685 s, 5,979, 8.9 GB | 0.551 s, 7,437, 9.0 GB | **0.337 s, 12,162**, 7.5 GB | 0.169 s, 24,212, 8.3 GB | 0.127 s, 32,309, 7.1 GB |
+| FP16 | on | | 0.745 s, 5,501, 8.1 GB | 0.601 s, 6,811, 6.8 GB | **0.386 s, 10,616**, 6.3 GB | 0.298 s, 13,731, 5.0 GB | 0.151 s, 27,106, 4.9 GB |
+| Float32 | off | aborts (illegal memory access) | 0.565 s, 7,244, 10.4 GB | 0.445 s, 9,199, 10.3 GB | **0.233 s, 17,552**, 9.3 GB | 0.319 s, 12,851, 14.9 GB | 0.299 s, 13,686, 9.4 GB |
+| Float32 | on | | 0.607 s, 6,743, 7.6 GB | 0.492 s, 8,328, 7.5 GB | **0.276 s, 14,823**, 4.7 GB | 0.425 s, 9,648, 5.5 GB | 0.368 s, 11,133, 5.0 GB |
 
 Llama 3.2 1B LoRA, B = 4, T = 512:
 
-| Checkpointing | Skein before | Skein round 5 | Skein round 6 | torch eager | torch.compile |
-|---|---|---|---|---|---|
-| off | | does not fit (estimate: weights 9.67 GB, activations 18.45 GB) | **0.824 s, 2,485 tok/s**, 12.1 GB | 0.220 s, 9,299 tok/s, 9.3 GB | 0.197 s, 10,418, 8.1 GB |
-| on | 1.031 s, 1,987 tok/s, 8.7 GB | 1.015 s, 2,018, 8.3 GB | **0.963 s, 2,128**, 8.2 GB | 0.287 s, 7,131, 6.5 GB | 0.250 s, 8,200, 6.5 GB |
+| Checkpointing | Skein before | Skein round 5 | Skein round 6 | Skein round 7 | torch eager | torch.compile |
+|---|---|---|---|---|---|---|
+| off | | does not fit (estimate: weights 9.67 GB, activations 18.45 GB) | 0.824 s, 2,485 tok/s, 12.1 GB | **0.309 s, 6,618 tok/s**, 10.1 GB | 0.220 s, 9,299 tok/s, 9.3 GB | 0.197 s, 10,418, 8.1 GB |
+| on | 1.031 s, 1,987 tok/s, 8.7 GB | 1.015 s, 2,018, 8.3 GB | 0.963 s, 2,128, 8.2 GB | **0.842 s, 2,432**, 6.5 GB | 0.287 s, 7,131, 6.5 GB | 0.250 s, 8,200, 6.5 GB |
 
 ResNet-50 and ViT-B/16, batch 32 (images/s; Skein computes an `Expression`'s layers in their Parameters' dtype: Float32, TF32 products):
 
-| Model | Skein before | Skein round 5 | Skein round 6 | torch fp32 eager / compile | torch tf32 eager / compile | torch bf16 eager / compile |
-|---|---|---|---|---|---|---|
-| ResNet-50 | 41.5, 9.6 GB | 51.3, 9.6 GB | **64.4**, 9.6 GB | 395 / 369, 5.5 GB | 489 / 562, 4.5 GB | 768 / 992, 2.4 GB |
-| ViT-B/16 | 38.5, 6.7 GB | 65.5, 6.3 GB | **111.4**, 5.9 GB | 139 / 150, 5.5 GB | 182 / 203, 5.5 GB | 363 / 428, 4.0 GB |
+| Model | Skein before | Skein round 5 | Skein round 6 | Skein round 7 | torch fp32 eager / compile | torch tf32 eager / compile | torch bf16 eager / compile |
+|---|---|---|---|---|---|---|---|
+| ResNet-50 | 41.5, 9.6 GB | 51.3, 9.6 GB | 64.4, 9.6 GB | **64.1**, 9.6 GB | 395 / 369, 5.5 GB | 489 / 562, 4.5 GB | 768 / 992, 2.4 GB |
+| ViT-B/16 | 38.5, 6.7 GB | 65.5, 6.3 GB | 111.4, 5.9 GB | **116.6**, 5.9 GB | 139 / 150, 5.5 GB | 182 / 203, 5.5 GB | 363 / 428, 4.0 GB |
 
 The first step of a model: Skein 1.2 to 10 s (the plan's compile and the upload); torch eager 0.7 to 29 s (cuDNN's autotune on the
 vision models); torch.compile 9 to 107 s.
 
-Where Skein stands after round 6:
+Where Skein stands after round 7:
+- **Language model**: BF16 is 1.8 times slower than torch eager and 2.4 times slower than torch.compile. Float32 (0.233 s) is faster than
+  torch eager at Float32 (0.319 s) and torch.compile (0.299 s).
+- **LoRA**: 1.4 times slower than torch without checkpointing (10.1 GB of card memory against 9.3 GB), 2.9 times with.
+- **SmolLM2 BF16 at 4096 tokens in one sequence** (B = 1, T = 4096, not in the table): 0.733 s with the attention's decomposition, 0.395 s
+  fused, 0.369 s with the cross entropy kernels as well.
+
+Where Skein stood after round 6:
 - **Language model**: BF16 is 3.0 times slower than torch eager and 4.1 times slower than torch.compile. Float32 is still Skein's fastest
   setting here, 1.4 times slower than torch eager at Float32.
 - **LoRA**: 3.4 times slower than torch with checkpointing, 3.7 times without (and 12.1 GB of card memory against torch's 9.3 GB).
@@ -78,12 +89,12 @@ Where Skein stands after round 6:
 
 The losses after 13 steps (the first, 2 warm-up, 10 timed) of the same data:
 
-| | Skein round 5 | Skein round 6 | torch eager |
-|---|---|---|---|
-| SmolLM2 Float32 | 11.8066 (checkpointing off and on) | 11.8067 (off and on) | 11.8060 |
-| SmolLM2 BF16 | 12.4119 (off and on) | 12.4109 off, 12.4084 on | 12.3671 |
-| SmolLM2 FP16 | 11.9836 off, 12.2840 on | 12.2835 off, 12.2836 on | 11.8480 |
-| LoRA BF16 | 12.3201 (on) | 12.3203 (off and on) | 12.3622 |
+| | Skein round 5 | Skein round 6 | Skein round 7 | torch eager |
+|---|---|---|---|---|
+| SmolLM2 Float32 | 11.8066 (checkpointing off and on) | 11.8067 (off and on) | 11.8068 (off and on) | 11.8060 |
+| SmolLM2 BF16 | 12.4119 (off and on) | 12.4109 off, 12.4084 on | 12.4111 off, 12.4106 on | 12.3671 |
+| SmolLM2 FP16 | 11.9836 off, 12.2840 on | 12.2835 off, 12.2836 on | 12.2837 off, 12.2836 on | 11.8480 |
+| LoRA BF16 | 12.3201 (on) | 12.3203 (off and on) | 12.3204 off, 12.3205 on | 12.3622 |
 
 The first-step losses agree to 2e-3 everywhere (SmolLM2 BF16 12.7619 against 12.7601).
 
@@ -195,7 +206,56 @@ that fails without it.
    axes' order first. The plugin now sums the innermost axes as rows where the value lies, then the rest on the smaller result.
    ResNet-50: 57.0 to 64.9 (in round 6's own runs before and after this change; 51.3 in round 5's table) images/s. Test: tests/ggml/sum_inner_first.phpt.
 
-## Where the time goes now, and what is not fixed
+## Fixed in round 7
+
+Each has a test that fails without it.
+
+1. **The attention's backward as one fused kernel** (plugins/ggml/vision.cu, ggml-cuda). FlashAttention-2's backward, written from the
+   paper: the tensor cores (m16n8k16, Float16 operands, Float32 sums), the probabilities never in memory. The forward's output is not an
+   operand of attention_grad, so rowsum(dO∘O) is computed as sum P dP in the pass that finds each row's log-sum-exp. dy is scaled by a power
+   of two per key head before it is rounded to Float16: a loss's dy (a mean over many tokens) would otherwise fall into Float16's subnormals.
+   dk and dv are summed over a key head's query heads in registers. dq has its own pass instead of atomic sums, so every run gives the same
+   bits. Causal or no mask, head dimensions 32 to 128; a mask operand or a softcap runs as the decomposition, which stays the reference
+   (option `attention_grad_kernel=off`). SmolLM2 BF16 0.445 to 0.326 s a step at B 4, T 1024, and 0.733 to 0.395 s at B 1, T 4096; LoRA
+   0.385 to 0.327 s. Test: tests/ggml/attention_grad_fused.phpt (against the reference and the decomposition, a dy of 1e-7, the same bits).
+2. **rope and rope_grad of a batch** whose sequences share their positions ([T]): the plugin declined them for B > 1, so every batched
+   training step ran each as a 14-operation decomposition. Test: tests/ggml/rope_batched.phpt.
+3. **cross_entropy as the plugin's kernels** on ggml-cuda: a block a row reads the logits (Float32 or BFloat16) and the targets as they
+   are. ggml's kernels take one-hot labels, which the graph built in five passes over the logits' size. 16-bit logits are claimed now (they
+   ran as the decomposition). SmolLM2 BF16 0.326 to 0.300 s; LoRA 0.329 to 0.294 s and 11.1 to 10.1 GB. Option `cross_entropy_kernel=off`.
+   Test: tests/ggml/cross_entropy_kernel.phpt.
+4. **The project arrangement's estimate had no policy.** `placement_estimate()` planned a copy of the program whose policy fields were
+   whatever the last plan made of it wrote, or nothing (fused kernels off). attention and attention_grad were then counted as their
+   decompositions over [B, H, T, T] (a 4096-token attention gradient: 4.63 GB). This was the "decomposes" lines in the LoRA plan's
+   SKEIN_PLACE_DEBUG output; the stage's own placement was right. `SKEIN_PLACE_DEBUG` now says why each step is decomposed. Test:
+   tests/ggml/project_estimate_policy.phpt.
+5. **A Trainer on one named device dropped its backend options** (`Trainer::target()`). Test: TrainerTest "Trainer on one device keeps its
+   backend options".
+
+## Where the time goes after round 7
+
+nsys, `runs/widen/r7/prof/f-*` (per step: the trace's 7 steps divided by 7).
+
+SmolLM2 BF16, B 4, T 1024, 0.297 s a step, 294 ms of kernels:
+1. **Element-wise passes in Float32**: multiplies 36 ms (1,024 launches), adds 12 ms; the backward pieces of the norms and SwiGLU.
+2. **Copies and casts**: 34 ms of Float32 and 31 ms of BFloat16 contiguous copies, 15 ms of single-value casts, 16 ms of `concat` (the
+   stacked weights' gradients), 14 ms of transposes. Fusing the element-wise chains is the general lever, as after round 6.
+3. **Products**: about 52 ms in BF16.
+4. **The attention's backward**: 13.4 ms (dk, dv) and 5.7 ms (the statistics, dq); with the decomposition the step took 0.119 s more.
+5. **The vocabulary-sized work left**: the cross entropy kernels 4.1 ms (forward 1.0, gradient 3.1: two reads and a write of the
+   4096 × 49152 Float32 logits, at the card's bandwidth), the LM head's three products, and the logits' casts to and from Float32. The
+   one-hot labels are gone.
+
+LoRA on Llama 3.2 1B (0.309 s): the products are 161 ms of 295 (the frozen weights' forward and the activations' gradients in BF16;
+the 128256-wide head 17.6 ms once a step), copies and casts about 55 ms, the cross entropy 5.5 ms. With checkpointing it is 0.842 s: the
+recomputation costs more than the step without; not looked into this round.
+
+Open:
+- **BF16 autocast for Expressions** (the vision models compute in their Parameters' dtype).
+- **ResNet-50**: the strided convolutions' gradient copies; batch norm's broadcast passes.
+- **The activation estimate**: 13.6 GB on the LoRA step against about 7 GB held.
+
+## Where the time went after round 6, and what was not fixed
 
 After round 6 (nsys, `runs/widen/r6/prof/f-*`, on the final build; per step, largest first).
 
