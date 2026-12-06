@@ -1066,6 +1066,10 @@ struct Plan {
 	bool f16_sums = false;                  /* option f16_sums=on: the Float16 products of many rows summed in Float16 (vision.cu), not Float32 */  /* options conv2d_kernel=off, group_norm_kernel=off, upsample_kernel=off, attention_kernel=off: ggml's operations instead of the plugin's own (vision.cu) */
 	bool conv_slots = true;                 /* option conv_slots=off: a slot pool's convolution states gathered, windowed and written back (no skein_conv_slots) */
 	bool gdn_slots = true;                  /* option gdn_slots=off: a slot pool's gated delta states gathered and written back (no gdn_slots.cu) */
+	int64_t q2s_from = 3, q2s_to = 16;      /* (ternary round 2) option q2s_rows=<from>:<to> | none: on ggml-cuda, the activation rows for which a Q2_0
+	                                         * product under numerics 'llama.cpp' or 'mixed' is the plugin's own (ternary.cu: int8 tensor cores, a fixed
+	                                         * order) instead of ggml's MMVQ/MMQ. The default from the 27B's shapes on a 3090 and an RTX PRO 6000
+	                                         * (runs/ternary/round2.md) */
 	int64_t mma_from = 3, mma_to = 32;      /* option q4k_mma_rows=<from>:<to>: under numerics 'mixed', the activation rows for which a Q4_K product is
 	                                         * the plugin's own (else ggml's MMVQ/MMQ of the Q8_1 activation). CausalLM::autoTune() measures it per device;
 	                                         * the default from the 3090's (docs/design/marlin-q4k.md, round 34): at 1 and 2 rows ggml's MMVQ is as fast
@@ -1216,6 +1220,10 @@ bool skein_q4k_mma_available(ggml_backend_t be);
 int skein_q4k_mma_mul(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t B, bool det);
 int skein_gemm_f16(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t M);
 size_t skein_awq_bytes(int64_t K, int64_t N);
+size_t skein_q2s_bytes(int64_t K, int64_t N);   /* (ternary.cu) */
+int64_t skein_q2s_groups(int64_t N);
+void skein_q2s_repack(const uint8_t *blocks, uint8_t *dst, int64_t K, int64_t N, int64_t g0, int64_t g1);
+int skein_q2s_mul(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t B);
 int64_t skein_awq_rows(int64_t K, int64_t N);
 void skein_awq_repack(const uint8_t *qb, const uint16_t *sb, const uint8_t *zb, uint8_t *dst, int64_t K, int64_t N, int64_t r0, int64_t r1);
 int skein_awq_mul(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t B, bool det, int mv_rows, int64_t mmq_from,
@@ -1285,6 +1293,8 @@ char gemm_f16_own;   /* (round 87) a Float16 weight times many rows as one tenso
  * userdata &awq_own[det][mv_rows][q8]: the tensor-core kernel's K slices added in order, the rows up to which the mat-vec runs, whether the
  * activation may be rounded to Q8_1 (numerics 'mixed': from the plan's awq_mmq_from rows ggml's MMQ of an exact Q5_0 copy, awq.cu) */
 char awq_own[2][5][2];
+/* (ternary round 2) the own operation of a Q2_0 product (ternary.cu): srcs x [K, rows] (Float32), the weight's device copy (I8, its layout) */
+char q2s_own;
 
 /* Philox4x32-10 (core's decomposition of philox, ops.cpp): the 4 words of counter block j from the offset are elements 4j .. 4j+3 */
 void philox_words(uint64_t seed, uint64_t offset, uint32_t *out, int64_t n)
@@ -3647,6 +3657,29 @@ bool Tr::step(uint32_t i)
 				 * offset is folded with the float sum of the original activation, which ggml-cuda's Q8_1 holds and the quantised values' sum is not: ggml quantising
 				 * the source itself is llama.cpp's product as it is (Gemma 2's Q4_0 files: the greedy tokens left llama.cpp's with the dequantised activation) */
 				if (q8_dot && !float_qmm && (cpu || (rows <= 8 && !mmq_pad) || wq == GGML_TYPE_Q8_0 || wq == GGML_TYPE_Q6_K || wq == GGML_TYPE_Q4_0 || wq == GGML_TYPE_Q5_0)) direct = true;
+#if defined(SKEIN_GGML_CUDA_KERNELS) && defined(SKEIN_GGML_HAS_Q2_0)
+				/* (ternary round 2) a Q2_0 weight under the Q8_1 products ('llama.cpp', 'mixed'), q2s_rows activation rows, ggml-cuda: the plugin's own
+				 * product (ternary.cu): the same Q8_1 quantisation of the activation's source and integer sums, by the int8 tensor cores, the blocks
+				 * added in a fixed order (a row's bits whatever the rows). The weight repacked once, when it is uploaded (2.25 bits a weight, as Q2_0) */
+				if (cuda && q8_dot && !float_qmm && wq == GGML_TYPE_Q2_0 && rows >= pl->q2s_from && rows <= pl->q2s_to && q4k_mma_dev() && wt->ne[2] == 1 && wt->ne[3] == 1
+					&& wt->ne[0] % 64 == 0) {
+					const uint8_t *qb = param_bytes(p, src.operands[0]);
+					if (qb || check) {
+						const int64_t K = wt->ne[0], N = wt->ne[1];
+						HostFill wf;
+						if (!check) wf = [K, N, qb](uint8_t *d) { par_for(skein_q2s_groups(N), 1, [&](int64_t lo, int64_t hi) { skein_q2s_repack(qb, d, K, N, lo, hi); }, K * 32); };
+						int64_t wne[4] = { (int64_t)skein_q2s_bytes(K, N), 1, 1, 1 };
+						char key[64]; snprintf(key, sizeof key, "q2s:%p", (const void *)qb);
+						ggml_tensor *wd = host_weight(GGML_TYPE_I8, wne, std::move(wf), key);
+						ggml_tensor *xa = cont(f32(aq ? v[p->steps[a.operands[0]].operands[0]].t : O(0).t));
+						xa = ggml_reshape_2d(g, xa, K, ggml_nelements(xa) / K);
+						ggml_tensor *args[2] = { xa, wd };
+						pl->own_ops = true;
+						r = as_dt(shaped(ggml_custom_4d(g, GGML_TYPE_F32, N, xa->ne[1], 1, 1, args, 2, own_op_cpu, 1, &q2s_own), ne), dt);
+						break;
+					}
+				}
+#endif
 #ifdef SKEIN_GGML_CUDA_KERNELS
 				/* numerics 'exact' at matmul precision 'medium' (prefer 'speed'), ggml-cuda: a Q4_K weight stays Q4_K (as ggml holds it, 4.5 bits a weight) and the
 				 * product is the plugin's own (marlin.cu, marlin_q4k.cuh: the activation scaled per row and superblock by a power of two and rounded to fp16,
@@ -6063,6 +6096,14 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 			return GGML_STATUS_FAILED;
 #endif
 		}
+		if (custom_params(t).userdata == &q2s_own) {
+#ifdef SKEIN_GGML_CUDA_KERNELS
+			if (skein_q2s_mul(pl->be, w->data, (const float *)x->data, (float *)t->data, x->ne[0], t->ne[0], t->ne[1]) != 0) return GGML_STATUS_FAILED;
+			continue;
+#else
+			return GGML_STATUS_FAILED;
+#endif
+		}
 		{
 			const char *ud = (const char *)custom_params(t).userdata;
 			if (ud >= &awq_own[0][0][0] && ud < &awq_own[0][0][0] + sizeof awq_own) {
@@ -7297,6 +7338,14 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		if (!end || *end || r < 0 || r > 4) return fail(SK_E_VALUE, "ggml: awq_mv_rows is 0 to 4, not '%s'", v.c_str());
 		pl->awq_mv_rows = (int)r;
 	}
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "q2s_rows=", 9)) {
+		std::string v = options[i] + 9;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		long long a = 0, b = 0;
+		if (sscanf(v.c_str(), "%lld:%lld", &a, &b) == 2 && a >= 1 && b <= 32) { pl->q2s_from = a; pl->q2s_to = b; }
+		else if (v == "none" || v == "off") { pl->q2s_from = 1; pl->q2s_to = 0; }
+		else return fail(SK_E_VALUE, "ggml: q2s_rows is <from>:<to> (1 to 32) or none, not '%s'", v.c_str());
+	}
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "q4k_mma_rows=", 13)) {
 		std::string v = options[i] + 13;
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
@@ -7539,7 +7588,7 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	char b[256];
 	bool first = true;
 	for (auto &m : pl->mmq_from) { snprintf(b, sizeof b, "%s\"%s\":%lld", first ? "" : ",", ggml_type_name((ggml_type)m.first), (long long)m.second); k += b; first = false; }
-	snprintf(b, sizeof b, "},\"q4k_mma_rows\":\"%lld:%lld\",\"awq_mmq_from\":%lld,\"quant_head\":%s,\"quant_head_sigmas\":%g,\"f16_sums\":%s,\"q4k_mma_sums\":\"%s\",", (long long)pl->mma_from, (long long)pl->mma_to,
+	snprintf(b, sizeof b, "},\"q2s_rows\":\"%lld:%lld\",\"q4k_mma_rows\":\"%lld:%lld\",\"awq_mmq_from\":%lld,\"quant_head\":%s,\"quant_head_sigmas\":%g,\"f16_sums\":%s,\"q4k_mma_sums\":\"%s\",", (long long)pl->q2s_from, (long long)pl->q2s_to, (long long)pl->mma_from, (long long)pl->mma_to,
 		(long long)pl->awq_mmq_from, pl->quant_head ? "true" : "false", (double)pl->quant_head_sigmas, pl->f16_sums ? "true" : "false", pl->q4k_ordered ? "ordered" : "atomic");
 	k += b;
 	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"vision\":\"%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",

@@ -253,6 +253,20 @@ Round 91 (2026-11-22), Skein's own quantised product for 1 to 16 rows (docs/desi
   rows ggml's MMQ of an exact Q5_0 copy written per product. q - z is exact and no dequantised weight is rounded; the Float16 or Float32
   activation goes in as it is, so the Q8_1 quantisation of those products' inputs is gone (part of the AWQ gain: 959 us a token at B = 1).
   Options: awq_kernel=off, awq_mv_rows (default 1), awq_mmq_from (default 128, 0 never).
+- The Q2_0 product (ternary round 2, `plugins/ggml/ternary.cu`; the bonsai-2 files). On ggml-cuda, products of 3 to 16 activation rows under
+  numerics 'llama.cpp' or 'mixed' are the plugin's own. The weight's codes and scales are repacked at upload into 32-row groups (2.25 bits
+  a weight, as Q2_0). The activation is quantised as Q8_1, and the integer sums run on the int8 tensor cores (mma m16n8k32). The blocks
+  are added in a fixed order, a rule of the shape only, so a row's bits are the same for any number of rows, and a host evaluation of the
+  order gives the same bits (`tests/ggml/q2s_products.phpt`). Its expression-level definition is the reference's product of the Q8_1
+  activation and the dequantised weight; the kernel is within 1e-5 of it. bonsai-2 27B on the 3090, decode tok/s:
+
+  | B | 1 | 4 | 8 | 16 | 32 |
+  |---|---|---|---|---|---|
+  | Skein, own Q2_0 product | 68.1 | 201.1 | 347.4 | 448.4 | 577.4 |
+  | Skein, ggml's MMVQ/MMQ (`q2s_rows=none`) | 67.3 | 161.5 | 220.5 | 405.5 | 579.1 |
+  | llama.cpp 29b52d3 (round 1) | 69.4 | | 202.2 | | 491.5 |
+
+  The greedy contract against llama.cpp is kept (846 equal positions; `runs/ternary/r2/q2s/`). Option: q2s_rows=<from>:<to> | none.
   Kernel times, 5120 -> 17408 (51.5 MB; the plain read 60 us): 1 row 63.9 us, 2 67.5, 4 68.0, 8 69.6, 16 83.9 (ggml: MMVQ of the Q4_1
   copy 65.7 us at 1 row, MMQ about 115 at 8; round 32). All the AWQ products of a decode step, us (GB/s on the format's bytes):
 
