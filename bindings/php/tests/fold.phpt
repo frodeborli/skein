@@ -40,6 +40,16 @@ echo 'unfolded: folded weights ', end($u['plans'])['folded'], ', more operations
 $host = fn(Tensor $t) => ($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get()))->buffer->toString();
 var_dump($host($a) === $host($b));
 
+// a cast of a reordered 16-bit weight (Qwen3.5's tiled heads) and a transposed one: folded on their bytes, the same bits as unfolded
+$bf = Tensor::fromArray($wv, DType::Float32)->convert(DType::BFloat16);
+$cg = fn(Tensor $t, Tensor $i) => new Graph(['y' => new MatMul(new Input('x', DType::Float16, [2, 16]), new Cast(new Take($t, $i, 0), DType::Float16)),
+    'z' => new MatMul(new Input('x2', DType::Float16, [2, 64]), new Cast(new Skein\Permute(new Take($t, $i, 0), [1, 0]), DType::Float16))]);
+$x16 = $x->convert(DType::Float16);
+$x2 = Tensor::fromArray([range(0, 63), range(-32, 31)], DType::Float16);
+[$c1, $d1] = $p->compute($cg($ro($bf), $ro($idx)), ['x' => $x16, 'x2' => $x2]);
+[$c2, $d2] = $p->compute($cg($bf, $idx), ['x' => $x16, 'x2' => $x2]);
+var_dump($host($c1) === $host($c2) && $host($d1) === $host($d2));
+
 // the placement counts the folded weight: 16 rows of 1024 Float32 (64 KB), not the table of 256 rows they are taken from (1 MB)
 $big = Tensor::fromArray(array_fill(0, 256, array_fill(0, 1024, 0.5)), DType::Float32);
 $g = fn(Tensor $t, Tensor $i) => new Graph(['y' => new MatMul(new Input('x', DType::Float32, [1, 16]), new Take($t, $i, 0))]);
@@ -52,6 +62,7 @@ parts computed for 3 runs: 2
 folded weights in the plan: 2, runs 3
 parts computed for another graph of the same weights: 0
 unfolded: folded weights 0, more operations than folded: true
+bool(true)
 bool(true)
 folded: placement weights 64 KB
 writable: placement weights 1024 KB

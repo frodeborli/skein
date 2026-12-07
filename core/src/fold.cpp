@@ -112,10 +112,122 @@ uint64_t tbytes(const DLManagedTensorVersioned *m)
 
 void folded_release(void *p) { delete (std::shared_ptr<Folded> *)p; }
 
-/* the part's value on the host (the reference backend); NULL after fail() */
+/* ---- the parts that only move data: reshapes, takes, permutations and casts of weights, on their bytes ----
+ * The reference backend computes every element in a wide type (8 bytes each): a take of a 63 MB weight of 4-bit values took it 5.4 s and 1 GB
+ * (Qwen3.8-27B's reorder, 48 layers: minutes). These parts are copies: done here on the bytes, the same bits (a take and a permutation copy
+ * values; a cast converts each value with dtype.cpp's convert(), as the reference backend writes its results). Anything else: the reference. */
+struct Host { DLManagedTensorVersioned m; int64_t shape[SK_MAX_NDIM]; std::vector<uint8_t> mem; };
+void host_deleter(DLManagedTensorVersioned *m) { delete (Host *)m->manager_ctx; }
+
+struct BV { std::shared_ptr<std::vector<uint8_t>> own; const uint8_t *data = nullptr; int dt = -1, nd = 0; int64_t sh[SK_MAX_NDIM]; int64_t n() const { int64_t k = 1; for (int a = 0; a < nd; a++) k *= sh[a]; return k; } };
+
+bool row_major(const DLTensor &t)
+{
+	if (!t.strides) return true;
+	int64_t acc = 1;
+	for (int a = t.ndim - 1; a >= 0; a--) { if (t.shape[a] > 1 && t.strides[a] != acc) return false; acc *= t.shape[a]; }
+	return true;
+}
+
+DLManagedTensorVersioned *evaluate_moves(const sk_program *p, const DLManagedTensorVersioned *const *params)
+{
+	std::vector<BV> v(p->nsteps);
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		const sk_step &s = p->steps[i];
+		BV &r = v[i];
+		r.dt = s.dtype; r.nd = s.ndim;
+		if (s.ndim < 0 || s.ndim > SK_MAX_NDIM || s.dtype < 0) return nullptr;
+		for (int a = 0; a < s.ndim; a++) { if (s.dims[a] < 0) return nullptr; r.sh[a] = s.dims[a]; }
+		if (s.kind == SK_STEP_PARAM) {
+			const DLManagedTensorVersioned *t = params[s.index];
+			Type ty;
+			if (!t || !device_is_host(t->dl_tensor.device) || !row_major(t->dl_tensor) || !type_of_tensor(t, &ty) || ty.dtype != s.dtype) return nullptr;
+			r.data = (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset;
+			continue;
+		}
+		if (s.kind != SK_STEP_OP) return nullptr;
+		const BV &x = v[s.noperands ? s.operands[0] : 0];
+		const DTypeDesc &d = desc(s.dtype);
+		switch (s.op) {
+		case SKOP_RESHAPE: case SKOP_CONTIGUOUS:
+			if (x.dt != s.dtype) return nullptr;
+			r.data = x.data; r.own = x.own;
+			break;
+		case SKOP_TAKE: {
+			const BV &ix = v[s.operands[1]];
+			if (x.dt != s.dtype || (ix.dt != SK_INT64 && ix.dt != SK_INT32)) return nullptr;
+			int ax = (int)(s.iv[0] < 0 ? s.iv[0] + x.nd : s.iv[0]);
+			if (ax < 0 || ax >= x.nd) return nullptr;
+			int64_t outer = 1, inner = 1, dim = x.sh[ax], nix = ix.n();
+			for (int a = 0; a < ax; a++) outer *= x.sh[a];
+			for (int a = ax + 1; a < x.nd; a++) inner *= x.sh[a];
+			if (d.block || (!d.size && (inner * d.bits) % 8)) return nullptr;   /* (rows of whole bytes) */
+			uint64_t row = bytes_of(s.dtype, inner);
+			r.own = std::make_shared<std::vector<uint8_t>>((size_t)(outer * nix * row));
+			for (int64_t o = 0; o < outer; o++)
+				for (int64_t t = 0; t < nix; t++) {
+					int64_t k = ix.dt == SK_INT64 ? ((const int64_t *)ix.data)[t] : ((const int32_t *)ix.data)[t];
+					if (k < 0) k += dim;
+					if (k < 0 || k >= dim) return nullptr;   /* (the reference says why) */
+					memcpy(r.own->data() + (o * nix + t) * row, x.data + (o * dim + k) * row, row);
+				}
+			r.data = r.own->data();
+			break;
+		}
+		case SKOP_PERMUTE_DIMS: {
+			if (x.dt != s.dtype || !d.size || (int)s.niv != x.nd) return nullptr;
+			int64_t xs[SK_MAX_NDIM], idx[SK_MAX_NDIM] = {0}, acc = 1, n = r.n();
+			for (int a = x.nd - 1; a >= 0; a--) { xs[a] = acc; acc *= x.sh[a]; }
+			r.own = std::make_shared<std::vector<uint8_t>>((size_t)(n * d.size));
+			for (int64_t e = 0; e < n; e++) {
+				int64_t off = 0;
+				for (int a = 0; a < r.nd; a++) off += idx[a] * xs[s.iv[a]];
+				memcpy(r.own->data() + e * d.size, x.data + off * d.size, d.size);
+				for (int a = r.nd - 1; a >= 0 && ++idx[a] == r.sh[a]; a--) idx[a] = 0;
+			}
+			r.data = r.own->data();
+			break;
+		}
+		case SKOP_CAST: {
+			if (d.block || desc(x.dt).block || is_complex(x.dt) || is_complex(s.dtype)) return nullptr;
+			r.own = std::make_shared<std::vector<uint8_t>>((size_t)bytes_of(s.dtype, r.n()) + 1);
+			convert(x.dt, x.data, 1, s.dtype, r.own->data(), 1, r.n());
+			r.data = r.own->data();
+			break;
+		}
+		default:
+			return nullptr;
+		}
+	}
+	const BV &o = v[p->outputs[0]];
+	Host *h = new Host;
+	size_t nb = (size_t)bytes_of(o.dt, o.n());
+	h->mem.assign(o.data, o.data + nb);
+	memset(&h->m, 0, sizeof h->m);
+	h->m.version = { DLPACK_MAJOR_VERSION, DLPACK_MINOR_VERSION };
+	h->m.manager_ctx = h;
+	h->m.deleter = host_deleter;
+	h->m.dl_tensor.data = h->mem.data();
+	h->m.dl_tensor.device = { kDLCPU, 0 };
+	h->m.dl_tensor.ndim = o.nd;
+	h->m.dl_tensor.dtype = { desc(o.dt).dlpack_code, desc(o.dt).bits, 1 };
+	for (int a = 0; a < o.nd; a++) h->shape[a] = o.sh[a];
+	h->m.dl_tensor.shape = h->shape;
+	return &h->m;
+}
+
+/* the part's value on the host (its moves on the bytes, else the reference backend); NULL after fail() */
 DLManagedTensorVersioned *evaluate(const sk_program *p, const DLManagedTensorVersioned *const *params, const sk_scalar *scalars)
 {
 	void *plan = nullptr;
+	if (p->noutputs == 1 && !getenv("SKEIN_FOLD_REFERENCE")) {
+		if (DLManagedTensorVersioned *m = evaluate_moves(p, params)) {
+			m->flags |= DLPACK_FLAG_BITMASK_READ_ONLY;
+			evaluations++;
+			evaluated_bytes += tbytes(m);
+			return m;
+		}
+	}
 	if (p->noutputs != 1) { fail(SK_E_INVALID_ARGUMENT, "A folded part has one result (this program has %u)", p->noutputs); return nullptr; }
 	if (reference_backend.compile(nullptr, p, nullptr, 0, &plan) != SK_OK) return nullptr;
 	DLManagedTensorVersioned *out[1] = { nullptr };
