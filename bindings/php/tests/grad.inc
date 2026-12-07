@@ -5,7 +5,7 @@
 use Buffers\{Buffer, DType, Tensor};
 use Skein\Input;
 
-use Skein\{Adamw, Arange, Attention, AttentionKv, Cast, CausalConv1d, Concat, Contiguous, CrossEntropy, Erf, Exp, GatedDeltaRule, SsmScan, Gelu, LayerNorm, Less, Log, MatMul, Max, Maximum, Mul, Neg, Pad, Pow, Reduction, Reshape, RmsNorm, Rope, Sigmoid, Silu, Sin, Slice, Softmax, Sum, Take, UpdateSlice, Where};
+use Skein\{Adamw, Arange, Attention, AttentionKv, BatchNorm, Cast, CausalConv1d, Concat, Contiguous, Conv2d, CrossEntropy, Erf, Exp, GatedDeltaRule, SsmScan, Gelu, LayerNorm, Less, Log, MatMul, Max, Maximum, Mul, Neg, Pad, Pow, Reduction, Reshape, RmsNorm, Rope, Sigmoid, Silu, Sin, Slice, Softmax, Sum, Take, UpdateSlice, Where};
 
 function gfd_rand(array $shape, float $scale = 1.0, float $off = 0.0): Tensor
 {
@@ -114,6 +114,9 @@ function gfd_backend_cases(): array
         /* (its inputs come from a sine, not from mt_rand: the draws of the cases before it, and the loss weights drawn after them, stay as they were) */
         'ssm_scan' => [['x' => $sn([1, 3, 4, 8], 1.0, 1), 'dt' => $sn([1, 3, 4], 0.5, 2), 'a' => $sn([4], 0.5, 3), 'b' => $sn([1, 3, 2, 6], 1.0, 4), 'c' => $sn([1, 3, 2, 6], 1.0, 5), 's' => $sn([1, 4, 8, 6], 0.3, 6)],
             fn($i) => array_values((new SsmScan($i['x'], $i['dt'], new Neg(new Exp($i['a'])), $i['b'], $i['c'], $i['s']))->results)],
+        /* (widen round 11: conv2d_grad; a stride and padding, inputs from a sine as ssm_scan's) */
+        'batch_norm' => [['x' => $sn([3, 4, 5, 2], 1.0, 10), 'w' => $sn([4], 0.5, 11), 'b' => $sn([4], 0.5, 12)], fn($i) => [new BatchNorm($i['x'], $i['w'], $i['b'])]],
+        'conv2d' => [['x' => $sn([2, 3, 7, 6], 1.0, 7), 'w' => $sn([4, 3, 3, 3], 0.5, 8), 'b' => $sn([4], 0.5, 9)], fn($i) => [new Conv2d($i['x'], $i['w'], $i['b'], 2, 1)]],
     ];
     return $cases;
 }

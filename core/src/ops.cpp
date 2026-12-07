@@ -66,6 +66,10 @@ const NOp &nop(int op)
 			{ "dilation_h", SK_ATTR_INT, 1, false }, { "dilation_w", SK_ATTR_INT, 1, false }, { "groups", SK_ATTR_INT, 1, false } } },
 		{ "group_norm", 1, 3, 1, { { "groups", SK_ATTR_INT, 0, true }, { "eps", SK_ATTR_FLOAT, 1e-5, false } } },
 		{ "ssm_scan", 6, 6, 2, {} },
+		{ "conv2d_grad", 3, 3, 2, { { "stride_h", SK_ATTR_INT, 1, false }, { "stride_w", SK_ATTR_INT, 1, false }, { "pad_h", SK_ATTR_INT, 0, false }, { "pad_w", SK_ATTR_INT, 0, false },
+			{ "dilation_h", SK_ATTR_INT, 1, false }, { "dilation_w", SK_ATTR_INT, 1, false }, { "groups", SK_ATTR_INT, 1, false } } },
+		{ "batch_norm", 1, 3, 3, { { "eps", SK_ATTR_FLOAT, 1e-5, false } } },
+		{ "batch_norm_grad", 4, 4, 3, { { "eps", SK_ATTR_FLOAT, 1e-5, false } } },
 	};
 	return t[op - SKOP_FIRST_NAMED];
 }
@@ -305,6 +309,26 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		return true;
 	}
 	case SKOP_CROSS_ENTROPY_GRAD: outs.push_back(in[1]->t); return true;   /* dy, logits, targets: dlogits */
+	case SKOP_CONV2D_GRAD:   /* dy, x, w: dx, dw */
+		if (!rank(d, in[0], 4, "dy") || !rank(d, in[1], 4, "x") || !rank(d, in[2], 4, "the weight")) return false;
+		outs.push_back(in[1]->t); outs.push_back(in[2]->t); return true;
+	case SKOP_BATCH_NORM: {   /* x [N, C, ...], weight [C], bias [C]: y, mean [C], var [C] */
+		if (!is_floatish(x->t.dtype)) { fail(SK_E_TYPE, "batch_norm(): x must be of a floating point dtype, not %s", dtname(x->t.dtype)); return false; }
+		if (x->t.ndim >= 0 && x->t.ndim < 2) { fail(SK_E_SHAPE, "batch_norm(): x needs a channel axis ([N, C, ...]), it has %d dimensions", x->t.ndim); return false; }
+		const int64_t c = dim(x, 1);
+		for (uint32_t k = 1; k < n; k++) {
+			if (!rank(d, in[k], 1, k == 1 ? "the weight" : "the bias")) return false;
+			if (!is_floatish(in[k]->t.dtype)) { fail(SK_E_TYPE, "batch_norm(): %s must be of a floating point dtype", k == 1 ? "the weight" : "the bias"); return false; }
+			if (dim(in[k], 0) >= 0 && c >= 0 && dim(in[k], 0) != c) { fail(SK_E_SHAPE, "batch_norm(): %s has %" PRId64 " values, x %" PRId64 " channels", k == 1 ? "the weight" : "the bias", dim(in[k], 0), c); return false; }
+		}
+		outs.push_back(x->t);
+		Type st = x->t;
+		st.ndim = 1; st.dims[0] = c; st.dtype = x->t.dtype == SK_FLOAT64 ? SK_FLOAT64 : SK_FLOAT32;
+		outs.push_back(st); outs.push_back(st);
+		return true;
+	}
+	case SKOP_BATCH_NORM_GRAD:   /* dy, x, weight, bias: dx, dweight, dbias */
+		outs.push_back(in[1]->t); outs.push_back(in[2]->t); outs.push_back(in[3]->t); return true;
 	case SKOP_ADAMW:   /* p, g, m, v, t[, lr, beta1, beta2, eps, weight_decay]: p, m, v */
 		if (n != 5 && n != 10) { fail(SK_E_VALUE, "adamw(): p, g, m, v, t and, as values of the run, all five of lr, beta1, beta2, eps, weight_decay or none (%u operands given)", n); return false; }
 		for (uint32_t k = 4; k < n; k++) if (in[k]->t.ndim > 0) { fail(SK_E_SHAPE, "adamw(): operand %u (the step or a hyperparameter) must be 0-d", k); return false; }
@@ -892,14 +916,15 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		Ref wd = b.cast(b.reshape(wq, { n, k }), xdt);
 		return { b.matmul(x, b.permute(wd, { 1, 0 })) };
 	}
-	case SKOP_RMS_NORM_GRAD: case SKOP_SOFTMAX_GRAD: case SKOP_SILU_GRAD: case SKOP_ROPE_GRAD: case SKOP_CROSS_ENTROPY_GRAD: {
+	case SKOP_RMS_NORM_GRAD: case SKOP_SOFTMAX_GRAD: case SKOP_SILU_GRAD: case SKOP_ROPE_GRAD: case SKOP_CROSS_ENTROPY_GRAD: case SKOP_CONV2D_GRAD: case SKOP_BATCH_NORM_GRAD: {
 		/* the gradients of the decomposition of the operation (its operands: o[1..]) for the gradient o[0] of its result; rope: of x only (its frequency
-		 * factors, a constant of the model, get none); cross_entropy: of the logits */
-		int base = op == SKOP_RMS_NORM_GRAD ? SKOP_RMS_NORM : op == SKOP_SOFTMAX_GRAD ? SKOP_SOFTMAX : op == SKOP_SILU_GRAD ? SKOP_SILU : op == SKOP_ROPE_GRAD ? SKOP_ROPE : SKOP_CROSS_ENTROPY;
+		 * factors, a constant of the model, get none); cross_entropy: of the logits; conv2d: of x and the weight */
+		int base = op == SKOP_RMS_NORM_GRAD ? SKOP_RMS_NORM : op == SKOP_SOFTMAX_GRAD ? SKOP_SOFTMAX : op == SKOP_SILU_GRAD ? SKOP_SILU : op == SKOP_ROPE_GRAD ? SKOP_ROPE
+			: op == SKOP_CONV2D_GRAD ? SKOP_CONV2D : op == SKOP_BATCH_NORM_GRAD ? SKOP_BATCH_NORM : SKOP_CROSS_ENTROPY;
 		std::vector<Ref> ao(o.begin() + 1, o.end());
 		Ref y = decompose_op(b, base, ao, at)[0];
-		uint32_t nw = op == SKOP_RMS_NORM_GRAD ? 2 : 1;
-		sk_expr *wrt[2] = { o[1].p, nw > 1 ? o[2].p : nullptr }, *g[2] = { nullptr, nullptr };
+		uint32_t nw = op == SKOP_BATCH_NORM_GRAD ? 3 : op == SKOP_RMS_NORM_GRAD || op == SKOP_CONV2D_GRAD ? 2 : 1;
+		sk_expr *wrt[3] = { o[1].p, nw > 1 ? o[2].p : nullptr, nw > 2 ? o[3].p : nullptr }, *g[3] = { nullptr, nullptr, nullptr };
 		if (sk_grad(b.ctx, y.p, o[0].p, wrt, nw, g) != SK_OK) raise_last();
 		std::vector<Ref> r;
 		for (uint32_t k = 0; k < nw; k++) r.push_back(Ref(g[k]));
@@ -1074,6 +1099,23 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 			h = k == 1 ? b.mul(h, v) : b.add(h, v);
 		}
 		return { in >= 0 && in != f ? b.cast(h, in) : h };
+	}
+	case SKOP_BATCH_NORM: {   /* (widen round 11) the batch's mean and biased variance per channel (over N and every axis after C), in Float32 */
+		Items xd = b.dims(o[0]);
+		const int in = dtype(o[0]), f = compute_of(in);
+		const int64_t c = b.known(xd[1], "batch_norm(): the number of channels");
+		auto mean_ax = [&](const Ref &t, int64_t ax) { Item n = b.dims(t)[(size_t)ax]; return b.div(b.sum1(t, ax, true), n.is_int ? Opd(n.v) : Opd(b.mul(1, n.e))); };
+		Ref h = b.reshape(in == f ? o[0] : b.cast(o[0], f), { xd[0], Item(c), Item(-1) });   /* [N, C, the rest] */
+		Ref m = mean_ax(mean_ax(h, 2), 0), cen = b.sub(h, m);
+		Ref v = mean_ax(mean_ax(b.mul(cen, cen), 2), 0);
+		h = b.reshape(b.mul(cen, b.rsqrt(b.add(v, attr_f(at, "eps")))), xd);
+		Items per_channel(xd.size(), Item(1));
+		per_channel[1] = Item(c);
+		for (size_t k = 1; k < o.size(); k++) {
+			Ref w = b.reshape(dtype(o[k]) == f ? o[k] : b.cast(o[k], f), per_channel);
+			h = k == 1 ? b.mul(h, w) : b.add(h, w);
+		}
+		return { in >= 0 && in != f ? b.cast(h, in) : h, b.reshape(m, { Item(c) }), b.reshape(v, { Item(c) }) };
 	}
 	}
 	raise(SK_E_INTERNAL, "no decomposition for operation %d", op);

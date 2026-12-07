@@ -1145,6 +1145,8 @@ struct Plan {
 	int vis_conv_kind = 0;                  /* option conv2d_kernel=gemm | implicit: the staged columns and cuBLAS's product, or the implicit kernel, whatever the shape */
 	bool vis_conv = true, vis_norm = true, vis_up = true, vis_attn = true, vis_linear = true;
 	bool vis_ce = true;                      /* option cross_entropy_kernel=off: cross_entropy and its gradient through ggml's kernels and one-hot labels, not vision.cu's */
+	bool vis_bn = true;                      /* (widen round 11) option batch_norm_kernel=off: batch_norm and its gradient through ggml's sums and broadcasts, not vision.cu's */
+	bool vis_conv_grad = true;               /* (widen round 11) option conv2d_grad_kernel=off: conv2d_grad through ggml's operations (im2col, products, IM2COL_BACK), not vision.cu's */
 	bool vis_attn_grad = true;               /* option attention_grad_kernel=off: attention_grad as its decomposition (scores, softmax, SOFT_MAX_BACK, four products), not vision.cu's fused backward */
 	bool f16_sums = false;                  /* option f16_sums=on: the Float16 products of many rows summed in Float16 (vision.cu), not Float32 */  /* options conv2d_kernel=off, group_norm_kernel=off, upsample_kernel=off, attention_kernel=off: ggml's operations instead of the plugin's own (vision.cu) */
 	bool conv_slots = true;                 /* option conv_slots=off: a slot pool's convolution states gathered, windowed and written back (no skein_conv_slots) */
@@ -1206,7 +1208,11 @@ struct Plan {
 	/* (round 83) a result that may be written into the memory of an input of the same size: a state a run updates in place (computeInto() with
 	 * the state as its own destination). Its node comes after every read of that input (writes_after_reads()), so that a run whose destination
 	 * is that input's memory computes the result there: no copy after the run. ok: the order holds (no reader of the input downstream of it) */
-	struct StatePair { ggml_tensor *out; ggml_tensor *in; bool ok; };
+	struct StatePair { ggml_tensor *out; ggml_tensor *in; bool ok; bool copy = false; };
+	/* (widen round 11) copy: out is a contiguous copy of the input (ggml_cont) whose memory a result is (itself, or a view of it: AdamW's update
+	 * writes its copies of the weights and moments in place), and that result's destination is the input's memory. The copy is then nothing
+	 * (op NONE for the run, computed in the input's memory) and the nodes that write into it come after every read of the input: an optimizer's
+	 * new weights and moments are not held in the graph's memory as well (Qwen3-0.6B's step: 9 GB of them). writes_into(): those nodes */
 	/* (round 84) what a run's binding looks at that the plan fixes, found once: per input, whether a result is it or a view of it; per result,
 	 * whether another result is its node; per tensor, the graph's views of it (a run binding it elsewhere moves them along) */
 	std::vector<char> in_viewed, out_twice;
@@ -2042,7 +2048,14 @@ struct Tr {
 		int64_t n = ne[0] * ne[1] * ne[2] * ne[3], len = 1;
 #ifdef SKEIN_GGML_CUDA_KERNELS
 		if (cuda && !check && n >= 65536) {   /* (round 96) one kernel: an operand of n values (broadcast ones made so) or of one */
-			auto op = [&](ggml_tensor *x) { ggml_tensor *f = ggml_nelements(x) == 1 ? f32(x) : full_f32(x, ne); return ggml_reshape_1d(g, cont(f), ggml_nelements(f)); };
+			auto op = [&](ggml_tensor *x) {
+				/* (widen round 11) a constant of the full shape (where(c, 0.0, g): ReLU's gradient) read as its one value: ResNet-50's step made
+				 * 115 of them, an arange and a scale over up to 26M values each */
+				auto k = large_consts.find(x);
+				if (k != large_consts.end()) { const int64_t one[4] = { 1, 1, 1, 1 }; x = filled(one, k->second); }
+				ggml_tensor *f = ggml_nelements(x) == 1 ? f32(x) : full_f32(x, ne);
+				return ggml_reshape_1d(g, cont(f), ggml_nelements(f));
+			};
 			ggml_tensor *args[3] = { op(c), op(a), op(b) };
 			ggml_tensor *f = ggml_custom_4d(g, GGML_TYPE_F32, n, 1, 1, 1, args, 3, own_op_cpu, 1, &select_own);
 			pl->own_ops = true;
@@ -2144,8 +2157,23 @@ struct Tr {
 			ggml_tensor *one = ggml_scale_bias_inplace(g, ggml_arange(g, 0.0f, 1.0f, 1.0f), 0.0f, c);
 			return ggml_view_4d(g, one, ne[0], ne[1], ne[2], ne[3], 4 * (size_t)ne[0], 4 * (size_t)(ne[0] * ne[1]), 4 * (size_t)(ne[0] * ne[1] * ne[2]), 0);
 		}
-		return ggml_reshape_4d(g, ggml_scale_bias_inplace(g, ggml_arange(g, 0.0f, (float)n, 1.0f), 0.0f, c), ne[0], ne[1], ne[2], ne[3]);
+		/* (widen round 11) a small constant is made once per graph and shared: ResNet-50's step made 462 of at most 256 values, each an arange and
+		 * a scale (the program's full() constants, the optimizer's). Not the large ones: shared, they would stay alive between their uses.
+		 * SKEIN_GGML_NO_CONST_SHARE=1: each made where it is used, as before */
+		uint32_t cb;
+		memcpy(&cb, &c, 4);
+		if (n <= 4096 && !no_const_share) {
+			ggml_tensor *&k = small_consts[{ n, cb }];
+			if (!k) k = ggml_scale_bias_inplace(g, ggml_arange(g, 0.0f, (float)n, 1.0f), 0.0f, c);
+			return ggml_reshape_4d(g, k, ne[0], ne[1], ne[2], ne[3]);
+		}
+		ggml_tensor *r = ggml_reshape_4d(g, ggml_scale_bias_inplace(g, ggml_arange(g, 0.0f, (float)n, 1.0f), 0.0f, c), ne[0], ne[1], ne[2], ne[3]);
+		if (!no_const_share) large_consts[r] = c;
+		return r;
 	}
+	std::map<std::pair<int64_t, uint32_t>, ggml_tensor *> small_consts;
+	std::map<const ggml_tensor *, float> large_consts;   /* (widen round 11) filled() results too large to share: their value, for select() to read as one */
+	const bool no_const_share = getenv("SKEIN_GGML_NO_CONST_SHARE") != nullptr;
 	/* take()'s indices (step k, held as t) of an axis of dim rows, flattened, as get_rows reads them: a negative index counts from the end (the
 	 * reference's take; get_rows would read out of bounds), except where they cannot be negative (topk's, an arange from 0 up) */
 	/* the values step k can hold, when the program says (an integer interval): arange, topk's indices (of its axis), a constant, and what passes
@@ -4649,6 +4677,33 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		for (const char *an : { "stride_h", "stride_w", "pad_h", "pad_w", "dilation_h", "dilation_w" }) if (attr_i(s, an, 1) > INT32_MAX / 4) NOC("conv2d: %s above 2^29", an);
 		return true;
 	}
+	case SKOP_BATCH_NORM: case SKOP_BATCH_NORM_GRAD: {   /* (widen round 11) ggml-cuda: the plugin's own (vision.cu); elsewhere ggml's sums and broadcasts */
+		const sk_step &x = p->steps[s.operands[s.op == SKOP_BATCH_NORM ? 0 : 1]];
+		if (x.ndim < 2 || x.ndim > 4) NOC("%s of %d dimensions (ggml has 4)", s.op_name, x.ndim);
+		for (uint32_t j = 0; j < s.noperands; j++) for (int a = 0; a < p->steps[s.operands[j]].ndim; a++) if (dim(s.operands[j], a) <= 0) NOC("%s: unknown dimensions, or an empty tensor", s.op_name);
+		for (uint32_t j = 0; j < s.noperands; j++) if (!is_floatish(p->steps[s.operands[j]].dtype) || p->steps[s.operands[j]].dtype == SK_FLOAT64) NOC("%s of an integer or in Float64", s.op_name);
+		if (x.dims[0] * x.dims[1] * (x.ndim > 2 ? x.dims[2] : 1) * (x.ndim > 3 ? x.dims[3] : 1) > INT32_MAX) NOC("%s: sizes above 2^31", s.op_name);
+		return true;
+	}
+	case SKOP_CONV2D_GRAD: {   /* (widen round 11) ggml-cuda: the plugin's own (vision.cu); elsewhere ggml's im2col, products and IM2COL_BACK where the device has it */
+		/* (a claim holds for every device: dx as ggml's CONV_TRANSPOSE_2D, which every device has, takes one stride and no dilation; else
+		 * IM2COL_BACK, which only ggml-cpu has, or vision.cu's kernels) */
+		if (attr_i(s, "stride_h", 1) != attr_i(s, "stride_w", 1) || attr_i(s, "dilation_h", 1) != 1 || attr_i(s, "dilation_w", 1) != 1)
+			for (const Dev &d : devs) {
+				bool can = d.cpu;
+#ifdef SKEIN_GGML_CUDA_KERNELS
+				can = can || d.cuda;
+#endif
+				if (!can) NOC("conv2d_grad with two strides or a dilation: %s has no kernels for it (its decomposition)", d.name.c_str());
+			}
+		for (uint32_t j = 0; j < s.noperands; j++) for (int a = 0; a < 4; a++) if (dim(s.operands[j], a) <= 0) NOC("conv2d_grad: unknown dimensions, or an empty tensor");
+		for (uint32_t j = 0; j < s.noperands; j++) if (!is_floatish(p->steps[s.operands[j]].dtype) || p->steps[s.operands[j]].dtype == SK_FLOAT64) NOC("conv2d_grad of an integer or in Float64");
+		if (attr_i(s, "groups", 1) != 1) NOC("conv2d_grad in %lld groups: its decomposition", (long long)attr_i(s, "groups", 1));
+		const int64_t K = dim(s.operands[1], 1) * dim(s.operands[2], 2) * dim(s.operands[2], 3), M = dim(s.operands[0], 2) * dim(s.operands[0], 3);
+		if (K > INT32_MAX || M > INT32_MAX || dim(s.operands[1], 2) * dim(s.operands[1], 3) > INT32_MAX) NOC("conv2d_grad: sizes above 2^31");
+		for (const char *an : { "stride_h", "stride_w", "pad_h", "pad_w", "dilation_h", "dilation_w" }) if (attr_i(s, an, 1) > INT32_MAX / 4) NOC("conv2d_grad: %s above 2^29", an);
+		return true;
+	}
 	case SKOP_LAYER_NORM: {   /* ggml-cuda: the plugin's own (vision.cu); elsewhere its decomposition in ggml's operations */
 		const sk_step &x = p->steps[s.operands[0]];
 		if (x.ndim < 1 || x.ndim > 4) NOC("layer_norm of %d dimensions (ggml has 4)", x.ndim);
@@ -5123,10 +5178,16 @@ bool Tr::named(uint32_t i, const sk_step &s)
 					w16 = host_weight(GGML_TYPE_BF16, ne, std::move(f), key);
 				}
 			}
+			/* (widen round 11) a Float32 weight that is no captured tensor (a training step's: an input of the step) or one above 'medium': the staged
+			 * columns in Float32 and cuBLAS's product (TF32 where the device's Float32 products are, else Float32), written in conv2d's layout. ggml's
+			 * im2col and product made the result [O, Wo Ho N] and copied it into [Wo, Ho, O, N] (ResNet-50's step: a transpose per convolution).
+			 * SKEIN_GGML_NO_F32_CONV=1: ggml's, as before */
+			static const bool no_f32 = getenv("SKEIN_GGML_NO_F32_CONV") != nullptr;
+			if (!w16 && !no_f32 && xs.dtype == SK_FLOAT32 && ws.dtype == SK_FLOAT32) { w16 = f32(cont(O(1).t)); wtype = VIS_W_F32; packed = false; if (!check) pl->conv_staged++; }
 			if (w16) {
 				VisOp op;
 				op.kind = VIS_CONV2D; op.N = N; op.C = C; op.H = H; op.W = W; op.O = Oc; op.KH = KH; op.KW = KW; op.sh = sh; op.sw = sw; op.ph = ph; op.pw = pw; op.dh = dh; op.dw = dw;
-				op.Ho = Ho; op.Wo = Wo; op.wtype = wtype; op.bias = bias != nullptr; op.packed = packed;
+				op.Ho = Ho; op.Wo = Wo; op.wtype = wtype; op.bias = bias != nullptr; op.packed = packed; op.exact = wtype == VIS_W_F32 && prec > prod_prec;
 				pl->vis_ops.push_back(op);
 				pl->own_ops = true;
 				ggml_tensor *args[3] = { x, w16, bias };
@@ -5151,6 +5212,133 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			v[i] = { as_dt(r, s.dtype), s.dtype };
 			return true;
 		}
+	}
+	case SKOP_BATCH_NORM: case SKOP_BATCH_NORM_GRAD: {   /* (widen round 11) the batch's statistics per channel. batch_norm: x [N, C, ...], weight, bias -> y, mean, var;
+	                                                     * batch_norm_grad: dy, x, weight, bias -> dx, dweight, dbias. The decomposition (skein-std's batch norm
+	                                                     * before) was about ten passes over the activation forward and more backward: ResNet-50's step spent
+	                                                     * about 120 ms of 460 in batch norm's broadcast passes */
+		const bool fwd = s.op == SKOP_BATCH_NORM;
+		const sk_step &xs = st(fwd ? 0 : 1);
+		const int64_t N = xs.dims[0], C = xs.dims[1], S = (xs.ndim > 2 ? xs.dims[2] : 1) * (xs.ndim > 3 ? xs.dims[3] : 1), M = N * S;
+		const float eps = (float)attr_f(s, "eps", 1e-5);
+		const uint32_t xo = fwd ? 0 : 1;
+		int64_t xne0[4];
+		ne_of(xs, xne0);
+		ggml_tensor *x = ggml_reshape_3d(g, f32(cont(O(xo).t)), S, C, N);
+		ggml_tensor *w = s.noperands > xo + 1 ? f32(cont(O(xo + 1).t)) : nullptr, *bb = fwd && s.noperands > 2 ? f32(cont(O(2).t)) : nullptr;
+		ggml_tensor *dy = fwd ? nullptr : ggml_reshape_3d(g, f32(cont(O(0).t)), S, C, N);
+		auto chan_sum = [&](ggml_tensor *t) {   /* [S, C, N] -> [C]: the rows of S where they lie, then N */
+			ggml_tensor *r = ggml_reshape_2d(g, ggml_sum_rows(g, t), C, N);
+			if (N > 1) r = ggml_sum_rows(g, ggml_cont(g, ggml_transpose(g, r)));
+			return ggml_reshape_1d(g, r, C);
+		};
+		ggml_tensor *mean = nullptr, *var = nullptr;
+		if (!fwd) for (uint32_t f = 0; f < i && !mean; f++) {   /* the statistics of the batch_norm this is the gradient of, when the program has it */
+			const sk_step &fs = p->steps[f];
+			if (fs.kind == SK_STEP_OP && fs.op == SKOP_BATCH_NORM && fs.operands[0] == s.operands[1] && attr_f(fs, "eps", 1e-5) == attr_f(s, "eps", 1e-5) && f < res.size() && res[f].size() == 3 && res[f][1].t && res[f][1].t->type == GGML_TYPE_F32)
+				{ mean = res[f][1].t; var = res[f][2].t; }
+		}
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		if (cuda && pl->vis_bn) {
+			VisOp op;
+			op.kind = fwd ? VIS_BATCH_NORM : VIS_BATCH_NORM_GRAD; op.N = N; op.C = C; op.S = S; op.eps = eps; op.weight = w != nullptr; op.bias = bb != nullptr;
+			pl->vis_ops.push_back(op);
+			pl->own_ops = true;
+			const size_t f = sizeof(float);
+			if (fwd) {
+				ggml_tensor *args[3] = { x, w, bb };
+				ggml_tensor *r = ggml_custom_4d(g, GGML_TYPE_F32, M * C + 2 * C, 1, 1, 1, args, bb ? 3 : w ? 2 : 1, own_op_cpu, 1, &pl->vis_ops.back());   /* [y | mean | var] */
+				res[i] = { { as_dt(shaped(ggml_view_3d(g, r, S, C, N, S * f, S * C * f, 0), xne0), xs.dtype), xs.dtype },
+				           { ggml_view_1d(g, r, C, M * C * f), SK_FLOAT32 }, { ggml_view_1d(g, r, C, (M * C + C) * f), SK_FLOAT32 } };
+				return true;
+			}
+			if (!mean) { mean = ggml_scale(g, chan_sum(x), 1.0f / (float)M); var = ggml_scale(g, chan_sum(ggml_sqr(g, ggml_sub(g, x, ggml_reshape_3d(g, mean, 1, C, 1)))), 1.0f / (float)M); }
+			ggml_tensor *args[5] = { dy, x, w, mean, var };
+			ggml_tensor *r = ggml_custom_4d(g, GGML_TYPE_F32, M * C + 2 * C, 1, 1, 1, args, 5, own_op_cpu, 1, &pl->vis_ops.back());   /* [dx | dweight | dbias] */
+			const int dxt = p->steps[s.operands[1]].dtype, dwt = p->steps[s.operands[2]].dtype, dbt = p->steps[s.operands[3]].dtype;
+			int64_t xne[4];
+			ne_of(p->steps[s.operands[1]], xne);
+			res[i] = { { as_dt(shaped(ggml_view_3d(g, r, S, C, N, S * f, S * C * f, 0), xne), dxt), dxt },
+			           { as_dt(ggml_view_1d(g, r, C, M * C * f), dwt), dwt }, { as_dt(ggml_view_1d(g, r, C, (M * C + C) * f), dbt), dbt } };
+			return true;
+		}
+#endif
+		if (!mean) mean = ggml_scale(g, chan_sum(x), 1.0f / (float)M);
+		ggml_tensor *cen = ggml_sub(g, x, ggml_reshape_3d(g, mean, 1, C, 1));
+		if (!var) var = ggml_scale(g, chan_sum(ggml_sqr(g, cen)), 1.0f / (float)M);
+		int64_t one[4] = { C, 1, 1, 1 };
+		ggml_tensor *rstd = ggml_div(g, filled(one, 1.0f), ggml_sqrt(g, ggml_scale_bias(g, var, 1.0f, eps)));   /* [C] */
+		ggml_tensor *xhat = ggml_mul(g, cen, ggml_reshape_3d(g, rstd, 1, C, 1));
+		if (fwd) {
+			ggml_tensor *y = xhat;
+			if (w) y = ggml_mul(g, y, ggml_reshape_3d(g, w, 1, C, 1));
+			if (bb) y = ggml_add(g, y, ggml_reshape_3d(g, bb, 1, C, 1));
+			res[i] = { { as_dt(shaped(y, xne0), xs.dtype), xs.dtype }, { mean, SK_FLOAT32 }, { var, SK_FLOAT32 } };
+			return true;
+		}
+		ggml_tensor *db = chan_sum(dy), *dw = chan_sum(ggml_mul(g, dy, xhat));   /* [C] */
+		ggml_tensor *t = ggml_sub(g, ggml_sub(g, dy, ggml_reshape_3d(g, ggml_scale(g, db, 1.0f / (float)M), 1, C, 1)), ggml_mul(g, xhat, ggml_reshape_3d(g, ggml_scale(g, dw, 1.0f / (float)M), 1, C, 1)));
+		ggml_tensor *dx = ggml_mul(g, t, ggml_reshape_3d(g, ggml_mul(g, rstd, w), 1, C, 1));
+		const int dxt = p->steps[s.operands[1]].dtype, dwt = p->steps[s.operands[2]].dtype, dbt = p->steps[s.operands[3]].dtype;
+		int64_t xne[4];
+		ne_of(p->steps[s.operands[1]], xne);
+		res[i] = { { as_dt(shaped(dx, xne), dxt), dxt }, { as_dt(dw, dwt), dwt }, { as_dt(db, dbt), dbt } };
+		return true;
+	}
+	case SKOP_CONV2D_GRAD: {   /* (widen round 11) dy [N, O, Ho, Wo], x [N, C, H, W], w [O, C, KH, KW]: dx = col2im(w^T dy), dw = dy im2col(x)^T. The gradient of
+	                            * conv2d's decomposition (its reference, SKEIN_NO_CONV2D_GRAD=1) is KH KW strided slices of the padded x again, their concatenation
+	                            * and as many slices of the gradient scattered back into zeros: ResNet-50's step spent most of its 0.46 s in those copies */
+		const sk_step &ds = st(0), &xs = st(1), &ws = st(2);
+		const int64_t N = xs.dims[0], C = xs.dims[1], H = xs.dims[2], W = xs.dims[3], Oc = ws.dims[0], KH = ws.dims[2], KW = ws.dims[3], Ho = ds.dims[2], Wo = ds.dims[3];
+		const int64_t sh = attr_i(s, "stride_h", 1), sw = attr_i(s, "stride_w", 1), ph = attr_i(s, "pad_h", 0), pw = attr_i(s, "pad_w", 0), dh = attr_i(s, "dilation_h", 1), dw = attr_i(s, "dilation_w", 1);
+		const int64_t K = C * KH * KW, M = Ho * Wo;
+		const int rdx = p->steps[s.operands[1]].dtype, rdw = p->steps[s.operands[2]].dtype;
+		ggml_tensor *dy = f32(cont(O(0).t)), *x = f32(cont(O(1).t)), *wf = f32(cont(O(2).t));
+		const bool exact = sk_step_precision(p, &s) > prod_prec;   /* (above what the device's Float32 products give: Float32 sums of Float32 products, not TF32) */
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		if (cuda && pl->vis_conv_grad) {
+			VisOp op;
+			op.kind = VIS_CONV2D_GRAD; op.N = N; op.C = C; op.H = H; op.W = W; op.O = Oc; op.KH = KH; op.KW = KW; op.sh = sh; op.sw = sw; op.ph = ph; op.pw = pw; op.dh = dh; op.dw = dw;
+			op.Ho = Ho; op.Wo = Wo; op.exact = exact;
+			pl->vis_ops.push_back(op);
+			pl->own_ops = true;
+			ggml_tensor *args[3] = { dy, x, wf };
+			const int64_t nx = N * C * H * W;
+			ggml_tensor *r = ggml_custom_4d(g, GGML_TYPE_F32, nx + Oc * K, 1, 1, 1, args, 3, own_op_cpu, 1, &pl->vis_ops.back());   /* [dx | dw] */
+			const size_t f = sizeof(float);
+			res[i] = { { as_dt(ggml_view_4d(g, r, W, H, C, N, W * f, H * W * f, C * H * W * f, 0), rdx), rdx },
+			           { as_dt(ggml_view_4d(g, r, KW, KH, C, Oc, KW * f, KH * KW * f, C * KH * KW * f, nx * f), rdw), rdw } };
+			return true;
+		}
+#endif
+		(void)exact;
+		ggml_tensor *col = runs(ggml_im2col(g, wf, x, (int)sw, (int)sh, (int)pw, (int)ph, (int)dw, (int)dh, true, GGML_TYPE_F32));   /* [K, Wo, Ho, N] */
+		if (!col) return no("conv2d_grad: no im2col on this device");
+		ggml_tensor *dy3 = ggml_reshape_3d(g, dy, M, Oc, N);
+		ggml_tensor *colt = ggml_reshape_2d(g, ggml_cont(g, ggml_permute(g, ggml_reshape_3d(g, col, K, M, N), 2, 0, 1, 3)), M * N, K);   /* [M N, K] */
+		ggml_tensor *dyt = ggml_reshape_2d(g, ggml_cont(g, ggml_permute(g, dy3, 0, 2, 1, 3)), M * N, Oc);   /* [M N, O] */
+		ggml_tensor *dwt = ggml_mul_mat(g, colt, dyt);   /* [K, O] */
+		ggml_mul_mat_set_prec(dwt, GGML_PREC_F32);
+		ggml_tensor *wt = ggml_cont(g, ggml_transpose(g, ggml_reshape_2d(g, wf, K, Oc)));   /* [O, K] */
+		ggml_tensor *dyo = ggml_reshape_2d(g, ggml_cont(g, ggml_permute(g, dy3, 1, 0, 2, 3)), Oc, M * N);   /* [O, M N] */
+		ggml_tensor *dcol = ggml_mul_mat(g, wt, dyo);   /* [K, M N]: the columns' gradient */
+		ggml_mul_mat_set_prec(dcol, GGML_PREC_F32);
+		ggml_tensor *dx = nullptr;
+		if (!cpu && sh == sw && dh == 1 && dw == 1)   /* (devices without IM2COL_BACK) the transposed convolution of dy, cropped to x (zeros where the forward dropped rows or columns) */
+			if (ggml_tensor *full = runs(ggml_conv_transpose_2d_p0(g, wf, dy, (int)sh))) {
+				const int64_t wc = std::min(W, full->ne[0] - pw), hc = std::min(H, full->ne[1] - ph);
+				if (wc > 0 && hc > 0) {
+					dx = ggml_cont(g, ggml_view_4d(g, full, wc, hc, C, N, full->nb[1], full->nb[2], full->nb[3], (size_t)ph * full->nb[1] + (size_t)pw * full->nb[0]));
+					if (wc < W || hc < H) dx = ggml_pad(g, dx, (int)(W - wc), (int)(H - hc), 0, 0);
+				}
+			}
+		if (!dx) {
+			int64_t xne[4] = { W, H, C, N };   /* (ggml's own use and ggml-cpu: the gradient first, then the kernel; ggml.h names them the other way) */
+			dx = runs(ggml_im2col_back(g, ggml_reshape_4d(g, dcol, K, Wo, Ho, N), wf, xne, (int)sw, (int)sh, (int)pw, (int)ph, (int)dw, (int)dh, true));
+		}
+		if (!dx) return no("conv2d_grad: no im2col_back on this device (its decomposition)");
+		res[i] = { { as_dt(dx, rdx), rdx }, { as_dt(ggml_reshape_4d(g, dwt, KW, KH, C, Oc), rdw), rdw } };
+		return true;
 	}
 	case SKOP_LAYER_NORM: {
 		const sk_step &xs = st(0);
@@ -6541,6 +6729,29 @@ void export_graph(ggml_cgraph *gf, const char *path)
 
 /* a node that computes nothing (a view, a reshape, a permute: its memory is its source's) */
 bool no_op(const ggml_tensor *t) { return t->op == GGML_OP_NONE || t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE; }
+/* (widen round 11) does node t write into x's memory: a view of x that is an operation (ggml's in-place forms), or an optimizer step, which
+ * updates its parameter and moments where they are */
+static bool writes_into(const ggml_tensor *t, const ggml_tensor *x)
+{
+	if (t->view_src == x && !no_op(t)) return true;
+	if (t->op == GGML_OP_OPT_STEP_ADAMW) return t->src[0] == x || t->src[2] == x || t->src[3] == x;
+	if (t->op == GGML_OP_OPT_STEP_SGD) return t->src[0] == x;
+	return false;
+}
+/* (widen round 11) the copy whose memory a result is: the result itself, or the copy it is a view of whole (AdamW's result: a view of its
+ * copy of the weights); nullptr if neither is a ggml_cont */
+static ggml_tensor *copy_root(ggml_tensor *t)
+{
+	ggml_tensor *b = t->view_src && t->view_offs == 0 && t->view_src->type == t->type && ggml_nbytes(t->view_src) == ggml_nbytes(t) ? t->view_src : t;
+	return b->op == GGML_OP_CONT ? b : nullptr;
+}
+/* (widen round 11) a contiguous copy of an input's memory (ggml_cont of the leaf or of a view of all of it, of its type), which a run may make
+ * nothing by computing it in the input's memory */
+static bool copy_of(const ggml_tensor *b, const ggml_tensor *leaf)
+{
+	const ggml_tensor *s = b->op == GGML_OP_CONT ? b->src[0] : nullptr;
+	return s && (s == leaf || (s->view_src == leaf && s->view_offs == 0)) && s->type == b->type && ggml_is_contiguous(s) && ggml_nbytes(s) == ggml_nbytes(b) && ggml_nbytes(leaf) == ggml_nbytes(b);
+}
 
 /* a write in place after every read of the memory it writes. A node that writes into memory it does not own (set_rows into a slot pool,
  * attention_kv's caches, an optimizer step's state: its result a view of that memory) and a node that reads the same memory without being
@@ -6563,6 +6774,11 @@ void writes_after_reads(ggml_cgraph *gf, std::vector<Plan::StatePair> *pairs)
 		sp.ok = false;
 		auto it = at.find(sp.out);
 		if (it == at.end()) continue;
+		if (sp.copy) {   /* (widen round 11) a copy of the input computed as nothing in its memory: the nodes that write into the copy write the input */
+			for (int k = 0; k < n; k++) if (writes_into(ggml_graph_node(gf, k), sp.out)) writers[sp.in].push_back(k);
+			sp.ok = true;
+			continue;
+		}
 		bool reads = false;
 		for (int j = 0; j < GGML_MAX_SRC && !reads; j++) reads = sp.out->src[j] && mem(sp.out->src[j]) == sp.in;
 		if (reads) continue;
@@ -6582,7 +6798,7 @@ void writes_after_reads(ggml_cgraph *gf, std::vector<Plan::StatePair> *pairs)
 		std::vector<int> stk{ w };
 		while (!stk.empty()) { int x = stk.back(); stk.pop_back(); for (int y : next[x]) if (!down[y]) { down[y] = 1; stk.push_back(y); } }
 		Plan::StatePair *sp = nullptr;
-		if (pairs) for (Plan::StatePair &q : *pairs) if (q.ok && q.in == m && at.count(q.out) && at[q.out] == w) sp = &q;
+		if (pairs) for (Plan::StatePair &q : *pairs) if (q.ok && q.in == m && at.count(q.out) && (at[q.out] == w || (q.copy && writes_into(ggml_graph_node(gf, w), q.out)))) sp = &q;
 		for (int k = 0; k < n; k++) {
 			ggml_tensor *t = ggml_graph_node(gf, k);
 			if (k == w || no_op(t)) continue;
@@ -7309,22 +7525,28 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	std::vector<GT *> in_gt(pl->ins.size()), out_gt(pl->outs.size());   /* (each input's and destination's device tensor, looked up once) */
 	for (size_t q = 0; q < pl->ins.size(); q++) in_gt[q] = gt_of(inputs[pl->ins[q].index]);
 	for (size_t k = 0; k < pl->outs.size(); k++) out_gt[k] = pl->outs[k].alias_input < 0 ? gt_of(outputs[k]) : nullptr;
+	bool pairs_changed = false;
 	{
 		std::vector<Plan::StatePair> want;
+		for (const Plan::StatePair &sp : pl->state_pairs) if (sp.copy && sp.out->op == GGML_OP_NONE) sp.out->op = GGML_OP_CONT;   /* (the last run's copies made nothing: copies again until bound) */
 		for (size_t k = 0; k < pl->outs.size(); k++) {
 			OutSpec &o = pl->outs[k];
 			GT *dg = out_gt[k];
-			if (!dg || dg->dev != pl->dev || ggml_nbytes(dg->t) != ggml_nbytes(o.t) || o.t->view_src || o.t->op == GGML_OP_NONE || !ggml_is_contiguous(o.t)) continue;
+			ggml_tensor *b = copy_root(o.t);
+			if (!dg || dg->dev != pl->dev || ggml_nbytes(dg->t) != ggml_nbytes(o.t) || (o.t->view_src && !b) || o.t->op == GGML_OP_NONE || !ggml_is_contiguous(o.t)) continue;
 			for (size_t q = 0; q < pl->ins.size(); q++) {
 				const InSpec &is = pl->ins[q];
 				GT *ig = is.alias_target || !is.leaf ? nullptr : in_gt[q];
 				if (!ig || ig->buf != dg->buf || ig->t->data != dg->t->data || ggml_nbytes(ig->t) != ggml_nbytes(dg->t) || is.leaf->type != o.t->type || ig->layout != o.layout) continue;
-				if (!pl->in_viewed[q]) want.push_back({ o.t, is.leaf, false });
+				if (pl->in_viewed[q]) continue;
+				if (b && copy_of(b, is.leaf) && !getenv("SKEIN_GGML_NO_COPY_IN_PLACE")) want.push_back({ b, is.leaf, false, true });
+				else if (!o.t->view_src) want.push_back({ o.t, is.leaf, false });
 			}
 		}
 		bool same_pairs = want.size() == pl->state_pairs.size();
 		for (size_t q = 0; q < want.size() && same_pairs; q++) same_pairs = want[q].out == pl->state_pairs[q].out && want[q].in == pl->state_pairs[q].in;
 		if (!same_pairs) {
+			pairs_changed = true;
 			for (OutSpec &o : pl->outs) if (o.into && o.t->src[1] == o.into) { o.t->op = GGML_OP_CONT; o.t->src[1] = nullptr; o.t->flags = o.into_flags; }
 			pl->state_pairs = want;
 			writes_after_reads(pl->gf, &pl->state_pairs);
@@ -7332,7 +7554,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			 * form a backend fuses into the node that makes the state (ggml-cuda's gated_delta_net writes it there itself; the copy was a 1 MB
 			 * memcpy per layer of Qwen3.5-0.8B, 18 of them per token). Its view follows the node's memory at every run */
 			if (!pl->own_ops) for (const Plan::StatePair &sp : pl->state_pairs) {
-				if (!sp.ok || sp.out->op != GGML_OP_CONT || !ggml_is_contiguous(sp.out)) continue;
+				if (!sp.ok || sp.copy || sp.out->op != GGML_OP_CONT || !ggml_is_contiguous(sp.out)) continue;
 				ggml_tensor *src = sp.out->src[0], *prod = src->view_src ? src->view_src : src;
 				bool conv = false;
 				for (OutSpec &o : pl->outs) {
@@ -7370,6 +7592,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		}
 	}
 	/* results into their destinations in our memory: the node computes there (no copy after the run) */
+	std::vector<ggml_tensor *> copied;   /* (widen round 11) copies of inputs made nothing this run */
 	auto unconvert = [&](OutSpec &o) {   /* (a state made ggml's copy into the input's memory but not computed there this run: a result in the graph's memory again, for good) */
 		if (!o.into || o.t->src[1] != o.into) return;
 		o.t->op = GGML_OP_CONT; o.t->src[1] = nullptr; o.t->flags = o.into_flags; o.no_into = true; pl->allocated = false;
@@ -7377,7 +7600,9 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	for (size_t k = 0; k < pl->outs.size(); k++) {
 		OutSpec &o = pl->outs[k];
 		GT *dg = out_gt[k];
-		if (!dg || dg->dev != pl->dev || ggml_nbytes(dg->t) != ggml_nbytes(o.t) || o.t->view_src || o.t->op == GGML_OP_NONE || !ggml_is_contiguous(o.t)) { unconvert(o); continue; }
+		const Plan::StatePair *cp = nullptr;   /* (widen round 11) its memory a copy of an input computed as nothing in the input's memory */
+		if (ggml_tensor *b = copy_root(o.t)) for (const Plan::StatePair &sp : pl->state_pairs) if (sp.ok && sp.copy && sp.out == b) cp = &sp;
+		if (!dg || dg->dev != pl->dev || ggml_nbytes(dg->t) != ggml_nbytes(o.t) || (o.t->view_src && !cp) || o.t->op == GGML_OP_NONE || !ggml_is_contiguous(o.t)) { unconvert(o); continue; }
 		bool twice = pl->out_twice[k];   /* a node that is two results, or a destination given twice: copied as before */
 		for (size_t j = 0; j < pl->outs.size() && !twice; j++) twice = j != k && outputs[j] == outputs[k];
 		/* a destination that is an input's memory too (computeInto() with a state as its own destination): copied after the run, as the
@@ -7394,12 +7619,15 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			/* (round 83) the destination is exactly that input's memory, and the result's node comes after every read of the input: a state
 			 * updated in place, computed there */
 			bool in_place = i0 == d0 && i1 == d1 && ig->layout == o.layout;
-			if (in_place) { in_place = false; for (const Plan::StatePair &sp : pl->state_pairs) if (sp.ok && sp.out == o.t && sp.in == is.leaf) in_place = true; }
+			if (in_place) { in_place = false; for (const Plan::StatePair &sp : pl->state_pairs) if (sp.ok && sp.out == (cp ? cp->out : o.t) && sp.in == is.leaf) in_place = true; }
 			if (!in_place) twice = true;
 		}
+		if (cp && (twice || cp->out->op != GGML_OP_CONT)) continue;   /* (copied after the run as before; or its copy bound already: a second result of it) */
 		if (twice) { unconvert(o); continue; }
-		restore.push_back({ o.t, { o.t->data, o.t->buffer } });
-		o.t->data = dg->t->data; o.t->buffer = dg->buf;
+		ggml_tensor *b = cp ? cp->out : o.t;
+		restore.push_back({ b, { b->data, b->buffer } });
+		b->data = dg->t->data; b->buffer = dg->buf;
+		if (cp) { b->op = GGML_OP_NONE; copied.push_back(b); }
 	}
 	/* views of a leaf bound to other memory this run (a cache written in place): ggml set their address at the first allocation and keeps it; and
 	 * views of a leaf bound last run but not this one (round 24: a ggml tensor as the input once, a host tensor the next time: the views still read
@@ -7432,7 +7660,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		/* (0.1.0-beta2) and the results computed in their destinations this run, which have memory now but are placed in the graph's on a run
 		 * without a destination: left out, such a result kept its place in the shared buffer from that run on, and computed into freed memory
 		 * once another plan grew the buffer (CUDA "invalid argument" or a crash in a later read) */
-		std::unordered_set<const ggml_tensor *> into;
+		std::unordered_set<const ggml_tensor *> into(copied.begin(), copied.end());
 		for (const OutSpec &o : pl->outs) if (o.t->data && !o.t->view_src && o.t->op != GGML_OP_NONE) for (auto &r : restore) if (r.first == o.t && !r.second.first) into.insert(o.t);
 		std::set<ggml_tensor *> seen;
 		for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) {
@@ -7467,6 +7695,19 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
 		for (auto *m : made) if (m) m->deleter(m);
 		return fail(SK_E_OUT_OF_MEMORY, "ggml: no memory for the graph's values");
+	}
+	/* (widen round 11) results computed in their destinations from this run on (a state in place, an optimizer's copies made nothing): the graph's
+	 * memory was laid out without them bound (compile() reserves before any run) and ggml's allocator never gives memory back. When this layout
+	 * needs much less than the buffer holds, the allocator is made again (as when another plan grows it: the plans sharing it lay out again at
+	 * their next run). SKEIN_GGML_NO_SHRINK=1: off */
+	if (!same && pairs_changed && !getenv("SKEIN_GGML_NO_SHRINK")) {   /* (any result bound to its destination: the placement counts none of them as the graph's) */
+		size_t have = ggml_gallocr_get_buffer_size(pl->alloc->ga, 0), need = 0;
+		if (measure_values(pl->alloc->ga, pl->gf, nullptr, nullptr, &need) && have > need) {
+			ggml_gallocr_free(pl->alloc->ga);
+			pl->alloc->ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(pl->be));
+			if (getenv("SKEIN_PLACE_DEBUG") || getenv("SKEIN_GGML_MEMDUMP")) fprintf(stderr, "ggml: the graph's memory made again for results computed in their destinations: %.1f MiB, was %.1f MiB\n", need / 1048576.0, have / 1048576.0);
+			pl->compute_bytes = need;
+		}
 	}
 	if (!same && !ggml_gallocr_alloc_graph(pl->alloc->ga, pl->gf)) {
 		pl->alloc->last = nullptr;
@@ -8102,6 +8343,16 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
 		pl->vis_ce = !(v == "off" || v == "false" || v == "0");
 	}
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "batch_norm_kernel=", 18)) {
+		std::string v = options[i] + 18;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		pl->vis_bn = !(v == "off" || v == "false" || v == "0");
+	}
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "conv2d_grad_kernel=", 19)) {
+		std::string v = options[i] + 19;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		pl->vis_conv_grad = !(v == "off" || v == "false" || v == "0");
+	}
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "attention_grad_kernel=", 22)) {
 		std::string v = options[i] + 22;
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
@@ -8533,8 +8784,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	snprintf(b, sizeof b, "},\"q2s_rows\":\"%lld:%lld\",\"q4k_mma_rows\":\"%lld:%lld\",\"awq_mmq_from\":%lld,\"quant_head\":%s,\"quant_head_sigmas\":%g,\"f16_sums\":%s,\"q4k_mma_sums\":\"%s\",", (long long)pl->q2s_from, (long long)pl->q2s_to, (long long)pl->mma_from, (long long)pl->mma_to,
 		(long long)pl->awq_mmq_from, pl->quant_head ? "true" : "false", (double)pl->quant_head_sigmas, pl->f16_sums ? "true" : "false", pl->q4k_ordered ? "ordered" : "atomic");
 	k += b;
-	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"vision\":\"%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
-		pl->conv_implicit, pl->conv_staged, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->attn_decode ? "true" : "false");
+	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
+		pl->conv_implicit, pl->conv_staged, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
 	k += b;
 	snprintf(b, sizeof b, "\"tanh\":\"%s\",\"slots\":\"%d%d\",\"add_norm\":%s,\"run_graph\":%s,\"map_lookups\":%s,", pl->tanh_own_used ? "own" : "ggml", pl->conv_slots, pl->gdn_slots, pl->add_norm ? "true" : "false", pl->run_graph ? "true" : "false", pl->map_lookups ? "true" : "false");
 	k += b;

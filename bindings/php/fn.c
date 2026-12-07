@@ -1071,6 +1071,41 @@ ZEND_FUNCTION(Skein_conv2d)
 	named(return_value, PS_OP_Conv2d, zs, 3, at, 7, 1);
 }
 
+ZEND_FUNCTION(Skein_conv2d_grad)
+{
+	zval *dy, *x, *w, *stride = NULL, *padding = NULL, *dilation = NULL;
+	zend_long groups = 1, sh = 1, sw = 1, ph = 0, pw = 0, dh = 1, dw = 1;
+
+	ZEND_PARSE_PARAMETERS_START(3, 7) Z_PARAM_ZVAL(dy) Z_PARAM_ZVAL(x) Z_PARAM_ZVAL(w) Z_PARAM_OPTIONAL Z_PARAM_ZVAL(stride) Z_PARAM_ZVAL(padding) Z_PARAM_ZVAL(dilation) Z_PARAM_LONG(groups) ZEND_PARSE_PARAMETERS_END();
+	if ((stride && !hw_pair(stride, 4, &sh, &sw)) || (padding && !hw_pair(padding, 5, &ph, &pw)) || (dilation && !hw_pair(dilation, 6, &dh, &dw))) RETURN_THROWS();
+	zval *zs[3] = { dy, x, w };
+	sk_attr at[7] = { a_int("stride_h", sh), a_int("stride_w", sw), a_int("pad_h", ph), a_int("pad_w", pw), a_int("dilation_h", dh), a_int("dilation_w", dw), a_int("groups", groups) };
+	named(return_value, PS_OP_Conv2dGrad, zs, 3, at, 7, 2);
+}
+
+ZEND_FUNCTION(Skein_batch_norm)
+{
+	zval *x, *w = NULL, *b = NULL;
+	double eps = 1e-5;
+
+	ZEND_PARSE_PARAMETERS_START(1, 4) Z_PARAM_ZVAL(x) Z_PARAM_OPTIONAL Z_PARAM_ZVAL_OR_NULL(w) Z_PARAM_ZVAL_OR_NULL(b) Z_PARAM_DOUBLE(eps) ZEND_PARSE_PARAMETERS_END();
+	if ((!w || Z_TYPE_P(w) == IS_NULL) && b && Z_TYPE_P(b) != IS_NULL) { zend_argument_value_error(3, "needs a weight (pass ones for none)"); RETURN_THROWS(); }
+	zval *zs[3] = { x, w, b };
+	sk_attr at[1] = { a_float("eps", eps) };
+	named(return_value, PS_OP_BatchNorm, zs, 3, at, 1, 3);
+}
+
+ZEND_FUNCTION(Skein_batch_norm_grad)
+{
+	zval *dy, *x, *w, *b;
+	double eps = 1e-5;
+
+	ZEND_PARSE_PARAMETERS_START(4, 5) Z_PARAM_ZVAL(dy) Z_PARAM_ZVAL(x) Z_PARAM_ZVAL(w) Z_PARAM_ZVAL(b) Z_PARAM_OPTIONAL Z_PARAM_DOUBLE(eps) ZEND_PARSE_PARAMETERS_END();
+	zval *zs[4] = { dy, x, w, b };
+	sk_attr at[1] = { a_float("eps", eps) };
+	named(return_value, PS_OP_BatchNormGrad, zs, 4, at, 1, 3);
+}
+
 ZEND_FUNCTION(Skein_group_norm)
 {
 	zval *x, *w = NULL, *b = NULL;

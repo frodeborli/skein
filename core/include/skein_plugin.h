@@ -99,6 +99,11 @@ typedef enum sk_program_op {
 	                                       * dilation_h, dilation_w, groups; its products at the step's matmul precision (sk_step_precision) */
 	SKOP_GROUP_NORM,                      /* x [N, C, ...] normalised per sample over each of `groups` groups of channels (+ weight [C], bias [C]); attribute eps */
 	SKOP_SSM_SCAN,                        /* the Mamba2 state space recurrence over T tokens: x [B, T, H, P], dt [B, T, H] (before softplus), A [H], B and C [B, T, G, N], the state [B, H, P, N] -> y [B, T, H, P], the new state */
+	SKOP_CONV2D_GRAD,                     /* the gradients of conv2d (what grad() writes for it, widen round 11): dy, x, w -> dx, dw (conv2d's attributes); a backend's
+	                                       * backward kernels, else the gradient of conv2d's decomposition (its definition) */
+	SKOP_BATCH_NORM,                      /* (widen round 11) x [N, C, ...] normalised per channel with the batch's statistics (+ weight [C], bias [C]); attribute eps;
+	                                       * results y, the mean [C] and the biased variance [C] (Float32; Float64 for Float64) */
+	SKOP_BATCH_NORM_GRAD,                 /* its gradients: dy, x, weight, bias -> dx, dweight, dbias (eps); else the gradient of batch_norm's decomposition */
 	SKOP_COUNT
 } sk_program_op;
 #define SKOP_FIRST_NAMED SKOP_RMS_NORM

@@ -1212,7 +1212,7 @@ final class Topk extends Operation
  * One operation: $e->op is Op::Conv2d; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x, weight).
  * Numerics: float: as matmul at the same precision, over the sums of C / groups KH KW terms
- * Gradient: the gradient of its decomposition
+ * Gradient: x and the weight: conv2d_grad (backward kernels, or the gradient of the decomposition); the bias: dy summed over N, Ho and Wo
  * @param int $groups the channels in this many groups, each convolved on its own
  */
 final class Conv2d extends Operation
@@ -1253,4 +1253,61 @@ final class GroupNorm extends Operation
 final class SsmScan extends Operation
 {
     public function __construct(\Buffers\TensorAggregate|string|null $x, \Buffers\TensorAggregate|string|null $dt, \Buffers\TensorAggregate|string|null $a, \Buffers\TensorAggregate|string|null $b, \Buffers\TensorAggregate|string|null $c, \Buffers\TensorAggregate|string|null $state) {}
+}
+
+/**
+ * The gradients of conv2d (what grad() writes for it): dy [N, O, Ho, Wo], x [N, C, H, W], weight [O, C / groups, KH, KW] and conv2d's
+ * attributes; results dx (x's type) and dw (the weight's). Defined by its decomposition: grad() of conv2d's. Its products as conv2d's (the
+ * matmul precision in force).
+ *
+ * One operation: $e->op is Op::Conv2dGrad; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
+ * Its results: ->dx, ->dw (each an object of this class; $results has them all by name). The object is the first, ->dx.
+ * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, dy, x, weight).
+ * Numerics: float: as conv2d's products (the matmul precision in force), the sums over positions in another order
+ * Gradient: the gradient of its decomposition
+ * @property-read Expression $dx result 0 ('dx' of the operation table)
+ * @property-read Expression $dw result 1 ('dw' of the operation table)
+ */
+final class Conv2dGrad extends Operation
+{
+    public function __construct(\Buffers\TensorAggregate|string|null $dy, \Buffers\TensorAggregate|string|null $x, \Buffers\TensorAggregate|string|null $weight, array|int $stride = 1, array|int $padding = 0, array|int $dilation = 1, int $groups = 1) {}
+}
+
+/**
+ * Batch normalisation of x [N, C, ...] with the batch's statistics (torch.nn.functional.batch_norm in training): per channel the mean and the
+ * biased variance over N and every axis after C, (x - mean) * rsqrt(var + eps) * weight [C] + bias [C]; results y (x's dtype), the mean and
+ * the variance [C] (Float32; Float64 for Float64). Running statistics are the caller's.
+ *
+ * One operation: $e->op is Op::BatchNorm; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
+ * Its results: ->y, ->mean, ->var (each an object of this class; $results has them all by name). The object is the first, ->y.
+ * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
+ * Numerics: float: relative 1e-5 of the Float32 statistics (sums of many values: their order is the kernel's)
+ * Gradient: with a weight and a bias, y alone differentiated: batch_norm_grad (backward kernels, or the gradient of the decomposition); else
+ * the gradient of its decomposition
+ * @property-read Expression $y result 0 ('y' of the operation table)
+ * @property-read Expression $mean result 1 ('mean' of the operation table)
+ * @property-read Expression $var result 2 ('var' of the operation table)
+ */
+final class BatchNorm extends Operation
+{
+    public function __construct(\Buffers\TensorAggregate|string|null $x, \Buffers\TensorAggregate|null $weight = null, \Buffers\TensorAggregate|null $bias = null, float $eps = 1.0E-5) {}
+}
+
+/**
+ * The gradients of batch_norm's y (what grad() writes for it when only y has a gradient): dy, x, weight, bias and eps; results dx, dweight,
+ * dbias. Defined by its decomposition: grad() of batch_norm's.
+ *
+ * One operation: $e->op is Op::BatchNormGrad; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this
+ * class.
+ * Its results: ->dx, ->dweight, ->dbias (each an object of this class; $results has them all by name). The object is the first, ->dx.
+ * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, dy, x, weight, bias).
+ * Numerics: float: relative 1e-5 of the Float32 sums
+ * Gradient: the gradient of its decomposition
+ * @property-read Expression $dx result 0 ('dx' of the operation table)
+ * @property-read Expression $dweight result 1 ('dweight' of the operation table)
+ * @property-read Expression $dbias result 2 ('dbias' of the operation table)
+ */
+final class BatchNormGrad extends Operation
+{
+    public function __construct(\Buffers\TensorAggregate|string|null $dy, \Buffers\TensorAggregate|string|null $x, \Buffers\TensorAggregate|string|null $weight, \Buffers\TensorAggregate|string|null $bias, float $eps = 1.0E-5) {}
 }

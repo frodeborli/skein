@@ -199,6 +199,12 @@ function rms_norm_grad(\Buffers\TensorAggregate $dy, \Buffers\TensorAggregate $x
 /** the gradient of Softmax for $dy, the gradient of its result */
 function softmax_grad(\Buffers\TensorAggregate $dy, \Buffers\TensorAggregate $x, int $axis = -1): Expression {}
 /** the gradient of Silu for $dy, the gradient of its result */
+/** batch normalisation of x [N, C, ...] with the batch's statistics: [y, the mean [C], the biased variance [C]] (statistics in Float32); the running statistics are the caller's */
+function batch_norm(\Buffers\TensorAggregate $x, \Buffers\TensorAggregate|null $weight = null, \Buffers\TensorAggregate|null $bias = null, float $eps = 1e-5): array {}
+/** the gradients of batch_norm's y: dy, x, the weight and the bias: [dx, dweight, dbias] (a backend's backward kernels, else the gradient of batch_norm's decomposition) */
+function batch_norm_grad(\Buffers\TensorAggregate $dy, \Buffers\TensorAggregate $x, \Buffers\TensorAggregate $weight, \Buffers\TensorAggregate $bias, float $eps = 1e-5): array {}
+/** the gradients of conv2d: dy [N, O, Ho, Wo], x [N, C, H, W], the weight [O, C / groups, KH, KW] and conv2d's settings: [dx, dw] (a backend's backward kernels, else the gradient of conv2d's decomposition) */
+function conv2d_grad(\Buffers\TensorAggregate $dy, \Buffers\TensorAggregate $x, \Buffers\TensorAggregate $weight, array|int $stride = 1, array|int $padding = 0, array|int $dilation = 1, int $groups = 1): array {}
 function silu_grad(\Buffers\TensorAggregate $dy, \Buffers\TensorAggregate $x): Expression {}
 /** the gradient of Rope with respect to $x for $dy, the gradient of its result */
 function rope_grad(\Buffers\TensorAggregate $dy, \Buffers\TensorAggregate $x, \Buffers\TensorAggregate $positions, float $theta, int $rotaryDim = 0, bool $interleaved = false, array $scaling = []): Expression {}

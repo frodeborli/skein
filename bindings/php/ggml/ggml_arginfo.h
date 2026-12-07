@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: b4cae285e058309e29da9480ea6bd64f0a88e007 */
+ * Stub hash: 5b3765dd43e4da2a24693a243dadf57359a6ac9f */
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_ggml_Device___construct, 0, 0, 1)
 	ZEND_ARG_TYPE_INFO(0, name, IS_STRING, 0)

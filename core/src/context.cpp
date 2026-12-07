@@ -204,6 +204,16 @@ std::vector<OpDef> &defs()
 			{ "ssm_scan", SK_OP_NAMED, "the Mamba2 state space recurrence over T tokens (ggml's ssm_scan): per head h (group g = h / (H / G)) S_t = exp(dt_t A) S_{t-1} + dt_t x_t (x) B_t, y_t = S_t C_t with dt_t = softplus(the operand dt): x [B, T, H, P], dt [B, T, H] (before the softplus), A [H] (negative), B and C [B, T, G, N], the state [B, H, P, N]; results: y [B, T, H, P] and the new state, Float32 (Float64 for Float64). The skip connection D x is the caller's",
 				{ P("x", "float"), P("dt", "float"), P("A", "float"), P("B", "float"), P("C", "float"), P("state", "float") }, {}, { "y", "state" },
 				"float: relative 1e-4 (the dual form's and the recurrence's sums differ in order)", "", "(decomposition)" },
+			{ "conv2d_grad", SK_OP_NAMED, "the gradients of conv2d (what grad() writes for it): dy [N, O, Ho, Wo], x [N, C, H, W], weight [O, C / groups, KH, KW] and conv2d's attributes; results dx (x's type) and dw (the weight's). Defined by its decomposition: grad() of conv2d's. Its products as conv2d's (the matmul precision in force)",
+				{ P("dy", "float"), P("x", "float"), P("weight", "float") }, { A("stride_h", SK_ATTR_INT, "", true, 1), A("stride_w", SK_ATTR_INT, "", true, 1), A("pad_h", SK_ATTR_INT, "", true, 0), A("pad_w", SK_ATTR_INT, "", true, 0),
+				  A("dilation_h", SK_ATTR_INT, "", true, 1), A("dilation_w", SK_ATTR_INT, "", true, 1), A("groups", SK_ATTR_INT, "", true, 1) }, { "dx", "dw" },
+				"float: as conv2d's products (the matmul precision in force), the sums over positions in another order", "", "(decomposition)" },
+			{ "batch_norm", SK_OP_NAMED, "batch normalisation of x [N, C, ...] with the batch's statistics (torch.nn.functional.batch_norm in training): per channel the mean and the biased variance over N and every axis after C, (x - mean) * rsqrt(var + eps) * weight [C] + bias [C]; results y (x's dtype), the mean and the variance [C] (Float32; Float64 for Float64). Running statistics are the caller's",
+				{ P("x", "float"), P("weight", "float", true), P("bias", "float", true) }, { AF("eps", "", 1e-5) }, { "y", "mean", "var" },
+				"float: relative 1e-5 of the Float32 statistics (sums of many values: their order is the kernel's)", "BatchNormalization", "(decomposition)" },
+			{ "batch_norm_grad", SK_OP_NAMED, "the gradients of batch_norm's y (what grad() writes for it when only y has a gradient): dy, x, weight, bias and eps; results dx, dweight, dbias. Defined by its decomposition: grad() of batch_norm's",
+				{ P("dy", "float"), P("x", "float"), P("weight", "float"), P("bias", "float") }, { AF("eps", "", 1e-5) }, { "dx", "dweight", "dbias" },
+				"float: relative 1e-5 of the Float32 sums", "", "(decomposition)" },
 			{ "tensor", SK_OP_PSEUDO, "a captured tensor (sk_constant)", {}, {}, { "y" }, "", "", "" },
 		};
 	});

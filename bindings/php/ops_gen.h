@@ -85,6 +85,9 @@ ZEND_FUNCTION(Skein_topk);
 ZEND_FUNCTION(Skein_conv2d);
 ZEND_FUNCTION(Skein_group_norm);
 ZEND_FUNCTION(Skein_ssm_scan);
+ZEND_FUNCTION(Skein_conv2d_grad);
+ZEND_FUNCTION(Skein_batch_norm);
+ZEND_FUNCTION(Skein_batch_norm_grad);
 ZEND_METHOD(Skein_Reshape, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 0); }
 ZEND_METHOD(Skein_Permute, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 1); }
 ZEND_METHOD(Skein_BroadcastTo, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 2); }
@@ -169,6 +172,9 @@ ZEND_METHOD(Skein_Topk, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_P
 ZEND_METHOD(Skein_Conv2d, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 81); }
 ZEND_METHOD(Skein_GroupNorm, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 82); }
 ZEND_METHOD(Skein_SsmScan, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 83); }
+ZEND_METHOD(Skein_Conv2dGrad, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 84); }
+ZEND_METHOD(Skein_BatchNorm, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 85); }
+ZEND_METHOD(Skein_BatchNormGrad, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 86); }
 
 #include "ops_arginfo.h"
 
@@ -184,6 +190,9 @@ static const char *const ps_groups_Cond[] = { "results", NULL };
 static const char *const ps_groups_CustomVjp[] = { "results", NULL };
 static const char *const ps_results_Topk[] = { "values", "indices", NULL };
 static const char *const ps_results_SsmScan[] = { "y", "state", NULL };
+static const char *const ps_results_Conv2dGrad[] = { "dx", "dw", NULL };
+static const char *const ps_results_BatchNorm[] = { "y", "mean", "var", NULL };
+static const char *const ps_results_BatchNormGrad[] = { "dx", "dweight", "dbias", NULL };
 
 const ps_op_class ps_op_classes[] = {
 	{ "Skein\\Reshape", PS_OP_Reshape, zif_Skein_reshape, 0x1u, class_Skein_Reshape_methods, NULL, NULL },
@@ -270,6 +279,9 @@ const ps_op_class ps_op_classes[] = {
 	{ "Skein\\Conv2d", PS_OP_Conv2d, zif_Skein_conv2d, 0x3u, class_Skein_Conv2d_methods, NULL, NULL },
 	{ "Skein\\GroupNorm", PS_OP_GroupNorm, zif_Skein_group_norm, 0x1u, class_Skein_GroupNorm_methods, NULL, NULL },
 	{ "Skein\\SsmScan", PS_OP_SsmScan, zif_Skein_ssm_scan, 0x3fu, class_Skein_SsmScan_methods, ps_results_SsmScan, NULL },
+	{ "Skein\\Conv2dGrad", PS_OP_Conv2dGrad, zif_Skein_conv2d_grad, 0x7u, class_Skein_Conv2dGrad_methods, ps_results_Conv2dGrad, NULL },
+	{ "Skein\\BatchNorm", PS_OP_BatchNorm, zif_Skein_batch_norm, 0x1u, class_Skein_BatchNorm_methods, ps_results_BatchNorm, NULL },
+	{ "Skein\\BatchNormGrad", PS_OP_BatchNormGrad, zif_Skein_batch_norm_grad, 0xfu, class_Skein_BatchNormGrad_methods, ps_results_BatchNormGrad, NULL },
 };
 const size_t ps_nop_classes = sizeof ps_op_classes / sizeof *ps_op_classes;
 

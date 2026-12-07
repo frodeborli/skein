@@ -8,8 +8,8 @@
 struct ggml_backend;
 struct ggml_tensor;
 
-enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6, VIS_GEGLU = 7, VIS_ATTENTION_GRAD = 8, VIS_CROSS_ENTROPY = 9, VIS_CROSS_ENTROPY_GRAD = 10 };
-enum { VIS_W_F16 = 0, VIS_W_BF16 = 1 };
+enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6, VIS_GEGLU = 7, VIS_ATTENTION_GRAD = 8, VIS_CROSS_ENTROPY = 9, VIS_CROSS_ENTROPY_GRAD = 10, VIS_CONV2D_GRAD = 11, VIS_BATCH_NORM = 12, VIS_BATCH_NORM_GRAD = 13 };
+enum { VIS_W_F16 = 0, VIS_W_BF16 = 1, VIS_W_F32 = 2 };   /* (VIS_W_F32, widen round 11: a Float32 weight as it is, conv2d's staged path; exact: Float32 products, else TF32) */
 
 struct VisOp {
 	int kind = 0;
@@ -47,6 +47,11 @@ struct VisOp {
 	 * not count); the mean over the rows that count, or the sum (ce_sum). The layouts of the results: vision.cu, cross_entropy() */
 	int64_t ce_V = 0;
 	bool ce_sum = false;
+	/* conv2d_grad (widen round 11): srcs dy [N, O, Ho, Wo], x [N, C, H, W], w [O, C, KH, KW] (Float32, contiguous; conv2d's geometry fields); the result one
+	 * buffer [dx | dw] (Float32). exact: Float32 products (else TF32, as ggml-cuda's Float32 products) */
+	bool exact = false;
+	/* batch_norm (widen round 11): srcs x [N, C, S], weight [C] and bias [C] or none (Float32); the result [y | mean [C] | biased var [C]]. Its
+	 * gradient: srcs dy, x, weight, mean, var; the result [dx | dweight | dbias]. N, C, S, eps, weight, bias */
 };
 
 /* whether the implicit convolution kernel takes this geometry */

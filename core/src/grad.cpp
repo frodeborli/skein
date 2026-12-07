@@ -97,6 +97,8 @@ const char *grad_contract(int op)
 		if (op == SKOP_ATTENTION) return "attention_grad (a backward kernel, or the gradient of the decomposition: its definition); the mask: none";
 		if (op == SKOP_RMS_NORM) return "rms_norm_grad with a weight (a backward kernel, or the gradient of the decomposition); without: the gradient of its decomposition";
 		if (op == SKOP_SOFTMAX || op == SKOP_SILU) return "its _grad operation (a backward kernel, or the gradient of the decomposition)";
+		if (op == SKOP_BATCH_NORM) return "with a weight and a bias, y alone differentiated: batch_norm_grad (backward kernels, or the gradient of the decomposition); else the gradient of its decomposition";
+		if (op == SKOP_CONV2D) return "x and the weight: conv2d_grad (backward kernels, or the gradient of the decomposition); the bias: dy summed over N, Ho and Wo";
 		if (op == SKOP_ROPE) return "x: rope_grad (a backward kernel, or the gradient of the decomposition); the positions and the frequency factors: none";
 		if (op == SKOP_CROSS_ENTROPY) return "logits: cross_entropy_grad (a backward kernel, or the gradient of the decomposition); the targets: none";
 		if (op == SKOP_COND) return "a cond of the branches' gradients (the chosen branch computed again); the predicate: none";
@@ -493,19 +495,38 @@ std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &se
 				if (!asked.count(x)) grads.erase(x);
 				continue;
 			}
+			if (x->op == SKOP_BATCH_NORM && x->n == 3 && gk.size() == 3 && gk[0].p && !gk[1].p && !gk[2].p && x->in[0] != x->in[1] && x->in[0] != x->in[2] && !getenv("SKEIN_NO_BATCH_NORM_GRAD")) {
+				/* (widen round 11) batch_norm with a weight and a bias, only y differentiated (the running statistics are updates, not part of the
+				 * loss): batch_norm_grad (a backend's backward kernels, else the gradient of the decomposition). SKEIN_NO_BATCH_NORM_GRAD=1: the latter */
+				std::vector<sk_operand> v(4);
+				v[0].kind = SK_OPERAND_EXPR; v[0].u.expr = gk[0].p;
+				for (uint32_t k = 0; k < 3; k++) { v[k + 1].kind = SK_OPERAND_EXPR; v[k + 1].u.expr = x->in[k]; }
+				sk_expr *r[3] = { nullptr, nullptr, nullptr };
+				if (sk_apply(b.ctx, b.id("batch_norm_grad"), v.data(), v.size(), x->ext->attrs.v.data(), x->ext->attrs.v.size(), r, 3) != SK_OK) raise_last();
+				share.assign(x->n, Ref());
+				for (uint32_t k = 0; k < 3; k++) { share[k] = Ref(r[k]); if (is_diff(x->in[k]->t.dtype)) acc(x->in[k], share[k]); }
+				if (!asked.count(x)) grads.erase(x);
+				continue;
+			}
 			{   /* rms_norm (with a weight), softmax, silu, rope, cross_entropy: their gradient operation (a backend's backward kernel, else the gradient of
 			     * the decomposition): dy first, then the operation's operands; results the gradients of x (and the weight), the rest none */
 				int gop = x->op == SKOP_RMS_NORM && x->n == 2 && x->in[0] != x->in[1] ? SKOP_RMS_NORM_GRAD : x->op == SKOP_SOFTMAX ? SKOP_SOFTMAX_GRAD : x->op == SKOP_SILU ? SKOP_SILU_GRAD
-					: x->op == SKOP_ROPE ? SKOP_ROPE_GRAD : x->op == SKOP_CROSS_ENTROPY ? SKOP_CROSS_ENTROPY_GRAD : -1;
+					: x->op == SKOP_ROPE ? SKOP_ROPE_GRAD : x->op == SKOP_CROSS_ENTROPY ? SKOP_CROSS_ENTROPY_GRAD
+					: x->op == SKOP_CONV2D && x->in[0] != x->in[1] && !getenv("SKEIN_NO_CONV2D_GRAD") ? SKOP_CONV2D_GRAD : -1;   /* (widen round 11: conv2d_grad; SKEIN_NO_CONV2D_GRAD=1: the gradient of the decomposition) */
 				if (gop >= 0 && gk[0].p && named_noutputs(x->op) == 1) {
-					std::vector<sk_operand> v(x->n + 1);
+					const uint32_t nin = gop == SKOP_CONV2D_GRAD ? 2 : x->n;   /* (conv2d's bias: the sum of dy over N, Ho and Wo, below) */
+					std::vector<sk_operand> v(nin + 1);
 					v[0].kind = SK_OPERAND_EXPR; v[0].u.expr = gk[0].p;
-					for (uint32_t k = 0; k < x->n; k++) { v[k + 1].kind = SK_OPERAND_EXPR; v[k + 1].u.expr = x->in[k]; }
+					for (uint32_t k = 0; k < nin; k++) { v[k + 1].kind = SK_OPERAND_EXPR; v[k + 1].u.expr = x->in[k]; }
 					uint32_t ng = named_noutputs(gop);
 					sk_expr *r[2] = { nullptr, nullptr };
 					if (sk_apply(b.ctx, b.id(named_name(gop)), v.data(), v.size(), x->ext->attrs.v.data(), x->ext->attrs.v.size(), r, ng) != SK_OK) raise_last();
 					share.assign(x->n, Ref());
 					for (uint32_t k = 0; k < ng; k++) share[k] = Ref(r[k]);
+					if (gop == SKOP_CONV2D_GRAD && x->n > 2) {
+						Ref db = b.sum(gk[0], { 0, 2, 3 }, false);
+						share[2] = dtype(db) != x->in[2]->t.dtype ? b.cast(db, x->in[2]->t.dtype) : db;
+					}
 					for (uint32_t k = 0; k < x->n && k < share.size(); k++) if (share[k].p && is_diff(x->in[k]->t.dtype)) acc(x->in[k], share[k]);
 					if (!asked.count(x)) grads.erase(x);
 					continue;
