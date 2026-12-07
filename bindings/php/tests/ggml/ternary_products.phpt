@@ -1,5 +1,5 @@
 --TEST--
-ggml: Q2_0, Q1_0 and IQ4_NL weights (GGUF types 42, 41, 20: the ternary bonsai-2 files are Q2_0) on every ggml device: a product with the dequantised weight equals the reference backend's within 1e-6 (one, five and forty rows); with llama.cpp's Q8_1 activation (numerics 'llama.cpp': ggml's integer products) within 1e-5 of the reference's product of the same quantised activation (forty rows: 1e-3, ggml-cuda's MMQ quantising a Q2_0 product's activation itself, its d in Float32, as llama.cpp; it was held as Q8_0 and dequantised first, ternary round 2); a lookup of rows in a Q2_0 table is the reference's dequantisation bit for bit
+ggml: Q2_0, Q1_0 and IQ4_NL weights (GGUF types 42, 41, 20: the ternary bonsai-2 files are Q2_0) on every ggml device: a product with the dequantised weight at matmul precision 'highest' equals the reference backend's within 1e-6 (one, five and forty rows; at the default precision a device may round the activation to TF32, ternary round 4); with llama.cpp's Q8_1 activation (numerics 'llama.cpp': ggml's integer products) within 1e-5 of the reference's product of the same quantised activation (forty rows: 1e-3, ggml-cuda's MMQ quantising a Q2_0 product's activation itself, its d in Float32, as llama.cpp; it was held as Q8_0 and dequantised first, ternary round 2); a lookup of rows in a Q2_0 table is the reference's dequantisation bit for bit
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !(Skein\backends()['ggml'] ?? [])) die('skip needs the ggml plugin'); ?>
 --FILE--
@@ -24,7 +24,10 @@ foreach (['q2_0' => [64, 18], 'q1_0' => [128, 18], 'iq4_nl' => [32, 18]] as $f =
     foreach ([1, 5, 40] as $T) {   // (40: ggml-cuda's MMQ; a Q2_0 product there takes the activation's source, ternary round 2)
         $x = nop_rand([$T, $K], 2);
         $in = new Input('x', DType::Float32, [$T, $K]);
-        $g = new Graph(['y' => new MatMul($in, $wt)]);
+        /* ('exact': at matmul precision 'highest', Float32's product of the dequantised weight, which the 1e-6 bound is; at the default ('medium')
+         * a device's batched products may round the activation to TF32's 11 bits: the RTX PRO 6000's did, 1.5e-4, within that precision's contract.
+         * ternary round 4) */
+        $g = new Graph(['y' => new MatMul($in, $wt, Skein\Precision::Highest)]);
         $q = new Graph(['y' => new MatMul(new Cast(new Cast($in, 'q8_1'), DType::Float32), $wt)]);
         $want = nop_flat((new Project(backend: 'reference'))->compute($g, ['x' => $x])[0]);
         $wantq = nop_flat((new Project(backend: 'reference'))->compute($q, ['x' => $x])[0]);
