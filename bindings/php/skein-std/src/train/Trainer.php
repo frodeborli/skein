@@ -116,12 +116,14 @@ final class Trainer
          * value on another device of the same backend is moved too: made by the default project they were on the first GPU, and only the
          * class of the device was compared, so a step given ggml-cpu alone kept them and the optimizer's state on ggml-cuda:0 ("no memory on
          * ggml-cuda:0") */
+        $names = isset($this->options['devices']) ? (array_is_list($this->options['devices']) ? $this->options['devices'] : array_keys($this->options['devices'])) : [];
+        [$b1, $d1] = isset($this->options['device']) ? [$this->backend, $this->options['device']] : (count($names) === 1 ? explode(':', $names[0], 2) + [1 => null] : [null, null]);   /* (one device: named alone, or the one target of a placement with a cap) */
         $dev = match (true) {
-            $this->backend === 'ggml' && isset($this->options['device']) => new \Skein\ggml\Device($this->options['device']),
-            $this->backend === 'pjrt' && isset($this->options['device']) => new \Skein\pjrt\Device($this->options['device']),
+            $b1 === 'ggml' && $d1 !== null => new \Skein\ggml\Device($d1),
+            $b1 === 'pjrt' && $d1 !== null => new \Skein\pjrt\Device($d1),
             default => null,
         };
-        $this->model = $model instanceof CausalLM ? $model->trainable($this->precision, project: $dev ? new \Skein\Project(["{$this->backend}:{$this->options['device']}"]) : null) : $model;
+        $this->model = $model instanceof CausalLM ? $model->trainable($this->precision, project: $dev ? new \Skein\Project(["$b1:$d1"]) : null) : $model;
         $away = fn(Tensor $v) => $v->buffer->device->hostAccessible || get_class($v->buffer->device) !== get_class($dev) || ($v->buffer->device->name ?? null) !== ($dev->name ?? null);   /* (in host memory, or another device: by name, ggml-cpu:0 and ggml-cuda:0 are one class) */
         if ($dev && !$dev->hostAccessible) {
             foreach ($this->parameters + $this->buffers as $p) if ($away($p->value)) $p->value = $p->value->to($dev);
