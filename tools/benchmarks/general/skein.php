@@ -9,6 +9,7 @@
  *   php skein.php greedy <model> <prompts.json> [new tokens, 128]   the greedy tokens of each of the eight greedy prompts
  * <model>: a GGUF file (Float32 activations, its own block formats) or a model directory, its dense weights held in the checkpoint's dtype (bfloat16:
  * BFloat16; a 4-bit checkpoint: Float16, its scales' dtype). PLAN_OPTS='{"...": ...}' adds plan options (the specialised kernels switched off).
+ * BATCH_STATS=1 (batch): after each B, the dynamic batching's measures (Project::stats(): busy and idle shares, pass times, the callers' turnaround) on stderr.
  * prompts.json: prompts.py's (the model's own tokenizer's ids).
  */
 require (getenv('SKEIN_STD') ?: __DIR__ . '/../../../bindings/php/skein-std') . '/vendor/autoload.php';
@@ -51,6 +52,10 @@ if ($mode === 'batch') {
         $dec = 0;
         foreach ($times as $t) foreach ($t as $x) if ($x > $start) $dec++;
         echo json_encode(['contender' => 'skein', 'B' => $b, 'decode_tok_s' => round($dec / ($end - $start), 1), 'per_sequence_tok_s' => round($dec / $b / ($end - $start), 1)]), "\n";
+        if (getenv('BATCH_STATS')) {   // (BATCH_STATS=1: the dynamic batching's measures since the start, Project::stats(): the device's busy and idle shares, the pass times, the callers' turnaround)
+            $find = function ($a) use (&$find) { if (!is_array($a)) return null; if (isset($a['turnaround_ms'])) return $a; foreach ($a as $v) if ($r = $find($v)) return $r; return null; };
+            fwrite(STDERR, json_encode(['B' => $b] + ($find($gen->stats()) ?? [])) . "\n");
+        }
     }
 } elseif ($mode === 'prefill') {
     $n = (int)$argv[4]; $p = $P["p$n"];
