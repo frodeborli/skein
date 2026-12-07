@@ -1,6 +1,6 @@
 --TEST--
-placement (widen round 10): a host target (ggml-cpu) may take what the process may still have (under its cgroup's memory limit, and what the
-system has available) and the program's inputs already in host memory, not the machine's whole memory: a program larger than that is refused
+placement (widen round 10): a host target (ggml-cpu) may take what the process may still have (under its cgroup's memory limit; round 11: what it
+holds less its page cache, and not the system's MemAvailable) and the program's inputs already in host memory: a program larger than that is refused
 before anything is allocated (DoesNotFitException), not killed at the limit. A Qwen3-0.6B training step's CPU stage, estimated at 33 GB on a
 host target of 64.7 GB while the process ran under a 40 GB limit, was killed (runs/widen/r10/q-split4.out). SKEIN_TEST_HOST_LEFT: the test hook
 for what is left

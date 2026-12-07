@@ -25,6 +25,9 @@
 #include <cstddef>
 #include <functional>
 #include <map>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <set>
 #include <unistd.h>
 #include <condition_variable>
@@ -101,10 +104,13 @@ std::string opt_val_of(const std::string &o) { size_t e = o.find('='); return e 
 /* (round 99) whether a target is a GPU is what its backend says (sk_backend_device.kind, ABI 8), never its name: a device that is not one
  * (a CPU device, one of unknown kind, the host) plans as a CPU. The name only picks, among GPUs, the defaults of a device without a
  * profile entry (the API it is reached through: CUDA, Vulkan, HIP, Metal; another API: Vulkan's) */
-/* (widen round 10) the host memory a run may still take: what is left under the process's cgroup limit (memory.max less memory.current, of its
- * cgroup and each parent, cgroup v2), and no more than the system has available. The machine's whole memory, 64.7 GB here, was a host target's,
- * while the process ran under a 40 GB limit and held 3.6 GB already; a training step's CPU stage of 33 GB (estimated) was killed at the limit
- * (runs/widen/r10/q-split4.out). UINT64_MAX: unknown */
+/* (widen round 10) the host memory a run may still take: what is left under the process's cgroup limit (memory.max, of its cgroup and each parent,
+ * cgroup v2). The machine's whole memory, 64.7 GB here, was a host target's, while the process ran under a 40 GB limit and held 3.6 GB already;
+ * a training step's CPU stage of 33 GB (estimated) was killed at the limit (runs/widen/r10/q-split4.out).
+ * (widen round 11) What is used is what the process cannot give back: the cgroup's memory less its file pages (the page cache of the model
+ * files read, which the kernel reclaims at the limit), after the allocator's free memory went back (malloc_trim). The system's MemAvailable is
+ * no limit: a cap is a limit, free memory elsewhere on the machine is not, and with it a placement changed with other processes' load (skein-std's
+ * ProjectTest 'step 8' rows were refused with 1.6 GB "available" inside the whole suite and passed alone). UINT64_MAX: no limit known */
 struct PPlan;
 static bool gpu_memory(const PPlan *pl, const DLDevice &d);
 static uint64_t host_memory_left()
@@ -121,6 +127,26 @@ static uint64_t host_memory_left()
 		fclose(m);
 		return ok;
 	};
+	auto file_pages = [](const std::string &fn) {   /* memory.stat: active_file + inactive_file (the page cache; shmem is not among them) */
+		uint64_t n = 0;
+		if (FILE *m = fopen(fn.c_str(), "r")) {
+			char line[256];
+			while (fgets(line, sizeof line, m))
+				if (!strncmp(line, "active_file ", 12)) n += strtoull(line + 12, nullptr, 10);
+				else if (!strncmp(line, "inactive_file ", 14)) n += strtoull(line + 14, nullptr, 10);
+			fclose(m);
+		}
+		return n;
+	};
+	bool trimmed = false;
+	if (const char *t = getenv("SKEIN_TEST_CGROUP")) {   /* (a test hook: a directory with memory.max, memory.current and memory.stat, the only level) */
+		uint64_t mx = 0, cur = 0;
+		if (num(std::string(t) + "/memory.max", mx) && num(std::string(t) + "/memory.current", cur)) {
+			const uint64_t fp = file_pages(std::string(t) + "/memory.stat"), used = cur > fp ? cur - fp : 0;
+			left = mx > used ? mx - used : 0;
+		}
+		return left;
+	}
 	if (FILE *f = fopen("/proc/self/cgroup", "r")) {
 		char line[4096];
 		while (fgets(line, sizeof line, f)) {
@@ -129,7 +155,16 @@ static uint64_t host_memory_left()
 			while (!path.empty() && (path.back() == '\n' || path.back() == '/')) path.pop_back();
 			for (;;) {
 				uint64_t mx = 0, cur = 0;
-				if (num("/sys/fs/cgroup" + path + "/memory.max", mx) && num("/sys/fs/cgroup" + path + "/memory.current", cur)) left = std::min(left, mx > cur ? mx - cur : 0);
+				const std::string dir = "/sys/fs/cgroup" + path;
+				if (num(dir + "/memory.max", mx)) {
+#ifdef __GLIBC__
+					if (!trimmed) { malloc_trim(0); trimmed = true; }   /* (the allocator's free memory, back before it is counted) */
+#endif
+					if (num(dir + "/memory.current", cur)) {
+						const uint64_t fp = file_pages(dir + "/memory.stat"), used = cur > fp ? cur - fp : 0;
+						left = std::min(left, mx > used ? mx - used : 0);
+					}
+				}
 				size_t k = path.rfind('/');
 				if (path.empty() || k == std::string::npos) break;
 				path.resize(k);
@@ -137,13 +172,39 @@ static uint64_t host_memory_left()
 		}
 		fclose(f);
 	}
-	if (FILE *f = fopen("/proc/meminfo", "r")) {
-		char line[256];
-		while (fgets(line, sizeof line, f)) if (!strncmp(line, "MemAvailable:", 13)) { left = std::min<uint64_t>(left, strtoull(line + 13, nullptr, 10) * 1024); break; }
+	(void)trimmed;
+#endif
+	return left;
+}
+
+/* (widen round 11) the process's cgroup limit (the smallest memory.max of its cgroup and its parents): what a host target plans against, the same
+ * on every run of one program under one cap. UINT64_MAX: none */
+static uint64_t host_memory_cap()
+{
+	uint64_t cap = UINT64_MAX;
+#ifdef __linux__
+	if (getenv("SKEIN_TEST_HOST_LEFT") || getenv("SKEIN_TEST_CGROUP")) return cap;   /* (the test hooks: only what is left) */
+	if (FILE *f = fopen("/proc/self/cgroup", "r")) {
+		char line[4096];
+		while (fgets(line, sizeof line, f)) {
+			if (strncmp(line, "0::", 3)) continue;
+			std::string path(line + 3);
+			while (!path.empty() && (path.back() == '\n' || path.back() == '/')) path.pop_back();
+			for (;;) {
+				if (FILE *m = fopen(("/sys/fs/cgroup" + path + "/memory.max").c_str(), "r")) {
+					char b[64] = "";
+					if (fgets(b, sizeof b, m) && b[0] >= '0' && b[0] <= '9') cap = std::min<uint64_t>(cap, strtoull(b, nullptr, 10));
+					fclose(m);
+				}
+				size_t k = path.rfind('/');
+				if (path.empty() || k == std::string::npos) break;
+				path.resize(k);
+			}
+		}
 		fclose(f);
 	}
 #endif
-	return left;
+	return cap;
 }
 
 int kind_of(const sk_backend_device *d, const std::string &dev, bool host)
@@ -888,24 +949,24 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 	caps.clear();
 	for (size_t i = 0; i < pl->targets.size(); i++) if (!pl->targets[i]->failed) { ac.devs.push_back(pl->targets[i].get()); caps.push_back(pl->caps[i]); }
 	if (ac.devs.empty()) return pfail(SK_E_DEVICE, "Every target of the placement failed at run time (%zu of them): there is nothing left to run on", pl->targets.size());
-	if (!getenv("SKEIN_PLACE_NO_HOST_LIMIT")) {   /* (widen round 10) a host target: what the process may still take, and the program's inputs already in host memory
-		                                          * (counted by the plan as the stage's state). SKEIN_PLACE_NO_HOST_LIMIT=1: the machine's memory, as before */
-		uint64_t left = UINT64_MAX;
-		bool asked = false;
+	/* (widen round 10) a host target: what the process may take, and the program's inputs already in host memory (counted by the plan as the
+	 * stage's state). (widen round 11) The plan is made against the cgroup's limit, so that it is the same on every run of one program under one
+	 * cap; what the process still has (host_memory_left()) only refuses a plan whose host stages need more (below). SKEIN_PLACE_NO_HOST_LIMIT=1:
+	 * the machine's memory, as before round 10 */
+	const bool host_limit = !getenv("SKEIN_PLACE_NO_HOST_LIMIT");
+	std::vector<uint64_t> host_in(ac.devs.size(), 0);
+	if (host_limit) {
+		const uint64_t cap = host_memory_cap();
 		for (size_t d = 0; d < ac.devs.size(); d++) {
 			if (ac.devs[d]->kind != PL_CPU) continue;
-			if (!asked) { left = host_memory_left(); asked = true; }
-			if (left == UINT64_MAX) break;
-			uint64_t here = left;
 			for (uint32_t j = 0; inputs && j < pl->prog->ninputs; j++) {
 				const DLManagedTensorVersioned *x = inputs[j];
 				if (!x || (!device_is_host(x->dl_tensor.device) && device_name_of(x->dl_tensor.device) != ac.devs[d]->device)) continue;
 				uint64_t n = (x->dl_tensor.dtype.bits * (uint64_t)x->dl_tensor.dtype.lanes + 7) / 8;
 				for (int a = 0; a < x->dl_tensor.ndim; a++) n *= (uint64_t)x->dl_tensor.shape[a];
-				here += n;
+				host_in[d] += n;
 			}
-			if (!caps[d] || here < caps[d]) caps[d] = here;
-			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: %s may take %.2f GB of host memory (left to the process, and its inputs there)\n", ac.devs[d]->name, here / 1e9);
+			if (cap != UINT64_MAX && (!caps[d] || cap < caps[d])) caps[d] = cap;
 		}
 	}
 	memset(&in, 0, sizeof in);
@@ -1005,6 +1066,20 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		fail_detail(st, err, out.fit_detail);
 		pl_place_free(&out);
 		return st;
+	}
+	if (host_limit) for (size_t d = 0; d < ac.devs.size(); d++) {   /* (widen round 11) the host stages against what the process still has */
+		if (ac.devs[d]->kind != PL_CPU) continue;
+		uint64_t need = 0;
+		for (uint32_t k = 0; k < out.n; k++) if (out.st[k].dev == ac.devs[d]) need += out.st[k].weights + out.st[k].state + out.st[k].acts;
+		if (!need) continue;
+		const uint64_t left = host_memory_left();
+		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: %s needs %.2f GB of host memory; the process may still take %.2f GB (and its inputs there, %.2f GB)\n", ac.devs[d]->name, need / 1e9, left == UINT64_MAX ? -1.0 : left / 1e9, host_in[d] / 1e9);
+		if (left == UINT64_MAX || need <= left + host_in[d]) continue;
+		snprintf(err, sizeof err, "The program does not fit: its stages on %s need %.2f GB of host memory, and the process may still take %.2f GB (its cgroup's limit less what it holds) beside its inputs there (%.2f GB)",
+			ac.devs[d]->name, need / 1e9, left / 1e9, host_in[d] / 1e9);
+		fail_detail(SK_E_DOES_NOT_FIT, err, nullptr);
+		pl_place_free(&out);
+		return SK_E_DOES_NOT_FIT;
 	}
 	return SK_OK;
 }
