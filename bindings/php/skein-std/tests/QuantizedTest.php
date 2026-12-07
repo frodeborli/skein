@@ -265,3 +265,28 @@ t('ternary round 3: a Qwen3.5 checkpoint with its value heads grouped (Hugging F
     check(flat($wt->get('model.layers.0.linear_attn.in_proj_a.weight')) === [...array_slice($a, 0, 64), ...array_slice($a, 128, 64), ...array_slice($a, 64, 64), ...array_slice($a, 192, 64)], 'in_proj_a rows 0 2 1 3');
     array_map('unlink', glob("$tmp/*")); rmdir($tmp);
 });
+
+t('ternary round 5: the zero points of a reordered 4-bit layer are repacked from the file\'s tensor and kept under its key, not under the order\'s: round 3 kept the repack of the reordered zero points under the order\'s key, round 5 reorders the repack in the graph, and read through the same key a cache directory from round 3 gave zero points reordered twice (Qwen3.8-27B AWQ: 21 of 660 greedy tokens equal to vLLM\'s)', function () {
+    $dir = sys_get_temp_dir() . '/zr' . getmypid(); @mkdir($dir);
+    $cache = "$dir/cache";
+    $old = getenv('SKEIN_STD_CACHE_DIR');
+    putenv("SKEIN_STD_CACHE_DIR=$cache");
+    try {
+        // 256 rows of 1024 in groups of 32: 4 KB of repacked zero points, the size derived() keeps in the cache directory
+        [, $path] = make_pack_quantized($dir, 'l', 256, 1024, 32, true, 5);
+        $w = new Weights($path);
+        $order = range(15, 0, -1);   // 16 blocks of 16 rows, reversed (2 packed rows a block of the zero points)
+        $r = $w->reordered(['l.weight_packed' => [0, 16, $order], 'l.weight_zero_point' => [0, 2, $order]]);
+        $z = flat(new Skein\Cast(Quantized::operands($w, 'l', DType::Float32)[2], DType::Int32));
+        $files = glob("$cache/*.bin");
+        $zr = flat(new Skein\Cast(Quantized::operands($r, 'l', DType::Float32)[2], DType::Int32));
+        $want = [];
+        foreach ($order as $blk) $want = [...$want, ...array_slice($z, $blk * 16 * 32, 16 * 32)];
+        check($zr === $want, 'the reordered layer\'s zero points are the file\'s, reordered once');
+        check(count($files) === 1 && glob("$cache/*.bin") === $files, 'one repack of the zero points in the cache directory, the file\'s: ' . count(glob("$cache/*.bin")) . ' files');
+    } finally {
+        $old === false ? putenv('SKEIN_STD_CACHE_DIR') : putenv("SKEIN_STD_CACHE_DIR=$old");
+        array_map('unlink', glob("$cache/*") ?: []); @rmdir($cache);
+        array_map('unlink', glob("$dir/*.safetensors") ?: []); @rmdir($dir);
+    }
+});

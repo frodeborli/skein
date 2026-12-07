@@ -350,7 +350,13 @@ class Weights
         return getenv('SKEIN_STD_CACHE_DIR') ?: (getenv('HOME') ?: sys_get_temp_dir()) . '/.cache/skein-std';
     }
 
-    public function derived(string $name, string $kind, int $bytes, callable $make): Buffer
+    /**
+     * Bytes made from the tensor $name by $make, kept in the cache directory (from 4 KB) under the checkpoint file, the tensor, $kind and the
+     * tensor's variant(): what reordered() made of it. $stored: made from the file's tensor as it is stored (stored()), whatever its order; the key
+     * leaves the variant out (ternary round 5: the zero points of a reordered 4-bit layer are repacked from the file's and reordered in the graph;
+     * under the order's key a cache directory of round 3 held them reordered already, and they were reordered twice).
+     */
+    public function derived(string $name, string $kind, int $bytes, callable $make, bool $stored = false): Buffer
     {
         $dir = self::cacheDir();
         $e = $this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name' in {$this->path}");
@@ -358,7 +364,7 @@ class Weights
         if ($bytes < 4096 || (!is_dir($dir) && !@mkdir($dir, 0777, true) && !is_dir($dir))) {
             return $make()->readOnly();
         }
-        $file = $dir . '/' . sha1(implode("\0", [realpath($e['file']), filesize($e['file']), filemtime($e['file']), $e['offset'], $name, $kind . (isset($e['variant']) ? '|' . $e['variant'] : '')])) . '.bin';
+        $file = $dir . '/' . sha1(implode("\0", [realpath($e['file']), filesize($e['file']), filemtime($e['file']), $e['offset'], $name, $kind . (isset($e['variant']) && !$stored ? '|' . $e['variant'] : '')])) . '.bin';
         if (!is_file($file) || filesize($file) !== $bytes) {
             $buf = $make();
             $tmp = $file . '.' . getmypid() . '.tmp';

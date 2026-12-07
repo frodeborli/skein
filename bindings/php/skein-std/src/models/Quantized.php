@@ -43,7 +43,7 @@ final class Quantized
         // the packed integers are the nibbles of the weight, byte for byte (the first feature of eight in the low bits): a UInt4 view of the same mapped memory
         $b = $packed->buffer->view(DType::UInt4, [$n, $k]);
         $zeros = $w->has("$name.weight_zero_point")
-            ? $w->derived("$name.weight_zero_point", 'nbits-zeros', intdiv($n * $nb, 2), fn() => repack_zero_points($w->stored("$name.weight_zero_point"), $n, $nb)->buffer)->view(DType::UInt4, [$n, $nb])
+            ? $w->derived("$name.weight_zero_point", 'nbits-zeros', intdiv($n * $nb, 2), fn() => repack_zero_points($w->stored("$name.weight_zero_point"), $n, $nb)->buffer, stored: true)->view(DType::UInt4, [$n, $nb])
             : null;
         // (ternary round 5) reordered() parts: reordered in the graph, in nibbles (a packed Int32 holds eight along the last axis of weight_packed
         // and along the first of weight_zero_point); libskein folds each into a weight of its own
