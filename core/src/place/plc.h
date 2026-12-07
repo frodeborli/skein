@@ -127,6 +127,14 @@ typedef struct {
 	bool no_apart;                     /* program-order stages only: nothing kept apart (the option keep_apart => false) */
 	bool units_asked;                  /* a target's backend answered units(): a gather of weights is folded out of the estimate only where it says a group (an indexed product) */
 	bool lookups_on_device;            /* the option lookup_tables: "device": tables only looked up in stay with the work (round 67; default: host memory) */
+	/* optional (widen round 10), nsteps: a result the run writes into the memory of one of its inputs (computeInto() with a state as its own
+	 * destination: an optimizer's new weights and moments), and ndev: the targets that memory is on. On such a target the result takes no memory
+	 * beyond the input's (the backend computes it there); elsewhere it is made and copied back. NULL: none */
+	const bool *in_place; const bool *in_place_dev;
+	/* optional (widen round 10): ninputs, an input in a GPU's memory; nsteps, a result whose destination is in a GPU's memory; ndev, a host
+	 * target (its stage takes such an input through a host copy that its backend copies again, and makes such a result in its own memory
+	 * before it goes through the host: each held twice there). NULL: none */
+	const bool *input_away, *out_away, *host_dev;
 	const bool *off;                   /* internal (pl_place): nsteps, steps that another stage of the plan computes (the planner leaves them out) */
 	void (*probe)(void *ctx, pl_target *t);
 	void *ctx;

@@ -101,6 +101,51 @@ std::string opt_val_of(const std::string &o) { size_t e = o.find('='); return e 
 /* (round 99) whether a target is a GPU is what its backend says (sk_backend_device.kind, ABI 8), never its name: a device that is not one
  * (a CPU device, one of unknown kind, the host) plans as a CPU. The name only picks, among GPUs, the defaults of a device without a
  * profile entry (the API it is reached through: CUDA, Vulkan, HIP, Metal; another API: Vulkan's) */
+/* (widen round 10) the host memory a run may still take: what is left under the process's cgroup limit (memory.max less memory.current, of its
+ * cgroup and each parent, cgroup v2), and no more than the system has available. The machine's whole memory, 64.7 GB here, was a host target's,
+ * while the process ran under a 40 GB limit and held 3.6 GB already; a training step's CPU stage of 33 GB (estimated) was killed at the limit
+ * (runs/widen/r10/q-split4.out). UINT64_MAX: unknown */
+struct PPlan;
+static bool gpu_memory(const PPlan *pl, const DLDevice &d);
+static uint64_t host_memory_left()
+{
+	uint64_t left = UINT64_MAX;
+	if (const char *t = getenv("SKEIN_TEST_HOST_LEFT")) return strtoull(t, nullptr, 10);   /* (a test hook: what is left, in bytes) */
+#ifdef __linux__
+	auto num = [](const std::string &fn, uint64_t &v) {
+		FILE *m = fopen(fn.c_str(), "r");
+		if (!m) return false;
+		char b[64] = "";
+		bool ok = fgets(b, sizeof b, m) && b[0] >= '0' && b[0] <= '9';
+		if (ok) v = strtoull(b, nullptr, 10);
+		fclose(m);
+		return ok;
+	};
+	if (FILE *f = fopen("/proc/self/cgroup", "r")) {
+		char line[4096];
+		while (fgets(line, sizeof line, f)) {
+			if (strncmp(line, "0::", 3)) continue;
+			std::string path(line + 3);
+			while (!path.empty() && (path.back() == '\n' || path.back() == '/')) path.pop_back();
+			for (;;) {
+				uint64_t mx = 0, cur = 0;
+				if (num("/sys/fs/cgroup" + path + "/memory.max", mx) && num("/sys/fs/cgroup" + path + "/memory.current", cur)) left = std::min(left, mx > cur ? mx - cur : 0);
+				size_t k = path.rfind('/');
+				if (path.empty() || k == std::string::npos) break;
+				path.resize(k);
+			}
+		}
+		fclose(f);
+	}
+	if (FILE *f = fopen("/proc/meminfo", "r")) {
+		char line[256];
+		while (fgets(line, sizeof line, f)) if (!strncmp(line, "MemAvailable:", 13)) { left = std::min<uint64_t>(left, strtoull(line + 13, nullptr, 10) * 1024); break; }
+		fclose(f);
+	}
+#endif
+	return left;
+}
+
 int kind_of(const sk_backend_device *d, const std::string &dev, bool host)
 {
 	if (host || !d || d->kind != SK_DEVICE_KIND_GPU) return PL_CPU;
@@ -236,6 +281,12 @@ struct Stage {
 
 struct PPlan {
 	const sk_program *prog = nullptr;
+	/* (widen round 10) per step: a result the first run wrote into the memory of one of its inputs (computeInto() with a state as its own
+	 * destination); in_place_on: the devices of that memory (device_name_of(): "cpu" for host memory); per target, made by plan_placement() */
+	std::unique_ptr<bool[]> in_place, in_place_dev;
+	std::set<std::string> in_place_on;
+	/* (widen round 10) per step, a result whose destination at the first run was in a GPU's memory; per input and per target, made by plan_placement() */
+	std::unique_ptr<bool[]> out_away, input_away, host_dev;
 	std::vector<const DLManagedTensorVersioned *> params;
 	std::vector<const char *> param_paths;
 	std::vector<uint64_t> param_offsets;
@@ -819,6 +870,15 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 
 uint64_t learned_load(const std::string &key);
 
+/* (widen round 10) memory of a device that is not the host's: a target's of a GPU kind, or a device no host target is */
+static bool gpu_memory(const PPlan *pl, const DLDevice &d)
+{
+	if (device_is_host(d)) return false;
+	std::string n = device_name_of(d);
+	for (const auto &t : pl->targets) if (n == t->device) return t->kind != PL_CPU;
+	return true;
+}
+
 sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, pl_plan_out &out, AllowCtx &ac, pl_place_in &in, std::vector<uint64_t> &caps, int mode,
 	std::vector<int64_t> &dmax, std::vector<int64_t> &dtyp)
 {
@@ -828,6 +888,26 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 	caps.clear();
 	for (size_t i = 0; i < pl->targets.size(); i++) if (!pl->targets[i]->failed) { ac.devs.push_back(pl->targets[i].get()); caps.push_back(pl->caps[i]); }
 	if (ac.devs.empty()) return pfail(SK_E_DEVICE, "Every target of the placement failed at run time (%zu of them): there is nothing left to run on", pl->targets.size());
+	if (!getenv("SKEIN_PLACE_NO_HOST_LIMIT")) {   /* (widen round 10) a host target: what the process may still take, and the program's inputs already in host memory
+		                                          * (counted by the plan as the stage's state). SKEIN_PLACE_NO_HOST_LIMIT=1: the machine's memory, as before */
+		uint64_t left = UINT64_MAX;
+		bool asked = false;
+		for (size_t d = 0; d < ac.devs.size(); d++) {
+			if (ac.devs[d]->kind != PL_CPU) continue;
+			if (!asked) { left = host_memory_left(); asked = true; }
+			if (left == UINT64_MAX) break;
+			uint64_t here = left;
+			for (uint32_t j = 0; inputs && j < pl->prog->ninputs; j++) {
+				const DLManagedTensorVersioned *x = inputs[j];
+				if (!x || (!device_is_host(x->dl_tensor.device) && device_name_of(x->dl_tensor.device) != ac.devs[d]->device)) continue;
+				uint64_t n = (x->dl_tensor.dtype.bits * (uint64_t)x->dl_tensor.dtype.lanes + 7) / 8;
+				for (int a = 0; a < x->dl_tensor.ndim; a++) n *= (uint64_t)x->dl_tensor.shape[a];
+				here += n;
+			}
+			if (!caps[d] || here < caps[d]) caps[d] = here;
+			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: %s may take %.2f GB of host memory (left to the process, and its inputs there)\n", ac.devs[d]->name, here / 1e9);
+		}
+	}
 	memset(&in, 0, sizeof in);
 	in.p = pl->prog;
 	in.params = pl->params.data();
@@ -897,6 +977,24 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		ac.typ = dtyp;
 		in.dims_max = dmax.data();
 		in.dims_typ = dtyp.data();
+	}
+	if (!getenv("SKEIN_PLACE_NO_HOST_LIMIT")) {   /* (widen round 10) inputs and destinations in a GPU's memory, held twice by a stage on a host target */
+		pl->host_dev.reset(new bool[ac.devs.size() + 1]());
+		bool anyh = false;
+		for (size_t d = 0; d < ac.devs.size(); d++) anyh |= pl->host_dev[d] = ac.devs[d]->kind == PL_CPU;
+		pl->input_away.reset();
+		if (anyh && inputs) {
+			pl->input_away.reset(new bool[pl->prog->ninputs + 1]());
+			for (uint32_t j = 0; j < pl->prog->ninputs; j++)
+				pl->input_away[j] = inputs[j] && !device_is_host(inputs[j]->dl_tensor.device) && gpu_memory(pl, inputs[j]->dl_tensor.device);
+		}
+		if (anyh) { in.host_dev = pl->host_dev.get(); in.input_away = pl->input_away.get(); in.out_away = pl->out_away.get(); }
+	}
+	if (pl->in_place && !getenv("SKEIN_PLACE_NO_IN_PLACE")) {   /* (SKEIN_PLACE_NO_IN_PLACE=1: such results counted as any other, as before round 10) */
+		pl->in_place_dev.reset(new bool[ac.devs.size() + 1]());
+		for (size_t d = 0; d < ac.devs.size(); d++)
+			pl->in_place_dev[d] = pl->in_place_on.count(ac.devs[d]->device) || (ac.devs[d]->kind == PL_CPU && pl->in_place_on.count("cpu"));
+		in.in_place = pl->in_place.get(); in.in_place_dev = pl->in_place_dev.get();
 	}
 	decomp_costs(pl, ac, dmax, dtyp, pl->dc_ops, pl->dc_bytes, pl->dc_peak);
 	in.decomp_ops = pl->dc_ops.data(); in.decomp_bytes = pl->dc_bytes.data(); in.decomp_peak = pl->dc_peak.data();
@@ -1154,6 +1252,9 @@ sk_status build_stages(PPlan *pl)
 		}
 		if (st->be->b.plan_memory) {   /* what the backend says the stage needs: a warning when it is more than the placement allowed */
 			uint64_t need = 0;
+			if (getenv("SKEIN_PLACE_DEBUG") && st->be->b.plan_memory(st->be->b.state, st->plan, &need) == SK_OK)
+				fprintf(stderr, "placement: stage %u on %s compiled: %u steps, the backend needs %.2f GB, estimated weights %.2f + state %.2f + activations %.2f GB\n", si, st->t->name,
+					st->sub.p.nsteps, need / 1e9, ps.weights / 1e9, ps.state / 1e9, ps.acts / 1e9);
 			if (st->be->b.plan_memory(st->be->b.state, st->plan, &need) == SK_OK && ps.usable && need > ps.usable)
 				phint(SK_HINT_WARNING, "Stage %u on %s needs %" PRIu64 " bytes by the backend's own estimate, more than the %" PRIu64 " the placement allows it", si, st->t->name, need, ps.usable);
 		}
@@ -1758,6 +1859,45 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 		std::lock_guard<std::recursive_mutex> g(pl->mu);
 		if ((st = resolve(pl)) != SK_OK) return st;
 		bool need = !pl->placed;
+		{   /* (widen round 10) the results this run writes into the memory of its inputs: a plan made for other such results (another
+			 * caller of the same program, compute() instead of computeInto()) is made again */
+			const sk_program *pp = pl->prog;
+			std::unique_ptr<bool[]> ip;
+			std::set<std::string> on;
+			if (outputs) {
+				std::unordered_map<const void *, uint32_t> at;
+				for (uint32_t j = 0; j < pp->ninputs; j++) if (inputs && inputs[j] && inputs[j]->dl_tensor.data) at.emplace((const char *)inputs[j]->dl_tensor.data + inputs[j]->dl_tensor.byte_offset, j);
+				for (uint32_t k = 0; k < pp->noutputs && !at.empty(); k++) {
+					const DLManagedTensorVersioned *o = outputs[k];
+					if (!o || !o->dl_tensor.data) continue;
+					auto it = at.find((const char *)o->dl_tensor.data + o->dl_tensor.byte_offset);
+					if (it == at.end()) continue;
+					const DLDevice &a = inputs[it->second]->dl_tensor.device, &b = o->dl_tensor.device;
+					if (a.device_type != b.device_type || a.device_id != b.device_id) continue;
+					if (!ip) ip.reset(new bool[pp->nsteps + 1]());
+					ip[pp->outputs[k]] = true;
+					on.insert(device_name_of(b));
+				}
+			}
+			if (getenv("SKEIN_PLACE_DEBUG") && !pl->placed) { uint32_t nd = 0; for (uint32_t k = 0; outputs && k < pp->noutputs; k++) nd += outputs[k] != nullptr; fprintf(stderr, "placement: first run, %u of %u results with destinations\n", nd, pp->noutputs); }
+			if (outputs && !pl->out_away) {   /* (destinations in a GPU's memory: a host stage makes those results and copies them through the host) */
+				std::unique_ptr<bool[]> aw(new bool[pp->nsteps + 1]());
+				bool anyw = false;
+				for (uint32_t k = 0; k < pp->noutputs; k++) {
+					const DLManagedTensorVersioned *o = outputs[k];
+					if (!o || device_is_host(o->dl_tensor.device) || !gpu_memory(pl, o->dl_tensor.device)) continue;
+					aw[pp->outputs[k]] = anyw = true;
+				}
+				if (anyw) pl->out_away = std::move(aw);
+			}
+			bool same = !ip == !pl->in_place && on == pl->in_place_on;
+			for (uint32_t i = 0; same && ip && i < pp->nsteps; i++) same = ip[i] == pl->in_place[i];
+			if (!same) {
+				if (getenv("SKEIN_PLACE_DEBUG")) { std::string w; for (const std::string &d : on) w += " " + d; fprintf(stderr, "placement: results written into inputs' memory: %s%s%s\n", ip ? "on" : "none", w.c_str(), pl->placed ? " (placed again)" : ""); }
+				pl->in_place = std::move(ip); pl->in_place_on = on;
+				need = true;
+			}
+		}
 		if (!need && pl->dims.empty() && !p->ndim_ranges && observed_extent(p, inputs) > pl->planned_extent) need = true;
 		if (need && (st = make_placement(pl, inputs, scalars)) != SK_OK) return st;
 		if (need && !pl->replay.empty()) {   /* (round 99) a recorded plan replayed: the stages it had, on the same targets */
@@ -2087,12 +2227,20 @@ std::string placement_backend(const std::vector<std::string> &options)
 }
 
 /* placement(): the plan for these inputs (by program input; entries may be NULL) as JSON */
-sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inputs, const std::vector<std::string> &names, std::string &json)
+sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inputs, const std::vector<std::string> &names, std::string &json,
+	const std::vector<char> *in_place, const std::set<std::string> *on)
 {
 	PPlan *pl = (PPlan *)plan;
 	std::lock_guard<std::recursive_mutex> g(pl->mu);
 	sk_status st;
 	if ((st = resolve(pl)) != SK_OK) return st;
+	if (in_place && on && in_place->size() == pl->prog->noutputs) {   /* (widen round 10) a graph run on one device: its last run's results written into inputs */
+		bool any = false;
+		std::unique_ptr<bool[]> ip(new bool[pl->prog->nsteps + 1]());
+		for (uint32_t k = 0; k < pl->prog->noutputs; k++) if ((*in_place)[k]) ip[pl->prog->outputs[k]] = any = true;
+		pl->in_place = any ? std::move(ip) : nullptr;
+		pl->in_place_on = any ? *on : std::set<std::string>();
+	}
 	AllowCtx ac;
 	pl_place_in in;
 	std::vector<uint64_t> caps;

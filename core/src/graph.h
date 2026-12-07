@@ -203,6 +203,8 @@ struct sk_graph {
 	std::recursive_mutex mu;
 	std::map<std::vector<uint32_t>, std::unique_ptr<sk::Bound>> cache;
 	std::vector<uint32_t> last_req;            /* the outputs the last run computed (placement() reports that run's plan) */
+	std::vector<char> last_in_place;           /* (widen round 10) per output of that run's program: written into the memory of one of its inputs */
+	std::set<std::string> last_in_place_on;    /* (the devices of that memory, device_name_of()) */
 	std::shared_ptr<sk::Compiled> last_placed; /* the placement of the last run when it is made per shape (placement_specialises()), and its input names */
 	std::vector<std::string> last_placed_names;
 	std::shared_ptr<sk::BatchInfo> batch;      /* batch_info(): computed on first use */
@@ -304,7 +306,9 @@ extern BackendRec placer_rec;
 bool placement_requested(const std::vector<std::string> &options);
 bool placement_specialises(const std::vector<std::string> &options);
 std::string placement_backend(const std::vector<std::string> &options);
-sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inputs, const std::vector<std::string> &names, std::string &json);
+/* in_place, on (optional): per output of the program, a result the run writes into the memory of one of its inputs, and that memory's devices */
+sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inputs, const std::vector<std::string> &names, std::string &json,
+	const std::vector<char> *in_place = nullptr, const std::set<std::string> *on = nullptr);
 std::string profile_fingerprint();
 /* round 67 (placement.cpp): a program's tables only looked up in, kept in host memory for a backend whose device is not (a front: the program
  * without those lookups, and the rows each run reads); NULL when there is none or the options say lookup_tables: "device" */

@@ -47,6 +47,10 @@ typedef struct {
 	                                    * counted their transposes as activations), else -1. A loop takes its operands into buffers of its own */
 	bool *to_off;                      /* per program step: read by a step of a stage apart (in->off): handed over like a result */
 	bool *prod_only;                   /* per folded step: read only by products, directly or through folded permutes and reshapes (fold_param) */
+	uint64_t *in_place_res;            /* per step: the part of out_res written into inputs' memory (in->in_place) */
+	uint64_t *away_res;                /* per step: the part of out_res whose destinations are in a GPU's memory (in->out_away) */
+	bool host_stage;                   /* (widen round 10) a stage on a host target: in->input_away and in->out_away held twice */
+	bool in_place_on;                  /* (widen round 10) the results written into an input's memory (in->in_place) are not state: a stage on the device of that memory */
 } pctx;
 
 /* the size of dimension `ax` of `s`: its declared size, the named bound, or what the actual input had, or the assumed extent */
@@ -89,6 +93,13 @@ static bool pool_write(const pctx *c, const sk_step *s, uint64_t bytes)
 	return s->kind == SK_STEP_OP && s->op == SKOP_SET_ROWS && s->noperands >= 1 && p->steps[s->operands[0]].kind == SK_STEP_INPUT
 		&& step_bytes(c, &p->steps[s->operands[0]], true) == bytes;
 }
+
+/* (widen round 10) a result whose destination is the memory of one of the run's inputs (computeInto() with a state as its own destination),
+ * on the device of the stage: no memory of the caller's beyond the input, so not state; the graph still makes it (ggml lays out its values
+ * before the run binds the destination, and its buffer does not shrink: measured, Qwen3-0.6B's step held its new weights and moments in the
+ * graph's memory at the end of the step, runs/widen/r10/q-dump.out). Counted as state too, that step was estimated at 31 GB on the 3090
+ * alone, 9 GB of new weights and moments twice, and was placed over the card and the CPU */
+static bool in_place_write(const pctx *c, int32_t step) { return c->in_place_on && c->in->in_place && c->in->in_place[step]; }
 
 static uint64_t tensor_bytes(const DLManagedTensorVersioned *t)
 {
@@ -389,7 +400,7 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 
 static void pctx_free(pctx *c)
 {
-	efree(c->step_pos); efree(c->op_step); efree(c->bytes_max); efree(c->bytes_typ); efree(c->cross_typ); efree(c->cross_max); if (c->out_res) efree(c->out_res); efree(c->param_bytes); efree(c->param_extra); efree(c->folded); efree(c->prod_only); efree(c->view_of); efree(c->to_off); efree(c->pel); efree(c->wel);
+	efree(c->step_pos); efree(c->op_step); efree(c->bytes_max); efree(c->bytes_typ); efree(c->cross_typ); efree(c->cross_max); if (c->out_res) efree(c->out_res); if (c->in_place_res) efree(c->in_place_res); if (c->away_res) efree(c->away_res); efree(c->param_bytes); efree(c->param_extra); efree(c->folded); efree(c->prod_only); efree(c->view_of); efree(c->to_off); efree(c->pel); efree(c->wel);
 }
 
 /* ---- the memory of a stage ---- */
@@ -507,7 +518,10 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
 		}
 		if (host_take && host_take[slot] && o->kind == SK_STEP_PARAM) continue;   /* mapped, used in place */
 		if (o->kind == SK_STEP_PARAM && !a->param_in[o->index]) { a->param_in[o->index] = true; a->weights += c->param_bytes[o->index]; }
-		else if (o->kind == SK_STEP_INPUT && !a->input_in[o->index]) { a->input_in[o->index] = true; a->state += step_bytes(c, o, true); }
+		else if (o->kind == SK_STEP_INPUT && !a->input_in[o->index]) {
+			a->input_in[o->index] = true;
+			a->state += step_bytes(c, o, true) * (c->host_stage && c->in->input_away && c->in->input_away[o->index] ? 2 : 1);
+		}
 		else if (c->in->off && c->in->off[s->operands[j]] && !a->param_in[p->nparams + s->operands[j]]) {   /* computed by a stage apart: it comes in as an input */
 			a->param_in[p->nparams + s->operands[j]] = true;
 			a->state += step_bytes(c, o, true);
@@ -528,8 +542,13 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
 		if (e > a->exec) a->exec = e;
 	}
 	if (c->bytes_max[q] > a->named && param_sized(c, s)) a->named = c->bytes_max[q];
-	if ((is_output[slot] && !pool_write(c, s, c->bytes_max[q])) || c->to_off[slot]) { a->state += c->bytes_max[q]; a->outs += c->bytes_max[q]; }
-	if (c->out_res) { a->state += c->out_res[slot]; a->outs += c->out_res[slot]; }
+	if ((is_output[slot] && !pool_write(c, s, c->bytes_max[q])) || c->to_off[slot]) { a->state += in_place_write(c, slot) ? 0 : c->bytes_max[q]; a->outs += c->bytes_max[q]; }
+	if (c->host_stage && c->in->out_away && is_output[slot] && c->in->out_away[slot]) a->state += c->bytes_max[q];
+	if (c->out_res) {
+		a->state += c->out_res[slot] - (c->in_place_on && c->in_place_res ? c->in_place_res[slot] : 0);
+		if (c->host_stage && c->away_res) a->state += c->away_res[slot];
+		a->outs += c->out_res[slot];
+	}
 	if (c->bytes_max[q] > a->maxstep) a->maxstep = c->bytes_max[q];
 	if (c->cross_max[q] + a->outs > a->peak) a->peak = c->cross_max[q] + a->outs;
 }
@@ -627,11 +646,11 @@ static void fit_error(const pctx *c, const pdev *devs, uint32_t nd, const bool *
 			if (o->kind == SK_STEP_PARAM && !seen[o->index]) { seen[o->index] = true; w += c->param_bytes[o->index]; }
 			else if (o->kind == SK_STEP_INPUT && !iseen[o->index]) { iseen[o->index] = true; st += step_bytes(c, o, true); }
 		}
-		if (is_output[c->op_step[q]] && !pool_write(c, s, c->bytes_max[q])) outb += c->bytes_max[q];
+		if (is_output[c->op_step[q]] && !pool_write(c, s, c->bytes_max[q]) && !in_place_write(c, c->op_step[q])) outb += c->bytes_max[q];
 		if (c->bytes_max[q] > mx) mx = c->bytes_max[q];
 	}
 	efree(seen); efree(iseen); efree(fseen);
-	for (uint32_t i = 0; c->out_res && i < p->nsteps; i++) outb += c->out_res[i];
+	for (uint32_t i = 0; c->out_res && i < p->nsteps; i++) outb += c->out_res[i] - (c->in_place_on && c->in_place_res ? c->in_place_res[i] : 0);
 	{   /* the activations as a stage of the whole program would be estimated (sacc_acts, and what its decompositions need while they run) */
 		sacc a;
 		uint64_t xm = 0;
@@ -729,6 +748,10 @@ typedef struct {
 	uint32_t *cand;                    /* positions */
 	uint64_t *mem;                     /* M x M: memory of the block between two candidates, UINT64_MAX: nothing holds it */
 	uint64_t *xmem;                    /* nd x M x M: what the decompositions of the block need beyond that on device d (NULL: nothing) */
+	uint64_t *mem_ip;                  /* (widen round 10) M x M: mem on a device that holds the destinations of in->in_place (ip_dev) */
+	const bool *ip_dev;
+	uint64_t *mem_host;                /* (widen round 10) M x M: mem on a host target (in->host_dev) */
+	const bool *host_dev;
 	uint32_t *bad;                     /* (nd+1) x (n+1): positions before q that do not allow the device */
 	double *tp;                        /* (nd+1) x (n+1): prefix sums of the time of the operations on the device */
 	const pl_prof *pr;                 /* nd profiles */
@@ -760,6 +783,14 @@ static bool block_allowed(const dpc *x, int d, uint32_t i, uint32_t j)
 	return x->bad[(size_t)d * W + x->cand[j]] == x->bad[(size_t)d * W + x->cand[i]];
 }
 
+/* the memory of the block between candidates i and j on device d (d = nd: the host's gathers in place) */
+static uint64_t blk_mem(const dpc *x, int d, size_t i, size_t j)
+{
+	if (x->mem_ip && d < (int)x->nd && x->ip_dev[d]) return x->mem_ip[i * x->M + j];
+	if (x->mem_host && d < (int)x->nd && x->host_dev[d]) return x->mem_host[i * x->M + j];
+	return x->mem[i * x->M + j];
+}
+
 /* the cheapest chain of blocks; usable: the memory each device may use in this attempt. monotone: a device appears at most once, in the order listed */
 static bool run_dp(const dpc *x, bool monotone, const uint64_t *usable, const double *weight, blk *out, uint32_t *nout, double *cost_out)
 {
@@ -781,7 +812,7 @@ static bool run_dp(const dpc *x, bool monotone, const uint64_t *usable, const do
 
 				if (!block_allowed(x, d, i, j)) continue;
 				if (d < (int)x->nd && x->maxops[d] && x->cand[j] - x->cand[i] > x->maxops[d]) continue;
-				if (d < (int)x->nd && mm + (x->xmem ? x->xmem[((size_t)d * M + i) * M + j] : 0) > usable[d]) continue;
+				if (d < (int)x->nd && blk_mem(x, d, i, j) + (x->xmem ? x->xmem[((size_t)d * M + i) * M + j] : 0) > usable[d]) continue;
 				bc = block_time(x, d, i, j) * (weight && d < (int)x->nd ? weight[d] : 1.0);
 				if (i == 0) {
 					if (bc < f[(size_t)j * D + d]) { f[(size_t)j * D + d] = bc; pi[(size_t)j * D + d] = -1; pd[(size_t)j * D + d] = -1; }
@@ -834,8 +865,8 @@ static bool chain_fits(const dpc *x, const limits *lim, const blk *out, uint32_t
 	for (uint32_t k = 0; k < nout; k++) {
 		if (out[k].dev >= (int)lim->nd) continue;
 		uint64_t xm = x->xmem ? x->xmem[((size_t)out[k].dev * x->M + out[k].first) * x->M + out[k].last] : 0;
-		used[out[k].dev] += x->mem[(size_t)out[k].first * x->M + out[k].last] + xm;
-		gused[lim->group[out[k].dev]] += x->mem[(size_t)out[k].first * x->M + out[k].last] + xm;
+		used[out[k].dev] += blk_mem(x, out[k].dev, out[k].first, out[k].last) + xm;
+		gused[lim->group[out[k].dev]] += blk_mem(x, out[k].dev, out[k].first, out[k].last) + xm;
 	}
 	for (uint32_t d = 0; d < lim->nd; d++) {
 		bad[d] = used[d] > lim->usable[d] || gused[lim->group[d]] > lim->group_cap[lim->group[d]];
@@ -1112,7 +1143,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 	const skj *profdoc = NULL;
 	bool ok = false;
 	uint32_t *allow = NULL, *cand = NULL;
-	uint64_t *mem = NULL;
+	uint64_t *mem = NULL, *mem_ip = NULL, *mem_host = NULL;
 	uint32_t *bad = NULL;
 	double *tp = NULL;
 	blk blks[256], blks_m[256], blks_f[256];
@@ -1126,6 +1157,20 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 	for (uint32_t k = 0; k < p->noutputs; k++) {
 		const sk_step *o = &p->steps[p->outputs[k]];
 		if (o->kind == SK_STEP_OP && o->op == SKOP_RESULT && o->noperands == 1) c.out_res[o->operands[0]] += step_bytes(&c, o, true);
+	}
+	if (in->out_away) {
+		c.away_res = ecalloc(p->nsteps + 1, sizeof(uint64_t));
+		for (uint32_t k = 0; k < p->noutputs; k++) {
+			const sk_step *o = &p->steps[p->outputs[k]];
+			if (in->out_away[p->outputs[k]] && o->kind == SK_STEP_OP && o->op == SKOP_RESULT && o->noperands == 1) c.away_res[o->operands[0]] += step_bytes(&c, o, true);
+		}
+	}
+	if (in->in_place) {
+		c.in_place_res = ecalloc(p->nsteps + 1, sizeof(uint64_t));
+		for (uint32_t k = 0; k < p->noutputs; k++) {
+			const sk_step *o = &p->steps[p->outputs[k]];
+			if (in->in_place[p->outputs[k]] && o->kind == SK_STEP_OP && o->op == SKOP_RESULT && o->noperands == 1) c.in_place_res[o->operands[0]] += step_bytes(&c, o, true);
+		}
 	}
 	profdoc = in->profile;
 	pl_profile_for(in->host, profdoc, &pr_host, NULL, NULL);
@@ -1374,18 +1419,27 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 		{ uint32_t m = 0; for (uint32_t q = 0; q <= c.n; q++) if (isc[q]) cand[m++] = q; }
 		efree(isc);
 		mem = emalloc((size_t)M * M * sizeof(uint64_t));
+		if (in->in_place && in->in_place_dev) mem_ip = emalloc((size_t)M * M * sizeof(uint64_t));
+		if (in->host_dev && (in->input_away || in->out_away)) mem_host = emalloc((size_t)M * M * sizeof(uint64_t));
 		sacc_init(&a, p);
-		for (uint32_t i = 0; i < M; i++) {
-			uint32_t j = i + 1;
+		for (int ip = 0; ip < 3; ip++) {   /* (and with the results written into inputs' memory as nothing: on their device; and on a host target) */
+			uint64_t *t = ip == 0 ? mem : ip == 1 ? mem_ip : mem_host;
+			if (!t) continue;
+			c.in_place_on = ip == 1;
+			c.host_stage = ip == 2;
+			for (uint32_t i = 0; i < M; i++) {
+				uint32_t j = i + 1;
 
-			sacc_reset(&a, p);
-			for (uint32_t k = 0; k < M; k++) mem[(size_t)i * M + k] = UINT64_MAX;
-			for (uint32_t q = cand[i]; q < c.n && j < M; q++) {
-				sacc_add(&a, &c, q, is_output, host_take);
-				while (j < M && cand[j] == q + 1) { mem[(size_t)i * M + j] = sacc_total(&a, &c, q + 1); j++; }
-				if (a.weights + a.state + a.maxstep > (maxcap ? maxcap : UINT64_MAX) && !host_take[c.op_step[q]]) break;   /* no device holds more */
+				sacc_reset(&a, p);
+				for (uint32_t k = 0; k < M; k++) t[(size_t)i * M + k] = UINT64_MAX;
+				for (uint32_t q = cand[i]; q < c.n && j < M; q++) {
+					sacc_add(&a, &c, q, is_output, host_take);
+					while (j < M && cand[j] == q + 1) { t[(size_t)i * M + j] = sacc_total(&a, &c, q + 1); j++; }
+					if (a.weights + a.state + a.maxstep > (maxcap ? maxcap : UINT64_MAX) && !host_take[c.op_step[q]]) break;   /* no device holds more */
+				}
 			}
 		}
+		c.in_place_on = c.host_stage = false;
 		sacc_free(&a);
 		{
 			dpc x;
@@ -1397,7 +1451,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 			uint64_t *u1 = emalloc((nd + 1) * sizeof(uint64_t));
 
 			memset(&x, 0, sizeof x);
-			x.c = &c; x.is_output = is_output; x.host_take = host_take; x.nd = nd; x.M = M; x.cand = cand; x.mem = mem; x.bad = bad; x.tp = tp; x.pr = pr;
+			x.c = &c; x.is_output = is_output; x.host_take = host_take; x.nd = nd; x.M = M; x.cand = cand; x.mem = mem; x.mem_ip = mem_ip; x.ip_dev = in->in_place_dev; x.mem_host = mem_host; x.host_dev = in->host_dev; x.bad = bad; x.tp = tp; x.pr = pr;
 			for (uint32_t d = 0; d < nd; d++) x.maxops[d] = in->devs[d]->max_stage_ops;
 			x.xmem = NULL;
 			if (in->decomp_peak) {   /* per device and block: the largest intermediate of a decomposition that device runs in it */
@@ -1425,12 +1479,12 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 					if (cs < best_single) { best_single = cs; memcpy(bs, tb, nt * sizeof(blk)); nbs = nt; single = true; }
 				}
 			}
-			if (!single && in->mode == PL_PLACE_SINGLE) { efree(u1); fit_error(&c, devs, nd, is_output, host_take, allow, err, errlen, &out->fit_detail); goto done_dp; }
+			if (!single && in->mode == PL_PLACE_SINGLE) { efree(u1); c.in_place_on = true; fit_error(&c, devs, nd, is_output, host_take, allow, err, errlen, &out->fit_detail); goto done_dp; }
 			if (in->mode != PL_PLACE_SINGLE) {
 				have_mono = search(&x, true, &lim, blks_m, &nb_m, &cost_m);
 				have_free = nd > 1 && search(&x, false, &lim, blks_f, &nb_f, &cost_f);
 			}
-			if (!single && !have_mono && !have_free) { efree(u1); fit_error(&c, devs, nd, is_output, host_take, allow, err, errlen, &out->fit_detail); goto done_dp; }
+			if (!single && !have_mono && !have_free) { efree(u1); c.in_place_on = true; fit_error(&c, devs, nd, is_output, host_take, allow, err, errlen, &out->fit_detail); goto done_dp; }
 			{   /* the plan that uses one device, if there is one; another plan has to be at least 10% faster to replace it, and interleaving 10% faster than one pass over the devices */
 				int pick = single ? 0 : have_mono ? 1 : 2;
 				double cur = single ? best_single : have_mono ? cost_m : cost_f;
@@ -1464,6 +1518,8 @@ done_dp:
 			const pl_prof *pf = host ? &pr_host : &pr[blks[s].dev];
 
 			sacc_reset(&a, p);
+			c.in_place_on = !host && in->in_place && in->in_place_dev && in->in_place_dev[blks[s].dev];
+			c.host_stage = !host && in->host_dev && !c.in_place_on && in->host_dev[blks[s].dev];
 			for (uint32_t k = first; k < last; k++) { sacc_add(&a, &c, k, is_output, host_take); stage_of_pos[k] = (int32_t)s; }
 			st[s].dev = host ? in->host : devs[blks[s].dev].dev;
 			st[s].first = first; st[s].last = last; st[s].host_take = host;
@@ -1493,6 +1549,7 @@ done_dp:
 			}
 		}
 		sacc_free(&a);
+		c.in_place_on = c.host_stage = false;
 		out->time_s = total;
 		out->measured = profdoc != NULL;
 	}
@@ -1515,6 +1572,8 @@ done:
 	if (allow) efree(allow);
 	if (cand) efree(cand);
 	if (mem) efree(mem);
+	if (mem_ip) efree(mem_ip);
+	if (mem_host) efree(mem_host);
 	if (bad) efree(bad);
 	if (tp) efree(tp);
 	if (host_take) efree(host_take);
@@ -1652,8 +1711,9 @@ typedef struct {
  * stage's outputs are counted), the most of its own values alive at once, and the margins (its largest value once, five times its largest of
  * a weight's size, 24 bytes per operation). Round 63: counting its largest value alone estimated a BFloat16 model's optimizer update on the
  * CPU at 19.2 GB where it held 28.2 GB (the 9.0 GB of new weights and moments it hands on, in ggml's memory too) */
-static void apart_mem(const pctx *c, const apart *a, const uint32_t *cstart, const uint32_t *clist, pl_stage two[2])
+static void apart_mem(const pctx *c, const apart *a, const uint32_t *cstart, const uint32_t *clist, pl_stage two[2], bool host)
 {
+	/* host: the store device is a host target, which holds an input in a GPU's memory and a result going to one twice (widen round 10: sacc_add()) */
 	const sk_program *p = c->in->p;
 	uint8_t *counted = ecalloc(p->nsteps + 1, 1);
 	uint64_t *drop = ecalloc(p->nsteps + 1, sizeof *drop);   /* bytes of the stage's own values last used by step i (of i's stage) */
@@ -1676,11 +1736,11 @@ static void apart_mem(const pctx *c, const apart *a, const uint32_t *cstart, con
 			const sk_step *os = &p->steps[o];
 			if ((counted[o] >> k & 1) || (a->off[o] && (a->early[o] ? 0 : 1) == k) || (os->kind == SK_STEP_OP && os->op == SKOP_CONSTANT)) continue;
 			counted[o] |= (uint8_t)(1 << k);
-			if (os->kind == SK_STEP_PARAM) two[k].weights += c->param_bytes[os->index]; else two[k].state += step_bytes(c, os, true);
+			if (os->kind == SK_STEP_PARAM) two[k].weights += c->param_bytes[os->index]; else two[k].state += step_bytes(c, os, true) * (host && os->kind == SK_STEP_INPUT && c->in->input_away && c->in->input_away[os->index] ? 2 : 1);
 		}
 		for (uint32_t q = cstart[i]; q < cstart[i + 1]; q++) {
 			uint32_t w = clist[q];
-			if (p->steps[w].op == SKOP_RESULT) { uint64_t r = step_bytes(c, &p->steps[w], true); two[k].state += r; outs[k] += r; two[k].cross_out += step_bytes(c, &p->steps[w], false); continue; }   /* (its results: returned, or read elsewhere) */
+			if (p->steps[w].op == SKOP_RESULT) { uint64_t r = step_bytes(c, &p->steps[w], true); two[k].state += r + (host && c->in->out_away && c->in->out_away[w] ? r : 0); outs[k] += r; two[k].cross_out += step_bytes(c, &p->steps[w], false); continue; }   /* (its results: returned, or read elsewhere) */
 			if (!a->off[w] || (a->early[w] ? 0 : 1) != k) leaves = true;
 			else if (w > last) last = w;
 		}
@@ -1829,7 +1889,7 @@ bool pl_place(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen)
 			}
 			{
 				pl_stage two[2];
-				apart_mem(&c, &a, cstart, clist, two);
+				apart_mem(&c, &a, cstart, clist, two, in->host_dev && in->host_dev[sd]);
 				a.mem = two[0].weights + two[0].state + two[0].acts + two[1].weights + two[1].state + two[1].acts;
 			}
 			efree(side);
@@ -1915,7 +1975,7 @@ bool pl_place(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen)
 		if (npost) st[n - 1].time = tpost + pr[best_s].run_ovh;
 		{   /* memory per stage: what it reads that it does not make, what it makes that leaves it, its largest value */
 			pl_stage two[2];
-			apart_mem(&c, &best, cstart, clist, two);
+			apart_mem(&c, &best, cstart, clist, two, in->host_dev && in->host_dev[best_s]);
 			for (int k = 0; k < 2; k++) {
 				pl_stage *x = k == 0 ? (npre ? &st[0] : NULL) : (npost ? &st[n - 1] : NULL);
 				if (!x) continue;

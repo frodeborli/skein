@@ -1987,6 +1987,24 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 				if (same) j->dst[al.idx] = j->into[i];
 			}
 		}
+		{   /* (widen round 10) which results this run writes into the memory of its inputs: placement() of a graph run on one device counts them
+			 * as the inputs' memory, not state of their own (computeInto() with a state as its own destination: a training step's new weights) */
+			std::lock_guard<std::recursive_mutex> gl(g->mu);
+			g->last_in_place.assign(nc, 0);
+			g->last_in_place_on.clear();
+			for (uint32_t k = 0; k < nc; k++) {
+				const DLManagedTensorVersioned *o = j->dst[k];
+				if (!o || !o->dl_tensor.data) continue;
+				const char *od = (const char *)o->dl_tensor.data + o->dl_tensor.byte_offset;
+				for (const DLManagedTensorVersioned *in : j->rp.ins) {
+					if (!in || (const char *)in->dl_tensor.data + in->dl_tensor.byte_offset != od || in->dl_tensor.device.device_type != o->dl_tensor.device.device_type
+						|| in->dl_tensor.device.device_id != o->dl_tensor.device.device_id) continue;
+					g->last_in_place[k] = 1;
+					g->last_in_place_on.insert(device_name_of(o->dl_tensor.device));
+					break;
+				}
+			}
+		}
 	}
 	std::shared_ptr<Batcher> hold;   /* dynamic batching: this run holds the device while it runs asynchronously */
 	{
