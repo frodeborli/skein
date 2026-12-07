@@ -1988,14 +1988,25 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 				j->rp = RunPrep(); job_free(j);
 				return fail(SK_E_STATE, "output '%s' cannot be written: the buffer of the tensor is read-only", nm.c_str());   /* (as copy_any()'s: before any backend writes it) */
 			}
+			Compiled *cc = j->rp.c.get();
+			std::call_once(cc->out_once, [cc] {
+				const sk_program &pp = cc->prog->p;
+				cc->out_types.resize(pp.noutputs);
+				for (uint32_t k = 0; k < pp.noutputs; k++) {
+					const sk_step &os = pp.steps[pp.outputs[k]];
+					Compiled::OutType &t = cc->out_types[k];
+					t.dtype = os.dtype; t.ndim = os.ndim;
+					for (int a = 0; a < os.ndim && a < SK_MAX_NDIM; a++) t.dims[a] = os.dims[a];
+				}
+			});
 			for (size_t i = 0; i < j->rp.b->amap.size(); i++) {
 				const Alias &al = j->rp.b->amap[i];
 				if (al.kind != ALIAS_COMPUTED || j->dst[al.idx]) continue;
 				/* a backend writes a destination it is given as it is: only one of the result's dtype and shape (else the result is copied, and the copy
 				 * says how they differ) */
-				const sk_step &os = j->rp.c->prog->p.steps[j->rp.c->prog->p.outputs[al.idx]];
+				const Compiled::OutType &os = cc->out_types[(size_t)al.idx];
 				Type dt;
-				bool same = j->into[i] && type_of_tensor(j->into[i], &dt) && dt.dtype == os.dtype && dt.ndim == os.ndim;
+				bool same = j->into[i] && type_of_tensor(j->into[i], &dt) && dt.dtype == os.dtype && dt.ndim == os.ndim && dt.ndim <= SK_MAX_NDIM;
 				for (int a = 0; same && a < dt.ndim; a++) same = dt.dims[a] == os.dims[a];
 				if (same) j->dst[al.idx] = j->into[i];
 			}
@@ -2003,26 +2014,36 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 		{   /* (widen round 10) which results this run writes into the memory of its inputs: placement() of a graph run on one device counts them
 			 * as the inputs' memory, not state of their own (computeInto() with a state as its own destination: a training step's new weights) */
 			std::lock_guard<std::recursive_mutex> gl(g->mu);
-			g->last_in_place.assign(nc, 0);
-			g->last_in_place_on.clear();
-			/* (ternary round 6) the inputs by address, sorted: each destination looked up, not compared with every input (129 x 131 a call of the 27B's) */
-			struct At { const char *p; int32_t type, id; bool operator<(const At &o) const { return std::tie(p, type, id) < std::tie(o.p, o.type, o.id); } };
-			std::vector<At> at;
-			at.reserve(j->rp.ins.size());
+			/* (ternary round 6) the same memory as the last call's inputs and destinations (a Generator's states, every step): the same answer */
+			using At = std::tuple<const char *, int32_t, int32_t>;
+			std::vector<At> key;
+			key.reserve(j->rp.ins.size() + nc + 1);
 			for (const DLManagedTensorVersioned *in : j->rp.ins)
-				if (in) at.push_back({ (const char *)in->dl_tensor.data + in->dl_tensor.byte_offset, (int32_t)in->dl_tensor.device.device_type, in->dl_tensor.device.device_id });
-			std::sort(at.begin(), at.end());
-			int32_t named_type = -1, named_id = -1;
+				key.emplace_back(in ? (const char *)in->dl_tensor.data + in->dl_tensor.byte_offset : nullptr, in ? (int32_t)in->dl_tensor.device.device_type : -1, in ? in->dl_tensor.device.device_id : -1);
+			key.emplace_back(nullptr, -2, -2);
 			for (uint32_t k = 0; k < nc; k++) {
 				const DLManagedTensorVersioned *o = j->dst[k];
-				if (!o || !o->dl_tensor.data) continue;
-				At key{ (const char *)o->dl_tensor.data + o->dl_tensor.byte_offset, (int32_t)o->dl_tensor.device.device_type, o->dl_tensor.device.device_id };
-				if (!std::binary_search(at.begin(), at.end(), key)) continue;
-				g->last_in_place[k] = 1;
-				if (key.type != named_type || key.id != named_id) {   /* (a device's name once, not once per output: 128 strings made and inserted) */
-					g->last_in_place_on.insert(device_name_of(o->dl_tensor.device));
-					named_type = key.type; named_id = key.id;
+				key.emplace_back(o ? (const char *)o->dl_tensor.data + o->dl_tensor.byte_offset : nullptr, o ? (int32_t)o->dl_tensor.device.device_type : -1, o ? o->dl_tensor.device.device_id : -1);
+			}
+			if (g->last_in_place.size() != nc || key != g->in_place_key) {
+				g->last_in_place.assign(nc, 0);
+				g->last_in_place_on.clear();
+				/* the inputs by address, sorted: each destination looked up, not compared with every input (129 x 131 a call of the 27B's) */
+				std::vector<At> at(key.begin(), key.begin() + (long)j->rp.ins.size());
+				std::sort(at.begin(), at.end());
+				int32_t named_type = -1, named_id = -1;
+				for (uint32_t k = 0; k < nc; k++) {
+					const DLManagedTensorVersioned *o = j->dst[k];
+					if (!o || !o->dl_tensor.data) continue;
+					const At &ok = key[j->rp.ins.size() + 1 + k];
+					if (!std::binary_search(at.begin(), at.end(), ok)) continue;
+					g->last_in_place[k] = 1;
+					if (std::get<1>(ok) != named_type || std::get<2>(ok) != named_id) {   /* (a device's name once, not once per output: 128 strings made and inserted) */
+						g->last_in_place_on.insert(device_name_of(o->dl_tensor.device));
+						named_type = std::get<1>(ok); named_id = std::get<2>(ok);
+					}
 				}
+				g->in_place_key.swap(key);
 			}
 		}
 	}

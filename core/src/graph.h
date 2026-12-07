@@ -10,6 +10,8 @@
 #include <functional>
 #include <unordered_map>
 #include <string_view>
+#include <tuple>
+#include <mutex>
 
 namespace sk {
 
@@ -55,6 +57,11 @@ struct Compiled {
 	std::atomic<uint64_t> hits{0}, runs{0}, run_ns{0};   /* plan cache hits after the first; synchronous runs and their time */
 	int32_t dev_type = -1, dev_id = 0;         /* (round 97) the DLPack device its backend runs it on (-1: not known): an input on another
 	                                            * device is copied to host memory for the run (run_sync), not refused */
+	/* (ternary round 6) its outputs' dtypes and shapes in one array (run.cpp: a destination of the same is written as it is): read from the
+	 * program's steps, one cache miss each a call (the 27B's 129 outputs: 17 us) */
+	struct OutType { int32_t dtype, ndim; int64_t dims[SK_MAX_NDIM]; };
+	std::once_flag out_once;
+	std::vector<OutType> out_types;
 	~Compiled();
 };
 
@@ -218,6 +225,7 @@ struct sk_graph {
 	std::vector<uint32_t> last_req;            /* the outputs the last run computed (placement() reports that run's plan) */
 	std::vector<char> last_in_place;           /* (widen round 10) per output of that run's program: written into the memory of one of its inputs */
 	std::set<std::string> last_in_place_on;    /* (the devices of that memory, device_name_of()) */
+	std::vector<std::tuple<const char *, int32_t, int32_t>> in_place_key;   /* (ternary round 6) the inputs' and destinations' memory that last_in_place was found from */
 	std::shared_ptr<sk::Compiled> last_placed; /* the placement of the last run when it is made per shape (placement_specialises()), and its input names */
 	std::vector<std::string> last_placed_names;
 	std::shared_ptr<sk::BatchInfo> batch;      /* batch_info(): computed on first use */
