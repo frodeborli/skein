@@ -1141,6 +1141,8 @@ struct Plan {
 	                                         * plugin's own decode attention (attn_decode.cu: each row's slot read where it is, up to its filled length) */
 	std::deque<AdOp> ad_ops;
 	std::deque<VisOp> vis_ops;              /* the own conv2d, group_norm and upsampling nodes (vision.cu): each node's userdata */
+	std::vector<uint64_t> *step_ws = nullptr, *step_scratch = nullptr;   /* (widen round 12, g_step_workspace(): a check translation) per step, what it makes
+	                                                                     * beyond its results, and its own kernels' scratch */
 	int conv_implicit = 0, conv_staged = 0;  /* (round 99) the own convolutions by kernel: the implicit one, the staged columns and a product (g_plan_info) */
 	int vis_conv_kind = 0;                  /* option conv2d_kernel=gemm | implicit: the staged columns and cuBLAS's product, or the implicit kernel, whatever the shape */
 	bool vis_conv = true, vis_norm = true, vis_up = true, vis_attn = true, vis_linear = true;
@@ -6478,7 +6480,7 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 	auto tj = std::chrono::steady_clock::now();
 	if (!getenv("SKEIN_GGML_NO_JOIN") && !(pl->dev >= 0 && devs[pl->dev].unified)) tr.join_products();   /* (not where the weights are the host's: read
 	                                                                                                       * where they are, a joined weight would be a copy) */
-	std::map<std::string, size_t> per_op;
+	std::map<std::string, std::pair<size_t, size_t>> per_op;   /* (count, bytes written)*/
 	std::map<ggml_tensor *, uint32_t> made_by;
 	ggml_tensor *last_seen = nullptr;
 	static bool tm = getenv("SKEIN_GGML_TRACE") != nullptr;   /* stderr: the nodes per operation of each large plan, the time of each run */
@@ -6486,10 +6488,24 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 	pl->op_prof = getenv("SKEIN_GGML_OP_TIMES") != nullptr;
 	tr.gf = pl->gf;
 	ggml_tensor *last_made = nullptr;
+	/* (widen round 12) step_workspace(): the tensors each step's translation makes and the own operations it adds, from here on */
+	std::vector<std::pair<ggml_tensor *, uint32_t>> ws_made;
+	std::vector<uint64_t> ws_scratch;
+	ggml_tensor *ws_cursor = nullptr;
+	if (pl->step_ws) { for (ggml_tensor *t = ggml_get_first_tensor(tr.g); t; t = ggml_get_next_tensor(tr.g, t)) ws_cursor = t; ws_scratch.assign(p->nsteps, 0); }
 	if (timing && !check) step_s["(join_products)"] = { std::chrono::duration<double>(std::chrono::steady_clock::now() - tj).count(), 1 };
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		auto ts = timing && !check ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+		const size_t vis_before = pl->vis_ops.size();
 		bool ok = tr.step(i);
+		if (pl->step_ws) {
+			for (ggml_tensor *t = ws_cursor ? ggml_get_next_tensor(tr.g, ws_cursor) : ggml_get_first_tensor(tr.g); t; t = ggml_get_next_tensor(tr.g, t)) { ws_made.push_back({ t, i }); ws_cursor = t; }
+#ifdef SKEIN_GGML_CUDA_KERNELS
+			for (size_t k = vis_before; k < pl->vis_ops.size(); k++) ws_scratch[i] = std::max<uint64_t>(ws_scratch[i], skein_vision_scratch_need(&pl->vis_ops[k]));
+#else
+			(void)vis_before;
+#endif
+		}
 		if (timing && !check) {
 			auto &e = step_s[p->steps[i].op_name ? p->steps[i].op_name : "?"];
 			e.first += std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
@@ -6509,6 +6525,13 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 			tr.lazy[i] = strncmp(tr.why, "step ", 5) ? w : tr.why;
 			tr.v[i] = {};
 			tr.why[0] = 0;
+			/* (widen round 12) step_workspace(): a value in its place, so that the steps reading it are measured (a named operation this device leaves
+			 * to its decomposition, under prefer 'accuracy' the attention: every step after it was not known) */
+			int64_t ne[4];
+			const sk_step &fs = p->steps[i];
+			if (pl->step_ws && fs.kind == SK_STEP_OP && fs.ndim <= 4 && gtype(fs.dtype) != GGML_TYPE_COUNT && tr.ne_of(fs, ne))
+				tr.v[i] = { ggml_new_tensor_4d(tr.g, gtype(fs.dtype), ne[0], ne[1], ne[2], ne[3]), fs.dtype };
+			tr.why[0] = 0;
 		}
 	}
 	if (timing && !check) {   /* the operations that took 0.1 s or more over the plan, the slowest first */
@@ -6521,6 +6544,7 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 		int32_t sl = p->outputs[k];
 		Val &v = tr.v[sl];
 		OutSpec o; o.step = sl;
+		if (!v.t && pl->step_ws) continue;   /* (widen round 12: step_workspace() measures the steps that were made) */
 		if (!v.t) {
 			snprintf(why, whylen, "%s", tr.lazy[sl].empty() ? "an output is not made" : tr.lazy[sl].c_str());
 			if (getenv("SKEIN_GGML_WHY")) {   /* stderr: every step not made, by reason (the error names the first only) */
@@ -6554,15 +6578,65 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 		ggml_set_output(b);
 		ggml_build_forward_expand(pl->gf, b);
 	}
+	if (pl->step_ws) {   /* (widen round 12) step_workspace(): per step, the most memory of values that are no step's results (copies, index conversions, a
+		                  * lowering's intermediates) alive while its nodes run, as ggml's allocator lays them out (the device's alignment; an operation
+		                  * ggml computes in its operand's memory takes none of its own); and its own kernels' scratch. A step not made: UINT64_MAX */
+		std::vector<uint64_t> &ws = *pl->step_ws;
+		ws.assign(p->nsteps, 0);
+		ggml_backend_buffer_type_t bt = ggml_backend_dev_buffer_type(devs[pl->dev].dev);
+		const size_t al = ggml_backend_buft_get_alignment(bt);
+		auto root = [](ggml_tensor *t) { while (t && t->view_src) t = t->view_src; return t; };
+		auto asz = [&](ggml_tensor *t) { return (uint64_t)((ggml_backend_buft_get_alloc_size(bt, t) + al - 1) / al * al); };
+		std::unordered_map<ggml_tensor *, uint32_t> step_of;
+		for (auto &m : ws_made) step_of[m.first] = m.second;
+		std::unordered_set<ggml_tensor *> results;
+		for (uint32_t i = 0; i < p->nsteps; i++) {
+			if (tr.v[i].t) results.insert(root(tr.v[i].t));
+			for (const Val &r : tr.res[i]) if (r.t) results.insert(root(r.t));
+		}
+		const int nn = ggml_graph_n_nodes(pl->gf);
+		std::unordered_map<ggml_tensor *, int> last, kids;
+		for (int k = 0; k < nn; k++) {
+			ggml_tensor *t = ggml_graph_node(pl->gf, k);
+			for (int j = 0; j < GGML_MAX_SRC; j++) if (t->src[j]) { ggml_tensor *r = root(t->src[j]); last[r] = k; if (!t->view_src) kids[r]++; }
+		}
+		auto temp = [&](ggml_tensor *t) { return !t->view_src && t->op != GGML_OP_NONE && step_of.count(t) && !results.count(t) && !(t->flags & GGML_TENSOR_FLAG_OUTPUT); };
+		std::unordered_map<ggml_tensor *, uint64_t> held;   /* the temporaries alive, their bytes */
+		uint64_t live = 0;
+		for (int k = 0; k < nn; k++) {
+			ggml_tensor *t = ggml_graph_node(pl->gf, k);
+			if (!t->view_src) {   /* (made here: in a dying operand's memory where ggml's allocator would put it) */
+				ggml_tensor *took = nullptr;
+				if (ggml_op_can_inplace(t->op))
+					for (int j = 0; j < GGML_MAX_SRC && !took; j++) {
+						ggml_tensor *q = t->src[j];
+						if (q && !q->view_src && held.count(q) && last[q] == k && kids[q] == 1 && ggml_nbytes(q) == ggml_nbytes(t) && ggml_is_contiguous(q) && ggml_is_contiguous(t)) took = q;
+					}
+				if (took) { uint64_t b = held[took]; held.erase(took); if (temp(t)) held[t] = b; else live -= b; }
+				else if (temp(t)) { held[t] = asz(t); live += held[t]; }
+			}
+			auto it = step_of.find(t);
+			if (it != step_of.end()) ws[it->second] = std::max(ws[it->second], live);
+			for (int j = 0; j < GGML_MAX_SRC; j++) {
+				ggml_tensor *r = t->src[j] ? root(t->src[j]) : nullptr;
+				if (r && last[r] == k && held.count(r)) { live -= held[r]; held.erase(r); }
+			}
+			if (held.count(t) && !last.count(t)) { live -= held[t]; held.erase(t); }   /* (read by nothing) */
+		}
+		*pl->step_scratch = ws_scratch;
+		for (uint32_t i = 0; i < p->nsteps; i++) if (p->steps[i].kind == SK_STEP_OP && !tr.lazy[i].empty()) ws[i] = UINT64_MAX;
+		return true;   /* (a measure only: the rest of a check is not asked) */
+	}
 	if (!made_by.empty()) {
 		for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) {
 			ggml_tensor *t = ggml_graph_node(pl->gf, k);
 			if (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) continue;
 			auto it = made_by.find(t);
-			per_op[std::string(it == made_by.end() ? "?" : p->steps[it->second].op_name) + " -> " + ggml_op_desc(t) + " " + ggml_type_name(t->type)
-				+ (t->src[0] ? std::string(" <- ") + ggml_type_name(t->src[0]->type) + (t->src[1] ? std::string(",") + ggml_type_name(t->src[1]->type) : std::string()) : std::string())]++;
+			auto &po = per_op[std::string(it == made_by.end() ? "?" : p->steps[it->second].op_name) + " -> " + ggml_op_desc(t) + " " + ggml_type_name(t->type)
+				+ (t->src[0] ? std::string(" <- ") + ggml_type_name(t->src[0]->type) + (t->src[1] ? std::string(",") + ggml_type_name(t->src[1]->type) : std::string()) : std::string())];
+			po.first++; po.second += ggml_nbytes(t);
 		}
-		for (auto &e : per_op) fprintf(stderr, "op %5zu %s\n", e.second, e.first.c_str());
+		for (auto &e : per_op) fprintf(stderr, "op %5zu %9.1f MB %s\n", e.second.first, e.second.second / 1048576.0, e.first.c_str());
 	}
 	if (getenv("SKEIN_GGML_NODES") && !check)   /* stderr: the nodes (debugging) */
 		for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) {
@@ -8286,6 +8360,7 @@ struct BoundMark {
 };
 
 uint64_t plan_need(const Plan *pl);
+static uint64_t vis_scratch(const Plan *pl);
 sk_status oom(const Plan *pl, const char *what);
 
 sk_status g_compile(void *, const sk_program *p, const char *const *options, size_t n, void **plan_out)
@@ -8747,6 +8822,31 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 			if (cur > peak) { peak = cur; at = k; }
 			for (ggml_tensor *d : dies[k]) cur -= ggml_nbytes(d);
 		}
+		if (!strcmp(getenv("SKEIN_GGML_MEMDUMP"), "nodes")) {   /* every value the graph's memory holds, in bytes (small graphs: alignment, scratch) */
+			ggml_backend_buffer_type_t bt = ggml_backend_get_default_buffer_type(pl->be);
+			const size_t al = ggml_backend_buft_get_alignment(bt);
+			size_t sn = 0, sa = 0; int cnt = 0;
+			for (int k = 0; k < nn; k++) {
+				ggml_tensor *t = ggml_graph_node(gf, k);
+				if (t->view_src || !born.count(t) || born[t] != k) continue;
+				const size_t a = ggml_backend_buft_get_alloc_size(bt, t);
+				sn += ggml_nbytes(t); sa += (a + al - 1) / al * al; cnt++;
+				fprintf(stderr, "[memdump]   node %4d %-14s %-5s [%lld %lld %lld %lld] %zu bytes (%zu aligned) %s\n", k, ggml_op_desc(t), ggml_type_name(t->type), (long long)t->ne[0], (long long)t->ne[1], (long long)t->ne[2], (long long)t->ne[3],
+					ggml_nbytes(t), (a + al - 1) / al * al, t->name);
+			}
+			fprintf(stderr, "[memdump] %d values made, %zu bytes, %zu aligned to %zu; gallocr %zu bytes\n", cnt, sn, sa, al, ggml_gallocr_get_buffer_size(pl->alloc->ga, 0));
+			auto asz = [&](ggml_tensor *t) { const size_t a = ggml_backend_buft_get_alloc_size(bt, t); return (a + al - 1) / al * al; };
+			size_t c2 = 0, p2 = 0; int at2 = 0, n2 = 0, np2 = 0;
+			for (int k = 0; k < nn; k++) {
+				ggml_tensor *t = ggml_graph_node(gf, k);
+				if (born.count(t) && born[t] == k) { c2 += asz(t); n2++; }
+				if (c2 > p2) { p2 = c2; at2 = k; np2 = n2; }
+				for (ggml_tensor *d : dies[k]) { c2 -= asz(d); n2--; }
+			}
+			fprintf(stderr, "[memdump] aligned walk peak %zu bytes at node %d, %d values alive:\n", p2, at2, np2);
+			for (auto &kv : born) if (kv.second <= at2 && (last[kv.first] >= at2 || (kv.first->flags & GGML_TENSOR_FLAG_OUTPUT)))
+				fprintf(stderr, "[memdump]   alive %5d..%5d %-10s %zu bytes %s\n", kv.second, last[kv.first], ggml_op_desc(kv.first), asz(kv.first), kv.first->name);
+		}
 		fprintf(stderr, "[memdump] %d nodes, gallocr %.1f MiB, walk peak %.1f MiB at node %d; alive there (>= 8 MiB):\n", nn, ggml_gallocr_get_buffer_size(pl->alloc->ga, 0) / 1048576.0, peak / 1048576.0, at);
 		for (auto &kv : born) if (kv.second <= at && (last[kv.first] >= at || (kv.first->flags & GGML_TENSOR_FLAG_OUTPUT)) && ggml_nbytes(kv.first) >= ((size_t)(getenv("SKEIN_GGML_MEMDUMP_MIN") ? atoi(getenv("SKEIN_GGML_MEMDUMP_MIN")) : 8) << 20))
 			fprintf(stderr, "[memdump]   %8.1f MiB node %5d..%5d %-14s %-5s [%lld %lld %lld %lld] %s%s <- %s %s\n", ggml_nbytes(kv.first) / 1048576.0, kv.second, last[kv.first], ggml_op_desc(kv.first), ggml_type_name(kv.first->type),
@@ -8774,7 +8874,7 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 		if (!o && !no_op(t) && !in) parts++;
 		if (o) in = false; else if (!no_op(t)) in = true;
 	}
-	snprintf(buf, n, "{\"nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"gen_kernels\":%d}", nodes, concats, view_copies, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
+	snprintf(buf, n, "{\"nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"gen_kernels\":%d}", nodes, concats, view_copies, own, parts, pl->compute_bytes, vis_scratch(pl), plan_need(pl) - pl->compute_bytes - vis_scratch(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
 		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->gen_kernels);
 	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
 	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */
@@ -9089,15 +9189,49 @@ BoundMark::BoundMark(Plan *pl)
 
 /* what a plan needs on its device besides the tensors it is given: its weights (those another plan holds as well: it needs them there), its own
  * inputs (small ones, made here) and the graph's values as ggml's allocator lays them out (exact: the allocator's own measure) */
+/* (widen round 12) the scratch memory the plan's own kernels ask for on its device (vision.cu: staged columns, partial sums), outside the graph's
+ * memory: the largest of its operations'. The device's buffer is shared by its plans, as the graph's memory is */
+static uint64_t vis_scratch(const Plan *pl)
+{
+	uint64_t b = 0;
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	for (const VisOp &op : pl->vis_ops) b = std::max<uint64_t>(b, skein_vision_scratch_need(&op));
+#else
+	(void)pl;
+#endif
+	return b;
+}
+
 uint64_t plan_need(const Plan *pl)
 {
-	uint64_t b = pl->compute_bytes;
+	uint64_t b = pl->compute_bytes + vis_scratch(pl);
 	for (ggml_context *c : { pl->wctx, pl->ictx })
 		for (ggml_tensor *t = c ? ggml_get_first_tensor(c) : nullptr; t; t = ggml_get_next_tensor(c, t)) if (t->data != lazy_mark) b += ggml_nbytes(t);
 	return b;
 }
 
 sk_status g_plan_memory(void *, void *plan, uint64_t *bytes) { *bytes = plan_need((Plan *)plan); return SK_OK; }
+
+/* (widen round 12) step_workspace(): what each step's translation makes on the device besides its results (a check translation of the program, as
+ * supports() makes: tensors without memory), and its own kernels' scratch (vision.cu). A step it cannot make: UINT64_MAX */
+sk_status g_step_workspace(void *, const sk_program *p, const char *device, uint64_t *bytes, uint64_t *scratch)
+{
+	const int d = device ? dev_by_name(device) : -1;
+	if (d < 0 || !devs[d].dev) return SK_E_UNSUPPORTED;
+	std::vector<uint64_t> ws, sc;
+	{
+		Plan pl;
+		pl.dev = d;
+		pl.step_ws = &ws;
+		pl.step_scratch = &sc;
+		char w[400] = "";
+		translate(&pl, p, true, w, sizeof w);   /* (false where an output is not made: the steps that were made are measured) */
+	}
+	if (ws.size() != p->nsteps) return SK_E_UNSUPPORTED;   /* (the translation stopped before its steps) */
+	memcpy(bytes, ws.data(), ws.size() * sizeof(uint64_t));
+	if (scratch) memcpy(scratch, sc.data(), sc.size() * sizeof(uint64_t));
+	return SK_OK;
+}
 
 /* ---- weight residency (docs/design/project.md, step 4) ---- */
 
@@ -9380,7 +9514,7 @@ sk_status g_plan_reside(void *, void *plan, int where, const char *spill_dir)
 	return SK_OK;
 }
 /* the graph's values live in the device's one graph buffer, which each plan on the device uses in turn (SharedAlloc) */
-sk_status g_plan_memory_shared(void *, void *plan, uint64_t *bytes) { *bytes = ((Plan *)plan)->compute_bytes; return SK_OK; }
+sk_status g_plan_memory_shared(void *, void *plan, uint64_t *bytes) { *bytes = ((Plan *)plan)->compute_bytes + vis_scratch((Plan *)plan); return SK_OK; }
 
 /* a plan that did not fit its device: out of memory, with what it needs as the error's detail ({"needs": bytes}: placement plans again with it) */
 sk_status oom(const Plan *pl, const char *what)
@@ -9537,6 +9671,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 		bd.dlpack_device_type = kDLExtDev;
 		bd.dlpack_device_id = DEV_BASE + (int)i;
 		bd.memory_bytes = devs[i].total;
+		bd.value_alignment = devs[i].dev ? (uint32_t)ggml_backend_buft_get_alignment(ggml_backend_dev_buffer_type(devs[i].dev)) : 0;   /* (widen round 12: the graph allocator rounds each value up to it) */
 		bd.host_accessible = devs[i].unified;   /* (for the planner: no link cost to the host; the tensors are still the plugin's, kDLExtDev) */
 		bd.flags = devs[i].float_qmm ? 0 : SK_DEVICE_Q8_1_PRODUCTS;   /* (ggml-cuda, ggml-cpu: MMVQ/MMQ, vec_dot) */
 #ifdef SKEIN_GGML_CUDA_KERNELS
@@ -9565,6 +9700,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	b.shutdown = g_shutdown;
 	b.plan_memory = g_plan_memory;
 	b.plan_memory_shared = g_plan_memory_shared;
+	b.step_workspace = g_step_workspace;
 	b.plan_memory_kinds = g_plan_memory_kinds;
 	b.weight_as_is = g_weight_as_is;
 	b.plan_reside = g_plan_reside;

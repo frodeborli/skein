@@ -296,6 +296,8 @@ typedef struct sk_backend_device {
 	uint32_t max_in_flight;               /* (round 104) the runs a project may have in flight on it at once (0, 1: one; it waits for the run to
 	                                       * end before the next starts). More: the backend queues them itself, in order (the node backend: a
 	                                       * skein-node's device, its runs sent while it computes one, so the link's latency overlaps its compute) */
+	uint32_t value_alignment;             /* (widen round 12) the bytes each value a compiled plan makes on the device is rounded up to (ggml: its buffer
+	                                       * type's alignment, 128 on ggml-cuda, 32 on ggml-cpu); the placement counts it per value (0: not known) */
 } sk_backend_device;
 
 #define SK_DEVICE_EMULATED_F32_PRODUCTS 2u  /* its Float32 products above matmul precision 'medium' are emulated (operands split into parts and several
@@ -402,6 +404,13 @@ typedef struct sk_backend {
 	 * (llama.cpp, mixed, auto under speed) only where this does not say 0 (ggml-cpu held a K-quant model as Float32 where 4.9 of 32 GB were
 	 * estimated: killed by the memory cap while compiling). NULL: as -1 */
 	int32_t (*weight_as_is)(void *state, const char *device, int32_t dtype, const sk_program *p);
+	/* Optional (widen round 12): for the placement's estimate, what the backend uses on `device` (one of its device names) beyond the program's
+	 * values while it runs each step (program->nsteps of them): bytes[i] the most memory of values that are no step's results alive while step
+	 * i runs (its lowering's copies, index conversions and intermediates, as the backend's allocator lays them out), scratch[i] what its own
+	 * kernels keep for step i outside that memory (a device's one buffer, kept: a stage needs the largest of its steps'). UINT64_MAX in bytes:
+	 * not known (a step it cannot run as it is: libskein's own rules count it). At the program's shapes and the backend's default options.
+	 * SK_E_UNSUPPORTED: none known */
+	sk_status (*step_workspace)(void *state, const sk_program *program, const char *device, uint64_t *bytes, uint64_t *scratch);
 } sk_backend;
 
 typedef struct sk_plan_memory {

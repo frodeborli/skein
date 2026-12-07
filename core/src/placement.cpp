@@ -419,7 +419,7 @@ struct PPlan {
 	bool keep_apart = true;                    /* option keep_apart: weights, tables and state may live on another device than the main work */
 	bool lookups_on_device = false;            /* option lookup_tables: "device" (round 67; default "host": tables only looked up in stay in host memory) */
 	std::vector<uint32_t> dc_ops;              /* the planner's costs of decompositions (decomp_costs) */
-	std::vector<uint64_t> dc_bytes, dc_peak;
+	std::vector<uint64_t> dc_bytes, dc_peak, dc_scratch;
 	std::vector<uint8_t> resident;            /* (archs round 9) targets x params: held on the target for another graph of the project (project_resident()) */
 	std::vector<uint8_t> dequant;             /* (archs round 10) targets x params: a block-quantised captured tensor the target holds dequantised (weight_as_is()) */
 	/* replicas */
@@ -643,6 +643,7 @@ sk_status make_target(PPlan *pl, const std::string &spec, std::unique_ptr<pl_tar
 	if (found) {
 		t->mem_total = found->memory_bytes;
 		t->emulated_f32 = (found->flags & SK_DEVICE_EMULATED_F32_PRODUCTS) != 0;
+		t->value_alignment = found->value_alignment;
 		snprintf(t->phys, sizeof t->phys, "%s", found->physical_id && *found->physical_id ? found->physical_id : found->name);
 	} else {
 #ifdef __APPLE__
@@ -876,13 +877,14 @@ static const Prog *prog_of(const sk_program *p)
 }
 
 /* per step and target: what running the decomposition of a named operation there costs (the planner's time and memory) */
-static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dmax, const std::vector<int64_t> &dtyp, std::vector<uint32_t> &ops, std::vector<uint64_t> &bytes, std::vector<uint64_t> &peak)
+static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dmax, const std::vector<int64_t> &dtyp, std::vector<uint32_t> &ops, std::vector<uint64_t> &bytes, std::vector<uint64_t> &peak,
+	std::vector<uint64_t> &scratch)
 {
 	const sk_program *p = pl->prog;
 	const Prog *g = prog_of(p);
 	size_t nd = ac.devs.size();
 
-	ops.assign((size_t)p->nsteps * nd, 0); bytes.assign((size_t)p->nsteps * nd, 0); peak.assign((size_t)p->nsteps * nd, 0);
+	ops.assign((size_t)p->nsteps * nd, 0); bytes.assign((size_t)p->nsteps * nd, 0); peak.assign((size_t)p->nsteps * nd, 0); scratch.assign((size_t)p->nsteps * nd, 0);
 	if (!g) return;
 	/* (round 103) a backend of static shapes is asked whether it claims a step at the typical sizes, as the program it compiles will have
 	 * them: asked with the symbolic dimensions unknown, ggml claimed no gated_delta_rule, causal_conv1d, rope or set_rows of a Generator's
@@ -895,8 +897,35 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 	}
 	sk_program sp = *p;
 	sp.steps = sized.data();
+	/* (widen round 12) per device, what its backend's lowering of each step makes beyond the program's values (sk_backend.step_workspace: the ggml
+	 * plugin's check translation of the program, each value as its allocator lays it out, and its own kernels' scratch). Round 11 counted nothing
+	 * for the plugin's own Float32 convolution's staged columns (up to 128 MB) and no copy of a lowering: the memory gate's CNN held 1.47 times its
+	 * estimate on the card (a take()'s operand copied twice with its axis moved, a select() as a concatenation of both operands) */
+	std::vector<uint64_t> stepws((size_t)p->nsteps * nd, UINT64_MAX), one(p->nsteps), sc(p->nsteps);
+	scratch.assign((size_t)p->nsteps * nd, 0);
+	std::vector<char> have_ws(nd, 0);
+	if (!getenv("SKEIN_PLACE_NO_STEP_WORKSPACE"))
+		for (size_t d = 0; d < nd; d++) {
+			BackendRec *be = (BackendRec *)ac.devs[d]->user;
+			if (!be || be->b.struct_size < offsetof(sk_backend, step_workspace) + sizeof be->b.step_workspace || !be->b.step_workspace) continue;
+			std::fill(sc.begin(), sc.end(), 0);
+			if (be->b.step_workspace(be->b.state, be->b.flags & SK_BACKEND_STATIC_SHAPES ? &sp : p, ac.devs[d]->device, one.data(), sc.data()) != SK_OK) continue;
+			have_ws[d] = 1;
+			for (uint32_t i = 0; i < p->nsteps; i++) { stepws[(size_t)i * nd + d] = one[i]; scratch[(size_t)i * nd + d] = sc[i]; }
+			if (getenv("SKEIN_PLACE_DEBUG"))
+				for (uint32_t i = 0; i < p->nsteps; i++) if (one[i] || sc[i]) fprintf(stderr, "placement: %s step %u (%s): workspace %s, scratch %" PRIu64 "\n", ac.devs[d]->name, i, p->steps[i].op_name ? p->steps[i].op_name : "?", one[i] == UINT64_MAX ? "not known" : std::to_string(one[i]).c_str(), sc[i]);
+		}
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		const sk_step &s = p->steps[i];
+		/* (widen round 12) what a backend says a step uses beyond the program's values on a device while it runs (its step_workspace(), above),
+		 * for an operation it claims or a primitive */
+		auto workspace = [&](size_t d, uint64_t *ws) {
+			if (!have_ws[d] || stepws[(size_t)i * nd + d] == UINT64_MAX) return false;
+			BackendRec *be = (BackendRec *)ac.devs[d]->user;
+			const sk_program *ask = be->b.flags & SK_BACKEND_STATIC_SHAPES ? &sp : p;
+			*ws = stepws[(size_t)i * nd + d];
+			return !s.decomposable || backend_claims(be, ask, i, nullptr, 0);
+		};
 		bool have = false;
 		uint32_t o = 0, o2;
 		uint64_t b = 0, pk = 0, b2, pk2, pke = 0;
@@ -923,10 +952,18 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 			/* and an indexed product (an operand that is such a gather) is one kernel of ggml's, mul_mat_id, over the weights as they are: no emulation, nothing beyond its values
 			 * (measured, a mixture of 64 experts: about 0.3 of the estimate at 512 tokens with the emulated extra) */
 			uint64_t extra = gathered(s.operands[0]) || gathered(s.operands[1]) ? 0 : 3 * (sz(s.operands[0]) + sz(s.operands[1])) + 5 * sz((int32_t)i);
-			for (size_t d = 0; d < nd; d++) if (ac.devs[d]->emulated_f32) peak[(size_t)i * nd + d] = extra;
+			for (size_t d = 0; d < nd; d++) {
+				uint64_t ws = 0;
+				if (ac.devs[d]->emulated_f32) peak[(size_t)i * nd + d] = extra;
+				if (workspace(d, &ws) && ws > peak[(size_t)i * nd + d]) peak[(size_t)i * nd + d] = ws;   /* (widen round 12: what the backend's lowering measures, where more) */
+			}
 			continue;
 		}
-		if (s.kind != SK_STEP_OP || !s.decomposable) continue;
+		if (s.kind == SK_STEP_OP && !s.decomposable) {
+			for (size_t d = 0; d < nd; d++) { uint64_t ws = 0; if (workspace(d, &ws)) peak[(size_t)i * nd + d] = ws; }
+			continue;
+		}
+		if (s.kind != SK_STEP_OP) continue;
 		/* a Float32 conv2d above 'medium' on a backend that claims it: no kernel multiplies it in 16 bits there, so the backend computes it as its
 		 * columns (results x C / groups x KH x KW values, Float32) times the weight, a Float32 product as matmul's above (emulated: three times
 		 * the columns and the weight and five times the result more). A project at the prefer 'accuracy' held 292 MB more than the estimate for a
@@ -976,6 +1013,12 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 			const sk_program *ask = &askd;
 			if (be && conv_extra && strcmp(ac.devs[d]->backend, "reference") && !(own_cuda && ac.devs[d]->kind == PL_CUDA) && backend_claims(be, ask, i, nullptr, 0))
 				peak[(size_t)i * nd + d] = conv_extra + (ac.devs[d]->emulated_f32 ? conv_emul : 0);
+			/* (widen round 12) what the backend says the step uses beyond the program's values on that device (the ggml plugin: its own kernels'
+			 * scratch on ggml-cuda, vision.cu's: a staged convolution's columns of whole samples up to its staging bound, conv2d_grad's, batch
+			 * norm's partial sums), in place of the rules above. Round 11 counted nothing for the own Float32 convolution, and its plan reported
+			 * none of the scratch either: up to 128 MB a convolution and 256 MB a gradient that neither side saw */
+			uint64_t ws = 0;
+			if (workspace(d, &ws)) peak[(size_t)i * nd + d] = ws;
 			if (!be || backend_claims(be, ask, i, nullptr, 0)) continue;
 			if (!have || (s.op == SKOP_SCAN && be != had)) {   /* (a loop: per backend, which claims the named operations in it or not) */
 				had = be;   /* the decomposition at the typical and the maximum sizes of its operands */
@@ -1191,8 +1234,8 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		}
 		if (any) in.resident = (const bool *)pl->resident.data();
 	}
-	decomp_costs(pl, ac, dmax, dtyp, pl->dc_ops, pl->dc_bytes, pl->dc_peak);
-	in.decomp_ops = pl->dc_ops.data(); in.decomp_bytes = pl->dc_bytes.data(); in.decomp_peak = pl->dc_peak.data();
+	decomp_costs(pl, ac, dmax, dtyp, pl->dc_ops, pl->dc_bytes, pl->dc_peak, pl->dc_scratch);
+	in.decomp_ops = pl->dc_ops.data(); in.decomp_bytes = pl->dc_bytes.data(); in.decomp_peak = pl->dc_peak.data(); in.step_scratch = pl->dc_scratch.data();
 	char err[1500];
 	memset(&out, 0, sizeof out);
 	if (!pl_place(&in, &out, err, sizeof err)) {

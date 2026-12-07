@@ -310,12 +310,18 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 	}
 	qsort(c->pel, c->npel, sizeof(uint64_t), cmp_u64);
 	qsort(c->wel, c->nwel, sizeof(uint64_t), cmp_u64);
-	for (uint32_t q = 0; q < c->n; q++) {
-		const sk_step *s = &p->steps[c->op_step[q]];
+	{   /* (widen round 12) each value a backend makes takes its bytes rounded up to the device's alignment (sk_backend_device.value_alignment: ggml's
+		 * allocator pads every tensor to its buffer type's, 128 bytes on ggml-cuda): the largest of the placement's devices. A small graph's values
+		 * are mostly a few bytes each (the memory gate's CNN: 51 values of 4 bytes, 80 of 128, on the card), where the padding is most of them */
+		uint64_t al = 1;
+		for (uint32_t d = 0; d < in->ndev; d++) if (in->devs[d] && in->devs[d]->value_alignment > al) al = in->devs[d]->value_alignment;
+		for (uint32_t q = 0; q < c->n; q++) {
+			const sk_step *s = &p->steps[c->op_step[q]];
 
-		c->bytes_max[q] = step_bytes(c, s, true);
-		c->bytes_typ[q] = step_bytes(c, s, false);
-		if (c->folded[c->op_step[q]] && rows_cast(c, c->op_step[q])) c->bytes_max[q] = c->bytes_typ[q] = 0;   /* (archs round 10) never made */
+			c->bytes_max[q] = (step_bytes(c, s, true) + al - 1) / al * al;
+			c->bytes_typ[q] = (step_bytes(c, s, false) + al - 1) / al * al;
+			if (c->folded[c->op_step[q]] && rows_cast(c, c->op_step[q])) c->bytes_max[q] = c->bytes_typ[q] = 0;   /* (archs round 10) never made */
+		}
 	}
 	{   /* (round 103) a gather of weights (a take from a weight, or its converted copy) read only through casts, reshapes and permutes by products:
 		 * an indexed product (ggml's mul_mat_id) reads the selected weights where they are, and the gathered copy is never made. Counted, it
@@ -650,17 +656,18 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
  * or the most alive at the stage's end if more, and a margin for what a backend makes beyond the program's values: the stage's largest value
  * once more (a backend lowers an operation to kernels of its own, a one-hot as a concatenation, a convolution through an im2col buffer, with
  * intermediates of about that size), five times its largest value of a weight's or a training state's size (an optimizer update or a gather's gradient
- * runs as several kernels, each with a result of that size) and 24 bytes per operation (the alignment of each value's address). Fitted in
- * round 53 against what ggml holds (runs/r53/memory.sh: the seven model families, the UNet pipeline and the language models, on the card and
- * the CPU): the estimate stays above it and within twice it (held / estimate 0.52 .. 0.99). Before, the margin was the largest value three
- * times more and 256 bytes per operation, and the estimate came to up to six times what was held on small graphs, 2.5 times on convolutions */
+ * runs as several kernels, each with a result of that size). Fitted in round 53 against what ggml holds (runs/r53/memory.sh: the seven model
+ * families, the UNet pipeline and the language models, on the card and the CPU): the estimate stays above it and within twice it (held / estimate
+ * 0.52 .. 0.99). Before, the margin was the largest value three times more and 256 bytes per operation, and the estimate came to up to six
+ * times what was held on small graphs, 2.5 times on convolutions. (widen round 12) Round 53's 24 bytes per operation for the alignment of each
+ * value's address is now each value's bytes rounded up to the device's alignment (pctx_init), and what a backend's lowering makes beyond the
+ * program's values its step_workspace() */
 #define SK_PLACE_MARGIN_LARGEST 1
 #define SK_PLACE_MARGIN_PARAM_SIZED 5
-#define SK_PLACE_MARGIN_PER_OP 24
 static uint64_t sacc_acts(const sacc *a, const pctx *c, uint32_t end_cut)
 {
 	uint64_t live = a->peak > c->cross_max[end_cut] + a->outs ? a->peak : c->cross_max[end_cut] + a->outs;
-	return (a->exec > live ? a->exec : live) + a->fused + SK_PLACE_MARGIN_LARGEST * a->maxstep + SK_PLACE_MARGIN_PARAM_SIZED * a->named + (uint64_t)SK_PLACE_MARGIN_PER_OP * a->nops;
+	return (a->exec > live ? a->exec : live) + a->fused + SK_PLACE_MARGIN_LARGEST * a->maxstep + SK_PLACE_MARGIN_PARAM_SIZED * a->named;
 }
 static uint64_t sacc_total(const sacc *a, const pctx *c, uint32_t end_cut) { return a->weights + a->state + sacc_acts(a, c, end_cut); }
 
@@ -746,13 +753,14 @@ static void fit_error(const pctx *c, const pdev *devs, uint32_t nd, const bool *
 	for (uint32_t i = 0; c->out_res && i < p->nsteps; i++) outb += c->out_res[i] - (c->in_place_on && c->in_place_res ? c->in_place_res[i] : 0);
 	{   /* the activations as a stage of the whole program would be estimated (sacc_acts, and what its decompositions need while they run) */
 		sacc a;
-		uint64_t xm = 0;
+		uint64_t xm = 0, ms = 0;
 		sacc_init(&a, p);
 		for (uint32_t q = 0; q < c->n; q++) {
 			sacc_add(&a, c, q, is_output, host_take);
 			if (c->in->decomp_peak && nd && c->in->decomp_peak[(size_t)c->op_step[q] * nd] > xm) xm = c->in->decomp_peak[(size_t)c->op_step[q] * nd];
+			if (c->in->step_scratch && nd && c->in->step_scratch[(size_t)c->op_step[q] * nd] > ms) ms = c->in->step_scratch[(size_t)c->op_step[q] * nd];
 		}
-		mx = sacc_acts(&a, c, c->n) + xm;
+		mx = sacc_acts(&a, c, c->n) + xm + ms;
 		if (getenv("SKEIN_PLACE_DEBUG"))
 			fprintf(stderr, "placement: does not fit: weights %" PRIu64 ", state %" PRIu64 " + results %" PRIu64 ", activations %" PRIu64 " = exec %" PRIu64 " peak %" PRIu64 " end %" PRIu64 " fused %" PRIu64 " largest %" PRIu64 " param-sized %" PRIu64 " (x%d) ops %u decompositions %" PRIu64 "\n",
 				w, st, outb, mx, a.exec, a.peak, c->cross_max[c->n] + a.outs, a.fused, a.maxstep, a.named, SK_PLACE_MARGIN_PARAM_SIZED, a.nops, xm);
@@ -1703,15 +1711,16 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 			x.c = &c; x.is_output = is_output; x.host_take = host_take; x.nd = nd; x.M = M; x.cand = cand; x.mem = mem; x.mem_ip = mem_ip; x.ip_dev = in->in_place_dev; x.mem_host = mem_host; x.host_dev = in->host_dev; x.bad = bad; x.tp = tp; x.pr = pr;
 			for (uint32_t d = 0; d < nd; d++) x.maxops[d] = in->devs[d]->max_stage_ops;
 			x.xmem = NULL;
-			if (in->decomp_peak) {   /* per device and block: the largest intermediate of a decomposition that device runs in it */
+			if (in->decomp_peak) {   /* per device and block: the largest intermediate of a decomposition that device runs in it (and the largest scratch) */
 				x.xmem = ecalloc((size_t)nd * M * M + 1, sizeof(uint64_t));
 				for (uint32_t d = 0; d < nd; d++) for (uint32_t i = 0; i < M; i++) {
-					uint64_t mx = 0;
+					uint64_t mx = 0, ms = 0;
 					uint32_t j = i + 1;
 					for (uint32_t q = cand[i]; q < c.n && j < M; q++) {
 						uint64_t v = in->decomp_peak[(size_t)c.op_step[q] * nd + d];
 						if (v > mx) mx = v;
-						while (j < M && cand[j] == q + 1) { x.xmem[((size_t)d * M + i) * M + j] = mx; j++; }
+						if (in->step_scratch && in->step_scratch[(size_t)c.op_step[q] * nd + d] > ms) ms = in->step_scratch[(size_t)c.op_step[q] * nd + d];
+						while (j < M && cand[j] == q + 1) { x.xmem[((size_t)d * M + i) * M + j] = mx + ms; j++; }
 					}
 				}
 			}
@@ -1823,8 +1832,10 @@ done_dp:
 			st[s].weights = a.weights + a.reused; st[s].reused = a.reused; st[s].state = a.state; st[s].acts = sacc_acts(&a, &c, last);
 			st[s].live = a.peak > c.cross_max[last] + a.outs ? a.peak : c.cross_max[last] + a.outs; st[s].largest = a.maxstep; st[s].nops = a.nops; st[s].decomp = 0; st[s].exec = a.exec; st[s].named = a.named;
 			if (!host && in->decomp_peak) {   /* what its decompositions need while they run (the largest: one runs at a time) */
-				uint64_t xm = 0;
+				uint64_t xm = 0, ms = 0;
 				for (uint32_t k = first; k < last; k++) if (in->decomp_peak[(size_t)c.op_step[k] * nd + blks[s].dev] > xm) xm = in->decomp_peak[(size_t)c.op_step[k] * nd + blks[s].dev];
+				for (uint32_t k = first; in->step_scratch && k < last; k++) if (in->step_scratch[(size_t)c.op_step[k] * nd + blks[s].dev] > ms) ms = in->step_scratch[(size_t)c.op_step[k] * nd + blks[s].dev];
+				xm += ms;
 				st[s].acts += xm;
 				st[s].decomp = xm;
 			}
@@ -2008,7 +2019,7 @@ typedef struct {
  * gets from elsewhere and the ones it hands on or returns (state; cross_out: what it hands on), and its activations as sacc_acts() counts a
  * stage's: the values it hands on or returns once more (the backend makes them in its own memory before they are copied out, as a main
  * stage's outputs are counted), the most of its own values alive at once, and the margins (its largest value once, five times its largest of
- * a weight's size, 24 bytes per operation). Round 63: counting its largest value alone estimated a BFloat16 model's optimizer update on the
+ * a weight's size; widen round 12: each value rounded to the device's alignment). Round 63: counting its largest value alone estimated a BFloat16 model's optimizer update on the
  * CPU at 19.2 GB where it held 28.2 GB (the 9.0 GB of new weights and moments it hands on, in ggml's memory too) */
 static void apart_mem(const pctx *c, const apart *a, const uint32_t *cstart, const uint32_t *clist, pl_stage two[2], bool host)
 {
@@ -2050,7 +2061,7 @@ static void apart_mem(const pctx *c, const apart *a, const uint32_t *cstart, con
 		live[k] -= drop[i];
 	}
 	for (int k = 0; k < 2; k++)
-		two[k].acts = outs[k] + two[k].live + SK_PLACE_MARGIN_LARGEST * two[k].largest + SK_PLACE_MARGIN_PARAM_SIZED * two[k].named + (uint64_t)SK_PLACE_MARGIN_PER_OP * two[k].nops;
+		two[k].acts = outs[k] + two[k].live + SK_PLACE_MARGIN_LARGEST * two[k].largest + SK_PLACE_MARGIN_PARAM_SIZED * two[k].named;
 	efree(drop);
 	efree(counted);
 }

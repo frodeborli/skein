@@ -24,6 +24,59 @@
 namespace {
 
 constexpr size_t STAGE_BYTES = (size_t)128 << 20;   /* the staged columns of one band, at most (one output row where a row alone is more) */
+constexpr int GN_PER_THREAD = 64, GN_THREADS = 256, GN_CHUNK = GN_PER_THREAD * GN_THREADS;
+
+/* (widen round 12) the scratch memory an operation asks for, in parts (staged columns, a product's result, partial sums): the kernels take their
+ * sizes from here, and the parts lie in one buffer of the device (scratch_parts()), so a plan holds the largest of its operations' totals outside
+ * the graph's memory (skein_vision_scratch_need()). Round 11's kernels had a buffer per purpose, each grown to the largest of its own: ResNet-50's
+ * step held a convolution's staged columns and conv2d_grad's two at once, though no two of its operations run at once */
+constexpr int SCRATCH_SLOTS = VIS_SCRATCH_SLOTS;
+void scratch_need(const VisOp &o, size_t need[SCRATCH_SLOTS])
+{
+	for (int k = 0; k < SCRATCH_SLOTS; k++) need[k] = 0;
+	switch (o.kind) {
+	case VIS_CONV2D: {
+		if (o.packed) break;   /* (the implicit kernel: no columns) */
+		const bool f32 = o.wtype == VIS_W_F32;
+		const int64_t K = o.C * o.KH * o.KW, M = o.Ho * o.Wo, es = f32 ? 4 : 2;
+		if (f32 && o.KH == 1 && o.KW == 1 && o.sh == 1 && o.sw == 1 && o.ph == 0 && o.pw == 0) break;   /* (a sample is its own columns) */
+		if (f32 && K * M <= (int64_t)(STAGE_BYTES / 4)) { need[0] = (size_t)(std::min<int64_t>(o.N, (int64_t)(STAGE_BYTES / 4) / (K * M)) * K * M) * 4; break; }   /* (whole samples) */
+		const int64_t rows = std::max<int64_t>(1, std::min<int64_t>(o.Ho, (int64_t)(STAGE_BYTES / es) / std::max<int64_t>(1, K * o.Wo)));
+		need[0] = (size_t)(K * rows * o.Wo) * es;
+		break;
+	}
+	case VIS_LINEAR: {
+		const int64_t rows = std::max<int64_t>(1, std::min<int64_t>(o.N, (int64_t)(STAGE_BYTES / 2) / std::max<int64_t>(1, std::max(o.C, o.O))));
+		need[0] = (size_t)(o.C * rows) * 2;
+		if (o.sums16) need[3] = (size_t)(o.O * rows) * 2;
+		break;
+	}
+	case VIS_GEGLU: {
+		const int64_t rows = std::max<int64_t>(1, std::min<int64_t>(o.N, (int64_t)(STAGE_BYTES / 4) / std::max<int64_t>(1, std::max(o.C, o.O))));
+		need[0] = (size_t)(o.C * rows) * 2;
+		need[3] = (size_t)(o.O * rows) * 4;
+		break;
+	}
+	case VIS_GROUP_NORM: {
+		const int64_t nspans = o.N * o.G, L = (o.C / o.G) * o.S;
+		need[1] = (size_t)(nspans * ((L + GN_CHUNK - 1) / GN_CHUNK)) * 8;
+		need[2] = (size_t)nspans * 16;
+		break;
+	}
+	case VIS_CONV2D_GRAD: {
+		const int64_t K = o.C * o.KH * o.KW, M = o.Ho * o.Wo;
+		const int64_t G = std::max<int64_t>(1, std::min<int64_t>(o.N, (int64_t)(2 * STAGE_BYTES / 4) / std::max<int64_t>(1, (K + o.O) * M)));
+		need[4] = (size_t)(K * G * M) * 4;
+		need[5] = (size_t)(o.O * G * M) * 4;
+		break;
+	}
+	case VIS_BATCH_NORM: case VIS_BATCH_NORM_GRAD: {
+		const int64_t M = o.N * o.S, P = std::max<int64_t>(1, std::min<int64_t>((M + 4095) / 4096, (2048 + o.C - 1) / o.C));
+		need[6] = (size_t)(2 * o.C * P) * sizeof(double);
+		break;
+	}
+	}
+}
 
 std::mutex mu;
 std::map<std::pair<int, int>, std::pair<void *, size_t>> bufs;   /* (device, purpose) -> the buffer and its size */
@@ -45,6 +98,24 @@ void *scratch(int device, int slot, size_t bytes)
 		e.second = grown;
 	}
 	return e.first;
+}
+
+/* the parts of one operation's scratch (need, from scratch_need()) in the device's buffer, each at a 256-byte boundary: at[k] (nullptr where a part is
+ * empty). false: no memory */
+size_t scratch_total(const size_t need[SCRATCH_SLOTS])
+{
+	size_t t = 0;
+	for (int k = 0; k < SCRATCH_SLOTS; k++) if (need[k]) t += (need[k] + 255) / 256 * 256;
+	return t;
+}
+bool scratch_parts(int device, const size_t need[SCRATCH_SLOTS], void *at[SCRATCH_SLOTS])
+{
+	const size_t total = scratch_total(need);
+	char *b = total ? (char *)scratch(device, 0, total) : nullptr;
+	if (total && !b) return false;
+	size_t off = 0;
+	for (int k = 0; k < SCRATCH_SLOTS; k++) { at[k] = need[k] ? b + off : nullptr; if (need[k]) off += (need[k] + 255) / 256 * 256; }
+	return true;
 }
 
 cublasHandle_t blas(int device)
@@ -140,7 +211,11 @@ int conv2d(ggml_backend_cuda_context *ctx, const VisOp &o, const float *x, const
 	/* (widen round 11) a 1 x 1 convolution of stride 1 without padding: the sample is its own columns ([C][H W]), no staging */
 	const bool direct = f32 && o.KH == 1 && o.KW == 1 && o.sh == 1 && o.sw == 1 && o.ph == 0 && o.pw == 0;
 	const int64_t rows = std::max<int64_t>(1, std::min<int64_t>(o.Ho, (int64_t)(STAGE_BYTES / es) / std::max<int64_t>(1, K * o.Wo)));
-	void *a = direct ? nullptr : scratch(ctx->device, 0, (size_t)(K * rows * o.Wo) * es);
+	size_t need[SCRATCH_SLOTS];
+	void *at[SCRATCH_SLOTS];
+	scratch_need(o, need);
+	if (!scratch_parts(ctx->device, need, at)) return 1;
+	void *a = at[0];
 	cublasHandle_t h = blas(ctx->device);
 	if ((!a && !direct) || !h || cublasSetStream(h, st) != CUBLAS_STATUS_SUCCESS) return 1;
 	const ConvGeom g = { (int)o.C, (int)o.H, (int)o.W, (int)o.KH, (int)o.KW, (int)o.sh, (int)o.sw, (int)o.ph, (int)o.pw, (int)o.dh, (int)o.dw, (int)o.Wo };
@@ -154,9 +229,7 @@ int conv2d(ggml_backend_cuda_context *ctx, const VisOp &o, const float *x, const
 		return 0;
 	}
 	if (f32 && K * M <= (int64_t)(STAGE_BYTES / 4)) {   /* (widen round 11) whole samples' columns side by side, one batched product per group of them */
-		const int64_t G = std::min<int64_t>(o.N, (int64_t)(STAGE_BYTES / 4) / (K * M));
-		a = scratch(ctx->device, 0, (size_t)(G * K * M) * 4);
-		if (!a) return 1;
+		const int64_t G = std::min<int64_t>(o.N, (int64_t)(STAGE_BYTES / 4) / (K * M));   /* (need[0] holds G samples' columns) */
 		for (int64_t n0 = 0; n0 < o.N; n0 += G) {
 			const int64_t gn = std::min(G, o.N - n0);
 			vis_im2col_f32s<<<blocks(gn * K * M), 256, 0, st>>>(x + n0 * o.C * o.H * o.W, (float *)a, K, M, gn * K * M, g);
@@ -213,8 +286,12 @@ int linear(ggml_backend_cuda_context *ctx, const VisOp &o, const float *x, const
 {
 	cudaStream_t st = ctx->stream();
 	const int64_t R = o.N, K = o.C, rows = std::max<int64_t>(1, std::min<int64_t>(R, (int64_t)(STAGE_BYTES / 2) / std::max<int64_t>(1, std::max(K, o.O))));
-	uint16_t *a = (uint16_t *)scratch(ctx->device, 0, (size_t)(K * rows) * 2);
-	__half *h16 = o.sums16 ? (__half *)scratch(ctx->device, 3, (size_t)(o.O * rows) * 2) : nullptr;
+	size_t need[SCRATCH_SLOTS];
+	void *at[SCRATCH_SLOTS];
+	scratch_need(o, need);
+	if (!scratch_parts(ctx->device, need, at)) return 1;
+	uint16_t *a = (uint16_t *)at[0];
+	__half *h16 = (__half *)at[3];
 	cublasHandle_t h = blas(ctx->device);
 	if (!a || (o.sums16 && !h16) || !h || cublasSetStream(h, st) != CUBLAS_STATUS_SUCCESS) return 1;
 	for (int64_t r0 = 0; r0 < R; r0 += rows) {
@@ -244,8 +321,12 @@ int geglu(ggml_backend_cuda_context *ctx, const VisOp &o, const float *x, const 
 	cudaStream_t st = ctx->stream();
 	const int64_t R = o.N, K = o.C, D = o.O / 2;
 	const int64_t rows = std::max<int64_t>(1, std::min<int64_t>(R, (int64_t)(STAGE_BYTES / 4) / std::max<int64_t>(1, std::max(K, o.O))));
-	uint16_t *a = (uint16_t *)scratch(ctx->device, 0, (size_t)(K * rows) * 2);
-	float *h = (float *)scratch(ctx->device, 3, (size_t)(o.O * rows) * 4);
+	size_t need[SCRATCH_SLOTS];
+	void *at[SCRATCH_SLOTS];
+	scratch_need(o, need);
+	if (!scratch_parts(ctx->device, need, at)) return 1;
+	uint16_t *a = (uint16_t *)at[0];
+	float *h = (float *)at[3];
 	cublasHandle_t bh = blas(ctx->device);
 	if (!a || !h || !bh || cublasSetStream(bh, st) != CUBLAS_STATUS_SUCCESS) return 1;
 	for (int64_t r0 = 0; r0 < R; r0 += rows) {
@@ -410,7 +491,6 @@ int conv2d_mma(ggml_backend_cuda_context *ctx, const VisOp &o, const float *x, c
 	return 0;
 }
 
-constexpr int GN_PER_THREAD = 64, GN_THREADS = 256, GN_CHUNK = GN_PER_THREAD * GN_THREADS;
 
 /* block (span, chunk): the sum of the chunk's values (mean == nullptr), or of their squared distances to the span's mean, into part[span nchunks + chunk] */
 __global__ void vis_gn_partial(const float *x, const double *mean, double *part, int64_t L, int nchunks)
@@ -466,8 +546,12 @@ int group_norm(ggml_backend_cuda_context *ctx, const VisOp &o, const float *x, c
 	const int cg = (int)(o.C / o.G);
 	const int64_t L = cg * o.S, nspans = o.N * o.G, n = o.N * o.C * o.S;
 	const int nchunks = (int)((L + GN_CHUNK - 1) / GN_CHUNK);
-	double *part = (double *)scratch(ctx->device, 1, (size_t)(nspans * nchunks) * 8);
-	double *stats = (double *)scratch(ctx->device, 2, (size_t)nspans * 16);
+	size_t need[SCRATCH_SLOTS];
+	void *at[SCRATCH_SLOTS];
+	scratch_need(o, need);
+	if (!scratch_parts(ctx->device, need, at)) return 1;
+	double *part = (double *)at[1];
+	double *stats = (double *)at[2];
 	if (!part || !stats) return 1;
 	double *mean = stats, *rstd = stats + nspans;
 	vis_gn_partial<<<(unsigned)(nspans * nchunks), GN_THREADS, 0, st>>>(x, nullptr, part, L, nchunks);
@@ -1135,7 +1219,11 @@ int conv2d_grad(ggml_backend_cuda_context *ctx, const VisOp &o, const float *dy,
 	cudaStream_t st = ctx->stream();
 	const int64_t K = o.C * o.KH * o.KW, M = o.Ho * o.Wo;
 	const int64_t G = std::max<int64_t>(1, std::min<int64_t>(o.N, (int64_t)(2 * STAGE_BYTES / 4) / std::max<int64_t>(1, (K + o.O) * M)));
-	float *a = (float *)scratch(ctx->device, 4, (size_t)(K * G * M) * 4), *t = (float *)scratch(ctx->device, 5, (size_t)(o.O * G * M) * 4);
+	size_t need[SCRATCH_SLOTS];
+	void *at[SCRATCH_SLOTS];
+	scratch_need(o, need);
+	if (!scratch_parts(ctx->device, need, at)) return 1;
+	float *a = (float *)at[4], *t = (float *)at[5];
 	cublasHandle_t h = blas(ctx->device);
 	if (!a || !t || !h || cublasSetStream(h, st) != CUBLAS_STATUS_SUCCESS) return 1;
 	const ConvGeom g = { (int)o.C, (int)o.H, (int)o.W, (int)o.KH, (int)o.KW, (int)o.sh, (int)o.sw, (int)o.ph, (int)o.pw, (int)o.dh, (int)o.dw, (int)o.Wo };
@@ -1233,7 +1321,11 @@ int batch_norm(ggml_backend_cuda_context *ctx, const VisOp &o, const ggml_tensor
 	cudaStream_t st = ctx->stream();
 	const int64_t M = o.N * o.S, n = M * o.C;
 	const int P = (int)std::max<int64_t>(1, std::min<int64_t>((M + 4095) / 4096, (2048 + o.C - 1) / o.C));
-	double *part = (double *)scratch(ctx->device, 6, (size_t)(2 * o.C * P) * sizeof(double));
+	size_t need[SCRATCH_SLOTS];
+	void *at[SCRATCH_SLOTS];
+	scratch_need(o, need);
+	if (!scratch_parts(ctx->device, need, at)) return 1;
+	double *part = (double *)at[6];
 	if (!part) return 1;
 	double *part2 = part + o.C * P;
 	const dim3 grid((unsigned)o.C, (unsigned)P);
@@ -1259,6 +1351,9 @@ int batch_norm(ggml_backend_cuda_context *ctx, const VisOp &o, const ggml_tensor
 }
 
 }   // namespace
+
+/* (widen round 12) the scratch memory an operation asks for: its parts' total in the device's one buffer */
+extern "C" size_t skein_vision_scratch_need(const VisOp *op) { size_t need[SCRATCH_SLOTS]; scratch_need(*op, need); return scratch_total(need); }
 
 extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_tensor *t)
 {

@@ -74,6 +74,7 @@ typedef struct pl_target {
 	bool graphs;                /* its stages replay captured graphs (stage_options cuda_graph): the profile's *_graph_us times apply */
 	uint32_t max_stage_ops;     /* the most operations of the program one stage on it may have (0: any): its backend could not lay out a larger
 	                             * graph at once (ggml's memory planner), so the placement runs it as several stages on the device */
+	uint32_t value_alignment;   /* (widen round 12) each value's memory rounded up to this many bytes on the device (sk_backend_device; 0 not known) */
 	bool emulated_f32;          /* its Float32 products above 'medium' are emulated (SK_DEVICE_EMULATED_F32_PRODUCTS): their temporaries are estimated */
 	uint64_t plan_extra;        /* what the compiled stages of this placement need on this device beyond the plan's estimate (the backend's plan_memory, or
 	                             * what a compile that ran out of memory said it needs): reserved when planning again (0: none) */
@@ -118,6 +119,8 @@ typedef struct {
 	/* optional, nsteps x ndev: a named operation that target d does not claim runs as its decomposition: the operations of that beyond one, the
 	 * bytes their results take (at the typical sizes), the largest of them (at the maximum sizes). NULL: every target runs every step whole */
 	const uint32_t *decomp_ops; const uint64_t *decomp_bytes, *decomp_peak;
+	const uint64_t *step_scratch;      /* (widen round 12) per step and device: scratch memory the backend's own kernels keep for it (one buffer a device, kept:
+	                                    * a stage needs the largest of its steps' on top of decomp_peak's largest); NULL: none */
 	/* can target d run step i (a program of that one step)? NULL: every target runs everything */
 	bool (*allow)(void *ctx, uint32_t step, uint32_t d);
 	void *allow_ctx;

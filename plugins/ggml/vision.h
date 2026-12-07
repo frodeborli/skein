@@ -3,6 +3,7 @@
  * the custom node's userdata) and the one entry that runs a node on the backend's stream. Tensors are in libskein's order ([N, C, H, W]: W
  * contiguous), which is ggml's ne reversed. */
 #pragma once
+#include <cstddef>
 #include <cstdint>
 
 struct ggml_backend;
@@ -68,3 +69,7 @@ extern "C" void skein_vision_shutdown(void);
 
 /* runs node t (its srcs and its result on the device) on the backend's stream, not waited for; 0 on success */
 extern "C" int skein_vision_run(ggml_backend *be, const VisOp *op, const ggml_tensor *t);
+/* (widen round 12) the scratch memory an operation asks for while it runs, outside the graph's: its parts in the device's one buffer, kept and shared
+ * by every plan (a plan holds the largest of its operations') */
+enum { VIS_SCRATCH_SLOTS = 7 };
+extern "C" size_t skein_vision_scratch_need(const VisOp *op);
