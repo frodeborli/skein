@@ -56,7 +56,7 @@ vae 50:
 Arranged (graphs placed over several devices; the fast devices go to the models that run most, then to the higher rank)
   'vae' (normal, 50 runs per round (given)): all of it (20 MB) on cuda24
   'unet' (normal, 30 runs per round (given)): all of it (40 MB) on cuda24
-  'clip' (normal, 1 run per round (given)): by the estimates it does not fit next to the models before it on cuda24 (it needs up to 12 MB there, 834 KB is left). On host: about 3.1 ms more per round (1 run at 3.2 ms instead of 0.1 ms). Swapping: about 1.0 ms per round (1 swap of 23 MB: its weights and state, and those of the models it pushes off, at 24 GB/s, the device's link). Chose swapping: it gets cuda24 when it runs
+  'clip' (normal, 1 run per round (given)): by the estimates it does not fit next to the models before it on cuda24 (it needs up to 12 MB there, 835 KB is left). On host: about 3.1 ms more per round (1 run at 3.2 ms instead of 0.1 ms). Swapping: about 1.0 ms per round (1 swap of 23 MB: its weights and state, and those of the models it pushes off, at 24 GB/s, the device's link). Chose swapping: it gets cuda24 when it runs
 slow link:
   unet: cuda24(10)
   vae: cuda24(5)
