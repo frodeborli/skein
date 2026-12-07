@@ -9,7 +9,7 @@
 struct ggml_backend;
 struct ggml_tensor;
 
-enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6, VIS_GEGLU = 7, VIS_ATTENTION_GRAD = 8, VIS_CROSS_ENTROPY = 9, VIS_CROSS_ENTROPY_GRAD = 10, VIS_CONV2D_GRAD = 11, VIS_BATCH_NORM = 12, VIS_BATCH_NORM_GRAD = 13 };
+enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6, VIS_GEGLU = 7, VIS_ATTENTION_GRAD = 8, VIS_CROSS_ENTROPY = 9, VIS_CROSS_ENTROPY_GRAD = 10, VIS_CONV2D_GRAD = 11, VIS_BATCH_NORM = 12, VIS_BATCH_NORM_GRAD = 13, VIS_ERF = 14 };
 enum { VIS_W_F16 = 0, VIS_W_BF16 = 1, VIS_W_F32 = 2 };   /* (VIS_W_F32, widen round 11: a Float32 weight as it is, conv2d's staged path; exact: Float32 products, else TF32) */
 
 struct VisOp {
@@ -33,6 +33,7 @@ struct VisOp {
 	/* geglu: srcs x [N][C] (Float32), w [O][C] (wtype), bias [O] (Float32) or none; h = x w^T + bias, the result [N][O / 2] = h[:, :O / 2] gelu(h[:, O / 2:]) */
 	/* upsample: src x [N, C, H, W] (Float32); the result [N, C, H scale, W scale], each value repeated */
 	int64_t scale = 1;
+	/* erf (widen round 12): src x (Float32, contiguous), N elements; the result erf(x) (CUDA's erff, within 2 ulp) */
 	/* attention of many queries, no mask: srcs q [B, H, T, D], k [B, Hk, S, D], v [B, Hk, S, D] (Float32; H a multiple of Hk); the result
 	 * [B, H, T, D] (Float32). q and k are rounded to Float16, the scores and the softmax are Float32, the weights rounded to Float16 for
 	 * the product with v (Float16), summed in Float32 */

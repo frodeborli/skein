@@ -621,6 +621,12 @@ template <int NV> __global__ void vis_layer_norm_kept(const float *x, float *y, 
 }
 
 /* y [N][C][H s][W s]: each value of x [N][C][H][W] repeated s times along H and W */
+__global__ void vis_erf(const float *x, float *y, int64_t n)
+{
+	const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+	if (i < n) y[i] = erff(x[i]);
+}
+
 __global__ void vis_upsample(const float *x, float *y, int64_t W, int s, int64_t n)
 {
 	const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1403,6 +1409,10 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		break;
 	case VIS_LINEAR:
 		rc = linear(ctx, *op, (const float *)t->src[0]->data, t->src[1]->data, (float *)t->data);
+		break;
+	case VIS_ERF:
+		vis_erf<<<blocks(op->N), 256, 0, ctx->stream()>>>((const float *)t->src[0]->data, (float *)t->data, op->N);
+		rc = 0;
 		break;
 	case VIS_UPSAMPLE: {
 		const int64_t n = op->N * op->C * op->H * op->W * op->scale * op->scale;

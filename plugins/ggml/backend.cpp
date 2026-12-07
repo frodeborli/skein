@@ -2362,6 +2362,7 @@ struct Tr {
 		return r + ")";
 	}
 	std::map<std::pair<std::string, int64_t>, ggml_tensor *> rows_made;   /* rows_index() per index (expr_key) and axis length: one guard however many read it */
+	std::map<std::string, ggml_tensor *> adamw_prm;   /* (widen round 12) AdamW's parameter vector per step t and hyperparameters: one for every update */
 	ggml_tensor *rows_index(int32_t k, ggml_tensor *t, int64_t dim, const char *fn = "take")
 	{
 		std::pair<std::string, int64_t> key{ expr_key(k), dim };
@@ -3736,6 +3737,20 @@ bool Tr::step(uint32_t i)
 	case SKOP_TANH: r = un(dt, O(0).t, [&](ggml_tensor *x) { return tanh_of(x); }); break;
 	case SKOP_SIGMOID: r = un(dt, O(0).t, [&](ggml_tensor *x) { return ggml_sigmoid(g, x); }); break;
 	case SKOP_ERF: {   /* ggml has no erf: Abramowitz and Stegun 7.1.26, sign(x) (1 - poly(t) exp(-x^2)), t = 1 / (1 + 0.3275911 |x|): |error| <= 1.5e-7 */
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		/* (widen round 12) ggml-cuda: one kernel of the plugin's (CUDA's erff). The polynomial was about ten passes over x and two full-size
+		 * constants: in ViT-B/16's training step (GELU's gradient) 24 GB of writes, about 40 ms of its 265. SKEIN_GGML_NO_OWN_ERF=1: the polynomial */
+		static const bool no_own_erf = getenv("SKEIN_GGML_NO_OWN_ERF") != nullptr;
+		if (cuda && !no_own_erf) {
+			VisOp op;
+			op.kind = VIS_ERF; op.N = ggml_nelements(O(0).t);
+			pl->vis_ops.push_back(op);
+			pl->own_ops = true;
+			ggml_tensor *args[1] = { cont(f32(O(0).t)) };
+			r = as_dt(ggml_custom_4d(g, GGML_TYPE_F32, ne[0], ne[1], ne[2], ne[3], args, 1, own_op_cpu, 1, &pl->vis_ops.back()), dt);
+			break;
+		}
+#endif
 		ggml_tensor *x = cont(f32(O(0).t)), *ax = ggml_abs(g, x);
 		ggml_tensor *t = ggml_div(g, filled(ne, 1.0f), ggml_scale_bias(g, ax, 0.3275911f, 1.0f));
 		const float c[5] = { 0.254829592f, -0.284496736f, 1.421413741f, -1.453152027f, 1.061405429f };
@@ -5614,8 +5629,16 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		int64_t one[4] = { 1, 1, 1, 1 };
 		auto c1 = [&](double x) { return ggml_reshape_1d(g, filled(one, (float)x), 1); };
 		auto hat = [&](double b) { return ggml_div(g, c1(1.0), ggml_scale_bias(g, ggml_exp(g, ggml_scale(g, t, (float)std::log(b))), -1.0f, 1.0f)); };
+		/* (widen round 12) made once for the updates of one step: a model's updates share t and the hyperparameters, and the vector is 14 small
+		 * kernels (ResNet-50's step: 161 updates, about 2,250 of its 5,800 launches). SKEIN_GGML_NO_ADAMW_SHARE=1: one per update */
+		static const bool no_share = getenv("SKEIN_GGML_NO_ADAMW_SHARE") != nullptr;
+		std::string key = expr_key(s.operands[4]);
+		if (s.noperands > 5) for (uint32_t k = 5; k < s.noperands; k++) key += "|" + expr_key(s.operands[k]);
+		else { char b[160]; snprintf(b, sizeof b, "|%a|%a|%a|%a|%a", lr, b1, b2, eps, wd); key += b; }
+		ggml_tensor *&memo = adamw_prm[key];
 		ggml_tensor *prm;
-		if (s.noperands > 5) {   /* the hyperparameters as values of the run */
+		if (memo && !no_share) prm = memo;
+		else if (s.noperands > 5) {   /* the hyperparameters as values of the run */
 			auto op = [&](uint32_t k) { return ggml_reshape_1d(g, f32(cont(O(k).t)), 1); };
 			auto hatv = [&](ggml_tensor *b) { return ggml_div(g, c1(1.0), ggml_scale_bias(g, ggml_exp(g, ggml_mul(g, t, ggml_log(g, b))), -1.0f, 1.0f)); };
 			ggml_tensor *B1 = op(6), *B2 = op(7);
@@ -5625,6 +5648,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			prm = c1(lr);
 			for (ggml_tensor *x : { c1(b1), c1(b2), c1(eps), c1(wd), hat(b1), hat(b2) }) prm = ggml_concat(g, prm, x, 0);
 		}
+		memo = prm;
 		pc->flags |= GGML_TENSOR_FLAG_PARAM;   /* (ggml_opt_step_adamw asks for it; ggml_set_param only takes leaves: pc is our copy) */
 		ggml_tensor *r = ggml_opt_step_adamw(g, pc, gr, mc, vc, prm);
 		if (gf) ggml_build_forward_expand(gf, r);   /* (the step updates pc, mc, vc where they are: it must run, whichever of them is read) */
