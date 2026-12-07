@@ -12,6 +12,14 @@ Widen round 7, 2026-12-06: the attention's backward as one fused kernel, cross_e
 are, rope of a batch claimed by the plugin: SmolLM2 BF16 0.51 to 0.30 s a step, Float32 0.45 to 0.23, the LoRA step 0.82 to 0.31 s. Logs
 in `runs/widen/r7/m/`, the table in `runs/widen/r7/matrix-f.out` (main 21af4bd plus the round).
 
+Widen round 12, 2026-12-07: profiles of both vision steps against torch's (below, "Where the time goes after round 11"); erf as one kernel on
+ggml-cuda (ViT-B/16 120.2 to 156.4 images/s) and one AdamW parameter vector per step (ResNet-50 158.7 to 161.5 with both).
+
+Widen round 11, 2026-12-07: the vision step. conv2d's gradient and batch norm (forward and gradient) became named operations with kernels
+of the plugin's on ggml-cuda, and a Float32 conv2d runs the plugin's staged kernel: ResNet-50 71.9 to 159.4 images/s (torch 395 at
+Float32). An AdamW step computes its new weights and moments in the state's own memory. Logs in `runs/widen/r11/t/exp6.out`; see
+"Fixed in round 11" below.
+
 ## Setup
 
 - **Card and host**: RTX 3090 (24 GB, driver 580.196.07) on a Xeon E5-2697 v3. Every run took the GPU lock, NUMA node 0 and MemoryMax 40G.
@@ -63,15 +71,25 @@ Llama 3.2 1B LoRA, B = 4, T = 512:
 
 ResNet-50 and ViT-B/16, batch 32 (images/s; Skein computes an `Expression`'s layers in their Parameters' dtype: Float32, TF32 products):
 
-| Model | Skein before | Skein round 5 | Skein round 6 | Skein round 7 | torch fp32 eager / compile | torch tf32 eager / compile | torch bf16 eager / compile |
-|---|---|---|---|---|---|---|---|
-| ResNet-50 | 41.5, 9.6 GB | 51.3, 9.6 GB | 64.4, 9.6 GB | **64.1**, 9.6 GB | 395 / 369, 5.5 GB | 489 / 562, 4.5 GB | 768 / 992, 2.4 GB |
-| ViT-B/16 | 38.5, 6.7 GB | 65.5, 6.3 GB | 111.4, 5.9 GB | **116.6**, 5.9 GB | 139 / 150, 5.5 GB | 182 / 203, 5.5 GB | 363 / 428, 4.0 GB |
+| Model | Skein before | Skein round 5 | Skein round 6 | Skein round 7 | Skein round 11 | Skein round 12 | torch fp32 eager / compile | torch tf32 eager / compile | torch bf16 eager / compile |
+|---|---|---|---|---|---|---|---|---|---|
+| ResNet-50 | 41.5, 9.6 GB | 51.3, 9.6 GB | 64.4, 9.6 GB | 64.1, 9.6 GB | 159.4 | **161.5** | 395 / 369, 5.5 GB | 489 / 562, 4.5 GB | 768 / 992, 2.4 GB |
+| ViT-B/16 | 38.5, 6.7 GB | 65.5, 6.3 GB | 111.4, 5.9 GB | 116.6, 5.9 GB | 119.2 | **156.4** | 139 / 150, 5.5 GB | 182 / 203, 5.5 GB | 363 / 428, 4.0 GB |
 
 The first step of a model: Skein 1.2 to 10 s (the plan's compile and the upload); torch eager 0.7 to 29 s (cuDNN's autotune on the
 vision models); torch.compile 9 to 107 s.
 
-Where Skein stands after round 7:
+Round 11's vision rows were measured without the card's memory (runs/widen/r11/t/exp6.out); round 10's path gave ResNet-50 71.9 images/s
+in the same session.
+
+Where Skein stands after round 12:
+- **ResNet-50**: 2.4 times slower than torch at Float32 (161.5 against 395 images/s), 3.0 times against torch's TF32 (481 in round 12's
+  profile run), which is the precision Skein's products have there.
+- **ViT-B**: faster than torch at Float32 (156.4 against 139), 1.16 times slower than torch's TF32 (181.8).
+
+Where Skein stood after round 11: ResNet-50 2.5 times slower than torch at Float32 (159.4), ViT-B 1.17 times (119.2).
+
+Where Skein stood after round 7:
 - **Language model**: BF16 is 1.8 times slower than torch eager and 2.4 times slower than torch.compile. Float32 (0.233 s) is faster than
   torch eager at Float32 (0.319 s) and torch.compile (0.299 s).
 - **LoRA**: 1.4 times slower than torch without checkpointing (10.1 GB of card memory against 9.3 GB), 2.9 times with.
@@ -231,6 +249,76 @@ Each has a test that fails without it.
    tests/ggml/project_estimate_policy.phpt.
 5. **A Trainer on one named device dropped its backend options** (`Trainer::target()`). Test: TrainerTest "Trainer on one device keeps its
    backend options".
+
+## Where the time goes after round 11 (round 12's profiles)
+
+nsys, `runs/widen/r12/prof/`, per step over the timed steps (`runs/widen/r12/tools/kern.py`); torch is torchvision's model in TF32 eager.
+
+ResNet-50, N=32: Skein 0.211 s a step, 177.5 ms of kernels in 5,826 launches; torch 0.067 s, 65.8 ms in 690.
+
+| | Skein ms | torch ms |
+|---|---|---|
+| products (convolutions) | 40.3 | about 32 |
+| element-wise passes (adds and products 25.2, ReLU's select 12.1, scales 10.6, unary 8.5, aranges 4.5, scatters 3.1) | 65 | 12.6 |
+| copies (17.0 ms of device-to-device memcpy in 486 calls, transposes 13.1, strided copies 9.0) | 39 | 4.9 (layout changes) |
+| im2col, col2im, dy transposed (the staged convolutions) | 28 | none (implicit GEMM) |
+| batch norm | 17.8 | 14.3 |
+
+The step's graph (`SKEIN_GGML_TRACE`): each of the 161 AdamW updates made its own parameter vector (about 2,250 launches; one per step since
+round 12), and the 483 copies of the weights and moments are about as many as the memcpys. The 3 x 3 max pool and the ReLUs are written
+as slices, maxima and selects, with scatters in the backward pass: most of the transposes and strided copies. What is left, by size: an
+implicit-GEMM convolution and its gradient (no staged columns), fused element-wise chains, a pooling operation.
+
+ViT-B/16, N=32: Skein 0.271 s a step (before the erf kernel), 263.5 ms of kernels in 5,196 launches; torch 0.176 s, 173 ms in 722. Skein's
+products (BFloat16 at 'medium') and attention took about 60 ms against torch's 129 (TF32 products, cutlass's attention); the rest was
+element-wise work and copies, about 190 ms against 35: the products of activations 91 ms (1,604 launches), strided copies 34, unary 17,
+scales 16, transposes 11. By bytes written (`SKEIN_GGML_TRACE`): erf's polynomial in GELU's gradient 24 GB of the step's (round 12: one
+kernel, 0.265 to 0.205 s), products 11.5 GB, adds 6.0 GB, the permutes' copies 3.8 GB, the sums' transposes 2.9 GB. Next: layer norm's
+gradient and GELU's as kernels of their own (each about ten passes now).
+
+## Fixed in round 12
+
+1. **erf on ggml-cuda** as one kernel (CUDA's erff, within the 2e-7 of `tests/ggml/primitives.phpt`); the polynomial was about ten passes and
+   two full-size constants. `SKEIN_GGML_NO_OWN_ERF=1` turns it off.
+2. **AdamW's parameter vector** once per step and hyperparameters, not per update. `SKEIN_GGML_NO_ADAMW_SHARE=1` turns it off.
+
+| images/s (back to back, `runs/widen/r12/t/exp2.out`) | ResNet-50 | ViT-B/16 |
+|---|---|---|
+| round 12 | 161.5 (again 160.3) | 156.4 (again 156.7) |
+| no AdamW sharing | 158.8 | 154.1 |
+| no own erf | 161.2 | 120.2 |
+| neither (round 11) | 158.7 | 119.3 |
+
+## Fixed in round 11
+
+ResNet-50, batch 32, Float32 (TF32 products), 0.445 to 0.201 s a step. Each change has a switch that turns it off; back to back in one
+session (`runs/widen/r11/t/exp6.out`):
+
+| | images/s |
+|---|---|
+| round 11 | 159.4 (again: 158.4) |
+| `SKEIN_GGML_NO_CONST_SHARE=1` (small constants made once per graph) | 158.2 |
+| `SKEIN_GGML_NO_F32_CONV=1` (the plugin's staged Float32 conv2d) | 155.3 |
+| `SKEIN_NO_BATCH_NORM_OP=1` (batch_norm and its gradient as named operations) | 111.5 |
+| `SKEIN_NO_CONV2D_GRAD=1` (conv2d_grad as a named operation) | 90.9 |
+| all four off (round 10's path) | 71.9 |
+
+1. **conv2d_grad** (dy, x, w -> dx, dw): grad() writes it for a conv2d. Before, the gradient was the decomposition's, whose strided slices,
+   scatters into zeros and constants were most of the step's 1037 element copies and 1123 aranges. On ggml-cuda the plugin's kernels
+   (im2col of x, dw and the columns' gradient as two products, col2im as a gather: deterministic); on ggml-cpu im2col, products and
+   IM2COL_BACK. Option `conv2d_grad_kernel=off`. Tests: tests/ggml/conv2d_grad.phpt, grad.inc's conv2d case.
+2. **batch_norm, batch_norm_grad**: the statistics per channel from partial sums in Float64, y in one pass, dx in one pass; skein-std's
+   BatchNorm uses them in training. Option `batch_norm_kernel=off`. Test: tests/ggml/batch_norm.phpt.
+3. **A Float32 conv2d on ggml-cuda** runs the plugin's staged kernel (cuBLAS over whole samples' columns), with no transposed copy of the
+   output.
+4. **AdamW in place**: ggml's optimizer step updates copies of the weights and moments. Where a result's destination is that input, the
+   copy is bound to the input's memory, and the graph's memory is laid out again without it. On a step of one 1024 × 1024 weight the graph
+   memory went from 4.1 weights to 1.5 on ggml-cuda and 2.1 on ggml-cpu, with the same values (tests/ggml/adamw_in_place_memory.phpt).
+   Qwen3-0.6B's step had held 9 GB of new weights and moments there. `SKEIN_GGML_NO_COPY_IN_PLACE=1` turns it off.
+
+Profile of the round-11 step (nsys, before the constants change: 211 ms of kernels a step): transposes 15 ms (290 launches), select
+14 ms, scale 13 ms (1071 launches), adds and subtracts 25 ms, col2im 12 ms, im2col 11 ms, products about 35 ms, aranges 5.8 ms (670
+launches).
 
 ## Fixed in round 8
 

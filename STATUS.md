@@ -1004,15 +1004,22 @@ Round 99 (2026-11-30), deterministic plans, a free-memory note, and a load-indep
 - **Precision**: Float32 master weights with BFloat16 or Float16 compute. Float16 uses dynamic loss scaling. The dtype is chosen by measuring the device (`train\training_precision()`).
 - **Activation checkpointing**: per layer, or turned on automatically when a step would not fit otherwise. In round 67's gate, SmolLM2-135M at 1024 tokens used 4817 MB with it and 5835 MB without; at 4096 tokens, 7528 MB and 10905 MB. The losses were the same either way.
 - **LoRA, checkpoints and resume**: `examples/finetune_lora.php` fine-tunes Llama 3.2 1B on pjrt, stops, resumes and exports GGUF. `DocsTest` runs it.
-- **Speed** (widen rounds 5 to 7, [docs/benchmarks/training-3090.md](docs/benchmarks/training-3090.md)): against PyTorch on a 3090,
+- **Speed** (widen rounds 5 to 11, [docs/benchmarks/training-3090.md](docs/benchmarks/training-3090.md)): against PyTorch on a 3090,
   SmolLM2-135M at 4096 tokens a step runs 13,782 tokens/s in BF16 (torch eager 24,227, torch.compile 32,634) and 17,552 in Float32
   (torch 12,851). LoRA on Llama 3.2 1B runs 6,618 tokens/s without checkpointing and 5,671 with (torch 9,299 and 7,131; 2,432 before round 8, whose
   placed stages lost the policy when they unrolled a checkpointed model's layers and ran its attention as the decomposition), ResNet-50
-  64 images/s (torch 395 at Float32), ViT-B/16 117 images/s (torch 139). Round 5 took the BF16 step from 1.95 to 0.72 s, round 6 to
+  161.5 images/s (torch 395 at Float32, 481 in TF32; 64 after round 7, 71.9 after round 10, 159.4 after round 11), ViT-B/16 156.4 images/s
+  (torch 139 at Float32, 182 in TF32; 119.2 before round 12's erf kernel). Round 5 took the BF16 step from 1.95 to 0.72 s, round 6 to
   0.51 s (Float16 losses with and without checkpointing, the LoRA estimate, transposed copies, BF16 element-wise chains in Float32).
   Round 7 took it to 0.30 s: attention_grad as one fused kernel on ggml-cuda (FlashAttention-2's backward; option
   `attention_grad_kernel=off` for the decomposition), cross_entropy as the plugin's kernels from the targets (`cross_entropy_kernel=off`),
-  rope of a batch claimed. What remains is ranked there.
+  rope of a batch claimed. Round 11 took ResNet-50 from 71.9 to 159.4 images/s: conv2d_grad, batch_norm and batch_norm_grad as named
+  operations with the plugin's kernels on ggml-cuda (options `conv2d_grad_kernel=off`, `batch_norm_kernel=off`), a Float32 conv2d on the
+  plugin's staged kernel; the switches and what each is worth are in the benchmark's "Fixed in round 11". An AdamW step's new weights and
+  moments are computed in the state's memory (a 1024 × 1024 weight's step: 1.5 weights of graph memory on ggml-cuda against 4.1 with
+  ggml's copies; `SKEIN_GGML_NO_COPY_IN_PLACE=1`). Round 12 profiled both against torch: ResNet-50's gap is element-wise passes (65 ms a
+  step against 12.6), copies (39 against 5) and the staged convolutions' im2col and col2im (28); ViT's was erf's polynomial in GELU's
+  gradient (now one kernel on ggml-cuda) and other element-wise passes. What remains is ranked there.
 
 ## Memory and placement
 
