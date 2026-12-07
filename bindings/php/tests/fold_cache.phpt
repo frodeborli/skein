@@ -1,5 +1,5 @@
 --TEST--
-(ternary round 6) the fold cache: a folded part whose weights are files (or small tables) is written to <cache dir>/fold and mapped from there: another process computes nothing (its parts mapped, the same bits); a weight file that changed is folded again; SKEIN_FOLD_CACHE=0 computes every part, the same bits
+(ternary round 6) the fold cache: a folded part that reads a weight file (and otherwise files or small tables) is written to <cache dir>/fold and mapped from there: another process maps it (the same bits); a part of tables only (an arange's arithmetic) is computed again, not cached; a weight file that changed is folded again; SKEIN_FOLD_CACHE=0 computes every part, the same bits
 --SKIPIF--
 <?php if (!extension_loaded('skein') || getenv('SKEIN_NO_FOLD')) die('skip'); ?>
 --INI--
@@ -48,7 +48,7 @@ exec('rm -rf ' . escapeshellarg($dir));
 ?>
 --EXPECT--
 first process: computed 2, mapped 0
-cache files: 2
-second process: computed 0, mapped 2, the same bits: true
+cache files: 1
+second process: computed 1, mapped 1, the same bits: true
 SKEIN_FOLD_CACHE=0: computed 2, mapped 0, the same bits: true
-weight file changed: computed 1, mapped 1, bits of the new weights: true
+weight file changed: computed 2, mapped 0, bits of the new weights: true

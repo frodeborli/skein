@@ -246,13 +246,13 @@ DLManagedTensorVersioned *evaluate(const sk_program *p, const DLManagedTensorVer
 
 /* ---- (ternary round 6) the fold cache: a folded value in a file of its own, mapped read-only ----
  * The values were anonymous memory, computed at every load: Qwen3.8-27B AWQ's 671 parts are 3.35 GB, 14.6 s, held for the life of the process
- * besides their device copies. A part whose weights are all files (each named by its path, size, modification time and offset) or small tables
- * (their bytes, up to 1 MiB) is written to <cache dir>/fold/<hash>.bin, and its value is the file mapped: page cache, which the kernel drops
+ * besides their device copies. A part that reads a weight file and otherwise files (each named by its path, size, modification time and
+ * offset) or small tables (their bytes, up to 1 MiB) is written to <cache dir>/fold/<hash>.bin, and its value is the file mapped: page cache, which the kernel drops
  * and reads again as it needs, and the next load maps it instead of computing it. The file holds the whole key (the part's structure, its
  * constants, its weights' identities, libskein's build): one whose key differs is not used. SKEIN_FOLD_CACHE=0 turns it off. */
 bool cache_off() { static const bool off = getenv("SKEIN_FOLD_CACHE") && !strcmp(getenv("SKEIN_FOLD_CACHE"), "0"); return off; }
 
-/* the key of a part on disk; false when one of its weights has no identity outside this process */
+/* the key of a part on disk; false when one of its weights has no identity outside this process, or none is a file */
 bool disk_key(const Bound &rb, std::string &dk)
 {
 	const Prog &rp = *rb.prog;
@@ -261,6 +261,7 @@ bool disk_key(const Bound &rb, std::string &dk)
 	dk += rb.key;   /* (the structure; the weights' identities follow) */
 	dk.push_back(0);
 	dk.append((const char *)rb.scalars.data(), rb.scalars.size() * sizeof(sk_scalar));
+	bool file = false;
 	for (size_t i = 0; i < rp.params.size(); i++) {
 		const DLManagedTensorVersioned *t = rp.params[i];
 		const DLTensor &d = t->dl_tensor;
@@ -281,6 +282,7 @@ bool disk_key(const Bound &rb, std::string &dk)
 			dk.append((const char *)id, sizeof id);
 			uint64_t off = i < rp.param_offsets.size() ? rp.param_offsets[i] : 0;
 			dk.append((const char *)&off, sizeof off);
+			file = true;
 			continue;
 		}
 		uint64_t nb = tbytes(t);
@@ -289,7 +291,7 @@ bool disk_key(const Bound &rb, std::string &dk)
 		dk.append((const char *)&nb, sizeof nb);
 		dk.append((const char *)d.data + d.byte_offset, (size_t)nb);
 	}
-	return true;
+	return file;   /* (a part of tables and constants only is cheap to make again: not a file of its own: a few phpt runs left 214 such files) */
 }
 
 uint64_t fnv(const std::string &s, uint64_t h)
