@@ -7700,9 +7700,10 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	 * memory was laid out without them bound (compile() reserves before any run) and ggml's allocator never gives memory back. When this layout
 	 * needs much less than the buffer holds, the allocator is made again (as when another plan grows it: the plans sharing it lay out again at
 	 * their next run). SKEIN_GGML_NO_SHRINK=1: off */
-	if (!same && pairs_changed && !getenv("SKEIN_GGML_NO_SHRINK")) {   /* (any result bound to its destination: the placement counts none of them as the graph's) */
+	if (!same && pairs_changed && !copied.empty() && !getenv("SKEIN_GGML_NO_SHRINK")) {   /* (only for copies made nothing: the allocator is the device's
+		 * plans'; made again for a generator's state in place it laid the other plans out again on each turn, and a project's eviction test counted more) */
 		size_t have = ggml_gallocr_get_buffer_size(pl->alloc->ga, 0), need = 0;
-		if (measure_values(pl->alloc->ga, pl->gf, nullptr, nullptr, &need) && have > need) {
+		if (measure_values(pl->alloc->ga, pl->gf, nullptr, nullptr, &need) && have > need + std::max<size_t>(need / 4, (size_t)1 << 20)) {
 			ggml_gallocr_free(pl->alloc->ga);
 			pl->alloc->ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(pl->be));
 			if (getenv("SKEIN_PLACE_DEBUG") || getenv("SKEIN_GGML_MEMDUMP")) fprintf(stderr, "ggml: the graph's memory made again for results computed in their destinations: %.1f MiB, was %.1f MiB\n", need / 1048576.0, have / 1048576.0);

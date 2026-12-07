@@ -953,7 +953,15 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 		}
 		/* (widen round 11) ggml-cuda runs a Float32 conv2d with the plugin's own kernel too (vision.cu, staged in its own scratch: no columns in the
 		 * graph; SKEIN_GGML_NO_F32_CONV=1: im2col, as before); conv2d_grad elsewhere makes the columns of x and their gradient (two of conv2d's) */
-		bool own_cuda = conv_implicit || (s.op == SKOP_CONV2D && p->steps[s.operands[0]].dtype == SK_FLOAT32 && s.noperands >= 2 && p->steps[s.operands[1]].dtype == SK_FLOAT32 && !getenv("SKEIN_GGML_NO_F32_CONV"));
+		bool own_cuda = conv_implicit;
+		if (!conv_implicit && s.op == SKOP_CONV2D && conv_extra && p->steps[s.operands[0]].dtype == SK_FLOAT32 && p->steps[s.operands[1]].dtype == SK_FLOAT32 && !getenv("SKEIN_GGML_NO_F32_CONV")) {
+			/* (a weight Parameter the plugin converts for its staged kernel, as round 10 counted, keeps the columns' count: backend.cpp's SKOP_CONV2D) */
+			int32_t wk = s.operands[1];
+			if (p->steps[wk].kind == SK_STEP_OP && p->steps[wk].op == SKOP_CAST && p->steps[p->steps[wk].operands[0]].kind == SK_STEP_PARAM) wk = p->steps[wk].operands[0];
+			const int prec = sk_step_precision(p, &s), wdt = p->steps[wk].dtype;
+			const bool routed = p->steps[wk].kind == SK_STEP_PARAM && ((wdt == SK_FLOAT16 && prec <= SK_PRECISION_HIGH) || ((wdt == SK_BFLOAT16 || wdt == SK_FLOAT32) && prec <= SK_PRECISION_MEDIUM));
+			own_cuda = !routed;
+		}
 		if (s.op == SKOP_CONV2D_GRAD && s.noperands == 3 && p->steps[s.operands[0]].ndim == 4 && p->steps[s.operands[2]].ndim == 4) {
 			auto dm = [&](int32_t k, int a) { int64_t v = dmax[(size_t)k * SK_MAX_NDIM + a]; return (uint64_t)(v > 0 ? v : 1); };
 			const int32_t dy = s.operands[0], w = s.operands[2];
