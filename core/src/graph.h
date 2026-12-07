@@ -118,7 +118,7 @@ void propagate(const sk_program *p, const DLManagedTensorVersioned *const *param
 
 /* fold.cpp (ternary round 5): b with its parts that only read read-only weights and constants computed once, as captured tensors of their own
  * (derived weights); b itself when it has none (or SKEIN_NO_FOLD=1). Owned by b. */
-Bound *bound_folded(sk_context *ctx, Bound *b);
+Bound *bound_folded(sk_context *ctx, Bound *b, bool small_only = false);   /* small_only: parts of at most 1 MiB (a placed stage's) */
 const sk_program *fold_recipe_of(const DLManagedTensorVersioned *t);   /* a folded tensor's recipe (sk_fold_recipe); NULL for any other */
 uint64_t fold_evaluations();   /* the parts computed so far in this process */
 uint64_t fold_loads();         /* the parts read from the fold cache so far in this process */

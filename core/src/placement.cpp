@@ -1312,11 +1312,13 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 		cur = slot.get();
 		cp_prog = at_size(cur);
 	}
-	/* (ternary round 6) the parts of only weights and constants that the decompositions made, folded into weights of their own (as
-	 * prepare_bound_full() does for a graph on one device): an rms_norm's 1 + weight ran at every step of a stage that decomposed it */
-	if (Bound *fb = bound_folded(ctx, cur); fb != cur) { cur = fb; cp_prog = at_size(cur); }
-	/* the stage's program: the bound's (at its inputs' sizes), with where its inputs, params and scalars come from */
-	const Prog *bp = cp_prog;
+	/* (ternary round 6) the small parts of only weights and constants that the decompositions made (at most 1 MiB), folded into weights of
+	 * their own: an rms_norm's 1 + weight ran at every step of a stage that decomposed it. Not weight-sized ones: the stage's own tensors are
+	 * not the project's weights, so a folded copy of a weight was held besides it and not in the estimates (skein-std: qwen2.5-0.5b's
+	 * weights counted twice on the card, 3.70 GB for 1.84; a checkpointed step on ggml-cpu 5.2 MB over its estimate) */
+	cur = bound_folded(ctx, cur, true);
+	/* the stage's program: the bound's, with where its inputs, params and scalars come from */
+	const Prog *bp = cur->prog.get();
 	SubProg n;
 	n.p = bp->p;
 	for (size_t k = 0; k < cur->names.size(); k++) {
