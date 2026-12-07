@@ -1312,6 +1312,9 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 		cur = slot.get();
 		cp_prog = at_size(cur);
 	}
+	/* (ternary round 6) the parts of only weights and constants that the decompositions made, folded into weights of their own (as
+	 * prepare_bound_full() does for a graph on one device): an rms_norm's 1 + weight ran at every step of a stage that decomposed it */
+	if (Bound *fb = bound_folded(ctx, cur); fb != cur) { cur = fb; cp_prog = at_size(cur); }
 	/* the stage's program: the bound's (at its inputs' sizes), with where its inputs, params and scalars come from */
 	const Prog *bp = cp_prog;
 	SubProg n;
