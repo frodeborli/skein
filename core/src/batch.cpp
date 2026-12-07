@@ -26,6 +26,13 @@ namespace sk {
 
 namespace {
 
+/* attention_kv over slot pools: the positions and the slots are operands 5 and 6 (and the sinks, with the attribute, the last) */
+bool attention_kv_slots(const sk_expr *x)
+{
+	const sk_attr *a = x->ext ? x->ext->attrs.find("sinks") : nullptr;
+	return x->n - (a && a->u.i ? 1 : 0) == 7;
+}
+
 struct Walk {
 	std::unordered_map<const sk_expr *, int> axis;   /* the batch axis of each value, -1: none (the same for every row) */
 	std::string reason;
@@ -72,13 +79,14 @@ struct Walk {
 			axis[x] = BATCH_POOL;
 			return true;
 		}
-		if (x->op == SKOP_ATTENTION_KV && x->n == 7) {   /* per sequence, its cache a slot of the pools */
+		if (x->op == SKOP_ATTENTION_KV && attention_kv_slots(x)) {   /* per sequence, its cache a slot of the pools */
 			for (int j : { 0, 1, 2, 5, 6 }) if (oa[j] != 0) return refuse(x, "attention_kv with slots: q, k, v, the positions and the slots carry the batch as their leading axis");
 			for (int j : { 3, 4 }) if (oa[j] >= 0) return refuse(x, "attention_kv with slots: the caches are pools (shared by the rows)");
+			if (x->n == 8 && oa[7] >= 0) return refuse(x, "attention_kv with slots: the sinks are shared by the rows");
 			axis[x] = 0;
 			return true;
 		}
-		if (x->op == SKOP_RESULT && x->in[0]->op == SKOP_ATTENTION_KV && x->in[0]->n == 7) { axis[x] = x->iv.empty() || x->iv[0] == 0 ? 0 : BATCH_POOL; return true; }
+		if (x->op == SKOP_RESULT && x->in[0]->op == SKOP_ATTENTION_KV && attention_kv_slots(x->in[0])) { axis[x] = x->iv.empty() || x->iv[0] == 0 ? 0 : BATCH_POOL; return true; }
 		if (pool) return refuse(x, "reads a slot pool that the rows write (only set_rows and attention_kv write it further)");
 		if (x->op == SKOP_INPUT) {
 			int a = -1;

@@ -154,14 +154,15 @@ function rope(\Buffers\TensorAggregate $x, \Buffers\TensorAggregate $positions, 
 /** rotary position embedding with given tables (custom position schemes): x cos + rotate(x) sin over the first $rotaryDim features (0: all), rotate = [-x2, x1] of the halves (or of the pairs, $interleaved); $cos, $sin: $rotaryDim features, broadcastable */
 function rope_tables(\Buffers\TensorAggregate $x, \Buffers\TensorAggregate $cos, \Buffers\TensorAggregate $sin, int $rotaryDim = 0, bool $interleaved = false): Expression {}
 /** softmax(q k^T * scale, masked) v: q [B, Hq, Tq, D], k [B, Hk, S, D], v [B, Hk, S, Dv] (grouped heads); $masked Bool [Tq, S] or [B, 1, Tq, S], true where a query may NOT look at a key (PyTorch's boolean attn_mask; a padding key: true); scale default 1 / sqrt(D); $causal: query i sees only the keys j <= i + S - Tq (with $masked too: either masks) */
-function attention(\Buffers\TensorAggregate $q, \Buffers\TensorAggregate $k, \Buffers\TensorAggregate $v, \Buffers\TensorAggregate|null $masked = null, ?float $scale = null, bool $causal = false, float $softcap = 0.0): Expression {}
+function attention(\Buffers\TensorAggregate $q, \Buffers\TensorAggregate $k, \Buffers\TensorAggregate $v, \Buffers\TensorAggregate|null $masked = null, ?float $scale = null, bool $causal = false, float $softcap = 0.0, \Buffers\TensorAggregate|null $sinks = null): Expression {}
 /**
  * causal attention over a key/value cache [B, Hk, MAX, D] with the new keys and values (q, k, v [B, T, H*D]) written at $position (Int64 [1]): [output [B, T, Hq*D], key cache, value cache];
  * $window > 0: the token at p sees the keys p - $window + 1 .. p only; $cacheLayout "heads" ([B, Hk, MAX, D]) or "positions" ([B, MAX, Hk, D]: a position's keys of all heads together,
  * llama.cpp's): a layout of the state, the same meaning. With $slots (Int64 [B]): the caches are slot pools [S, Hk, MAX, D] (or [S, MAX, Hk, D]), $position is per row (Int64 [B]),
- * and row b reads and writes the cache in slot $slots[b] (distinct slots); the results are the pools
+ * and row b reads and writes the cache in slot $slots[b] (distinct slots); the results are the pools. $sinks (Float32 [heads]): a sink logit per query head (gpt-oss): a key of that
+ * score and a zero value in every softmax, so that a head's weights over the real keys sum to less than 1
  */
-function attention_kv(\Buffers\TensorAggregate $q, \Buffers\TensorAggregate $k, \Buffers\TensorAggregate $v, \Buffers\TensorAggregate $kCache, \Buffers\TensorAggregate $vCache, \Buffers\TensorAggregate $position, int $heads, int $kvHeads, ?float $scale = null, int $window = 0, string $cacheLayout = 'heads', \Buffers\TensorAggregate|null $slots = null, float $softcap = 0.0): array {}
+function attention_kv(\Buffers\TensorAggregate $q, \Buffers\TensorAggregate $k, \Buffers\TensorAggregate $v, \Buffers\TensorAggregate $kCache, \Buffers\TensorAggregate $vCache, \Buffers\TensorAggregate $position, int $heads, int $kvHeads, ?float $scale = null, int $window = 0, string $cacheLayout = 'heads', \Buffers\TensorAggregate|null $slots = null, float $softcap = 0.0, \Buffers\TensorAggregate|null $sinks = null): array {}
 /** $pool [S, ...] with row $indices[b] replaced by $rows[b] ([B, ...]) for every b: the state of B sequences written into their slots of a pool (indices distinct, in 0 .. S-1) */
 function set_rows(\Buffers\TensorAggregate $pool, \Buffers\TensorAggregate $indices, \Buffers\TensorAggregate $rows): Expression {}
 /** the gated delta rule over T tokens: q, k [B, T, Hk, dk], v [B, T, Hv, dv], g (log decay) and beta [B, T, Hv], the state [B, Hv, dk, dv]: [o [B, T, Hv, dv], the new state], Float32 (Float64 when q is); $l2: q and k l2-normalised; scale default 1 / sqrt(dk) */

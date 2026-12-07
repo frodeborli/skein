@@ -4345,6 +4345,7 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		return true;
 	}
 	case SKOP_ATTENTION:
+		if (s.noperands > 4) NOC("attention with sinks: its decomposition (attention_kv takes them)");
 		if (s.noperands > 3) {   /* (round 86) a boolean mask, made additive (0 or -inf) and Float16 in the graph: numpy's broadcasting to [B, H, Tq, S] */
 			const sk_step &m = p->steps[s.operands[3]];
 			if (m.ndim < 0 || m.ndim > 4) NOC("attention: a mask of %d dimensions", m.ndim);
@@ -4398,15 +4399,17 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 	}
 	case SKOP_ATTENTION_KV: {
 		const sk_step &pos = p->steps[s.operands[5]], &kc = p->steps[s.operands[3]];
-		if (s.noperands > 6 && (!host_readable(p, s.operands[6]) || !host_readable(p, s.operands[5]))) NOC("attention_kv: the positions and the slots must be inputs of the program (they are read on the host)");
-		if (s.noperands <= 6 && pos.kind != SK_STEP_INPUT) NOC("attention_kv: the position must be an input of the program (it is read on the host)");
+		const uint32_t nkv = s.noperands - (attr_i(s, "sinks", 0) ? 1 : 0);   /* (the sinks, a weight, the last operand) */
+		if (attr_i(s, "sinks", 0) && (p->steps[s.operands[s.noperands - 1]].dtype != SK_FLOAT32 || p->steps[s.operands[s.noperands - 1]].ndim != 1)) NOC("attention_kv: the sinks must be Float32 [heads]");
+		if (nkv > 6 && (!host_readable(p, s.operands[6]) || !host_readable(p, s.operands[5]))) NOC("attention_kv: the positions and the slots must be inputs of the program (they are read on the host)");
+		if (nkv <= 6 && pos.kind != SK_STEP_INPUT) NOC("attention_kv: the position must be an input of the program (it is read on the host)");
 		if (kc.kind != SK_STEP_INPUT || p->steps[s.operands[4]].kind != SK_STEP_INPUT) NOC("attention_kv: the caches must be inputs of the program (they are updated in place)");
 		for (int j = 0; j < 5; j++) for (int a = 0; a < p->steps[s.operands[j]].ndim; a++) if (dim(s.operands[j], a) < 0) NOC("attention_kv: unknown dimensions");
 		if (p->steps[s.operands[0]].dtype != SK_FLOAT16 && p->steps[s.operands[0]].dtype != SK_FLOAT32) NOC("attention_kv in dtype %d", p->steps[s.operands[0]].dtype);
 		if (!fa_head(dim(s.operands[3], 3))) NOC("attention_kv: a head dimension of %lld (ggml-cuda's flash attention has 40, 64, 72, 80, 96, 112, 128, 192, 256, 320, 512, 576)", (long long)dim(s.operands[3], 3));
 		if (dim(s.operands[3], 3) >= 512) {   /* ggml-cuda's flash attention takes a head dimension of 512 only over key lengths in multiples of 256 (llama.cpp pads its cache): the slot form's views are the whole cache */
 			const int64_t mx = attr_i(s, "cache_layout", 0) == 1 ? dim(s.operands[3], 1) : dim(s.operands[3], 2);
-			if (s.noperands <= 6 || mx % 256 != 0) NOC("attention_kv with a head dimension of %lld over a cache of %lld positions (not slots, or not a multiple of 256): the decomposition", (long long)dim(s.operands[3], 3), (long long)mx);
+			if (nkv <= 6 || mx % 256 != 0) NOC("attention_kv with a head dimension of %lld over a cache of %lld positions (not slots, or not a multiple of 256): the decomposition", (long long)dim(s.operands[3], 3), (long long)mx);
 		}
 		if (attr_f(s, "softcap", 0.0) != 0 && dim(s.operands[3], 3) != 128 && dim(s.operands[3], 3) != 256 && dim(s.operands[3], 3) != 512) NOC("attention_kv with a softcap and a head dimension of %lld (ggml-cuda's flash attention has the cap for 128, 256 and 512): the decomposition", (long long)dim(s.operands[3], 3));
 		return true;
@@ -5238,7 +5241,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		v[i] = { as_dt(r, s.dtype), s.dtype };
 		return true;
 	}
-	case SKOP_ATTENTION_KV: if (s.noperands > 6) {   /* slot pools [S, Hk, MAX, D] (or [S, MAX, Hk, D]), per row b its position and slot (read on the host): the new keys
+	case SKOP_ATTENTION_KV: if (s.noperands - (attr_i(s, "sinks", 0) ? 1 : 0) > 6) {   /* slot pools [S, Hk, MAX, D] (or [S, MAX, Hk, D]), per row b its position and slot (read on the host): the new keys
 	                                                    * and values with set_rows at rows the run computes, then flash attention per row over a view of its slot (its offset
 	                                                    * set before each run) with its own mask */
 		const sk_step &qs = st(0), &cs = st(3);
@@ -5277,8 +5280,9 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		};
 		ggml_tensor *q4 = ggml_reshape_4d(g, cont(O(0).t), D, H, T, B), *o = nullptr;
 		float scale = (float)attr_f(s, "scale", 1.0 / std::sqrt((double)D));
+		ggml_tensor *snk = attr_i(s, "sinks", 0) ? f32(cont(O(s.noperands - 1).t)) : nullptr;   /* (gpt-oss) a sink logit per query head */
 #ifdef SKEIN_GGML_CUDA_KERNELS
-		if (cuda && pl->attn_decode && T <= 16 && (D == 64 || D == 128 || D == 256) && H % Hk == 0 && kc->type == vc->type && (kc->type == GGML_TYPE_F16 || kc->type == GGML_TYPE_F32)
+		if (cuda && pl->attn_decode && !snk && T <= 16 && (D == 64 || D == 128 || D == 256) && H % Hk == 0 && kc->type == vc->type && (kc->type == GGML_TYPE_F16 || kc->type == GGML_TYPE_F32)
 			&& MAX < (1LL << 30) / std::max<int64_t>(1, Hk * D)) {
 			/* (round 93) the plugin's own decode attention (attn_decode.cu): each row's keys and values read in its slot up to its filled length, no gather;
 			 * the key head read once for its query heads; split-KV with a fold. The set_rows results (kc, vc) as its sources: after the new rows */
@@ -5317,6 +5321,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			}
 			ggml_tensor *ob = ggml_flash_attn_ext(g, f32(ggml_permute(g, q4, 0, 2, 1, 3)), gk, gv, gm, scale, 0.0f, (float)attr_f(s, "softcap", 0.0));
 			ggml_flash_attn_ext_set_prec(ob, GGML_PREC_F32);   /* [D, H, T, B] */
+			if (snk) ggml_flash_attn_ext_add_sinks(ob, snk);
 			if (ggml_backend_supports_op(backend_of(pl->dev), ob)) o = ob;
 		}
 		const bool batched = o != nullptr;   /* (or the own decode attention's) */
@@ -5325,6 +5330,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			ggml_tensor *mb = aux_of(AUX_SLOT_MASK, b);
 			ggml_tensor *ob = ggml_flash_attn_ext(g, as_dt(qb, SK_FLOAT32), slot_view(kc, b), slot_view(vc, b), mb, scale, 0.0f, (float)attr_f(s, "softcap", 0.0));
 			ggml_flash_attn_ext_set_prec(ob, GGML_PREC_F32);   /* [D, H, T, 1] */
+			if (snk) ggml_flash_attn_ext_add_sinks(ob, snk);
 			o = o ? ggml_concat(g, o, ob, 3) : ob;
 		}
 		res[i] = { { as_dt(ggml_reshape_4d(g, o, D * H, T, B, 1), dt), dt }, { ggml_reshape_4d(g, kc, O(3).t->ne[0], O(3).t->ne[1], O(3).t->ne[2], O(3).t->ne[3]), st(3).dtype },
@@ -5407,6 +5413,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		ggml_tensor *q = ggml_permute(g, ggml_reshape_4d(g, cont(O(0).t), D, H, T, B), 0, 2, 1, 3);   /* [D, T, H, B]: flash attention reads q through its strides */
 		ggml_tensor *o = ggml_flash_attn_ext(g, as_dt(q, SK_FLOAT32), kf, vf, fa_mask(mask, q), (float)attr_f(s, "scale", 1.0 / std::sqrt((double)D)), 0.0f, (float)attr_f(s, "softcap", 0.0));
 		ggml_flash_attn_ext_set_prec(o, GGML_PREC_F32);
+		if (attr_i(s, "sinks", 0)) ggml_flash_attn_ext_add_sinks(o, f32(cont(O(s.noperands - 1).t)));
 		/* o: [D, H, T, B], the layout of [B, T, H * D] */
 		res[i] = { { as_dt(ggml_reshape_4d(g, o, D * H, T, B, 1), dt), dt }, { kc, st(3).dtype }, { vc, st(4).dtype } };
 		for (InSpec &is : pl->ins) if (is.step == s.operands[3] || is.step == s.operands[4]) is.alias_target = true;

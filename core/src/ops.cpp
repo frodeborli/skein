@@ -39,8 +39,8 @@ const NOp &nop(int op)
 		{ "softplus", 1, 1, 1, {} },
 		{ "rope", 2, 3, 1, { { "theta", SK_ATTR_FLOAT, 0, true }, { "rotary_dim", SK_ATTR_INT, 0, false }, { "interleaved", SK_ATTR_BOOL, 0, false }, { "attn_factor", SK_ATTR_FLOAT, 1.0, false } } },
 		{ "rope_tables", 3, 3, 1, { { "rotary_dim", SK_ATTR_INT, 0, false }, { "interleaved", SK_ATTR_BOOL, 0, false } } },
-		{ "attention", 3, 4, 1, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "causal", SK_ATTR_BOOL, 0, false }, { "softcap", SK_ATTR_FLOAT, 0, false } } },
-		{ "attention_kv", 6, 7, 3, { { "heads", SK_ATTR_INT, 0, true }, { "kv_heads", SK_ATTR_INT, 0, true }, { "scale", SK_ATTR_FLOAT, AUTO, false }, { "window", SK_ATTR_INT, 0, false }, { "cache_layout", SK_ATTR_INT, 0, false }, { "softcap", SK_ATTR_FLOAT, 0, false } } },
+		{ "attention", 3, 5, 1, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "causal", SK_ATTR_BOOL, 0, false }, { "softcap", SK_ATTR_FLOAT, 0, false } } },
+		{ "attention_kv", 6, 8, 3, { { "heads", SK_ATTR_INT, 0, true }, { "kv_heads", SK_ATTR_INT, 0, true }, { "scale", SK_ATTR_FLOAT, AUTO, false }, { "window", SK_ATTR_INT, 0, false }, { "cache_layout", SK_ATTR_INT, 0, false }, { "softcap", SK_ATTR_FLOAT, 0, false }, { "sinks", SK_ATTR_BOOL, 0, false } } },
 		{ "gated_delta_rule", 6, 6, 2, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "l2", SK_ATTR_BOOL, 1, false } } },
 		{ "causal_conv1d", 3, 3, 2, { { "silu", SK_ATTR_BOOL, 0, false } } },
 		{ "matmul_nbits", 3, 4, 1, { { "N", SK_ATTR_INT, 0, true }, { "K", SK_ATTR_INT, 0, true }, { "bits", SK_ATTR_INT, 4, false }, { "block_size", SK_ATTR_INT, 32, false } } },
@@ -225,7 +225,9 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		if (!rank(d, in[0], 4, "q") || !rank(d, in[1], 4, "k") || !rank(d, in[2], 4, "v")) return false;
 		int64_t hq = dim(in[0], 1), hk = dim(in[1], 1);
 		if (hq > 0 && hk > 0 && hq % hk) { fail(SK_E_VALUE, "attention(): %" PRId64 " query heads are not a multiple of %" PRId64 " key heads", hq, hk); return false; }
-		if (n == 4 && in[3]->t.dtype >= 0 && in[3]->t.dtype != SK_BOOL) { fail(SK_E_TYPE, "attention(): the mask must be Bool"); return false; }
+		if (n >= 4 && in[3]->t.dtype >= 0 && in[3]->t.dtype != SK_BOOL) { fail(SK_E_TYPE, "attention(): the mask must be Bool"); return false; }
+		if (n == 5 && !rank(d, in[4], 1, "the sinks")) return false;   /* (gpt-oss) one logit per query head: the 5th operand, after the mask */
+		if (n == 5 && dim(in[4], 0) >= 0 && hq > 0 && dim(in[4], 0) != hq) { fail(SK_E_SHAPE, "attention(): %" PRId64 " sinks for %" PRId64 " query heads", dim(in[4], 0), hq); return false; }
 		if (std::isnan(attr_f(at, "scale")) && dim(in[0], 3) > 0) set_f(at, "scale", 1.0 / std::sqrt((double)dim(in[0], 3)));
 		outs.push_back(like(x->t, x->t.dtype, { dim(in[0], 0), hq, dim(in[0], 2), dim(in[2], 3) }));
 		return true;
@@ -237,7 +239,11 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		if (hd >= 0 && hd % h) { fail(SK_E_VALUE, "attention_kv(): the last dimension of q (%" PRId64 ") is not a multiple of %" PRId64 " heads", hd, h); return false; }
 		if (attr_i(at, "window") < 0) { fail(SK_E_VALUE, "attention_kv(): window %" PRId64 " is negative (0: no window)", attr_i(at, "window")); return false; }
 		if (attr_i(at, "cache_layout") != 0 && attr_i(at, "cache_layout") != 1) { fail(SK_E_VALUE, "attention_kv(): cache_layout 0 (heads: [B, Hk, MAX, D]) or 1 (positions: [B, MAX, Hk, D])"); return false; }
-		if (n == 7) {   /* slot pools: the caches [S, ...], per row b a position and a slot */
+		const bool sk = attr_i(at, "sinks") != 0;   /* the last operand: one sink logit per query head (gpt-oss) */
+		if (sk && n < 7) { fail(SK_E_VALUE, "attention_kv(): sinks without the sink operand"); return false; }
+		if (!sk && n == 8) { fail(SK_E_VALUE, "attention_kv(): eight operands without sinks"); return false; }
+		if (sk && (!rank(d, in[n - 1], 1, "the sinks") || (dim(in[n - 1], 0) >= 0 && dim(in[n - 1], 0) != h))) { fail(SK_E_SHAPE, "attention_kv(): the sinks must be [heads] (%" PRId64 ")", h); return false; }
+		if (n - (sk ? 1 : 0) == 7) {   /* slot pools: the caches [S, ...], per row b a position and a slot */
 			if (!rank(d, in[5], 1, "the positions (one per row, with slots)") || !rank(d, in[6], 1, "the slots")) return false;
 			for (int j = 5; j < 7; j++) if (in[j]->t.dtype >= 0 && !is_int(in[j]->t.dtype)) { fail(SK_E_TYPE, "attention_kv(): the positions and the slots must be integers"); return false; }
 			for (int j = 5; j < 7; j++) if (dim(in[j], 0) >= 0 && dim(in[0], 0) >= 0 && dim(in[j], 0) != dim(in[0], 0)) { fail(SK_E_SHAPE, "attention_kv(): %" PRId64 " rows, %" PRId64 " %s", dim(in[0], 0), dim(in[j], 0), j == 5 ? "positions" : "slots"); return false; }
@@ -514,7 +520,7 @@ Ref softmax(Dec &b, const Ref &x, int64_t axis)
 
 /* the attention of q [B, Hq, Tq, D] over k [B, Hk, S, D], v [B, Hk, S, Dv]: the query heads of a group are a batch dimension of the
  * products (the key and value heads are not repeated); scores and softmax in Float32 */
-Ref attention(Dec &b, const Ref &q, const Ref &k, const Ref &v, const Ref *mask, double scale, double softcap = 0)
+Ref attention(Dec &b, const Ref &q, const Ref &k, const Ref &v, const Ref *mask, double scale, double softcap = 0, const Ref *sinks = nullptr)
 {
 	Items qd = b.dims(q), kd = b.dims(k), vd = b.dims(v);
 	int64_t hq = b.known(qd[1], "the number of query heads"), hk = b.known(kd[1], "the number of key heads");
@@ -532,8 +538,16 @@ Ref attention(Dec &b, const Ref &q, const Ref &k, const Ref &v, const Ref *mask,
 		Ref m = ndim(*mask) == 2 ? b.reshape(*mask, { 1, 1, 1, tq, s }) : b.reshape(*mask, { bb, 1, 1, tq, s });
 		sc = b.add(sc, b.where(m, -INFINITY, b.full(Items{}, 0.0, c)));   /* true: masked, not looked at (PyTorch's attn_mask); an additive mask: the select on [Tq, S] only, sc + 0 is sc, sc - inf is -inf */
 	}
-	Ref e = b.ex(b.sub(sc, b.max1(sc, 4, true)));
-	Ref p = b.div(e, b.sum1(e, 4, true));
+	Ref mx = b.max1(sc, 4, true), den;
+	Ref sk;
+	if (sinks) {   /* (gpt-oss) a sink per query head: a key with that score and a zero value, in the softmax's maximum and its sum */
+		sk = b.reshape(dtype(*sinks) == c ? *sinks : b.cast(*sinks, c), { 1, hk, g, 1, 1 });
+		mx = b.maximum(mx, sk);
+	}
+	Ref e = b.ex(b.sub(sc, mx));
+	den = b.sum1(e, 4, true);
+	if (sinks) den = b.add(den, b.ex(b.sub(sk, mx)));
+	Ref p = b.div(e, den);
 	if (in >= 0 && in != c) p = b.cast(p, in);
 	return b.reshape(b.matmul(p, b.reshape(v, { bb, hk, 1, s, dv })), { bb, hq, tq, dv });
 }
@@ -567,7 +581,9 @@ std::vector<Ref> attention_kv_slots(Dec &b, const std::vector<Ref> &o, const Att
 	if (int64_t w = attr_i(at, "window")) mask = b.bin("bitwise_or", mask, b.less(km, b.sub(qp, w - 1)));   /* and those window or more before it */
 	Ref q4 = b.permute(b.reshape(q, { bb, t, h, d }), { 0, 2, 1, 3 });
 	std::vector<sk_attr> sa{ Builder::a_float("scale", attr_f(at, "scale")), Builder::a_float("softcap", attr_f(at, "softcap")) };
-	Ref a = b.apply("attention", { q4, kh, vh, mask }, sa);
+	std::vector<bld::Opd> ao{ q4, kh, vh, mask };
+	if (attr_i(at, "sinks")) ao.push_back(o.back());
+	Ref a = b.apply("attention", ao, sa);
 	return { b.reshape(b.permute(a, { 0, 2, 1, 3 }), { bb, t, Item(h * d) }), b.apply("set_rows", { kp, slots, kc }), b.apply("set_rows", { vp, slots, vc }) };
 }
 
@@ -696,13 +712,14 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		return { rd == d ? r : b.concat({ r, b.slice(x, last(rd, bld::Bound())) }, -1) };
 	}
 	case SKOP_ATTENTION: {
-		if (!attr_i(at, "causal")) return { attention(b, o[0], o[1], o[2], o.size() > 3 ? &o[3] : nullptr, attr_f(at, "scale"), attr_f(at, "softcap")) };
+		const Ref *sinks = o.size() > 4 ? &o[4] : nullptr;
+		if (!attr_i(at, "causal")) return { attention(b, o[0], o[1], o[2], o.size() > 3 ? &o[3] : nullptr, attr_f(at, "scale"), attr_f(at, "softcap"), sinks) };
 		/* causal: query i (of Tq, the last Tq of the S keys' positions) sees the keys j <= i + S - Tq (masked: j > i + S - Tq); and the mask, when there is one */
 		Items qd = b.dims(o[0]), kd = b.dims(o[1]);
 		Ref qi = b.add(b.iota(2, 0, qd[2]), b.sub(kd[2].opd(), qd[2].opd())), kj = b.iota(2, 1, kd[2]);
 		Ref m = b.less(qi, kj);
 		if (o.size() > 3) m = b.bin("bitwise_or", o[3], m);
-		return { attention(b, o[0], o[1], o[2], &m, attr_f(at, "scale"), attr_f(at, "softcap")) };
+		return { attention(b, o[0], o[1], o[2], &m, attr_f(at, "scale"), attr_f(at, "softcap"), sinks) };
 	}
 	case SKOP_SET_ROWS: {   /* slot s takes the row j(s) = the last b with idx[b] == s, where there is one: where(any_b, take(rows, j), pool) (exact for every dtype) */
 		const Ref &pool = o[0], &idx = o[1], &rows = o[2];
@@ -726,7 +743,7 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		return { b.where(b.reshape(any, cs), b.take(ext, b.maximum(j, (int64_t)0), 0), pool) };
 	}
 	case SKOP_ATTENTION_KV: {
-		if (o.size() > 6) return attention_kv_slots(b, o, at);
+		if (o.size() - (attr_i(at, "sinks") ? 1 : 0) > 6) return attention_kv_slots(b, o, at);
 		const Ref &q = o[0], &k = o[1], &v = o[2], &kc = o[3], &vc = o[4], &pos = o[5];
 		Items qd = b.dims(q), cd = b.dims(kc);
 		int64_t h = attr_i(at, "heads"), hk = attr_i(at, "kv_heads"), d = b.known(qd[2], "the feature dimension of q") / h;
@@ -750,7 +767,9 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		Ref mask = b.less(qp, km);   /* [T, MAX]: key m is masked for the token at p + i when m > p + i */
 		if (int64_t w = attr_i(at, "window")) mask = b.bin("bitwise_or", mask, b.less(km, b.sub(qp, w - 1)));   /* and when p + i - m >= window */
 		std::vector<sk_attr> sa{ Builder::a_float("scale", attr_f(at, "scale")), Builder::a_float("softcap", attr_f(at, "softcap")) };
-		Ref a = b.apply("attention", { q4, kh, vh, mask }, sa);
+		std::vector<bld::Opd> ao{ q4, kh, vh, mask };
+		if (attr_i(at, "sinks")) ao.push_back(o.back());
+		Ref a = b.apply("attention", ao, sa);
 		return { b.reshape(b.permute(a, { 0, 2, 1, 3 }), { bb, t, Item(h * d) }), kc2, vc2 };
 	}
 	case SKOP_GATED_DELTA_RULE: {

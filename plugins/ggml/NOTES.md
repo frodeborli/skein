@@ -1014,3 +1014,11 @@ backend buffers exist before compile), so a refused translation leaves nothing b
   block-quantised product took the first one's weight (Nemotron-H 30B prefill; node_quantised_products.phpt). Keys made from pointers must have
   a step-based form when there are no bytes.
 - Tests: node_refuses_bad_shapes.phpt (the hook SKEIN_GGML_TEST_REFUSE; a good program runs on the same node afterwards).
+
+## Archs round 7: attention sinks (gpt-oss)
+
+attention_kv (and attention, with a mask) take a sink logit per query head as the last operand (attribute `sinks` on attention_kv). The plugin maps them to
+`ggml_flash_attn_ext_add_sinks` in the slot-pool and the single-sequence forms; plain `attention` with sinks is declined (decomposition).
+
+Known gap: the plugin's own decode attention (attn_decode.cu, slot pools, T <= 16) has no sinks, so it is bypassed when sinks are present and gpt-oss decode
+runs ggml's flash attention path (the gather per row for B > 1). A kernel with sinks is the follow-up if measurement shows the gap to llama.cpp matters.

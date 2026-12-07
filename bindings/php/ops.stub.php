@@ -844,10 +844,11 @@ final class RopeTables extends Operation
  * @param ?float $scale default 1 / sqrt(D)
  * @param bool $causal query i (of Tq) sees the keys j <= i + S - Tq (also with a mask: either masks)
  * @param float $softcap 0: none; else the scores are cap * tanh(scores / cap) before the mask (Gemma 2)
+ * @param ?\Buffers\TensorAggregate $sinks Float32 [Hq] with a mask: a sink logit per query head, a key of that score and a zero value in the softmax (gpt-oss)
  */
 final class Attention extends Operation
 {
-    public function __construct(\Buffers\TensorAggregate|string|null $q, \Buffers\TensorAggregate|string|null $k, \Buffers\TensorAggregate|string|null $v, \Buffers\TensorAggregate|null $masked = null, ?float $scale = null, bool $causal = false, float $softcap = 0.0) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $q, \Buffers\TensorAggregate|string|null $k, \Buffers\TensorAggregate|string|null $v, \Buffers\TensorAggregate|null $masked = null, ?float $scale = null, bool $causal = false, float $softcap = 0.0, \Buffers\TensorAggregate|null $sinks = null) {}
 }
 
 /**
@@ -864,13 +865,14 @@ final class Attention extends Operation
  * @param ?float $scale default 1 / sqrt(D)
  * @param int $window 0: none
  * @param float $softcap 0: none; else the scores are cap * tanh(scores / cap) before the mask (Gemma 2)
+ * @param ?\Buffers\TensorAggregate $sinks Float32 [heads]: a sink logit per query head, a key of that score and a zero value in the softmax (gpt-oss)
  * @property-read Expression $y result 0 ('y' of the operation table)
  * @property-read Expression $kCache result 1 ('k_cache' of the operation table)
  * @property-read Expression $vCache result 2 ('v_cache' of the operation table)
  */
 final class AttentionKv extends Operation
 {
-    public function __construct(\Buffers\TensorAggregate|string|null $q, \Buffers\TensorAggregate|string|null $k, \Buffers\TensorAggregate|string|null $v, \Buffers\TensorAggregate|string|null $kCache, \Buffers\TensorAggregate|string|null $vCache, \Buffers\TensorAggregate|string|null $position, int $heads, int $kvHeads, ?float $scale = null, int $window = 0, string $cacheLayout = 'heads', \Buffers\TensorAggregate|null $slots = null, float $softcap = 0.0) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $q, \Buffers\TensorAggregate|string|null $k, \Buffers\TensorAggregate|string|null $v, \Buffers\TensorAggregate|string|null $kCache, \Buffers\TensorAggregate|string|null $vCache, \Buffers\TensorAggregate|string|null $position, int $heads, int $kvHeads, ?float $scale = null, int $window = 0, string $cacheLayout = 'heads', \Buffers\TensorAggregate|null $slots = null, float $softcap = 0.0, \Buffers\TensorAggregate|null $sinks = null) {}
 }
 
 /**
