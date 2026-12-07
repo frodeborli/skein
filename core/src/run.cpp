@@ -1071,7 +1071,7 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 	static const bool bucket_off = getenv("SKEIN_BATCH_BUCKET") && !strcmp(getenv("SKEIN_BATCH_BUCKET"), "0");
 	const size_t real = ms.size();
 	size_t padded = 0;
-	if (real > 1 && !bucket_off && total == (int64_t)real && tokens == total) {
+	if (real > 1 && !bucket_off && total == (int64_t)real && tokens == total && batch_info(g).pad_ok) {
 		int64_t bk = 1;
 		while (bk < total) bk *= 2;
 		if (bk <= b->max_rows) padded = (size_t)(bk - total);

@@ -9,7 +9,12 @@
  * Slot pools: a value the rows share but each row writes its own rows of (set_rows(pool, slots, rows), attention_kv with slots: a pool of per-sequence
  * state, [S, ...]) is of the class BATCH_POOL. Its rows are independent as long as the rows of a batch write distinct slots (the caller's part: a
  * sequence holds its slot). A pool value may only be written further (set_rows, attention_kv) or be a result: coalesced calls then bind the same pool
- * and the composed graph writes it once. */
+ * and the composed graph writes it once.
+ *
+ * Padding (run.cpp): a pass of one-row calls is padded with copies of its first call, which write the slot the first writes. That is the same values
+ * for set_rows and attention_kv (pure functions of the old pool and the row's own inputs), and operations that accumulate into a slot (scatter_add,
+ * scatter_max) are not known to keep rows apart: never batched, never padded. An operation added to this list that writes a pool otherwise must
+ * clear BatchInfo::pad_ok. */
 #include "graph.h"
 #include <cinttypes>
 #include <cstdio>

@@ -147,6 +147,8 @@ namespace sk {
 struct Batcher;   /* run.cpp: the calls of a graph waiting to run as one */
 struct BatchInfo {   /* batch.cpp */
 	bool ok = false, declared = false;   /* declared: an input has a dimension named batch */
+	bool pad_ok = true;             /* a pass may be padded with copies of its first call (run.cpp, launch): true while every op that writes a slot pool is a pure function of the old pool and its own row's
+	                                 * inputs (set_rows, attention_kv with slots), so that a copy writes what the call writes. An op that accumulates into a slot must clear it (batch.cpp) */
 	std::string reason;             /* why the rows are not independent */
 	std::vector<int> in_axis, out_axis;   /* per input and output: the batch axis (-1: shared by the rows; BATCH_POOL: a slot pool the rows write) */
 	std::unordered_map<const sk_expr *, int> axis;   /* of every value of the graph (a pipeline's hand-overs between stages) */

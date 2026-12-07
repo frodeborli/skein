@@ -122,6 +122,10 @@ What it means and costs per backend, measured:
   order than over 1); batched results equal the solo run within the operations' contracts, not bit for bit. Since round 99 a deterministic
   recipe's calls coalesce too: the composition of a batch is an input (the rule of 2026-11-23), the same batch gives the same bits, and a
   recorded plan holds the batcher's policy.
+  A pass of one-row calls is padded to the next power of two with copies of its first call (their results dropped; `SKEIN_BATCH_BUCKET=0`: off), so a
+  decode step compiles one plan per power of two. Invariant: a batchable pool writer is a pure function of the old pool and its row's inputs, so a padded
+  copy of a row writes identical values (batch.cpp admits only set_rows and attention_kv with slots; an op that accumulates into a slot is refused, and one
+  that is admitted otherwise must clear `BatchInfo::pad_ok`).
 - **The plan** (round 99): planned once and recorded (Project::plan(), sk_graph_plan_json); never planned again; replay() runs a record
   exactly, or fails (README-PHP.md, "A deterministic recipe's plan is fixed and recorded").
 - **ggml.** A recipe run alone repeats bit-identically in practice (Stable Diffusion at 512 x 512, 3 runs in each of 2 processes, on CUDA and
