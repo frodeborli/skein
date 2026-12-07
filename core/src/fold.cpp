@@ -357,7 +357,11 @@ Bound *bound_folded(sk_context *ctx, Bound *b)
 		tried[i] = 1;
 		const sk_step &s = P.steps[i];
 		if (s.kind != SK_STEP_OP || s.op == SKOP_CONSTANT || !cst[i]) return;
-		if (real[i] && leaf[i] && step_bytes(s) <= std::max(in_bytes(i), (uint64_t)1 << 20)) { roots.push_back(i); return; }
+		/* (a permute, broadcast or slice on top stays in the program: the backends read a weight through them as it is (a product of a permuted
+		 * weight reads the weight); folded in, the result was a new layout the ggml plugin copied back at upload, a weight made there that
+		 * reside('drop') kept in host memory: ProjectTest 'weights moved to host memory and back', qwen3_5-tiny's reordered GDN weights) */
+		const bool layout = s.op == SKOP_PERMUTE_DIMS || s.op == SKOP_BROADCAST_TO || s.op == SKOP_SLICE;
+		if (real[i] && leaf[i] && !layout && step_bytes(s) <= std::max(in_bytes(i), (uint64_t)1 << 20)) { roots.push_back(i); return; }
 		for (uint32_t j = 0; j < s.noperands; j++) choose((uint32_t)s.operands[j]);
 	};
 	for (uint32_t i = 0; i < n; i++) if (cst[i] && used_live[i] && !out[i]) choose(i);
