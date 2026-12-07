@@ -1973,6 +1973,10 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 			return prepare_bound_full(g, it->second.get(), bindings, nb, rp);
 		}
 	}
+	/* (ternary round 5) the parts of only weights and constants computed once, as weights of their own: before a backend is chosen (what it claims
+	 * may depend on it: matmul_nbits of a reordered 4-bit weight is claimed when the weight is a captured tensor, and was decomposed into a dense
+	 * product otherwise), and again on what a backend's decompositions make (this runs for each bound they give) */
+	if (Bound *fb = bound_folded(ctx, b); fb != b) return prepare_bound_full(g, fb, bindings, nb, rp);
 	rp.params.clear();
 	for (sk_expr *p : b->params) rp.params.push_back(p->tensor);
 	if (placement_requested(g->options)) {
@@ -2002,8 +2006,6 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 			if (!eb) return last_status();
 			if (eb != b) return prepare_bound_full(g, eb, bindings, nb, rp);
 		}
-		/* (ternary round 5) the parts of only weights and constants computed once: the placement sees them as weights */
-		if (Bound *fb = bound_folded(ctx, b); fb != b) return prepare_bound_full(g, fb, bindings, nb, rp);
 	} else {
 		Bound *eb = b;
 		ShapeCtx sc;
@@ -2020,7 +2022,6 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 		}
 		if (!(be = select_backend(g, b, rp.params, rp.ins, &eb, sc.sig.empty() ? nullptr : &sc))) return last_status();
 		if (eb != b) return prepare_bound_full(g, eb, bindings, nb, rp);   /* the named operations it does not claim, decomposed: inputs and params as that bound has them */
-		if (Bound *fb = bound_folded(ctx, b); fb != b) return prepare_bound_full(g, fb, bindings, nb, rp);   /* (ternary round 5) folded */
 	}
 	std::string pkey;
 	bool det = false;

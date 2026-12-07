@@ -31,7 +31,9 @@ The node's devices then appear as devices of the backend `node`: `node:black/ggm
 - **Once per stage:** the program (steps, attributes, sizes) and, per captured tensor, the identity of the file it is a view of (path, offset,
   size, sampled hash: 1 MiB head, 14 strided 64 KiB blocks, 1 MiB tail; cached on both sides by path, size and modification time). Weights are
   never sent; a file the node does not have is an error naming it. A small table made in memory (not a view of a file) may go as bytes, up to
-  64 MB (`SKEIN_NODE_MAX_INLINE`, `--max-inline`). `SKEIN_NODE_VERIFY_WEIGHTS=1` with `--verify-weights`: the whole file is hashed too.
+  64 MB (`SKEIN_NODE_MAX_INLINE`, `--max-inline`). (ternary round 5) A weight libskein folded (a part of the graph computed once from weights and constants, such as
+  Qwen3.5's reordered value heads: core/src/fold.cpp) goes as its recipe: the part's program and the file identities of the weights it reads;
+  the node computes it from its own files (`sk_program_evaluate`, the same bits) and keeps it per recipe. No cache files are needed. `SKEIN_NODE_VERIFY_WEIGHTS=1` with `--verify-weights`: the whole file is hashed too.
 - **Per pass:** the plan's id, the inputs (bytes, or the ids of tensors that stay on the node: slot pools, a previous pass's results), the
   scalars; back: the results the client reads (bytes when they are host memory there), or ids of results kept on the node.
 - **Pipelining:** a node device takes several runs in flight (`sk_backend_device.max_in_flight`, `SKEIN_NODE_IN_FLIGHT`, default 4): the
