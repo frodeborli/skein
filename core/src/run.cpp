@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <algorithm>
+#include <tuple>
 #include <unordered_map>
 #include <string_view>
 #include <cstdio>
@@ -818,11 +819,6 @@ static bool batching_on(sk_graph *g, const std::vector<uint32_t> &req, const std
 	return pool;
 }
 
-static const sk_binding *binding_of(const std::vector<sk_binding> &b, const std::string &name)
-{
-	for (const sk_binding &x : b) if (name == x.name) return &x;
-	return nullptr;
-}
 
 /* a queued call's binding of the graph's input i */
 static const sk_binding *job_binding(const sk_job *j, size_t i) { return i < j->bix.size() && j->bix[i] >= 0 ? &j->binds[(size_t)j->bix[i]] : nullptr; }
@@ -832,9 +828,11 @@ static int64_t call_rows(sk_graph *g, const std::vector<sk_binding> &b)
 {
 	const BatchInfo &bi = batch_info(g);
 	int64_t rows = -1;
+	std::vector<int> bm;
+	binding_map(g, b.data(), b.size(), bm);
 	for (size_t i = 0; i < g->ins.size(); i++) {
 		if (bi.in_axis[i] < 0) continue;
-		const sk_binding *x = binding_of(b, g->in_names[i]);
+		const sk_binding *x = bm[i] < 0 ? nullptr : &b[(size_t)bm[i]];
 		if (!x || x->value.kind != SK_OPERAND_TENSOR || bi.in_axis[i] >= x->value.u.tensor->dl_tensor.ndim) return -1;
 		int64_t r = x->value.u.tensor->dl_tensor.shape[bi.in_axis[i]];
 		if (rows >= 0 && r != rows) return -1;
@@ -848,9 +846,11 @@ static int64_t call_tokens(sk_graph *g, const std::vector<sk_binding> &b, int64_
 {
 	const BatchInfo &bi = batch_info(g);
 	int64_t best = rows;
+	std::vector<int> bm;
+	binding_map(g, b.data(), b.size(), bm);
 	for (size_t i = 0; i < g->ins.size(); i++) {
 		if (bi.in_axis[i] < 0) continue;
-		const sk_binding *x = binding_of(b, g->in_names[i]);
+		const sk_binding *x = bm[i] < 0 ? nullptr : &b[(size_t)bm[i]];
 		if (!x || x->value.kind != SK_OPERAND_TENSOR) continue;
 		const DLTensor &t = x->value.u.tensor->dl_tensor;
 		int64_t n = rows;
@@ -1895,11 +1895,21 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 	if (opts && opts->noutputs) {
 		std::lock_guard<std::mutex> l(g->out_ix_mu);
 		if (g->out_ix.empty()) for (uint32_t k = g->out_names.size(); k-- > 0;) g->out_ix[g->out_names[k]] = k;   /* (the first of a name, as the search found) */
-		req.reserve(opts->noutputs);
-		for (size_t i = 0; i < opts->noutputs; i++) {
-			auto it = opts->outputs[i] ? g->out_ix.find(opts->outputs[i]) : g->out_ix.end();
-			if (it == g->out_ix.end()) return fail(SK_E_VALUE, "Unknown output '%s'", opts->outputs[i] ? opts->outputs[i] : "(null)");
-			req.push_back(it->second);
+		/* (ternary round 6) the outputs of the last call again (a Generator's, every step): checked by name, not looked up (the 27B's 129 names) */
+		bool same = g->last_out.size() == opts->noutputs;
+		for (size_t i = 0; same && i < opts->noutputs; i++) {
+			const std::string &nm = g->out_names[g->last_out[i]];
+			same = opts->outputs[i] && !strcmp(opts->outputs[i], nm.c_str());   /* (last_out holds the first output of each name, as the search finds) */
+		}
+		if (same) req = g->last_out;
+		else {
+			req.reserve(opts->noutputs);
+			for (size_t i = 0; i < opts->noutputs; i++) {
+				auto it = opts->outputs[i] ? g->out_ix.find(opts->outputs[i]) : g->out_ix.end();
+				if (it == g->out_ix.end()) return fail(SK_E_VALUE, "Unknown output '%s'", opts->outputs[i] ? opts->outputs[i] : "(null)");
+				req.push_back(it->second);
+			}
+			g->last_out = req;
 		}
 	} else {
 		for (uint32_t k = 0; k < g->outs.size(); k++) req.push_back(k);
@@ -1993,17 +2003,20 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			std::lock_guard<std::recursive_mutex> gl(g->mu);
 			g->last_in_place.assign(nc, 0);
 			g->last_in_place_on.clear();
+			/* (ternary round 6) the inputs by address, sorted: each destination looked up, not compared with every input (129 x 131 a call of the 27B's) */
+			struct At { const char *p; int32_t type, id; bool operator<(const At &o) const { return std::tie(p, type, id) < std::tie(o.p, o.type, o.id); } };
+			std::vector<At> at;
+			at.reserve(j->rp.ins.size());
+			for (const DLManagedTensorVersioned *in : j->rp.ins)
+				if (in) at.push_back({ (const char *)in->dl_tensor.data + in->dl_tensor.byte_offset, (int32_t)in->dl_tensor.device.device_type, in->dl_tensor.device.device_id });
+			std::sort(at.begin(), at.end());
 			for (uint32_t k = 0; k < nc; k++) {
 				const DLManagedTensorVersioned *o = j->dst[k];
 				if (!o || !o->dl_tensor.data) continue;
-				const char *od = (const char *)o->dl_tensor.data + o->dl_tensor.byte_offset;
-				for (const DLManagedTensorVersioned *in : j->rp.ins) {
-					if (!in || (const char *)in->dl_tensor.data + in->dl_tensor.byte_offset != od || in->dl_tensor.device.device_type != o->dl_tensor.device.device_type
-						|| in->dl_tensor.device.device_id != o->dl_tensor.device.device_id) continue;
-					g->last_in_place[k] = 1;
-					g->last_in_place_on.insert(device_name_of(o->dl_tensor.device));
-					break;
-				}
+				At key{ (const char *)o->dl_tensor.data + o->dl_tensor.byte_offset, (int32_t)o->dl_tensor.device.device_type, o->dl_tensor.device.device_id };
+				if (!std::binary_search(at.begin(), at.end(), key)) continue;
+				g->last_in_place[k] = 1;
+				g->last_in_place_on.insert(device_name_of(o->dl_tensor.device));
 			}
 		}
 	}

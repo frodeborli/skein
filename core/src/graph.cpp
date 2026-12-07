@@ -1324,15 +1324,40 @@ static bool check_unknown(Bound *b, const sk_binding *bindings, size_t n, const 
 	return true;
 }
 
+void binding_map(sk_graph *g, const sk_binding *b, size_t n, std::vector<int> &out)
+{
+	std::lock_guard<std::mutex> l(g->bmap_mu);
+	/* the same: each input's binding has its name, and every binding is one of them (so an input without one still has none) */
+	bool same = g->bmap_n == n && g->bmap.size() == g->ins.size();
+	size_t found = 0;
+	for (size_t i = 0; same && i < g->bmap.size(); i++) {
+		int k = g->bmap[i];
+		if (k < 0) continue;
+		same = (size_t)k < n && b[k].name && g->in_names[i] == b[k].name;
+		found++;
+	}
+	if (!same || found != n) {
+		std::unordered_map<std::string_view, int> at;
+		at.reserve(n);
+		for (size_t k = 0; k < n; k++) if (b[k].name) at.emplace(b[k].name, (int)k);
+		g->bmap.assign(g->ins.size(), -1);
+		for (size_t i = 0; i < g->ins.size(); i++) { auto it = at.find(g->in_names[i]); if (it != at.end()) g->bmap[i] = it->second; }
+		g->bmap_n = n;
+	}
+	out = g->bmap;
+}
+
 static bool check_dims(sk_graph *g, const sk_binding *bindings, size_t n)
 {
 	if (g->dims.empty()) return true;
+	std::vector<int> bm;
+	binding_map(g, bindings, n, bm);
 	for (size_t q = 0; q < g->ins.size(); q++) {
 		sk_expr *x = g->ins[q];
 		const DLManagedTensorVersioned *t = nullptr;
 
 		if (!x->dim_names) continue;
-		for (size_t i = 0; i < n; i++) if (bindings[i].name && g->in_names[q] == bindings[i].name && bindings[i].value.kind == SK_OPERAND_TENSOR) t = bindings[i].value.u.tensor;
+		if (bm[q] >= 0 && bindings[bm[q]].value.kind == SK_OPERAND_TENSOR) t = bindings[bm[q]].value.u.tensor;
 		if (!t) continue;
 		for (int i = 0; i < x->t.ndim && i < t->dl_tensor.ndim; i++) {
 			if (!x->dim_names[i]) continue;
@@ -1851,6 +1876,21 @@ static void memo_key(const std::vector<const DLManagedTensorVersioned *> &ins, s
 	}
 }
 
+/* (ternary round 6) whether the inputs have the key's dtypes, devices and shapes: compared in place (a key made at every call: 7 us of the 27B's) */
+static bool memo_same(const std::vector<const DLManagedTensorVersioned *> &ins, const std::vector<int64_t> &key)
+{
+	size_t at = 0;
+	for (const DLManagedTensorVersioned *t : ins) {
+		const DLTensor &d = t->dl_tensor;
+		if (at + 3 + (size_t)std::max(d.ndim, 0) > key.size()) return false;
+		if (key[at] != (((int64_t)d.dtype.code << 32) | ((int64_t)d.dtype.bits << 16) | d.dtype.lanes)
+			|| key[at + 1] != (((int64_t)d.device.device_type << 32) | (uint32_t)d.device.device_id) || key[at + 2] != d.ndim) return false;
+		at += 3;
+		for (int a = 0; a < d.ndim; a++) if (key[at++] != d.shape[a]) return false;
+	}
+	return at == key.size();
+}
+
 static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bindings, size_t nb, RunPrep &rp);
 
 static std::string policy_key_of(sk_graph *g, bool *ok)   /* (g->mu held) */
@@ -1876,15 +1916,11 @@ static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings
 			else rp.ins[i] = z.value.u.tensor;
 		}
 		if (same) {
-			std::vector<int64_t> key;
-			key.reserve(m.key.size());
-			memo_key(rp.ins, key);
 			bool ok;
-			same = key == m.key && policy_key_of(g, &ok) == m.pkey && ok;
+			same = memo_same(rp.ins, m.key) && policy_key_of(g, &ok) == m.pkey && ok;
 		}
 		if (same) {
-			rp.params.clear();
-			for (sk_expr *p : m.eb->params) rp.params.push_back(p->tensor);
+			rp.params = m.params;   /* (ternary round 6: one copy, not a read of each param's expression: about 1000 cache misses a call of the 27B's) */
 			rp.b = m.eb;
 			rp.ctx = g->ctx;
 			rp.c = m.c;
@@ -1906,6 +1942,7 @@ static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings
 	m.pkey = policy_key_of(g, &ok);
 	if (!ok) { clear_error(); return st; }
 	memo_key(rp.ins, m.key);
+	m.params = rp.params;
 	m.nb = nb;
 	m.eb = rp.b;
 	m.c = rp.c;

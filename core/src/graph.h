@@ -88,7 +88,7 @@ struct Bound {
 	/* the last run's preparation (prepare_bound()): bindings of the same names in the same places, tensors of the same dtypes, shapes and devices,
 	 * the same policy: the same bound, backend and plan, found without going through the names, the backend's choice and the shapes again (a decode
 	 * step of a model with a hundred states: 0.5 ms a call) */
-	struct Memo { bool valid = false; size_t nb = 0; uint64_t gen = 0; std::vector<const char *> name_ptrs; std::vector<int> map; std::vector<int64_t> key; Bound *eb = nullptr; std::shared_ptr<Compiled> c; std::string pkey; } memo;
+	struct Memo { bool valid = false; size_t nb = 0; uint64_t gen = 0; std::vector<const char *> name_ptrs; std::vector<int> map; std::vector<int64_t> key; std::vector<const DLManagedTensorVersioned *> params; Bound *eb = nullptr; std::shared_ptr<Compiled> c; std::string pkey; } memo;
 	~Bound();
 };
 
@@ -231,6 +231,10 @@ struct sk_graph {
 	std::string pk;                            /* its policy's key (graph.cpp: policy_key_of) */
 	std::mutex out_ix_mu;                      /* (round 88) out_names by name (sk_run: the outputs asked for, found without comparing every name) */
 	std::unordered_map<std::string_view, uint32_t> out_ix;
+	std::vector<uint32_t> last_out;            /* (ternary round 6) the outputs the last call asked for by name: the next asks for the same (checked by name) */
+	std::mutex bmap_mu;                        /* (ternary round 6) binding_map()'s last map: for each input, its binding's index among the last call's */
+	std::vector<int> bmap;
+	size_t bmap_n = 0;
 	std::shared_ptr<sk::Pipeline> pipeline;    /* run.cpp: the stages its batched calls go through (made at the first) */
 	bool batch_member = false;                 /* a graph that runs coalesced calls (it is not batched again) */
 	std::shared_ptr<sk::GraphConfig> config = std::make_shared<sk::GraphConfig>();   /* sk_graph_config(): shared with the graphs it runs internally */
@@ -268,6 +272,9 @@ struct RunPrep {
 };
 const BatchInfo &batch_info(sk_graph *g);
 bool batch_policy(sk_graph *g, int64_t *max_rows, int64_t *max_tokens = nullptr, int stage = 0, const char *device = nullptr);
+/* (ternary round 6) for each input of g (g->ins), the index of its binding among b[n] (-1: none; the first of a name). The last call's map
+ * when its names are the same (a Generator's call every step: 131 names of the 27B's), checked by name; else made by name */
+void binding_map(sk_graph *g, const sk_binding *b, size_t n, std::vector<int> &out);
 std::vector<std::string> graph_options(const sk_graph *g);   /* its options, then its configured policy keys (which win) */
 void batch_counts(sk_graph *g, uint64_t *runs, uint64_t *calls, uint64_t *passes = nullptr, uint64_t *rows = nullptr);
 /* (round 103) a stage's queue measured: JSON members (",\"busy_share\":..." ...) for stats, and the graphs its coalesced runs ran (held: release them) */
