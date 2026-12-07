@@ -844,7 +844,6 @@ final class RopeTables extends Operation
  * @param ?float $scale default 1 / sqrt(D)
  * @param bool $causal query i (of Tq) sees the keys j <= i + S - Tq (also with a mask: either masks)
  * @param float $softcap 0: none; else the scores are cap * tanh(scores / cap) before the mask (Gemma 2)
- * @param ?\Buffers\TensorAggregate $sinks Float32 [Hq] with a mask: a sink logit per query head, a key of that score and a zero value in the softmax (gpt-oss)
  */
 final class Attention extends Operation
 {
@@ -865,7 +864,8 @@ final class Attention extends Operation
  * @param ?float $scale default 1 / sqrt(D)
  * @param int $window 0: none
  * @param float $softcap 0: none; else the scores are cap * tanh(scores / cap) before the mask (Gemma 2)
- * @param ?\Buffers\TensorAggregate $sinks Float32 [heads]: a sink logit per query head, a key of that score and a zero value in the softmax (gpt-oss)
+ * @param \Buffers\TensorAggregate|null $sinks the last operand is the sinks: a Float32 [heads] logit per query head, a key of that score and a
+ * zero value in every softmax (gpt-oss)
  * @property-read Expression $y result 0 ('y' of the operation table)
  * @property-read Expression $kCache result 1 ('k_cache' of the operation table)
  * @property-read Expression $vCache result 2 ('v_cache' of the operation table)

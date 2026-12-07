@@ -11,7 +11,7 @@ echo 'add: ', Skein\op_schema('add')['contract'], "\n";
 try { Skein\op_schema('no_such_op'); } catch (ValueError $e) { echo get_class($e), "\n"; }
 ?>
 --EXPECTF--
-attention_kv named=true operands=q,k,v,k_cache,v_cache,position attributes=heads,kv_heads,scale,window,cache_layout,softcap outputs=y,k_cache,v_cache
+attention_kv named=true operands=q,k,v,k_cache,v_cache,position attributes=heads,kv_heads,scale,window,cache_layout,softcap,sinks outputs=y,k_cache,v_cache
 contract: float: as attention; the caches exact
 add: float: computed in double precision, rounded once
 ValueError
