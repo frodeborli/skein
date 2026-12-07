@@ -160,7 +160,7 @@ Spread check (round 6, for noise-sensitive models where the arbiter fails): teac
 | gemma2-9b | kept (680 equal positions; 6 of 8 prompts diverge) |  | 115.4 / 470.9 | 114.94 / 490.79 | 4070.5 | 3866.8 |
 | gemma4-e2b | BROKEN (arbiter does not clear it) (400 equal positions; 7 of 8 prompts diverge) | 2/3 | 152.7 / 724.6 | 202.85 / 836.27 | 5231.7 | 7143.5 |
 | gemma4-e4b | kept (646 equal positions; 3 of 8 prompts diverge) |  | 103.2 / 423.3 | 135.84 / 519.61 | 3374.3 | 4958.1 |
-| gpt-oss-20b | kept under the arbiter (368 equal positions; 8 of 8 prompts diverge; MXFP4 experts, sinks, sliding window, YaRN) | 2/2 | 163.7 / 474.2 (gap: the topk NaN guard, unfused expert bias and broadcast nodes; was 109 / 98 before clamp batched and became one kernel) | 200.19 / 633.58 | 4355 | 5796.1 |
+| gpt-oss-20b | kept under the arbiter (368 equal positions; 8 of 8 prompts diverge; MXFP4 experts, sinks, sliding window, YaRN) | 2/2 | 163.7 / 474.2 (remaining gap: the topk NaN guard (6 small nodes a layer; moe_router() does not take topk-then-softmax), unfused expert bias and broadcast nodes; was 109 / 98 before clamp batched and became one kernel) | 200.19 / 633.58 | 4355 | 5796.1 |
 | granite-moe-1b | kept under the arbiter (535 equal positions; 5 of 8 prompts diverge) | 1/1 | 487.1 / 1460.6 | 551.91 / 2273.7 | 16356.3 | 21526.4 |
 | granite-moe-3b | kept (404 equal positions; 7 of 8 prompts diverge) |  | 317.6 / 1052.4 | 342.03 / 1340.89 | 7246.4 | 14573.0 |
 | llama3.1-8b | kept (705 equal positions; 3 of 8 prompts diverge) |  | 136 / 718.3 | 142.83 / 422.55 | 3474.2 | 4550.8 |

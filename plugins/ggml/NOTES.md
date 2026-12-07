@@ -1022,3 +1022,9 @@ attention_kv (and attention, with a mask) take a sink logit per query head as th
 
 Known gap: the plugin's own decode attention (attn_decode.cu, slot pools, T <= 16) has no sinks, so it is bypassed when sinks are present and gpt-oss decode
 runs ggml's flash attention path (the gather per row for B > 1). A kernel with sinks is the follow-up if measurement shows the gap to llama.cpp matters.
+
+## Known differences from the reference: clamp and NaN (archs round 7)
+
+The reference's clamp propagates NaN (as torch.clamp does). The plugin claims `clamp` as ggml's CLAMP (fminf(fmaxf(x, min), max) on ggml-cuda, MAX(MIN(x, max), min) on ggml-cpu): a NaN becomes a limit there (min on CUDA). The operation's numerics note says so. Infinities and finite values agree exactly (tests/ggml/clamp_kernel.phpt).
+
+Remaining gpt-oss gap (20b on the 3090: decode B=1 164 vs llama.cpp 200, B=8 474 vs 634, prefill 4355 vs 5796): topk's NaN guard (about six small nodes per layer: the router's logits are not provable NaN-free, so moe_router() does not take gpt-oss's topk-then-softmax form), and the experts' bias gathers, adds and broadcast as separate nodes.
