@@ -10,7 +10,11 @@ use function Skein\models\load;
 
 $secret = node_secret();
 $data = realpath((getenv('SKEIN_STD') ?: __DIR__ . '/../../skein-std') . '/tests/data');
-[$proc, $addr, $log] = node_start($secret, ['--models', $data]);
+// (ternary round 3) the cache directory too: a Qwen3.5 checkpoint's value heads load reordered to the tiled order (Qwen3_5::tiled()), and
+// the reordered tensors are files of skein-std's cache directory, which a node serves as it serves the checkpoint's
+$cache = Skein\safetensors\Weights::cacheDir();
+if (!is_dir($cache)) mkdir($cache, 0777, true);
+[$proc, $addr, $log] = node_start($secret, ['--models', $data, '--models', $cache]);
 node_client($addr, $secret, ['SKEIN_NODE_MAX_INLINE' => 4096]);
 $nd = node_device('gpu') ?? node_device('cpu');
 var_dump($nd !== null);
