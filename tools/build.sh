@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # usage: tools/build.sh [build dir]   - builds libskein and the plugins (CMake), ext-buffers (copied from BUFFERS_SRC, default ext-buffers
 # beside this repository, README-PHP.md: Install), php-skein and its test extension, out of tree. PHP_BIN=/path/to/bin selects another PHP installation;
-# CMAKE_ARGS are passed to CMake (e.g. -DSKEIN_ASAN=ON). Prints compiler warnings and errors; exit status 1 if any.
+# CMAKE_ARGS are passed to CMake (e.g. -DSKEIN_ASAN=ON). JOBS sets the parallel jobs (default: the number of processors). Prints compiler warnings and errors; exit status 1 if any.
 set -e
 here=$(cd "$(dirname "$0")/.." && pwd)
 dst=${1:-${BUILD:-/tmp/skein-build}}
