@@ -5341,14 +5341,25 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		ggml_tensor *dcol = ggml_mul_mat(g, wt, dyo);   /* [K, M N]: the columns' gradient */
 		ggml_mul_mat_set_prec(dcol, GGML_PREC_F32);
 		ggml_tensor *dx = nullptr;
-		if (!cpu && sh == sw && dh == 1 && dw == 1)   /* (devices without IM2COL_BACK) the transposed convolution of dy, cropped to x (zeros where the forward dropped rows or columns) */
-			if (ggml_tensor *full = runs(ggml_conv_transpose_2d_p0(g, wf, dy, (int)sh))) {
-				const int64_t wc = std::min(W, full->ne[0] - pw), hc = std::min(H, full->ne[1] - ph);
-				if (wc > 0 && hc > 0) {
-					dx = ggml_cont(g, ggml_view_4d(g, full, wc, hc, C, N, full->nb[1], full->nb[2], full->nb[3], (size_t)ph * full->nb[1] + (size_t)pw * full->nb[0]));
-					if (wc < W || hc < H) dx = ggml_pad(g, dx, (int)(W - wc), (int)(H - hc), 0, 0);
-				}
+		if (!cpu && sh == sw && dh == 1 && dw == 1) {   /* (devices without IM2COL_BACK) the transposed convolution of dy, cropped to x (zeros where the forward dropped rows or columns).
+			 * One sample at a time (widen round 12): ggml-metal's CONV_TRANSPOSE_2D of a batch was wrong past the first sample (1.4 of the largest off,
+			 * tests/ggml/grad.phpt's conv2d); the samples' results joined pairwise */
+			std::vector<ggml_tensor *> parts;
+			for (int64_t n = 0; n < N; n++) {
+				ggml_tensor *dyn = ggml_view_4d(g, dy, Wo, Ho, Oc, 1, dy->nb[1], dy->nb[2], dy->nb[3], (size_t)n * dy->nb[3]);
+				ggml_tensor *full = runs(ggml_conv_transpose_2d_p0(g, wf, dyn, (int)sh));
+				const int64_t wc = full ? std::min(W, full->ne[0] - pw) : 0, hc = full ? std::min(H, full->ne[1] - ph) : 0;
+				if (wc <= 0 || hc <= 0) { parts.clear(); break; }
+				ggml_tensor *d = ggml_cont(g, ggml_view_4d(g, full, wc, hc, C, 1, full->nb[1], full->nb[2], full->nb[3], (size_t)ph * full->nb[1] + (size_t)pw * full->nb[0]));
+				parts.push_back(wc < W || hc < H ? ggml_pad(g, d, (int)(W - wc), (int)(H - hc), 0, 0) : d);
 			}
+			while (parts.size() > 1) {
+				std::vector<ggml_tensor *> up;
+				for (size_t k = 0; k < parts.size(); k += 2) up.push_back(k + 1 < parts.size() ? ggml_concat(g, parts[k], parts[k + 1], 3) : parts[k]);
+				parts.swap(up);
+			}
+			if (!parts.empty()) dx = parts[0];
+		}
 		if (!dx) {
 			int64_t xne[4] = { W, H, C, N };   /* (ggml's own use and ggml-cpu: the gradient first, then the kernel; ggml.h names them the other way) */
 			dx = runs(ggml_im2col_back(g, ggml_reshape_4d(g, dcol, K, Wo, Ho, N), wf, xne, (int)sw, (int)sh, (int)pw, (int)ph, (int)dw, (int)dh, true));
