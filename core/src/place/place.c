@@ -51,6 +51,7 @@ typedef struct {
 	uint64_t *away_res;                /* per step: the part of out_res whose destinations are in a GPU's memory (in->out_away) */
 	bool host_stage;                   /* (widen round 10) a stage on a host target: in->input_away and in->out_away held twice */
 	bool in_place_on;                  /* (widen round 10) the results written into an input's memory (in->in_place) are not state: a stage on the device of that memory */
+	const bool *res_now;               /* (archs round 9) nparams: the captured tensors held on the stage's device already (in->resident's row), or NULL */
 } pctx;
 
 /* the size of dimension `ax` of `s`: its declared size, the named bound, or what the actual input had, or the assumed extent */
@@ -407,6 +408,7 @@ static void pctx_free(pctx *c)
 
 typedef struct {
 	uint64_t weights, state, maxstep;
+	uint64_t reused;                   /* (archs round 9) weights held on the device already (pctx.res_now): no new memory, not in weights */
 	uint64_t peak;                     /* the most activation bytes alive at once inside the stage (a training step keeps the forward's values for the backward),
 	                                    * the results it has made so far included */
 	uint64_t outs;                     /* the results it makes (returned, or handed to a stage apart): a backend computes them in its own memory
@@ -432,7 +434,7 @@ static void sacc_reset(sacc *a, const sk_program *p)
 {
 	memset(a->param_in, 0, p->nparams + p->nsteps + 1);
 	memset(a->input_in, 0, p->ninputs + 1);
-	a->weights = a->state = a->maxstep = a->acts = a->peak = a->outs = a->exec = a->named = a->fused = 0;
+	a->weights = a->reused = a->state = a->maxstep = a->acts = a->peak = a->outs = a->exec = a->named = a->fused = 0;
 	a->nops = 0;
 }
 
@@ -512,12 +514,12 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
 
 		if (c->folded[s->operands[j]]) {   /* a converted constant: its converted size, once per stage (the original counts only where it is used as it is) */
 			int32_t fp = fold_param(c, s->operands[j]);
-			if (fp >= 0) { if (!a->param_in[fp]) { a->param_in[fp] = true; a->weights += c->param_bytes[fp]; } continue; }
+			if (fp >= 0) { if (!a->param_in[fp]) { a->param_in[fp] = true; if (c->res_now && c->res_now[fp]) a->reused += c->param_bytes[fp]; else a->weights += c->param_bytes[fp]; } continue; }
 			if (!a->param_in[p->nparams + s->operands[j]]) { a->param_in[p->nparams + s->operands[j]] = true; a->weights += folded_bytes(c, s->operands[j]); }
 			continue;
 		}
 		if (host_take && host_take[slot] && o->kind == SK_STEP_PARAM) continue;   /* mapped, used in place */
-		if (o->kind == SK_STEP_PARAM && !a->param_in[o->index]) { a->param_in[o->index] = true; a->weights += c->param_bytes[o->index]; }
+		if (o->kind == SK_STEP_PARAM && !a->param_in[o->index]) { a->param_in[o->index] = true; if (c->res_now && c->res_now[o->index]) a->reused += c->param_bytes[o->index]; else a->weights += c->param_bytes[o->index]; }
 		else if (o->kind == SK_STEP_INPUT && !a->input_in[o->index]) {
 			a->input_in[o->index] = true;
 			a->state += step_bytes(c, o, true) * (c->host_stage && c->in->input_away && c->in->input_away[o->index] ? 2 : 1);
@@ -752,6 +754,7 @@ typedef struct {
 	const bool *ip_dev;
 	uint64_t *mem_host;                /* (widen round 10) M x M: mem on a host target (in->host_dev) */
 	const bool *host_dev;
+	uint64_t *mem_dev[32];             /* (archs round 9) per device with weights held already (in->resident): mem on it, those weights free; NULL: mem as above */
 	uint32_t *bad;                     /* (nd+1) x (n+1): positions before q that do not allow the device */
 	double *tp;                        /* (nd+1) x (n+1): prefix sums of the time of the operations on the device */
 	const pl_prof *pr;                 /* nd profiles */
@@ -786,6 +789,7 @@ static bool block_allowed(const dpc *x, int d, uint32_t i, uint32_t j)
 /* the memory of the block between candidates i and j on device d (d = nd: the host's gathers in place) */
 static uint64_t blk_mem(const dpc *x, int d, size_t i, size_t j)
 {
+	if (d >= 0 && d < (int)x->nd && x->mem_dev[d]) return x->mem_dev[d][i * x->M + j];   /* (archs round 9) a device with weights held already */
 	if (x->mem_ip && d < (int)x->nd && x->ip_dev[d]) return x->mem_ip[i * x->M + j];
 	if (x->mem_host && d < (int)x->nd && x->host_dev[d]) return x->mem_host[i * x->M + j];
 	return x->mem[i * x->M + j];
@@ -1143,7 +1147,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 	const skj *profdoc = NULL;
 	bool ok = false;
 	uint32_t *allow = NULL, *cand = NULL;
-	uint64_t *mem = NULL, *mem_ip = NULL, *mem_host = NULL;
+	uint64_t *mem = NULL, *mem_ip = NULL, *mem_host = NULL, *mem_dev[32] = { NULL };
 	uint32_t *bad = NULL;
 	double *tp = NULL;
 	blk blks[256], blks_m[256], blks_f[256];
@@ -1181,6 +1185,12 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 		pl_profile_for(in->devs[i], profdoc, &pr[nd], in->probe, in->ctx);
 		{ uint64_t ws = (pr[nd].workspace > 0 ? (uint64_t)pr[nd].workspace : 0) + in->devs[i]->plan_extra;   /* the profile's or the default, and what the compiled stages needed beyond the estimate */
 		devs[nd].usable = device_usable_ws(in->devs[i], in->caps ? in->caps[i] : 0, ws);
+		if (in->resident && devs[nd].usable != UINT64_MAX) {   /* (archs round 9) weights held there for another graph of the project: they cost this plan
+			                                                     * nothing, and they take their part of the device's memory (or of its cap) whether this plan reads them or not */
+			uint64_t held = 0;
+			for (uint32_t k = 0; k < in->p->nparams; k++) if (in->resident[(size_t)i * in->p->nparams + k]) held += c.param_bytes[k];
+			devs[nd].usable = devs[nd].usable > held ? devs[nd].usable - held : 0;
+		}
 		devs[nd].workspace = ws;
 		for (int q = 0; q < ngroups; q++) if (!strcmp(phys_seen[q], in->devs[i]->phys)) g = q;
 		if (g < 0) { g = ngroups; phys_seen[ngroups] = in->devs[i]->phys; group_cap[ngroups] = UINT64_MAX; group_ws[ngroups] = 0; ngroups++; }
@@ -1439,6 +1449,27 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 				}
 			}
 		}
+		for (uint32_t d = 0; in->resident && d < nd && d < 32; d++) {   /* (archs round 9) a device with weights held already: its own table, those weights free there */
+			const bool *row = in->resident + (size_t)d * p->nparams;
+			bool any = false;
+			for (uint32_t k = 0; k < p->nparams && !any; k++) any = row[k];
+			if (!any) continue;
+			mem_dev[d] = emalloc((size_t)M * M * sizeof(uint64_t));
+			c.in_place_on = in->in_place && in->in_place_dev && in->in_place_dev[d];
+			c.host_stage = !c.in_place_on && in->host_dev && in->host_dev[d] && (in->input_away || in->out_away);
+			c.res_now = row;
+			for (uint32_t i = 0; i < M; i++) {
+				uint32_t j = i + 1;
+				sacc_reset(&a, p);
+				for (uint32_t k = 0; k < M; k++) mem_dev[d][(size_t)i * M + k] = UINT64_MAX;
+				for (uint32_t q = cand[i]; q < c.n && j < M; q++) {
+					sacc_add(&a, &c, q, is_output, host_take);
+					while (j < M && cand[j] == q + 1) { mem_dev[d][(size_t)i * M + j] = sacc_total(&a, &c, q + 1); j++; }
+					if (a.weights + a.state + a.maxstep > (maxcap ? maxcap : UINT64_MAX) && !host_take[c.op_step[q]]) break;
+				}
+			}
+			c.res_now = NULL;
+		}
 		c.in_place_on = c.host_stage = false;
 		sacc_free(&a);
 		{
@@ -1451,6 +1482,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 			uint64_t *u1 = emalloc((nd + 1) * sizeof(uint64_t));
 
 			memset(&x, 0, sizeof x);
+			memcpy(x.mem_dev, mem_dev, sizeof x.mem_dev);
 			x.c = &c; x.is_output = is_output; x.host_take = host_take; x.nd = nd; x.M = M; x.cand = cand; x.mem = mem; x.mem_ip = mem_ip; x.ip_dev = in->in_place_dev; x.mem_host = mem_host; x.host_dev = in->host_dev; x.bad = bad; x.tp = tp; x.pr = pr;
 			for (uint32_t d = 0; d < nd; d++) x.maxops[d] = in->devs[d]->max_stage_ops;
 			x.xmem = NULL;
@@ -1520,12 +1552,13 @@ done_dp:
 			sacc_reset(&a, p);
 			c.in_place_on = !host && in->in_place && in->in_place_dev && in->in_place_dev[blks[s].dev];
 			c.host_stage = !host && in->host_dev && !c.in_place_on && in->host_dev[blks[s].dev];
+			c.res_now = !host && in->resident ? in->resident + (size_t)blks[s].dev * p->nparams : NULL;
 			for (uint32_t k = first; k < last; k++) { sacc_add(&a, &c, k, is_output, host_take); stage_of_pos[k] = (int32_t)s; }
 			st[s].dev = host ? in->host : devs[blks[s].dev].dev;
 			st[s].first = first; st[s].last = last; st[s].host_take = host;
 			st[s].usable = host ? 0 : usable[blks[s].dev];
 			st[s].workspace = host ? 0 : devs[blks[s].dev].workspace;
-			st[s].weights = a.weights; st[s].state = a.state; st[s].acts = sacc_acts(&a, &c, last);
+			st[s].weights = a.weights + a.reused; st[s].reused = a.reused; st[s].state = a.state; st[s].acts = sacc_acts(&a, &c, last);
 			st[s].live = a.peak > c.cross_max[last] + a.outs ? a.peak : c.cross_max[last] + a.outs; st[s].largest = a.maxstep; st[s].nops = a.nops; st[s].decomp = 0; st[s].exec = a.exec; st[s].named = a.named;
 			if (!host && in->decomp_peak) {   /* what its decompositions need while they run (the largest: one runs at a time) */
 				uint64_t xm = 0;
@@ -1550,6 +1583,7 @@ done_dp:
 		}
 		sacc_free(&a);
 		c.in_place_on = c.host_stage = false;
+		c.res_now = NULL;
 		out->time_s = total;
 		out->measured = profdoc != NULL;
 	}
@@ -1573,6 +1607,7 @@ done:
 	if (cand) efree(cand);
 	if (mem) efree(mem);
 	if (mem_ip) efree(mem_ip);
+	for (uint32_t d = 0; d < 32; d++) if (mem_dev[d]) efree(mem_dev[d]);
 	if (mem_host) efree(mem_host);
 	if (bad) efree(bad);
 	if (tp) efree(tp);

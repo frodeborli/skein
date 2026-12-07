@@ -2113,9 +2113,12 @@ static sk_status default_fall_back(sk_graph *g, Bound *b, const sk_binding *inpu
 	return prepare_bound(g, b, inputs, ninputs, rp);
 }
 
+thread_local const sk_graph *tl_run_graph = nullptr;
+
 sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, RunPrep &rp)
 {
 	std::lock_guard<std::recursive_mutex> lock(g->mu);
+	rp.g = g;
 	std::unique_ptr<Bound> &slot = g->cache[req];
 	g->last_req = req;
 
@@ -2214,6 +2217,7 @@ sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorV
 		}
 	if (!moved.empty()) rp.defer = false;
 	auto tr = std::chrono::steady_clock::now();
+	RunGraph rg(rp.g);
 	if (c->front) {   /* round 67: the rows the run looks up, from the tables in host memory */
 		if ((st = lookup_front_prepare(c->front, rp.params.data(), rp.ins.data(), rp.b->scalars.data(), rp.fr)) != SK_OK) return failed(st);
 		st = c->be->b.run(c->be->b.state, c->plan, rp.fr->params.data(), rp.fr->ins.data(), rp.fr->scalars.data(), outs);
@@ -2534,6 +2538,7 @@ sk_graph *graph_with_outputs(const sk_graph *g, std::vector<std::string> names, 
  * no pipeline (pl.why), the placement runs as it did, its stages one after another. */
 bool pipeline_split(sk_graph *g, const sk_binding *inputs, size_t n, Pipeline &pl)
 {
+	RunGraph rg(g);
 	const BatchInfo &bi = batch_info(g);
 	std::vector<uint32_t> req;
 	for (uint32_t i = 0; i < g->outs.size(); i++) req.push_back(i);
@@ -3135,6 +3140,7 @@ SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_
 {
 	if (!g || !json_out || (n && !inputs)) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_placement(): NULL argument");
 	*json_out = nullptr;
+	RunGraph rg(g);   /* (archs round 9) the plan it shows is the one the graph runs: placed with what its project holds */
 	/* a graph on one device (a backend and its option device): the plan of the one-device placement (what the device holds, by kind) */
 	std::string one = placement_requested(g->options) ? std::string() : option_of(g->options, "device");
 	if (one.empty() && !placement_requested(g->options)) {

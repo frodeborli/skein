@@ -135,6 +135,9 @@ typedef struct {
 	 * target (its stage takes such an input through a host copy that its backend copies again, and makes such a result in its own memory
 	 * before it goes through the host: each held twice there). NULL: none */
 	const bool *input_away, *out_away, *host_dev;
+	/* optional (archs round 9), ndev x nparams: captured tensors held on target d for another graph of the project now (a graph of the same weights
+	 * placed before): they take no new memory there, and that target's usable memory is less all of them (read by this plan or not). NULL: none */
+	const bool *resident;
 	const bool *off;                   /* internal (pl_place): nsteps, steps that another stage of the plan computes (the planner leaves them out) */
 	void (*probe)(void *ctx, pl_target *t);
 	void *ctx;
@@ -144,6 +147,7 @@ typedef struct {
 	pl_target *dev;
 	uint32_t first, last, nsteps;
 	uint64_t weights, state, acts, cross_out;
+	uint64_t reused;                   /* (archs round 9) of weights: those held on the device already (pl_place_in.resident), no new memory */
 	uint64_t usable, workspace;
 	double time;
 	bool host_take;

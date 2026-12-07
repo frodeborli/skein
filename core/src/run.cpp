@@ -1784,6 +1784,7 @@ static sk_status run_start(sk_job *j)
 			clear_error();
 			for (size_t k = 0; k < j->outs.size(); k++) j->outs[k] = j->dst[k];   /* the slots the backend fills (or the destinations it writes) */
 			if (hold && !j->owes) { std::lock_guard<std::recursive_mutex> bl(hold->mu); hold->busy = true; hold->busy_since = j->t_start; j->bat = hold; j->owes = true; hold->owe(j, j->t_start + (int64_t)(hold->est(j->pass_tokens) + hold->turn_ns), j->pass_rows, j->pass_tokens); if (j->call) hold->owe_at[j].onward = true; }
+			RunGraph rg(j->rp.g);
 			if (j->rp.c->front) {   /* round 67: the rows looked up now; held by the job until the run completes */
 				if ((st = lookup_front_prepare(j->rp.c->front, j->rp.params.data(), j->rp.ins.data(), j->rp.b->scalars.data(), j->rp.fr)) == SK_OK)
 					st = b.run_async(b.state, j->rp.c->plan, j->rp.fr->params.data(), j->rp.fr->ins.data(), j->rp.fr->scalars.data(), j->outs.data(), &j->done_c);

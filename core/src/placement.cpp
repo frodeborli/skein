@@ -119,6 +119,7 @@ std::string opt_val_of(const std::string &o) { size_t e = o.find('='); return e 
  * (a directory of a cgroup's files, the only level): test hooks */
 struct PPlan;
 static bool gpu_memory(const PPlan *pl, const DLDevice &d);
+uint64_t dl_bytes(const DLManagedTensorVersioned *t);
 /* (archs round 8) a target whose memory is this process's host memory: a CPU target here, not another machine's CPU (a skein-node's ggml-cpu, an
  * rpc server's), whose memory the node's budget bounds there */
 static bool local_host(const pl_target *t) { return t->kind == PL_CPU && strncmp(t->phys, "node:", 5) && strncmp(t->phys, "rpc://", 6); }
@@ -412,6 +413,7 @@ struct PPlan {
 	bool lookups_on_device = false;            /* option lookup_tables: "device" (round 67; default "host": tables only looked up in stay in host memory) */
 	std::vector<uint32_t> dc_ops;              /* the planner's costs of decompositions (decomp_costs) */
 	std::vector<uint64_t> dc_bytes, dc_peak;
+	std::vector<uint8_t> resident;            /* (archs round 9) targets x params: held on the target for another graph of the project (project_resident()) */
 	/* replicas */
 	std::vector<std::unique_ptr<PPlan>> reps;
 	std::unique_ptr<std::atomic<int>[]> busy;
@@ -1086,6 +1088,24 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 			pl->in_place_dev[d] = pl->in_place_on.count(ac.devs[d]->device) || (ac.devs[d]->kind == PL_CPU && pl->in_place_on.count("cpu"));
 		in.in_place = pl->in_place.get(); in.in_place_dev = pl->in_place_dev.get();
 	}
+	if (tl_run_graph && !pl->params.empty()) {   /* (archs round 9) the weights the project's other graphs hold on a target now, as its accounting has
+		 * them (a graph of the same weights placed before): they cost this plan nothing there, and they take their part of the target's memory
+		 * whether this plan reads them or not. gpt-oss-120b's decode and prefill graphs were cut at different layers, and the second's 2.17 GB of
+		 * weights not held by the first did not fit the full 3090 ("no memory on ggml-cuda:0 for the weights"). Host targets: unchanged */
+		const uint32_t np = pl->prog->nparams;
+		std::map<std::string, std::set<const void *>> held = project_resident(tl_run_graph);
+		pl->resident.assign((size_t)ac.devs.size() * np, 0);
+		bool any = false;
+		for (size_t d = 0; d < ac.devs.size(); d++) {
+			auto h = held.find(ac.devs[d]->name);
+			if (h == held.end() || ac.devs[d]->kind == PL_CPU) continue;
+			uint64_t b = 0;
+			for (uint32_t k = 0; k < np && k < pl->params.size(); k++)
+				if (pl->params[k] && h->second.count((const uint8_t *)pl->params[k]->dl_tensor.data + pl->params[k]->dl_tensor.byte_offset)) { pl->resident[d * np + k] = 1; any = true; b += dl_bytes(pl->params[k]); }
+			if (b && getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: %s holds %.2f GB of these weights for the project's other graphs\n", ac.devs[d]->name, b / 1e9);
+		}
+		if (any) in.resident = (const bool *)pl->resident.data();
+	}
 	decomp_costs(pl, ac, dmax, dtyp, pl->dc_ops, pl->dc_bytes, pl->dc_peak);
 	in.decomp_ops = pl->dc_ops.data(); in.decomp_bytes = pl->dc_bytes.data(); in.decomp_peak = pl->dc_peak.data();
 	char err[1500];
@@ -1626,7 +1646,7 @@ sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		if (st == SK_OK && grew) {   /* planned again only when a device now holds more than it may */
 			bool over = false;
 			std::map<pl_target *, uint64_t> used;
-			for (uint32_t i = 0; i < pl->out.n; i++) if (!pl->out.st[i].host_take) used[pl->out.st[i].dev] += pl->out.st[i].weights + pl->out.st[i].state + pl->out.st[i].acts;
+			for (uint32_t i = 0; i < pl->out.n; i++) if (!pl->out.st[i].host_take) used[pl->out.st[i].dev] += pl->out.st[i].weights - pl->out.st[i].reused + pl->out.st[i].state + pl->out.st[i].acts;   /* (the weights held already: out of its usable memory) */
 			for (uint32_t i = 0; i < pl->out.n; i++) {
 				const pl_stage &ps = pl->out.st[i];
 				if (!ps.host_take && ps.usable != UINT64_MAX && more.count(ps.dev) && used[ps.dev] + more[ps.dev] > ps.usable) over = true;
@@ -2260,6 +2280,7 @@ sk_status p_run_async(void *, void *plan, const DLManagedTensorVersioned *const 
 sk_status placement_estimate(const Prog &prog, const std::vector<sk_scalar> &scalars, const std::vector<std::string> &opts, const std::string &caps, double *seconds,
 	std::map<std::string, double> *links, std::map<std::string, uint64_t> *bytes, std::map<std::string, uint64_t> *workspace, std::map<std::string, uint64_t> *working)
 {
+	RunGraph rg(nullptr);   /* (archs round 9) an estimate of the program as such, not of what the project holds now (and project_caps() asks for it under the project's lock) */
 	std::vector<std::string> o;
 	for (const std::string &x : opts) if (x.compare(0, 13, "project_caps=") != 0) o.push_back(x);
 	if (!caps.empty()) o.push_back("project_caps=" + caps);
@@ -2307,12 +2328,13 @@ sk_status placement_estimate(const Prog &prog, const std::vector<sk_scalar> &sca
 	return SK_OK;
 }
 
-void placed_stages(void *plan, std::vector<PlacedStage> &out)
+bool placed_stages(void *plan, std::vector<PlacedStage> &out, bool try_only)
 {
 	PPlan *pl = (PPlan *)plan;
-	std::lock_guard<std::recursive_mutex> g(pl->mu);
 	out.clear();
-	if (!pl->placed) return;
+	std::unique_lock<std::recursive_mutex> g(pl->mu, std::defer_lock);
+	if (try_only) { if (!g.try_lock()) return false; } else g.lock();
+	if (!pl->placed) return true;
 	for (uint32_t i = 0; i < pl->out.n; i++) {
 		const pl_stage &ps = pl->out.st[i];
 		if (ps.host_take || !ps.dev) continue;
@@ -2322,9 +2344,14 @@ void placed_stages(void *plan, std::vector<PlacedStage> &out)
 		x.phys = ps.dev->phys;
 		x.total = ps.dev->mem_total;
 		x.w = ps.weights; x.s = ps.state; x.a = ps.acts; x.ws = ps.workspace;
-		if (i < pl->stages.size() && pl->stages.size() == pl->out.n) { x.be = pl->stages[i]->be; x.plan = pl->stages[i]->plan; }
+		if (i < pl->stages.size() && pl->stages.size() == pl->out.n) {
+			x.be = pl->stages[i]->be; x.plan = pl->stages[i]->plan;
+			if (x.plan) for (int32_t k : pl->stages[i]->sub.param_src)
+				if (k >= 0 && (size_t)k < pl->params.size() && pl->params[k]) x.params.push_back((const uint8_t *)pl->params[k]->dl_tensor.data + pl->params[k]->dl_tensor.byte_offset);
+		}
 		out.push_back(x);
 	}
+	return true;
 }
 
 BackendRec placer_rec = [] {
@@ -2417,6 +2444,7 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 		smart_str_append_printf(&s, "%s{\"backend\":\"%s\",\"device\":\"%s\",\"target\":\"%s\",\"first_step\":%u,\"operations\":%u,\"weights\":%" PRIu64 ",\"state\":%" PRIu64 ",\"activations\":%" PRIu64 ",\"passed_on\":%" PRIu64 ",\"workspace\":%" PRIu64 ",\"available\":%" PRIu64 ",\"seconds\":%.17g,\"host_in_place\":%s,\"acts_live\":%" PRIu64 ",\"acts_exec\":%" PRIu64 ",\"acts_largest\":%" PRIu64 ",\"acts_largest_param_sized\":%" PRIu64 ",\"acts_decomp\":%" PRIu64 ",\"operations_counted\":%u",
 			i ? "," : "", t->backend, t->simulated ? t->name : t->device, t->name, out.st[i].first, out.st[i].nsteps, out.st[i].weights, out.st[i].state, out.st[i].acts, out.st[i].cross_out, out.st[i].workspace,
 			out.st[i].usable == UINT64_MAX ? (uint64_t)0 : out.st[i].usable, out.st[i].time, out.st[i].host_take ? "true" : "false", out.st[i].live, out.st[i].exec, out.st[i].largest, out.st[i].named, out.st[i].decomp, out.st[i].nops);
+		if (out.st[i].reused) smart_str_append_printf(&s, ",\"weights_held\":%" PRIu64, out.st[i].reused);   /* (archs round 9) of its weights: held there for the project's other graphs already */
 		/* (the compile time of the stage as the graph runs it: when the plan it runs is this one, after its first run) */
 		if (i < pl->stages.size() && pl->stages.size() == out.n && pl->stages[i]->compile_ms >= 0) smart_str_append_printf(&s, ",\"compile_ms\":%.17g", pl->stages[i]->compile_ms);
 		smart_str_appends(&s, ",\"op_counts\":{");

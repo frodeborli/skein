@@ -34,6 +34,7 @@ struct Row {
 	std::map<uint64_t, uint64_t> ids;          /* weight buffers (sk_plan_memory.weight_ids): shared buffers are counted once */
 	std::map<uint64_t, uint64_t> drop, host;   /* per buffer: bytes read again from a file when dropped; bytes kept in host memory while away */
 	std::map<const void *, uint64_t> st;       /* state tensors (one KV cache bound to two graphs is counted once) */
+	std::set<const void *> params;             /* (archs round 9) the captured tensors its compiled plans read there (data pointers) */
 	bool from_plan = true, resident = true, placed = false;
 	uint64_t ew = 0, es = 0, ea = 0;           /* a placed graph: the placement's own estimate (weights, state, activations and workspace) */
 	uint64_t wbytes() const { if (ids.empty()) return weights; uint64_t s = 0; for (auto &e : ids) s += e.second; return s; }
@@ -182,16 +183,17 @@ bool is_on(const Row &r, const DLDevice &d)
 
 /* the memory of a graph's plan per target: its weights and working memory from the backend, its state from the tensors bound to its run (a
  * placed graph: its stages; those not compiled yet by the placement's estimate) */
-Rows rows_of(const std::shared_ptr<Compiled> &c, const std::vector<StateRef> &st)
+Rows rows_of(const std::shared_ptr<Compiled> &c, const std::vector<StateRef> &st, bool try_only = false)
 {
 	Rows rows;
 	if (!c || !c->plan) return rows;
 	if (c->be == &placer_rec) {
 		std::vector<PlacedStage> ps;
-		placed_stages(c->plan, ps);
+		if (!placed_stages(c->plan, ps, try_only)) return rows;
 		for (const PlacedStage &s : ps) {
 			if (s.plan && s.be) plan_rows(s.be, s.plan, &s, rows);
 			Row &r = rows[s.target];
+			r.params.insert(s.params.begin(), s.params.end());
 			r.device = s.device; r.phys = s.phys; r.total = s.total;
 			r.placed = true;
 			r.ew += s.w; r.es += s.s; r.ea += s.a + s.ws;
@@ -200,6 +202,8 @@ Rows rows_of(const std::shared_ptr<Compiled> &c, const std::vector<StateRef> &st
 		}
 	} else {
 		plan_rows(c->be, c->plan, nullptr, rows);
+		if (c->prog && rows.size() == 1)
+			for (const DLManagedTensorVersioned *t : c->prog->params) if (t) rows.begin()->second.params.insert((const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset);
 		for (auto &e : rows)
 			for (const StateRef &x : st)
 				if (is_on(e.second, x.device) && !e.second.st.count(x.data)) { e.second.st[x.data] = x.bytes; e.second.state += x.bytes; }
@@ -1473,6 +1477,23 @@ static void arrange(sk_project *p)
 		p->arr[m->k].why = why;
 	}
 	for (auto &e : p->arr) { auto o = old.find(e.first); if (o == old.end() || o->second.caps != e.second.caps) p->run_s.erase(e.first); }   /* (a new arrangement: measured again) */
+}
+
+std::map<std::string, std::set<const void *>> project_resident(const sk_graph *g)
+{
+	std::map<std::string, std::set<const void *>> out;
+	if (!g) return out;
+	sk_project *p = project_of(g);
+	std::vector<std::pair<std::shared_ptr<Compiled>, std::vector<StateRef>>> todo;
+	{
+		std::lock_guard<std::mutex> l(p->mu);
+		for (auto &h : p->holders) if (h.first != g) if (auto c = h.second.c.lock()) todo.push_back({ c, h.second.st });
+	}
+	/* (the rows as refresh() makes them, without the project's lock; a placed plan another thread is placing now is left out: try_only) */
+	for (auto &t : todo)
+		for (auto &e : rows_of(t.first, t.second, true))
+			if (e.second.resident) out[e.first].insert(e.second.params.begin(), e.second.params.end());
+	return out;
 }
 
 std::string project_cache(const sk_graph *g)

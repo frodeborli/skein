@@ -246,6 +246,7 @@ namespace sk {
 
 /* sk_run's preparation: everything a run needs, resolved on the calling thread */
 struct RunPrep {
+	const sk_graph *g = nullptr;               /* the graph (archs round 9: its project's accounting, for a placement made at the run) */
 	Bound *b = nullptr;                        /* the bound that runs (possibly an expansion) */
 	sk_context *ctx = nullptr;
 	std::shared_ptr<Compiled> c;
@@ -292,8 +293,16 @@ extern std::atomic<uint64_t> settings_gen;
 void devices_rpc_env();                   /* SKEIN_DEVICES' rpc:// servers into SKEIN_GGML_RPC, before the plugins load */   /* the policy settings of the project g runs in, "key=value" (round 60) */
 
 /* placement (placement.cpp) */
-struct PlacedStage { std::string target, device, phys; uint64_t total = 0; BackendRec *be = nullptr; void *plan = nullptr; uint64_t w = 0, s = 0, a = 0, ws = 0; };
-void placed_stages(void *plan, std::vector<PlacedStage> &out);
+struct PlacedStage { std::string target, device, phys; uint64_t total = 0; BackendRec *be = nullptr; void *plan = nullptr; uint64_t w = 0, s = 0, a = 0, ws = 0;
+	std::vector<const void *> params; };   /* (archs round 9) params: the captured tensors a compiled stage reads (their data pointers) */
+/* try_only: false (nothing given) when another thread holds the plan (a placement asking about the other plans of its project) */
+bool placed_stages(void *plan, std::vector<PlacedStage> &out, bool try_only = false);
+/* (archs round 9) per target ("backend:device"), the captured tensors (data pointers) that graphs of g's project other than g hold there now, as
+ * the project's accounting has them (their compiled plans, the weights on the device); a placement of g's program counts them as held already */
+std::map<std::string, std::set<const void *>> project_resident(const sk_graph *g);
+/* (archs round 9) the graph whose run is placing its program on this thread (set around a run: the placement is made at its first run) */
+extern thread_local const sk_graph *tl_run_graph;
+struct RunGraph { const sk_graph *was; explicit RunGraph(const sk_graph *g) : was(tl_run_graph) { tl_run_graph = g; } ~RunGraph() { tl_run_graph = was; } };
 /* the policy the options resolve to (prefer, matmul_precision, deterministic, fused_kernels, numerics: what plan_for() gives a program it compiles)
  * written into p; false when an option's value is not valid */
 bool apply_policy_of(std::vector<std::string> opts, sk_program &p);
