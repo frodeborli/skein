@@ -1544,14 +1544,15 @@ std::string project_caps(const sk_graph *g)
 			std::lock_guard<std::recursive_mutex> gl(gg->mu);
 			for (auto &e : gg->cache) {
 				if (!e.second || !e.second->prog) continue;
+				Bound *fb = folded_of(e.second.get());   /* (ternary round 5: as it runs, with the weights folded from others) */
 				uint64_t m = 0;
-				for (const DLManagedTensorVersioned *t : e.second->prog->params) {
+				for (const DLManagedTensorVersioned *t : fb->prog->params) {
 					if (!t) continue;
 					uint64_t k = 1;
 					for (int i = 0; i < t->dl_tensor.ndim; i++) k *= (uint64_t)t->dl_tensor.shape[i];
 					m += (k * t->dl_tensor.dtype.bits * std::max<uint16_t>(t->dl_tensor.dtype.lanes, 1) + 7) / 8;
 				}
-				if (!prog || m > est) { est = m; prog = e.second->prog; scalars = e.second->scalars; }
+				if (!prog || m > est) { est = m; prog = fb->prog; scalars = fb->scalars; }
 			}
 		}
 		/* (widen round 7) its options with the policy its plans are made under (the project's settings, the graph's own, its config: as

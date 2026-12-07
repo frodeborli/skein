@@ -2002,6 +2002,8 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 			if (!eb) return last_status();
 			if (eb != b) return prepare_bound_full(g, eb, bindings, nb, rp);
 		}
+		/* (ternary round 5) the parts of only weights and constants computed once: the placement sees them as weights */
+		if (Bound *fb = bound_folded(ctx, b); fb != b) return prepare_bound_full(g, fb, bindings, nb, rp);
 	} else {
 		Bound *eb = b;
 		ShapeCtx sc;
@@ -2018,6 +2020,7 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 		}
 		if (!(be = select_backend(g, b, rp.params, rp.ins, &eb, sc.sig.empty() ? nullptr : &sc))) return last_status();
 		if (eb != b) return prepare_bound_full(g, eb, bindings, nb, rp);   /* the named operations it does not claim, decomposed: inputs and params as that bound has them */
+		if (Bound *fb = bound_folded(ctx, b); fb != b) return prepare_bound_full(g, fb, bindings, nb, rp);   /* (ternary round 5) folded */
 	}
 	std::string pkey;
 	bool det = false;
@@ -3085,6 +3088,7 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 		walk(e.second.get(), outs + "]");
 	}
 	std::string s = "{\"metadata\":" + metadata_json(g) + ",";
+	s += "\"fold_evaluations\":" + std::to_string(fold_evaluations()) + ",";   /* (ternary round 5: of the process) */
 	{
 		const BatchInfo &bi = batch_info(g);
 		uint64_t runs, calls, passes, rows;
@@ -3124,6 +3128,11 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 			c->prog ? c->prog->p.nsteps : 0u, c->compile_ms, (unsigned long long)c->hits.load(), (unsigned long long)runs,
 			runs ? (double)c->run_ns.load() / (double)runs / 1e6 : 0.0);
 		s += buf;
+		if (c->prog) {   /* (ternary round 5) its captured tensors that libskein folded */
+			uint32_t nf = 0;
+			for (const DLManagedTensorVersioned *t : c->prog->params) if (fold_recipe_of(t)) nf++;
+			s += ",\"folded\":" + std::to_string(nf);
+		}
 		if (!c->policy.empty()) { s += ",\"policy\":"; s += c->policy; }
 		if (c->front) { s += ",\"lookups\":"; s += lookup_front_json(c->front); }
 		if (c->be->b.struct_size >= offsetof(sk_backend, plan_info) + sizeof(c->be->b.plan_info) && c->be->b.plan_info) {
@@ -3162,7 +3171,7 @@ SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_
 		slot.reset(bound_build(g->outs, ranges));
 		if (!slot) { g->cache.erase(req); return last_status(); }
 	}
-	Bound *b = slot.get();
+	Bound *b = bound_folded(g->ctx, slot.get());   /* (ternary round 5: placed as it runs, its parts of only weights and constants folded into weights) */
 	if (!n && g->last_placed) {   /* (placed per shape: the last run's) */
 		std::string json;
 		sk_status st = placement_json(g->last_placed->plan, nullptr, g->last_placed_names, json);

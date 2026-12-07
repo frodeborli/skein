@@ -457,6 +457,14 @@ typedef sk_status (*sk_register_backend_fn)(const sk_backend *backend);
 typedef sk_status (*skein_plugin_init_fn)(const sk_host_api *host, sk_register_backend_fn register_backend);
 /* exported symbol name: "skein_plugin_init" */
 
+/* (ternary round 5) A captured tensor that libskein folded (computed once from read-only weights and constants: a derived weight) keeps the
+ * program it was computed from: sk_fold_recipe gives it (NULL for any other tensor), with one output, its params, param_paths and
+ * param_offsets set (the weights it reads and the files they are views of), and scalar_values (its constants). A backend that cannot read
+ * the tensor itself (a skein-node, another machine) sends the recipe instead, and sk_program_evaluate there computes the same value from its
+ * own copy of the files: on the host, by the reference backend, bit for bit what libskein computed. *out: a host tensor, handed over. */
+SK_API const sk_program *sk_fold_recipe(const DLManagedTensorVersioned *t);
+SK_API sk_status sk_program_evaluate(const sk_program *p, const DLManagedTensorVersioned *const *params, DLManagedTensorVersioned **out);
+
 #ifdef __cplusplus
 }
 #endif

@@ -109,6 +109,13 @@ void propagate(const sk_program *p, const DLManagedTensorVersioned *const *param
 	std::vector<std::vector<int64_t>> *out_vals = nullptr, const std::function<bool(const sk_step &, std::vector<int64_t> &)> *input_val = nullptr);
 /* (archs round 10) out_vals: per step its shape value when known (a 0-d or small 1-d integer); input_val: the values of inputs the caller knows */
 
+/* fold.cpp (ternary round 5): b with its parts that only read read-only weights and constants computed once, as captured tensors of their own
+ * (derived weights); b itself when it has none (or SKEIN_NO_FOLD=1). Owned by b. */
+Bound *bound_folded(sk_context *ctx, Bound *b);
+const sk_program *fold_recipe_of(const DLManagedTensorVersioned *t);   /* a folded tensor's recipe (sk_fold_recipe); NULL for any other */
+uint64_t fold_evaluations();   /* the parts computed so far in this process */
+Bound *folded_of(Bound *b);   /* b folded, when bound_folded() made it; else b */
+
 /* the program of these roots; NULL after fail() */
 Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges);
 Bound *bound_decomposed(sk_context *ctx, Bound *b);   /* every named operation (and decomposable external node) replaced by primitives (NULL after the error) */
