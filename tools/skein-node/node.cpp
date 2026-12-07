@@ -264,6 +264,7 @@ int option_dev(const std::vector<std::string> &opts)
 
 /* ---- a client ---- */
 struct Plan {
+	double parse_ms = 0;   /* (SKEIN_NODE_TRACE) the compile request's program and captured tensors read */
 	void *plan = nullptr; int dev = 0; uint64_t mem = 0;   /* mem: what the plan holds alone; wids: its weight buffers (id, bytes), held once for all plans */
 	std::vector<std::pair<uint64_t, uint64_t>> wids;
 	std::unique_ptr<Program> prog;
@@ -384,9 +385,11 @@ void compile_task(const std::shared_ptr<Client> &cp, uint64_t id, std::shared_pt
 	if (be->flags & SK_BACKEND_CONST_PARAMS) { p.params = P->param_ptrs.data(); p.param_paths = P->path_ptrs.data(); p.param_offsets = P->offsets.data(); }
 	std::vector<const char *> o;
 	for (const std::string &s : P->options) o.push_back(s.c_str());
-	if (trace_runs()) { std::string in; for (uint32_t k = 0; k < p.nsteps; k++) if (p.steps[k].kind == SK_STEP_INPUT && p.steps[k].ndim > 0 && in.size() < 120) { in += " ["; for (int d = 0; d < p.steps[k].ndim; d++) in += (d ? "," : "") + std::to_string(p.steps[k].dims[d]); in += "]"; } say("compile of plan %llu: %u steps, inputs%s", (unsigned long long)plan_id, p.nsteps, in.c_str()); }
 	void *plan = nullptr;
+	auto tc0 = std::chrono::steady_clock::now();
 	if (be->compile(be->state, &p, o.data(), o.size(), &plan) != SK_OK) { c.error_last(id, SK_E_BACKEND, "compile"); return; }
+	double compile_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+	if (trace_runs()) { std::string in; for (uint32_t k = 0; k < p.nsteps; k++) if (p.steps[k].kind == SK_STEP_INPUT && p.steps[k].ndim > 0 && in.size() < 120) { in += " ["; for (int d = 0; d < p.steps[k].ndim; d++) in += (d ? "," : "") + std::to_string(p.steps[k].dims[d]); in += "]"; } say("compile of plan %llu: %u steps, request read in %.0f ms, the backend compiled it in %.0f ms; inputs%s", (unsigned long long)plan_id, p.nsteps, P->parse_ms, compile_ms, in.c_str()); }
 	uint64_t mem = 0, shared = 0;
 	if (be->plan_memory) be->plan_memory(be->state, plan, &mem);
 	if (be->plan_memory_shared) be->plan_memory_shared(be->state, plan, &shared);
@@ -451,6 +454,7 @@ void handle(const std::shared_ptr<Client> &cp, Frame &f)
 			Out o; o.u32((uint32_t)u.size()); for (int32_t x : u) o.i32(x); c.send(M_OK, id, o.b); return;
 		}
 		case M_COMPILE: {
+			auto tp0 = std::chrono::steady_clock::now();
 			uint64_t plan_id = in.u64();
 			std::shared_ptr<Plan> P(new Plan);
 			P->prog.reset(new Program);
@@ -464,6 +468,7 @@ void handle(const std::shared_ptr<Client> &cp, Frame &f)
 			int d = option_dev(P->options);
 			if (d < 0) { c.error(id, SK_E_DEVICE, "skein-node " + cfg.name + ": a compile that names none of its devices"); return; }
 			P->dev = d;
+			P->parse_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
 			c.busy++;
 			workers[d]->push([cp, id, P, plan_id] { compile_task(cp, id, P, plan_id); cp->busy--; });
 			return;

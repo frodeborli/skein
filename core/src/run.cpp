@@ -147,6 +147,7 @@ struct Batcher {
 	std::string bix_buf;               /* (round 85, 88) the last queued call's binding names (bname_buf), and its bix */
 	std::vector<int> bix;
 	uint64_t runs = 0, calls = 0;      /* coalesced runs and the calls they ran (stats) */
+	uint64_t padded_rows = 0;           /* (archs round 6) the rows of padding a pass added (copies of its first call, outputs dropped) */
 	uint64_t passes = 0, rows_run = 0; /* every run of the graph's batched calls (coalesced or alone) and their rows (stats: a pipeline stage's passes) */
 	int64_t owed = 0;                  /* calls and rows on their way to this queue (Owe): the gather rule (gather()) may wait for them */
 	/* (round 103) what is on its way, by its key (a call, a piece): when it is expected (steady ns), its rows and tokens. Kinds: a call of a run
@@ -1064,6 +1065,18 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 	 * pipeline of 17-row groups never left rows in its queue, never grew, and ran a 1-row pass a step) */
 	b->beyond = full || (total >= b->max_rows && b->due_within(b->est(tokens)));
 	b->q.erase(b->q.begin(), b->q.begin() + (long)ms.size());
+	/* (archs round 6) rows padded up to the next power of two (at most the cap): a decode step's compositions of 1..8 calls compile (a node: 650 ms
+	 * each) one plan per power of two, not one per count. Calls of one row and one token each (a decode step); the padding is copies of the first
+	 * call, its outputs made and dropped, so that a pass of 3 calls and a padding row is the pass of 4 (a copy writes the slot the first writes, the same values: rows do not depend on each other). SKEIN_BATCH_BUCKET=0: none */
+	static const bool bucket_off = getenv("SKEIN_BATCH_BUCKET") && !strcmp(getenv("SKEIN_BATCH_BUCKET"), "0");
+	const size_t real = ms.size();
+	size_t padded = 0;
+	if (real > 1 && !bucket_off && total == (int64_t)real && tokens == total) {
+		int64_t bk = 1;
+		while (bk < total) bk *= 2;
+		if (bk <= b->max_rows) padded = (size_t)(bk - total);
+	}
+	if (padded) { rows.insert(rows.end(), padded, 1); b->padded_rows += padded; }
 	sk_graph *g2 = ms.size() == 1 ? g : composed(g, b, ms[0]->req, rows);   /* (one call: the graph itself) */
 	if (!g2) {
 		std::string msg = std::string("dynamic batching: ") + last_error()->message;
@@ -1082,9 +1095,9 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 		}
 		if (b->renamed.size() < g->ins.size()) b->renamed.resize(g->ins.size());
 		std::deque<std::string> &rn = b->renamed[i];
-		while (rn.size() < ms.size()) rn.push_back(g->in_names[i] + "#" + std::to_string(rn.size()));   /* (round 88: made once, not per launch) */
-		for (size_t m = 0; m < ms.size(); m++) {
-			const sk_binding *x = job_binding(ms[m], i);
+		while (rn.size() < ms.size() + padded) rn.push_back(g->in_names[i] + "#" + std::to_string(rn.size()));   /* (round 88: made once, not per launch) */
+		for (size_t m = 0; m < ms.size() + padded; m++) {
+			const sk_binding *x = job_binding(ms[m < ms.size() ? m : 0], i);
 			sk_binding bd = *x;
 			bd.name = rn[m].c_str();
 			binds.push_back(bd);
@@ -1094,6 +1107,9 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 	if (!ms[0]->into.empty())
 		for (size_t m = 0; m < ms.size(); m++)
 			for (size_t k = 0; k < ms[m]->req.size(); k++) if (m == 0 || bi.out_axis[ms[m]->req[k]] != BATCH_POOL) into.push_back(ms[m]->into[k]);
+	if (!into.empty())   /* (the padding's outputs: results, dropped) */
+		for (size_t m = 0; m < padded; m++)
+			for (size_t k = 0; k < ms[0]->req.size(); k++) if (bi.out_axis[ms[0]->req[k]] != BATCH_POOL) into.push_back(nullptr);
 	std::vector<const char *> onames;   /* (one call: its outputs of the graph itself) */
 	if (ms.size() == 1) for (uint32_t k : ms[0]->req) onames.push_back(g->out_names[k].c_str());
 	sk_run_options o{ sizeof(sk_run_options), onames.empty() ? nullptr : onames.data(), onames.size(), into.empty() ? nullptr : into.data(), into.size(), 0 };
@@ -1229,7 +1245,7 @@ std::string batch_detail(sk_graph *g, std::vector<sk_graph *> *composed)
 	uint64_t np = 0, nr = 0;
 	bool first = true;
 	for (auto &e : b->sizes) { s += (first ? "\"" : ",\"") + std::to_string(e.first) + "\":" + std::to_string(e.second); first = false; np += e.second; nr += e.second * (uint64_t)e.first; }
-	snprintf(buf, sizeof buf, "},\"mean_rows\":%.3f,\"pass_ms\":{", np ? (double)nr / (double)np : 0.0);
+	snprintf(buf, sizeof buf, "},\"mean_rows\":%.3f,\"compositions\":%zu,\"padded_rows\":%llu,\"pass_ms\":{", np ? (double)nr / (double)np : 0.0, b->graphs.size(), (unsigned long long)b->padded_rows);
 	s += buf;
 	first = true;
 	for (auto &e : b->pass_ns) { snprintf(buf, sizeof buf, "%s\"%lld\":%.4f", first ? "" : ",", (long long)e.first, e.second.ns / 1e6); s += buf; first = false; }
