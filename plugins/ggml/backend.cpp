@@ -4334,6 +4334,9 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		if (x.dims[3] % 2) NOC("rope: an odd feature dimension (ggml's kernels take pairs of features: ggml-cuda aborted, ggml-cpu differed, round 73)");
 		return true;
 	}
+	case SKOP_CLAMP:   /* ggml's CLAMP (fminf(fmaxf(x, min), max): a NaN gives min, where the operation says NaN stays: its numerics note) */
+		if (!is_floatish(s.dtype) || s.dtype == SK_FLOAT64) NOC("clamp of an integer or in Float64");
+		return true;
 	case SKOP_SILU: case SKOP_GELU: case SKOP_ROPE_TABLES:
 		if (!is_floatish(s.dtype)) NOC("%s of an integer", s.op_name);
 		if (s.op == SKOP_ROPE_TABLES && dim(s.operands[0], p->steps[s.operands[0]].ndim - 1) < 0) NOC("rope: unknown feature dimension");
@@ -4855,6 +4858,9 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		 * that the device does not take it with the product that reads it (ggml-cuda's UNARY + MUL kernel, and ggml-vulkan's since ggml 1.0,
 		 * keep the silu unrounded) */
 		if (p->fused_kernels <= 0 && (s.dtype == SK_FLOAT16 || s.dtype == SK_BFLOAT16) && v[i].t->op == GGML_OP_UNARY) ggml_set_output(v[i].t);
+		return true;
+	case SKOP_CLAMP:   /* (archs round 7, gpt-oss's SwiGLU limits) one kernel on a copy (ggml_clamp is in place) */
+		v[i] = { as_dt(ggml_clamp(g, ggml_scale(g, f32(cont(O(0).t)), 1.0f), (float)attr_f(s, "min", -INFINITY), (float)attr_f(s, "max", INFINITY)), s.dtype), s.dtype };
 		return true;
 	case SKOP_GELU: case SKOP_SOFTMAX: {
 		ggml_tensor *x = f32(cont(O(0).t)), *r;

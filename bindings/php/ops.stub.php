@@ -1175,7 +1175,7 @@ final class CustomVjp extends Operation
  *
  * One operation: $e->op is Op::Clamp; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
- * Numerics: exact
+ * Numerics: exact (every value but NaN: a kernel may turn a NaN into a limit, as ggml's CLAMP does, fminf(fmaxf(x, min), max))
  * Gradient: the gradient of its decomposition
  * @param int|float|null $min the lower limit (absent: none)
  * @param int|float|null $max the upper limit (absent: none)

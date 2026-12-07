@@ -188,7 +188,7 @@ std::vector<OpDef> &defs()
 			{ "custom_vjp", SK_OP_NAMED, "a function with a gradient of its own (JAX's custom_vjp), made by sk_custom_vjp(): its value is the function (its decomposition), grad() uses the gradient expressions given with it",
 				{ P("operands", "any", true, true) }, { A("nout", SK_ATTR_INT, "results") }, { "results" }, "as its function's operations", "(decomposition)", "(decomposition)" },
 			{ "clamp", SK_OP_NAMED, "x limited to [min, max]: min where x < min, max where x > max, else x (NaN stays NaN; an integer x: the limits rounded inwards); without a limit, no limit on that side",
-				{ P("x", "integer|float") }, { AF("min", "the lower limit (absent: none)", -INFINITY), AF("max", "the upper limit (absent: none)", INFINITY) }, { "y" }, exact, "Clip", "stablehlo.clamp" },
+				{ P("x", "integer|float") }, { AF("min", "the lower limit (absent: none)", -INFINITY), AF("max", "the upper limit (absent: none)", INFINITY) }, { "y" }, "exact (every value but NaN: a kernel may turn a NaN into a limit, as ggml's CLAMP does, fminf(fmaxf(x, min), max))", "Clip", "stablehlo.clamp" },
 			{ "callback", SK_OP_NAMED, "the binding's code run on the real numbers of its operands (sk_callback; a Skein\\Callback in PHP): no decomposition and no backend claims it, so libskein runs the graph in parts around it and calls it on the binding's thread between them; gradients stop at it",
 				{ P("operands", "any", true, true) }, { A("nout", SK_ATTR_INT, "results") }, { "results" }, "the binding's code", "", "" },
 			{ "topk", SK_OP_NAMED, "the k largest (or smallest) along an axis, best first, and their indices (Int64); ties by the lower index; NaN greater than every number. One node of two results, computed with one sort",
