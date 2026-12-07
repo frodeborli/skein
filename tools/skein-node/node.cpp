@@ -384,6 +384,7 @@ void compile_task(const std::shared_ptr<Client> &cp, uint64_t id, std::shared_pt
 	if (be->flags & SK_BACKEND_CONST_PARAMS) { p.params = P->param_ptrs.data(); p.param_paths = P->path_ptrs.data(); p.param_offsets = P->offsets.data(); }
 	std::vector<const char *> o;
 	for (const std::string &s : P->options) o.push_back(s.c_str());
+	if (trace_runs()) { std::string in; for (uint32_t k = 0; k < p.nsteps; k++) if (p.steps[k].kind == SK_STEP_INPUT && p.steps[k].ndim > 0 && in.size() < 120) { in += " ["; for (int d = 0; d < p.steps[k].ndim; d++) in += (d ? "," : "") + std::to_string(p.steps[k].dims[d]); in += "]"; } say("compile of plan %llu: %u steps, inputs%s", (unsigned long long)plan_id, p.nsteps, in.c_str()); }
 	void *plan = nullptr;
 	if (be->compile(be->state, &p, o.data(), o.size(), &plan) != SK_OK) { c.error_last(id, SK_E_BACKEND, "compile"); return; }
 	uint64_t mem = 0, shared = 0;
