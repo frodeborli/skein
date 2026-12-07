@@ -6186,20 +6186,24 @@ void group_own_ops(ggml_cgraph *gf)
  * compare): a replay is the same kernels on the same memory with the same sizes */
 [[maybe_unused]] uint64_t run_key(const ggml_cgraph *gf)
 {
-	uint64_t h = 1469598103934665603ull;
-	auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; h ^= h >> 29; };
+	/* (ternary round 3) four lanes, a node's values spread over them: the same values, but four chains of multiplies that run side by side
+	 * instead of one (0.4 ms a run of bonsai-2 27B's 6427 nodes, on the host's path between two decode steps; about a quarter of that now) */
+	uint64_t h[4] = { 1469598103934665603ull, 0x9e3779b97f4a7c15ull, 0xc2b2ae3d27d4eb4full, 0x165667b19e3779f9ull };
+	auto mix = [](uint64_t &x, uint64_t v) { x ^= v; x *= 1099511628211ull; x ^= x >> 29; };
 	const int n = ggml_graph_n_nodes(const_cast<ggml_cgraph *>(gf));
-	mix((uint64_t)n);
+	mix(h[0], (uint64_t)n);
 	for (int k = 0; k < n; k++) {
 		const ggml_tensor *t = ggml_graph_node(const_cast<ggml_cgraph *>(gf), k);
-		mix((uint64_t)t->op); mix((uint64_t)(uintptr_t)t->data); mix((uint64_t)t->type);
-		for (int a = 0; a < 4; a++) { mix((uint64_t)t->ne[a]); mix((uint64_t)t->nb[a]); }
+		mix(h[0], (uint64_t)t->op); mix(h[1], (uint64_t)(uintptr_t)t->data); mix(h[2], (uint64_t)t->type);
+		for (int a = 0; a < 4; a++) { mix(h[a], (uint64_t)t->ne[a]); mix(h[3 - a], (uint64_t)t->nb[a]); }
 		uint64_t op[GGML_MAX_OP_PARAMS / 8];   /* (copied: op_params is an int32_t array, a misaligned read as uint64_t; widen round 4, UBSan) */
 		memcpy(op, t->op_params, sizeof op);
-		for (size_t q = 0; q < GGML_MAX_OP_PARAMS / 8; q++) mix(op[q]);
-		for (int j = 0; j < GGML_MAX_SRC; j++) if (t->src[j]) { mix((uint64_t)(uintptr_t)t->src[j]->data); for (int a = 0; a < 4; a++) mix((uint64_t)t->src[j]->nb[a]); }
+		for (size_t q = 0; q < GGML_MAX_OP_PARAMS / 8; q++) mix(h[q & 3], op[q]);
+		for (int j = 0; j < GGML_MAX_SRC; j++) if (t->src[j]) { mix(h[j & 3], (uint64_t)(uintptr_t)t->src[j]->data); for (int a = 0; a < 4; a++) mix(h[a], (uint64_t)t->src[j]->nb[a]); }
 	}
-	return h ? h : 1;
+	uint64_t r = h[0];
+	for (int a = 1; a < 4; a++) mix(r, h[a]);
+	return r ? r : 1;
 }
 
 #ifdef SKEIN_GGML_CUDA_KERNELS
