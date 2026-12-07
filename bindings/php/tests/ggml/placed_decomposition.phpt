@@ -1,6 +1,7 @@
 --TEST--
 placement (archs round 8): a graph placed per shape whose stage needs a decomposition on its target (topk has no ggml kernel) runs it from the
-program's expressions; gpt-oss-120b over the 3090 and a skein-node failed with "stage 0 on ggml:ggml-cuda:0 needs decompositions, but its program
+program's expressions (reference:cpu capped at 1 KB in the first case: the ggml stage takes the products and the topk on any machine,
+whatever the measured speeds); gpt-oss-120b over the 3090 and a skein-node failed with "stage 0 on ggml:ggml-cuda:0 needs decompositions, but its program
 has no expressions" (the specialised program had no step expressions). A multi-device plan that does not fit throws Skein\DoesNotFitException
 from placement() and from a run
 --SKIPIF--
@@ -20,7 +21,7 @@ $x = Buffer::fromString(pack('g*', ...array_map(fn($i) => ($i % 7) * 0.25, range
 [$want] = array_values((new Project(backend: 'reference'))->compute($g, ['x' => $x]));
 $show = fn($y) => implode(' ', array_map(fn($r) => sprintf('%.2f', $r), [$y[0][0], $y[2][1]]));
 echo "reference: ", $show($want), "\n";
-foreach ([['ggml:ggml-cpu:0', 'reference:cpu'], ['ggml:ggml-cpu:0' => '3M', 'reference:cpu' => '3M'], ['ggml:ggml-cpu:0' => '1500K', 'reference:cpu' => '1500K']] as $devs) {
+foreach ([['ggml:ggml-cpu:0', 'reference:cpu' => '1K'], ['ggml:ggml-cpu:0' => '3M', 'reference:cpu' => '3M'], ['ggml:ggml-cpu:0' => '1500K', 'reference:cpu' => '1500K']] as $devs) {
     foreach (['placement', 'run'] as $how) {
         try {
             $p = new Project(backend: 'auto', options: ['devices' => $devs]);
