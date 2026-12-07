@@ -1463,7 +1463,25 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 		const sk_step *st = ok ? d->prog->steps.data() : nullptr;
 		std::vector<uint32_t> at(ns), pos(ns), last(ns, 0);   /* at: the steps in the order they were made (what a backend that schedules runs) */
 		for (uint32_t i = 0; i < ns; i++) at[i] = i;
-		std::stable_sort(at.begin(), at.end(), [&](uint32_t a, uint32_t b) { return st[a].made < st[b].made; });
+		auto claims_with = [&](uint32_t i) {   /* (the loop's program under the enclosing program's policy) */
+			if (policy) { d->prog->p.matmul_precision = policy->matmul_precision; d->prog->p.prefer = policy->prefer; d->prog->p.deterministic = policy->deterministic;
+				d->prog->p.fused_kernels = policy->fused_kernels; d->prog->p.numerics = policy->numerics; }
+			return backend_claims(be, &d->prog->p, i, nullptr, 0);
+		};
+		/* (widen round 10) the steps that read a named operation of the loop that runs as its decomposition, directly or not, come after every
+		 * step that does not: a decomposition replaces its operation by new steps, made after every step it leaves as it was, and the backend
+		 * computes in the order steps were made. In an unrolled checkpointed loop whose BFloat16 silu_grad, rms_norm_grad or rope_grad is
+		 * decomposed (prefer 'accuracy': no fused kernels) every layer's recomputation runs before the first gradient and is held until its
+		 * layer's gradient: SmolLM2-135M's step at 4096 tokens held 1.13 times its estimate on ggml-cuda (runs/widen/r9: 28 layers' gate and up
+		 * products alive at once). SKEIN_PLACE_NO_LATE_ORDER=1: the order they were made (as before) */
+		std::vector<char> late(ns, 0);
+		if (x->op == SKOP_SCAN && depth < 3 && !getenv("SKEIN_PLACE_NO_LATE_ORDER"))
+			for (uint32_t i = 0; i < ns; i++) {   /* (the steps are in an order their operands come first) */
+				bool l = st[i].kind == SK_STEP_OP && SKOP_IS_NAMED(st[i].op) && st[i].decomposable && i < d->prog->step_expr.size() && d->prog->step_expr[i] && (!be || !claims_with(i));
+				for (uint32_t j = 0; j < st[i].noperands && !l; j++) l = (uint32_t)st[i].operands[j] < i && late[st[i].operands[j]];
+				late[i] = l;
+			}
+		std::stable_sort(at.begin(), at.end(), [&](uint32_t a, uint32_t b) { return late[a] != late[b] ? late[a] < late[b] : st[a].made < st[b].made; });
 		for (uint32_t k = 0; k < ns; k++) pos[at[k]] = k;
 		for (uint32_t i = 0; i < ns; i++) for (uint32_t j = 0; j < st[i].noperands; j++) last[st[i].operands[j]] = std::max(last[st[i].operands[j]], pos[i]);
 		for (uint32_t k = 0; ok && k < d->prog->p.noutputs; k++) last[d->prog->p.outputs[k]] = ns - 1;   /* (its results too: a stacking copy makes them while its rows are alive) */
@@ -1471,11 +1489,22 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 		std::vector<bool> is_result(ns, false);
 		for (uint32_t k = 0; ok && k < d->prog->p.noutputs; k++) is_result[d->prog->p.outputs[k]] = true;
 		uint64_t live = 0, largest = 0;
-		auto claims_with = [&](uint32_t i) {   /* (the loop's program under the enclosing program's policy) */
-			if (policy) { d->prog->p.matmul_precision = policy->matmul_precision; d->prog->p.prefer = policy->prefer; d->prog->p.deterministic = policy->deterministic;
-				d->prog->p.fused_kernels = policy->fused_kernels; d->prog->p.numerics = policy->numerics; }
-			return backend_claims(be, &d->prog->p, i, nullptr, 0);
-		};
+		/* (widen round 10) per Float16 or BFloat16 value: read by a 16-bit element-wise step or kernel (ggml computes those in Float32 and keeps one
+		 * widened Float32 copy of the operand for all its readers, alive with it), or a permute read by a product (made contiguous: ggml's 16-bit
+		 * products read no transposed operand). Counted as a view and at its own size, the checkpointed BFloat16 loop of
+		 * estimate_checkpoint_recompute held 1.24 times its estimate under prefer 'accuracy' (its gradients decomposed: runs/widen/r10/ck3.out) */
+		std::vector<char> widened(ns, 0), made_cont(ns, 0);
+		for (uint32_t i = 0; ok && i < ns; i++) {
+			const sk_step &r = st[i];
+			if (r.kind != SK_STEP_OP) continue;
+			bool narrow_f32 = (r.dtype == SK_BFLOAT16 || r.dtype == SK_FLOAT16) && (elementwise_op(r.op) || SKOP_IS_NAMED(r.op));
+			for (uint32_t j = 0; j < r.noperands; j++) {
+				const sk_step &o = st[r.operands[j]];
+				if (o.dtype != SK_BFLOAT16 && o.dtype != SK_FLOAT16) continue;
+				if (narrow_f32) widened[r.operands[j]] = 1;
+				if (r.op == SKOP_MATMUL && o.kind == SK_STEP_OP && o.op == SKOP_PERMUTE_DIMS) made_cont[r.operands[j]] = 1;
+			}
+		}
 		for (uint32_t k = 0; k < ns; k++) {   /* the values alive at once in that order */
 			uint32_t i = at[k];
 			const sk_step &s = st[i];
@@ -1489,6 +1518,10 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 					*bytes += n;
 					largest = std::max(largest, n);
 					bool view = s.op == SKOP_RESHAPE || s.op == SKOP_PERMUTE_DIMS || s.op == SKOP_SLICE || s.op == SKOP_BROADCAST_TO;   /* (backends make these views, or read them as they are) */
+					if (!getenv("SKEIN_PLACE_NO_WIDENED")) {   /* (SKEIN_PLACE_NO_WIDENED=1: as before round 10) */
+						if (made_cont[i]) view = false;
+						if (widened[i] && !view && s.op != SKOP_MATMUL) n *= 3;   /* (its 16 bits and the 32 of its widened copy; a product's is held in Float32 already) */
+					}
 					/* inside a loop's named operation (depth > 0): an elementwise step writes over an operand of its size that it reads last, as
 					 * ggml's allocator does (in place), so it adds nothing; at depth 0 every value its own (the estimate as it was) */
 					int32_t over = -1;
