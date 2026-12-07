@@ -70,34 +70,53 @@ static inline void awq_repack(const awq_layout &l, const uint8_t *qb, const uint
 // ---- many rows (prefill): the weight as ggml's Q5_0 blocks, for ggml's MMQ -----------------------------------------------------------------------
 // The device copy's group b of row n as a Q5_0 block (22 bytes: d, qh, qs; ggml-common.h) in dst [N][K/32]: d = s, the 5-bit value q - z + 16 in
 // [1, 31], so d (value - 16) = (q - z) s exactly. Value j of the group: low nibble of qs[j] (j < 16; else the high nibble of qs[j - 16]), fifth
-// bit at bit j of qh. One thread a block; blocks are 2-byte aligned, written in 16-bit words.
-static __global__ void awq_to_q5_0(const uint8_t *__restrict__ w, uint8_t *__restrict__ dst, const int K, const int N, const int C, const int Np)
+// bit at bit j of qh. One thread a block; a thread block's 256 blocks (5632 bytes, a multiple of 16 from dst) written together as 16-byte words.
+static __global__ void __launch_bounds__(256) awq_to_q5_0(const uint8_t *__restrict__ w, uint8_t *__restrict__ dst, const int K, const int N, const int C, const int Np)
 {
+	/* (a thread a block of 32 values; the 256 blocks' 22 bytes each staged in shared memory and written as 16-byte words: written by the
+	 * threads directly, 11 two-byte stores 22 bytes apart, the copy ran at 270-310 GB/s on the 3090 against 790-950 so, bytes equal) */
+	__shared__ uint4 sh4[256 * 22 / 16];
+	uint16_t *sh = (uint16_t *)sh4;
 	const int nb = K / 32;
-	const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-	if (i >= (int64_t)N * nb) return;
-	const int n = (int)(i / nb), b = (int)(i % nb), c = b / 4, G = b % 4;
-	const uint8_t *qd = w + ((size_t)n * C + c) * 64;
-	const uint16_t s = ((const uint16_t *)(w + (size_t)Np * C * 64))[((size_t)n * C + c) * 4 + G];
-	const int z = (((const uint16_t *)(w + (size_t)Np * C * 72))[(size_t)n * C + c] >> (4 * G)) & 15;
-	uint8_t e[32];
+	const int64_t total = (int64_t)N * nb, base = (int64_t)blockIdx.x * 256, i = base + threadIdx.x;
+	if (i < total) {
+		const int n = (int)(i / nb), b = (int)(i % nb), c = b / 4, G = b % 4;
+		const uint8_t *qd = w + ((size_t)n * C + c) * 64;
+		const uint16_t s = ((const uint16_t *)(w + (size_t)Np * C * 64))[((size_t)n * C + c) * 4 + G];
+		const int z = (((const uint16_t *)(w + (size_t)Np * C * 72))[(size_t)n * C + c] >> (4 * G)) & 15;
+		uint32_t qh = 0, lo[4];
 #pragma unroll
-	for (int t = 0; t < 4; t++) {
-		const uint32_t wd = *(const uint32_t *)(qd + 16 * t + 4 * G);
+		for (int t = 0; t < 4; t++) {
+			const uint32_t wd = *(const uint32_t *)(qd + 16 * t + 4 * G);
+			uint32_t p = 0;
 #pragma unroll
-		for (int v = 0; v < 8; v++) e[8 * t + v] = (uint8_t)((int)((wd >> (4 * (v / 2) + 16 * (v % 2))) & 15) - z + 16);
+			for (int v = 0; v < 8; v++) {
+				const uint32_t e = (uint32_t)((int)((wd >> (4 * (v / 2) + 16 * (v % 2))) & 15) - z + 16);
+				qh |= (e >> 4) << (8 * t + v);
+				p |= (e & 15) << (4 * v);
+			}
+			lo[t] = p;   /* nibbles of values 8t .. 8t + 7, value 8t + v at bit 4v */
+		}
+		/* Q5_0: byte j (0..15) = low nibble of value j | low nibble of value j + 16 << 4 */
+		uint16_t *o = sh + threadIdx.x * 11;
+		o[0] = s; o[1] = (uint16_t)qh; o[2] = (uint16_t)(qh >> 16);
+#pragma unroll
+		for (int j = 0; j < 8; j++) {
+			const int a = 2 * j, bb = 2 * j + 1;   /* values a, a + 16, bb, bb + 16 */
+			const uint32_t va = (lo[a / 8] >> (4 * (a % 8))) & 15, va2 = (lo[2 + a / 8] >> (4 * (a % 8))) & 15;
+			const uint32_t vb = (lo[bb / 8] >> (4 * (bb % 8))) & 15, vb2 = (lo[2 + bb / 8] >> (4 * (bb % 8))) & 15;
+			o[3 + j] = (uint16_t)((va | va2 << 4) | (vb | vb2 << 4) << 8);
+		}
 	}
-	uint32_t qh = 0;
-	uint16_t out[11];
-	out[0] = s;
-#pragma unroll
-	for (int j = 0; j < 32; j++) qh |= (uint32_t)(e[j] >> 4) << j;
-	out[1] = (uint16_t)qh; out[2] = (uint16_t)(qh >> 16);
-#pragma unroll
-	for (int j = 0; j < 8; j++) out[3 + j] = (uint16_t)(((e[2 * j] & 15) | ((e[2 * j + 16] & 15) << 4)) | (((e[2 * j + 1] & 15) | ((e[2 * j + 17] & 15) << 4)) << 8));
-	uint16_t *o = (uint16_t *)(dst + (size_t)i * 22);
-#pragma unroll
-	for (int j = 0; j < 11; j++) o[j] = out[j];
+	__syncthreads();
+	const int64_t cnt = total - base < 256 ? total - base : 256;
+	uint8_t *d = dst + (size_t)base * 22;
+	if (cnt == 256) {
+		uint4 *d4 = (uint4 *)d;   /* (256 blocks of 22 bytes = 352 16-byte words; base * 22 is a multiple of 16) */
+		for (int k = threadIdx.x; k < 352; k += 256) d4[k] = sh4[k];
+	} else {
+		for (int k = threadIdx.x; k < cnt * 11; k += 256) ((uint16_t *)d)[k] = sh[k];
+	}
 }
 
 // ---- the mat-vec (CUDA cores), NB activation rows (1..4) -------------------------------------------------------------------------------------
