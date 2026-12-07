@@ -101,7 +101,6 @@ final class Trainer
             && !isset($this->project->settings()['matmul_precision'])) $this->settings['matmulPrecision'] = 'high';
         $this->lossScaler = $lossScaling instanceof LossScaler ? $lossScaling : ($lossScaling === false || ($lossScaling === null && $this->precision !== DType::Float16) ? null : new LossScaler());
         $this->optimizer->lossScaler = $this->lossScaler;
-        $this->model = $model instanceof CausalLM ? $model->trainable($this->precision) : $model;
         if ($model instanceof CausalLM) {
             $this->parameters = $this->buffers = [];
         } else {
@@ -113,14 +112,17 @@ final class Trainer
                 trigger_error('Trainer: the Parameters ' . implode(', ', $lost) . ' reach the model\'s output only through a callback: gradients stop there, so they would never learn (build that part as a stage of the chain, $this->f() instead of $this->f(...))', E_USER_WARNING);
         }
         /* (widen round 5) a step on one device keeps the Parameters there: in host memory they went to the device and back with every step
-         * (the optimizer's state follows its value: Optimizer::state()). A CausalLM's values are made on the default device: moved when the
-         * step runs on another backend's (pjrt). */
+         * (the optimizer's state follows its value: Optimizer::state()). (widen round 10) A CausalLM's values are made on that device, and a
+         * value on another device of the same backend is moved too: made by the default project they were on the first GPU, and only the
+         * class of the device was compared, so a step given ggml-cpu alone kept them and the optimizer's state on ggml-cuda:0 ("no memory on
+         * ggml-cuda:0") */
         $dev = match (true) {
             $this->backend === 'ggml' && isset($this->options['device']) => new \Skein\ggml\Device($this->options['device']),
             $this->backend === 'pjrt' && isset($this->options['device']) => new \Skein\pjrt\Device($this->options['device']),
             default => null,
         };
-        $away = fn(Tensor $v) => $v->buffer->device->hostAccessible || get_class($v->buffer->device) !== get_class($dev);   /* (in host memory, or another backend's) */
+        $this->model = $model instanceof CausalLM ? $model->trainable($this->precision, project: $dev ? new \Skein\Project(["{$this->backend}:{$this->options['device']}"]) : null) : $model;
+        $away = fn(Tensor $v) => $v->buffer->device->hostAccessible || get_class($v->buffer->device) !== get_class($dev) || ($v->buffer->device->name ?? null) !== ($dev->name ?? null);   /* (in host memory, or another device: by name, ggml-cpu:0 and ggml-cuda:0 are one class) */
         if ($dev && !$dev->hostAccessible) {
             foreach ($this->parameters + $this->buffers as $p) if ($away($p->value)) $p->value = $p->value->to($dev);
             if ($this->model instanceof CausalLM) foreach ($this->model->weights->values as $k => $v) if ($away($v)) $this->model->weights->values[$k] = $v->to($dev);

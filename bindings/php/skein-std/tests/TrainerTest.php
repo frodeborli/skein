@@ -235,6 +235,16 @@ t('Trainer on one device keeps its backend options (widen round 7: they were dro
     check(($o['attention_grad_kernel'] ?? null) === 'off' && ($o['device'] ?? null) === 'ggml-cpu:0', json_encode($o));
 });
 
+t('Trainer on ggml-cpu alone keeps a CausalLM\'s values and the optimizer\'s state there (widen round 10: they were made on the first GPU and stayed there, the devices compared by class; a step given ggml-cpu alone failed with "no memory on ggml-cuda:0")', function () {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu:0)\n"; return; }
+    $t = new Trainer(load(__DIR__ . '/data/llama-tiny'), trainer_loss(), optimizer: new AdamW(lr: 1e-2), devices: ['ggml:ggml-cpu:0'], precision: DType::Float32, project: P());
+    $state = (new ReflectionProperty(Trainer::class, 'state'))->getValue($t);
+    $where = fn(array $ts) => array_keys(array_filter($ts, fn($v) => !$v->buffer->device->hostAccessible && $v->buffer->device->name !== 'ggml-cpu:0'));
+    check(!$where($t->values()) && !$where($state), 'on a device: ' . implode(', ', array_slice(array_merge($where($t->values()), $where($state)), 0, 4)));
+    $loss = $t->step(next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 5]));
+    check(is_finite($loss) && !$where($t->values()), "loss $loss");
+});
+
 t('Trainer on one device (widen round 6): placement() gives the plan of the one-device placement (it threw: "the graph\'s backend options list no \'devices\'"), on a GPU and on the reference backend', function () {
     $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));
     $data = next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 5]);

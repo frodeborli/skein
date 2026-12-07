@@ -27,6 +27,12 @@ class Parameters extends Weights
     public ?DType $master = null;
 
     /**
+     * Where the values are made (null: the default project). A Trainer on named devices sets its own, so that a model trained on ggml-cpu alone
+     * makes and keeps its values in host memory, never on a GPU it was not given.
+     */
+    public ?\Skein\Project $project = null;
+
+    /**
      * The parameters $names as one stacked parameter [count, ...] (a scan over the layers: CausalLM::$scanLayers): an Input named as the first with "layers.*."
      * for its layer, its value the stacked copy; the layers' own parameters are not made.
      */
@@ -36,7 +42,7 @@ class Parameters extends Weights
         $keep = $this->master ?? $dtype;
         if (!isset($this->inputs[$name])) {
             foreach ($names as $n) if (isset($this->inputs[$n])) throw new \LogicException("The parameter '$n' is used alone and stacked: read it one way in the model (converted() or stacked()), the training graph has one input for it");
-            $this->values[$name] = (new Contiguous(parent::stacked($names, $keep)))->compute();
+            $this->values[$name] = ($this->project ?? \Skein\Project::default())->compute(new Contiguous(parent::stacked($names, $keep)));
             $this->inputs[$name] = new Input($name, $keep, $this->values[$name]->shape->toArray());
         }
         return $keep === $dtype ? $this->inputs[$name] : new Cast($this->inputs[$name], $dtype);
@@ -51,7 +57,7 @@ class Parameters extends Weights
         if (isset($this->inputs[$name])) {
             if ($this->inputs[$name]->dtype !== $keep) throw new \LogicException("The parameter '$name' is used as {$this->inputs[$name]->dtype->name} and as {$keep->name}: read it in one dtype (cast() its value where another is needed)");
         } else {
-            $this->values[$name] = (new Contiguous(new Cast($this->get($name), $keep)))->compute();
+            $this->values[$name] = ($this->project ?? \Skein\Project::default())->compute(new Contiguous(new Cast($this->get($name), $keep)));
             $this->inputs[$name] = new Input($name, $keep, $this->shape($name));
         }
         return $keep === $dtype ? $this->inputs[$name] : new Cast($this->inputs[$name], $dtype);

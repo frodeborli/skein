@@ -493,15 +493,17 @@ abstract class CausalLM
     /**
      * A copy of this model whose weights can be trained: the same checkpoint, its weights as values that training updates (parameters()) instead
      * of constants. It computes in $compute (default: this model's dtype) and keeps the weights in $master; when $compute is narrower (BFloat16,
-     * Float16) the weights stay Float32 and the model reads them converted. Skein\train\Trainer makes it for you.
+     * Float16) the weights stay Float32 and the model reads them converted. $project: where the values are made (null: the default project's
+     * device). Skein\train\Trainer makes it for you, on the devices it trains on.
      */
-    public function trainable(?DType $compute = null, DType $master = DType::Float32): static
+    public function trainable(?DType $compute = null, DType $master = DType::Float32, ?\Skein\Project $project = null): static
     {
         if ($this->weights instanceof \Skein\train\Parameters) return $this;
         if ($this->source === null || !is_dir($this->source)) {
             throw new \LogicException('Only a model loaded from a model directory (config.json and safetensors) can be trained; a GGUF file\'s quantised weights cannot');
         }
         $p = new \Skein\train\Parameters($this->source);
+        $p->project = $project;
         $c = $compute ?? $this->dtype;
         if ($c !== $master && $c !== DType::Float64) $p->master = $master;
         $m = load($this->source, $c, $this->numerics, weights: $p);
