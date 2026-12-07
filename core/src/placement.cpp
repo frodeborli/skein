@@ -113,6 +113,9 @@ std::string opt_val_of(const std::string &o) { size_t e = o.find('='); return e 
  * ProjectTest 'step 8' rows were refused with 1.6 GB "available" inside the whole suite and passed alone). UINT64_MAX: no limit known */
 struct PPlan;
 static bool gpu_memory(const PPlan *pl, const DLDevice &d);
+/* (archs round 8) a target whose memory is this process's host memory: a CPU target here, not another machine's CPU (a skein-node's ggml-cpu, an
+ * rpc server's), whose memory the node's budget bounds there */
+static bool local_host(const pl_target *t) { return t->kind == PL_CPU && strncmp(t->phys, "node:", 5) && strncmp(t->phys, "rpc://", 6); }
 static uint64_t host_memory_left()
 {
 	uint64_t left = UINT64_MAX;
@@ -958,7 +961,7 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 	if (host_limit) {
 		const uint64_t cap = host_memory_cap();
 		for (size_t d = 0; d < ac.devs.size(); d++) {
-			if (ac.devs[d]->kind != PL_CPU) continue;
+			if (!local_host(ac.devs[d])) continue;
 			for (uint32_t j = 0; inputs && j < pl->prog->ninputs; j++) {
 				const DLManagedTensorVersioned *x = inputs[j];
 				if (!x || (!device_is_host(x->dl_tensor.device) && device_name_of(x->dl_tensor.device) != ac.devs[d]->device)) continue;
@@ -1042,7 +1045,7 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 	if (!getenv("SKEIN_PLACE_NO_HOST_LIMIT")) {   /* (widen round 10) inputs and destinations in a GPU's memory, held twice by a stage on a host target */
 		pl->host_dev.reset(new bool[ac.devs.size() + 1]());
 		bool anyh = false;
-		for (size_t d = 0; d < ac.devs.size(); d++) anyh |= pl->host_dev[d] = ac.devs[d]->kind == PL_CPU;
+		for (size_t d = 0; d < ac.devs.size(); d++) anyh |= pl->host_dev[d] = local_host(ac.devs[d]);
 		pl->input_away.reset();
 		if (anyh && inputs) {
 			pl->input_away.reset(new bool[pl->prog->ninputs + 1]());
@@ -1068,7 +1071,7 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		return st;
 	}
 	if (host_limit) for (size_t d = 0; d < ac.devs.size(); d++) {   /* (widen round 11) the host stages against what the process still has */
-		if (ac.devs[d]->kind != PL_CPU) continue;
+		if (!local_host(ac.devs[d])) continue;
 		uint64_t need = 0;
 		for (uint32_t k = 0; k < out.n; k++) if (out.st[k].dev == ac.devs[d]) need += out.st[k].weights + out.st[k].state + out.st[k].acts;
 		if (!need) continue;
