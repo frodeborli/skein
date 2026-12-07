@@ -2,6 +2,8 @@
 (ternary round 5) parameter and constant folding: a part of a graph that only reads read-only weights and constants (an arange, a take of a weight by a fixed index) is computed once, as a weight of its own: it is not in the plan's operations and is not computed again at later runs or by another graph of the same weights; its values are bit for bit those of the same graph unfolded (the weights writable, which never folds); the placement counts the folded weight (64 KB), not the weight it was taken from (1 MB)
 --SKIPIF--
 <?php if (!extension_loaded('skein') || getenv('SKEIN_NO_FOLD')) die('skip'); ?>
+--ENV--
+SKEIN_FOLD_CACHE=0
 --FILE--
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType, Tensor};

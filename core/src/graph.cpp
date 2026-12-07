@@ -1016,7 +1016,7 @@ static std::string build_of(const void *sym)
 	}
 	return done[di.dli_fname] = h;
 }
-static std::string skein_build() { return std::string(sk_version()) + "+" + build_of((const void *)&sk_version); }
+std::string skein_build() { return std::string(sk_version()) + "+" + build_of((const void *)&sk_version); }
 static std::string plugin_build(BackendRec *be) { return be->builtin || !be->b.compile ? skein_build() : build_of((const void *)be->b.compile); }
 
 /* a device "backend:device" here, with that physical id ("": any) */
@@ -3090,6 +3090,7 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 	}
 	std::string s = "{\"metadata\":" + metadata_json(g) + ",";
 	s += "\"fold_evaluations\":" + std::to_string(fold_evaluations()) + ",";   /* (ternary round 5: of the process) */
+	s += "\"fold_loads\":" + std::to_string(fold_loads()) + ",";   /* (ternary round 6: parts mapped from the fold cache) */
 	{
 		const BatchInfo &bi = batch_info(g);
 		uint64_t runs, calls, passes, rows;

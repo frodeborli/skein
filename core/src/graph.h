@@ -114,6 +114,8 @@ void propagate(const sk_program *p, const DLManagedTensorVersioned *const *param
 Bound *bound_folded(sk_context *ctx, Bound *b);
 const sk_program *fold_recipe_of(const DLManagedTensorVersioned *t);   /* a folded tensor's recipe (sk_fold_recipe); NULL for any other */
 uint64_t fold_evaluations();   /* the parts computed so far in this process */
+uint64_t fold_loads();         /* the parts read from the fold cache so far in this process */
+std::string skein_build();     /* the version of libskein and a hash of its shared object (graph.cpp) */
 Bound *folded_of(Bound *b);   /* b folded, when bound_folded() made it; else b */
 
 /* the program of these roots; NULL after fail() */

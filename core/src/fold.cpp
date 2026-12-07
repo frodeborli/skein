@@ -32,6 +32,10 @@
 #include <map>
 #include <mutex>
 #include <unordered_map>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace sk {
 
@@ -48,7 +52,7 @@ struct Folded {
 std::mutex fold_mu;
 std::unordered_map<std::string, std::weak_ptr<Folded>> by_key;
 std::unordered_map<const void *, Folded *> by_data;
-std::atomic<uint64_t> evaluations{0}, evaluated_bytes{0};
+std::atomic<uint64_t> evaluations{0}, evaluated_bytes{0}, loads{0};
 
 Folded::~Folded()
 {
@@ -240,6 +244,143 @@ DLManagedTensorVersioned *evaluate(const sk_program *p, const DLManagedTensorVer
 	return out[0];
 }
 
+/* ---- (ternary round 6) the fold cache: a folded value in a file of its own, mapped read-only ----
+ * The values were anonymous memory, computed at every load: Qwen3.8-27B AWQ's 671 parts are 3.35 GB, 14.6 s, held for the life of the process
+ * besides their device copies. A part whose weights are all files (each named by its path, size, modification time and offset) or small tables
+ * (their bytes, up to 1 MiB) is written to <cache dir>/fold/<hash>.bin, and its value is the file mapped: page cache, which the kernel drops
+ * and reads again as it needs, and the next load maps it instead of computing it. The file holds the whole key (the part's structure, its
+ * constants, its weights' identities, libskein's build): one whose key differs is not used. SKEIN_FOLD_CACHE=0 turns it off. */
+bool cache_off() { static const bool off = getenv("SKEIN_FOLD_CACHE") && !strcmp(getenv("SKEIN_FOLD_CACHE"), "0"); return off; }
+
+/* the key of a part on disk; false when one of its weights has no identity outside this process */
+bool disk_key(const Bound &rb, std::string &dk)
+{
+	const Prog &rp = *rb.prog;
+	dk = "skein-fold 1\n" + skein_build();
+	dk.push_back(0);
+	dk += rb.key;   /* (the structure; the weights' identities follow) */
+	dk.push_back(0);
+	dk.append((const char *)rb.scalars.data(), rb.scalars.size() * sizeof(sk_scalar));
+	for (size_t i = 0; i < rp.params.size(); i++) {
+		const DLManagedTensorVersioned *t = rp.params[i];
+		const DLTensor &d = t->dl_tensor;
+		if (!device_is_host(d.device)) return false;
+		dk.push_back(1);
+		dk.append((const char *)&d.dtype, sizeof d.dtype);
+		dk.append((const char *)&d.ndim, sizeof d.ndim);
+		if (d.ndim > 0) {
+			dk.append((const char *)d.shape, sizeof(int64_t) * d.ndim);
+			if (d.strides) dk.append((const char *)d.strides, sizeof(int64_t) * d.ndim);
+		}
+		const char *path = i < rp.param_paths.size() ? rp.param_paths[i] : nullptr;
+		struct stat st;
+		if (path && stat(path, &st) == 0) {
+			int64_t id[3] = { (int64_t)st.st_size, (int64_t)st.st_mtim.tv_sec, (int64_t)st.st_mtim.tv_nsec };
+			dk.append(path);
+			dk.push_back(0);
+			dk.append((const char *)id, sizeof id);
+			uint64_t off = i < rp.param_offsets.size() ? rp.param_offsets[i] : 0;
+			dk.append((const char *)&off, sizeof off);
+			continue;
+		}
+		uint64_t nb = tbytes(t);
+		if (!nb || nb > (1u << 20) || !row_major(d)) return false;   /* (a weight of this process only: not cached) */
+		dk.push_back(2);
+		dk.append((const char *)&nb, sizeof nb);
+		dk.append((const char *)d.data + d.byte_offset, (size_t)nb);
+	}
+	return true;
+}
+
+uint64_t fnv(const std::string &s, uint64_t h)
+{
+	for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
+	return h;
+}
+
+std::string cache_path(const std::string &dk)
+{
+	char name[48];
+	snprintf(name, sizeof name, "/fold/%016" PRIx64 "%016" PRIx64 ".bin", fnv(dk, 1469598103934665603ull), fnv(dk, 0x9e3779b97f4a7c15ull));
+	return std::string(host_api.cache_dir()) + name;
+}
+
+/* the file: "SKFOLD1\0", the key's length (8 bytes), the key, the value's dtype (DLPack), ndim, shape; its bytes from the next 4096 */
+struct Mapped { DLManagedTensorVersioned m; int64_t shape[SK_MAX_NDIM]; void *base; size_t len; };
+void mapped_deleter(DLManagedTensorVersioned *m) { Mapped *h = (Mapped *)m->manager_ctx; munmap(h->base, h->len); delete h; }
+
+DLManagedTensorVersioned *cache_map(const std::string &path, const std::string &dk)
+{
+	int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return nullptr;
+	struct stat st;
+	void *base = MAP_FAILED;
+	if (fstat(fd, &st) == 0 && st.st_size > 0) base = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+	close(fd);
+	if (base == MAP_FAILED) return nullptr;
+	const uint8_t *p = (const uint8_t *)base, *end = p + st.st_size;
+	uint64_t kl = 0;
+	DLDataType dt;
+	int32_t nd = 0;
+	auto bad = [&]() -> DLManagedTensorVersioned * { munmap(base, (size_t)st.st_size); return nullptr; };
+	if (end - p < 16 || memcmp(p, "SKFOLD1", 8)) return bad();
+	memcpy(&kl, p + 8, 8);
+	p += 16;
+	if (kl != dk.size() || (uint64_t)(end - p) < kl + sizeof dt + 4 || memcmp(p, dk.data(), kl)) return bad();
+	p += kl;
+	memcpy(&dt, p, sizeof dt); p += sizeof dt;
+	memcpy(&nd, p, 4); p += 4;
+	if (nd < 0 || nd > SK_MAX_NDIM || end - p < 8 * nd) return bad();
+	Mapped *h = new Mapped;
+	memset(&h->m, 0, sizeof h->m);
+	memcpy(h->shape, p, 8 * (size_t)nd);
+	h->base = base; h->len = (size_t)st.st_size;
+	h->m.version = { DLPACK_MAJOR_VERSION, DLPACK_MINOR_VERSION };
+	h->m.manager_ctx = h;
+	h->m.deleter = mapped_deleter;
+	h->m.flags = DLPACK_FLAG_BITMASK_READ_ONLY;
+	const uint64_t at = 4096 * ((16 + kl + sizeof dt + 4 + 8 * (uint64_t)nd + 4095) / 4096);
+	h->m.dl_tensor.data = (uint8_t *)base + at;   /* (byte_offset 0: by_data and the recipes find a value by its data) */
+	h->m.dl_tensor.device = { kDLCPU, 0 };
+	h->m.dl_tensor.ndim = nd;
+	h->m.dl_tensor.dtype = dt;
+	h->m.dl_tensor.shape = h->shape;
+	if (at + tbytes(&h->m) != (uint64_t)st.st_size) { mapped_deleter(&h->m); return nullptr; }
+	return &h->m;
+}
+
+/* v written to the cache (a new file, renamed into place); false if it cannot be (a full disk, no permission: the value stays in memory) */
+bool cache_write(const std::string &path, const std::string &dk, const DLManagedTensorVersioned *v)
+{
+	const DLTensor &d = v->dl_tensor;
+	if (!device_is_host(d.device) || !row_major(d)) return false;
+	std::string dir = path.substr(0, path.rfind('/'));
+	mkdir(std::string(host_api.cache_dir()).c_str(), 0755);
+	mkdir(dir.c_str(), 0755);
+	std::string hdr("SKFOLD1\0", 8);
+	uint64_t kl = dk.size();
+	int32_t nd = d.ndim;
+	hdr.append((const char *)&kl, 8);
+	hdr += dk;
+	hdr.append((const char *)&d.dtype, sizeof d.dtype);
+	hdr.append((const char *)&nd, 4);
+	hdr.append((const char *)d.shape, 8 * (size_t)nd);
+	hdr.resize(4096 * ((hdr.size() + 4095) / 4096), '\0');
+	char tmp[32];
+	snprintf(tmp, sizeof tmp, ".%d.%p.tmp", (int)getpid(), (const void *)v);
+	std::string tp = path + tmp;
+	int fd = open(tp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+	if (fd < 0) return false;
+	bool ok = true;
+	auto put = [&](const char *p, size_t n) { while (ok && n) { ssize_t w = write(fd, p, n); if (w <= 0) ok = false; else { p += w; n -= (size_t)w; } } };
+	put(hdr.data(), hdr.size());
+	put((const char *)d.data + d.byte_offset, (size_t)tbytes(v));
+	ok = close(fd) == 0 && ok;
+	if (ok) ok = rename(tp.c_str(), path.c_str()) == 0;
+	if (!ok) unlink(tp.c_str());
+	return ok;
+}
+
 /* the folded value of the part whose root is x (a part of b's program), shared by every graph that folds the same part of the same weights;
  * nullptr when it cannot be computed (the part then stays in the program) */
 std::shared_ptr<Folded> fold_part(sk_expr *x)
@@ -258,7 +399,14 @@ std::shared_ptr<Folded> fold_part(sk_expr *x)
 	}
 	auto t0 = std::chrono::steady_clock::now();
 	Prog &rp = *rb->prog;
-	DLManagedTensorVersioned *v = evaluate(&rp.p, rp.params.data(), rb->scalars.data());
+	std::string dk, path;
+	if (!cache_off() && disk_key(*rb, dk)) path = cache_path(dk);
+	DLManagedTensorVersioned *v = path.empty() ? nullptr : cache_map(path, dk);
+	const bool loaded = v != nullptr;
+	if (loaded) loads++;
+	else if ((v = evaluate(&rp.p, rp.params.data(), rb->scalars.data())) && !path.empty() && cache_write(path, dk, v)) {
+		if (DLManagedTensorVersioned *m = cache_map(path, dk)) { v->deleter(v); v = m; }   /* (the file's pages, not anonymous memory) */
+	}
 	if (!v) {
 		if (fold_debug()) fprintf(stderr, "fold: a part of %u steps is not folded: %s\n", rp.p.nsteps, last_error() && last_error()->message ? last_error()->message : "?");
 		clear_error();
@@ -276,7 +424,7 @@ std::shared_ptr<Folded> fold_part(sk_expr *x)
 	if (fold_debug()) {
 		char sh[96];
 		shape_fmt(sh, sizeof sh, v->dl_tensor.shape, v->dl_tensor.ndim);
-		fprintf(stderr, "fold: %s of %u steps (%u weights) computed once: %s, %.2f MB, %.1f ms\n", x->op < SKOP_COUNT ? op_names[x->op] : "?", rp.p.nsteps, rp.p.nparams, sh,
+		fprintf(stderr, "fold: %s of %u steps (%u weights) %s: %s, %.2f MB, %.1f ms\n", x->op < SKOP_COUNT ? op_names[x->op] : "?", rp.p.nsteps, rp.p.nparams, loaded ? "mapped from the fold cache" : path.empty() ? "computed once" : "computed once, cached", sh,
 			tbytes(v) / 1e6, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 	}
 	std::lock_guard<std::mutex> l(fold_mu);
@@ -290,6 +438,7 @@ std::shared_ptr<Folded> fold_part(sk_expr *x)
 } // namespace
 
 uint64_t fold_evaluations() { return evaluations.load(); }
+uint64_t fold_loads() { return loads.load(); }
 
 Bound *folded_of(Bound *b)
 {

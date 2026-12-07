@@ -1,0 +1,54 @@
+--TEST--
+(ternary round 6) the fold cache: a folded part whose weights are files (or small tables) is written to <cache dir>/fold and mapped from there: another process computes nothing (its parts mapped, the same bits); a weight file that changed is folded again; SKEIN_FOLD_CACHE=0 computes every part, the same bits
+--SKIPIF--
+<?php if (!extension_loaded('skein') || getenv('SKEIN_NO_FOLD')) die('skip'); ?>
+--INI--
+memory_limit=-1
+--FILE--
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
+use Buffers\{Buffer, DType, Tensor};
+use Skein\{Arange, Cast, Graph, Input, MatMul, Take};
+
+if (($argv[1] ?? '') === 'run') {   // a process: the graph over the weight file, its parts' counts and the result's bits
+    $w = Buffer::fromFile($argv[2])->view(DType::Float32, [256, 64]);
+    $idx = Tensor::fromArray([3, 1, 0, 2, 255, 128, 7, 6, 5, 4, 200, 100, 50, 25, 12, 9], DType::Int64);
+    $idx = $idx->buffer->readOnly()->view(DType::Int64, [16]);
+    $pos = new Cast(new Arange(64) * 2 + 1, DType::Float32);
+    $g = new Graph(['y' => new MatMul(new Input('x', DType::Float32, [2, 16]), new Take($w, $idx, 0)) * 0.5 + $pos]);
+    $p = new Skein\Project(backend: 'reference');
+    $y = $p->compute($g, ['x' => Tensor::fromArray([range(1, 16), range(-8, 7)], DType::Float32)])[0];
+    $s = $p->stats($g);
+    echo 'computed ', $s['fold_evaluations'], ', mapped ', $s['fold_loads'], ', ', md5($y->buffer->toString());
+    exit;
+}
+$dir = sys_get_temp_dir() . '/skein-fold-cache-' . getmypid();
+@mkdir($dir);
+$file = "$dir/w.bin";
+file_put_contents($file, pack('f*', ...array_map(fn($k) => ($k % 251) - 125.25, range(0, 256 * 64 - 1))));
+$args = explode("\0", rtrim((string)file_get_contents('/proc/self/cmdline'), "\0"));
+$php = [];
+for ($i = 1; $i < count($args) && !str_ends_with($args[$i], '.php'); $i++) if ($args[$i] !== '-f') $php[] = escapeshellarg($args[$i]);
+$child = fn(string $env) => trim((string)shell_exec("$env SKEIN_CACHE_DIR=" . escapeshellarg("$dir/cache") . ' ' . escapeshellarg(PHP_BINARY) . ' ' . implode(' ', $php) . ' ' . escapeshellarg(__FILE__) . ' run ' . escapeshellarg($file) . ' 2>&1'));
+$bits = fn(string $r) => substr($r, -32);
+
+$first = $child('');
+echo 'first process: ', substr($first, 0, -34), "\n";
+echo 'cache files: ', count(glob("$dir/cache/fold/*.bin")), "\n";
+$second = $child('');
+echo 'second process: ', substr($second, 0, -34), ', the same bits: ', var_export($bits($first) === $bits($second), true), "\n";
+$off = $child('SKEIN_FOLD_CACHE=0');
+echo 'SKEIN_FOLD_CACHE=0: ', substr($off, 0, -34), ', the same bits: ', var_export($bits($first) === $bits($off), true), "\n";
+
+file_put_contents($file, pack('f*', ...array_map(fn($k) => ($k % 241) - 120.5, range(0, 256 * 64 - 1))));   // the weight file changed
+touch($file, time() + 5);
+$changed = $child('');
+$fresh = $child('SKEIN_FOLD_CACHE=0');
+echo 'weight file changed: ', substr($changed, 0, -34), ', bits of the new weights: ', var_export($bits($changed) === $bits($fresh) && $bits($changed) !== $bits($first), true), "\n";
+exec('rm -rf ' . escapeshellarg($dir));
+?>
+--EXPECT--
+first process: computed 2, mapped 0
+cache files: 2
+second process: computed 0, mapped 2, the same bits: true
+SKEIN_FOLD_CACHE=0: computed 2, mapped 0, the same bits: true
+weight file changed: computed 1, mapped 1, bits of the new weights: true
