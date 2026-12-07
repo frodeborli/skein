@@ -167,9 +167,10 @@ class Weights
     /**
      * (ternary round 3) These weights with tensors of the file reordered along an axis, block by block: name => [axis, block, order], where block is
      * the elements of the axis a block has and order lists, for each block of the new tensor, the block of the file's tensor it is (a permutation).
-     * A new object; get() gives the reordered copy, made once and kept in the cache directory (derived()), as are the conversions and repacks of it,
-     * under keys that carry the order (variant()). For a stored tensor (a dense one, or a stored part of a quantised layout read by get()); not for
-     * a GGUF block format or a layout libskein reads whole.
+     * A new object; get() gives the reordered tensor as an Expression (take() of the file's tensor by the blocks' order, reorder()): libskein
+     * computes it once, as a derived weight (parameter folding, ternary round 5), and a skein-node computes it from its own copy of the file, so
+     * no cache file is made for it. For a stored tensor (a dense one, or a stored part of a quantised layout read by get()); not for a GGUF block
+     * format or a layout libskein reads whole. reorderOf() and stored() give the order and the file's tensor (a part read in another view).
      */
     public function reordered(array $orders): static
     {
@@ -220,8 +221,11 @@ class Weights
         return $c;
     }
 
-    /** the tensor: read-only, mapped, contiguous (a copy in memory when the file places it at an offset not aligned to its element size). The same object for every call. */
-    public function get(string $name): Tensor
+    /**
+     * The tensor: read-only, mapped, contiguous (a copy in memory when the file places it at an offset not aligned to its element size); a reordered
+     * one (reordered()) as the Expression that reorders the file's tensor. The same object for every call.
+     */
+    public function get(string $name): Tensor|Expression
     {
         if (isset($this->cache[$name])) {
             return $this->cache[$name];
@@ -230,21 +234,46 @@ class Weights
         if (isset($e['quant']) || isset($e['layout'])) {
             throw new \LogicException("'$name' is block-quantised (" . ($e['quant'] ?? $e['layout']) . "): converted() dequantises it, quantized() is the Expression");
         }
+        $t = $this->stored($name);
+        if (isset($e['reorder'])) {   /* reordered(): the blocks taken in their new order, in the graph (libskein folds it into a weight of its own) */
+            [$axis, $block, $order] = $e['reorder'];
+            $t = self::reorder($t, $axis, $block, $order);
+        }
+        return $this->cache[$name] = $t;
+    }
+
+    /** the tensor as the file stores it (not reordered: reorderOf() says how get() reorders it): read-only, mapped, contiguous */
+    public function stored(string $name): Tensor
+    {
+        $e = $this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name'");
+        if (isset($this->cache[$name]) && $this->cache[$name] instanceof Tensor && !isset($e['reorder'])) return $this->cache[$name];
+        if (isset($e['quant']) || isset($e['layout'])) {
+            throw new \LogicException("'$name' is block-quantised (" . ($e['quant'] ?? $e['layout']) . "): converted() dequantises it, quantized() is the Expression");
+        }
         $dt = $e['dtype'] ?? throw new \RuntimeException("{$this->path}: tensor '$name' has the dtype {$e['dtypeName']}, which Buffers does not have");
         $buf = $e['length'] > 0 ? Buffer::fromFile($e['file'], $e['offset'], $e['length']) : Buffer::fromString("\0");
         $t = $buf->view($dt, $e['shape']);
         $size = $dt->byteSize();
-        if ($size !== null && $size > 1 && $e['offset'] % $size !== 0) $t = $t->convert($dt);   /* (a file that places it off its element size's alignment: an aligned copy) */
-        if (isset($e['reorder'])) {   /* reordered(): the blocks taken in their new order, once (kept in the cache directory) */
-            [$axis, $block, $order] = $e['reorder'];
-            $shape = $e['shape'];
-            $view = [(int)array_product(array_slice($shape, 0, $axis)), count($order), $block * (int)array_product(array_slice($shape, $axis + 1))];
-            $idx = Buffer::fromString(pack('q*', ...$order))->view(DType::Int64, [count($order)]);
-            $raw = $t;
-            $t = $this->derived($name, 'reordered', (int)array_product($shape) * $size,
-                fn() => \Skein\internal\reference()->compute(new \Skein\Graph(['r' => new Take(new Reshape($raw, $view), $idx, 1)]))[0]->buffer)->view($dt, $shape);
-        }
-        return $this->cache[$name] = $t;
+        if ($size !== null && $size > 1 && $e['offset'] % $size !== 0) $t = $t->convert($dt)->buffer->readOnly()->view($dt, $e['shape']);   /* (a file that places it off its element size's alignment: an aligned copy) */
+        return $t;
+    }
+
+    /** reordered()'s order of the tensor: [axis, block, order], or null when get() reads it as the file stores it */
+    public function reorderOf(string $name): ?array
+    {
+        return $this->entries[$name]['reorder'] ?? null;
+    }
+
+    /**
+     * $t with the blocks of $block elements along $axis taken in the order $order (for each block of the result, the block of $t it is): an
+     * Expression of a take by a read-only index, which libskein computes once when $t is a weight (parameter folding).
+     */
+    public static function reorder(Tensor|Expression $t, int $axis, int $block, array $order): Expression
+    {
+        $shape = $t->shape->toArray();
+        $view = [(int)array_product(array_slice($shape, 0, $axis)), count($order), $block * (int)array_product(array_slice($shape, $axis + 1))];
+        $idx = Buffer::fromString(pack('q*', ...$order))->readOnly()->view(DType::Int64, [count($order)]);
+        return new Reshape(new Take(new Reshape($t, $view), $idx, 1), $shape);
     }
 
     /** @var array<string, Tensor|Expression> */
@@ -270,6 +299,7 @@ class Weights
         if ($t->dtype === $dtype) {
             return $t;
         }
+        if ($t instanceof Expression) return $this->converted[$name . '|' . $dtype->name] ??= new Cast($t, $dtype);   /* (reordered: libskein folds the cast with the reorder) */
         if (isset($this->replaced[$name])) return $this->converted[$name . '|' . $dtype->name] ??= $t->convert($dtype);
         return $this->converted[$name . '|' . $dtype->name] ??= $this->convertCached($name, $t, $dtype);
     }

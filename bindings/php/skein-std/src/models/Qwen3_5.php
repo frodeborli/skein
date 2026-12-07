@@ -38,7 +38,9 @@ final class Qwen3_5 extends CausalLM
      * Weights::reordered(): every value-head slice of the linear attention layers moves with its head (the v rows of in_proj_qkv and conv1d, in_proj_z,
      * in_proj_a, in_proj_b, A_log or A, dt_bias, out_proj's input columns; norm.weight is per feature of a head, shared). The model is the same function;
      * the delta rule then reads the Hk key heads tiled over the value heads, which ggml-cuda runs on its tensor-core form for a chunk (the grouped order
-     * repeats each key head Hv / Hk times and does not). The reordered tensors are copies kept in the cache directory. 4-bit compressed-tensors
+     * repeats each key head Hv / Hk times and does not). The reordered tensors are take() expressions over the file's tensors, which libskein computes
+     * once as weights of their own (parameter folding; a skein-node computes them from its own copy of the file); with SKEIN_NO_FOLD=1 the checkpoint
+     * keeps the grouped order. 4-bit compressed-tensors
      * weights are reordered through their stored parts. Unchanged: a configuration with the order already given, Hv = Hk, and a checkpoint with a
      * slice the reorder cannot take (a layout libskein reads whole, a quantisation group across two heads). @return array{Weights, array} the weights and configuration
      */
@@ -46,7 +48,9 @@ final class Qwen3_5 extends CausalLM
     {
         $hv = (int)($config['linear_num_value_heads'] ?? 0);
         $hk = (int)($config['linear_num_key_heads'] ?? 0);
-        if (isset($config['linear_value_order']) || $hk < 1 || $hv === $hk || $hv % $hk) return [$w, $config];
+        // (ternary round 5) the reorder is graph operations that libskein folds into weights of their own; with folding off (SKEIN_NO_FOLD=1) they
+        // would run at every step (and a backend without sub-byte reshapes, ggml, could not run the 4-bit parts'): the grouped order stays
+        if (isset($config['linear_value_order']) || $hk < 1 || $hv === $hk || $hv % $hk || (getenv('SKEIN_NO_FOLD') ?: '0') !== '0') return [$w, $config];
         $dv = (int)$config['linear_value_head_dim'];
         $lead = 2 * $hk * (int)$config['linear_key_head_dim'];   // the q and k features before the v ones in in_proj_qkv and conv1d
         $r = intdiv($hv, $hk);

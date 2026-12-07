@@ -22,21 +22,20 @@ final class Quantized
         return $w->has("$name.weight_packed");
     }
 
-    /** @return array{Tensor, Tensor, ?Tensor, int, int, int} B (UInt4 [N, K]), scales, zero points (UInt4 [N, nb]), N, K, block */
+    /** @return array{Tensor|Expression, Tensor|Expression, Tensor|Expression|null, int, int, int} B (UInt4 [N, K]), scales, zero points (UInt4 [N, nb]), N, K, block */
     public static function operands(Weights $w, string $name, DType $dtype): array
     {
         $key = $w->path . '|' . $name . '|' . $dtype->name . '|' . $w->variant("$name.weight_packed") . $w->variant("$name.weight_scale") . $w->variant("$name.weight_zero_point");
         if (isset(self::$cache[$key])) {
             return self::$cache[$key];
         }
-        $packed = $w->get("$name.weight_packed");
+        $packed = $w->stored("$name.weight_packed");   // (reordered(): the file's parts, reordered below in the views the product reads)
         if ($packed->dtype !== DType::Int32) {
             throw new \RuntimeException("$name.weight_packed has the dtype {$packed->dtype->name}; only 4-bit weights packed into Int32 are supported");
         }
         $shape = $w->has("$name.weight_shape") ? $w->get("$name.weight_shape")->jsonSerialize() : [$w->shape("$name.weight_packed")[0], $w->shape("$name.weight_packed")[1] * 8];
         [$n, $k] = $shape;
-        $scalesT = $w->get("$name.weight_scale");
-        $nb = $scalesT->shape[1];
+        $nb = $w->shape("$name.weight_scale")[1];
         $block = intdiv($k, $nb);
         if ($packed->shape[0] !== $n || $packed->shape[1] * 8 !== $k || $block * $nb !== $k || ($block & ($block - 1)) || $block < 16) {
             throw new \RuntimeException("$name: the shapes do not describe a 4-bit weight of [$n, $k] with a power of two block of at least 16");
@@ -44,8 +43,12 @@ final class Quantized
         // the packed integers are the nibbles of the weight, byte for byte (the first feature of eight in the low bits): a UInt4 view of the same mapped memory
         $b = $packed->buffer->view(DType::UInt4, [$n, $k]);
         $zeros = $w->has("$name.weight_zero_point")
-            ? $w->derived("$name.weight_zero_point", 'nbits-zeros', intdiv($n * $nb, 2), fn() => repack_zero_points($w->get("$name.weight_zero_point"), $n, $nb)->buffer)->view(DType::UInt4, [$n, $nb])
+            ? $w->derived("$name.weight_zero_point", 'nbits-zeros', intdiv($n * $nb, 2), fn() => repack_zero_points($w->stored("$name.weight_zero_point"), $n, $nb)->buffer)->view(DType::UInt4, [$n, $nb])
             : null;
+        // (ternary round 5) reordered() parts: reordered in the graph, in nibbles (a packed Int32 holds eight along the last axis of weight_packed
+        // and along the first of weight_zero_point); libskein folds each into a weight of its own
+        if ($r = $w->reorderOf("$name.weight_packed")) $b = Weights::reorder($b, $r[0], $r[0] === 1 ? 8 * $r[1] : $r[1], $r[2]);
+        if ($zeros && ($r = $w->reorderOf("$name.weight_zero_point"))) $zeros = Weights::reorder($zeros, $r[0], $r[0] === 0 ? 8 * $r[1] : $r[1], $r[2]);
         return self::$cache[$key] = [$b, $w->converted("$name.weight_scale", $dtype), $zeros, $n, $k, $block];
     }
 
