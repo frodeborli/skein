@@ -282,6 +282,17 @@ Round 91 (2026-11-22), Skein's own quantised product for 1 to 16 rows (docs/desi
   figure, reported apart), and the second captures the CUDA graph (`second_run_s`). Before, `prompt_tok_s` was the second run, which still
   paid the capture. 3090, prefill of 512, warm, Skein against llama-bench -r 5: Llama 3.1 8B Q4_K_M 4,866 against 4,965 tok/s (cold 0.82 s);
   bonsai-2 27B 1,579 against 1,574 (cold 2.54 s).
+- Decode outside the products (ternary round 3). The device loop (round 96) did not overlap steps for GGUF models: their token
+  embeddings are block-quantised and were looked up on the host (libskein's front), which read each device token back. Such tables of
+  64 MB or more are now mapped for the device like float tables (ggml-cuda's get_rows dequantises the rows; `tests/ggml/mapped_block_table.phpt`).
+  The plugin's own CUDA kernels launch with programmatic dependent launch as ggml's do (`plugins/ggml/pdl.cuh`; Hopper and later,
+  GGML_CUDA_PDL=0 off), conv_slots takes one row too, and run_key hashes in four lanes. bonsai-2 27B decode tok/s, B = 1 / 4 / 8:
+  RTX PRO 6000 112.4 / 331.7 / 624.7 -> 124.3 / 331 / 614 (llama.cpp 119.6 / 344 / 461; B = 4 still trails); 3090 B = 1 66.9-69.0 -> 74.5
+  (llama.cpp 69.4), B = 4 / 8 / 16 about level (201 / 340-350 / 505-538). With PDL off on both, Skein's GPU time a token is below
+  llama.cpp's on the RTX PRO 6000 (8,504 vs 8,663 us).
+- q8k_direct (ternary round 3): ggml-cuda's MMQ of Q4_K/Q5_K weights gets the Q8_1 activation's source and quantises it itself, as
+  llama.cpp does (no q8_round pass; not the cast's bits, 1e-5 to 4e-5 apart, but as near the reference's product, `tests/ggml/q8k_direct.phpt`).
+  Llama 3.1 8B Q4_K_M prefill of 512 on the 3090: 5,259 (q8k_direct=off) -> 5,401 tok/s warm (llama.cpp 4,965).
 - Qwen3.5 checkpoints in Hugging Face's order (ternary round 3): their value heads are grouped (value head j reads key head j / (Hv / Hk)),
   and ggml-cuda's tensor-core delta rule takes only the tiled order (key head j mod Hk, llama.cpp's GGUF order). `models\load()` now
   reorders such a checkpoint's value heads once (`Qwen3_5::tiled()` through `safetensors\Weights::reordered()`: the v rows of in_proj_qkv
