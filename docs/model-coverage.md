@@ -8,12 +8,12 @@ not from running a model: the ledger's measured columns (checked against llama.c
 
 ## What Skein reads today
 
-- Architectures with a builder (`Skein\gguf\Weights::ARCHS`): llama, qwen2, qwen3, gemma3, phi3, qwen3moe, qwen35, qwen35moe. Text only: no vision (except Qwen3.5's image input), audio; chat templates and tool/thinking parsing from widen round 2 (`Skein\chat`).
+- Architectures with a builder (`Skein\gguf\Weights::ARCHS`): llama, qwen2, qwen3, gemma3, phi3, qwen3moe, gpt-oss, qwen35, qwen35moe. Text only: no vision (except Qwen3.5's image input), audio; chat templates and tool/thinking parsing from widen round 2 (`Skein\chat`).
   Mistral, Mistral-Nemo, Mistral-Small 24B, Falcon3, SmolLM2, TinyLlama, CodeLlama, DeepSeek-Coder 1/6.7/33B, Dolphin, Llama-3.x and the DeepSeek-R1 distills (qwen2/llama/qwen3 arch) are all
   these architectures.
 - GGUF weight types read: F32, F16, BF16, F64, I8..I64, Q4_0, Q4_1, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K; since ternary round 1 also IQ4_NL, MXFP4, NVFP4, Q1_0 and Q2_0 (type 42, ternary:
   bonsai-2; ggml's products of Q2_0 and Q1_0 need ggml 1.0, the ternary branch's build). The default tags of almost all models are Q4_K_M (Q4_K + Q6_K), Q4_0, Q8_0 or Q5_0 mixes: covered.
-  Not read: Q5_1 (gemma4 26b), Q2_K/Q3_K/IQ* but IQ4_NL (non-default tags). (The types alone: gpt-oss's and inkling's architectures have no builder.)
+  Not read: Q5_1 (gemma4 26b), Q2_K/Q3_K/IQ* but IQ4_NL (non-default tags). (inkling's architecture has no builder; gpt-oss has one since round 7.)
 - Qwen3.5 files with a multi-token-prediction block (`nextn_predict_layers`: qwen3.6, qwen3.8, ornith-1.5, qwen4) keep that block as `mtp.gguf.*` tensors.
 
 ## Reference runtimes
@@ -44,7 +44,7 @@ Sizes list every size tag of the model with the file's total parameters (MoE: to
 | 13 | **qwen2.5-coder** (24.8M) | `7b`: qwen2, Q4_K+Q6_K | 0.5b 0.5B; 1.5b 1.5B; 14b 14.8B; 32b 32.8B; 3b 3.1B; 7b 7.6B | text | builder exists, all weight types read | - | - |
 | 14 | **phi3** (18.4M) | `3.8b`: phi3, Q4_0 | 14b 14.0B; 3.8b 3.8B | text | builder exists, all weight types read | - | - |
 | 15 | **mxbai-embed-large** (17.7M) | `335m`: bert, F16 | 335m 0.3B | text in, embedding out | built round 2: encoder(); cosine 0.99998 against llama.cpp | - | - |
-| 16 | **gpt-oss** (16.3M) | `20b`: gpt-oss, MXFP4+BF16 | 120b 116.8B; 20b 20.9B | text | no (arch gpt-oss) | gpt-oss builder: 32/128 experts top-4 with biases, attention sinks, alternating sliding window, yarn rope, clamped SwiGLU; GGUF MXFP4 reader; weight types MXFP4 | archs, archs (GGUF reader) |
+| 16 | **gpt-oss** (16.3M) | `20b`: gpt-oss, MXFP4+BF16 | 120b 116.8B; 20b 20.9B | text | yes (20b, round 7: contract kept under the arbiter; 120b not run yet) | gpt-oss builder: 32/128 experts top-4 with biases, attention sinks, alternating sliding window, yarn rope, clamped SwiGLU; GGUF MXFP4 reader; weight types MXFP4 | archs (done: builder, MXFP4 read, sinks, yarn, o200k tokenizer) |
 | 17 | **llava** (15.5M) | `7b`: llama, Q4_0 | 13b 13.0B (+proj); 34b 34.4B (+proj); 7b 7.2B (+proj) | text, image in | builder exists, all weight types read | vision tower + projector (image input) | widen (vision) |
 | 18 | **qwen3-coder** (11.7M) | `30b`: qwen3moe, Q4_K+Q6_K | 30b 30.5B; 480b 480.2B | text | builder exists, all weight types read | - | - |
 | 19 | **glm-ocr** (9.6M) | `latest`: glm4, BF16 | latest 0.9B | text, image in | no (arch glm4) | GLM-4 text builder; vision/OCR tower | archs (text); widen (vision) |
@@ -160,6 +160,7 @@ Spread check (round 6, for noise-sensitive models where the arbiter fails): teac
 | gemma2-9b | kept (680 equal positions; 6 of 8 prompts diverge) |  | 115.4 / 470.9 | 114.94 / 490.79 | 4070.5 | 3866.8 |
 | gemma4-e2b | BROKEN (arbiter does not clear it) (400 equal positions; 7 of 8 prompts diverge) | 2/3 | 152.7 / 724.6 | 202.85 / 836.27 | 5231.7 | 7143.5 |
 | gemma4-e4b | kept (646 equal positions; 3 of 8 prompts diverge) |  | 103.2 / 423.3 | 135.84 / 519.61 | 3374.3 | 4958.1 |
+| gpt-oss-20b | kept under the arbiter (368 equal positions; 8 of 8 prompts diverge; MXFP4 experts, sinks, sliding window, YaRN) | 2/2 | 109.1 / 98.4 (the gap: tiny non-fused nodes, B=8 under investigation, round 7) | 200.19 / 633.58 | 3826.6 | 5796.1 |
 | granite-moe-1b | kept under the arbiter (535 equal positions; 5 of 8 prompts diverge) | 1/1 | 487.1 / 1460.6 | 551.91 / 2273.7 | 16356.3 | 21526.4 |
 | granite-moe-3b | kept (404 equal positions; 7 of 8 prompts diverge) |  | 317.6 / 1052.4 | 342.03 / 1340.89 | 7246.4 | 14573.0 |
 | llama3.1-8b | kept (705 equal positions; 3 of 8 prompts diverge) |  | 136 / 718.3 | 142.83 / 422.55 | 3474.2 | 4550.8 |
