@@ -17,12 +17,12 @@ $nodes = function (Project $p, Graph $g) { $i = $p->plan($g)['plans'][0]['info']
 // erf
 $g = new Graph(['y' => new Erf(new Input('x', DType::Float32, [256, 1024]))]);
 $in = ['x' => $f([256, 1024], 3.0)];
-$want = $flat((new Project(backend: 'reference'))->compute($g, $in)['y']);
+$want = $flat((new Project(backend: 'reference'))->compute($g, $in)[0]);
 $pr = [];
 foreach ([false, true] as $off) {
     putenv($off ? 'SKEIN_GGML_NO_OWN_ERF=1' : 'SKEIN_GGML_NO_OWN_ERF');
     $p = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0']);
-    $got = $flat($p->compute($g, $in)['y']);
+    $got = $flat($p->compute($g, $in)[0]);
     $err = 0; foreach ($want as $k => $w) $err = max($err, abs($got[$k] - $w));
     $pr[$off ? 'polynomial' : 'own'] = [$err, $nodes($p, $g)];
 }

@@ -6424,6 +6424,7 @@ void squeeze(const sk_program *src, Squeezed &q)
 }
 
 /* builds the graph of p into pl (check: only whether it can) */
+void g_units(void *, const sk_program *p, int32_t *unit_of);   /* (below; step_workspace's walk) */
 bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_t whylen)
 {
 	Squeezed sq;
@@ -6560,11 +6561,12 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 			tr.lazy[i] = strncmp(tr.why, "step ", 5) ? w : tr.why;
 			tr.v[i] = {};
 			tr.why[0] = 0;
-			/* (widen round 12) step_workspace(): a value in its place, so that the steps reading it are measured (a named operation this device leaves
-			 * to its decomposition, under prefer 'accuracy' the attention: every step after it was not known) */
+			/* (widen round 12) step_workspace(): a named operation this device leaves to its decomposition (under prefer 'accuracy' the attention)
+			 * gets a value in its place, so that the steps reading it are measured (every step after it was not known). Not a primitive: one not
+			 * made on purpose (a gather an indexed product reads in place) changes how the steps reading it are made */
 			int64_t ne[4];
 			const sk_step &fs = p->steps[i];
-			if (pl->step_ws && fs.kind == SK_STEP_OP && fs.ndim <= 4 && gtype(fs.dtype) != GGML_TYPE_COUNT && tr.ne_of(fs, ne))
+			if (pl->step_ws && fs.kind == SK_STEP_OP && SKOP_IS_NAMED(fs.op) && fs.ndim <= 4 && gtype(fs.dtype) != GGML_TYPE_COUNT && tr.ne_of(fs, ne))
 				tr.v[i] = { ggml_new_tensor_4d(tr.g, gtype(fs.dtype), ne[0], ne[1], ne[2], ne[3]), fs.dtype };
 			tr.why[0] = 0;
 		}
@@ -6625,8 +6627,14 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 		std::unordered_map<ggml_tensor *, uint32_t> step_of;
 		for (auto &m : ws_made) step_of[m.first] = m.second;
 		std::unordered_set<ggml_tensor *> results;
+		/* (a gather of weights and its converted copy that the placement folds away as an indexed product's, units(), but that this device makes
+		 * after all: counted here. ggml-cpu has no integer product of Float16 experts, and gathers and dequantises them: 160 MB held, 64 MB of it
+		 * folded out of the estimate) */
+		std::vector<int32_t> unit_of(p->nsteps, -1);
+		g_units(nullptr, p, unit_of.data());
 		for (uint32_t i = 0; i < p->nsteps; i++) {
-			if (tr.v[i].t) results.insert(root(tr.v[i].t));
+			const bool folded = unit_of[i] >= 0 && p->steps[i].kind == SK_STEP_OP && (p->steps[i].op == SKOP_TAKE || p->steps[i].op == SKOP_CAST);
+			if (tr.v[i].t && !folded) results.insert(root(tr.v[i].t));
 			for (const Val &r : tr.res[i]) if (r.t) results.insert(root(r.t));
 		}
 		const int nn = ggml_graph_n_nodes(pl->gf);
