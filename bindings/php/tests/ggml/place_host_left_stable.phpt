@@ -2,8 +2,8 @@
 placement (widen round 11): what the process may still take in host memory does not change a placement that fits: for one program, devices
 and caps the stages are the same whatever is left (SKEIN_TEST_HOST_LEFT from 256 MB to 32 GB). Round 10 limited a host target by the
 system's MemAvailable and the cgroup's memory.current (page cache and the allocator's free memory included): skein-std's ProjectTest
-'step 8' rows were refused inside the whole suite ("ggml-cpu 1.63 GB") and passed alone. And a cgroup whose memory is mostly page cache (the
-model files read; the kernel reclaims it at the limit) leaves the process that memory (SKEIN_TEST_CGROUP: a cgroup's files, the test hook)
+'step 8' rows were refused inside the whole suite ("ggml-cpu 1.63 GB") and passed alone. What the process holds (SKEIN_TEST_HOST_HELD, the
+test hook: under its cgroup's limit on Linux, the machine's memory elsewhere, macOS included) refuses a plan it leaves no room for, and only that
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [])) die('skip needs ggml-cpu:0'); ?>
 --ENV--
@@ -26,27 +26,20 @@ foreach ([256 << 20, 1 << 30, 4 << 30, 32 << 30] as $left) {
     $seen[implode(' > ', array_map(fn($s) => $s['device'] . ':' . array_sum($s['op_counts']), $p['stages']))] = true;
 }
 putenv('SKEIN_TEST_HOST_LEFT');
-$dir = sys_get_temp_dir() . '/skein-cgroup-' . getmypid();
-@mkdir($dir);
-file_put_contents("$dir/memory.max", (512 << 20) . "\n");
-putenv("SKEIN_TEST_CGROUP=$dir");
-file_put_contents("$dir/memory.stat", "anon 536870912\nfile 0\nactive_file 0\ninactive_file 0\nshmem 0\n");   // all of it held
-file_put_contents("$dir/memory.current", (512 << 20) . "\n");
+putenv('SKEIN_TEST_HOST_HELD=' . (1 << 50));   // the process holds all it may have (under its cgroup's limit, or the machine's memory)
 try {
     (new Project(backend: 'auto', options: ['devices' => ['ggml:ggml-cpu:0']]))->compute($G(2.0), ['x' => $x]);
     echo "held: ran\n";
 } catch (Skein\DoesNotFitException $e) { echo "held: refused\n"; }
-file_put_contents("$dir/memory.current", (500 << 20) . "\n");   // 500 MB charged, 480 MB of it page cache
-file_put_contents("$dir/memory.stat", "anon 20971520\nfile 503316480\nactive_file 251658240\ninactive_file 251658240\nshmem 0\n");
+putenv('SKEIN_TEST_HOST_HELD=0');   // it holds nothing
 try {
     (new Project(backend: 'auto', options: ['devices' => ['ggml:ggml-cpu:0']]))->compute($G(3.0), ['x' => $x]);
-    echo "page cache: ran\n";
-} catch (Skein\DoesNotFitException $e) { echo "page cache: refused\n"; }
-putenv('SKEIN_TEST_CGROUP');
-array_map('unlink', glob("$dir/*")); rmdir($dir);
+    echo "free: ran\n";
+} catch (Skein\DoesNotFitException $e) { echo "free: refused\n"; }
+putenv('SKEIN_TEST_HOST_HELD');
 echo count($seen) === 1 ? "one placement for every amount left\n" : "placements differ: " . implode(' | ', array_keys($seen)) . "\n";
 ?>
 --EXPECT--
 held: refused
-page cache: ran
+free: ran
 one placement for every amount left

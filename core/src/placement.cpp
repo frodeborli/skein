@@ -21,6 +21,7 @@
 #include <cctype>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
+#include <mach/mach.h>
 #endif
 #include <cstddef>
 #include <functional>
@@ -104,22 +105,38 @@ std::string opt_val_of(const std::string &o) { size_t e = o.find('='); return e 
 /* (round 99) whether a target is a GPU is what its backend says (sk_backend_device.kind, ABI 8), never its name: a device that is not one
  * (a CPU device, one of unknown kind, the host) plans as a CPU. The name only picks, among GPUs, the defaults of a device without a
  * profile entry (the API it is reached through: CUDA, Vulkan, HIP, Metal; another API: Vulkan's) */
-/* (widen round 10) the host memory a run may still take: what is left under the process's cgroup limit (memory.max, of its cgroup and each parent,
- * cgroup v2). The machine's whole memory, 64.7 GB here, was a host target's, while the process ran under a 40 GB limit and held 3.6 GB already;
- * a training step's CPU stage of 33 GB (estimated) was killed at the limit (runs/widen/r10/q-split4.out).
- * (widen round 11) What is used is what the process cannot give back: the cgroup's memory less its file pages (the page cache of the model
- * files read, which the kernel reclaims at the limit), after the allocator's free memory went back (malloc_trim). The system's MemAvailable is
- * no limit: a cap is a limit, free memory elsewhere on the machine is not, and with it a placement changed with other processes' load (skein-std's
- * ProjectTest 'step 8' rows were refused with 1.6 GB "available" inside the whole suite and passed alone). UINT64_MAX: no limit known */
+/* (widen round 10, 11) the host memory of a host target (ggml-cpu). The plan is made against a limit that is the same on every run of one
+ * program under one cap (host_memory_cap()); what the process still has (host_memory_left()) only refuses a plan whose host stages need more,
+ * and never changes it. Round 10 planned against what was left (memory.current, page cache and the allocator's free memory included, and the
+ * system's MemAvailable): skein-std's ProjectTest 'step 8' rows were refused inside the whole suite ("ggml-cpu 1.63 GB") and passed alone.
+ * Before round 10 a host target was the machine's whole memory (64.7 GB here) while the process ran under a 40 GB limit: a training step's
+ * CPU stage of 33 GB (estimated) was killed at the limit (runs/widen/r10/q-split4.out).
+ *   the limit: the process's cgroup v2 limit (the smallest memory.max of its cgroup and its parents), else the machine's memory;
+ *   what it holds: under a cgroup limit the cgroup's memory less its file pages (the page cache of the files read, which the kernel reclaims
+ *   at the limit), else the process's own (Linux: its anonymous and shared resident memory; macOS: its physical footprint), after the
+ *   allocator's free memory went back (malloc_trim). Free memory elsewhere on the machine is no limit, nor others' use of it.
+ * SKEIN_TEST_HOST_LEFT (bytes left) and SKEIN_TEST_HOST_HELD (bytes the process holds, under the limit as found): test hooks */
 struct PPlan;
 static bool gpu_memory(const PPlan *pl, const DLDevice &d);
 /* (archs round 8) a target whose memory is this process's host memory: a CPU target here, not another machine's CPU (a skein-node's ggml-cpu, an
  * rpc server's), whose memory the node's budget bounds there */
 static bool local_host(const pl_target *t) { return t->kind == PL_CPU && strncmp(t->phys, "node:", 5) && strncmp(t->phys, "rpc://", 6); }
-static uint64_t host_memory_left()
+static uint64_t host_total()
 {
-	uint64_t left = UINT64_MAX;
-	if (const char *t = getenv("SKEIN_TEST_HOST_LEFT")) return strtoull(t, nullptr, 10);   /* (a test hook: what is left, in bytes) */
+#if defined(__APPLE__)
+	uint64_t ram = 0;
+	size_t len = sizeof ram;
+	if (sysctlbyname("hw.memsize", &ram, &len, nullptr, 0) == 0) return ram;
+#elif defined(__linux__)
+	long pg = sysconf(_SC_PHYS_PAGES), sz = sysconf(_SC_PAGE_SIZE);
+	if (pg > 0 && sz > 0) return (uint64_t)pg * (uint64_t)sz;
+#endif
+	return UINT64_MAX;
+}
+/* the cgroup levels with a limit: (limit, what is held there); empty without cgroup v2 or a limit */
+static std::vector<std::pair<uint64_t, uint64_t>> cgroup_limits()
+{
+	std::vector<std::pair<uint64_t, uint64_t>> r;
 #ifdef __linux__
 	auto num = [](const std::string &fn, uint64_t &v) {
 		FILE *m = fopen(fn.c_str(), "r");
@@ -130,84 +147,79 @@ static uint64_t host_memory_left()
 		fclose(m);
 		return ok;
 	};
-	auto file_pages = [](const std::string &fn) {   /* memory.stat: active_file + inactive_file (the page cache; shmem is not among them) */
-		uint64_t n = 0;
-		if (FILE *m = fopen(fn.c_str(), "r")) {
-			char line[256];
-			while (fgets(line, sizeof line, m))
-				if (!strncmp(line, "active_file ", 12)) n += strtoull(line + 12, nullptr, 10);
-				else if (!strncmp(line, "inactive_file ", 14)) n += strtoull(line + 14, nullptr, 10);
-			fclose(m);
+	if (FILE *f = fopen("/proc/self/cgroup", "r")) {
+		char line[4096];
+		while (fgets(line, sizeof line, f)) {
+			if (strncmp(line, "0::", 3)) continue;
+			std::string path(line + 3);
+			while (!path.empty() && (path.back() == '\n' || path.back() == '/')) path.pop_back();
+			for (;;) {
+				const std::string dir = "/sys/fs/cgroup" + path;
+				uint64_t mx = 0, cur = 0, fp = 0;
+				if (num(dir + "/memory.max", mx)) {
+					num(dir + "/memory.current", cur);
+					if (FILE *m = fopen((dir + "/memory.stat").c_str(), "r")) {   /* active_file + inactive_file (shmem is not among them) */
+						char l[256];
+						while (fgets(l, sizeof l, m))
+							if (!strncmp(l, "active_file ", 12)) fp += strtoull(l + 12, nullptr, 10);
+							else if (!strncmp(l, "inactive_file ", 14)) fp += strtoull(l + 14, nullptr, 10);
+						fclose(m);
+					}
+					r.push_back({ mx, cur > fp ? cur - fp : 0 });
+				}
+				size_t k = path.rfind('/');
+				if (path.empty() || k == std::string::npos) break;
+				path.resize(k);
+			}
 		}
-		return n;
-	};
-	bool trimmed = false;
-	if (const char *t = getenv("SKEIN_TEST_CGROUP")) {   /* (a test hook: a directory with memory.max, memory.current and memory.stat, the only level) */
-		uint64_t mx = 0, cur = 0;
-		if (num(std::string(t) + "/memory.max", mx) && num(std::string(t) + "/memory.current", cur)) {
-			const uint64_t fp = file_pages(std::string(t) + "/memory.stat"), used = cur > fp ? cur - fp : 0;
-			left = mx > used ? mx - used : 0;
+		fclose(f);
+	}
+#endif
+	return r;
+}
+static uint64_t host_memory_cap()
+{
+	if (getenv("SKEIN_TEST_HOST_LEFT")) return UINT64_MAX;   /* (the test hook: only what is left) */
+	uint64_t cap = UINT64_MAX;
+	for (const auto &l : cgroup_limits()) cap = std::min(cap, l.first);
+	return cap != UINT64_MAX ? cap : host_total();
+}
+static uint64_t host_memory_left()
+{
+	if (const char *t = getenv("SKEIN_TEST_HOST_LEFT")) return strtoull(t, nullptr, 10);
+#ifdef __GLIBC__
+	malloc_trim(0);   /* (the allocator's free memory, back before it is counted) */
+#endif
+	const char *held_t = getenv("SKEIN_TEST_HOST_HELD");
+	auto lims = cgroup_limits();
+	if (!lims.empty()) {
+		uint64_t left = UINT64_MAX;
+		for (const auto &l : lims) {
+			const uint64_t held = held_t ? strtoull(held_t, nullptr, 10) : l.second;
+			left = std::min(left, l.first > held ? l.first - held : 0);
 		}
 		return left;
 	}
-	if (FILE *f = fopen("/proc/self/cgroup", "r")) {
-		char line[4096];
-		while (fgets(line, sizeof line, f)) {
-			if (strncmp(line, "0::", 3)) continue;
-			std::string path(line + 3);
-			while (!path.empty() && (path.back() == '\n' || path.back() == '/')) path.pop_back();
-			for (;;) {
-				uint64_t mx = 0, cur = 0;
-				const std::string dir = "/sys/fs/cgroup" + path;
-				if (num(dir + "/memory.max", mx)) {
-#ifdef __GLIBC__
-					if (!trimmed) { malloc_trim(0); trimmed = true; }   /* (the allocator's free memory, back before it is counted) */
-#endif
-					if (num(dir + "/memory.current", cur)) {
-						const uint64_t fp = file_pages(dir + "/memory.stat"), used = cur > fp ? cur - fp : 0;
-						left = std::min(left, mx > used ? mx - used : 0);
-					}
-				}
-				size_t k = path.rfind('/');
-				if (path.empty() || k == std::string::npos) break;
-				path.resize(k);
-			}
+	const uint64_t total = host_total();
+	if (total == UINT64_MAX) return UINT64_MAX;
+	uint64_t held = 0;
+	if (held_t) held = strtoull(held_t, nullptr, 10);
+	else {
+#if defined(__APPLE__)
+		task_vm_info_data_t vi;
+		mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+		if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) == KERN_SUCCESS) held = vi.phys_footprint;
+#elif defined(__linux__)
+		if (FILE *f = fopen("/proc/self/status", "r")) {   /* RssAnon + RssShmem (kB) */
+			char l[256];
+			while (fgets(l, sizeof l, f))
+				if (!strncmp(l, "RssAnon:", 8)) held += strtoull(l + 8, nullptr, 10) * 1024;
+				else if (!strncmp(l, "RssShmem:", 9)) held += strtoull(l + 9, nullptr, 10) * 1024;
+			fclose(f);
 		}
-		fclose(f);
-	}
-	(void)trimmed;
 #endif
-	return left;
-}
-
-/* (widen round 11) the process's cgroup limit (the smallest memory.max of its cgroup and its parents): what a host target plans against, the same
- * on every run of one program under one cap. UINT64_MAX: none */
-static uint64_t host_memory_cap()
-{
-	uint64_t cap = UINT64_MAX;
-#ifdef __linux__
-	if (getenv("SKEIN_TEST_HOST_LEFT") || getenv("SKEIN_TEST_CGROUP")) return cap;   /* (the test hooks: only what is left) */
-	if (FILE *f = fopen("/proc/self/cgroup", "r")) {
-		char line[4096];
-		while (fgets(line, sizeof line, f)) {
-			if (strncmp(line, "0::", 3)) continue;
-			std::string path(line + 3);
-			while (!path.empty() && (path.back() == '\n' || path.back() == '/')) path.pop_back();
-			for (;;) {
-				if (FILE *m = fopen(("/sys/fs/cgroup" + path + "/memory.max").c_str(), "r")) {
-					char b[64] = "";
-					if (fgets(b, sizeof b, m) && b[0] >= '0' && b[0] <= '9') cap = std::min<uint64_t>(cap, strtoull(b, nullptr, 10));
-					fclose(m);
-				}
-				size_t k = path.rfind('/');
-				if (path.empty() || k == std::string::npos) break;
-				path.resize(k);
-			}
-		}
-		fclose(f);
 	}
-#endif
-	return cap;
+	return total > held ? total - held : 0;
 }
 
 int kind_of(const sk_backend_device *d, const std::string &dev, bool host)
