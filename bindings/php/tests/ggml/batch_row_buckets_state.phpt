@@ -17,7 +17,7 @@ $init = array_map(fn($i) => ($i % 7) / 7, range(0, $S * $W - 1));
 $row = fn(int $k, int $step) => $t([$k + $step * 0.25, $k - $step * 0.5, 1.0 + $k * $step], [1, $W]);
 $slot = fn(int $k) => Buffer::fromString(pack('q', $k + 1))->view(DType::Int64, [1]);   /* (callers hold slots 1, 2, 3; 0 and 4 are no one's) */
 setup_async(fn($f) => Fiber::suspend($f));
-$p = new Project(backend: 'ggml', maxBatch: 4, options: ['device' => 'ggml-cpu:0']);
+$p = new Project(backend: 'ggml', maxBatch: 4, options: ['device' => 'ggml-cpu:0', 'async_min_ns' => 0]);   // (every run asynchronous: callers overlap and are batched on any machine. On the Mac's fast CPU a pass of this graph ran under the 0.2 ms below which a run is synchronous, so the callers never overlapped: passes of 1 row, nothing to pad)
 $dst = $t($init, [$S, $W]);
 $fibers = $streams = [];
 for ($k = 0; $k < 3; $k++) $fibers[$k] = new Fiber(function () use ($p, $g, $dst, $row, $slot, $k) {

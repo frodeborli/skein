@@ -15,7 +15,7 @@ $g = new Graph(['y' => new Tanh(new MatMul($x, $m))]);
 $row = fn(int $k) => Buffer::fromString(pack('f*', ...array_fill(0, $n, cos($k))))->view(DType::Float32, [1, $n]);
 $steps = fn(int $k) => 4 + 3 * $k;   /* (caller k stops after this many steps) */
 setup_async(fn($s) => Fiber::suspend($s));
-$p = new Project(backend: 'ggml', maxBatch: 8, options: ['device' => 'ggml-cpu:0']);
+$p = new Project(backend: 'ggml', maxBatch: 8, options: ['device' => 'ggml-cpu:0', 'async_min_ns' => 0]);   // (every run asynchronous: callers overlap and are batched on any machine. On the Mac's fast CPU a pass of this graph ran under the 0.2 ms below which a run is synchronous, so the callers never overlapped: passes of 1 row, nothing to pad)
 $fibers = $streams = $got = [];
 for ($k = 0; $k < 8; $k++) $fibers[$k] = new Fiber(function () use ($p, $g, $row, $k, $steps, &$got) { for ($s = 0; $s < $steps($k); $s++) { $got[$k][] = $p->compute($g, ['x' => $row($k * 100 + $s)])[0]->toArray()[0]; usleep(300); } });
 foreach ($fibers as $k => $f) { $s = $f->start(); if (!$f->isTerminated()) $streams[$k] = $s; }
