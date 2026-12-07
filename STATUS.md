@@ -322,7 +322,9 @@ Round 91 (2026-11-22), Skein's own quantised product for 1 to 16 rows (docs/desi
   prefill of 512 1,195 -> 1,228 tok/s warm (the delta rule 28.0 -> 16.9 ms a prefill, the key-head repeats 2.2 ms gone; GPU 420 -> 410 ms);
   greedy tokens against vLLM's as before (660 equal positions, contract kept). gdn_slots reads the key heads of a tiled graph untiled
   (key head h mod Hk; `tests/ggml/gdn_slots_tiled.phpt`). Decode is level within the noise (B = 8: 277-278 tiled, 279-280 grouped).
-  The rest of the AWQ prefill: the per-product Q5_0 copy (`awq_to_q5_0`) is 108 ms of the 410, the MMQ products 232.
+  The rest of the AWQ prefill: the per-product Q5_0 copy (`awq_to_q5_0`) was 108 ms of the 410, the MMQ products 232. Since ternary round 5
+  the copy writes its blocks through shared memory as 16-byte words (270-310 -> 790-950 GB/s, 5120 -> 17408: 359 -> 136 us, bytes equal):
+  prefill of 512 1,228 -> 1,450 tok/s warm (TTFT 417 -> 353 ms), greedy tokens against vLLM's as before (660 equal positions).
   Kernel times, 5120 -> 17408 (51.5 MB; the plain read 60 us): 1 row 63.9 us, 2 67.5, 4 68.0, 8 69.6, 16 83.9 (ggml: MMVQ of the Q4_1
   copy 65.7 us at 1 row, MMQ about 115 at 8; round 32). All the AWQ products of a decode step, us (GB/s on the format's bytes):
 

@@ -73,7 +73,8 @@ compute exactly this; they differ in who multiplies q by x.
   activation may be rounded to Q8_1) a product of `awq_mmq_from` rows or more (default 128) writes the device copy out as ggml's Q5_0
   blocks (`awq_to_q5_0`: d = s, the value q - z + 16, exact) into a scratch buffer and calls ggml's MMQ (about 2.4 us a row plus 0.34 ms
   a product for the copy): the 27B AWQ's prompt of 1024 tokens at 1055 tok/s against 540 in passes of 16 and 1136 by the old Q4_1 copy.
-  Under 'exact', passes of 16.
+  Under 'exact', passes of 16. (Ternary round 5) The copy stages a thread block's 256 blocks in shared memory and writes them as 16-byte
+  words: 0.34 -> 0.14 ms on 5120 -> 17408 (790-950 GB/s; written from each thread as 22 bytes in 2-byte stores it ran at 270-310).
 
 ### Where one gives way to the other
 
