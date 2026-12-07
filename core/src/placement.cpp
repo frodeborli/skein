@@ -115,7 +115,8 @@ std::string opt_val_of(const std::string &o) { size_t e = o.find('='); return e 
  *   what it holds: under a cgroup limit the cgroup's memory less its file pages (the page cache of the files read, which the kernel reclaims
  *   at the limit), else the process's own (Linux: its anonymous and shared resident memory; macOS: its physical footprint), after the
  *   allocator's free memory went back (malloc_trim). Free memory elsewhere on the machine is no limit, nor others' use of it.
- * SKEIN_TEST_HOST_LEFT (bytes left) and SKEIN_TEST_HOST_HELD (bytes the process holds, under the limit as found): test hooks */
+ * SKEIN_TEST_HOST_LEFT (bytes left), SKEIN_TEST_HOST_HELD (bytes the process holds, under the limit as found) and, Linux, SKEIN_TEST_CGROUP
+ * (a directory of a cgroup's files, the only level): test hooks */
 struct PPlan;
 static bool gpu_memory(const PPlan *pl, const DLDevice &d);
 /* (archs round 8) a target whose memory is this process's host memory: a CPU target here, not another machine's CPU (a skein-node's ggml-cpu, an
@@ -147,14 +148,15 @@ static std::vector<std::pair<uint64_t, uint64_t>> cgroup_limits()
 		fclose(m);
 		return ok;
 	};
-	if (FILE *f = fopen("/proc/self/cgroup", "r")) {
-		char line[4096];
-		while (fgets(line, sizeof line, f)) {
+	const char *fake = getenv("SKEIN_TEST_CGROUP");   /* (a test hook: a directory with memory.max, memory.current and memory.stat, the only level) */
+	if (FILE *f = fake ? nullptr : fopen("/proc/self/cgroup", "r"); f || fake) {
+		char line[4096] = "0::";
+		while (fake || fgets(line, sizeof line, f)) {
 			if (strncmp(line, "0::", 3)) continue;
 			std::string path(line + 3);
 			while (!path.empty() && (path.back() == '\n' || path.back() == '/')) path.pop_back();
 			for (;;) {
-				const std::string dir = "/sys/fs/cgroup" + path;
+				const std::string dir = fake ? std::string(fake) : "/sys/fs/cgroup" + path;
 				uint64_t mx = 0, cur = 0, fp = 0;
 				if (num(dir + "/memory.max", mx)) {
 					num(dir + "/memory.current", cur);
@@ -168,11 +170,12 @@ static std::vector<std::pair<uint64_t, uint64_t>> cgroup_limits()
 					r.push_back({ mx, cur > fp ? cur - fp : 0 });
 				}
 				size_t k = path.rfind('/');
-				if (path.empty() || k == std::string::npos) break;
+				if (fake || path.empty() || k == std::string::npos) break;
 				path.resize(k);
 			}
+			if (fake) break;
 		}
-		fclose(f);
+		if (f) fclose(f);
 	}
 #endif
 	return r;
