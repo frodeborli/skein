@@ -22,7 +22,8 @@ if (($argv[1] ?? '') === 'child') {   // one process: a Float32 product planned 
         'notice' => (bool)preg_grep('/' . preg_quote($argv[2], '/') . ': the probe of its Float32 products could not run 3 time/', $notices)]);
     exit;
 }
-$args = explode("\0", rtrim((string)file_get_contents('/proc/self/cmdline'), "\0"));
+$args = is_readable('/proc/self/cmdline') ? explode("\0", rtrim((string)file_get_contents('/proc/self/cmdline'), "\0"))
+    : preg_split('/\s+/', trim((string)shell_exec('ps -o args= -p ' . getmypid())));   // (macOS: no /proc; as deterministic_plan.phpt)
 $php = [];
 for ($i = 1; $i < count($args) && !str_ends_with($args[$i], '.php'); $i++) if ($args[$i] !== '-f') $php[] = escapeshellarg($args[$i]);
 $tmp = sys_get_temp_dir() . '/skein-f32class-' . getmypid();
