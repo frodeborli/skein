@@ -183,15 +183,25 @@ static std::vector<std::pair<uint64_t, uint64_t>> cgroup_limits()
 static uint64_t host_memory_cap()
 {
 	if (getenv("SKEIN_TEST_HOST_LEFT")) return UINT64_MAX;   /* (the test hook: only what is left) */
-	uint64_t cap = UINT64_MAX;
-	for (const auto &l : cgroup_limits()) cap = std::min(cap, l.first);
-	return cap != UINT64_MAX ? cap : host_total();
+	auto find = [] {
+		uint64_t cap = UINT64_MAX;
+		for (const auto &l : cgroup_limits()) cap = std::min(cap, l.first);
+		return cap != UINT64_MAX ? cap : host_total();
+	};
+	if (getenv("SKEIN_TEST_CGROUP")) return find();
+	static const uint64_t cap = find();   /* (the limit of the process: read once) */
+	return cap;
 }
-static uint64_t host_memory_left()
+static std::atomic<uint64_t> host_checks{0}, host_trims{0};   /* (process-wide, in placement()'s "host_memory": plans checked against what is left, and of these the
+                                                             * ones that trimmed the allocator first; a trim per plan made grad_fd.phpt's small plans 5 times slower) */
+static uint64_t host_memory_left(bool trim)
 {
 	if (const char *t = getenv("SKEIN_TEST_HOST_LEFT")) return strtoull(t, nullptr, 10);
 #ifdef __GLIBC__
-	malloc_trim(0);   /* (the allocator's free memory, back before it is counted) */
+	if (trim) malloc_trim(0);   /* (the allocator's free memory, back before it is counted: only when the plan would be refused without it, as it walks the
+	                             * heap: done for every plan with a host stage, grad_fd.phpt's thousands of small runs took 128 s instead of 24) */
+#else
+	(void)trim;
 #endif
 	const char *held_t = getenv("SKEIN_TEST_HOST_HELD");
 	auto lims = cgroup_limits();
@@ -1085,12 +1095,15 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		pl_place_free(&out);
 		return st;
 	}
+	bool have_left = false, trimmed = false;   /* (one reading per plan, whatever the number of host stages) */
+	uint64_t left = UINT64_MAX;
 	if (host_limit) for (size_t d = 0; d < ac.devs.size(); d++) {   /* (widen round 11) the host stages against what the process still has */
 		if (!local_host(ac.devs[d])) continue;
 		uint64_t need = 0;
 		for (uint32_t k = 0; k < out.n; k++) if (out.st[k].dev == ac.devs[d]) need += out.st[k].weights + out.st[k].state + out.st[k].acts;
 		if (!need) continue;
-		const uint64_t left = host_memory_left();
+		if (!have_left) { left = host_memory_left(false); have_left = true; host_checks++; }
+		if (left != UINT64_MAX && need > left + host_in[d] && !trimmed) { left = host_memory_left(true); trimmed = true; host_trims++; }   /* (only when it would refuse) */
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: %s needs %.2f GB of host memory; the process may still take %.2f GB (and its inputs there, %.2f GB)\n", ac.devs[d]->name, need / 1e9, left == UINT64_MAX ? -1.0 : left / 1e9, host_in[d] / 1e9);
 		if (left == UINT64_MAX || need <= left + host_in[d]) continue;
 		snprintf(err, sizeof err, "The program does not fit: its stages on %s need %.2f GB of host memory, and the process may still take %.2f GB (its cgroup's limit less what it holds) beside its inputs there (%.2f GB)",
@@ -2413,7 +2426,8 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 		else if ((unsigned char)*c < 0x20) smart_str_append_printf(&s, "\\u%04x", (unsigned char)*c);
 		else smart_str_appendc(&s, *c);
 	}
-	smart_str_appends(&s, "\",\"explain\":[");
+	smart_str_append_printf(&s, "\",\"host_memory\":{\"checks\":%" PRIu64 ",\"trims\":%" PRIu64 "}", host_checks.load(), host_trims.load());
+	smart_str_appends(&s, ",\"explain\":[");
 	{   /* one string per line */
 		const char *c = ex.s ? ZSTR_VAL(ex.s) : "";
 		bool open = false, any = false;
