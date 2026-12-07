@@ -66,10 +66,10 @@ old(take:1) > fast(add:12 matmul:12)
 old(take:1) > fast(add:12 matmul:12)
   The work runs mostly on fast; estimated T per run.
 -- training: 8 weights (Float32, used as Float16) with Adam, 4096 tokens
-fast(reshape:1 permute:15 broadcast_to:1 cast:47 sum:1 matmul:23 full:1 adamw:8)
+fast(permute:15 broadcast_to:1 cast:47 sum:1 matmul:23 adamw:8)
   The work runs on fast; estimated T per run.
   Nothing is kept on another device: everything fits on fast, the device estimated fastest for this program.
-old(cast:8) > fast(reshape:1 permute:15 broadcast_to:1 cast:31 sum:1 matmul:23 full:1) > old(cast:8 adamw:8)
+old(cast:8) > fast(permute:15 broadcast_to:1 cast:31 sum:1 matmul:23) > old(cast:8 adamw:8)
   The work runs mostly on fast; estimated T per run.
   Training state 'w0' on old: 4.0 MB, updated there once per step (the gradient comes in, the new values go out).
   Training state 'w1' on old: 4.0 MB, updated there once per step (the gradient comes in, the new values go out).
@@ -103,5 +103,5 @@ old(cast:8) > fast(reshape:1 permute:15 broadcast_to:1 cast:31 sum:1 matmul:23 f
   kept apart: m.w7 updated on old
   kept apart: v.w7 updated on old
   faster than without: true
-old(reshape:1 permute:15 broadcast_to:1 cast:47 sum:1 matmul:23 full:1 adamw:8)
+old(permute:15 broadcast_to:1 cast:47 sum:1 matmul:23 adamw:8)
   The work runs on old; estimated T per run.
