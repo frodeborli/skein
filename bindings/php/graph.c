@@ -331,8 +331,6 @@ DLManagedTensorVersioned *ps_host_copy(const DLManagedTensorVersioned *v)
 /* Runs graph g for the requested outputs (names[nreq]); values[i] is what the caller sees as output i (an Expression or a Tensor, for
  * aliasing: an output that is a Tensor, or an Input, is returned as that very object). into: destinations (computeInto) or NULL.
  * single: return the one result instead of a list. */
-static int obj_cmp(const void *a, const void *b) { uintptr_t x = (uintptr_t)*(zend_object *const *)a, y = (uintptr_t)*(zend_object *const *)b; return x < y ? -1 : x > y; }
-
 static void run_graph(sk_graph *g, HashTable *bindings, const char **names, zval *values, uint32_t nreq, zend_object **into, bool single, zval *return_value)
 {
 	run_inputs ri;
@@ -448,22 +446,11 @@ out:
 	if (job) sk_job_release(job);
 	if (dst) for (uint32_t i = 0; i < nreq; i++) ps_tensor_written(into[i]);   /* (the run wrote them: a host copy PHP read before is stale; after a failure too) */
 	if (bindings) {   /* (and the inputs it may have updated in place: a state, a training step's parameters and moments; a copy PHP made clean is read again) */
-		/* (ternary round 6) not again for an input that is a destination too (a Generator's states: 128 of the 27B's 131 inputs) */
-		zend_object **seen = NULL;
-		if (dst && nreq > 8) {
-			seen = emalloc(nreq * sizeof *seen);
-			memcpy(seen, into, nreq * sizeof *seen);
-			qsort(seen, nreq, sizeof *seen, obj_cmp);
-		}
 		zval *bv;
 		ZEND_HASH_FOREACH_VAL(bindings, bv) {
 			ZVAL_DEREF(bv);
-			if (Z_TYPE_P(bv) != IS_OBJECT || !buffers_is_tensor(Z_OBJ_P(bv))) continue;
-			zend_object *o = Z_OBJ_P(bv);
-			if (seen && bsearch(&o, seen, nreq, sizeof *seen, obj_cmp)) continue;
-			ps_tensor_written(o);
+			if (Z_TYPE_P(bv) == IS_OBJECT && buffers_is_tensor(Z_OBJ_P(bv))) ps_tensor_written(Z_OBJ_P(bv));
 		} ZEND_HASH_FOREACH_END();
-		if (seen) efree(seen);
 	}
 	run_inputs_free(&ri);
 	if (withp) zend_array_release(withp);
