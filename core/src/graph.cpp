@@ -3185,6 +3185,7 @@ SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_
 	sk_status st = placement_json(c->plan, n ? ins.data() : nullptr, b->names, json, req == g->last_req ? &g->last_in_place : nullptr, &g->last_in_place_on);
 	if (st == SK_OK && !json.empty() && json[0] == '{') json = "{\"metadata\":" + metadata_json(g) + ",\"policy\":" + (c->policy.empty() ? "null" : c->policy) + "," + json.substr(1);   /* (what describes the plan: the model's numerics, the resolved policy) */
 	if (st != SK_OK) return st;
+	project_placed(g, c);
 	*json_out = strdup(json.c_str());
 	return SK_OK;
 }

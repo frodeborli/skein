@@ -297,9 +297,10 @@ struct PlacedStage { std::string target, device, phys; uint64_t total = 0; Backe
 	std::vector<const void *> params; };   /* (archs round 9) params: the captured tensors a compiled stage reads (their data pointers) */
 /* try_only: false (nothing given) when another thread holds the plan (a placement asking about the other plans of its project) */
 bool placed_stages(void *plan, std::vector<PlacedStage> &out, bool try_only = false);
-/* (archs round 9) per target ("backend:device"), the captured tensors (data pointers) that graphs of g's project other than g hold there now, as
+/* (archs round 9) per target ("backend:device"), the captured tensors (data pointers) that the graphs of g's project (g's own plans too) hold there now, as
  * the project's accounting has them (their compiled plans, the weights on the device); a placement of g's program counts them as held already */
-std::map<std::string, std::set<const void *>> project_resident(const sk_graph *g);
+std::map<std::string, std::set<const void *>> project_resident(const sk_graph *g);   /* (and g's own plans, the one being placed included) */
+void project_placed(const sk_graph *g, const std::shared_ptr<Compiled> &c);   /* (archs round 9) g's placement made by Project::placement(): it holds what its stages hold */
 /* (archs round 9) the graph whose run is placing its program on this thread (set around a run: the placement is made at its first run) */
 extern thread_local const sk_graph *tl_run_graph;
 struct RunGraph { const sk_graph *was; explicit RunGraph(const sk_graph *g) : was(tl_run_graph) { tl_run_graph = g; } ~RunGraph() { tl_run_graph = was; } };

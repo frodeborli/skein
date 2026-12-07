@@ -1088,12 +1088,14 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 			pl->in_place_dev[d] = pl->in_place_on.count(ac.devs[d]->device) || (ac.devs[d]->kind == PL_CPU && pl->in_place_on.count("cpu"));
 		in.in_place = pl->in_place.get(); in.in_place_dev = pl->in_place_dev.get();
 	}
+	if (!tl_run_graph && getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: made for no graph (what its project holds not asked)\n");
 	if (tl_run_graph && !pl->params.empty()) {   /* (archs round 9) the weights the project's other graphs hold on a target now, as its accounting has
 		 * them (a graph of the same weights placed before): they cost this plan nothing there, and they take their part of the target's memory
 		 * whether this plan reads them or not. gpt-oss-120b's decode and prefill graphs were cut at different layers, and the second's 2.17 GB of
 		 * weights not held by the first did not fit the full 3090 ("no memory on ggml-cuda:0 for the weights"). Host targets: unchanged */
 		const uint32_t np = pl->prog->nparams;
 		std::map<std::string, std::set<const void *>> held = project_resident(tl_run_graph);
+		if (getenv("SKEIN_PLACE_DEBUG")) { size_t n = 0; for (auto &h : held) n += h.second.size(); fprintf(stderr, "placement: the project's other graphs hold %zu captured tensors on %zu targets\n", n, held.size()); }
 		pl->resident.assign((size_t)ac.devs.size() * np, 0);
 		bool any = false;
 		for (size_t d = 0; d < ac.devs.size(); d++) {

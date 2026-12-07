@@ -1130,6 +1130,60 @@ uint32_t pl_lookup_only(const sk_program *p, const DLManagedTensorVersioned *con
 }
 
 /* Plans the placement. false: err says why (a ValueError is thrown by the caller). */
+/* (archs round 9) the resident cut: each block of operations on the device that already holds its weights (in->resident: held there for
+ * another graph of the project; weights held nowhere: the first CPU target, where the other graph left them), operations without weights with
+ * the block before them (the first ones with the block after). For a model's second shape this is the first graph's split. false: no such
+ * chain (nothing held, no CPU target for the rest, or a block its device does not allow) */
+static bool resident_cut(const dpc *x, const pl_place_in *in, blk *out, uint32_t *nout)
+{
+	const pctx *c = x->c;
+	const sk_program *p = in->p;
+	int cpu = -1;
+	int *iv = NULL;
+	uint32_t n = 0;
+	bool ok = false;
+
+	if (!in->resident || x->M < 2) return false;
+	for (uint32_t d = 0; d < x->nd; d++) if (in->devs[d]->kind == PL_CPU) { cpu = (int)d; break; }
+	iv = emalloc(x->M * sizeof(int));
+	for (uint32_t k = 0; k + 1 < x->M; k++) {   /* per interval between two cut candidates: the device of its weights (-1: none) */
+		int dev = -1;
+		for (uint32_t q = x->cand[k]; q < x->cand[k + 1] && q < c->n && dev < 0; q++) {
+			const sk_step *st = &p->steps[c->op_step[q]];
+			for (uint32_t j = 0; j < st->noperands && dev < 0; j++) {
+				int32_t o = st->operands[j], pi = -1;
+				if (c->folded[o]) pi = fold_param(c, o);
+				else if (p->steps[o].kind == SK_STEP_PARAM) pi = p->steps[o].index;
+				if (pi < 0) continue;
+				for (uint32_t d = 0; d < x->nd && dev < 0; d++) if (in->resident[(size_t)d * p->nparams + pi]) dev = (int)d;
+				if (dev < 0) { if (cpu < 0) goto done; dev = cpu; }
+			}
+		}
+		iv[k] = dev;
+	}
+	{
+		int last = -1;
+		for (uint32_t k = 0; k + 1 < x->M; k++) { if (iv[k] < 0) iv[k] = last; else last = iv[k]; }
+		for (uint32_t k = x->M - 1; k-- > 0;) { if (iv[k] < 0) iv[k] = last; else last = iv[k]; }
+		if (last < 0) goto done;   /* (no weights at all) */
+	}
+	for (uint32_t k = 0; k + 1 < x->M; k++) {
+		if (n && out[n - 1].dev == iv[k]) { out[n - 1].last = k + 1; continue; }
+		if (n == 256) goto done;
+		out[n].first = k; out[n].last = k + 1; out[n].dev = iv[k]; n++;
+	}
+	for (uint32_t k = 0; k < n; k++) {
+		int d = out[k].dev;
+		if (!block_allowed(x, d, out[k].first, out[k].last)) goto done;
+		if (x->maxops[d] && x->cand[out[k].last] - x->cand[out[k].first] > x->maxops[d]) goto done;
+	}
+	*nout = n;
+	ok = true;
+done:
+	efree(iv);
+	return ok;
+}
+
 static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen)
 {
 	const sk_program *p = in->p;
@@ -1516,16 +1570,25 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 				have_mono = search(&x, true, &lim, blks_m, &nb_m, &cost_m);
 				have_free = nd > 1 && search(&x, false, &lim, blks_f, &nb_f, &cost_f);
 			}
-			if (!single && !have_mono && !have_free) { efree(u1); c.in_place_on = true; fit_error(&c, devs, nd, is_output, host_take, allow, err, errlen, &out->fit_detail); goto done_dp; }
+			blk br[256];
+			uint32_t nbr = 0;
+			double cost_r = INFINITY;
+			bool rbad[33] = { false };
+			bool have_res = in->mode != PL_PLACE_SINGLE && resident_cut(&x, in, br, &nbr) && chain_fits(&x, &lim, br, nbr, rbad, getenv("SKEIN_PLACE_DEBUG") != NULL, "resident", 0);
+			if (have_res) cost_r = chain_cost(&x, br, nbr);
+			if (!single && !have_mono && !have_free && !have_res) { efree(u1); c.in_place_on = true; fit_error(&c, devs, nd, is_output, host_take, allow, err, errlen, &out->fit_detail); goto done_dp; }
 			{   /* the plan that uses one device, if there is one; another plan has to be at least 10% faster to replace it, and interleaving 10% faster than one pass over the devices */
-				int pick = single ? 0 : have_mono ? 1 : 2;
-				double cur = single ? best_single : have_mono ? cost_m : cost_f;
+				int pick = single ? 0 : have_mono ? 1 : have_free ? 2 : 3;
+				double cur = single ? best_single : have_mono ? cost_m : have_free ? cost_f : cost_r;
 
 				if (have_mono && pick == 0 && cost_m < 0.9 * cur) { pick = 1; cur = cost_m; }
 				if (have_free && pick != 2 && cost_f < 0.9 * cur) { pick = 2; cur = cost_f; }
+				if (have_res && pick != 3 && cost_r <= cur) { pick = 3; cur = cost_r; }   /* (archs round 9) the split the held weights already have, when it costs no more */
+				if (getenv("SKEIN_PLACE_DEBUG") && have_res) fprintf(stderr, "placement: the resident cut (%u blocks) costs %.6f s, the best other plan %.6f s%s\n", nbr, cost_r, single ? best_single : have_mono ? cost_m : cost_f, pick == 3 ? ": taken" : "");
 				if (pick == 0) { memcpy(blks, bs, nbs * sizeof(blk)); nb = nbs; }
 				else if (pick == 1) { memcpy(blks, blks_m, nb_m * sizeof(blk)); nb = nb_m; }
-				else { memcpy(blks, blks_f, nb_f * sizeof(blk)); nb = nb_f; }
+				else if (pick == 2) { memcpy(blks, blks_f, nb_f * sizeof(blk)); nb = nb_f; }
+				else { memcpy(blks, br, nbr * sizeof(blk)); nb = nbr; }
 			}
 			efree(u1);
 			ok = true;

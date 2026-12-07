@@ -272,6 +272,9 @@ struct sk_project {
 	std::vector<Dev> devs;
 	std::atomic<bool> budgets{false};
 	std::map<const sk_graph *, Holder> holders;
+	/* (archs round 9) graphs whose placement was made by Project::placement() before they ran: their compiled stages hold weights on the devices
+	 * (a Generator places its step graph so at construction); project_resident() counts them with the holders */
+	std::map<const sk_graph *, std::weak_ptr<Compiled>> placed;
 	uint64_t leases = 0, refused = 0, waited = 0, evictions = 0;
 	bool is_default = false;
 	/* steps 5-6: turns per device (one running lease at a time, granted by rank, then first come), waiting leases, eviction */
@@ -1177,6 +1180,7 @@ void project_forget(sk_graph *g)
 		{
 			std::lock_guard<std::mutex> l(g->project->mu);
 			g->project->holders.erase(g);
+			g->project->placed.erase(g);
 			g->project->members.erase(g);
 			std::set<const void *> live;   /* (state moved to host memory that no graph of the project binds any more: forgotten) */
 			for (auto &h : g->project->holders) for (auto &x : h.second.st) live.insert(x.data);
@@ -1185,6 +1189,14 @@ void project_forget(sk_graph *g)
 		wake_all(g->project);   /* (what it held is free) */
 	}
 	if (g->in_default) { sk_project *d = default_project(); std::lock_guard<std::mutex> l(d->mu); d->holders.erase(g); }
+	if (!g->project) { sk_project *d = default_project(); std::lock_guard<std::mutex> l(d->mu); d->placed.erase(g); }
+}
+
+void project_placed(const sk_graph *g, const std::shared_ptr<Compiled> &c)
+{
+	sk_project *p = project_of(g);
+	std::lock_guard<std::mutex> l(p->mu);
+	p->placed[g] = c;
 }
 
 bool project_make_room(sk_graph *g)
@@ -1488,6 +1500,22 @@ std::map<std::string, std::set<const void *>> project_resident(const sk_graph *g
 	{
 		std::lock_guard<std::mutex> l(p->mu);
 		for (auto &h : p->holders) if (h.first != g) if (auto c = h.second.c.lock()) todo.push_back({ c, h.second.st });
+		for (auto &h : p->placed) if (h.first != g && !p->holders.count(h.first)) if (auto c = h.second.lock()) todo.push_back({ c, {} });
+	}
+	{   /* g's own plans (another shape of the same graph: a model's prefill and its decode step), and the stages the plan being placed has now (an
+		 * earlier placement of it: they keep their weights until the new ones replace them, and the new stages read those) */
+		sk_graph *gg = const_cast<sk_graph *>(g);
+		std::unique_lock<std::recursive_mutex> gl(gg->mu, std::try_to_lock);
+		if (gl.owns_lock()) {
+			std::set<std::shared_ptr<Compiled>> mine;
+			std::function<void(Bound *)> walk = [&](Bound *b) {
+				if (b->compiled) mine.insert(b->compiled);
+				for (auto &e : b->spec) if (e.second) mine.insert(e.second);
+				for (auto &e : b->expanded) if (e.second) walk(e.second.get());
+			};
+			for (auto &e : gg->cache) if (e.second) walk(e.second.get());
+			for (auto &c : mine) todo.push_back({ c, {} });
+		}
 	}
 	/* (the rows as refresh() makes them, without the project's lock; a placed plan another thread is placing now is left out: try_only) */
 	for (auto &t : todo)
