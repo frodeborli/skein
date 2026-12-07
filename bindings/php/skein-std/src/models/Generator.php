@@ -1253,6 +1253,21 @@ final class Generator
     }
 
     /**
+     * Whether a run that failed for memory may run as half the chunk: a backend's out-of-memory (RuntimeException), or (archs round 9) a refusal
+     * whose breakdown says the chunk's part is short: the weights and the state (the KV cache) fit what is available and half the activations
+     * would fit beside them. A refusal for the weights, or one without a breakdown (a project's: memory held by other models), is not halved: a
+     * smaller chunk cannot fix it, and each try may move other models' weights (PlacementMemoryTest round 103).
+     */
+    private static function halvingFits(\Throwable $e): bool
+    {
+        if (!$e instanceof \Skein\DoesNotFitException) return (bool)preg_match('/memory|does not fit|allocat/i', $e->getMessage());
+        $b = $e->breakdown;
+        if (!isset($b['weights'], $b['state'], $b['activations'], $b['available'])) return false;
+        $fixed = $b['weights'] + $b['state'];
+        return $fixed <= $b['available'] && $fixed + intdiv($b['activations'], 2) <= $b['available'];
+    }
+
+    /**
      * Feeds tokens without wanting an answer: through decoder() a chunk at a time, the rest in one run (or, with a backend that compiles per shape, in
      * runs of powers of two). A chunk that does not fit in the device's memory is halved, and the smaller chunk kept.
      */
@@ -1265,8 +1280,8 @@ final class Generator
             if ($this->bucketed) $t = 1 << (int)floor(log($t, 2));
             try {
                 $this->run(array_slice($tokens, $i, $t));
-            } catch (\RuntimeException $e) {
-                if ($t < 2 || !preg_match('/memory|does not fit|allocat/i', $e->getMessage())) throw $e;
+            } catch (\RuntimeException | \Skein\DoesNotFitException $e) {
+                if ($t < 2 || !self::halvingFits($e)) throw $e;
                 $this->chunk = intdiv($t, 2);   // (the run failed before it wrote anything)
                 continue;
             }
@@ -1317,8 +1332,8 @@ final class Generator
         $this->feed($prompt);
         try {
             $next = $this->nextFrom($tail, $sampler);
-        } catch (\RuntimeException $e) {   // (a chunk that does not fit, feed()'s halving: the tail but its last token fed, then that token alone)
-            if (count($tail) < 2 || !preg_match('/memory|does not fit|allocat/i', $e->getMessage())) throw $e;
+        } catch (\RuntimeException | \Skein\DoesNotFitException $e) {   // (a chunk that does not fit, feed()'s halving: the tail but its last token fed, then that token alone)
+            if (count($tail) < 2 || !self::halvingFits($e)) throw $e;
             $last = array_pop($tail);
             $this->feed($tail);
             $next = $this->nextFrom($last, $sampler);

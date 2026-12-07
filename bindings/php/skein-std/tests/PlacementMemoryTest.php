@@ -211,3 +211,27 @@ t('project (round 103): a run that runs out of memory on a device again each tim
     check(($thrown instanceof \Skein\DoesNotFitException || $thrown instanceof \RuntimeException) && str_contains($thrown->getMessage(), 'pass_delay_us=-2'), 'the error: ' . ($thrown ? get_class($thrown) . ': ' . $thrown->getMessage() : 'none'));
     check(microtime(true) - $t < 10 && (int)($mm[1] ?? 99) <= 4, sprintf('%.1f s, weights moved off %s times', microtime(true) - $t, $mm[1] ?? '?'));
 });
+
+t('placement memory (archs round 9): a Generator halves a prefill chunk on a refusal a smaller chunk can fix (the breakdown\'s weights and state fit what is available, and half the activations would fit beside them) and gives the tokens it gives uncapped; a refusal for the weights, or one where half the chunk would not fit either, is thrown at once (each try could move other models\' weights; the round-103 test above). A placed graph\'s out-of-memory became a DoesNotFitException in archs round 9, which the Generator did not halve at all', function () {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: it needs the ggml plugin's CPU device)\n"; return; }
+    $dir = __DIR__ . '/data/llama-tiny';
+    $prompt = array_map(fn($i) => 1 + $i % 50, range(0, 255));
+    $gen = fn($cap) => new Skein\models\Generator(load($dir, DType::Float32, project: new Skein\Project()), 512, ['backend' => 'auto', 'devices' => $cap === null ? ['ggml:ggml-cpu:0'] : ['ggml:ggml-cpu:0' => (int)$cap], 'prefillChunk' => 256]);
+    $toks = function ($g) use ($prompt) { $o = []; foreach ($g->generate($prompt, 4) as $t) $o[] = $t; return $o; };
+    $bd = fn(array $b) => json_encode(array_intersect_key($b, ['weights' => 1, 'state' => 1, 'activations' => 1, 'available' => 1]));
+    $want = $toks($gen(null));
+    // the weights do not fit: refused (by the step graph's placement, which the Generator makes first)
+    $b = null;
+    try { $gen(1024); } catch (Skein\DoesNotFitException $e) { $b = $e->breakdown; }
+    check($b !== null && $b['weights'] > $b['available'], 'weights short: ' . ($b === null ? 'not refused' : $bd($b)));
+    // room for the step graph, not for the 256-token chunk nor half of it: refused at once, the chunk kept
+    $g = $gen(($b['weights'] + $b['state'] + $b['activations']) * 1.05);
+    $c = null;
+    try { $toks($g); } catch (Skein\DoesNotFitException $e) { $c = $e->breakdown; }
+    check($c !== null && $g->chunk === 256 && $c['weights'] + $c['state'] + intdiv($c['activations'], 2) > $c['available'], 'half the chunk short too: ' . ($c === null ? 'not refused' : "chunk {$g->chunk}, " . $bd($c)));
+    // half the chunk's activations fit: halved, the same tokens
+    $g = $gen($c['weights'] + $c['state'] + intdiv($c['activations'] * 3, 4));
+    $got = null;
+    try { $got = $toks($g); } catch (Skein\DoesNotFitException $e) { $got = $e->getMessage() . ' ' . $bd($e->breakdown); }
+    check($got === $want && $g->chunk < 256, "activations short: chunk {$g->chunk}, tokens " . json_encode($got) . ' want ' . json_encode($want));
+});
