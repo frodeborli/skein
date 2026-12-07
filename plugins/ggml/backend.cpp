@@ -2066,7 +2066,11 @@ struct Tr {
 		};
 		for (uint32_t k = 0; k < p->nsteps; k++) {
 			const sk_step &x = p->steps[k];
-			if (x.kind != SK_STEP_PARAM || x.ndim != 2 || x.dims[0] <= 0 || x.dims[1] <= 0 || (x.dtype != SK_FLOAT32 && x.dtype != SK_FLOAT16 && x.dtype != SK_BFLOAT16)) continue;
+			/* (ternary round 3) a block-quantised table too (a GGUF file's token embeddings: Q2_0, Q4_K, Q6_K ...), read through its dequantisation:
+			 * ggml-cuda's get_rows dequantises the rows it takes. Before, it was looked up on the host (libskein's front), and a token on the device was read
+			 * back each step: the device loop waited for every step before it queued the next (bonsai-2 27B B = 1 on the RTX PRO 6000: 112.4 -> 116.7 tok/s) */
+			const bool qtab = SK_DTYPE_IS_QUANT(x.dtype) && gtype(x.dtype) != GGML_TYPE_COUNT && ggml_is_quantized(gtype(x.dtype));
+			if (x.kind != SK_STEP_PARAM || x.ndim != 2 || x.dims[0] <= 0 || x.dims[1] <= 0 || (x.dtype != SK_FLOAT32 && x.dtype != SK_FLOAT16 && x.dtype != SK_BFLOAT16 && !qtab)) continue;
 			if (x.dims[0] > (int64_t(1) << 24)) continue;   /* (rows indexed in Float32 by a guard: exact to 2^24) */
 			if (!check && !param_bytes(p, k)) continue;
 			bool ok = !out[k] && !rd[k].empty();
@@ -2074,7 +2078,7 @@ struct Tr {
 			for (auto &r : rd[k]) {
 				const sk_step &t = p->steps[r.first];
 				if (t.kind == SK_STEP_OP && t.op == SKOP_CAST && (t.dtype == SK_FLOAT32 || t.dtype == SK_FLOAT16 || t.dtype == SK_BFLOAT16) && rows_only(r.first)) casts.push_back(r.first);
-				else if (!a_take(r.first, r.second)) ok = false;
+				else if (qtab || !a_take(r.first, r.second)) ok = false;   /* (a block table's rows are taken through its cast to a float dtype only) */
 			}
 			if (!ok) continue;
 			lookup[k] = 1;
