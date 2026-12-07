@@ -7886,6 +7886,34 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		}
 	}
 	auto t_up = std::chrono::steady_clock::now();
+	/* (archs round 8) on a device in host memory (ggml-cpu), a weight uploaded as it is from a captured tensor in host memory (a mapped model file)
+	 * is read where it is, as a host input is: no copy next to the mapping. gpt-oss-120b's ggml-cpu stage held its 39.75 GB of weights twice
+	 * (the file's pages and an anonymous copy) and the process was killed at its 40 GB limit while the stages were made; gpt-oss-20b with 5.9 GB
+	 * on ggml-cpu peaked at 8.3 GB anonymous. SKEIN_GGML_COPY_WEIGHTS=1: copied, as before */
+	std::set<ggml_tensor *> in_place_w;
+	static const bool copy_weights = getenv("SKEIN_GGML_COPY_WEIGHTS") && atoi(getenv("SKEIN_GGML_COPY_WEIGHTS"));
+	if (pl->host_mem && !copy_weights && p->params) {
+		const size_t al = ggml_backend_buft_get_alignment(ggml_backend_get_default_buffer_type(pl->be));
+		for (auto &wp : pl->wparams) {
+			ggml_tensor *w = wp.second;
+			const DLManagedTensorVersioned *t = p->params[wp.first];
+			if (w->data || w->view_src || shared.count(w) || !t || !rereadable(pl.get(), wp.first) || !p->param_paths || !p->param_paths[wp.first]) continue;   /* (a mapped file's only: a buffer the caller may write to stays a copy) */
+			const uint8_t *at = (const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset;
+			const size_t nb = ggml_nbytes(w);
+			if ((uintptr_t)at % al) continue;   /* (the bytes the upload below would copy: ggml_nbytes(w) from at) */
+			ggml_backend_buffer_t hb = ggml_backend_cpu_buffer_from_ptr((void *)at, nb);
+			if (!hb) continue;
+			ggml_backend_buffer_set_usage(hb, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+			pl->mbufs.push_back(hb);
+			w->data = (void *)at; w->buffer = hb;
+			in_place_w.insert(w);
+		}
+		if (getenv("SKEIN_GGML_TRACE")) {   /* stderr: the weights read in place, and why the others were not */
+			size_t in = 0, out = 0, nofile = 0;
+			for (auto &wp : pl->wparams) { size_t nb = ggml_nbytes(wp.second); if (in_place_w.count(wp.second)) in += nb; else { out += nb; if (!p->param_paths || !p->param_paths[wp.first]) nofile += nb; } }
+			fprintf(stderr, "weights read in place %.1f MiB, copied %.1f MiB (%.1f MiB of them not from a mapped file)\n", in / 1048576.0, out / 1048576.0, nofile / 1048576.0);
+		}
+	}
 	std::vector<ggml_tensor *> own_t;   /* the weights this plan places on the device itself */
 	for (ggml_tensor *t = ggml_get_first_tensor(pl->wctx); t; t = ggml_get_next_tensor(pl->wctx, t)) if (!t->data && !t->view_src) own_t.push_back(t);
 	bool any_own = !own_t.empty();
@@ -7930,7 +7958,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		}
 		pl->held.push_back(own);
 		std::lock_guard<std::mutex> lk(wcache_mu);
-		for (auto &kv : pl->wkey) if (!shared.count(kv.first)) { wcache[kv.second] = { own, kv.first->buffer, kv.first->data }; }
+		for (auto &kv : pl->wkey) if (!shared.count(kv.first) && !in_place_w.count(kv.first)) { wcache[kv.second] = { own, kv.first->buffer, kv.first->data }; }   /* (one read in place: each plan maps it itself) */
 	}
 	for (auto &h : pl->held) h->users.insert(pl.get());
 	Upload up(pl->dev);   /* (widen round 4) through pinned staging memory where the device has it */
@@ -7939,7 +7967,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		GT *gt = t ? gt_of(t) : nullptr;
 		if (gt && (gt->dev == pl->dev || (gt->layout == LAYOUT_PLAIN && gt->t->type == wp.second->type && ggml_nbytes(gt->t) == ggml_nbytes(wp.second) && contiguous(t->dl_tensor))))
 			pl->dev_params.push_back({ gt, wp.second, gt->wver });   /* (a shared one too: this plan may run without its owner; another device's: through the host) */
-		if (shared.count(wp.second)) continue;
+		if (shared.count(wp.second) || in_place_w.count(wp.second)) continue;
 		if (!t) return fail(SK_E_INVALID_ARGUMENT, "ggml: the plan needs the captured tensors (SK_BACKEND_CONST_PARAMS)");
 		if (gt && gt->dev == pl->dev) { ggml_backend_tensor_copy(gt->t, wp.second); continue; }
 		if (t->dl_tensor.device.device_type != kDLCPU || !contiguous(t->dl_tensor)) {   /* (another device's tensor, or a strided view: packed through the host) */
