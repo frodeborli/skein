@@ -240,9 +240,6 @@ struct sk_graph {
 	std::mutex out_ix_mu;                      /* (round 88) out_names by name (sk_run: the outputs asked for, found without comparing every name) */
 	std::unordered_map<std::string_view, uint32_t> out_ix;
 	std::vector<uint32_t> last_out;            /* (ternary round 6) the outputs the last call asked for by name: the next asks for the same (checked by name) */
-	std::mutex bmap_mu;                        /* (ternary round 6) binding_map()'s last map (graph.cpp, check_dims): for each input, its binding's index among the last call's */
-	std::vector<int> bmap;
-	size_t bmap_n = 0;
 	std::shared_ptr<sk::Pipeline> pipeline;    /* run.cpp: the stages its batched calls go through (made at the first) */
 	bool batch_member = false;                 /* a graph that runs coalesced calls (it is not batched again) */
 	std::shared_ptr<sk::GraphConfig> config = std::make_shared<sk::GraphConfig>();   /* sk_graph_config(): shared with the graphs it runs internally */

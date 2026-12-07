@@ -1324,42 +1324,15 @@ static bool check_unknown(Bound *b, const sk_binding *bindings, size_t n, const 
 	return true;
 }
 
-/* (ternary round 6) for each input of g (g->ins), the index of its binding among b[n] (-1: none; the first of a name). The last call's map
- * when its names are the same (a Generator's call every step: 131 names of the 27B's), checked by name; else made by name */
-static void binding_map(sk_graph *g, const sk_binding *b, size_t n, std::vector<int> &out)
-{
-	std::lock_guard<std::mutex> l(g->bmap_mu);
-	/* the same: each input's binding has its name, and every binding is one of them (so an input without one still has none) */
-	bool same = g->bmap_n == n && g->bmap.size() == g->ins.size();
-	size_t found = 0;
-	for (size_t i = 0; same && i < g->bmap.size(); i++) {
-		int k = g->bmap[i];
-		if (k < 0) continue;
-		same = (size_t)k < n && b[k].name && g->in_names[i] == b[k].name;
-		found++;
-	}
-	if (!same || found != n) {
-		std::unordered_map<std::string_view, int> at;
-		at.reserve(n);
-		for (size_t k = 0; k < n; k++) if (b[k].name) at.emplace(b[k].name, (int)k);
-		g->bmap.assign(g->ins.size(), -1);
-		for (size_t i = 0; i < g->ins.size(); i++) { auto it = at.find(g->in_names[i]); if (it != at.end()) g->bmap[i] = it->second; }
-		g->bmap_n = n;
-	}
-	out = g->bmap;
-}
-
 static bool check_dims(sk_graph *g, const sk_binding *bindings, size_t n)
 {
 	if (g->dims.empty()) return true;
-	std::vector<int> bm;
-	binding_map(g, bindings, n, bm);
 	for (size_t q = 0; q < g->ins.size(); q++) {
 		sk_expr *x = g->ins[q];
 		const DLManagedTensorVersioned *t = nullptr;
 
 		if (!x->dim_names) continue;
-		if (bm[q] >= 0 && bindings[bm[q]].value.kind == SK_OPERAND_TENSOR) t = bindings[bm[q]].value.u.tensor;
+		for (size_t i = 0; i < n; i++) if (bindings[i].name && g->in_names[q] == bindings[i].name && bindings[i].value.kind == SK_OPERAND_TENSOR) t = bindings[i].value.u.tensor;
 		if (!t) continue;
 		for (int i = 0; i < x->t.ndim && i < t->dl_tensor.ndim; i++) {
 			if (!x->dim_names[i]) continue;
@@ -1931,6 +1904,8 @@ static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings
 		rp.ins.clear();
 	}
 	m.valid = false;
+	/* (ternary round 6) the dimensions' bounds checked here: a call as the memo's has the shapes of a call that passed them (7 us a call of the 27B's) */
+	if (!check_dims(g, bindings, nb)) return last_status();
 	uint64_t gen = sk::selection_gen.load();
 	sk_status st = prepare_bound_full(g, b, bindings, nb, rp);
 	if (st != SK_OK || !rp.c || placement_requested(g->options) || rp.b->names.size() != nb) return st;   /* (every binding an input: an unknown name is an error each time) */
@@ -2178,7 +2153,6 @@ sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const s
 		if (!slot) { g->cache.erase(req); return last_status(); }
 		if (getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] libskein: program of %u steps %.2f s\n", slot->prog->p.nsteps, std::chrono::duration<double>(std::chrono::steady_clock::now() - tb).count());
 	}
-	if (!check_dims(g, inputs, ninputs)) return last_status();
 	for (uint32_t i : req) rp.names.push_back(g->out_names[i].c_str());
 	sk_status st = prepare_bound(g, slot.get(), inputs, ninputs, rp);
 	while (st != SK_OK && tl_plan_declined && g->default_soft && g->default_stage < 3) st = default_fall_back(g, slot.get(), inputs, ninputs, rp);
