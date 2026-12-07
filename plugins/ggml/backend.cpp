@@ -1102,6 +1102,8 @@ struct Plan {
 	bool f16_sums = false;                  /* option f16_sums=on: the Float16 products of many rows summed in Float16 (vision.cu), not Float32 */  /* options conv2d_kernel=off, group_norm_kernel=off, upsample_kernel=off, attention_kernel=off: ggml's operations instead of the plugin's own (vision.cu) */
 	bool conv_slots = true;                 /* option conv_slots=off: a slot pool's convolution states gathered, windowed and written back (no skein_conv_slots) */
 	bool gdn_slots = true;                  /* option gdn_slots=off: a slot pool's gated delta states gathered and written back (no gdn_slots.cu) */
+	bool q8k_direct = true;                 /* (ternary round 3) option q8k_direct=off: ggml-cuda's MMQ of a Q4_K/Q5_K weight (more than 8 rows) reads the Q8_1
+	                                         * activation's values dequantised (q8_round), not its source */
 	int64_t q2s_from = 3, q2s_to = 16;      /* (ternary round 2) option q2s_rows=<from>:<to> | none: on ggml-cuda, the activation rows for which a Q2_0
 	                                         * product under numerics 'llama.cpp' or 'mixed' is the plugin's own (ternary.cu: int8 tensor cores, a fixed
 	                                         * order) instead of ggml's MMVQ/MMQ. The default from the 27B's shapes on a 3090 and an RTX PRO 6000
@@ -3712,8 +3714,8 @@ bool Tr::step(uint32_t i)
 				ggml_type wq = wt->type;
 				bool q8_dot = aq && (!cpu || wq == GGML_TYPE_Q4_0 || wq == GGML_TYPE_Q5_0 || wq == GGML_TYPE_Q8_0 || wq == GGML_TYPE_Q4_1 || wq == GGML_TYPE_Q5_1);
 				/* ggml quantises the activation itself (to the same q and d, but where x / d is within an ulp of a half-integer: its division or rounding mode;
-				 * within the contract of Q8_1's products): give it the unquantised source, no quantise/dequantise pair. Not for MMQ's Q4_K/Q5_K (more than 8
-				 * rows on CUDA: their minimums take the float sum of what they are given, which must then be the dequantised values) */
+				 * within the contract of Q8_1's products): give it the unquantised source, no quantise/dequantise pair. MMQ's Q4_K/Q5_K (more than 8 rows on
+				 * CUDA) take it too from ternary round 3 (below) */
 				int64_t rows = ggml_nelements(v[s.operands[0]].t) / v[s.operands[0]].t->ne[0];
 				auto mf = pl->mmq_from.find((int)wq);
 				if (cuda && q8_dot && !float_qmm && mf != pl->mmq_from.end() && mf->second > 0 && rows >= mf->second && rows <= 8 && wt->ne[2] == 1 && wt->ne[3] == 1) mmq_pad = 9 - rows;
@@ -3727,7 +3729,13 @@ bool Tr::step(uint32_t i)
 #ifdef SKEIN_GGML_HAS_Q2_0
 				q2 = wq == GGML_TYPE_Q2_0;
 #endif
-				if (q8_dot && !float_qmm && (cpu || (rows <= 8 && !mmq_pad) || q2 || wq == GGML_TYPE_Q8_0 || wq == GGML_TYPE_Q6_K || wq == GGML_TYPE_Q4_0 || wq == GGML_TYPE_Q5_0)) direct = true;
+				/* (ternary round 3) Q4_K and Q5_K on ggml-cuda too: ggml 1.0's MMQ quantisation (quantize_mmq_q8_1, layout DS4 for these) quantises the
+				 * source as llama.cpp does (d of each 32 values in Float32, d and d times the sum of the quantised values kept in Float16): not the cast's
+				 * dequantised values' bits (1e-5 to 4e-5 of the largest value apart), as near the reference's product of the cast (both about 2e-4,
+				 * tests/ggml/q8k_direct.phpt). The dequantised values were given before, and q8_round's pass before each product (3.2 ms of Llama 3.1
+				 * 8B's prefill of 512) is gone; option q8k_direct=off keeps it */
+				const bool k_direct = cuda && pl->q8k_direct && (wq == GGML_TYPE_Q4_K || wq == GGML_TYPE_Q5_K);
+				if (q8_dot && !float_qmm && (cpu || (rows <= 8 && !mmq_pad) || q2 || k_direct || wq == GGML_TYPE_Q8_0 || wq == GGML_TYPE_Q6_K || wq == GGML_TYPE_Q4_0 || wq == GGML_TYPE_Q5_0)) direct = true;
 #if defined(SKEIN_GGML_CUDA_KERNELS) && defined(SKEIN_GGML_HAS_Q2_0)
 				/* (ternary round 2) a Q2_0 weight under the Q8_1 products ('llama.cpp', 'mixed'), q2s_rows activation rows, ggml-cuda: the plugin's own
 				 * product (ternary.cu): the same Q8_1 quantisation of the activation's source and integer sums, by the int8 tensor cores, the blocks
@@ -7580,6 +7588,11 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		std::string v = options[i] + 9;
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
 		pl->add_norm = !(v == "off" || v == "false" || v == "0");
+	}
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "q8k_direct=", 11)) {
+		std::string v = options[i] + 11;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		pl->q8k_direct = !(v == "off" || v == "false" || v == "0");
 	}
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "gdn_slots=", 10)) {
 		std::string v = options[i] + 10;
