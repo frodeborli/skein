@@ -298,10 +298,14 @@ uint64_t fnv(const std::string &s, uint64_t h)
 	return h;
 }
 
+/* the file of a key: named by the key without libskein's build (its first line), so that a part made by another build replaces the file of the
+ * build before (the cache holds one value per part and weights, not one per build: a developer's rebuilds of the 27B wrote 3.2 GB each) */
 std::string cache_path(const std::string &dk)
 {
+	size_t nl = dk.find('\0');
+	const std::string body = nl == std::string::npos ? dk : dk.substr(nl + 1);
 	char name[48];
-	snprintf(name, sizeof name, "/fold/%016" PRIx64 "%016" PRIx64 ".bin", fnv(dk, 1469598103934665603ull), fnv(dk, 0x9e3779b97f4a7c15ull));
+	snprintf(name, sizeof name, "/fold/%016" PRIx64 "%016" PRIx64 ".bin", fnv(body, 1469598103934665603ull), fnv(body, 0x9e3779b97f4a7c15ull));
 	return std::string(host_api.cache_dir()) + name;
 }
 
