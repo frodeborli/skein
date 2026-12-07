@@ -98,6 +98,7 @@ void pl_profile_for(pl_target *t, const skj *doc, pl_prof *p, void (*probe)(void
 
 /* ---- the planner ---- */
 enum { PL_PLACE_AUTO, PL_PLACE_PIPELINE, PL_PLACE_SINGLE, PL_PLACE_REPLICATE };
+enum { PL_HOME_NONE = -1, PL_HOME_HOST = -2, PL_HOME_OTHER = -3 };
 
 typedef struct {
 	const sk_program *p;
@@ -141,6 +142,11 @@ typedef struct {
 	/* optional (archs round 10), ndev x nparams: block-quantised captured tensors target d holds dequantised (sk_backend.weight_as_is): their
 	 * conversion counts at its converted size there under every numerics. NULL: none */
 	const bool *dequant;
+	/* optional (widen round 11): where the memory of an input (ninputs) and of a result's destination (nsteps, the program's outputs) is: a target's
+	 * index, PL_HOME_HOST (host memory), PL_HOME_OTHER (a device no target is), PL_HOME_NONE (not known: no cost). A stage on another target moves
+	 * it every run (an input in, a result out): its time counts that, so an optimizer update is not kept on the CPU while its state lives on the GPU
+	 * (the state went both ways every step). NULL: not known */
+	const int32_t *input_home, *out_home;
 	const bool *off;                   /* internal (pl_place): nsteps, steps that another stage of the plan computes (the planner leaves them out) */
 	void (*probe)(void *ctx, pl_target *t);
 	void *ctx;

@@ -381,6 +381,10 @@ struct PPlan {
 	std::set<std::string> in_place_on;
 	/* (widen round 10) per step, a result whose destination at the first run was in a GPU's memory; per input and per target, made by plan_placement() */
 	std::unique_ptr<bool[]> out_away, input_away, host_dev;
+	/* (widen round 11) per program output step: the device of its destination at the first run ("" host memory); per input and per output step:
+	 * where that memory is (plc.h's input_home, out_home), made by plan_placement() */
+	std::map<int32_t, std::string> out_dev;
+	std::unique_ptr<int32_t[]> input_home, out_home;
 	std::vector<const DLManagedTensorVersioned *> params;
 	std::vector<const char *> param_paths;
 	std::vector<uint64_t> param_offsets;
@@ -947,13 +951,22 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 				conv_emul = 3 * (conv_extra + wsz) + 5 * res;
 			}
 		}
+		/* (widen round 11) ggml-cuda runs a Float32 conv2d with the plugin's own kernel too (vision.cu, staged in its own scratch: no columns in the
+		 * graph; SKEIN_GGML_NO_F32_CONV=1: im2col, as before); conv2d_grad elsewhere makes the columns of x and their gradient (two of conv2d's) */
+		bool own_cuda = conv_implicit || (s.op == SKOP_CONV2D && p->steps[s.operands[0]].dtype == SK_FLOAT32 && s.noperands >= 2 && p->steps[s.operands[1]].dtype == SK_FLOAT32 && !getenv("SKEIN_GGML_NO_F32_CONV"));
+		if (s.op == SKOP_CONV2D_GRAD && s.noperands == 3 && p->steps[s.operands[0]].ndim == 4 && p->steps[s.operands[2]].ndim == 4) {
+			auto dm = [&](int32_t k, int a) { int64_t v = dmax[(size_t)k * SK_MAX_NDIM + a]; return (uint64_t)(v > 0 ? v : 1); };
+			const int32_t dy = s.operands[0], w = s.operands[2];
+			conv_extra = 2 * 4 * dm(dy, 0) * dm(dy, 2) * dm(dy, 3) * dm(w, 1) * dm(w, 2) * dm(w, 3);
+			own_cuda = true;
+		}
 		BackendRec *had = nullptr;
 		for (size_t d = 0; d < nd; d++) {
 			BackendRec *be = (BackendRec *)ac.devs[d]->user;
 			sk_program askd = be && (be->b.flags & SK_BACKEND_STATIC_SHAPES) ? sp : *p;
 			askd.device = ac.devs[d]->device;   /* (compiler round 1: the device asked about: a generated kernel is claimed per device) */
 			const sk_program *ask = &askd;
-			if (be && conv_extra && strcmp(ac.devs[d]->backend, "reference") && !(conv_implicit && ac.devs[d]->kind == PL_CUDA) && backend_claims(be, ask, i, nullptr, 0))
+			if (be && conv_extra && strcmp(ac.devs[d]->backend, "reference") && !(own_cuda && ac.devs[d]->kind == PL_CUDA) && backend_claims(be, ask, i, nullptr, 0))
 				peak[(size_t)i * nd + d] = conv_extra + (ac.devs[d]->emulated_f32 ? conv_emul : 0);
 			if (!be || backend_claims(be, ask, i, nullptr, 0)) continue;
 			if (!have || (s.op == SKOP_SCAN && be != had)) {   /* (a loop: per backend, which claims the named operations in it or not) */
@@ -1104,6 +1117,22 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 				pl->input_away[j] = inputs[j] && !device_is_host(inputs[j]->dl_tensor.device) && gpu_memory(pl, inputs[j]->dl_tensor.device);
 		}
 		if (anyh) { in.host_dev = pl->host_dev.get(); in.input_away = pl->input_away.get(); in.out_away = pl->out_away.get(); }
+	}
+	if (!getenv("SKEIN_PLACE_NO_HOME_COST")) {   /* (widen round 11) where the inputs and the destinations are: a stage elsewhere moves them every run */
+		auto named = [&](const std::string &n) -> int32_t { for (size_t d = 0; d < ac.devs.size(); d++) if (n == ac.devs[d]->device) return (int32_t)d; return PL_HOME_OTHER; };
+		pl->input_home.reset(); pl->out_home.reset();
+		if (inputs) {
+			pl->input_home.reset(new int32_t[pl->prog->ninputs + 1]);
+			for (uint32_t j = 0; j < pl->prog->ninputs; j++)
+				pl->input_home[j] = !inputs[j] || !inputs[j]->dl_tensor.data ? PL_HOME_NONE : device_is_host(inputs[j]->dl_tensor.device) ? PL_HOME_HOST : named(device_name_of(inputs[j]->dl_tensor.device));
+			in.input_home = pl->input_home.get();
+		}
+		if (!pl->out_dev.empty()) {
+			pl->out_home.reset(new int32_t[pl->prog->nsteps + 1]);
+			for (uint32_t i = 0; i <= pl->prog->nsteps; i++) pl->out_home[i] = PL_HOME_NONE;
+			for (const auto &o : pl->out_dev) pl->out_home[o.first] = o.second.empty() ? PL_HOME_HOST : named(o.second);
+			in.out_home = pl->out_home.get();
+		}
 	}
 	if (pl->in_place && !getenv("SKEIN_PLACE_NO_IN_PLACE")) {   /* (SKEIN_PLACE_NO_IN_PLACE=1: such results counted as any other, as before round 10) */
 		pl->in_place_dev.reset(new bool[ac.devs.size() + 1]());
@@ -2178,6 +2207,12 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 				}
 			}
 			if (getenv("SKEIN_PLACE_DEBUG") && !pl->placed) { uint32_t nd = 0; for (uint32_t k = 0; outputs && k < pp->noutputs; k++) nd += outputs[k] != nullptr; fprintf(stderr, "placement: first run, %u of %u results with destinations\n", nd, pp->noutputs); }
+			if (outputs && pl->out_dev.empty()) {   /* (widen round 11) where the destinations are (a stage elsewhere moves its results there every run) */
+				for (uint32_t k = 0; k < pp->noutputs; k++) {
+					const DLManagedTensorVersioned *o = outputs[k];
+					if (o && o->dl_tensor.data) pl->out_dev[(int32_t)pp->outputs[k]] = device_is_host(o->dl_tensor.device) ? std::string() : device_name_of(o->dl_tensor.device);
+				}
+			}
 			if (outputs && !pl->out_away) {   /* (destinations in a GPU's memory: a host stage makes those results and copies them through the host) */
 				std::unique_ptr<bool[]> aw(new bool[pp->nsteps + 1]());
 				bool anyw = false;

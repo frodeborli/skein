@@ -53,6 +53,7 @@ typedef struct {
 	bool in_place_on;                  /* (widen round 10) the results written into an input's memory (in->in_place) are not state: a stage on the device of that memory */
 	const bool *res_now;               /* (archs round 9) nparams: the captured tensors held on the stage's device already (in->resident's row), or NULL */
 	const bool *dq_now;                /* (archs round 10) nparams: the block-quantised ones the stage's device holds dequantised (in->dequant's row), or NULL */
+	bool in_place_held;                /* (widen round 11) such results counted among the activations unless SKEIN_PLACE_IN_PLACE_FREE=1 */
 } pctx;
 
 /* the size of dimension `ax` of `s`: its declared size, the named bound, or what the actual input had, or the assumed extent */
@@ -161,6 +162,7 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 
 	memset(c, 0, sizeof *c);
 	c->in = in;
+	c->in_place_held = getenv("SKEIN_PLACE_IN_PLACE_FREE") == NULL;   /* (widen round 11: counted, as round 10; the plugin remakes its graph memory without them when it can, not always: llama-tiny held 75 KB over its estimate without) */
 	/* the extent of unknown dimensions: the largest actual input dimension that is unknown at build time, and the largest bound */
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		const sk_step *s = &p->steps[i];
@@ -630,12 +632,15 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
 		if (e > a->exec) a->exec = e;
 	}
 	if (c->bytes_max[q] > a->named && param_sized(c, s)) a->named = c->bytes_max[q];
-	if ((is_output[slot] && !pool_write(c, s, c->bytes_max[q])) || c->to_off[slot]) { a->state += in_place_write(c, slot) ? 0 : c->bytes_max[q]; a->outs += c->bytes_max[q]; }
+	/* (widen round 11) a result written into an input's memory on its device is computed there: the ggml plugin binds it before it lays out the
+	 * graph (an optimizer's copies of the weights and moments made nothing), so it is no value of the graph's either */
+	if ((is_output[slot] && !pool_write(c, s, c->bytes_max[q])) || c->to_off[slot]) { a->state += in_place_write(c, slot) ? 0 : c->bytes_max[q]; a->outs += in_place_write(c, slot) && !c->in_place_held ? 0 : c->bytes_max[q]; }
 	if (c->host_stage && c->in->out_away && is_output[slot] && c->in->out_away[slot]) a->state += c->bytes_max[q];
 	if (c->out_res) {
-		a->state += c->out_res[slot] - (c->in_place_on && c->in_place_res ? c->in_place_res[slot] : 0);
+		uint64_t ip = c->in_place_on && c->in_place_res ? c->in_place_res[slot] : 0;
+		a->state += c->out_res[slot] - ip;
 		if (c->host_stage && c->away_res) a->state += c->away_res[slot];
-		a->outs += c->out_res[slot];
+		a->outs += c->out_res[slot] - (c->in_place_held ? 0 : ip);
 	}
 	if (c->bytes_max[q] > a->maxstep) a->maxstep = c->bytes_max[q];
 	if (c->cross_max[q] + a->outs > a->peak) a->peak = c->cross_max[q] + a->outs;
@@ -843,6 +848,7 @@ typedef struct {
 	uint64_t *mem_dev[32];             /* (archs round 9) per device with weights held already (in->resident): mem on it, those weights free; NULL: mem as above */
 	uint32_t *bad;                     /* (nd+1) x (n+1): positions before q that do not allow the device */
 	double *tp;                        /* (nd+1) x (n+1): prefix sums of the time of the operations on the device */
+	double *xt;                        /* (widen round 11) nd x M x M: moving the inputs and results of the block whose memory is elsewhere (NULL: none) */
 	const pl_prof *pr;                 /* nd profiles */
 	uint32_t maxops[33];               /* per device: the most operations a block may have (0: any) */
 	double pen;                        /* what a block costs besides its time: a gain has to be worth it */
@@ -858,10 +864,66 @@ static double hop_time(const dpc *x, int a, int b, uint64_t bytes)
 	return h;
 }
 
+/* (widen round 11) what a stage on target d pays every run for a value of `bytes` whose memory is at `home` (plc.h's input_home): nothing
+ * there or between host memory and a host target, else a hand-over through the host on each side that is a GPU's. Without it a plan kept an
+ * optimizer update on the CPU while its state lived on the GPU: the state went down and back up every step, and the estimate did not see it */
+static double home_cost(const pl_place_in *in, const pl_prof *pr, uint32_t nd, int32_t home, uint32_t d, uint64_t bytes)
+{
+	bool dh = in->devs[d]->kind == PL_CPU, hh = home == PL_HOME_HOST || (home >= 0 && (uint32_t)home < nd && in->devs[home]->kind == PL_CPU);
+	double t = 0, link = 0, lat = 0;
+
+	if (home == PL_HOME_NONE || (home >= 0 && (uint32_t)home == d) || (dh && hh)) return 0;
+	if (!dh) t += pr[d].hop_lat + (pr[d].link > 0 ? (double)bytes / pr[d].link : 0);
+	if (home >= 0 && (uint32_t)home < nd) { if (!hh) t += pr[home].hop_lat + (pr[home].link > 0 ? (double)bytes / pr[home].link : 0); return t; }
+	if (home != PL_HOME_OTHER) return t;
+	for (uint32_t e = 0; e < nd; e++) if (in->devs[e]->kind != PL_CPU && pr[e].link > link) { link = pr[e].link; lat = pr[e].hop_lat; }   /* (a device no target is: as the best link listed) */
+	return t + (link > 0 ? lat + (double)bytes / link : 0);
+}
+
+/* (widen round 11) per device and position: what the results the operation at the position makes cost to move to their destinations
+ * (nd x n; NULL when no destination is known) */
+static double *home_results(const pctx *c, const pl_prof *pr, uint32_t nd)
+{
+	const pl_place_in *in = c->in;
+	const sk_program *p = in->p;
+	double *rt;
+
+	if (!in->out_home || !c->n) return NULL;
+	rt = ecalloc((size_t)nd * c->n + 1, sizeof(double));
+	for (uint32_t k = 0; k < p->noutputs; k++) {
+		int32_t st = p->outputs[k], q;
+		const sk_step *o = &p->steps[st];
+		if (in->out_home[st] == PL_HOME_NONE) continue;
+		q = c->step_pos[o->kind == SK_STEP_OP && o->op == SKOP_RESULT && o->noperands == 1 ? o->operands[0] : st];
+		if (q < 0) continue;
+		for (uint32_t d = 0; d < nd; d++) rt[(size_t)d * c->n + q] += home_cost(in, pr, nd, in->out_home[st], d, step_bytes(c, o, false));
+	}
+	return rt;
+}
+
+/* (widen round 11) adds to acc[d] what the operation at position q costs on each device for its inputs whose memory is elsewhere (each input
+ * once per stage: seen[] == stamp once taken) and for its results (rt of home_results()) */
+static void home_visit(const pctx *c, const pl_prof *pr, uint32_t nd, const double *rt, uint32_t q, uint32_t *seen, uint32_t stamp, double *acc)
+{
+	const pl_place_in *in = c->in;
+	const sk_program *p = in->p;
+	const sk_step *s = &p->steps[c->op_step[q]];
+
+	for (uint32_t j = 0; in->input_home && j < s->noperands; j++) {
+		const sk_step *o = &p->steps[s->operands[j]];
+		if (o->kind != SK_STEP_INPUT || in->input_home[o->index] == PL_HOME_NONE || seen[o->index] == stamp) continue;
+		seen[o->index] = stamp;
+		for (uint32_t d = 0; d < nd; d++) acc[d] += home_cost(in, pr, nd, in->input_home[o->index], d, step_bytes(c, o, false));
+	}
+	for (uint32_t d = 0; rt && d < nd; d++) acc[d] += rt[(size_t)d * c->n + q];
+}
+
 static double block_time(const dpc *x, int d, uint32_t i, uint32_t j)
 {
 	size_t W = (size_t)x->c->n + 1;
 	double t = x->tp[(size_t)d * W + x->cand[j]] - x->tp[(size_t)d * W + x->cand[i]];
+
+	if (x->xt && d < (int)x->nd) t += x->xt[((size_t)d * x->M + i) * x->M + j];
 
 	return d < (int)x->nd ? t + x->pr[d].run_ovh : t;
 }
@@ -1290,7 +1352,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 	uint32_t *allow = NULL, *cand = NULL;
 	uint64_t *mem = NULL, *mem_ip = NULL, *mem_host = NULL, *mem_dev[32] = { NULL };
 	uint32_t *bad = NULL;
-	double *tp = NULL;
+	double *tp = NULL, *xt = NULL;
 	blk blks[256], blks_m[256], blks_f[256];
 	uint32_t nb = 0, nb_m = 0, nb_f = 0, M = 0;
 	pl_stage *st = NULL;
@@ -1653,6 +1715,21 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 					}
 				}
 			}
+			if ((in->input_home || in->out_home) && !getenv("SKEIN_PLACE_NO_HOME_COST")) {   /* (widen round 11) per device and block: moving what lives elsewhere */
+				double *rt = home_results(&c, pr, nd), acc[32];
+				uint32_t *seen = ecalloc(p->ninputs + 1, sizeof(uint32_t));
+				x.xt = xt = ecalloc((size_t)nd * M * M + 1, sizeof(double));
+				for (uint32_t i = 0; i < M; i++) {
+					uint32_t j = i + 1;
+					memset(acc, 0, sizeof acc);
+					for (uint32_t q = cand[i]; q < c.n && j < M; q++) {
+						home_visit(&c, pr, nd, rt, q, seen, i + 1, acc);
+						while (j < M && cand[j] == q + 1) { for (uint32_t d = 0; d < nd; d++) x.xt[((size_t)d * M + i) * M + j] = acc[d]; j++; }
+					}
+				}
+				efree(seen);
+				if (rt) efree(rt);
+			}
 			x.pen = t0 * 0.03 > 20e-6 ? t0 * 0.03 : 20e-6;
 			lim.usable = usable; lim.group = group; lim.group_cap = group_cap; lim.nd = nd; lim.ngroups = ngroups;
 			if (in->mode != PL_PLACE_PIPELINE) {   /* one device: the cheapest of those that hold it (the gathers in place aside) */
@@ -1754,6 +1831,7 @@ done_dp:
 			st[s].cross_out = last < c.n ? c.cross_typ[last] : 0;
 			st[s].time = tp[(size_t)blks[s].dev * W + last] - tp[(size_t)blks[s].dev * W + first] + (host ? 0 : pf->run_ovh);
 			if (s > 0) st[s].time += hop_time(&(dpc){ .nd = nd, .pr = pr }, blks[s - 1].dev, blks[s].dev, c.cross_typ[first]);
+			if (xt && !host) st[s].time += xt[((size_t)blks[s].dev * M + blks[s].first) * M + blks[s].last];
 			total += st[s].time;
 			if (st[s].dev && st[s].dev->kind == PL_CPU) {   /* (a host stage too: its products are a choice the report states) */
 				if (!host) out->cpu_weights += a.weights;
@@ -1796,6 +1874,7 @@ done:
 	if (mem_host) efree(mem_host);
 	if (bad) efree(bad);
 	if (tp) efree(tp);
+	if (xt) efree(xt);
 	if (host_take) efree(host_take);
 	if (lookup) efree(lookup);
 	efree(is_output);
@@ -2131,6 +2210,14 @@ bool pl_place(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen)
 				{   /* the stages apart: their operations, a run each, and what crosses (each value its own hand-over) */
 					bool pre = false, post = false;
 					for (uint32_t q = 0; q < c.n; q++) if (a.off[c.op_step[q]]) { t += op_time(&c, &pr[sd], q); if (a.early[c.op_step[q]]) pre = true; else post = true; }
+					if ((in->input_home || in->out_home) && !getenv("SKEIN_PLACE_NO_HOME_COST")) {   /* (widen round 11) the inputs and results of the stages apart whose memory is elsewhere */
+						double *rt = home_results(&c, pr, nd), acc[32] = { 0 };
+						uint32_t *seen = ecalloc(p->ninputs + 1, sizeof(uint32_t));
+						for (uint32_t q = 0; q < c.n; q++) if (a.off[c.op_step[q]]) home_visit(&c, pr, nd, rt, q, seen, a.early[c.op_step[q]] ? 1 : 2, acc);
+						t += acc[sd];
+						efree(seen);
+						if (rt) efree(rt);
+					}
 					t += (pre ? pr[sd].run_ovh : 0) + (post ? pr[sd].run_ovh : 0);
 					for (uint32_t i = 0; i < N; i++) {
 						const sk_step *s = &p->steps[i];
@@ -2190,6 +2277,17 @@ bool pl_place(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen)
 			tq = op_time(&c, &pr[best_s], q);
 			if (best.early[i]) tpre += tq; else tpost += tq;
 			if (p->steps[i].op != SKOP_TAKE) fixed += tq;
+		}
+		if ((in->input_home || in->out_home) && !getenv("SKEIN_PLACE_NO_HOME_COST")) {   /* (widen round 11) as in the search above, per stage */
+			double *rt = home_results(&c, pr, nd), acc[32];
+			uint32_t *seen = ecalloc(p->ninputs + 1, sizeof(uint32_t));
+			for (int k = 0; k < 2; k++) {
+				memset(acc, 0, sizeof acc);
+				for (uint32_t q = 0; q < c.n; q++) if (best.off[c.op_step[q]] && best.early[c.op_step[q]] == (k == 0)) home_visit(&c, pr, nd, rt, q, seen, (uint32_t)k + 1, acc);
+				if (k == 0) tpre += acc[best_s]; else tpost += acc[best_s];
+			}
+			efree(seen);
+			if (rt) efree(rt);
 		}
 		if (npre) st[0].time = tpre + pr[best_s].run_ovh;
 		if (npost) st[n - 1].time = tpost + pr[best_s].run_ovh;
