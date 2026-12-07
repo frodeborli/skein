@@ -265,8 +265,10 @@ struct Waiter {
 
 } // namespace
 
+static uint64_t next_project_gen() { static std::atomic<uint64_t> n{0}; return ++n; }   /* (unique in the process: a project made at the address of one gone is new) */
 struct sk_project {
 	std::atomic<uint32_t> rc{1};
+	std::atomic<uint64_t> gen{next_project_gen()};   /* (ternary round 6) its devices, settings or recipes changed: sk_project_graph() answers again */
 	std::mutex mu;
 	struct Dev { std::string target, phys; uint64_t total = 0, budget = 0, reserve = 0; double fraction = 0; int role = SK_ROLE_COMPUTE; };
 	std::vector<Dev> devs;
@@ -1679,6 +1681,7 @@ SK_API sk_status sk_project_set_device(sk_project *p, const char *target, uint64
 	sk_project::Dev *d = nullptr;
 	for (auto &x : p->devs) if (x.target == full) d = &x;
 	if (!d) { p->devs.push_back({}); d = &p->devs.back(); }
+	p->gen = next_project_gen();
 	d->target = full; d->phys = phys; d->total = total;
 	d->budget = budget; d->fraction = fraction; d->reserve = reserve; d->role = role;
 	bool any = false;
@@ -1861,6 +1864,7 @@ static sk_status set_setting(sk_project *p, const std::string &k, const std::str
 	if (!v.empty() && k.compare(0, 7, "option.") && !check_setting(k, v, canon, why)) return fail(SK_E_VALUE, "%s: %s", source.c_str(), why.c_str());
 	std::lock_guard<std::mutex> l(p->set_mu);
 	if (canon.empty()) p->settings.erase(k); else p->settings[k] = { canon, source };
+	p->gen = next_project_gen();
 	p->policy.clear();
 	for (auto &e : p->settings) if (is_policy_setting(e.first)) p->policy.push_back(e.first + "=" + e.second.value);
 	sk::settings_gen++;
@@ -2055,7 +2059,7 @@ void sk::project_forget_recipe(sk_graph *g)
 {
 	std::vector<sk_project *> in;
 	{ std::lock_guard<std::mutex> l(g->rt_mu); in.swap(g->added_in); }
-	for (sk_project *p : in) { std::lock_guard<std::mutex> l(p->mu); p->recipes.erase(g); }
+	for (sk_project *p : in) { std::lock_guard<std::mutex> l(p->mu); p->recipes.erase(g); p->gen = next_project_gen(); }
 	std::map<std::pair<const sk_project *, uint64_t>, sk_graph *> rts;
 	{ std::lock_guard<std::mutex> l(g->rt_mu); rts.swap(g->runtimes); }
 	for (auto &r : rts) sk_graph_release(r.second);   /* (outside the lock: a project they hold may go, and its destructor takes it) */
@@ -2100,6 +2104,7 @@ SK_API sk_status sk_project_add(sk_project *p, sk_graph *recipe, const char *nam
 		std::lock_guard<std::mutex> l(p->mu);
 		bool fresh = !p->recipes.count(recipe);
 		sk_project::Recipe &r = p->recipes[recipe];
+		p->gen = next_project_gen();
 		if (name) r.name = name;
 		if (rank >= 0) r.rank = rank;
 		for (auto &it : items) {
@@ -2121,6 +2126,17 @@ SK_API sk_status sk_project_graph(sk_project *p, const sk_graph *recipe_c, sk_gr
 	if (!recipe_c || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_project_graph(): NULL argument");
 	sk_graph *recipe = const_cast<sk_graph *>(recipe_c);
 	if (!p) p = default_project();
+	/* (ternary round 6) as the last call for this recipe, the project unchanged since: its answer again (the settings, options and the key
+	 * made again cost 11.5 us a call of a Generator's step) */
+	const uint64_t pgen = p->gen.load();
+	{
+		std::lock_guard<std::mutex> l(recipe->rt_mu);
+		if (recipe->rt_last_p == p && recipe->rt_last_pgen == pgen) {
+			if (recipe->rt_last_self) { sk_graph_retain(recipe); *out = recipe; return SK_OK; }
+			auto it = recipe->runtimes.find({ p, recipe->rt_last_gen });
+			if (it != recipe->runtimes.end()) { sk_graph_retain(it->second); *out = it->second; return SK_OK; }
+		}
+	}
 	sk_project::Recipe ent;
 	bool has;
 	std::vector<std::string> targets;
@@ -2160,7 +2176,10 @@ SK_API sk_status sk_project_graph(sk_project *p, const sk_graph *recipe_c, sk_gr
 		const std::string t = det ? default_target_stable() : default_target().first;
 		if (!t.empty()) { devs = { t }; spec = true; by_default = true; }
 	}
-	if (p->is_default && !has && !spec) { sk_graph_retain(recipe); *out = recipe; return SK_OK; }   /* (the default project, nothing said: the recipe's own graph) */
+	if (p->is_default && !has && !spec) {
+		{ std::lock_guard<std::mutex> l(recipe->rt_mu); recipe->rt_last_p = p; recipe->rt_last_pgen = pgen; recipe->rt_last_self = true; }
+		sk_graph_retain(recipe); *out = recipe; return SK_OK;
+	}   /* (the default project, nothing said: the recipe's own graph) */
 	uint64_t gen;   /* (what its graph is made of: a change to another recipe or to a budget leaves this one's graph, its queue and its counters) */
 	{
 		std::string sig = ent.name + '\0' + std::to_string(ent.rank) + '\0';
@@ -2174,7 +2193,10 @@ SK_API sk_status sk_project_graph(sk_project *p, const sk_graph *recipe_c, sk_gr
 	{
 		std::lock_guard<std::mutex> l(recipe->rt_mu);
 		auto it = recipe->runtimes.find({ p, gen });
-		if (it != recipe->runtimes.end()) { sk_graph_retain(it->second); *out = it->second; return SK_OK; }
+		if (it != recipe->runtimes.end()) {
+			recipe->rt_last_p = p; recipe->rt_last_pgen = pgen; recipe->rt_last_gen = gen; recipe->rt_last_self = false;
+			sk_graph_retain(it->second); *out = it->second; return SK_OK;
+		}
 	}
 	sk_graph *cur = recipe, *ng = nullptr;
 	sk_graph_retain(cur);
@@ -2241,6 +2263,7 @@ SK_API sk_status sk_project_graph(sk_project *p, const sk_graph *recipe_c, sk_gr
 			if (it->first.first == p) { old.insert(*it); it = recipe->runtimes.erase(it); } else ++it;
 		sk_graph_retain(cur);
 		dup = !recipe->runtimes.insert({ { p, gen }, cur }).second;
+		recipe->rt_last_p = p; recipe->rt_last_pgen = pgen; recipe->rt_last_gen = gen; recipe->rt_last_self = false;
 	}
 	if (dup) sk_graph_release(cur);
 	for (auto &r : old) sk_graph_release(r.second);

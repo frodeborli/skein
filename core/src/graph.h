@@ -249,6 +249,10 @@ struct sk_graph {
 	std::atomic<bool> in_default{false};       /* the default project counts it (its holder goes with the graph) */
 	std::mutex rt_mu;                          /* (runtimes, added_in) */
 	std::map<std::pair<const sk_project *, uint64_t>, sk_graph *> runtimes;   /* a recipe's: the graphs projects run for it (sk_project_graph; held) */
+	const sk_project *rt_last_p = nullptr;     /* (ternary round 6) sk_project_graph()'s last answer for this recipe: in project rt_last_p at its
+	                                            * generation rt_last_pgen, the runtime of key rt_last_gen (or, rt_last_self, the recipe itself) */
+	uint64_t rt_last_pgen = 0, rt_last_gen = 0;
+	bool rt_last_self = false;
 	std::vector<sk_project *> added_in;        /* the projects it was added to (sk_project_add; not held) */
 	std::mutex last_mu;
 	std::weak_ptr<sk::Compiled> last_c;        /* the plan of its last run, and the tensors bound to it (sk_graph_memory()) */
