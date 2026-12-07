@@ -4860,7 +4860,13 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		if (p->fused_kernels <= 0 && (s.dtype == SK_FLOAT16 || s.dtype == SK_BFLOAT16) && v[i].t->op == GGML_OP_UNARY) ggml_set_output(v[i].t);
 		return true;
 	case SKOP_CLAMP:   /* (archs round 7, gpt-oss's SwiGLU limits) one kernel on a copy (ggml_clamp is in place) */
-		v[i] = { as_dt(ggml_clamp(g, ggml_scale(g, f32(cont(O(0).t)), 1.0f), (float)attr_f(s, "min", -INFINITY), (float)attr_f(s, "max", INFINITY)), s.dtype), s.dtype };
+		{
+			ggml_tensor *x = f32(cont(O(0).t));
+			/* (ggml_clamp is in place: on the operand itself where this is its only reader and it is a computed value of this plan, else on a copy) */
+			const sk_step &xs = st(0);
+			const bool mine = xs.kind == SK_STEP_OP && uses[s.operands[0]] == 1 && x == O(0).t && x->op != GGML_OP_NONE && x->op != GGML_OP_VIEW && x->op != GGML_OP_RESHAPE && x->op != GGML_OP_PERMUTE;
+			v[i] = { as_dt(ggml_clamp(g, mine ? x : ggml_scale(g, x, 1.0f), (float)attr_f(s, "min", -INFINITY), (float)attr_f(s, "max", INFINITY)), s.dtype), s.dtype };
+		}
 		return true;
 	case SKOP_GELU: case SKOP_SOFTMAX: {
 		ggml_tensor *x = f32(cont(O(0).t)), *r;
