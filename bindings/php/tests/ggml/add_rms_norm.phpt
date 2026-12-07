@@ -21,9 +21,9 @@ foreach ([[3, 5120], [2, 512], [7, 1024]] as [$R, $H]) foreach (['none', 'plain'
         $own = 0;
         $get = function (array $o = []) use ($g, $in, $d, &$own) { $p = new Project(backend: 'ggml', options: ['device' => $d] + $o); $r = array_map(fn($t) => $t->to(CpuDevice::get())->buffer->toString(), $p->compute($g, $in)); $own = $p->stats($g)['plans'][0]['backend_info']['own_nodes']; return $r; };
         $fused = $get();
-        if ($own < 1) $bad[] = "$d [$R, $H] $wk: not fused";
+        $ownFused = $own;
         $apart = $get(['add_norm' => 'off']);
-        if ($own > 0) $bad[] = "$d [$R, $H] $wk: fused with add_norm off";
+        if ($ownFused !== $own + 1) $bad[] = "$d [$R, $H] $wk: not fused (own nodes $ownFused, with add_norm off $own)";   // (the tanh may be an own node too: tanh_exact.phpt)
         if ($fused !== $apart) $bad[] = "$d [$R, $H] $wk: not the same bits as the add and the norm apart";
         foreach ([0, 1] as $o) {
             $a = unpack('g*', $fused[$o]); $b = unpack('g*', $ref[$o]->buffer->toString()); $e = 0.0;

@@ -186,6 +186,7 @@ struct Dev {
 	 * inputs over 65504), those of 8 rows or fewer are Float32, as ggml-metal's (Apple M-series): 0, chunk_rows 8. ggml 1.0's ggml-vulkan on the
 	 * 3090: products of more than 4 rows Float16-staged: 0, chunk_rows 4 */
 	int precision = SK_PRECISION_HIGHEST;
+	int tanh_f32 = -1;      /* (ternary round 4) ggml's tanh within Float32's accuracy on this device (tanh_exact()): 1, 0, -1 not measured yet */
 	int chunk_rows = 0;     /* products of at most this many rows are Float32 on a device whose batched ones are below 'high' (product_class()) */
 	bool measured = false;
 	const char *class_from = "";   /* "measured" in this process, "cache": read from the cache of earlier processes (plan_info) */
@@ -242,6 +243,35 @@ int product_exact(int d, int64_t rows, int64_t B, float v, int k, int64_t N = 4)
 			ggml_backend_tensor_get(r, rv.data(), 0, rv.size() * 4);
 			double want = (double)v * wv[0];
 			ok = std::fabs(rv[0] - want) <= std::ldexp(std::fabs(want), -22) ? 1 : 0;
+		}
+		ggml_backend_buffer_free(buf);
+	}
+	if (be) ggml_backend_free(be);
+	ggml_free(c);
+	return ok;
+}
+/* (ternary round 4) whether ggml's tanh on device d is Float32's tanh: every value within 2^-21 of tanh (libm's tanhf and CUDA's are within 2 ulp,
+ * 2^-22). Not on black's RTX PRO 6000: ggml-cuda is built with -use_fast_math, under which CUDA 13's nvcc makes tanhf the tanh.approx.f32
+ * instruction (2^-11 relative error; tanh(1) 0.76160097 against 0.76159416); CUDA 12's did not. 1: Float32's, 0: not, -1: the probe did not run */
+int tanh_exact(int d)
+{
+	static const float xs[] = { 1e-4f, -3e-3f, 0.0625f, 0.3f, -0.5f, 0.75f, 1.0f, -1.5f, 2.0f, 3.0f, -4.5f, 7.0f, 0.9f, -0.1f, 1.25f, 0.6f };
+	const int64_t n = sizeof xs / sizeof xs[0];
+	ggml_init_params ip = { 4 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+	ggml_context *c = ggml_init(ip);
+	ggml_tensor *x = ggml_new_tensor_1d(c, GGML_TYPE_F32, n), *r = ggml_tanh(c, x);
+	ggml_cgraph *gf = ggml_new_graph(c);
+	ggml_build_forward_expand(gf, r);
+	ggml_backend_t be = ggml_backend_dev_init(devs[d].dev, nullptr);
+	ggml_backend_buffer_t buf = be ? ggml_backend_alloc_ctx_tensors(c, be) : nullptr;
+	int ok = -1;
+	if (buf) {
+		float rv[sizeof xs / sizeof xs[0]];
+		ggml_backend_tensor_set(x, xs, 0, sizeof xs);
+		if (ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS) {
+			ggml_backend_tensor_get(r, rv, 0, sizeof rv);
+			ok = 1;
+			for (int64_t i = 0; i < n; i++) { double t = std::tanh((double)xs[i]); if (std::fabs(rv[i] - t) > std::ldexp(std::fabs(t), -21)) ok = 0; }
 		}
 		ggml_backend_buffer_free(buf);
 	}
@@ -1102,6 +1132,8 @@ struct Plan {
 	bool f16_sums = false;                  /* option f16_sums=on: the Float16 products of many rows summed in Float16 (vision.cu), not Float32 */  /* options conv2d_kernel=off, group_norm_kernel=off, upsample_kernel=off, attention_kernel=off: ggml's operations instead of the plugin's own (vision.cu) */
 	bool conv_slots = true;                 /* option conv_slots=off: a slot pool's convolution states gathered, windowed and written back (no skein_conv_slots) */
 	bool gdn_slots = true;                  /* option gdn_slots=off: a slot pool's gated delta states gathered and written back (no gdn_slots.cu) */
+	bool tanh_own_used = false;             /* (ternary round 4) a Tanh of this plan is the plugin's kernel (plan_info "tanh": "own") */
+	bool exact_tanh = true;                 /* (ternary round 4) option exact_tanh=off: ggml-cuda's tanh even where it is an approximation (tanh_exact()) */
 	bool q8k_direct = true;                 /* (ternary round 3) option q8k_direct=off: ggml-cuda's MMQ of a Q4_K/Q5_K weight (more than 8 rows) reads the Q8_1
 	                                         * activation's values dequantised (q8_round), not its source */
 	int64_t q2s_from = 3, q2s_to = 16;      /* (ternary round 2) option q2s_rows=<from>:<to> | none: on ggml-cuda, the activation rows for which a Q2_0
@@ -1288,6 +1320,7 @@ int skein_qhead_argmax(ggml_backend_t be, const void *wq, const void *wf, int bf
 int skein_add_rms_norm(ggml_backend_t be, const float *a, const float *b, const float *w, float *sum, float *dst, int64_t ncols, int64_t rows, float eps);
 int skein_gather_rows(ggml_backend_t be, const float *x, const int32_t *idx, float *dst, int64_t len, int64_t k, int64_t rows);
 int skein_q8_round(ggml_backend_t be, const float *x, float *dst, int64_t n);
+int skein_tanh(ggml_backend_t be, const float *x, float *y, int64_t n);
 int skein_select(ggml_backend_t be, const float *c, const float *a, const float *b, float *dst, int64_t n, int c1, int a1, int b1);
 int skein_scatter_add_rows(ggml_backend_t be, const float *m, const float *u, const int32_t *idx, float *dst, int64_t R, int64_t M, int64_t N);
 int skein_attn_decode(ggml_backend_t be, const float *q, const void *k, const void *v, const int32_t *sp, float *out, int B, int T, int H, int Hk, int D,
@@ -1332,6 +1365,7 @@ char quant_head_own[2];
 static_assert(sizeof(ggml_custom_op_params) <= 56 && GGML_MAX_OP_PARAMS >= 60, "add_norm_own's eps after ggml's custom parameters");
 char scatter_rows_own;   /* (widen round 5) srcs m [R, M], u [R, N], indices [N] (I32) as scatter_add_own's, on ggml-cuda: atomicAdd (gdn_slots.cu, skein_scatter_add_rows) */
 char select_own;   /* (round 96) srcs c, a, b (Float32, each n values or one): [n], c != 0 ? a : b (where() on ggml-cuda, from 65536 values) */
+char tanh_own;       /* (ternary round 4) srcs x (Float32, contiguous): tanh to Float32's accuracy (exact_math.cu), where ggml's is an approximation */
 char q8_round_own;   /* (ternary round 2) srcs x (Float32, contiguous): x through ggml-cuda's Q8_0 quantisation and back (the Q8_1 cast's values, read dequantised) */
 char gather_own;   /* (round 96) srcs x [len, rows] (Float32), idx [k, rows] (Int32): [1, k, rows], x's values at idx per row (topk()'s values on ggml-cuda) */
 char add_norm_own;   /* (round 96) srcs a, b [H, rows] (Float32), the weight [H] or none: [H, rows, 2], the sum a + b and rms_norm(sum) * weight (gdn_slots.cu,
@@ -1630,6 +1664,15 @@ struct Tr {
 	std::map<ggml_tensor *, int32_t> param_of;
 	std::set<ggml_tensor *> heads_t;   /* results in LAYOUT_HEADS_T */
 	std::set<int32_t> pool_heads_t;    /* set_rows steps that write a slot pool held in LAYOUT_HEADS_T (gated_delta_rule's states) */   /* the weights (Float16, BFloat16): their step */
+	/* tanh of a Float32 value: ggml's, or the plugin's kernel where ggml's is an approximation (own_tanh) */
+	ggml_tensor *tanh_of(ggml_tensor *x)
+	{
+		if (!own_tanh || x->type != GGML_TYPE_F32) return ggml_tanh(g, x);
+		ggml_tensor *args[1] = { ggml_is_contiguous(x) ? x : ggml_cont(g, x) };
+		pl->own_ops = true;
+		pl->tanh_own_used = true;
+		return ggml_custom_4d(g, GGML_TYPE_F32, x->ne[0], x->ne[1], x->ne[2], x->ne[3], args, 1, own_op_cpu, 1, &tanh_own);
+	}
 	ggml_tensor *f32(ggml_tensor *t)
 	{
 		if (t->type == GGML_TYPE_F32) return t;
@@ -1936,9 +1979,14 @@ struct Tr {
 		auto split = [&](ggml_tensor *t, ggml_tensor **lo) {
 			t = cont(t);
 			ggml_tensor *big = ggml_step(g, ggml_scale_bias(g, ggml_abs(g, t), 1.0f, -0x1p100f));   /* 1 above 2^100 (and for inf), 0 else */
-			ggml_tensor *sc = ggml_scale_bias(g, big, 0x1p-40f - 1.0f, 1.0f);                         /* 2^-40 or 1 */
+			/* 2^-40 or 1, and its inverse, as sums of two exact terms (ternary round 4: it was big * (2^-40 - 1) + 1, whose factor is -1 in Float32,
+			 * so the scale of a value above 2^100 was 0, its high part 0 / 0, and the product fell back to the plain one, 'high' not 'highest':
+			 * exact_products.phpt on the RTX PRO 6000, where that product is TF32; and hi was divided by the scale, which -use_fast_math need not
+			 * give exactly) */
+			ggml_tensor *keep = ggml_scale_bias(g, big, -1.0f, 1.0f);   /* 1 - big: 0 or 1 */
+			ggml_tensor *sc = ggml_add(g, keep, ggml_scale(g, big, 0x1p-40f)), *isc = ggml_add(g, keep, ggml_scale(g, big, 0x1p40f));
 			ggml_tensor *z = ggml_mul(g, t, sc), *c = ggml_scale(g, z, 8193.0f);
-			ggml_tensor *hi = ggml_div(g, ggml_sub(g, c, ggml_sub(g, c, z)), sc);
+			ggml_tensor *hi = ggml_mul(g, ggml_sub(g, c, ggml_sub(g, c, z)), isc);
 			*lo = ggml_sub(g, t, hi);
 			return hi;
 		};
@@ -3466,7 +3514,7 @@ bool Tr::step(uint32_t i)
 			return select(ggml_add(g, nan01(x), ggml_step(g, ggml_scale_bias(g, ggml_abs(g, x), 1.0f, -FLT_MAX))), qnan(), cont(y), xn);
 		});
 		break;
-	case SKOP_TANH: r = un(dt, O(0).t, [&](ggml_tensor *x) { return ggml_tanh(g, x); }); break;
+	case SKOP_TANH: r = un(dt, O(0).t, [&](ggml_tensor *x) { return tanh_of(x); }); break;
 	case SKOP_SIGMOID: r = un(dt, O(0).t, [&](ggml_tensor *x) { return ggml_sigmoid(g, x); }); break;
 	case SKOP_ERF: {   /* ggml has no erf: Abramowitz and Stegun 7.1.26, sign(x) (1 - poly(t) exp(-x^2)), t = 1 / (1 + 0.3275911 |x|): |error| <= 1.5e-7 */
 		ggml_tensor *x = cont(f32(O(0).t)), *ax = ggml_abs(g, x);
@@ -4873,8 +4921,9 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		ggml_tensor *x = f32(cont(O(0).t)), *r;
 		if (s.op == SKOP_SILU) r = ggml_silu(g, x);
 		else if (s.op == SKOP_SOFTMAX) r = ggml_soft_max(g, x);
-		else if (attr_i(s, "approximate", 0) && cpu)   /* (ggml-cpu's tanh form reads a Float16 table: the decomposition's operations instead) */
-			r = ggml_mul(g, ggml_scale(g, x, 0.5f), ggml_scale_bias(g, ggml_tanh(g, ggml_scale(g, ggml_add(g, x, ggml_mul(g, ggml_mul(g, ggml_scale(g, x, 0.044715f), x), x)), 0.7978845608028654f)), 1.0f, 1.0f));
+		else if (attr_i(s, "approximate", 0) && (cpu || own_tanh))   /* (and where ggml's tanh is an approximation, ternary round 4: ggml's gelu reads tanhf too) */
+			   /* (ggml-cpu's tanh form reads a Float16 table: the decomposition's operations instead) */
+			r = ggml_mul(g, ggml_scale(g, x, 0.5f), ggml_scale_bias(g, tanh_of(ggml_scale(g, ggml_add(g, x, ggml_mul(g, ggml_mul(g, ggml_scale(g, x, 0.044715f), x), x)), 0.7978845608028654f)), 1.0f, 1.0f));
 		else r = attr_i(s, "approximate", 0) ? ggml_gelu(g, x) : ggml_gelu_erf(g, x);
 		v[i] = { as_dt(r, s.dtype), s.dtype };
 		return true;
@@ -5790,6 +5839,13 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 	tr.cpu = pl->dev >= 0 && devs[pl->dev].cpu;
 	tr.cuda = pl->dev >= 0 && devs[pl->dev].cuda;
 	tr.metal = pl->dev >= 0 && devs[pl->dev].metal;
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	if (tr.cuda && pl->exact_tanh && !check) {
+		Dev &dv = devs[pl->dev];
+		{ static std::mutex tm; std::lock_guard<std::mutex> lk(tm); if (dv.tanh_f32 < 0) dv.tanh_f32 = tanh_exact(pl->dev); }
+		tr.own_tanh = dv.tanh_f32 != 1;   /* (a probe that could not run: the plugin's kernel, which is Float32's either way) */
+	}
+#endif
 	if (pl->dev >= 0 && !product_class(pl->dev, why, whylen)) return false;
 	tr.prod_prec = pl->dev >= 0 ? devs[pl->dev].precision : SK_PRECISION_HIGHEST;
 	tr.chunk_rows = pl->dev >= 0 ? devs[pl->dev].chunk_rows : 0;
@@ -6293,6 +6349,14 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			if (skein_select(pl->be, (const float *)t->src[0]->data, (const float *)t->src[1]->data, (const float *)t->src[2]->data, (float *)t->data, t->ne[0],
 			                 ggml_nelements(t->src[0]) == 1, ggml_nelements(t->src[1]) == 1, ggml_nelements(t->src[2]) == 1) != 0) return GGML_STATUS_FAILED;
+			continue;
+#else
+			return GGML_STATUS_FAILED;
+#endif
+		}
+		if (custom_params(t).userdata == &tanh_own) {
+#ifdef SKEIN_GGML_CUDA_KERNELS
+			if (skein_tanh(pl->be, (const float *)t->src[0]->data, (float *)t->data, ggml_nelements(t)) != 0) return GGML_STATUS_FAILED;
 			continue;
 #else
 			return GGML_STATUS_FAILED;
@@ -7615,6 +7679,11 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
 		pl->q8k_direct = !(v == "off" || v == "false" || v == "0");
 	}
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "exact_tanh=", 11)) {
+		std::string v = options[i] + 11;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		pl->exact_tanh = !(v == "off" || v == "false" || v == "0");
+	}
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "gdn_slots=", 10)) {
 		std::string v = options[i] + 10;
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
@@ -7941,7 +8010,7 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"vision\":\"%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
 		pl->conv_implicit, pl->conv_staged, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->attn_decode ? "true" : "false");
 	k += b;
-	snprintf(b, sizeof b, "\"slots\":\"%d%d\",\"add_norm\":%s,\"run_graph\":%s,\"map_lookups\":%s,", pl->conv_slots, pl->gdn_slots, pl->add_norm ? "true" : "false", pl->run_graph ? "true" : "false", pl->map_lookups ? "true" : "false");
+	snprintf(b, sizeof b, "\"tanh\":\"%s\",\"slots\":\"%d%d\",\"add_norm\":%s,\"run_graph\":%s,\"map_lookups\":%s,", pl->tanh_own_used ? "own" : "ggml", pl->conv_slots, pl->gdn_slots, pl->add_norm ? "true" : "false", pl->run_graph ? "true" : "false", pl->map_lookups ? "true" : "false");
 	k += b;
 	/* the device's Float32 product class (product_class(): in the record, so a plan made on another class is another plan), where it came from and
 	 * the probes that had to be tried again (run_: not in the record) */
