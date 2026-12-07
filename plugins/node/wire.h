@@ -64,6 +64,22 @@ struct Out {
 	void raw(const void *p, size_t n) { b.append((const char *)p, n); }
 	void bytes(const void *p, size_t n) { u64(n); raw(p, n); }
 };
+/* the same calls as Out, folded into a 64-bit FNV-1a hash instead of kept: a program's fingerprint (n_claims asks once a step and must know the program) */
+struct HashOut {
+	uint64_t h = 0x9E3779B97F4A7C15ull;
+	void word(uint64_t v) { h = (h ^ v) * 0xFF51AFD7ED558CCDull; h ^= h >> 32; }
+	void mix(const void *p, size_t n) { const unsigned char *c = (const unsigned char *)p; for (; n >= 8; n -= 8, c += 8) { uint64_t w; memcpy(&w, c, 8); word(w); } uint64_t w = 0; if (n) { memcpy(&w, c, n); word(w ^ ((uint64_t)n << 56)); } }
+	void u8(uint8_t v) { word(v); }
+	void u32(uint32_t v) { word(v); }
+	void i32(int32_t v) { word((uint64_t)(uint32_t)v); }
+	void u64(uint64_t v) { word(v); }
+	void i64(int64_t v) { word((uint64_t)v); }
+	void f64(double v) { uint64_t w; memcpy(&w, &v, 8); word(w); }
+	void str(const char *s) { if (!s) { u32(UINT32_MAX); return; } uint32_t n = (uint32_t)strlen(s); u32(n); mix(s, n); }
+	void str(const std::string &s) { u32((uint32_t)s.size()); mix(s.data(), s.size()); }
+	void raw(const void *p, size_t n) { mix(p, n); }
+	void bytes(const void *p, size_t n) { u64(n); raw(p, n); }
+};
 struct In {
 	const char *p, *e;
 	In(const char *a, size_t n) : p(a), e(a + n) {}
@@ -318,7 +334,7 @@ inline void strided_copy(const DLTensor &t, char *dense, bool to_dense)
 }
 /* a tensor's description: dtype, shape (row-major, dense) */
 struct Meta { DLDataType dtype{}; std::vector<int64_t> shape; };
-inline void put_meta(Out &o, const DLTensor &t) { o.u8(t.dtype.code); o.u8(t.dtype.bits); o.u32(t.dtype.lanes); o.u32((uint32_t)t.ndim); for (int i = 0; i < t.ndim; i++) o.i64(t.shape[i]); }
+template <class O> inline void put_meta(O &o, const DLTensor &t) { o.u8(t.dtype.code); o.u8(t.dtype.bits); o.u32(t.dtype.lanes); o.u32((uint32_t)t.ndim); for (int i = 0; i < t.ndim; i++) o.i64(t.shape[i]); }
 inline Meta get_meta(In &in) { Meta m; m.dtype.code = in.u8(); m.dtype.bits = in.u8(); m.dtype.lanes = (uint16_t)in.u32(); uint32_t n = in.u32(); if (n > 64) throw std::runtime_error("a tensor of more than 64 dimensions"); for (uint32_t i = 0; i < n; i++) m.shape.push_back(in.i64()); return m; }
 inline uint64_t meta_bytes(const Meta &m) { uint64_t n = 1; for (int64_t d : m.shape) n *= (uint64_t)d; return dtype_bytes(m.dtype, n); }
 
@@ -340,7 +356,7 @@ inline DLManagedTensorVersioned *host_tensor(const Meta &md, const char *bytes)
 }
 
 /* ---- programs ---- */
-inline void put_attr(Out &o, const sk_attr &a)
+template <class O> inline void put_attr(O &o, const sk_attr &a)
 {
 	o.str(a.name); o.u32((uint32_t)a.kind);
 	switch (a.kind) {
@@ -355,7 +371,7 @@ inline void put_attr(Out &o, const sk_attr &a)
 	}
 }
 /* a program's steps and settings (params as their count: what a param is travels apart) */
-inline void put_program(Out &o, const sk_program *p)
+template <class O> inline void put_program(O &o, const sk_program *p)
 {
 	o.u32(p->nsteps);
 	for (uint32_t i = 0; i < p->nsteps; i++) {

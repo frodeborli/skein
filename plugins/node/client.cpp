@@ -250,21 +250,33 @@ sk_status n_devices(void *, const sk_backend_device **out, size_t *count)
 /* claims: the node's answers for every named or external step of a program, asked once per program (the program's bytes as the key) */
 std::mutex claims_mu;
 std::map<std::string, std::vector<std::pair<bool, std::string>>> claim_cache;
+/* SKEIN_NODE_TRACE=1: stderr, how long a request of a program took here: building it, the node's answer */
+struct Trace {
+	const char *what; uint32_t steps; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now(), t1;
+	bool on = getenv("SKEIN_NODE_TRACE") != nullptr;
+	Trace(const char *w, uint32_t n) : what(w), steps(n) {}
+	void sent() { t1 = std::chrono::steady_clock::now(); }
+	~Trace() { if (on) { auto t2 = std::chrono::steady_clock::now(); fprintf(stderr, "skein node client: %s of %u steps: %.0f ms to build and send, %.0f ms to the answer\n", what, steps, std::chrono::duration<double, std::milli>(t1 - t0).count(), std::chrono::duration<double, std::milli>(t2 - t1).count()); } }
+};
 bool n_claims(void *, const sk_program *p, uint32_t step, char *why, size_t whylen)
 {
 	if (conn->gone) return true;   /* (gone: the compile says so, SK_E_DEVICE; not "cannot run this graph") */
-	Out o; put_program(o, p);
-	std::string key = o.b;
+	HashOut hk; put_program(hk, p);   /* (asked once a step: the program's hash, its bytes only when it is new) */
+	char keybuf[24]; snprintf(keybuf, sizeof keybuf, "%016llx", (unsigned long long)hk.h);
+	std::string key = keybuf;
 	{
 		std::lock_guard<std::mutex> g(claims_mu);
 		auto it = claim_cache.find(key);
 		if (it != claim_cache.end() && step < it->second.size()) { snprintf(why, whylen, "%s", it->second[step].second.c_str()); return it->second[step].first; }
 	}
+	Trace tr("claims", p->nsteps);
+	Out o; put_program(o, p);
 	std::vector<uint32_t> asked;
 	for (uint32_t i = 0; i < p->nsteps; i++) if (p->steps[i].kind == SK_STEP_OP && (SKOP_IS_NAMED(p->steps[i].op) || p->steps[i].op == SKOP_EXTERNAL)) asked.push_back(i);
 	if (std::find(asked.begin(), asked.end(), step) == asked.end()) asked.push_back(step);
 	o.u32((uint32_t)asked.size()); for (uint32_t s : asked) o.u32(s);
 	Frame r;
+	tr.sent();
 	if (!conn->call(M_CLAIMS, o.b, r)) return true;   /* (gone: as above) */
 	if (r.type != M_OK) { snprintf(why, whylen, "skein node %s: its claims failed", conn->name.c_str()); return false; }
 	std::vector<std::pair<bool, std::string>> v(p->nsteps);
@@ -278,8 +290,10 @@ bool n_claims(void *, const sk_program *p, uint32_t step, char *why, size_t whyl
 bool n_supports(void *, const sk_program *p, char *why, size_t whylen)
 {
 	if (conn->gone) return true;   /* (gone: the compile says so, SK_E_DEVICE; not "cannot run this graph") */
+	Trace tr("supports", p->nsteps);
 	Out o; put_program(o, p);
 	Frame r;
+	tr.sent();
 	if (!conn->call(M_SUPPORTS, o.b, r)) return true;
 	if (r.type != M_OK) { snprintf(why, whylen, "skein node %s: supports failed", conn->name.c_str()); return false; }
 	In in(r.body.data(), r.body.size());
@@ -305,6 +319,7 @@ sk_status n_compile(void *, const sk_program *p, const char *const *options, siz
 	std::unique_ptr<Plan> P(new Plan);
 	P->id = next_handle++; P->dev = dev; P->dev_name = conn->dev_names[dev];
 	P->ninputs = p->ninputs; P->nscalars = p->nscalars; P->noutputs = p->noutputs;
+	Trace tr("compile", p->nsteps);
 	Out o;
 	o.u64(P->id);
 	put_program(o, p);
@@ -336,6 +351,7 @@ sk_status n_compile(void *, const sk_program *p, const char *const *options, siz
 		std::vector<char> d((size_t)nb); strided_copy(t, d.data(), true); o.bytes(d.data(), d.size());
 	}
 	Frame r;
+	tr.sent();
 	if (!conn->call(M_COMPILE, o.b, r)) return gone_error();
 	if (r.type != M_OK) return reply_error(r);
 	try {

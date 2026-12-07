@@ -429,13 +429,16 @@ void handle(const std::shared_ptr<Client> &cp, Frame &f)
 		switch (f.type) {
 		case M_PING: c.send(M_PONG, id, ""); return;
 		case M_SUPPORTS: {
+			auto ts0 = std::chrono::steady_clock::now();
 			Program P; get_program(in, P);
 			char why[1024] = "";
 			bool ok = !be->supports || be->supports(be->state, &P.p, why, sizeof why);
+			if (trace_runs()) say("supports of a program of %u steps: %.0f ms", P.p.nsteps, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count());
 			if (!ok) say("%s: ERROR: the backend does not take a program of %u steps: %s%s", c.peer.c_str(), P.p.nsteps, why, strstr(why, "ggml refused the shapes") ? " (a ggml assert caught while translating: a bug to report, not a normal refusal)" : "");
 			Out o; o.u8(ok); o.str(why); c.send(M_OK, id, o.b); return;
 		}
 		case M_CLAIMS: {
+			auto tk0 = std::chrono::steady_clock::now();
 			Program P; get_program(in, P);
 			uint32_t n = in.u32();
 			Out o; o.u32(n);
@@ -445,6 +448,7 @@ void handle(const std::shared_ptr<Client> &cp, Frame &f)
 				bool ok = be->claims && s < P.p.nsteps && be->claims(be->state, &P.p, s, why, sizeof why);
 				o.u8(ok); o.str(why);
 			}
+			if (trace_runs()) say("claims of %u steps of a program of %u steps: %.0f ms", n, P.p.nsteps, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tk0).count());
 			c.send(M_OK, id, o.b); return;
 		}
 		case M_UNITS: {
