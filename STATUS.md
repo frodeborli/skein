@@ -1042,6 +1042,24 @@ Round 100 (2026-11-30/12-01), general-purpose performance and correctness on mod
 
 ## Release state
 
+**0.1.0-beta2** (2026-12-07, main 32903b8). The same three packages (`skein/ext-skein` 0.1.0-beta2, `skein/std` 0.1.0-beta2,
+`frodeborli/ext-buffers` 0.2.0-beta2 unchanged). PIE now builds ggml 1.0 (llama.cpp 29b52d3, b12600). Gates on the release commit: the
+3090 (phpt, ggml phpt 185, ctest 19, SkeinLang lowered on ggml-cpu/cuda/vulkan, skein-std 236, bonsai-2 and the GGUF greedy contracts of
+qwen3-8b and gemma3-12b against llama.cpp), the RTX PRO 6000 Blackwell (ggml phpt 181), the Mac mini M4 with Metal (SkeinLang, ctest, phpt,
+ggml phpt, skein-std, diffops), and the install tests in clean CUDA and Vulkan containers. What changed:
+- Models: gpt-oss (attention sinks as an operand of attention and attention_kv, MXFP4, YaRN, the o200k pre-tokenizer), LFM3, Nemotron-H,
+  the text models of Qwen2.5-VL and Qwen3-VL, Mixtral; ternary bonsai-2 (Q2_0) decode level with or ahead of llama.cpp on both GPUs.
+- Batching: a decode step's one-row calls are padded to the next power of two (`SKEIN_BATCH_BUCKET=0` turns it off); clamp is batchable.
+- skein-node: a program checked without weight bytes, refusals instead of exits on shapes ggml asserts on, claims cached by a program hash.
+- Placement: a host target plans against the process's memory limit (cgroup v2, else the machine's RAM), the same on every run; what is
+  left (the process's own footprint) only refuses. It applies to this process's CPU targets, not a node's. A program specialised per shape
+  keeps its steps' expressions (a mixed-backend plan could fail with "needs decompositions, but its program has no expressions").
+- Numerics: Tanh to Float32's accuracy where ggml's isn't (CUDA 13's fast-math tanh, ggml-vulkan near zero); mul_mat_exact of values
+  above 2^100.
+- Training: BF16/F16 gradient kernels, where() of a known condition folded, memory estimates of checkpointed steps that cover what is held.
+Known gaps: gpt-oss-20b decode behind llama.cpp (164 vs 200 tok/s at batch 1); a model split over two machines and the CPU (gpt-oss-120b)
+can fail when its graphs are cut differently (in progress); ResNet-50 training at 72 images/s against PyTorch's 395.
+
 **0.1.0-beta1** (round 97, 2026-11-24). Three packages:
 - `skein/ext-skein`: the PHP extension. `pie install skein/ext-skein` builds libskein, ggml (at the pinned llama.cpp commit) and the ggml
   plugin from source, with the CUDA, Vulkan and Metal backends whose toolkits are found (`tools/pie/native.sh`, configure options to force
