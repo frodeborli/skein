@@ -326,17 +326,26 @@ sk_status n_compile(void *, const sk_program *p, const char *const *options, siz
 	o.u32((uint32_t)opts.size()); for (const std::string &s : opts) o.str(s);
 	o.u32(p->nparams);
 	const uint64_t max_inline = getenv("SKEIN_NODE_MAX_INLINE") ? strtoull(getenv("SKEIN_NODE_MAX_INLINE"), nullptr, 10) : (64ull << 20);
-	for (uint32_t k = 0; k < p->nparams; k++) {
-		if (!p->params || !p->params[k]) return failf(SK_E_UNSUPPORTED, "skein node %s: a program whose captured tensors are not given at compile", conn->name.c_str());
-		const DLTensor &t = p->params[k]->dl_tensor;
-		P->params.push_back(t.data);
+	/* a captured tensor: a view of a file (kind 1), the recipe of a tensor libskein folded (kind 2: the node computes it from its own files),
+	 * or its bytes (kind 0: a small table) */
+	std::function<sk_status(const DLManagedTensorVersioned *, const char *, uint64_t, uint32_t)> put_param = [&](const DLManagedTensorVersioned *pt, const char *path, uint64_t off, uint32_t k) -> sk_status {
+		const DLTensor &t = pt->dl_tensor;
 		put_meta(o, t);
 		o.u32(t.strides ? (uint32_t)t.ndim : 0); if (t.strides) for (int i = 0; i < t.ndim; i++) o.i64(t.strides[i]);
-		const char *path = p->param_paths ? p->param_paths[k] : nullptr;
 		uint64_t size; std::string sample, full;
 		if (path && *path && file_identity(path, size, sample, full)) {
-			o.u8(1); o.str(path); o.u64(p->param_offsets[k]); o.u64(size); o.str(sample); o.str(full);
-			continue;
+			o.u8(1); o.str(path); o.u64(off); o.u64(size); o.str(sample); o.str(full);
+			return SK_OK;
+		}
+		if (const sk_program *rc = getenv("SKEIN_NODE_NO_RECIPES") ? nullptr : sk_fold_recipe(pt)) {   /* (ternary round 5) */
+			if (getenv("SKEIN_NODE_DEBUG")) fprintf(stderr, "skein node: captured tensor %u sent as its recipe (%u steps over %u tensors)\n", k, rc->nsteps, rc->nparams);
+			o.u8(2);
+			put_program(o, rc);
+			for (uint32_t q = 0; q < rc->nparams; q++) {
+				sk_status st = put_param(rc->params[q], rc->param_paths ? rc->param_paths[q] : nullptr, rc->param_offsets ? rc->param_offsets[q] : 0, k);
+				if (st != SK_OK) return st;
+			}
+			return SK_OK;
 		}
 		if (t.device.device_type != kDLCPU) return failf(SK_E_UNSUPPORTED, "skein node %s: captured tensor %u is on a device here (%d), not a view of a file the node can map", conn->name.c_str(), k, (int)t.device.device_type);
 		uint64_t nb = nbytes(t);
@@ -349,6 +358,13 @@ sk_status n_compile(void *, const sk_program *p, const char *const *options, siz
 		}
 		o.u8(0);
 		std::vector<char> d((size_t)nb); strided_copy(t, d.data(), true); o.bytes(d.data(), d.size());
+		return SK_OK;
+	};
+	for (uint32_t k = 0; k < p->nparams; k++) {
+		if (!p->params || !p->params[k]) return failf(SK_E_UNSUPPORTED, "skein node %s: a program whose captured tensors are not given at compile", conn->name.c_str());
+		P->params.push_back(p->params[k]->dl_tensor.data);
+		sk_status st = put_param(p->params[k], p->param_paths ? p->param_paths[k] : nullptr, p->param_offsets ? p->param_offsets[k] : 0, k);
+		if (st != SK_OK) return st;
 	}
 	Frame r;
 	tr.sent();

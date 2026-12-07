@@ -240,6 +240,8 @@ DLManagedTensorVersioned *view_of(const DLManagedTensorVersioned *of, uint64_t b
 /* inline captured tensors, kept by their bytes' hash: the same table in two programs is the same memory (a plan shared, a weight held once) */
 std::mutex inline_mu;
 std::map<std::string, std::weak_ptr<DLManagedTensorVersioned>> inline_by_hash;
+std::mutex derived_mu;   /* (ternary round 5) the tensors computed from recipes, by recipe and the tensors it read */
+std::map<std::string, std::weak_ptr<DLManagedTensorVersioned>> derived_by_key;
 
 /* ---- the device workers: a device runs one thing at a time, in order ---- */
 struct Worker {
@@ -357,6 +359,39 @@ bool get_param(Client &c, In &in, Plan &P, std::string &why)
 		std::shared_ptr<DLManagedTensorVersioned> t(file_view(f, off, md, strides), [](DLManagedTensorVersioned *m) { m->deleter(m); });
 		P.params.push_back(t);
 		P.paths.push_back(f->path); P.offsets.push_back(off);
+		return true;
+	}
+	if (kind == 2) {   /* (ternary round 5) a tensor the client folded: its recipe, computed here from this machine's own files (sk_program_evaluate) */
+		std::unique_ptr<Program> R(new Program);
+		get_program(in, *R);
+		Plan sub;
+		for (uint32_t k = 0; k < R->p.nparams; k++) if (!get_param(c, in, sub, why)) return false;
+		HashOut hk; put_program(hk, &R->p);
+		std::string key = "recipe:" + std::to_string(hk.h);
+		for (auto &t : sub.params) { const DLTensor &d = t->dl_tensor; key += ':' + std::to_string((uintptr_t)d.data) + '+' + std::to_string(d.byte_offset); for (int a = 0; a < d.ndim; a++) key += ',' + std::to_string(d.shape[a]); }
+		std::shared_ptr<DLManagedTensorVersioned> t;
+		std::lock_guard<std::mutex> g(derived_mu);   /* (held while it is computed: another compile of the same weights waits for it, not computes it again) */
+		t = derived_by_key[key].lock();
+		if (!t) {
+			std::vector<const DLManagedTensorVersioned *> ptrs;
+			for (auto &q : sub.params) ptrs.push_back(q.get());
+			DLManagedTensorVersioned *out = nullptr;
+			auto t0 = std::chrono::steady_clock::now();
+			if (sk_program_evaluate(&R->p, ptrs.data(), &out) != SK_OK) {
+				const sk_error *e = sk_last_error();
+				why = std::string("skein-node ") + cfg.name + ": a folded tensor's recipe did not compute: " + (e && e->message ? e->message : "?");
+				return false;
+			}
+			t.reset(out, [](DLManagedTensorVersioned *m) { m->deleter(m); });
+			bool same = md.shape.size() == (size_t)out->dl_tensor.ndim && md.dtype.code == out->dl_tensor.dtype.code && md.dtype.bits == out->dl_tensor.dtype.bits;
+			for (int a = 0; same && a < out->dl_tensor.ndim; a++) same = md.shape[a] == out->dl_tensor.shape[a];
+			if (!same) { why = "a folded tensor's recipe computed another dtype or shape than the client's"; return false; }
+			derived_by_key[key] = t;
+			say("derived a folded tensor from its recipe (%u steps over %u tensors): %.1f MB in %.0f ms", R->p.nsteps, R->p.nparams, meta_bytes(md) / 1e6,
+				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+		}
+		P.params.push_back(t);
+		P.paths.push_back(""); P.offsets.push_back(0);
 		return true;
 	}
 	uint64_t n; const char *b = in.bytes(&n);

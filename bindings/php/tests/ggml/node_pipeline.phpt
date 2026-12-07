@@ -1,5 +1,5 @@
 --TEST--
-ggml: (round 104) a skein-node on localhost as stage 2 of a pipeline (stage 1 the CPU here, stage 2 the node's GPU, or its CPU without one): a Qwen3.5 Generator with slot pools generates the tokens of one device. Its weights reach the node as file identities (path, size, sampled hash) and the node maps its own copy: with SKEIN_NODE_MAX_INLINE=4096 no captured tensor over 4 KB may go as bytes. A program with a lookup table lost the files of its captured tensors (the lookup front's program was built before they were set), and every weight went over the link
+ggml: (round 104) a skein-node on localhost as stage 2 of a pipeline (stage 1 the CPU here, stage 2 the node's GPU, or its CPU without one): a Qwen3.5 Generator with slot pools generates the tokens of one device. Its weights reach the node as file identities (path, size, sampled hash) and the node maps its own copy: with SKEIN_NODE_MAX_INLINE=4096 no captured tensor over 4 KB may go as bytes. A program with a lookup table lost the files of its captured tensors (the lookup front's program was built before they were set), and every weight went over the link. (ternary round 5) The node is not given the client's skein-std cache directory: the reordered value heads reach it as recipes over the checkpoint's tensors
 --SKIPIF--
 <?php require __DIR__ . '/node.inc'; node_skipif(); ?>
 --FILE--
@@ -10,11 +10,14 @@ use function Skein\models\load;
 
 $secret = node_secret();
 $data = realpath((getenv('SKEIN_STD') ?: __DIR__ . '/../../skein-std') . '/tests/data');
-// (ternary round 3) the cache directory too: a Qwen3.5 checkpoint's value heads load reordered to the tiled order (Qwen3_5::tiled()), and
-// the reordered tensors are files of skein-std's cache directory, which a node serves as it serves the checkpoint's
-$cache = Skein\safetensors\Weights::cacheDir();
-if (!is_dir($cache)) mkdir($cache, 0777, true);
-[$proc, $addr, $log] = node_start($secret, ['--models', $data, '--models', $cache]);
+// (ternary round 5) the checkpoint's directory only: a Qwen3.5 checkpoint's value heads load reordered to the tiled order (Qwen3_5::tiled()),
+// a take() of the file's tensors that libskein folds into weights of their own; the node gets their recipes and computes them from its own
+// files (round 3 made them files of skein-std's cache directory, which the node then had to serve too). The client's cache directory: a new
+// one, which the node cannot read
+$cache = sys_get_temp_dir() . '/skein-std-cache-' . getmypid();
+mkdir($cache);
+putenv("SKEIN_STD_CACHE_DIR=$cache");
+[$proc, $addr, $log] = node_start($secret, ['--models', $data]);
 node_client($addr, $secret, ['SKEIN_NODE_MAX_INLINE' => 4096]);
 $nd = node_device('gpu') ?? node_device('cpu');
 var_dump($nd !== null);
@@ -29,8 +32,12 @@ $devs = array_map(fn($s) => $s['device'] ?? '', $two->stats()['pipeline']['stage
 var_dump(in_array($nd, $devs, true), in_array('ggml-cpu:0', $devs, true));
 $l = file_get_contents($log);
 var_dump(str_contains($l, 'mapped ') && str_contains($l, 'model.safetensors'));
+var_dump(str_contains($l, 'derived a folded tensor from its recipe'), glob("$cache/*") === []);
+array_map('unlink', glob("$cache/*")); rmdir($cache);
 ?>
 --EXPECT--
+bool(true)
+bool(true)
 bool(true)
 bool(true)
 bool(true)
