@@ -12,6 +12,7 @@
 // sums added in order. Nothing depends on the device or on the number of rows.
 #include "ggml-backend-impl.h"
 #include "common.cuh"
+#include "pdl.cuh"
 #include <cuda_fp16.h>
 #include <vector>
 #include <map>
@@ -42,8 +43,9 @@ void q2s_split(int64_t K, int64_t N, int &S, int &chunk)
 }
 
 /* Q8_1 as ggml-cuda's quantize_q8_1: a warp per 32 values */
-__global__ void k_quant(const float *__restrict__ x, int8_t *__restrict__ xq, float *__restrict__ dx, int32_t *__restrict__ sx, int64_t n32)
+__global__ void k_quant(const float * x, int8_t * xq, float * dx, int32_t * sx, int64_t n32)
 {
+	ggml_cuda_pdl_sync();
 	const int64_t j = (int64_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
 	if (j >= n32) return;
 	const int lane = threadIdx.x & 31;
@@ -67,9 +69,10 @@ __device__ __forceinline__ uint32_t spread4(uint32_t b) { uint32_t x = b | (b <<
  * memory then allows one CTA an SM; 4 warps an SM left the 3090's 16 and 32 rows at 284 and 106 GB/s on the 27B's gate/up, 16 warps 430
  * and 229: runs/ternary/r2/tbench6.out). The order of the sums is the warp's, whatever W */
 template <int NT, int W>
-__global__ void __launch_bounds__(W * 32) k_q2s(const uint4 *__restrict__ wq, const __half *__restrict__ dw, const int8_t *__restrict__ xq,
-	const float *__restrict__ dx, const int32_t *__restrict__ sx, float *__restrict__ part, int N, int K, int S, int chunk, int B)
+__global__ void __launch_bounds__(W * 32) k_q2s(const uint4 * wq, const __half * dw, const int8_t * xq,
+	const float * dx, const int32_t * sx, float * part, int N, int K, int S, int chunk, int B)
 {
+	ggml_cuda_pdl_sync();
 	extern __shared__ int4 smem[];
 	const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
 	const int ctas = (N + W * 16 - 1) / (W * 16), cta = blockIdx.x % ctas, c = blockIdx.x / ctas;
@@ -142,8 +145,9 @@ __global__ void __launch_bounds__(W * 32) k_q2s(const uint4 *__restrict__ wq, co
 			if (n < N && cc < B) part[((size_t)c * B + cc) * N + n] = acc[j][q];
 		}
 }
-__global__ void k_chunks(const float *__restrict__ part, float *__restrict__ y, int64_t NB, int S)
+__global__ void k_chunks(const float * part, float * y, int64_t NB, int S)
 {
+	ggml_cuda_pdl_sync();
 	const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
 	if (i >= NB) return;
 	float a = part[i];
@@ -211,14 +215,14 @@ int skein_q2s_mul(ggml_backend_t be, const void *w, const float *x, float *y, in
 	int32_t *sx = (int32_t *)((char *)buf + xq_b + d_b);
 	float *part = (float *)((char *)buf + xq_b + 2 * d_b);
 	const int64_t n32 = B * K / 32;
-	k_quant<<<(unsigned)((n32 + 7) / 8), 256, 0, st>>>(x, xq, dx, sx, n32);
+	skein_launch(k_quant, (unsigned)((n32 + 7) / 8), 256, 0, st, x, xq, dx, sx, n32);
 	const uint4 *wq = (const uint4 *)w;
 	const __half *dw = (const __half *)((const char *)w + L.codes);
 	float *out = S > 1 ? part : y;
 	auto launch = [&](auto kern, int NT, int W) {
 		const size_t sm = (size_t)NT * 8 * ((size_t)chunk * 64 + 16 + ((size_t)chunk * 2 + 1) * 8);
 		if (sm > 48 * 1024 && cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) != cudaSuccess) { cudaGetLastError(); return false; }
-		kern<<<(unsigned)(((N + W * 16 - 1) / (W * 16)) * S), W * 32, sm, st>>>(wq, dw, xq, dx, sx, out, (int)N, (int)K, S, chunk, (int)B);
+		skein_launch(kern, (unsigned)(((N + W * 16 - 1) / (W * 16)) * S), W * 32, sm, st, wq, dw, xq, dx, sx, out, (int)N, (int)K, S, chunk, (int)B);
 		return true;
 	};
 	const bool wide = N >= 16384;   /* (16 warps where there are rows for them: 8 below, which held 357-402 GB/s where 16 gave 349-394) */
@@ -226,7 +230,7 @@ int skein_q2s_mul(ggml_backend_t be, const void *w, const float *x, float *y, in
 	              : B <= 16 ? (wide ? launch(k_q2s<2, 16>, 2, 16) : launch(k_q2s<2, 8>, 2, 8))
 	              : (wide ? launch(k_q2s<4, 16>, 4, 16) : launch(k_q2s<4, 8>, 4, 8));
 	if (!ok) return 1;
-	if (S > 1) k_chunks<<<(unsigned)((N * B + 255) / 256), 256, 0, st>>>(part, y, N * B, S);
+	if (S > 1) skein_launch(k_chunks, (unsigned)((N * B + 255) / 256), 256, 0, st, part, y, N * B, S);
 	return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }
 

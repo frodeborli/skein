@@ -14,6 +14,7 @@
 // prescaled by log2 e. Masks: key m is seen by query t of a row at position p when m <= p + t and (window = 0 or p + t - m < window).
 #pragma once
 #include <cuda_fp16.h>
+#include "pdl.cuh"
 #include <cstdint>
 #include <algorithm>
 
@@ -52,6 +53,7 @@ struct ad_args {
 
 template <int D, int NQ, typename KT> static __global__ void __launch_bounds__(128) attn_decode_kernel(const ad_args a)
 {
+	ggml_cuda_pdl_sync();
 	constexpr int VPL = D / 32;                         // dimensions a lane owns for the values
 	const int lane = threadIdx.x, warp = threadIdx.y;
 	const int G = a.H / a.Hk, qg = blockIdx.y % a.qgroups, hk = (blockIdx.y / a.qgroups) % a.Hk, b = blockIdx.y / (a.qgroups * a.Hk);
@@ -163,6 +165,7 @@ template <int D, int NQ, typename KT> static __global__ void __launch_bounds__(1
 // out[q] = the stretches of query q merged in order. Grid B * T * H, D threads
 template <int D> static __global__ void attn_decode_fold(const ad_args a)
 {
+	ggml_cuda_pdl_sync();
 	const int qi = blockIdx.x, d = threadIdx.x, b = qi / (a.T * a.H);
 	const int L = a.sp[2 * b + 1] + a.T, ns = ad_nsplit(L, a.splits) * a.stretch;
 	const float *pr = a.part + (int64_t)qi * a.splits * a.stretch * (D + 2);
@@ -207,6 +210,7 @@ static __device__ __forceinline__ int ad_phys(int s, int k) { return 32 * (s / 2
 
 template <int D> static __global__ void __launch_bounds__(128) attn_decode_mma(const ad_args a)
 {
+	ggml_cuda_pdl_sync();
 	constexpr int SR = D + 8;   // shared rows padded by 16 bytes: ldmatrix's 8 rows in 8 different bank groups
 	const int lane = threadIdx.x, warp = threadIdx.y, g = lane / 4, t = lane % 4;
 	const int G = a.H / a.Hk, qg = blockIdx.y % a.qgroups, hk = (blockIdx.y / a.qgroups) % a.Hk, b = blockIdx.y / (a.qgroups * a.Hk);
@@ -327,19 +331,19 @@ template <int D, typename KT> static inline bool ad_launch_d(const ad_args &a, i
 {
 	dim3 grid(a.splits, B * a.Hk * a.qgroups), blk(32, 4);
 	switch (NQ) {
-	case 1: attn_decode_kernel<D, 1, KT><<<grid, blk, 0, st>>>(a); break;
-	case 2: attn_decode_kernel<D, 2, KT><<<grid, blk, 0, st>>>(a); break;
-	case 4: attn_decode_kernel<D, 4, KT><<<grid, blk, 0, st>>>(a); break;
-	case 6: attn_decode_kernel<D, 6, KT><<<grid, blk, 0, st>>>(a); break;
-	default: attn_decode_kernel<D, 8, KT><<<grid, blk, 0, st>>>(a); break;
+	case 1: skein_launch(attn_decode_kernel<D, 1, KT>, grid, blk, 0, st, a); break;
+	case 2: skein_launch(attn_decode_kernel<D, 2, KT>, grid, blk, 0, st, a); break;
+	case 4: skein_launch(attn_decode_kernel<D, 4, KT>, grid, blk, 0, st, a); break;
+	case 6: skein_launch(attn_decode_kernel<D, 6, KT>, grid, blk, 0, st, a); break;
+	default: skein_launch(attn_decode_kernel<D, 8, KT>, grid, blk, 0, st, a); break;
 	}
-	attn_decode_fold<D><<<B * a.T * a.H, D, 0, st>>>(a);
+	skein_launch(attn_decode_fold<D>, B * a.T * a.H, D, 0, st, a);
 	return true;
 }
 template <int D> static inline bool ad_launch_mma(ad_args a, int B, cudaStream_t st)
 {
-	attn_decode_mma<D><<<dim3(a.splits, B * a.Hk * a.qgroups), dim3(32, 4), 0, st>>>(a);
-	attn_decode_fold<D><<<B * a.T * a.H, D, 0, st>>>(a);
+	skein_launch(attn_decode_mma<D>, dim3(a.splits, B * a.Hk * a.qgroups), dim3(32, 4), 0, st, a);
+	skein_launch(attn_decode_fold<D>, B * a.T * a.H, D, 0, st, a);
 	return true;
 }
 // the blocks a key stretch has (B * Hk * query groups) for a launch's split rule
