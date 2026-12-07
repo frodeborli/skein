@@ -47,6 +47,7 @@
 #endif
 #include <unistd.h>
 #include <sys/utsname.h>
+#include <sys/mman.h>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -1272,7 +1273,13 @@ struct WBuf {
 	struct Ref { Plan *pl; ggml_tensor *t; size_t ti; size_t off; };
 	std::vector<Ref> refs;                /* while away: the other tensors that point into it (views of a weight, another plan's use of it) */
 	std::vector<std::pair<std::string, size_t>> wkeys;   /* the weight cache's entries that point at its tensors (key, tensor) */
-	~WBuf() { if (b) ggml_backend_buffer_free(b); if (ctx_kept) ggml_free(ctx_kept); if (!spill.empty()) unlink(spill.c_str()); }
+	/* (archs round 9) weights a device in host memory reads where they are, in a mapped model file: no buffer of the device (b stays null), only
+	 * the pages of the mapping. Counted as the plan's weights all the same (bytes, droppable: all of them), and moving them off (any SK_RESIDE_*
+	 * but HOST) gives those pages back (page_out()); they are read from the file again on use, and they are never written. */
+	bool in_place = false;
+	std::vector<std::pair<const uint8_t *, size_t>> maps;   /* in_place: the weights' bytes */
+	std::vector<ggml_backend_buffer_t> mbufs;             /* in_place: the CPU buffers over them (the tensors of every plan that reads them point here) */
+	~WBuf() { if (b) ggml_backend_buffer_free(b); for (ggml_backend_buffer_t m : mbufs) ggml_backend_buffer_free(m); if (ctx_kept) ggml_free(ctx_kept); if (!spill.empty()) unlink(spill.c_str()); }
 };
 /* whether the weight tensor i of a buffer is its captured tensor as it is, in host memory (SK_RESIDE_DROP reads it again; at compile only) */
 bool rereadable(const struct Plan *o, int32_t pi);
@@ -7891,6 +7898,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	 * (the file's pages and an anonymous copy) and the process was killed at its 40 GB limit while the stages were made; gpt-oss-20b with 5.9 GB
 	 * on ggml-cpu peaked at 8.3 GB anonymous. SKEIN_GGML_COPY_WEIGHTS=1: copied, as before */
 	std::set<ggml_tensor *> in_place_w;
+	std::shared_ptr<WBuf> mapped;
 	static const bool copy_weights = getenv("SKEIN_GGML_COPY_WEIGHTS") && atoi(getenv("SKEIN_GGML_COPY_WEIGHTS"));
 	if (pl->host_mem && !copy_weights && p->params) {
 		const size_t al = ggml_backend_buft_get_alignment(ggml_backend_get_default_buffer_type(pl->be));
@@ -7904,9 +7912,25 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 			ggml_backend_buffer_t hb = ggml_backend_cpu_buffer_from_ptr((void *)at, nb);
 			if (!hb) continue;
 			ggml_backend_buffer_set_usage(hb, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-			pl->mbufs.push_back(hb);
+			if (!mapped) {
+				mapped = std::make_shared<WBuf>();
+				mapped->in_place = true;
+				mapped->id = wbuf_serial++;
+				mapped->dev = pl->dev;
+				mapped->owner = pl.get();
+			}
+			mapped->mbufs.push_back(hb);
+			mapped->maps.push_back({ at, nb });
+			mapped->tensors.push_back(w);
+			mapped->bytes += nb;
 			w->data = (void *)at; w->buffer = hb;
 			in_place_w.insert(w);
+		}
+		if (mapped) {   /* (archs round 9) the plan's weights all the same: a project counts them, and moving them off gives their pages back */
+			mapped->droppable = mapped->bytes;
+			pl->held.push_back(mapped);
+			std::lock_guard<std::mutex> lk(wcache_mu);   /* (a later plan of the same weights reads them here too, under the same id) */
+			for (auto &kv : pl->wkey) if (in_place_w.count(kv.first)) wcache[kv.second] = { mapped, kv.first->buffer, kv.first->data };
 		}
 		if (getenv("SKEIN_GGML_TRACE")) {   /* stderr: the weights read in place, and why the others were not */
 			size_t in = 0, out = 0, nofile = 0;
@@ -8396,11 +8420,35 @@ bool wbuf_spill(WBuf *h, const char *dir)
 	return true;
 }
 
+/* the whole pages of [at, at + n) given back to the system: a mapped file's clean pages are read from it again on use. Paged out, not discarded
+ * (MADV_DONTNEED would make anonymous memory zeros): memory that is not a file's is swapped or stays, never lost */
+void page_out(const uint8_t *at, size_t n)
+{
+#if defined(MADV_PAGEOUT) || defined(__APPLE__)
+	static const uintptr_t ps = (uintptr_t)sysconf(_SC_PAGESIZE);
+	uintptr_t a = ((uintptr_t)at + ps - 1) & ~(ps - 1), e = ((uintptr_t)at + n) & ~(ps - 1);
+	if (e <= a) return;
+#if defined(MADV_PAGEOUT)
+	madvise((void *)a, e - a, MADV_PAGEOUT);
+#else
+	madvise((void *)a, e - a, MADV_DONTNEED);   /* (macOS: a hint, the pages keep their contents) */
+#endif
+#else
+	(void)at; (void)n;
+#endif
+}
+
 bool wbuf_evict(WBuf *h, int where, const char *spill_dir)
 {
 	if (where == SK_RESIDE_SPILL) {
 		if (!h->where && !wbuf_evict(h, SK_RESIDE_DROP, nullptr)) return false;
 		return !h->where || wbuf_spill(h, spill_dir);
+	}
+	if (h->in_place) {   /* (archs round 9) the mapping's pages given back; the tensors keep pointing at them */
+		if (h->where || where == SK_RESIDE_HOST) return true;
+		for (auto &r : h->maps) page_out(r.first, r.second);
+		h->where = SK_RESIDE_DROP;
+		return true;
 	}
 	if (h->where || !h->b || (!h->owner && !h->ctx_kept)) return true;   /* (away already) */
 	if (where == SK_RESIDE_HOST && devs[h->dev].cpu) return true;
@@ -8453,6 +8501,7 @@ bool wbuf_evict(WBuf *h, int where, const char *spill_dir)
 bool wbuf_restore(WBuf *h)
 {
 	if (!h->where) return true;
+	if (h->in_place) { h->where = SK_RESIDE_DEVICE; return true; }   /* (read from the file again as it is used) */
 	Plan *o = h->owner;
 	ggml_context *wctx = o ? o->wctx : h->ctx_kept;
 	ggml_backend_t wbe = o ? o->be : h->be_kept;
@@ -8511,6 +8560,7 @@ void plan_gone(Plan *pl)
 		h->refs.erase(std::remove_if(h->refs.begin(), h->refs.end(), [pl](const WBuf::Ref &r) { return r.pl == pl; }), h->refs.end());
 		if (h->owner != pl) continue;
 		h->owner = nullptr;
+		if (h->in_place) { h->tensors.clear(); continue; }   /* (its memory is the file's: nothing to place again) */
 		if (!h->users.empty() && pl->wctx) { h->ctx_kept = pl->wctx; h->be_kept = pl->be; kept = true; continue; }
 		h->tensors.clear();
 		h->param_of.clear();
