@@ -1428,7 +1428,7 @@ struct Tr {
 	char why[300] = "";
 	std::vector<std::string> lazy;   /* per step not made: why (it fails the program only where a value of it is needed) */
 	bool float_qmm;   /* (Dev) */
-	bool own_tanh = false;   /* (ternary round 4) Tanh by the plugin's kernel: ggml's is an approximation on this device (tanh_exact()) */
+	int own_tanh = 0;   /* (ternary round 4) where ggml's tanh is not Float32's on this device (tanh_exact()): 1 the plugin's kernel (ggml-cuda), 2 the series below |x| < 0.3 */
 	std::map<std::string, ggml_tensor *> dq_made;   /* the weights dequantised for this plan's products, by their key */
 	bool cpu;
 	bool cuda;
@@ -1664,10 +1664,23 @@ struct Tr {
 	std::map<ggml_tensor *, int32_t> param_of;
 	std::set<ggml_tensor *> heads_t;   /* results in LAYOUT_HEADS_T */
 	std::set<int32_t> pool_heads_t;    /* set_rows steps that write a slot pool held in LAYOUT_HEADS_T (gated_delta_rule's states) */   /* the weights (Float16, BFloat16): their step */
-	/* tanh of a Float32 value: ggml's, or the plugin's kernel where ggml's is an approximation (own_tanh) */
+	/* tanh of a Float32 value: ggml's, or where ggml's is not Float32's (own_tanh) the plugin's kernel (ggml-cuda) or the series for small values */
 	ggml_tensor *tanh_of(ggml_tensor *x)
 	{
 		if (!own_tanh || x->type != GGML_TYPE_F32) return ggml_tanh(g, x);
+		if (own_tanh == 2) {
+			/* ggml-vulkan's tanh (the RTX 3090's, ggml 1.0): its exp form cancels for small |x| (0 at 1e-30, 15 ulp at 0.1, 0.7 ulp at 0.3):
+			 * below |x| = 0.3 tanh's odd series to x^11 (the next term is 0.0036 x^13, 2e-9 of tanh at 0.3), ggml's above */
+			x = cont(x);
+			ggml_tensor *x2 = ggml_mul(g, x, x);
+			ggml_tensor *p = ggml_scale_bias(g, x2, -1382.0f / 155925.0f, 62.0f / 2835.0f);   /* Horner in x^2: c11, c9, c7, c5, c3, 1 */
+			for (float ck : { -17.0f / 315.0f, 2.0f / 15.0f, -1.0f / 3.0f, 1.0f }) p = ggml_scale_bias(g, ggml_mul(g, p, x2), 1.0f, ck);
+			p = ggml_mul(g, x, p);
+			ggml_tensor *small = ggml_step(g, ggml_scale_bias(g, ggml_abs(g, x), -1.0f, 0.3f));   /* 1 where |x| < 0.3 */
+			int64_t ne[4] = { x->ne[0], x->ne[1], x->ne[2], x->ne[3] };
+			pl->tanh_own_used = true;
+			return select(small, p, ggml_tanh(g, x), ne);
+		}
 		ggml_tensor *args[1] = { ggml_is_contiguous(x) ? x : ggml_cont(g, x) };
 		pl->own_ops = true;
 		pl->tanh_own_used = true;
@@ -5839,13 +5852,16 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 	tr.cpu = pl->dev >= 0 && devs[pl->dev].cpu;
 	tr.cuda = pl->dev >= 0 && devs[pl->dev].cuda;
 	tr.metal = pl->dev >= 0 && devs[pl->dev].metal;
-#ifdef SKEIN_GGML_CUDA_KERNELS
-	if (tr.cuda && pl->exact_tanh && !check) {
+	if (pl->dev >= 0 && !tr.cpu && pl->exact_tanh && !check) {
 		Dev &dv = devs[pl->dev];
 		{ static std::mutex tm; std::lock_guard<std::mutex> lk(tm); if (dv.tanh_f32 < 0) dv.tanh_f32 = tanh_exact(pl->dev); }
-		tr.own_tanh = dv.tanh_f32 != 1;   /* (a probe that could not run: the plugin's kernel, which is Float32's either way) */
-	}
+		/* (a probe that could not run: as an approximation; either way below is Float32's tanh) */
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		if (dv.tanh_f32 != 1) tr.own_tanh = tr.cuda ? 1 : 2;
+#else
+		if (dv.tanh_f32 != 1) tr.own_tanh = 2;
 #endif
+	}
 	if (pl->dev >= 0 && !product_class(pl->dev, why, whylen)) return false;
 	tr.prod_prec = pl->dev >= 0 ? devs[pl->dev].precision : SK_PRECISION_HIGHEST;
 	tr.chunk_rows = pl->dev >= 0 ? devs[pl->dev].chunk_rows : 0;
