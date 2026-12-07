@@ -59,7 +59,7 @@ struct Compiled {
 	                                            * device is copied to host memory for the run (run_sync), not refused */
 	/* (ternary round 6) its outputs' dtypes and shapes in one array (run.cpp: a destination of the same is written as it is): read from the
 	 * program's steps, one cache miss each a call (the 27B's 129 outputs: 17 us) */
-	struct OutType { int32_t dtype, ndim; int64_t dims[SK_MAX_NDIM]; };
+	struct OutType { int32_t dtype, ndim; uint8_t code, bits; int64_t dims[SK_MAX_NDIM]; };
 	std::once_flag out_once;
 	std::vector<OutType> out_types;
 	~Compiled();

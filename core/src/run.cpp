@@ -1996,6 +1996,9 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 					const sk_step &os = pp.steps[pp.outputs[k]];
 					Compiled::OutType &t = cc->out_types[k];
 					t.dtype = os.dtype; t.ndim = os.ndim;
+					/* (the DLPack dtype that names this dtype: one that names another first never matches, as type_of_tensor() found) */
+					bool named = os.dtype >= 0 && dtype_from_dlpack(desc(os.dtype).dlpack_code, desc(os.dtype).bits, 1) == os.dtype;
+					t.code = named ? desc(os.dtype).dlpack_code : 0xff; t.bits = named ? desc(os.dtype).bits : 0;
 					for (int a = 0; a < os.ndim && a < SK_MAX_NDIM; a++) t.dims[a] = os.dims[a];
 				}
 			});
@@ -2005,9 +2008,9 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 				/* a backend writes a destination it is given as it is: only one of the result's dtype and shape (else the result is copied, and the copy
 				 * says how they differ) */
 				const Compiled::OutType &os = cc->out_types[(size_t)al.idx];
-				Type dt;
-				bool same = j->into[i] && type_of_tensor(j->into[i], &dt) && dt.dtype == os.dtype && dt.ndim == os.ndim && dt.ndim <= SK_MAX_NDIM;
-				for (int a = 0; same && a < dt.ndim; a++) same = dt.dims[a] == os.dims[a];
+				const DLTensor *dt = j->into[i] ? &j->into[i]->dl_tensor : nullptr;   /* (its DLPack dtype and shape compared as they are: type_of_tensor() per output cost more) */
+				bool same = dt && os.code != 0xff && dt->dtype.code == os.code && dt->dtype.bits == os.bits && dt->dtype.lanes == 1 && dt->ndim == os.ndim && dt->ndim <= SK_MAX_NDIM;
+				for (int a = 0; same && a < dt->ndim; a++) same = dt->shape[a] == os.dims[a];
 				if (same) j->dst[al.idx] = j->into[i];
 			}
 		}
