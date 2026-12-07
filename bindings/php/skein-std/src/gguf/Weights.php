@@ -127,8 +127,8 @@ final class Weights extends \Skein\safetensors\Weights
 
     /** the embedding encoders (Skein\models\Encoder) read their tensors under the GGUF names */
     private const ENCODERS = ['bert', 'nomic-bert'];
-    private const ARCHS = ['llama', 'qwen2', 'qwen3', 'gemma2', 'gemma3', 'gemma4', 'lfm3', 'nemotron_h', 'nemotron_h_moe', 'phi3', 'qwen3moe', 'qwen35', 'qwen35moe', 'bert', 'nomic-bert', 'qwen25vl', 'qwen3vl', 'qwen3vlmoe', 'granitemoe', 'clip'];
-    private const ALIAS = ['nemotron_h_moe' => 'nemotron_h', 'qwen25vl' => 'qwen2', 'qwen3vl' => 'qwen3', 'qwen3vlmoe' => 'qwen3moe'];
+    private const ARCHS = ['llama', 'qwen2', 'qwen3', 'gemma2', 'gemma3', 'gemma4', 'lfm3', 'nemotron_h', 'nemotron_h_moe', 'phi3', 'qwen3moe', 'qwen35', 'qwen35moe', 'bert', 'nomic-bert', 'qwen25vl', 'qwen3vl', 'qwen3vlmoe', 'granitemoe', 'gpt-oss', 'clip'];
+    private const ALIAS = ['gpt-oss' => 'gpt_oss', 'nemotron_h_moe' => 'nemotron_h', 'qwen25vl' => 'qwen2', 'qwen3vl' => 'qwen3', 'qwen3vlmoe' => 'qwen3moe'];
     /** per architecture, where its names differ (Gemma: a norm before and after the attention and the MLP) */
     private const GEMMA_LAYER = ['ffn_norm' => 'pre_feedforward_layernorm', 'post_attention_norm' => 'post_attention_layernorm', 'post_ffw_norm' => 'post_feedforward_layernorm'];
     private const LAYER_ARCH = ['gemma3' => self::GEMMA_LAYER, 'gemma2' => self::GEMMA_LAYER,
@@ -139,6 +139,8 @@ final class Weights extends \Skein\safetensors\Weights
         'nemotron_h' => ['ssm_in' => 'mixer.in_proj', 'ssm_conv1d' => 'mixer.conv1d', 'ssm_dt.bias' => 'mixer.dt_bias', 'ssm_a' => 'mixer.A', 'ssm_d' => 'mixer.D', 'ssm_norm' => 'mixer.norm', 'ssm_out' => 'mixer.out_proj',
             'exp_probs_b' => 'mlp.exp_probs', 'ffn_up_shexp' => 'mlp.shared_experts.up_proj', 'ffn_down_shexp' => 'mlp.shared_experts.down_proj'],
         'phi3' => ['attn_qkv' => 'self_attn.qkv_proj', 'ffn_up' => 'mlp.gate_up_proj'],
+        /* gpt-oss: the norm before the experts is named post_attention_norm; one attention sink logit per head */
+        'gpt_oss' => ['post_attention_norm' => 'post_attention_layernorm', 'attn_sinks' => 'self_attn.sinks'],
         'qwen3moe' => self::MOE,
         /* Qwen3.5/3.6 (llama.cpp's converter: A as -exp(A_log) in ssm_a, the norms but the gated one as 1 + w, the value heads in tiled order: Qwen3_5's config) */
         'qwen35' => ['post_attention_norm' => 'post_attention_layernorm', 'attn_qkv' => 'linear_attn.in_proj_qkv', 'attn_gate' => 'linear_attn.in_proj_z',
@@ -216,7 +218,11 @@ final class Weights extends \Skein\safetensors\Weights
             'rope_attn_factor' => (float)($m["$a.rope.scaling.attn_factor"] ?? 1.0),
             'original_max_position_embeddings' => (int)($m["$a.rope.scaling.original_context_length"] ?? ($m["$a.context_length"] ?? 4096)),
         ] + (($m["$a.rope.scaling.type"] ?? 'none') !== 'none' ? [   // (round 100) the scaling as config.json's rope_scaling (rope_freq_factors(): linear; others refused, not ignored)
-            'rope_scaling' => ['rope_type' => $m["$a.rope.scaling.type"], 'factor' => (float)($m["$a.rope.scaling.factor"] ?? 1.0)],
+            'rope_scaling' => ['rope_type' => $m["$a.rope.scaling.type"], 'factor' => (float)($m["$a.rope.scaling.factor"] ?? 1.0)]
+                + ($m["$a.rope.scaling.type"] === 'yarn' ? ['beta_fast' => (float)($m["$a.rope.scaling.yarn_beta_fast"] ?? 32.0), 'beta_slow' => (float)($m["$a.rope.scaling.yarn_beta_slow"] ?? 1.0),
+                    'original_max_position_embeddings' => (int)($m["$a.rope.scaling.original_context_length"] ?? 4096)] : []),
+        ] : []) + ($f === 'gpt_oss' ? [   /* gpt-oss: every other layer (the even ones) a sliding window; one sink logit per head; experts with biases, the router's top-k softmaxed */
+            'sliding_window' => (int)($m["$a.attention.sliding_window"] ?? 128), 'sliding_window_pattern' => 2,
         ] : []) + ($f === 'gemma3' ? [   /* llama.cpp's Gemma 3: local layers at base 10,000, every sixth layer global; the norms hold w + 1 */
             'rope_local_base_freq' => 10000.0, 'sliding_window' => (int)($m["$a.attention.sliding_window"] ?? 512), 'sliding_window_pattern' => 6, 'norm_offset' => false,
             'query_pre_attn_scalar' => (int)($m["$a.attention.key_length"] ?? intdiv($hidden, $heads)),

@@ -60,7 +60,7 @@ class Llama extends CausalLM
             $bias = fn(string $n) => $w->has($p . $n) ? new \Skein\Max(new \Skein\Abs($f($n)), [0]) : 0.0;
             $k = $w->has($p . 'self_attn.k_norm.weight') ? new \Skein\Max(new \Skein\Abs($f('self_attn.k_norm.weight')), [0]) * sqrt($hd)
                 : $g * $row('self_attn.k_proj.weight') * sqrt($hidden) + $bias('self_attn.k_proj.bias');
-            $out["k$l"] = $k * (M_SQRT2 * abs((float)($c['rope_attn_factor'] ?? 1.0)));
+            $out["k$l"] = $k * (M_SQRT2 * abs(rope_attn_factor($c)));
             $out["v$l"] = $g * $row('self_attn.v_proj.weight') * sqrt($hidden) + $bias('self_attn.v_proj.bias');
         }
         $cpu = array_values(array_filter(\Skein\backends()['ggml'] ?? [], fn($d) => str_starts_with($d, 'ggml-cpu')))[0] ?? null;   // (the host's threads: the weights are in host memory)
@@ -169,7 +169,7 @@ class Llama extends CausalLM
             if (isset($scaling['freq_factors'])) throw new \RuntimeException('rope_freqs and LongRoPE factors together');
             $scaling['freq_factors'] = $this->weights->converted($this->prefix . ($long ? 'rope_factors_long.weight' : 'rope_factors_short.weight'), DType::Float32);
         }
-        if (($af = (float)($c['rope_attn_factor'] ?? 1.0)) != 1.0) $scaling['attn_factor'] = $af;   // (LongRoPE's magnitude scale of the rotated values)
+        if (($af = rope_attn_factor($c)) != 1.0) $scaling['attn_factor'] = $af;   // (LongRoPE's magnitude scale of the rotated values)
         $out = [];
         $attnScale = isset($c['attention_multiplier']) ? (float)$c['attention_multiplier'] : null;   // (Granite)
         $rm = (float)($c['residual_multiplier'] ?? 1.0);   // (Granite: every block's output scaled before it is added)

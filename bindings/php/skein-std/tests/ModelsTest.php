@@ -508,12 +508,26 @@ t('round 68: the Generator option embedInGraph is deprecated (the lookup-table r
     check(count($notes) === 1, 'none without the option: ' . json_encode($notes));
 });
 
-t('round 100: rope_freq_factors() reads a configuration\'s rotary scaling: none and default give null, linear divides every frequency by its factor, llama3 its own divisors; another type (yarn) is refused (ignored, Gemma 3\'s linear 8 ran unscaled); the tiny Llama with linear 1 is the tiny Llama', function () {
+t('round 100: rope_freq_factors() reads a configuration\'s rotary scaling: none and default give null, linear divides every frequency by its factor, llama3 its own divisors; another type (dynamic) is refused (ignored, Gemma 3\'s linear 8 ran unscaled); the tiny Llama with linear 1 is the tiny Llama', function () {
     check(Skein\models\rope_freq_factors(16, 1e4, null) === null && Skein\models\rope_freq_factors(16, 1e4, ['rope_type' => 'default', 'rope_theta' => 1e4]) === null, 'none');
     check(flat(Skein\models\rope_freq_factors(16, 1e4, ['rope_type' => 'linear', 'factor' => 8.0])) === array_fill(0, 8, 8.0), 'linear');
     check(Skein\models\rope_freq_factors(16, 1e4, ['type' => 'linear', 'factor' => 1.0]) === null, 'linear 1');
     check(count(flat(Skein\models\rope_freq_factors(16, 5e5, ['rope_type' => 'llama3', 'factor' => 8.0, 'low_freq_factor' => 1.0, 'high_freq_factor' => 4.0, 'original_max_position_embeddings' => 8192]))) === 8, 'llama3');
-    try { Skein\models\rope_freq_factors(16, 1e4, ['rope_type' => 'yarn', 'factor' => 4.0]); check(false, 'yarn accepted'); } catch (RuntimeException $e) { check(str_contains($e->getMessage(), "'yarn' is not supported"), $e->getMessage()); }
+    try { Skein\models\rope_freq_factors(16, 1e4, ['rope_type' => 'dynamic', 'factor' => 4.0]); check(false, 'dynamic accepted'); } catch (RuntimeException $e) { check(str_contains($e->getMessage(), "'dynamic' is not supported"), $e->getMessage()); }
+    /* (archs round 7) YaRN as transformers' _compute_yarn_parameters writes it (gpt-oss: 64 dimensions, base 150000, factor 32, beta 32 and 1, 4096 original positions): the divisors of the frequencies */
+    $rs = ['rope_type' => 'yarn', 'factor' => 32.0, 'beta_fast' => 32.0, 'beta_slow' => 1.0, 'original_max_position_embeddings' => 4096];
+    $dim = 64; $theta = 150000.0; $got = flat(Skein\models\rope_freq_factors($dim, $theta, $rs));
+    $corr = fn($n) => ($dim * log(4096 / ($n * 2 * M_PI))) / (2 * log($theta));
+    [$lo, $hi] = [max(floor($corr(32)), 0), min(ceil($corr(1)), $dim - 1)];
+    $worst = 0.0;
+    for ($i = 0; $i < $dim / 2; $i++) {
+        $pos = $theta ** (2 * $i / $dim); $extrap = 1 / $pos; $interp = 1 / (32 * $pos);
+        $ramp = min(1, max(0, ($i - $lo) / ($hi - $lo)));
+        $inv = $interp * $ramp + $extrap * (1 - $ramp);   // (extrapolation factor 1 - ramp)
+        $worst = max($worst, abs($extrap / $inv - $got[$i]) / $got[$i]);
+    }
+    check($worst < 1e-5 && abs($got[0] - 1.0) < 1e-6 && abs($got[31] - 32.0) < 1e-4, "yarn divisors differ by $worst, first {$got[0]}, last {$got[31]}");
+    check(abs(Skein\models\rope_attn_factor(['rope_scaling' => $rs]) - (1 + 0.1 * log(32))) < 1e-12 && Skein\models\rope_attn_factor(['rope_scaling' => ['rope_type' => 'linear', 'factor' => 8.0]]) === 1.0, 'attention factor');
     $dir = __DIR__ . '/data/llama-tiny';
     $exp = json_decode(file_get_contents("$dir/expected.json"), true);
     $m = load($dir, project: P());

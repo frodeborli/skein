@@ -17,7 +17,7 @@ function qwen3_5(Weights $weights, array $config, DType $dtype = DType::Float32)
 }
 
 /**
- * The model of a model directory (config.json and safetensors), or of a GGUF file (llama, qwen2, qwen3, qwen3moe, gemma3, qwen35, qwen35moe: Skein\gguf\Weights): dispatches on "model_type". The
+ * The model of a model directory (config.json and safetensors), or of a GGUF file (llama, qwen2, qwen3, qwen3moe, gpt-oss, gemma3, qwen35, qwen35moe: Skein\gguf\Weights): dispatches on "model_type". The
  * language model only: a Qwen3.5 checkpoint's vision tower is QwenVision's (images in the prompt: QwenVision::prompt()); other towers are ignored.
  *
  * @param DType $dtype the dtype the dense weights are held in (a checkpoint's other dtypes converted once) and of the key/value caches; the activations are
@@ -48,6 +48,7 @@ function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'au
             'lfm3' => new Lfm3($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
             'gemma4' => new Gemma4($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
             'gemma2', 'gemma3' => new Gemma3($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
+            'gpt_oss' => new GptOss($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
             'qwen3moe' => new Qwen3Moe($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
             'qwen35', 'qwen35moe' => new Qwen3_5($weights, $weights->config(), $compute, 'model.', ...['cacheDtype' => DType::Float16] + $rt),
             default => isset($weights->file->metadata["{$weights->arch}.expert_count"]) ? new Qwen3Moe($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt)   // (Mixtral: the llama architecture with experts)
@@ -112,9 +113,39 @@ function rope_freq_factors(int $dim, float $theta, ?array $rs): ?\Buffers\Tensor
     return match ($type) {
         'default' => null,
         'llama3' => llama3_freq_factors($dim, $theta, $rs),
+        'yarn' => $factor == 1.0 ? null : yarn_freq_factors($dim, $theta, $rs),
         'linear' => $factor == 1.0 ? null : \Buffers\Buffer::fromString(pack('g*', ...array_fill(0, intdiv($dim, 2), $factor)))->view(\Buffers\DType::Float32, [intdiv($dim, 2)]),
-        default => throw new \RuntimeException("The rotary scaling '$type' is not supported (default, linear and llama3 are)"),
+        default => throw new \RuntimeException("The rotary scaling '$type' is not supported (default, linear, llama3 and yarn are)"),
     };
+}
+
+/**
+ * YaRN's rotary frequency scaling (ggml's rope_yarn with ext_factor 1 and freq_scale 1 / factor, llama.cpp's; transformers' _compute_yarn_parameters) as
+ * divisors of the frequencies: a frequency below dimension `low` of the correction range is kept (extrapolated), above `high` divided by the factor
+ * (interpolated), a linear ramp between. The magnitude scale of the rotated values is rope_attn_factor().
+ */
+function yarn_freq_factors(int $dim, float $theta, array $rs): \Buffers\Tensor
+{
+    $factor = (float)$rs['factor'];
+    $old = (float)($rs['original_max_position_embeddings'] ?? 4096);
+    $corr = fn(float $rot) => $dim * log($old / ($rot * 2 * M_PI)) / (2 * log($theta));
+    $low = max(0.0, floor($corr((float)($rs['beta_fast'] ?? 32.0))));
+    $high = min((float)($dim - 1), ceil($corr((float)($rs['beta_slow'] ?? 1.0))));
+    $out = [];
+    for ($i = 0; $i < intdiv($dim, 2); $i++) {
+        $r = 1 - min(1.0, max(0.0, ($i - $low) / max(0.001, $high - $low)));   // 1: extrapolated (kept), 0: interpolated (divided by the factor)
+        $out[] = 1.0 / ((1 - $r) / $factor + $r);
+    }
+    return \Buffers\Buffer::fromString(pack('g*', ...$out))->view(\Buffers\DType::Float32, [count($out)]);
+}
+
+/** the magnitude scale of the rotated values of a configuration: its rope_attn_factor, times YaRN's 1 + 0.1 ln(factor) (rope_scaling attention_factor) when the rope_scaling is yarn */
+function rope_attn_factor(array $c): float
+{
+    $f = (float)($c['rope_attn_factor'] ?? 1.0);
+    $rs = $c['rope_scaling'] ?? $c['rope_parameters'] ?? null;
+    if (is_array($rs) && ($rs['rope_type'] ?? $rs['type'] ?? '') === 'yarn' && (float)($rs['factor'] ?? 1.0) != 1.0) $f *= (float)($rs['attention_factor'] ?? 1.0 + 0.1 * log((float)$rs['factor']));
+    return $f;
 }
 
 /**

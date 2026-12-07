@@ -109,13 +109,16 @@ final class Tokenizer
             ['type' => 'ByteLevel', 'add_prefix_space' => false, 'use_regex' => false]]],
         'tekken' => ['type' => 'Sequence', 'pretokenizers' => [['type' => 'Split', 'pattern' => ['Regex' => "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"], 'behavior' => 'Isolated', 'invert' => false],
             ['type' => 'ByteLevel', 'add_prefix_space' => false, 'use_regex' => false]]],
+        /* o200k (GPT-4o, gpt-oss): llama.cpp's GPT4O pre-tokenizer, the tokenizer.json's regex */
+        'gpt-4o' => ['type' => 'Sequence', 'pretokenizers' => [['type' => 'Split', 'pattern' => ['Regex' => "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"], 'behavior' => 'Isolated', 'invert' => false],
+            ['type' => 'ByteLevel', 'add_prefix_space' => false, 'use_regex' => false]]],
         'llama-bpe' => ['type' => 'Sequence', 'pretokenizers' => [['type' => 'Split', 'pattern' => ['Regex' => "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"], 'behavior' => 'Isolated', 'invert' => false],
             ['type' => 'ByteLevel', 'add_prefix_space' => false, 'use_regex' => false]]],
     ];
 
     /**
      * The tokenizer of a GGUF file's metadata (tokenizer.ggml.*): byte-level BPE ("gpt2") with the pre-tokenizer llama.cpp names (tokenizer.ggml.pre: smollm, gpt2,
-     * qwen2, qwen35, llama-bpe); control and user-defined tokens are special (matched literally).
+     * qwen2, qwen35, llama-bpe, gpt-4o); control and user-defined tokens are special (matched literally).
      */
     public static function fromGguf(array $meta): self
     {
