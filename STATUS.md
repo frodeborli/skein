@@ -316,7 +316,8 @@ Round 91 (2026-11-22), Skein's own quantised product for 1 to 16 rows (docs/desi
   and ggml-cuda's tensor-core delta rule takes only the tiled order (key head j mod Hk, llama.cpp's GGUF order). `models\load()` now
   reorders such a checkpoint's value heads once (`Qwen3_5::tiled()` through `safetensors\Weights::reordered()`: the v rows of in_proj_qkv
   and conv1d, in_proj_z, in_proj_a/b, A_log, dt_bias, out_proj's columns; 4-bit compressed-tensors weights through their stored parts;
-  the copies kept in the cache directory) and sets linear_value_order 'tiled'. It is the same function (QuantizedTest 'ternary round 3':
+  since ternary round 5 take() expressions over the file's tensors that libskein folds into weights of their own, no cache files) and sets
+  linear_value_order 'tiled'. It is the same function (QuantizedTest 'ternary round 3':
   dense and 4-bit tiny models, reference and ggml, the grouped order's logits). Off: SKEIN_GDN_GROUPED=1. Qwen3.8-27B AWQ on the 3090:
   prefill of 512 1,195 -> 1,228 tok/s warm (the delta rule 28.0 -> 16.9 ms a prefill, the key-head repeats 2.2 ms gone; GPU 420 -> 410 ms);
   greedy tokens against vLLM's as before (660 equal positions, contract kept). gdn_slots reads the key heads of a tiled graph untiled
@@ -962,6 +963,15 @@ Round 99 (2026-11-30), deterministic plans, a free-memory note, and a load-indep
   rope of a batch claimed. What remains is ranked there.
 
 ## Memory and placement
+
+- **Parameter and constant folding** (ternary round 5, `core/src/fold.cpp`, `runs/ternary/round5.md`): a part of a graph that only reads
+  read-only host weights and constants (an arange, a take of a weight by a fixed index, a reorder) is computed once, on the host, and
+  becomes a captured tensor of its own: placement, compile and run see a weight, the memory estimate counts it, it no longer runs every
+  step, and graphs of the same weights share it. Only parts with a real operation and a result no larger than the weights they read (1 MiB
+  for a table made from nothing); products and named operations stay. Moves (reshape, take, permute, cast) are done on the bytes, the rest
+  by the reference backend: the same bits on every machine. A skein-node gets a folded weight as its recipe and computes it from its own
+  files. `SKEIN_NO_FOLD=1`: off; `SKEIN_FOLD_DEBUG=1`: each part; graph stats `fold_evaluations`, per plan `folded`. Writable captured tensors
+  never fold.
 
 - **Memory estimate**: each placed stage has an estimate. The memory gate requires the memory actually held to be between 0.5 and 1 times the estimate, per model family, for the pipeline graphs, language models and checkpointed training. All rows passed in round 67 (`runs/r67/gates.out`, both precisions).
 - **Training steps' memory** (widen round 10, `runs/widen/round10.md`): a result written into the memory of an input (computeInto() with a state as its own destination: an optimizer's new weights and moments) is no state of its own (`SKEIN_PLACE_NO_IN_PLACE=1`: off); a host target (ggml-cpu) takes what is left under the process's cgroup limit and MemAvailable, not the machine's memory (`SKEIN_PLACE_NO_HOST_LIMIT=1`), and holds inputs from and results to a GPU twice; a checkpointed loop with decomposed named operations is estimated in the order the plugin runs it, with the Float32 copies of 16-bit operands (`SKEIN_PLACE_NO_LATE_ORDER=1`, `SKEIN_PLACE_NO_WIDENED=1`). Qwen3-0.6B's checkpointed step at 2048 tokens, killed at the 40 GB cap before, runs (card + a 2-operation CPU stage), and with the card capped at 12 GB is refused with DoesNotFitException.
