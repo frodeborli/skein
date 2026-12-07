@@ -4593,10 +4593,11 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		int64_t T = xs.dims[1], C = xs.dims[2], B = xs.dims[0], K1 = ss.dims[2];
 		ggml_tensor *x0 = cont(O(0).t), *s0 = cont(O(1).t), *win = nullptr, *win_own = nullptr, *wf = f32(cont(O(2).t));
 #ifdef SKEIN_GGML_CUDA_KERNELS
-		if (cuda && pl->conv_slots && T == 1 && B > 1 && C % 128 == 0 && !check && (x0->type == GGML_TYPE_F16 || x0->type == GGML_TYPE_F32)) {   /* (C, K: where ggml-cuda's ssm_conv runs, whose sum this is) */
+		if (cuda && pl->conv_slots && T == 1 && B >= 1 && C % 128 == 0 && !check && (x0->type == GGML_TYPE_F16 || x0->type == GGML_TYPE_F32)) {   /* (C, K: where ggml-cuda's ssm_conv runs, whose sum this is) */
 			/* (round 92) one token of several rows of a slot pool: state = take(pool, slots) (or the where of slot_reset, which is the take), the new
 			 * state written back only by set_rows(pool, slots, it), a result of the program. The window is read and moved on where it sits
-			 * (conv_slots_own): no gather, concat, strided copy and write-back per layer (about 20 us of a 27B decode step's layer at 8 rows) */
+			 * (conv_slots_own): no gather, concat, strided copy and write-back per layer (about 20 us of a 27B decode step's layer at 8 rows). (ternary
+			 * round 3) One row too: ggml's path copied its new state back, a 122,880-byte copy node of 5.7 us a layer of bonsai-2 27B's step at B = 1 */
 			int32_t k1 = s.operands[1], tk = k1, sr = -1;
 			const sk_step &w1 = p->steps[k1];
 			if (w1.kind == SK_STEP_OP && w1.op == SKOP_WHERE && uses[k1] == 1 && v[k1].t == v[w1.operands[2]].t) tk = w1.operands[2];
