@@ -3725,10 +3725,12 @@ bool Tr::step(uint32_t i)
 							if (last > 0 && n == k && k % last == 0 && rows == k && !getenv("SKEIN_GGML_NO_EXPERT_GROUP")) n_used = last;
 						}
 					}
-					/* (archs round 8) ggml-metal's grouped product of 32 tokens or more maps the ids with a kernel made for 1, 2, 4, 5, 6, 8, 10, 16 or 22 experts a
-					 * token only, and its supports_op says yes for the others: compiling the pipeline failed at run time (kernel_mul_mm_id_map0_ne20_3, Gemma 4's
-					 * experts_grouped.phpt at T = 100). Another count: one expert a row, the same product */
-					if (metal && n_used > 1 && k / n_used >= 32) { static const int64_t ok[] = { 2, 4, 5, 6, 8, 10, 16, 22 }; bool has = false; for (int64_t o : ok) has |= o == n_used; if (!has) n_used = 1; }
+					/* (archs round 8) ggml-metal's grouped product of 32 tokens or more maps the ids with kernel_mul_mm_id_map0_ne20_N, a kernel made for some
+					 * counts N of experts a token only (SKEIN_METAL_MAP0_NE20: read by CMakeLists.txt from the ggml-metal.metal the plugin is built against;
+					 * llama.cpp 1269cb1ff: 1, 2, 4, 5, 6, 8, 10, 16, 22), and its supports_op says yes for the others: compiling the pipeline failed at run time
+					 * (kernel_mul_mm_id_map0_ne20_3: Gemma 4's experts_grouped.phpt at T = 100). Another count: one expert a row, the same product.
+					 * experts_grouped_counts.phpt runs every count from 1 to 23 */
+					if (metal && n_used > 1 && k / n_used >= 32) { static const int64_t ok[] = { SKEIN_METAL_MAP0_NE20 }; bool has = false; for (int64_t o : ok) has |= o == n_used; if (!has) n_used = 1; }
 					if (n_used > 1023) n_used = 1;   /* (archs round 6: ggml-cuda's id helper keeps the experts a token uses in 10 bits and asserts above; each of the k rows has its own expert and activation, so any split of k into [n_used, n_tok] is the same product) */
 					const int64_t n_tok = k / n_used;
 					/* grouped products of more than 8 tokens: ggml-cuda's MMQ for Q4_K/Q5_K sums the minimums with the float sum of the activation it is given; given the
