@@ -7,8 +7,8 @@
  * longer runs at every step (an index table made by arange, a weight reordered by a take: Qwen3.5's tiled value heads).
  *
  * What folds: the largest such part below a step that reads a value of the run (an input), when it has a real operation (not only reshapes,
- * permutations, broadcasts, slices and casts of a weight, which the backends read as they are: a block-quantised weight under a cast is what
- * a product reads), reads a weight or makes a table (FULL, ARANGE), and its result is no larger than the weights it reads (or 1 MiB for a table
+ * permutations, broadcasts, slices and casts of a weight or of a FULL or ARANGE, which the backends read as they are: a block-quantised weight
+ * under a cast is what a product reads; ggml fuses a rope with its iota positions and proves integer ranges from an arange's literals), reads a weight or makes a table (FULL, ARANGE), and its result is no larger than the weights it reads (or 1 MiB for a table
  * made from nothing). Else the largest parts below it that are. Products (MATMUL) and the named operations stay: their precision is the
  * policy's and the device's. A captured tensor that may change between runs (writable) or that is not in host memory is not a constant here.
  *
@@ -329,7 +329,7 @@ Bound *bound_folded(sk_context *ctx, Bound *b)
 			for (uint32_t j = 0; j < s.noperands && all; j++) all = cst[s.operands[j]];
 			cst[i] = all;
 			if (all) {
-				real[i] = !trivial(s.op);
+				real[i] = !trivial(s.op) && s.op != SKOP_FULL && s.op != SKOP_ARANGE;   /* (a bare table stays: backends fuse an iota and prove integer ranges from its literals) */
 				leaf[i] = s.op == SKOP_FULL || s.op == SKOP_ARANGE;
 				for (uint32_t j = 0; j < s.noperands; j++) { real[i] |= real[s.operands[j]]; leaf[i] |= leaf[s.operands[j]]; }
 			}
