@@ -6,6 +6,10 @@ add_executable(mapped_share core/mapped_share.cpp)   # (round 84) a file mapped 
 target_include_directories(mapped_share PRIVATE ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_BINARY_DIR}/core)
 target_link_libraries(mapped_share skein)
 add_test(NAME mapped_share COMMAND mapped_share)
+add_executable(device_index core/device_index.cpp)   # (archs round 6) a policy's device named through its backend finds the backend's device
+target_include_directories(device_index PRIVATE ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_BINARY_DIR}/core)
+target_link_libraries(device_index skein)
+add_test(NAME device_index COMMAND device_index)
 add_executable(lang_states core/lang_states.cpp)   # (round 86) a SkeinLang state equal to its input kept in the target's memory
 target_link_libraries(lang_states skein)
 add_test(NAME lang_states_reference COMMAND lang_states reference)   # (round 87) its reference part alone, in every build (tools/asan.sh runs it too)

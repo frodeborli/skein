@@ -221,7 +221,12 @@ AutoCopies &auto_copies();
 sk_status backend_devices(BackendRec *be, const sk_backend_device **out, size_t *count);
 /* the device a policy or option names among be's devices (ds, n from backend_devices): empty is the first, else its name as the backend lists it or
  * qualified by the backend ("node:black/ggml-cuda:0" for the node backend's "black/ggml-cuda:0"); -1: none */
-int device_index(const BackendRec *be, const sk_backend_device *ds, size_t n, const std::string &dev);
+inline int device_index(const BackendRec *be, const sk_backend_device *ds, size_t n, const std::string &dev)
+{
+	if (dev.empty()) return n ? 0 : -1;
+	for (size_t i = 0; i < n; i++) if (ds[i].name && (dev == ds[i].name || (be && dev == be->name + ":" + ds[i].name))) return (int)i;
+	return -1;
+}
 std::string device_name_of(const DLDevice &d);   /* "cpu" for host memory */
 bool device_is_host(const DLDevice &d);
 extern const sk_host_api host_api;
