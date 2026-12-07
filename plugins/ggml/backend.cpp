@@ -1394,6 +1394,7 @@ struct Tr {
 	char why[300] = "";
 	std::vector<std::string> lazy;   /* per step not made: why (it fails the program only where a value of it is needed) */
 	bool float_qmm;   /* (Dev) */
+	bool own_tanh = false;   /* (ternary round 4) Tanh by the plugin's kernel: ggml's is an approximation on this device (tanh_exact()) */
 	std::map<std::string, ggml_tensor *> dq_made;   /* the weights dequantised for this plan's products, by their key */
 	bool cpu;
 	bool cuda;
