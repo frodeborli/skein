@@ -1781,6 +1781,8 @@ static std::shared_ptr<Compiled> specialised(sk_graph *g, Bound *b, BackendRec *
 	sp->params = b->prog->params;
 	sp->param_paths = b->prog->param_paths;
 	sp->param_offsets = b->prog->param_offsets;
+	sp->step_expr = b->prog->step_expr;   /* (archs round 8) the base's expressions: a stage on a target that does not claim a named operation decomposes
+	                                       * from them (placement.cpp, decompose_stage); without them a placed run of gpt-oss failed there */
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		sk_step &s = sp->steps[i];
 		if (s.ndim > 0) {
