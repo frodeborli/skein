@@ -1557,6 +1557,15 @@ sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 	sk_status st;
 	bool replan = pl->placed;
 	uint64_t was = pl->planned_extent;
+	/* (archs round 9) out of memory on a device after every attempt: the program does not fit the devices as they are now, a refusal with the
+	 * backend's numbers (DoesNotFitException), not a run-time error. gpt-oss-120b's second graph failed so on the full 3090 */
+	auto give_up = [&](sk_status s) -> sk_status {
+		pl->placed = false;
+		if (s != SK_E_OUT_OF_MEMORY) return s;
+		const sk_error *e = last_error();
+		std::string m = e && e->message ? e->message : "out of memory", d = e && e->detail ? e->detail : "";
+		return fail_detail(SK_E_DOES_NOT_FIT, ("The program does not fit the devices as they are now: " + m + ". The placement found no plan within the memory they have free").c_str(), d.empty() ? nullptr : d.c_str());
+	};
 
 	for (int attempt = 0;; attempt++) {
 		if ((st = plan_placement(pl, inputs, scalars, out, ac, in, caps, pl->mode == PL_PLACE_REPLICATE ? PL_PLACE_SINGLE : pl->mode, dmax, dtyp)) != SK_OK) return st;
@@ -1596,24 +1605,24 @@ sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 			uint64_t need = nz && nz->kind == SKJ_NUM ? (uint64_t)nz->num + ps.state : 0;
 			skj_free(d);
 			if (need > ps.weights + ps.state + ps.acts) more[ps.dev] += need - (ps.weights + ps.state + ps.acts);
-			if (more.empty()) { pl->placed = false; return st; }
+			if (more.empty()) return give_up(st);
 		} else if (pl->failed_stage >= 0 && (uint32_t)pl->failed_stage < pl->out.n && last_error()->detail && strstr(last_error()->detail, "\"split\"")) {
 			/* the backend cannot lay out a graph that large at once: stages of at most half as many operations on that device */
 			pl_stage &ps = pl->out.st[pl->failed_stage];
 			uint32_t half = ps.nsteps / 2;
-			if (half < 16 || attempt >= 8) { pl->placed = false; return st; }
+			if (half < 16 || attempt >= 8) return give_up(st);
 			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: %s cannot run %u operations as one graph: at most %u per stage\n", ps.dev->name, ps.nsteps, half);
 			ps.dev->max_stage_ops = ps.dev->max_stage_ops && ps.dev->max_stage_ops <= half ? ps.dev->max_stage_ops / 2 : half;
 			clear_error();
 			continue;
-		} else { pl->placed = false; return st; }
+		} else return give_up(st);
 		bool grew = false;
 		for (auto &m : more) {
 			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: the stages on %s need %.0f MB more than estimated (attempt %d)\n", m.first->name, m.second / 1048576.0, attempt);
 			if (m.second > m.first->plan_extra) { m.first->plan_extra = m.second; grew = true; }
 		}
 		if (st == SK_OK && (!grew || attempt >= 3)) break;
-		if (st != SK_OK && attempt >= 3) { pl->placed = false; return st; }
+		if (st != SK_OK && attempt >= 3) return give_up(st);
 		if (st == SK_OK && grew) {   /* planned again only when a device now holds more than it may */
 			bool over = false;
 			std::map<pl_target *, uint64_t> used;
@@ -2098,6 +2107,7 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 				if (!x->failed && (x.get() == t || (orig == SK_E_OUT_OF_MEMORY && t->phys[0] && strcmp(t->phys, "host") && !strcmp(x->phys, t->phys)))) { x->failed = true; out_now.push_back(x.get()); }
 			if (make_placement(pl, inputs, scalars) != SK_OK) {   /* nothing fits without it: the first failure is the error */
 				for (pl_target *x : out_now) x->failed = false;
+				if (orig == SK_E_OUT_OF_MEMORY) return fail(SK_E_DOES_NOT_FIT, "The program does not fit the devices as they are now: %s", msg.c_str());   /* (archs round 9) */
 				return fail(orig, "%s", msg.c_str());
 			}
 			phint(SK_HINT_WARNING, "A stage of the placement failed on %s (%.300s); the model is placed again without it%s", t->name, msg.c_str(),
