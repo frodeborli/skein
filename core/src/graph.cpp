@@ -1324,7 +1324,9 @@ static bool check_unknown(Bound *b, const sk_binding *bindings, size_t n, const 
 	return true;
 }
 
-void binding_map(sk_graph *g, const sk_binding *b, size_t n, std::vector<int> &out)
+/* (ternary round 6) for each input of g (g->ins), the index of its binding among b[n] (-1: none; the first of a name). The last call's map
+ * when its names are the same (a Generator's call every step: 131 names of the 27B's), checked by name; else made by name */
+static void binding_map(sk_graph *g, const sk_binding *b, size_t n, std::vector<int> &out)
 {
 	std::lock_guard<std::mutex> l(g->bmap_mu);
 	/* the same: each input's binding has its name, and every binding is one of them (so an input without one still has none) */

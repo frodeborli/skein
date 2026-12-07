@@ -820,6 +820,12 @@ static bool batching_on(sk_graph *g, const std::vector<uint32_t> &req, const std
 }
 
 
+static const sk_binding *binding_of(const std::vector<sk_binding> &b, const std::string &name)
+{
+	for (const sk_binding &x : b) if (name == x.name) return &x;
+	return nullptr;
+}
+
 /* a queued call's binding of the graph's input i */
 static const sk_binding *job_binding(const sk_job *j, size_t i) { return i < j->bix.size() && j->bix[i] >= 0 ? &j->binds[(size_t)j->bix[i]] : nullptr; }
 
@@ -828,11 +834,9 @@ static int64_t call_rows(sk_graph *g, const std::vector<sk_binding> &b)
 {
 	const BatchInfo &bi = batch_info(g);
 	int64_t rows = -1;
-	std::vector<int> bm;
-	binding_map(g, b.data(), b.size(), bm);
 	for (size_t i = 0; i < g->ins.size(); i++) {
 		if (bi.in_axis[i] < 0) continue;
-		const sk_binding *x = bm[i] < 0 ? nullptr : &b[(size_t)bm[i]];
+		const sk_binding *x = binding_of(b, g->in_names[i]);
 		if (!x || x->value.kind != SK_OPERAND_TENSOR || bi.in_axis[i] >= x->value.u.tensor->dl_tensor.ndim) return -1;
 		int64_t r = x->value.u.tensor->dl_tensor.shape[bi.in_axis[i]];
 		if (rows >= 0 && r != rows) return -1;
@@ -846,11 +850,9 @@ static int64_t call_tokens(sk_graph *g, const std::vector<sk_binding> &b, int64_
 {
 	const BatchInfo &bi = batch_info(g);
 	int64_t best = rows;
-	std::vector<int> bm;
-	binding_map(g, b.data(), b.size(), bm);
 	for (size_t i = 0; i < g->ins.size(); i++) {
 		if (bi.in_axis[i] < 0) continue;
-		const sk_binding *x = bm[i] < 0 ? nullptr : &b[(size_t)bm[i]];
+		const sk_binding *x = binding_of(b, g->in_names[i]);
 		if (!x || x->value.kind != SK_OPERAND_TENSOR) continue;
 		const DLTensor &t = x->value.u.tensor->dl_tensor;
 		int64_t n = rows;
@@ -2010,13 +2012,17 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			for (const DLManagedTensorVersioned *in : j->rp.ins)
 				if (in) at.push_back({ (const char *)in->dl_tensor.data + in->dl_tensor.byte_offset, (int32_t)in->dl_tensor.device.device_type, in->dl_tensor.device.device_id });
 			std::sort(at.begin(), at.end());
+			int32_t named_type = -1, named_id = -1;
 			for (uint32_t k = 0; k < nc; k++) {
 				const DLManagedTensorVersioned *o = j->dst[k];
 				if (!o || !o->dl_tensor.data) continue;
 				At key{ (const char *)o->dl_tensor.data + o->dl_tensor.byte_offset, (int32_t)o->dl_tensor.device.device_type, o->dl_tensor.device.device_id };
 				if (!std::binary_search(at.begin(), at.end(), key)) continue;
 				g->last_in_place[k] = 1;
-				g->last_in_place_on.insert(device_name_of(o->dl_tensor.device));
+				if (key.type != named_type || key.id != named_id) {   /* (a device's name once, not once per output: 128 strings made and inserted) */
+					g->last_in_place_on.insert(device_name_of(o->dl_tensor.device));
+					named_type = key.type; named_id = key.id;
+				}
 			}
 		}
 	}
