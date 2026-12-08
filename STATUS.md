@@ -301,6 +301,13 @@ Round 91 (2026-11-22), Skein's own quantised product for 1 to 16 rows (docs/desi
   figure, reported apart), and the second captures the CUDA graph (`second_run_s`). Before, `prompt_tok_s` was the second run, which still
   paid the capture. 3090, prefill of 512, warm, Skein against llama-bench -r 5: Llama 3.1 8B Q4_K_M 4,866 against 4,965 tok/s (cold 0.82 s);
   bonsai-2 27B 1,579 against 1,574 (cold 2.54 s).
+- Batched decode host time a call (ternary round 6, `runs/ternary/round6.md`). At B = 8 every fiber's call came back to PHP, bound its
+  131 tensors and queued a call (sk_run) one after another between two passes: 0.27-0.30 ms each, 2.6 ms of a 23 ms bonsai-2 27B step on
+  the 3090. A call like the last one (a Generator's, every step) is now matched against the last instead of looked up again: its outputs by
+  name, the bound's params, the memo's shape key, the destinations' types (one array per plan), which results are written in place, the
+  project's graph for the recipe (a generation per project); the dimensions' bounds are checked only when the memo misses; the binding
+  looks inputs up by name only for scalar bindings. A call: 0.275 -> 0.173 ms; the callers' turnaround after a pass 2.6 -> 1.6 ms.
+  Decode on the 3090 at B = 8: bonsai-2 27B 351 -> 360 tok/s, Qwen3.8-27B AWQ 277 -> 285 (vLLM 304.7); B = 1 unchanged.
 - Decode outside the products (ternary round 3). The device loop (round 96) did not overlap steps for GGUF models: their token
   embeddings are block-quantised and were looked up on the host (libskein's front), which read each device token back. Such tables of
   64 MB or more are now mapped for the device like float tables (ggml-cuda's get_rows dequantises the rows; `tests/ggml/mapped_block_table.phpt`).
@@ -973,7 +980,10 @@ Round 99 (2026-11-30), deterministic plans, a free-memory note, and a load-indep
   for a table made from nothing); products and named operations stay. Moves (reshape, take, permute, cast) are done on the bytes, the rest
   by the reference backend: the same bits on every machine. A skein-node gets a folded weight as its recipe and computes it from its own
   files. `SKEIN_NO_FOLD=1`: off; `SKEIN_FOLD_DEBUG=1`: each part; graph stats `fold_evaluations`, per plan `folded`. Writable captured tensors
-  never fold.
+  never fold. Ternary round 6: a part that reads a weight file (its weights files, by path, size, modification time and offset, or small
+  tables, by their bytes up to 1 MiB) is written to `<cache dir>/fold/<hash>.bin` and used as the mapped file: page cache instead of anonymous memory, and the next
+  process maps it instead of computing it (graph stats `fold_loads`; `SKEIN_FOLD_CACHE=0`: off). The file holds the whole key with libskein's
+  build: another build computes the part again and replaces the file (one file per part and weights, not per build). Qwen3.8-27B AWQ's 670 parts: 3.2 GB of files; a load that maps them: first run 39.5 -> 25.8 s, peak anonymous memory 4.4 -> 1.0 GB. The small parts (at most 1 MiB) that a placed graph's stages make by their own decompositions are folded too (an rms_norm's 1 + weight); weight-sized ones are not: a stage's own tensors are not the project's weights, so the copy was held besides the weight and outside the estimates.
 
 - **Memory estimate**: each placed stage has an estimate. The memory gate requires the memory actually held to be between 0.5 and 1 times the estimate, per model family, for the pipeline graphs, language models and checkpointed training. All rows passed in round 67 (`runs/r67/gates.out`, both precisions).
 - **Training steps' memory** (widen round 10, `runs/widen/round10.md`): a result written into the memory of an input (computeInto() with a state as its own destination: an optimizer's new weights and moments) is no state of its own (`SKEIN_PLACE_NO_IN_PLACE=1`: off); a host target (ggml-cpu) takes what is left under the process's cgroup limit and MemAvailable, not the machine's memory (`SKEIN_PLACE_NO_HOST_LIMIT=1`), and holds inputs from and results to a GPU twice; a checkpointed loop with decomposed named operations is estimated in the order the plugin runs it, with the Float32 copies of 16-bit operands (`SKEIN_PLACE_NO_LATE_ORDER=1`, `SKEIN_PLACE_NO_WIDENED=1`). Qwen3-0.6B's checkpointed step at 2048 tokens, killed at the 40 GB cap before, runs (card + a 2-operation CPU stage), and with the card capped at 12 GB is refused with DoesNotFitException.
