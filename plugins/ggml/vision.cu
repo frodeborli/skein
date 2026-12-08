@@ -40,7 +40,7 @@ void scratch_need(const VisOp &o, size_t need[SCRATCH_SLOTS])
 		const bool f32 = o.wtype == VIS_W_F32;
 		const int64_t K = o.C * o.KH * o.KW, M = o.Ho * o.Wo, es = f32 ? 4 : 2;
 		if (f32 && o.KH == 1 && o.KW == 1 && o.sh == 1 && o.sw == 1 && o.ph == 0 && o.pw == 0) break;   /* (a sample is its own columns) */
-		if (f32 && K * M <= (int64_t)(STAGE_BYTES / 4)) { need[0] = (size_t)(std::min<int64_t>(o.N, (int64_t)(STAGE_BYTES / 4) / (K * M)) * K * M) * 4; break; }   /* (whole samples) */
+		if (K * M <= (int64_t)(STAGE_BYTES / es)) { need[0] = (size_t)(std::min<int64_t>(o.N, (int64_t)(STAGE_BYTES / es) / (K * M)) * K * M) * es; break; }   /* (whole samples) */
 		const int64_t rows = std::max<int64_t>(1, std::min<int64_t>(o.Ho, (int64_t)(STAGE_BYTES / es) / std::max<int64_t>(1, K * o.Wo)));
 		need[0] = (size_t)(K * rows * o.Wo) * es;
 		break;
@@ -181,8 +181,9 @@ __global__ void vis_im2col_f32(const float *x, float *a, int64_t Mb, int64_t p0,
 	a[idx] = ih >= 0 && ih < g.H && iw >= 0 && iw < g.W ? x[((int64_t)c * g.H + ih) * g.W + iw] : 0.0f;
 }
 
-/* (widen round 11) the columns of whole samples, side by side: a [s][k][p] of samples x [s][C][H][W] */
-__global__ void vis_im2col_f32s(const float *x, float *a, int64_t K, int64_t M, int64_t n, ConvGeom g)
+/* (widen round 11) the columns of whole samples, side by side: a [s][k][p] of samples x [s][C][H][W]; (widen round 13) in Float32 (T float) or
+ * the 16-bit dtype (T uint16_t: BFloat16 when BF, else Float16) */
+template <typename T, bool BF> __global__ void vis_im2col_s(const float *x, T *a, int64_t K, int64_t M, int64_t n, ConvGeom g)
 {
 	const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
 	if (idx >= n) return;
@@ -191,7 +192,9 @@ __global__ void vis_im2col_f32s(const float *x, float *a, int64_t K, int64_t M, 
 	const int oh = (int)(p / g.Wo), ow = (int)(p % g.Wo);
 	const int kk = g.KH * g.KW, c = k / kk, q = k % kk, i = q / g.KW, j = q % g.KW;
 	const int ih = oh * g.sh - g.ph + i * g.dh, iw = ow * g.sw - g.pw + j * g.dw;
-	a[idx] = ih >= 0 && ih < g.H && iw >= 0 && iw < g.W ? x[((s * g.C + c) * (int64_t)g.H + ih) * g.W + iw] : 0.0f;
+	const float v = ih >= 0 && ih < g.H && iw >= 0 && iw < g.W ? x[((s * g.C + c) * (int64_t)g.H + ih) * g.W + iw] : 0.0f;
+	if constexpr (sizeof(T) == 4) a[idx] = v;
+	else a[idx] = BF ? to_bf16(v) : __half_as_ushort(__float2half(v));
 }
 
 /* y [rows][O][M] = bias [O] in every position */
@@ -228,13 +231,17 @@ int conv2d(ggml_backend_cuda_context *ctx, const VisOp &o, const float *x, const
 		                               (int)M, o.O * M, (int)o.N, ct, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) return 1;
 		return 0;
 	}
-	if (f32 && K * M <= (int64_t)(STAGE_BYTES / 4)) {   /* (widen round 11) whole samples' columns side by side, one batched product per group of them */
-		const int64_t G = std::min<int64_t>(o.N, (int64_t)(STAGE_BYTES / 4) / (K * M));   /* (need[0] holds G samples' columns) */
+	if (K * M <= (int64_t)(STAGE_BYTES / es)) {   /* (widen round 11) whole samples' columns side by side, one batched product per group of them; (widen round 13)
+		                                           * in the 16-bit dtype too (a band of rows a sample was a product per sample: a training step's BFloat16 convolutions) */
+		const int64_t G = std::min<int64_t>(o.N, (int64_t)(STAGE_BYTES / es) / (K * M));   /* (need[0] holds G samples' columns) */
 		for (int64_t n0 = 0; n0 < o.N; n0 += G) {
 			const int64_t gn = std::min(G, o.N - n0);
-			vis_im2col_f32s<<<blocks(gn * K * M), 256, 0, st>>>(x + n0 * o.C * o.H * o.W, (float *)a, K, M, gn * K * M, g);
-			if (cublasGemmStridedBatchedEx(h, CUBLAS_OP_N, CUBLAS_OP_N, (int)M, (int)o.O, (int)K, &one, a, CUDA_R_32F, (int)M, K * M, w, CUDA_R_32F, (int)K, 0, &beta, y + n0 * o.O * M,
-			                               CUDA_R_32F, (int)M, o.O * M, (int)gn, ct, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) return 1;
+			const float *xn = x + n0 * o.C * o.H * o.W;
+			if (f32) vis_im2col_s<float, false><<<blocks(gn * K * M), 256, 0, st>>>(xn, (float *)a, K, M, gn * K * M, g);
+			else if (o.wtype == VIS_W_BF16) vis_im2col_s<uint16_t, true><<<blocks(gn * K * M), 256, 0, st>>>(xn, (uint16_t *)a, K, M, gn * K * M, g);
+			else vis_im2col_s<uint16_t, false><<<blocks(gn * K * M), 256, 0, st>>>(xn, (uint16_t *)a, K, M, gn * K * M, g);
+			if (cublasGemmStridedBatchedEx(h, CUBLAS_OP_N, CUBLAS_OP_N, (int)M, (int)o.O, (int)K, &one, a, wt, (int)M, K * M, w, wt, (int)K, 0, &beta, y + n0 * o.O * M,
+			                               CUDA_R_32F, (int)M, o.O * M, (int)gn, ct, f32 ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) return 1;
 		}
 		return 0;
 	}
@@ -1177,15 +1184,18 @@ namespace {
  * (col [K][G M], as conv2d stages them, Float32), then dw += dyt col^T (one product over all G M positions, accumulated over the groups), the
  * columns' gradient dcol = w^T dyt (into col's memory) and dx from it (col2im: each element of dx sums the columns it was copied into: no atomics,
  * the same result every run) */
-__global__ void cg_dyt(const float *dy, float *t, int O, int64_t M, int64_t GM, int64_t n)
+/* (widen round 13: T uint16_t, the values rounded to BFloat16 for products at 'medium') */
+template <typename T> __device__ __forceinline__ T cg_val(float v) { if constexpr (sizeof(T) == 4) return v; else return to_bf16(v); }
+
+template <typename T> __global__ void cg_dyt(const float *dy, T *t, int O, int64_t M, int64_t GM, int64_t n)
 {
 	const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
 	if (idx >= n) return;
 	const int64_t o = idx / GM, r = idx % GM, g = r / M, m = r % M;
-	t[idx] = dy[(g * O + o) * M + m];
+	t[idx] = cg_val<T>(dy[(g * O + o) * M + m]);
 }
 
-__global__ void cg_im2col(const float *x, float *a, int64_t M, int64_t GM, int64_t n, ConvGeom g)
+template <typename T> __global__ void cg_im2col(const float *x, T *a, int64_t M, int64_t GM, int64_t n, ConvGeom g)
 {
 	const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
 	if (idx >= n) return;
@@ -1194,7 +1204,7 @@ __global__ void cg_im2col(const float *x, float *a, int64_t M, int64_t GM, int64
 	const int oh = (int)(p / g.Wo), ow = (int)(p % g.Wo);
 	const int kk = g.KH * g.KW, c = k / kk, q = k % kk, i = q / g.KW, j = q % g.KW;
 	const int ih = oh * g.sh - g.ph + i * g.dh, iw = ow * g.sw - g.pw + j * g.dw;
-	a[idx] = ih >= 0 && ih < g.H && iw >= 0 && iw < g.W ? x[((s * g.C + c) * (int64_t)g.H + ih) * g.W + iw] : 0.0f;
+	a[idx] = cg_val<T>(ih >= 0 && ih < g.H && iw >= 0 && iw < g.W ? x[((s * g.C + c) * (int64_t)g.H + ih) * g.W + iw] : 0.0f);
 }
 
 __global__ void cg_col2im(const float *a, float *dx, int64_t M, int64_t GM, int Ho, int64_t n, ConvGeom g)
@@ -1220,7 +1230,9 @@ __global__ void cg_col2im(const float *a, float *dx, int64_t M, int64_t GM, int 
 	dx[idx] = acc;
 }
 
-int conv2d_grad(ggml_backend_cuda_context *ctx, const VisOp &o, const float *dy, const float *x, const float *w, float *dx, float *dw)
+/* (widen round 13) o.half: dy's samples and x's columns staged in BFloat16 and w given in BFloat16 (the step's precision 'medium': BFloat16
+ * operands, Float32 sums, as the forward's), the columns' gradient in Float32 (into the same memory, after dw's product has read the columns) */
+int conv2d_grad(ggml_backend_cuda_context *ctx, const VisOp &o, const float *dy, const float *x, const void *w, float *dx, float *dw)
 {
 	cudaStream_t st = ctx->stream();
 	const int64_t K = o.C * o.KH * o.KW, M = o.Ho * o.Wo;
@@ -1229,24 +1241,32 @@ int conv2d_grad(ggml_backend_cuda_context *ctx, const VisOp &o, const float *dy,
 	void *at[SCRATCH_SLOTS];
 	scratch_need(o, need);
 	if (!scratch_parts(ctx->device, need, at)) return 1;
-	float *a = (float *)at[4], *t = (float *)at[5];
+	void *a = at[4], *t = at[5];
 	cublasHandle_t h = blas(ctx->device);
 	if (!a || !t || !h || cublasSetStream(h, st) != CUBLAS_STATUS_SUCCESS) return 1;
 	const ConvGeom g = { (int)o.C, (int)o.H, (int)o.W, (int)o.KH, (int)o.KW, (int)o.sh, (int)o.sw, (int)o.ph, (int)o.pw, (int)o.dh, (int)o.dw, (int)o.Wo };
-	const cublasComputeType_t ct = o.exact ? CUBLAS_COMPUTE_32F : CUBLAS_COMPUTE_32F_FAST_TF32;
+	const cublasComputeType_t ct = o.half || o.exact ? CUBLAS_COMPUTE_32F : CUBLAS_COMPUTE_32F_FAST_TF32;
+	const cudaDataType et = o.half ? CUDA_R_16BF : CUDA_R_32F;
+	const cublasGemmAlgo_t algo = o.half ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT;
 	const float one = 1.0f, zero = 0.0f;
 	for (int64_t n0 = 0; n0 < o.N; n0 += G) {
 		const int64_t gn = std::min(G, o.N - n0), GM = gn * M;
-		cg_dyt<<<blocks(o.O * GM), 256, 0, st>>>(dy + n0 * o.O * M, t, (int)o.O, M, GM, o.O * GM);
-		cg_im2col<<<blocks(K * GM), 256, 0, st>>>(x + n0 * o.C * o.H * o.W, a, M, GM, K * GM, g);
+		const float *xn = x + n0 * o.C * o.H * o.W;
+		if (o.half) {
+			cg_dyt<uint16_t><<<blocks(o.O * GM), 256, 0, st>>>(dy + n0 * o.O * M, (uint16_t *)t, (int)o.O, M, GM, o.O * GM);
+			cg_im2col<uint16_t><<<blocks(K * GM), 256, 0, st>>>(xn, (uint16_t *)a, M, GM, K * GM, g);
+		} else {
+			cg_dyt<float><<<blocks(o.O * GM), 256, 0, st>>>(dy + n0 * o.O * M, (float *)t, (int)o.O, M, GM, o.O * GM);
+			cg_im2col<float><<<blocks(K * GM), 256, 0, st>>>(xn, (float *)a, M, GM, K * GM, g);
+		}
 		/* dw [O][K] (column-major K x O) += col (column-major GM x K)^T dyt (column-major GM x O) */
-		if (cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int)K, (int)o.O, (int)GM, &one, a, CUDA_R_32F, (int)GM, t, CUDA_R_32F, (int)GM, n0 ? &one : &zero, dw, CUDA_R_32F, (int)K,
-		                 ct, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) return 1;
-		/* dcol (column-major GM x K) = dyt (GM x O) w (O x K: w [O][K] is column-major K x O, transposed) */
-		if (cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_T, (int)GM, (int)K, (int)o.O, &one, t, CUDA_R_32F, (int)GM, w, CUDA_R_32F, (int)K, &zero, a, CUDA_R_32F, (int)GM,
-		                 ct, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) return 1;
+		if (cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int)K, (int)o.O, (int)GM, &one, a, et, (int)GM, t, et, (int)GM, n0 ? &one : &zero, dw, CUDA_R_32F, (int)K,
+		                 ct, algo) != CUBLAS_STATUS_SUCCESS) return 1;
+		/* dcol (column-major GM x K, Float32) = dyt (GM x O) w (O x K: w [O][K] is column-major K x O, transposed) */
+		if (cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_T, (int)GM, (int)K, (int)o.O, &one, t, et, (int)GM, w, et, (int)K, &zero, a, CUDA_R_32F, (int)GM,
+		                 ct, algo) != CUBLAS_STATUS_SUCCESS) return 1;
 		const int64_t nx = gn * o.C * o.H * o.W;
-		cg_col2im<<<blocks(nx), 256, 0, st>>>(a, dx + n0 * o.C * o.H * o.W, M, GM, (int)o.Ho, nx, g);
+		cg_col2im<<<blocks(nx), 256, 0, st>>>((const float *)a, dx + n0 * o.C * o.H * o.W, M, GM, (int)o.Ho, nx, g);
 	}
 	return 0;
 }
@@ -1401,7 +1421,7 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		break;
 	case VIS_CONV2D_GRAD: {
 		float *r = (float *)t->data;
-		rc = conv2d_grad(ctx, *op, (const float *)t->src[0]->data, (const float *)t->src[1]->data, (const float *)t->src[2]->data, r, r + op->N * op->C * op->H * op->W);
+		rc = conv2d_grad(ctx, *op, (const float *)t->src[0]->data, (const float *)t->src[1]->data, t->src[2]->data, r, r + op->N * op->C * op->H * op->W);
 		break;
 	}
 	case VIS_GEGLU:

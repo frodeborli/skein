@@ -22,6 +22,7 @@ struct VisOp {
 	/* packed: w is [O up to a multiple of 64][ceil(C / 16)][KH KW][16] in the 16-bit dtype (the channels in blocks of 16, zeros past C and O): the
 	 * implicit kernel (no staged columns); else w as the model has it, [O][C][KH][KW]: the columns staged, the product cuBLAS's */
 	bool packed = false;
+	bool half = false;   /* conv2d_grad (widen round 13): w in BFloat16, dy and x's columns rounded to it, Float32 sums (the precision 'medium') */
 	/* group_norm: srcs x [N, C, S] (Float32, S the product of the dimensions after C), weight [C], bias [C] (Float32) or none; the result of x's
 	 * shape, through silu when `silu` (the fusion of silu(group_norm(x))) */
 	int64_t S = 0, G = 0;

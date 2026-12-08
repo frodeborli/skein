@@ -2,7 +2,7 @@
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Expression, Graph, Input, Parameter};
 use Skein\nn\{Linear, Conv2d, BatchNorm2d, LayerNorm, GroupNorm, LSTM, GRU, TransformerBlock};
-use Skein\train\{Rng, SGD, Trainer};
+use Skein\train\{AdamW, Rng, SGD, Trainer};
 use function Skein\nn\internal\training;
 use Skein\{BroadcastTo, Cast, Concat, Cos, CrossEntropy, Exp, LogSoftmax, Mean, Permute, Relu, Reshape, Silu, Sin, Slice, Sqrt, Sum, Take, TakeAlongAxis, Tanh, Where};
 use Skein\nn\functional\{AvgPool2d, Dropout, MaxPool2d, MseLoss, UpsampleNearest2d};
@@ -259,6 +259,24 @@ foreach (array_keys(fam_ref()) as $fam) {
         }
     });
 }
+
+t('BF16 autocast (widen round 13): the families\' CNN trained 30 AdamW steps on ggml-cuda at the default settings (prefer \'speed\': matmul precision \'medium\', its convolutions and their gradients with BFloat16 operands and Float32 sums, the weights and the optimizer in Float32) converges as Float32 does (prefer \'accuracy\'): the loss falls to under a tenth, every step within 2e-2 of Float32\'s, relative to the first loss', function () {
+    if (!in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cuda:0)\n"; return; }
+    $runs = [];
+    foreach (['autocast' => new Skein\Project(), 'Float32' => P()] as $label => $project) {
+        [$model, $loss] = fam_model('cnn');
+        $batch = array_map('fam_tensor', fam_ref()['cnn']['batch']);
+        $t = new Trainer($model, loss: $loss, optimizer: new AdamW(lr: 1e-2), backend: 'ggml', options: ['device' => 'ggml-cuda:0'], project: $project);
+        for ($s = 0; $s < 30; $s++) $runs[$label][] = $t->step($batch);
+    }
+    [$a, $f] = [$runs['autocast'], $runs['Float32']];
+    if (getenv('SHOW')) echo '     autocast ', json_encode($a), "\n     Float32  ", json_encode($f), "\n";
+    check(end($f) < $f[0] / 10 && end($a) < $a[0] / 10, 'the losses do not fall: ' . json_encode([$a[0], end($a), $f[0], end($f)]));
+    $d = 0.0;
+    foreach ($f as $i => $v) $d = max($d, abs($a[$i] - $v) / $f[0]);
+    check($d < 2e-2, sprintf('autocast off Float32 by %.3g of the first loss', $d));
+    check($a !== $f, 'the same losses: autocast computed in Float32');
+});
 
 t('random numbers: the same seed and offset give the same numbers on every target and a placement (uniform and dropout\'s mask equal, normal within 1e-6: Philox), and dropout keeps about 1 - p of the values, scaled; not training it is the identity', function () {
     $draw = function (Rng $rng) {

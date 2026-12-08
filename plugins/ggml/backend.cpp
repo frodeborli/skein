@@ -5201,7 +5201,16 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			 * im2col and product made the result [O, Wo Ho N] and copied it into [Wo, Ho, O, N] (ResNet-50's step: a transpose per convolution).
 			 * SKEIN_GGML_NO_F32_CONV=1: ggml's, as before */
 			static const bool no_f32 = getenv("SKEIN_GGML_NO_F32_CONV") != nullptr;
-			if (!w16 && !no_f32 && xs.dtype == SK_FLOAT32 && ws.dtype == SK_FLOAT32) { w16 = f32(cont(O(1).t)); wtype = VIS_W_F32; packed = false; if (!check) pl->conv_staged++; }
+			/* (widen round 13) at 'medium' and below such a weight rounded to BFloat16 in the graph and the columns staged in BFloat16 (the precision's
+			 * contract: BFloat16 operands, Float32 sums, as the products of activations there): a training step's convolutions as autocast computes
+			 * them, its weights kept in Float32. SKEIN_GGML_NO_BF16_CONV=1: Float32 columns and TF32 products, as round 11 */
+			const bool no_bf16 = getenv("SKEIN_GGML_NO_BF16_CONV") != nullptr;
+			if (!w16 && !no_f32 && xs.dtype == SK_FLOAT32 && ws.dtype == SK_FLOAT32) {
+				if (prec <= SK_PRECISION_MEDIUM && !no_bf16) { w16 = ggml_cast(g, f32(cont(O(1).t)), GGML_TYPE_BF16); wtype = VIS_W_BF16; }
+				else { w16 = f32(cont(O(1).t)); wtype = VIS_W_F32; }
+				packed = false;
+				if (!check) pl->conv_staged++;
+			}
 			if (w16) {
 				VisOp op;
 				op.kind = VIS_CONV2D; op.N = N; op.C = C; op.H = H; op.W = W; op.O = Oc; op.KH = KH; op.KW = KW; op.sh = sh; op.sw = sw; op.ph = ph; op.pw = pw; op.dh = dh; op.dw = dw;
@@ -5318,9 +5327,11 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			VisOp op;
 			op.kind = VIS_CONV2D_GRAD; op.N = N; op.C = C; op.H = H; op.W = W; op.O = Oc; op.KH = KH; op.KW = KW; op.sh = sh; op.sw = sw; op.ph = ph; op.pw = pw; op.dh = dh; op.dw = dw;
 			op.Ho = Ho; op.Wo = Wo; op.exact = exact;
+			const bool no_bf16 = getenv("SKEIN_GGML_NO_BF16_CONV") != nullptr;   /* (widen round 13: conv2d's, above) */
+			op.half = sk_step_precision(p, &s) <= SK_PRECISION_MEDIUM && !no_bf16;
 			pl->vis_ops.push_back(op);
 			pl->own_ops = true;
-			ggml_tensor *args[3] = { dy, x, wf };
+			ggml_tensor *args[3] = { dy, x, op.half ? ggml_cast(g, wf, GGML_TYPE_BF16) : wf };
 			const int64_t nx = N * C * H * W;
 			ggml_tensor *r = ggml_custom_4d(g, GGML_TYPE_F32, nx + Oc * K, 1, 1, 1, args, 3, own_op_cpu, 1, &pl->vis_ops.back());   /* [dx | dw] */
 			const size_t f = sizeof(float);
