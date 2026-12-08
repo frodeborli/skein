@@ -260,7 +260,7 @@ foreach (array_keys(fam_ref()) as $fam) {
     });
 }
 
-t('BF16 autocast (widen round 13), an opt-in: a Trainer of an Expression computes at matmul precision \'high\' by default (no convolution with BFloat16 operands: the plan\'s conv_bf16 counter is 0); with settings matmulPrecision \'medium\' its convolutions and their gradients take BFloat16 operands and Float32 sums (the weights and the optimizer in Float32), and the families\' CNN trained 30 AdamW steps on ggml-cuda converges as the default does: the loss falls to under a third, every step within 2e-2 of the default\'s, relative to the first loss', function () {
+t('BF16 autocast, the default (widen round 14, Frode\'s decision; an opt-in in round 13): a Trainer of an Expression computes at matmul precision \'medium\' by default (its convolutions and their gradients with BFloat16 operands and Float32 sums: the plan\'s conv_bf16 counter above 0; the weights and the optimizer in Float32); settings matmulPrecision \'high\' opts out (counter 0). The families\' CNN trained 30 AdamW steps on ggml-cuda converges as the Float32 opt-out does: the loss falls to under a third, every step within 2e-2 of the opt-out\'s, relative to the first loss', function () {
     if (!in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cuda:0)\n"; return; }
     $bf16 = function (Trainer $t) {   /* the plan's count of convolutions computed with BFloat16 operands */
         $g = (fn() => end($this->graphs))->call($t);
@@ -270,20 +270,45 @@ t('BF16 autocast (widen round 13), an opt-in: a Trainer of an Expression compute
         return $n;
     };
     $runs = $conv = [];
-    foreach (['default' => [], 'autocast' => ['matmulPrecision' => 'medium']] as $label => $settings) {
+    foreach (['default' => [], 'high' => ['matmulPrecision' => 'high']] as $label => $settings) {
         [$model, $loss] = fam_model('cnn');
         $batch = array_map('fam_tensor', fam_ref()['cnn']['batch']);
         $t = new Trainer($model, loss: $loss, optimizer: new AdamW(lr: 1e-2), backend: 'ggml', options: ['device' => 'ggml-cuda:0'], project: new Skein\Project(), settings: $settings);
         for ($s = 0; $s < 30; $s++) $runs[$label][] = $t->step($batch);
         $conv[$label] = $bf16($t);
     }
-    check($conv['default'] === 0 && $conv['autocast'] > 0, 'convolutions with BFloat16 operands: ' . json_encode($conv));
-    [$a, $f] = [$runs['autocast'], $runs['default']];
+    check($conv['default'] > 0 && $conv['high'] === 0, 'convolutions with BFloat16 operands: ' . json_encode($conv));
+    [$a, $f] = [$runs['default'], $runs['high']];
     $d = 0.0;
     foreach ($f as $i => $v) $d = max($d, abs($a[$i] - $v) / $f[0]);
-    if (getenv('SHOW')) printf("     autocast %.5f .. %.5f, default %.5f .. %.5f, at most %.3g apart (of the first loss)\n", $a[0], end($a), $f[0], end($f), $d);
+    if (getenv('SHOW')) printf("     autocast %.5f .. %.5f, high %.5f .. %.5f, at most %.3g apart (of the first loss)\n", $a[0], end($a), $f[0], end($f), $d);
     check(end($f) < $f[0] / 3 && end($a) < $a[0] / 3, 'the losses do not fall to a third: ' . json_encode([$a[0], end($a), $f[0], end($f)]));
-    check($d < 2e-2, sprintf('autocast off the default by %.3g of the first loss', $d));
+    check($d < 2e-2, sprintf('autocast off the Float32 opt-out by %.3g of the first loss', $d));
+});
+
+t('BF16 autocast, the default, on a small LLM (widen round 14): SmolLM2-135M (SMOL_DIR, a safetensors directory) fine-tuned 12 AdamW steps on ggml-cuda by the Trainer\'s default and with matmulPrecision \'high\': the default\'s losses are not the opt-out\'s bits (BFloat16 products ran), the loss falls in both, and every step is within 1e-2 of the opt-out\'s, relative to the first loss', function () {
+    $dir = getenv('SMOL_DIR') ?: getenv('HOME') . '/models/smollm2-135m';
+    if (!is_file("$dir/config.json")) { echo "     (skipped: set SMOL_DIR)\n"; return; }
+    if (!in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cuda:0)\n"; return; }
+    $vocab = json_decode(file_get_contents("$dir/config.json"), true)['vocab_size'];
+    $rows = [];
+    for ($b = 0; $b < 2; $b++) { $r = []; for ($i = 0; $i <= 256; $i++) $r[] = ($b * 7919 + $i * 31 + 3) % $vocab; $rows[] = $r; }
+    $batch = Skein\text\next_token_batch($rows);
+    $runs = [];
+    foreach (['default' => [], 'high' => ['matmulPrecision' => 'high']] as $label => $settings) {
+        $t = new Trainer(Skein\models\load($dir), loss: fn($o, $b) => new Skein\CrossEntropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-4),
+            devices: ['ggml:ggml-cuda:0'], settings: $settings);
+        for ($s = 0; $s < 12; $s++) $runs[$label][] = $t->step($batch);
+        unset($t);
+        gc_collect_cycles();
+    }
+    [$a, $f] = [$runs['default'], $runs['high']];
+    $d = 0.0;
+    foreach ($f as $i => $v) $d = max($d, abs($a[$i] - $v) / $f[0]);
+    if (getenv('SHOW')) printf("     autocast %.5f .. %.5f, high %.5f .. %.5f, at most %.3g apart (of the first loss)\n", $a[0], end($a), $f[0], end($f), $d);
+    check($a !== $f, 'the default computed the opt-out\'s bits: no BFloat16 products');
+    check(end($a) < 0.9 * $a[0] && end($f) < 0.9 * $f[0], 'the losses do not fall: ' . json_encode([$a[0], end($a), $f[0], end($f)]));
+    check($d < 1e-2, sprintf('autocast off the Float32 opt-out by %.3g of the first loss', $d));
 });
 
 t('random numbers: the same seed and offset give the same numbers on every target and a placement (uniform and dropout\'s mask equal, normal within 1e-6: Philox), and dropout keeps about 1 - p of the values, scaled; not training it is the identity', function () {

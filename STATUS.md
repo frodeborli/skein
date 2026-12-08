@@ -57,8 +57,10 @@ Since widen round 6, Float32 products of two activations (neither a weight) foll
 `prefer: 'speed'`, as docs/design/project.md defines it: on ggml-cuda a product of at least 64 × 64 × 64 runs as cuBLAS's BFloat16
 product (BFloat16 inputs, Float32 sums). Before, the plugin computed every product at Float32 precision whatever the setting. This
 changes model numerics: attention scores of a decomposed attention, and the attention and weight gradients of training, are computed
-from BFloat16 inputs. `matmulPrecision: 'high'` (or `prefer: 'balance'`/`'accuracy'`) keeps Float32-class products; the `Trainer` sets
-'high' for a Float32 step unless a precision is named (at 'medium', SmolLM2's 13-step Float32 loss went from 11.807 to 12.365). The greedy
+from BFloat16 inputs. `matmulPrecision: 'high'` (or `prefer: 'balance'`/`'accuracy'`) keeps Float32-class products. Since widen round 14
+(Frode's decision) the `Trainer` computes a Float32 step at 'medium', BF16 autocast, by default; 'high' is the opt-out (settings
+matmulPrecision 'high', a project's matmul precision, prefer 'accuracy'). At 'medium', SmolLM2's 13-step Float32 loss is 12.365 against
+11.807 at 'high', as torch's: 12.367 with bf16 autocast, 11.806 in fp32 (runs/widen/r14/m). The greedy
 contract (`runs/r100/correct.sh`, widen round 6): kept on Llama 3.1 8B (GGUF Q4_K_M, 762 equal positions; BF16, 584), Qwen3 8B (GGUF, 734; BF16, 751) and Gemma 3 12B GGUF (564), against the ggml-1.0 llama.cpp and vLLM references (`runs/widen/r6/correct.out`).
 
 The greedy contract against the reference (`runs/r100/correct.sh`: greedy tokens equal until the first difference, where the reference's two
@@ -1020,8 +1022,8 @@ Round 99 (2026-11-30), deterministic plans, a free-memory note, and a load-indep
   ggml's copies; `SKEIN_GGML_NO_COPY_IN_PLACE=1`). Round 12 profiled both against torch: ResNet-50's gap is element-wise passes (65 ms a
   step against 12.6), copies (39 against 5) and the staged convolutions' im2col and col2im (28); ViT's was erf's polynomial in GELU's
   gradient (now one kernel on ggml-cuda) and other element-wise passes. What remains is ranked there. Round 13: ResNet-50 176.6 images/s
-  with BF16 autocast, an opt-in (the Trainer's settings matmulPrecision 'medium', or prefer 'speed' set by the user: its convolutions and their
-  gradients with BFloat16 operands and Float32 sums; the weights and AdamW stay Float32), 161.8 at the Trainer's default 'high', ViT-B/16 214.7 images/s with autocast (178.1 at 'high'), above
+  with BF16 autocast (the Trainer's default since round 14; an opt-in in round 13: its convolutions and their
+  gradients with BFloat16 operands and Float32 sums; the weights and AdamW stay Float32), 161.8 at 'high' (the opt-out), ViT-B/16 214.7 images/s with autocast (178.1 at 'high'), above
   torch's 182 in TF32 eager (layer_norm_grad and gelu_grad, named operations with the plugin's kernels on ggml-cuda;
   `SKEIN_NO_NORM_GELU_GRAD=1`: the gradients of the decompositions). **Contract change for the release notes**:
   matmul's 'medium' bound is now (2^-7 + 2^-16 + K 2^-24) S, both operands rounded to BFloat16 (it said 2^-8 + 2^-17, one operand's

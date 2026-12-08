@@ -100,10 +100,13 @@ final class Trainer
          * of activations in BFloat16 (ggml-cuda: cuBLAS's BFloat16 product, as autocast's), which took SmolLM2's 13-step Float32 loss from
          * 11.807 (torch's Float32: 11.806) to 12.365. A project's or add()'s own matmulPrecision stays. (widen round 13) An Expression too: its
          * convolutions and products in BFloat16 (autocast) only when asked, matmulPrecision 'medium' in the settings or the project, or prefer
-         * 'speed' set on the project or in the settings; accurate by default */
+         * 'speed' set on the project or in the settings; accurate by default. (widen round 14, Frode's decision) BF16 autocast is the default: a
+         * Float32 step computes at 'medium' (BFloat16 operands where a device has fast BFloat16 products, Float32 sums; the weights and the
+         * optimizer in Float32; a device without them keeps Float32, its 'medium' being Float32's). 'high' is the opt-out: settings
+         * matmulPrecision 'high', a project's matmul precision, or prefer 'accuracy' */
         $prefer = $this->settings['prefer'] ?? (($this->project->settings()['prefer'] ?? null)['value'] ?? null);
-        if ($this->precision === DType::Float32 && !isset($this->settings['matmulPrecision']) && !isset($this->project->settings()['matmul_precision'])
-            && ($precision !== null || $model instanceof CausalLM || $prefer !== 'speed')) $this->settings['matmulPrecision'] = 'high';
+        if ($this->precision === DType::Float32 && !isset($this->settings['matmulPrecision']) && !isset($this->project->settings()['matmul_precision']))
+            $this->settings['matmulPrecision'] = $prefer === 'accuracy' ? 'high' : 'medium';
         $this->lossScaler = $lossScaling instanceof LossScaler ? $lossScaling : ($lossScaling === false || ($lossScaling === null && $this->precision !== DType::Float16) ? null : new LossScaler());
         $this->optimizer->lossScaler = $this->lossScaler;
         if ($model instanceof CausalLM) {

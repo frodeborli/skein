@@ -69,12 +69,13 @@ Llama 3.2 1B LoRA, B = 4, T = 512:
 | off | | does not fit (estimate: weights 9.67 GB, activations 18.45 GB) | 0.824 s, 2,485 tok/s, 12.1 GB | 0.309 s, 6,618 tok/s, 10.1 GB | **0.310 s, 6,599**, 10.1 GB | 0.220 s, 9,299 tok/s, 9.3 GB | 0.197 s, 10,418, 8.1 GB |
 | on | 1.031 s, 1,987 tok/s, 8.7 GB | 1.015 s, 2,018, 8.3 GB | 0.963 s, 2,128, 8.2 GB | 0.842 s, 2,432, 6.5 GB | **0.361 s, 5,671**, 6.2 GB | 0.287 s, 7,131, 6.5 GB | 0.250 s, 8,200, 6.5 GB |
 
-ResNet-50 and ViT-B/16, batch 32 (images/s; Skein computes an `Expression`'s layers in their Parameters' dtype: Float32, TF32 products):
+ResNet-50 and ViT-B/16, batch 32 (images/s; Skein computes an `Expression`'s layers in their Parameters' dtype, Float32; since round 14 the
+`Trainer`'s default is BF16 autocast, matmul precision 'medium': the default column is the autocast one, 'high' the opt-out):
 
 | Model | Skein before | Skein round 5 | Skein round 6 | Skein round 7 | Skein round 11 | Skein round 12 | Skein round 13 | torch fp32 eager / compile | torch tf32 eager / compile | torch bf16 eager / compile |
 |---|---|---|---|---|---|---|---|---|---|---|
-| ResNet-50 | 41.5, 9.6 GB | 51.3, 9.6 GB | 64.4, 9.6 GB | 64.1, 9.6 GB | 159.4 | 161.5 | **176.6** (BF16 autocast; 161.8 at the default 'high') | 395 / 369, 5.5 GB | 489 / 562, 4.5 GB | 768 / 992, 2.4 GB |
-| ViT-B/16 | 38.5, 6.7 GB | 65.5, 6.3 GB | 111.4, 5.9 GB | 116.6, 5.9 GB | 119.2 | 156.4 | **214.7** (BF16 autocast; 178.1 at the default 'high') | 139 / 150, 5.5 GB | 182 / 203, 5.5 GB | 363 / 428, 4.0 GB |
+| ResNet-50 | 41.5, 9.6 GB | 51.3, 9.6 GB | 64.4, 9.6 GB | 64.1, 9.6 GB | 159.4 | 161.5 | **176.6** (BF16 autocast, the default since round 14; 161.8 at 'high') | 395 / 369, 5.5 GB | 489 / 562, 4.5 GB | 768 / 992, 2.4 GB |
+| ViT-B/16 | 38.5, 6.7 GB | 65.5, 6.3 GB | 111.4, 5.9 GB | 116.6, 5.9 GB | 119.2 | 156.4 | **214.7** (BF16 autocast, the default since round 14; 178.1 at 'high') | 139 / 150, 5.5 GB | 182 / 203, 5.5 GB | 363 / 428, 4.0 GB |
 
 The first step of a model: Skein 1.2 to 10 s (the plan's compile and the upload); torch eager 0.7 to 29 s (cuDNN's autotune on the
 vision models); torch.compile 9 to 107 s.
