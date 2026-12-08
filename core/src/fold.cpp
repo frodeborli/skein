@@ -460,11 +460,10 @@ const sk_program *fold_recipe_of(const DLManagedTensorVersioned *t)
 	return it == by_data.end() ? nullptr : &it->second->recipe->prog->p;
 }
 
-Bound *bound_folded(sk_context *ctx, Bound *b, bool small_only)
+Bound *bound_folded(sk_context *ctx, Bound *b)
 {
 	if (no_fold()) return b;
-	const char *key = small_only ? "\x01fold-small" : "\x01fold";
-	auto have = b->expanded.find(key);
+	auto have = b->expanded.find("\x01fold");
 	if (have != b->expanded.end()) return have->second ? have->second.get() : b;
 	const Prog &P = *b->prog;
 	const uint32_t n = (uint32_t)P.steps.size();
@@ -517,11 +516,11 @@ Bound *bound_folded(sk_context *ctx, Bound *b, bool small_only)
 		 * weight reads the weight); folded in, the result was a new layout the ggml plugin copied back at upload, a weight made there that
 		 * reside('drop') kept in host memory: ProjectTest 'weights moved to host memory and back', qwen3_5-tiny's reordered GDN weights) */
 		const bool layout = s.op == SKOP_PERMUTE_DIMS || s.op == SKOP_BROADCAST_TO || s.op == SKOP_SLICE;
-		if (real[i] && leaf[i] && !layout && step_bytes(s) <= (small_only ? (uint64_t)1 << 20 : std::max(in_bytes(i), (uint64_t)1 << 20))) { roots.push_back(i); return; }
+		if (real[i] && leaf[i] && !layout && step_bytes(s) <= std::max(in_bytes(i), (uint64_t)1 << 20)) { roots.push_back(i); return; }
 		for (uint32_t j = 0; j < s.noperands; j++) choose((uint32_t)s.operands[j]);
 	};
 	for (uint32_t i = 0; i < n; i++) if (cst[i] && used_live[i] && !out[i]) choose(i);
-	if (roots.empty()) { b->expanded[key].reset(); return b; }
+	if (roots.empty()) { b->expanded["\x01fold"].reset(); return b; }
 	std::map<const sk_expr *, sk_expr *> rep;
 	std::vector<sk_expr *> made;
 	for (uint32_t r : roots) {
@@ -542,10 +541,10 @@ Bound *bound_folded(sk_context *ctx, Bound *b, bool small_only)
 		if (!nb) clear_error();
 	}
 	for (sk_expr *e : made) release(e);
-	if (!nb) { b->expanded[key].reset(); return b; }
+	if (!nb) { b->expanded["\x01fold"].reset(); return b; }
 	nb->decomposed = b->decomposed;
-	nb->expanded[key].reset();   /* (folded: nothing more, until a decomposition makes new parts) */
-	b->expanded[key].reset(nb);
+	nb->expanded["\x01fold"].reset();   /* (folded: nothing more, until a decomposition makes new parts) */
+	b->expanded["\x01fold"].reset(nb);
 	return nb;
 }
 
