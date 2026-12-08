@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// generated kernels: a product in the row's loop keeps its own kernel (products are not generated, compiler round 1): no kernel is formed
+//! input x = rng.standard_normal((3, 8)).astype(np.float32)
+//! input w = rng.standard_normal((8, 4)).astype(np.float32)
+//! expect = (x.astype(np.float64) @ w.astype(np.float64)).astype(np.float32) + 1
+//! tol 1e-5
+//! kernels 0
+skein 1;
+(x: f32[n, d], w: f32[d, k]) => foreach (x as r) => r @ w + 1

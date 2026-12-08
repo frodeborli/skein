@@ -435,6 +435,8 @@ Built build_dims(Module &m, sk_context *ctx, const std::vector<BuildArg> &args, 
 	if (R.syms.size() > 6) throw Error{ { "error", "build", R.path, 0, 0, "more than six run-time sizes among the arguments" } };
 	std::vector<Built> probes;
 	const size_t ndiag = m.diags.size();
+	RunOptions popt = opt;
+	popt.kernels = false;   /* (compiler round 1: generated kernels need sizes known when building; a probe's are not the run's) */
 	/* a build with the run-time sizes `size` (q: the symbol's index); pin: the probe inputs made for the arguments */
 	auto probe = [&](const std::function<int64_t(size_t)> &size, std::vector<sk_expr *> &pin, const std::string &what) {
 		std::vector<BuildArg> pa = args;
@@ -461,7 +463,7 @@ Built build_dims(Module &m, sk_context *ctx, const std::vector<BuildArg> &args, 
 			pin[a] = p;
 		}
 		try {
-			return build(m, ctx, pa, opt);
+			return build(m, ctx, pa, popt);
 		} catch (Error &e) {   /* (an error at a probe size: say so, the numbers in it are the probe's) */
 			std::string sz;
 			for (size_t q = 0; q < R.syms.size(); q++) sz += (q ? ", " : "") + R.syms[q].name + " = " + std::to_string(size(q));

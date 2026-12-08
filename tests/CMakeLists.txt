@@ -31,6 +31,8 @@ add_executable(skl ${PROJECT_SOURCE_DIR}/tools/skl/skl.cpp)
 target_link_libraries(skl skein)
 add_test(NAME skeinlang_conformance COMMAND skl test ${PROJECT_SOURCE_DIR}/skeinlang/conformance)
 add_test(NAME skeinlang_lowered COMMAND skl test --lower reference ${PROJECT_SOURCE_DIR}/skeinlang/conformance)   # the lowering on the reference backend, against the interpreter
+# (compiler round 1) the lowering with generated kernels: each one formed runs as its decomposition on the reference backend; the gk cases say how many form
+add_test(NAME skeinlang_kernels_formed COMMAND skl test --lower reference --kernels ${PROJECT_SOURCE_DIR}/skeinlang/conformance)
 # a checkpoint bound to a script's input as a record of its tensors (round 72: sk_lang_run's bind.<input>=<path>), interpreted and lowered
 set(skl_bind --bind w=${PROJECT_SOURCE_DIR}/tests/skeinlang/two_layers.safetensors ${PROJECT_SOURCE_DIR}/tests/skeinlang/two_layers.skein)
 add_test(NAME skeinlang_bind_checkpoint COMMAND skl run ${skl_bind})
@@ -65,6 +67,12 @@ if(SKEIN_PLUGIN_GGML)
   add_test(NAME lang_states COMMAND lang_states)   # (the reference backend, then the first ggml device not in host memory)
   set_tests_properties(lang_states PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "SKEIN_PLUGIN_PATH=$<TARGET_FILE:skein-backend-ggml>;SKEIN_PROFILE=none")
   add_test(NAME skeinlang_compiled_decode_ggml COMMAND skl generate --lower ${skl_ggml_device} ${skl_decode})
+  # (compiler round 1) generated kernels on ggml-cuda (the plugin claims them where Slang is found): each one formed must run as generated code
+  # and agree with the interpreter (a build with ggml-cuda, the plugin's CUDA kernels and Slang)
+  if(EXISTS ${GGML_LIB_DIR}/libggml-cuda${CMAKE_SHARED_LIBRARY_SUFFIX} AND SKEIN_GGML_CUDA_KERNELS AND SKEIN_SLANG_DIR)
+    add_test(NAME skeinlang_kernels_cuda COMMAND skl test --lower ggml-cuda:0 --generated ${PROJECT_SOURCE_DIR}/skeinlang/conformance)
+    set_tests_properties(skeinlang_kernels_cuda PROPERTIES ENVIRONMENT "SKEIN_PLUGIN_PATH=$<TARGET_FILE:skein-backend-ggml>;SKEIN_PROFILE=none" FAIL_REGULAR_EXPRESSION "GGML_ASSERT|Assertion|Sanitizer|terminate called")
+  endif()
   set_tests_properties(skeinlang_compiled_decode_ggml PROPERTIES ENVIRONMENT "SKEIN_PLUGIN_PATH=$<TARGET_FILE:skein-backend-ggml>;SKEIN_PROFILE=none" PASS_REGULAR_EXPRESSION "(^|\n)3,6,12,24\n" FAIL_REGULAR_EXPRESSION "GGML_ASSERT|Assertion|Sanitizer|terminate called")
   set_tests_properties(skeinlang_bind_checkpoint_ggml PROPERTIES ENVIRONMENT "SKEIN_PLUGIN_PATH=$<TARGET_FILE:skein-backend-ggml>;SKEIN_PROFILE=none" PASS_REGULAR_EXPRESSION "f32 \\[4\\]: 5.3125 5.3125 5.3125 0\n" FAIL_REGULAR_EXPRESSION "GGML_ASSERT|Assertion|Sanitizer|terminate called")   # (a pass expression makes ctest ignore the exit status: an abort at exit is matched)
 endif()

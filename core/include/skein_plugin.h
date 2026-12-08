@@ -184,6 +184,10 @@ typedef struct sk_program {
 	 * casts (each read-back is the quantised value's source); otherwise the casts are there (SK_NUMERICS_LLAMACPP: as they say; SK_NUMERICS_MIXED:
 	 * a product may also read the quantised value's source instead). */
 	int32_t numerics;
+	/* (compiler round 1) claims() and compile(): the device the program will run on (one of the backend's device names: "ggml-cuda:0"), when
+	 * libskein knows it (a stage of a placement, a graph bound to one device); NULL: the backend's default device. A claim may depend on it
+	 * (a generated kernel runs only where the backend can launch it) */
+	const char *device;
 } sk_program;
 
 #define SK_NUMERICS_AS_WRITTEN 0   /* the casts as the graph has them (the default) */
@@ -407,6 +411,41 @@ typedef struct sk_plan_memory {
 	const uint64_t *weight_droppable;     /* per buffer: its bytes that SK_RESIDE_DROP reads again from a captured tensor (a mapped file) */
 	const uint64_t *weight_host;          /* per buffer: the bytes it keeps in host memory while away (0: on the device, or spilled) */
 } sk_plan_memory;
+
+/* ---- generated kernels (compiler round 1; skeinlang/LANGUAGE.md, "Code generation for the kernel level") ----
+ *
+ * libskein forms kernels from parts of a graph (a SkeinLang foreach over rows, lowered): an EXTERNAL step named "skein.kernel" with a
+ * decomposition (the part as primitives, which every backend that does not claim the step runs). A backend that claims it launches the kernel
+ * itself, on the device the program runs on. Its attributes:
+ *   source   (string) the kernel in Slang, one compute entry point `entry`; it reads operand i through LD_<i>(offset) and writes result j through
+ *            ST_<j>(offset, value), and declares its parameters with SK_PARAMS: sk_kernel_compile() defines those for the target and for the
+ *            dtypes the backend holds the values in
+ *   entry    (string) the entry point's name
+ *   threads  (int) threads of a group (one group per row); rows (int) the groups (the rows of the foreach)
+ *   shared   (int) the bytes of shared memory a group uses (a device with less cannot run it)
+ *   out_elems (ints) the elements of each result; out_dtypes (ints) the dtype of each result
+ *   label    (string) what it is, for explain() ("8 rows, 256 threads a row, from file.skein:3:9: 2 reductions, 0 scans, 4 operands")
+ * Operands: the step's operands, contiguous and row-major (dense, in the dtype the backend holds each in); results: the RESULT steps, contiguous.
+ * The kernel's parameters are pointers, in that order: the operands, then the results. */
+typedef struct sk_kernel_target {
+	uint32_t struct_size;
+	const char *target;                   /* "cuda" (PTX), later "spirv", "metal" */
+	const char *arch;                     /* the device's architecture as the target names it ("sm_86"); NULL: the target's default */
+	const char *device_key;               /* identifies the device for the cache (its name and driver); NULL: none */
+	const int32_t *held;                  /* per operand, then per result: the sk_dtype the backend holds the value in (Bool as Float32 ...) */
+	size_t nheld;
+} sk_kernel_target;
+typedef struct sk_kernel_code {
+	void *code; size_t size;              /* the compiled kernel (PTX text, NUL-terminated, for "cuda"); freed with sk_kernel_code_free() */
+	double compile_ms;                    /* the time Slang took (0: from the cache) */
+	bool cached;                          /* read from the on-disk cache (SKEIN_CACHE_DIR/kernels) */
+} sk_kernel_code;
+/* the kernel `source` (the step's attribute) compiled for the target. SK_E_UNSUPPORTED: libskein was built without Slang, or Slang's library is not
+ * found at run time (SKEIN_SLANG_LIB), or the target is not one Slang compiles for here; the error message says which */
+SK_API sk_status sk_kernel_compile(const char *source, const char *entry, const sk_kernel_target *target, sk_kernel_code *out);
+SK_API void sk_kernel_code_free(sk_kernel_code *code);
+/* whether kernels can be compiled for the target here (Slang found and it has the target): SK_OK, else why (the thread's error) */
+SK_API sk_status sk_kernel_available(const char *target);
 
 /* (round 104) A registered backend by name ("ggml"), for a process that hosts programs itself (skein-node runs the programs a remote libskein
  * sends it with the backends here); the first call loads the plugins (SKEIN_PLUGIN_PATH). NULL: no such backend. Valid until sk_shutdown(). */

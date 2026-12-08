@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// generated kernels (compiler round 1): a parallel foreach over rows, element-wise: one kernel (skl test --kernels), the interpreter's values
+//! input x = rng.standard_normal((5, 37)).astype(np.float32)
+//! expect = (np.exp(x.astype(np.float64)) * 2 + x - np.tanh(x.astype(np.float64)) / 3).astype(np.float32)
+//! tol 1e-5
+//! kernels 1
+skein 1;
+(x: f32[n, d]) => foreach (x as r) => exp(r) * 2 + r - tanh(r) / 3

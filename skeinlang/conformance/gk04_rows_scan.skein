@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// generated kernels: a sequential loop inside the row's loop, its state a number per row (a decaying running sum): one kernel, the scan run by
+// one thread of each row's group
+//! input x = rng.standard_normal((7, 50)).astype(np.float32)
+//! expect = np.array([[sum(0.5 ** (j - k) * float(row[k]) for k in range(j + 1)) for j in range(len(row))] for row in x]).astype(np.float32)
+//! tol 1e-5 1e-6
+//! kernels 1
+skein 1;
+(x: f32[n, d]) => foreach (x as r) { let s = 0.0; yield foreach sequential (r as v) { s = s * 0.5 + v; yield s; }; }

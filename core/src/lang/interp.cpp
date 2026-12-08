@@ -16,6 +16,7 @@
 #include "../build.h"
 #include "../core.h"
 #include "../tensorfile.h"
+#include "../kernel.h"
 #include <cerrno>
 #include <cfenv>
 #include <cmath>
@@ -2898,8 +2899,11 @@ struct Interp {
 			}
 			if (unrolled) decided.push_back({ n, src.n, true });
 			if (tensors && !unrolled) {
+				const uint64_t made0 = expr_serial_now();
+				const size_t nchecks = checks.size();
 				Value r = seq ? loop_scan(n, env, src, srcv, by_offsets, ref_off, ref_root, rp) : loop_batched(n, env, src, srcv, by_offsets, ref_off, ref_root, rp);
 				sequential_check(n, env);
+				if (opt.kernels && !seq && loops.empty()) kernel_of(n, r, made0, src.n, nchecks);
 				return r;
 			}
 			if (!arrays && !unrolled) not_lowered(orig, "zip() of an array and a tensor");
@@ -2973,6 +2977,23 @@ struct Interp {
 		e.weak = one.ten.weak;
 		res = Value::tensor(e);
 		return true;
+	}
+
+	/* (compiler round 1) a parallel foreach over rows, not inside another loop, its result r just lowered: the part of the graph it made as one
+	 * generated kernel (kernel.cpp), whose decomposition is that part. Only a loop whose value is its yields (no state, no &, no checks) */
+	void kernel_of(Node *n, Value &r, uint64_t made0, int64_t N, size_t nchecks)
+	{
+		std::string at = (n->file ? n->file->path : std::string("<input>")) + ":" + std::to_string(n->line) + ":" + std::to_string(n->col);
+		auto note = [&](const std::string &w) { kernel_notes.push_back("the foreach at " + at + ": " + w); };
+		if (!n->state.empty() || n->ref || n->passes || n->yields != 1) return note("not a kernel: it has state, & or passes its yields on");
+		if (checks.size() != nchecks) return note("not a kernel: its positions are checked when it runs");
+		if (r.t != Value::Tensor || !r.ten.sym || r.ten.mask || !r.ten.batch.empty() || r.ten.shape.empty() || r.ten.shape[0] != N) return note("not a kernel: its value is not one tensor of a row per element");
+		std::vector<sk_expr *> outs{ r.ten.sym.p };
+		sk_expr_retain(outs[0]);
+		std::string w;
+		if (!kgen::form_rows(ctx, made0, outs, N, at, w)) { sk_expr_release(outs[0]); return note("not a kernel: " + w); }
+		r.ten.sym = Ref(outs[0]);
+		note(w);
 	}
 
 	/* `sequential` with only integer reductions as state: exact in any order, so it has no effect (a build error: the dtypes are known now) */
@@ -3736,6 +3757,7 @@ struct Interp {
 	const Node *known_positions = nullptr;   /* the loop whose positions are known when building (run element by element) */
 	int prunes = 0;                          /* (explain: ifs on positions built only on their rows) */
 	std::vector<std::string> unroll_notes;   /* (explain: loops with state and an if on their position: unrolled or kept a scan, and why) */
+	std::vector<std::string> kernel_notes;   /* (compiler round 1, explain: the loops formed into generated kernels, or why not) */
 	/* the body has an if whose condition reads the loop's position (key) */
 	static bool position_if(const Node *b, const std::string &key)
 	{
@@ -4744,6 +4766,7 @@ struct Interp {
 			for (size_t k = 0; k < pushed.size(); k++) msg += (k ? ", " : " ") + pushed[k];
 			msg += "; ifs on a loop's position built only on their rows: " + std::to_string(prunes);
 			for (size_t k = 0; k < unroll_notes.size(); k++) msg += (k ? ", " : "; loops run element by element or kept one scan: ") + unroll_notes[k];
+			for (size_t k = 0; k < kernel_notes.size(); k++) msg += (k ? "; " : "; generated kernels: ") + kernel_notes[k];
 			if (!opt.states.empty()) {
 				msg += "; states kept on the device:";
 				for (size_t k = 0; k < L.nout; k++) if (is_state[k]) msg += " " + L.names[k] + (into[k] ? " (read there, written into it in place)" : " (from the host this run, kept there after)");
@@ -4753,6 +4776,14 @@ struct Interp {
 				tf::Json j;
 				if (j.parse(pj)) {
 					for (skj *m = j.v->child; m; m = m->next) {
+						if (opt.kernels && m->key && !strcmp(m->key, "ran"))   /* (compiler round 1) the generated kernels of the stages that ran: as code, or why not */
+							for (skj *st = m->child; st; st = st->next) {
+								std::string tg;
+								for (skj *f = st->child; f; f = f->next) if (f->key && !strcmp(f->key, "target") && f->str) tg = f->str;
+								for (skj *f = st->child; f; f = f->next)
+									if (f->key && !strcmp(f->key, "named"))
+										for (skj *o = f->child; o; o = o->next) if (o->str && !strncmp(o->str, "generated kernel", 16)) msg += "; on " + tg + ": " + o->str;
+							}
 						if (!m->key || strcmp(m->key, "stages") != 0) continue;
 						int si = 0;
 						for (skj *st = m->child; st; st = st->next, si++) {
@@ -4770,7 +4801,8 @@ struct Interp {
 			}
 			sk_free_string(pj);
 			char *sj = nullptr;   /* (a graph on one device has no placement: its compiled plans) */
-			if (msg.find("; stage ") == std::string::npos && sk_graph_stats(gx, &sj) == SK_OK && sj) msg += std::string("; the plans: ") + sj;
+			if ((msg.find("; stage ") == std::string::npos || (opt.kernels && !kernel_notes.empty())) && sk_graph_stats(gx, &sj) == SK_OK && sj)
+				msg += std::string("; the plans: ") + sj;   /* (compiler round 1: with generated kernels, the plans too: their gen_kernels say which ran as code) */
 			sk_free_string(sj);
 			Diag d = diag_at(at, "run", msg);
 			d.severity = "info";
@@ -5005,6 +5037,7 @@ struct Interp {
 			if (named_used.empty()) d.message += " none";
 			for (auto &kv : named_used) d.message += " " + kv.first + " " + std::to_string(kv.second);
 			for (const std::string &u : unroll_notes) d.message += "; " + u;
+			for (const std::string &u : kernel_notes) d.message += "; " + u;
 			notes.push_back(d);
 		}
 		b.notes = notes;

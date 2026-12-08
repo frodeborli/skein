@@ -51,7 +51,10 @@ sk_status fail_detail(sk_status st, const char *message, const char *detail);   
 void clear_error();
 const sk_error *last_error();
 sk_status last_status();
-void default_project_event(const std::string &text);   /* (project.cpp) an event of the default project, which explain() lists */
+void default_project_event(const std::string &text);
+const char *host_cache_dir();   /* (backend.cpp) SKEIN_CACHE_DIR, else $XDG_CACHE_HOME/skein, else ~/.cache/skein */
+const char *interned(const std::string &s);
+const char *kernel_label(const sk_step &s);   /* (kernel.cpp) a generated kernel's label attribute: what it is, for explain() */   /* (common.cpp) a copy that lives as long as the process: a device's name in sk_program.device */   /* (project.cpp) an event of the default project, which explain() lists */
 
 /* ---- inference (infer.cpp) ---- */
 
@@ -157,7 +160,8 @@ struct sk_expr {
 namespace sk {
 
 sk_expr *expr_new(sk_context *ctx, int op, const Type &t, sk_expr **operands, uint32_t n, const int64_t *iv, uint32_t niv, double fv);   /* takes the operand references */
-sk_expr *constant_new(sk_context *ctx, int kind, int64_t i, double d, int dtype);    /* kind 1 bool, 2 int, 3 float */
+sk_expr *constant_new(sk_context *ctx, int kind, int64_t i, double d, int dtype);
+uint64_t expr_serial_now();   /* the serial of the last node made: a node made later has a larger one (compiler round 1: a foreach's part of a graph) */    /* kind 1 bool, 2 int, 3 float */
 sk_expr *tensor_new(sk_context *ctx, DLManagedTensorVersioned *t);                   /* takes the tensor */
 inline sk_expr *retain(sk_expr *e) { e->rc.fetch_add(1, std::memory_order_relaxed); return e; }
 void release(sk_expr *e);

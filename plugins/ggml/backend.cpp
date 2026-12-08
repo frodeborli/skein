@@ -1153,6 +1153,7 @@ struct Plan {
 	                                         * the default from the 3090's (docs/design/marlin-q4k.md, round 34): at 1 and 2 rows ggml's MMVQ is as fast
 	                                         * and the step keeps ggml-cuda's fused gate+up+GLU and one graph; above 32 rows MMQ's int8 mma wins */
 	bool own_ops = false;                   /* the graph has nodes the plugin runs itself (own_op) */
+	int gen_kernels = 0;                    /* (compiler round 1) generated kernels in the graph (own nodes: libskein's "skein.kernel" steps, gen_kernels.cu) */
 	std::unordered_map<const ggml_tensor *, uint32_t> made;   /* the graph's tensors: the place of the step that made them in the order the program was written (sk_step.made) */
 	bool host_mem = false;                  /* the device computes in host memory (ggml-cpu): it reads a host input where it is */
 	bool quant_head = true;                 /* (round 98) Tr::quant_head(); option quant_head=off: the argmax of a product with a large dense weight reads the dense weight whole */
@@ -1415,6 +1416,30 @@ char gemm_f16_own;   /* (round 87) a Float16 weight times many rows as one tenso
 char awq_own[2][5][2];
 /* (ternary round 2) the own operation of a Q2_0 product (ternary.cu): srcs x [K, rows] (Float32), the weight's device copy (I8, its layout) */
 char q2s_own;
+
+/* (compiler round 1) a generated kernel (libskein's "skein.kernel" step: skein_plugin.h): its source compiled for a CUDA device with the dtypes the
+ * plugin holds its operands and results in; an own node whose userdata is the GenKernel, srcs the operands (contiguous), its value the results one
+ * after another (one ggml type). Made once per source, dtypes and device, kept for the process (g_gen) */
+struct GenKernel {
+	std::string ptx, entry;
+	int threads = 0;
+	int64_t rows = 0;
+	int64_t shared = 0;
+	std::vector<int64_t> out_elems;
+	double compile_ms = 0;
+	bool cached = false;
+	void *fn = nullptr;   /* (loaded on its device when a plan is made: gen_kernels.cu) */
+	int cuda_dev = -1;
+};
+std::mutex g_gen_mu;
+std::map<std::string, std::unique_ptr<GenKernel>> g_gen;
+std::set<const void *> g_gen_set;
+bool gen_kernel_op(const void *ud) { std::lock_guard<std::mutex> lk(g_gen_mu); return g_gen_set.count(ud) > 0; }
+#ifdef SKEIN_GGML_CUDA_KERNELS
+extern "C" int skein_gen_load(int device, const char *ptx, const char *entry, void **fn, char *err, size_t n);
+extern "C" int skein_gen_device(int device, int *shared_max, char *arch, size_t n);
+extern "C" int skein_gen_launch(ggml_backend_t be, void *fn, unsigned grid, unsigned threads, void *const *ptrs, int nptrs);
+#endif
 
 /* Philox4x32-10 (core's decomposition of philox, ops.cpp): the 4 words of counter block j from the offset are elements 4j .. 4j+3 */
 void philox_words(uint64_t seed, uint64_t offset, uint32_t *out, int64_t n)
@@ -2596,6 +2621,7 @@ struct Tr {
 	std::map<std::pair<ggml_tensor *, int64_t>, ggml_tensor *> expert_act;   /* the experts' products' activation, per source */
 	bool step(uint32_t i);
 	bool named(uint32_t i, const sk_step &s);
+	bool gen_kernel(uint32_t i, const sk_step &s);
 };
 
 /* the permutation of our axes as ggml_permute's arguments: our axis a is ggml dim n-1-a; result dim k (ggml) takes source dim ... */
@@ -3042,6 +3068,7 @@ bool Tr::step(uint32_t i)
 			return no("%s of a weight of dtype %d", s.op_name, p->steps[o].dtype);
 		}
 	if (SKOP_IS_NAMED(s.op)) return named(i, s);
+	if (s.op == SKOP_EXTERNAL && s.name && !strcmp(s.name, "skein.kernel")) return gen_kernel(i, s);
 	if (s.op == SKOP_RESULT) {
 		const std::vector<Val> &r = res[s.operands[0]];
 		if ((size_t)s.iv[0] >= r.size() || !r[s.iv[0]].t) return no("%s", lazy[s.operands[0]].empty() ? "a result that is not made" : lazy[s.operands[0]].c_str());
@@ -4394,10 +4421,31 @@ bool host_readable(const sk_program *p, int32_t k)
 /* the head dimensions of ggml-cuda's flash attention (a claim holds for every device: the others' kernels take these too); other sizes run as the decomposition */
 bool fa_head(int64_t d) { return d == 40 || d == 64 || d == 72 || d == 80 || d == 96 || d == 112 || d == 128 || d == 192 || d == 256 || d == 320 || d == 512 || d == 576; }
 
+std::vector<int> preferred_devs();
+GenKernel *gen_kernel_get(const sk_step &s, int d, const std::vector<int32_t> &held, std::string &why);
+/* (compiler round 1) the dtypes the plugin holds a generated kernel's operands and results in (skein_plugin.h: sk_kernel_target.held): a scalar in
+ * Float32, Bool in Float32, the integers in Int32 (held()) */
+int held_of_step(const sk_step &x) { return x.kind == SK_STEP_OP && x.op == SKOP_CONSTANT ? SK_FLOAT32 : x.dtype == SK_BOOL ? SK_FLOAT32 : held(x.dtype); }
+const sk_attr *attr(const sk_step &s, const char *n);
+
 bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 {
 	const sk_step &s = p->steps[i];
 #define NOC(...) do { if (why && n) snprintf(why, n, __VA_ARGS__); return false; } while (0)
+	if (s.op == SKOP_EXTERNAL && s.name && !strcmp(s.name, "skein.kernel")) {   /* (compiler round 1) a generated kernel: where it can be launched */
+		int d = p->device ? dev_by_name(p->device) : -1;
+		if (d < 0) { std::vector<int> pd = preferred_devs(); d = pd.empty() ? -1 : pd[0]; }
+		if (d < 0 || !devs[d].cuda) NOC("a generated kernel runs as its decomposition on %s (generated kernels run on ggml-cuda so far)", d < 0 ? "this device" : devs[d].name.c_str());
+		if (!own_kernels) NOC("a generated kernel: the plugin was built without its CUDA kernels");
+		const sk_attr *od = attr(s, "out_dtypes");
+		if (!od || od->kind != SK_ATTR_INTS) NOC("a generated kernel without its results' dtypes");
+		std::vector<int32_t> hv;
+		for (uint32_t j = 0; j < s.noperands; j++) hv.push_back(held_of_step(p->steps[s.operands[j]]));
+		for (size_t k = 0; k < od->u.ints.count; k++) hv.push_back(od->u.ints.data[k] == SK_BOOL ? SK_FLOAT32 : held((int)od->u.ints.data[k]));
+		std::string w;
+		if (!gen_kernel_get(s, d, hv, w)) NOC("a generated kernel: %s", w.c_str());
+		return true;
+	}
 	auto dim = [&](int32_t slot, int a) { const sk_step &x = p->steps[slot]; return a < x.ndim ? x.dims[a] : -1; };
 	if ((s.op == SKOP_ATTENTION || s.op == SKOP_ATTENTION_KV || s.op == SKOP_ATTENTION_GRAD) && !p->fused_kernels)
 		NOC("%s: fused kernels off (prefer 'accuracy'): ggml's flash attention is not used", s.op_name);
@@ -4663,6 +4711,111 @@ std::shared_ptr<std::vector<uint8_t>> param_host_keep(const sk_program *p, int32
 {
 	GT *g = param_gt(p, slot);
 	return g ? g->host : nullptr;
+}
+
+/* (compiler round 1) a generated kernel of step s on device d (its operands and results held in these dtypes): compiled by libskein (Slang, its
+ * cache on disk), loaded on the device, kept for the process. Null: why (a failure is kept too: asked again, the same answer) */
+GenKernel *gen_kernel_get(const sk_step &s, int d, const std::vector<int32_t> &held, std::string &why)
+{
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	const sk_attr *src = attr(s, "source"), *entry = attr(s, "entry"), *oe = attr(s, "out_elems");
+	if (!src || src->kind != SK_ATTR_STRING || !entry || entry->kind != SK_ATTR_STRING || !oe || oe->kind != SK_ATTR_INTS) { why = "a generated kernel without its source"; return nullptr; }
+	const std::string &nm = devs[d].name;
+	int cdev = nm.rfind("ggml-cuda:", 0) == 0 ? atoi(nm.c_str() + 10) : -1, shmax = 0;
+	char arch[16] = "";
+	if (cdev < 0 || skein_gen_device(cdev, &shmax, arch, sizeof arch)) { why = "the CUDA device of " + nm + " is not found"; return nullptr; }
+	std::string key = std::to_string(cdev) + "|" + arch + "|";
+	for (int32_t h : held) key += std::to_string(h) + ",";
+	key += "|";
+	key += src->u.s;
+	static std::map<std::string, std::string> failed;
+	std::lock_guard<std::mutex> lk(g_gen_mu);
+	auto it = g_gen.find(key);
+	if (it != g_gen.end()) return it->second.get();
+	auto ft = failed.find(key);
+	if (ft != failed.end()) { why = ft->second; return nullptr; }
+	if (attr_i(s, "shared", 0) > shmax) { why = "it needs " + std::to_string(attr_i(s, "shared", 0)) + " bytes of shared memory a group, " + nm + " has " + std::to_string(shmax); failed[key] = why; return nullptr; }
+	std::string dkey = nm + "|" + devs[d].phys;
+	sk_kernel_target t;
+	memset(&t, 0, sizeof t);
+	t.struct_size = sizeof t; t.target = "cuda"; t.arch = arch; t.device_key = dkey.c_str(); t.held = held.data(); t.nheld = held.size();
+	sk_kernel_code c;
+	if (sk_kernel_compile(src->u.s, entry->u.s, &t, &c) != SK_OK) { why = sk_last_error()->message ? sk_last_error()->message : "it does not compile"; failed[key] = why; return nullptr; }
+	std::unique_ptr<GenKernel> k(new GenKernel());
+	k->ptx.assign((const char *)c.code, c.size);
+	k->compile_ms = c.compile_ms; k->cached = c.cached;
+	sk_kernel_code_free(&c);
+	k->entry = entry->u.s;
+	k->threads = (int)attr_i(s, "threads", 0);
+	k->rows = attr_i(s, "rows", 0);
+	k->shared = attr_i(s, "shared", 0);
+	k->out_elems.assign(oe->u.ints.data, oe->u.ints.data + oe->u.ints.count);
+	k->cuda_dev = cdev;
+	char err[600] = "";
+	if (k->threads <= 0 || k->rows <= 0 || k->rows > INT32_MAX) { why = "a generated kernel's launch shape is out of range"; failed[key] = why; return nullptr; }
+	if (skein_gen_load(cdev, k->ptx.c_str(), k->entry.c_str(), &k->fn, err, sizeof err)) { why = err; failed[key] = why; return nullptr; }
+	GenKernel *r = k.get();
+	g_gen_set.insert(r);
+	g_gen[key] = std::move(k);
+	return r;
+#else
+	(void)s; (void)d; (void)held;
+	why = "the plugin was built without its CUDA kernels";
+	return nullptr;
+#endif
+}
+
+/* (compiler round 1) a generated kernel as an own node (compute_own_ops launches it); its results views of the node's value */
+bool Tr::gen_kernel(uint32_t i, const sk_step &s)
+{
+	if (!cuda || !own_kernels) return no("a generated kernel off ggml-cuda");
+	if (s.noperands > GGML_MAX_SRC) return no("a generated kernel of %u operands (an own node takes %d)", s.noperands, GGML_MAX_SRC);
+	const sk_attr *od = attr(s, "out_dtypes");
+	if (!od || od->kind != SK_ATTR_INTS) return no("a generated kernel without its results' dtypes");
+	std::vector<ggml_tensor *> args;
+	std::vector<int32_t> hv;
+	for (uint32_t j = 0; j < s.noperands; j++) {
+		ggml_tensor *t = v[s.operands[j]].t;
+		if (!t) return no("a generated kernel's operand %u is not a value here", j);
+		if (!ggml_is_contiguous(t)) t = ggml_cont(g, t);
+		int h = t->type == GGML_TYPE_F32 ? SK_FLOAT32 : t->type == GGML_TYPE_F16 ? SK_FLOAT16 : t->type == GGML_TYPE_BF16 ? SK_BFLOAT16 : t->type == GGML_TYPE_I32 ? SK_INT32 : -1;
+		if (h < 0) return no("a generated kernel's operand of ggml type %s", ggml_type_name(t->type));
+		args.push_back(t);
+		hv.push_back(h);
+	}
+	ggml_type ot = GGML_TYPE_COUNT;
+	std::vector<int> odt;
+	for (size_t k = 0; k < od->u.ints.count; k++) {
+		int dt = (int)od->u.ints.data[k], h = dt == SK_BOOL ? SK_FLOAT32 : held(dt);
+		ggml_type gt = gtype(h);
+		if (ot != GGML_TYPE_COUNT && gt != ot) return no("a generated kernel whose results are held in two ggml types");
+		ot = gt;
+		odt.push_back(dt == SK_BOOL ? SK_BOOL : h);
+		hv.push_back(h);
+	}
+	if (ot == GGML_TYPE_COUNT) return no("a generated kernel without results");
+	std::string w;
+	GenKernel *k = gen_kernel_get(s, pl->dev, hv, w);
+	if (!k) return no("a generated kernel: %s", w.c_str());
+	int64_t total = 0;
+	for (int64_t e : k->out_elems) total += e;
+	ggml_tensor *node = ggml_custom_4d(g, ot, total, 1, 1, 1, args.data(), (int)args.size(), own_op_cpu, 1, k);
+	pl->own_ops = true;
+	pl->gen_kernels++;
+	std::vector<Val> r;
+	int64_t off = 0;
+	for (size_t q = 0; q < k->out_elems.size(); q++) {
+		ggml_tensor *vw = ggml_view_1d(g, node, k->out_elems[q], (size_t)off * ggml_type_size(ot));
+		for (uint32_t j = i + 1; j < p->nsteps; j++) {
+			const sk_step &rs = p->steps[j];
+			int64_t ne[4];
+			if (rs.kind == SK_STEP_OP && rs.op == SKOP_RESULT && rs.operands[0] == (int32_t)i && rs.iv[0] == (int64_t)q && ne_of(rs, ne)) { vw = ggml_reshape_4d(g, vw, ne[0], ne[1], ne[2], ne[3]); break; }
+		}
+		r.push_back({ vw, odt[q] });
+		off += k->out_elems[q];
+	}
+	res[i] = r;
+	return true;
 }
 
 bool Tr::named(uint32_t i, const sk_step &s)
@@ -6419,6 +6572,20 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 		i0 = k + 1;
 		if (k == n) break;
 		ggml_tensor *t = ggml_graph_node(gf, k), *x = t->src[0], *w = t->src[1];
+		if (gen_kernel_op(custom_params(t).userdata)) {   /* (compiler round 1) a generated kernel */
+#ifdef SKEIN_GGML_CUDA_KERNELS
+			const GenKernel *gk = (const GenKernel *)custom_params(t).userdata;
+			void *ptrs[GGML_MAX_SRC + 32];
+			int np = 0;
+			for (int j = 0; j < GGML_MAX_SRC && t->src[j]; j++) ptrs[np++] = t->src[j]->data;
+			int64_t off = 0;
+			for (int64_t e : gk->out_elems) { ptrs[np++] = (char *)t->data + (size_t)off * ggml_type_size(t->type); off += e; }
+			if (skein_gen_launch(pl->be, gk->fn, (unsigned)gk->rows, (unsigned)gk->threads, ptrs, np) != 0) return GGML_STATUS_FAILED;
+			continue;
+#else
+			return GGML_STATUS_FAILED;
+#endif
+		}
 		if (custom_params(t).userdata == &scatter_rows_own) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			if (skein_scatter_add_rows(pl->be, (const float *)x->data, (const float *)t->src[1]->data, (const int32_t *)t->src[2]->data, (float *)t->data, x->ne[0], x->ne[1], t->src[2]->ne[0]) != 0) return GGML_STATUS_FAILED;
@@ -8164,8 +8331,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 		if (!o && !no_op(t) && !in) parts++;
 		if (o) in = false; else if (!no_op(t)) in = true;
 	}
-	snprintf(buf, n, "{\"nodes\":%d,\"concat_nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 "}", nodes, concats, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, pl->indexed, pl->prefetch == 1 ? "read ahead" : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->prefetch_ms, pl->quant_heads, (long long)pl->pass_rows,
-		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared);
+	snprintf(buf, n, "{\"nodes\":%d,\"concat_nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"gen_kernels\":%d}", nodes, concats, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, pl->indexed, pl->prefetch == 1 ? "read ahead" : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->prefetch_ms, pl->quant_heads, (long long)pl->pass_rows,
+		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->gen_kernels);
 	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
 	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */
 	std::string k = "\"kernels\":{\"mmq_from\":{";

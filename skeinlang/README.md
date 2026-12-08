@@ -195,6 +195,38 @@ How the 163 cases ran differs by target:
   name, the position input the number of tokens before the run's; the loop stays in the host) and `test [--lower <target>]`.
 - There is no PHP API yet.
 
+## Generated kernels (`core/src/kernel.cpp`, `kernels=true`; compiler track, round 1)
+
+The kernel level of LANGUAGE.md ("How it compiles", "Loops compiled to kernels") compiled to code: graph → fusion groups → kernel-level
+SkeinLang → Slang → CUDA (PTX) now; Vulkan (SPIR-V), Metal and the CPU through the same generator later. One generator for a kernel the
+compiler forms and one written by hand in SkeinLang.
+
+- **What becomes a kernel** (round 1): with `kernels=true` (`skl run --kernels`, `sk_lang_run`/`sk_lang_build` option), each parallel
+  `foreach` that is not inside another loop, whose value is its yields (no state, no `&`, no run checks), over a tensor of known sizes:
+  the part of the graph its lowering made is one kernel. Inside it: element-wise operations and casts (Float32, Float16, BFloat16, Int32,
+  Int64, Bool), broadcasts, reshapes, permutations, static slices, flips, pads, concatenations, gathers, reductions (`sum`, `max`, `prod`
+  over any axes of the row: a whole row or tile, or per tile row), the standard library's named operations (decomposed into the kernel),
+  and an inner `foreach sequential` whose state is one number per row. Not (the loop keeps its graph, `explain` says why): products
+  (they keep their kernels), Float64, sizes known only when running, positions from the data (their run checks read the loop's values),
+  a reduction or scan inside a scan, a scan whose state per row is more than a number.
+- **The node.** An external node `skein.kernel` (core/include/skein_plugin.h, "generated kernels"): its attributes are the kernel's Slang
+  source and launch shape, its decomposition the loop as lowered. A backend that claims it runs the kernel; every other backend (the
+  reference backend, ggml-cpu, ggml-vulkan and ggml-metal in round 1, a device where it does not compile) runs the decomposition: the
+  program is today's.
+- **The code.** One group of threads per row (a power of two from 32 to 256, about four elements of the widest loop each; autotune is
+  round 5). Every value is computed element by element from the elements of its operands it needs (index arithmetic), where it is
+  read; a reduction is computed once per row into shared memory (a tree over the group, or a thread per result element), a scan by one
+  thread per row (its carries in registers, its stacked values in shared memory). No contraction into fused multiply-adds (NVRTC's
+  `--fmad=false`): expressions are evaluated as written; sums regroup (as any backend's), within the operations' contracts.
+- **Slang** is optional: CMake's `SKEIN_SLANG_DIR` (a release: `include/slang.h`, `lib/libslang-compiler.so`); the library is opened when
+  first needed (`SKEIN_SLANG_LIB`, else `SKEIN_SLANG_DIR/lib`). Without it the nodes are formed and every backend runs their
+  decomposition (`explain` says why). Compiled kernels are kept in `SKEIN_CACHE_DIR/kernels`, keyed by the source, the dtypes the backend
+  holds the values in, the device, its architecture and Slang's version.
+- **On ggml-cuda** the plugin claims the node, compiles it (`sk_kernel_compile`), loads the PTX with the driver API and launches it on
+  ggml-cuda's stream as one of its own nodes, between ggml's parts (and inside a run's CUDA graph when the run is captured).
+- **Tests**: the conformance cases `gk01` .. `gk12` (`//! kernels <n>`: the kernels the lowering forms); `skl test --lower <target>
+  --kernels` lowers with kernels, `--generated` also requires every kernel formed to run as generated code on the target.
+
 ## The standard library (`std.skein`)
 
 `skeinlang/std.skein` is part of every program, compiled into libskein. Its functions are written in SkeinLang, and that definition is

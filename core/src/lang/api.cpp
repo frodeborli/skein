@@ -99,13 +99,15 @@ bool options_of(const char *const *options, size_t noptions, RunOptions &opt, co
 		else if (o == "explain=true" || o == "explain=1") opt.explain = true;
 		else if (o == "pushdown=false" || o == "pushdown=0") opt.pushdown = false;
 		else if (o == "prune=false" || o == "prune=0") opt.prune = false;
+		else if (o == "kernels=true" || o == "kernels=1") opt.kernels = true;
+		else if (o == "kernels=false" || o == "kernels=0") opt.kernels = false;
 		else if ((o == "checks=false" || o == "checks=0") && !strcmp(fn, "sk_lang_build")) opt.checks = false;
 		else if ((o == "checks=true" || o == "checks=1") && !strcmp(fn, "sk_lang_build")) opt.checks = true;
 		else if ((o == "numerics=exact" || o == "numerics=llama.cpp" || o == "numerics=auto" || o == "numerics=mixed") && !strcmp(fn, "sk_lang_build")) opt.numerics = o.substr(9);
 		else if (o.compare(0, 7, "policy.") == 0 && o.find('=') != std::string::npos) opt.policy.push_back(o.substr(7));
 		else if (o.compare(0, 5, "bind.") == 0 && o.find('=') != std::string::npos) opt.binds.push_back({ o.substr(5, o.find('=') - 5), o.substr(o.find('=') + 1) });
 		else if (o.compare(0, 6, "state=") == 0 && o.size() > 6 && !strcmp(fn, "sk_lang_compile")) opt.states.push_back(o.substr(6));
-		else { fail(SK_E_INVALID_ARGUMENT, "%s(): unknown option '%s' (merge_check=true|false, lower=<target>, explain=true, pushdown=false, prune=false, policy.<key>=<value>, bind.<input>=<path>%s)", fn, o.c_str(), !strcmp(fn, "sk_lang_compile") ? ", state=<name>" : !strcmp(fn, "sk_lang_build") ? ", checks=false, numerics=exact|llama.cpp|auto|mixed" : ""); return false; }
+		else { fail(SK_E_INVALID_ARGUMENT, "%s(): unknown option '%s' (merge_check=true|false, lower=<target>, explain=true, pushdown=false, prune=false, kernels=true, policy.<key>=<value>, bind.<input>=<path>%s)", fn, o.c_str(), !strcmp(fn, "sk_lang_compile") ? ", state=<name>" : !strcmp(fn, "sk_lang_build") ? ", checks=false, numerics=exact|llama.cpp|auto|mixed" : ""); return false; }
 	}
 	return true;
 }

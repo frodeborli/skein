@@ -2,6 +2,7 @@
 /* Errors, attribute lists, versions. */
 #include "core.h"
 #include <cstdio>
+#include <set>
 
 namespace sk {
 
@@ -36,6 +37,14 @@ sk_status fail_detail(sk_status st, const char *message, const char *detail)
 }
 
 sk_status fail_err(const Err &e) { return fail(e.st, "%s", e.msg); }
+
+const char *interned(const std::string &s)
+{
+	static std::mutex mu;
+	static std::set<std::string> *all = new std::set<std::string>();   /* (never freed: programs keep pointers into it until the process ends) */
+	std::lock_guard<std::mutex> lk(mu);
+	return all->insert(s).first->c_str();
+}
 
 void clear_error()
 {

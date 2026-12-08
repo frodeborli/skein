@@ -12,7 +12,10 @@
  *                                                           greedy decoding: the script's value is a function of `tokens` (Int64 [t]) giving the
  *                                                           next token's id (the argmax of the last token's logits); each step runs it on the
  *                                                           sequence so far; prints the ids and the time per step
- *   skl test [--lower <target>] <dir> [name ...]            the conformance suite (skeinlang/conformance): every case, the merge check on
+ *   skl test [--lower <target> [--kernels | --generated]] <dir> [name ...]
+ *                                                           the conformance suite (skeinlang/conformance): every case, the merge check on;
+ *                                                           --kernels: lowered with generated kernels (kernels=true), --generated: and each kernel
+ *                                                           formed must run as generated code on the target (not its decomposition)
  *
  * A target is "reference", "pjrt" or a ggml device ("ggml-cpu:0", "ggml-cuda:0", "ggml-vulkan:0", "ggml-metal:0"). With --lower, each case
  * also runs lowered onto libskein's graphs on that target and is compared with the interpreter (the oracle): the same outputs (floats
@@ -29,6 +32,7 @@
  *   //! warning <phase> <line>:<column> <text> a warning the run must give (one directive each; any other warning fails the case)
  *   //! bind <input>=<file>                   the input bound to a checkpoint or tensor file, relative to the case (round 80)
  *   //! tol <rtol> [<atol>]                   the tolerance for floats (default: relative 1e-12 Float64, 1e-6 Float32, 1e-3 16-bit)
+ *   //! kernels <n>                           (compiler round 1) test --kernels: the lowering forms n generated kernels
  * <case>.expect (written by make.py, never by hand) holds the inputs and expected outputs as numbers. */
 #include "skein.h"
 #include <cmath>
@@ -191,17 +195,33 @@ std::vector<std::string> warnings_of(const char *json)
 	return w;
 }
 
-struct Run { sk_status st = SK_OK; std::string msg; sk_lang_tensor *out = nullptr; size_t nout = 0; bool split = false; std::vector<std::string> warnings; };
+bool g_kernels = false, g_generated = false;   /* (compiler round 1) test --kernels: lowered with generated kernels; --generated: each one must run as one */
+int g_formed = 0, g_ran = 0, g_on_host = 0, g_kernel_cases = 0;
+struct Run { sk_status st = SK_OK; std::string msg; sk_lang_tensor *out = nullptr; size_t nout = 0; bool split = false; std::vector<std::string> warnings; int formed = 0, ran = 0, on_host = 0; };
+/* the explain diagnostic's counts: kernels formed by the lowering ("...: kernel <id>: ...") and run as generated code (the plans' gen_kernels) */
+void kernel_counts(const char *json, int &formed, int &ran, int &on_host)
+{
+	formed = ran = on_host = 0;
+	for (const char *p = json; p && (p = strstr(p, "; on reference:cpu: generated kernel")); p++) on_host++;   /* (the placement put their stage on the host's reference backend) */
+	for (const char *p = json; p && (p = strstr(p, ": kernel ")); p++) formed++;
+	int code = 0;   /* (a placed graph: its stages' generated kernels that ran as code, "...): generated code"; one plan: its gen_kernels) */
+	for (const char *p = json; p && (p = strstr(p, "gen_kernels")); p++) { const char *c = strchr(p, ':'); if (c) ran += atoi(c + 1); }
+	for (const char *p = json; p && (p = strstr(p, "): generated code")); p++) code++;
+	ran = std::max(ran, code);
+}
 Run run_script(const std::string &path, const std::string &src, std::vector<sk_lang_tensor> &in, const std::string &lower, const std::vector<std::string> &binds = {})
 {
 	Run r;
 	std::string lo = "lower=" + lower;
 	std::vector<const char *> opts = { "merge_check=true" };
 	if (!lower.empty()) opts.push_back(lo.c_str());
+	if (!lower.empty() && g_kernels) { opts.push_back("kernels=true"); opts.push_back("explain=true"); }
 	for (const std::string &b : binds) opts.push_back(b.c_str());
 	char *json = nullptr;
 	r.st = sk_lang_run(path.c_str(), src.data(), src.size(), in.data(), in.size(), opts.data(), opts.size(), &r.out, &r.nout, &json);
 	if (json && strstr(json, "ran partly on reference:cpu")) r.split = true;
+	if (!lower.empty() && g_kernels) kernel_counts(json, r.formed, r.ran, r.on_host);
+	if (!lower.empty() && g_kernels && r.ran + r.on_host != r.formed && json && getenv("SKL_KERNELS_DEBUG")) fprintf(stderr, "%s: %s\n", path.c_str(), json);
 	r.warnings = warnings_of(json);
 	sk_free_string(json);
 	if (r.st != SK_OK) r.msg = sk_last_error()->message ? sk_last_error()->message : "";
@@ -260,6 +280,7 @@ std::string run_case(const std::string &path)
 	bool has_expect = false;
 	std::vector<std::string> binds;
 	std::vector<std::string> warns;   /* expected warnings: "<phase> warning: \x01:<line>:<col>: \x02<text>" */
+	int want_kernels = -1;            /* //! kernels <n>: lowered with --kernels, the generated kernels formed */
 	while (std::getline(lines, line)) {
 		if (line.compare(0, 4, "//! ") != 0) continue;
 		std::istringstream d(line.substr(4));
@@ -287,6 +308,8 @@ std::string run_case(const std::string &path)
 			binds.push_back("bind." + b.substr(0, eq + 1) + dir_of(path) + "/" + b.substr(eq + 1));
 		} else if (kw == "tol") {
 			d >> rtol; if (!(d >> atol)) atol = 0;
+		} else if (kw == "kernels") {
+			d >> want_kernels;
 		} else if (kw == "expect" || kw == "input") has_expect = true;
 		else return "unknown directive: " + line;
 	}
@@ -324,6 +347,12 @@ std::string run_case(const std::string &path)
 			g_not_lowered[what]++; g_not_lowered_cases++;
 			why = "~" + lr.msg.substr(nl);
 		} else why = compare(ir, lr);
+		if (g_kernels) {
+			g_formed += lr.formed; g_ran += lr.ran; g_on_host += lr.on_host; g_kernel_cases += lr.formed > 0;
+			if (why.empty() && want_kernels >= 0 && lr.formed != want_kernels) why = "formed " + std::to_string(lr.formed) + " generated kernels, the case expects " + std::to_string(want_kernels);
+			if (why.empty() && g_generated && lr.ran + lr.on_host != lr.formed)   /* (a kernel whose stage the placement put on reference:cpu runs as its decomposition there) */
+				why = "formed " + std::to_string(lr.formed) + " generated kernels, " + std::to_string(lr.ran) + " ran as generated code, " + std::to_string(lr.on_host) + " in stages placed on reference:cpu";
+		}
 		if (why.empty() && lr.split) { g_split++; why = "~ok, placed partly on reference:cpu (the target can't run every step)"; }
 		sk_lang_free_outputs(ir.out, ir.nout);
 		sk_lang_free_outputs(lr.out, lr.nout);
@@ -538,6 +567,7 @@ int skl_main(int argc, char **argv)
 			else if (f == "--explain") o.push_back("explain=true");
 			else if (f == "--no-pushdown") o.push_back("pushdown=false");
 			else if (f == "--no-prune") o.push_back("prune=false");
+			else if (f == "--kernels") o.push_back("kernels=true");
 			else if (cmd == "generate" && f == "--tokens" && a + 1 < argc) { std::stringstream ss(argv[++a]); std::string w; while (std::getline(ss, w, ',')) tokens.push_back(strtoll(w.c_str(), nullptr, 10)); }
 			else if (cmd == "generate" && f == "--steps" && a + 1 < argc) steps = strtol(argv[++a], nullptr, 10);
 			else if (cmd == "generate" && f == "--state" && a + 1 < argc) states.push_back(argv[++a]);
@@ -607,6 +637,11 @@ int skl_main(int argc, char **argv)
 	if (cmd == "test") {
 		int a = 2;
 		if (std::string(argv[a]) == "--lower" && a + 2 < argc) { g_lower = argv[a + 1]; a += 2; }
+		for (;; a++) {
+			if (a + 1 < argc && std::string(argv[a]) == "--kernels") g_kernels = true;
+			else if (a + 1 < argc && std::string(argv[a]) == "--generated") g_kernels = g_generated = true;
+			else break;
+		}
 		std::string dir = argv[a];
 		std::vector<std::string> cases;
 		if (argc > a + 1) for (int i = a + 1; i < argc; i++) cases.push_back(argv[i]);
@@ -631,6 +666,7 @@ int skl_main(int argc, char **argv)
 			printf("lowered on %s: %zu cases, %zu lowered and agreeing with the interpreter (%d of them placed partly on reference:cpu), %d not lowered yet, %d interpreter only (the merge check), %d failed\n",
 			       g_lower.c_str(), cases.size(), cases.size() - (size_t)bad - (size_t)g_not_lowered_cases - (size_t)g_interp_only, g_split, g_not_lowered_cases, g_interp_only, bad);
 			for (auto &kv : g_not_lowered) printf("  not lowered yet (%d): %s\n", kv.second, kv.first.c_str());
+			if (g_kernels) printf("generated kernels: %d formed in %d cases, %d ran as generated code, %d in stages placed on reference:cpu\n", g_formed, g_kernel_cases, g_ran, g_on_host);
 		} else printf("%zu cases, %d failed\n", cases.size(), bad);
 		return bad ? 1 : 0;
 	}

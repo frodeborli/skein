@@ -8,7 +8,7 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 dst=${1:-${BUILD:-/tmp/skein-build}}
 bin=${PHP_BIN:-$(dirname "$(command -v phpize || echo /usr/bin/phpize)")}   # (the phpize first on PATH: Homebrew's on macOS once its bin is first)
 bsrc=${BUFFERS_SRC:-$here/../ext-buffers}
-jobs=$(nproc 2>/dev/null || echo 4)
+jobs=${JOBS:-$(nproc 2>/dev/null || echo 4)}
 cflags="-O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers ${EXTRA_CFLAGS:-}"
 mkdir -p "$dst"
 log=$dst/build.log

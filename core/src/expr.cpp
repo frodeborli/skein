@@ -13,9 +13,11 @@ static char *dupstr(const char *s) { size_t n = strlen(s) + 1; char *r = (char *
 
 static std::mutex &results_mu() { static std::mutex m; return m; }
 
+static std::atomic<uint64_t> made{0};
+uint64_t expr_serial_now() { return made.load(); }
+
 sk_expr *expr_new(sk_context *ctx, int op, const Type &t, sk_expr **operands, uint32_t n, const int64_t *iv, uint32_t niv, double fv)
 {
-	static std::atomic<uint64_t> made{0};
 	sk_expr *x = new sk_expr;
 
 	x->serial = ++made;

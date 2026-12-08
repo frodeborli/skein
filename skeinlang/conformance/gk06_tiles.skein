@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// generated kernels: a foreach over tiles (4 rows of 8 each): each tile less its mean, scaled by its largest value per tile row (a reduction of
+// the whole tile and one per tile row)
+//! input x = rng.standard_normal((16, 8)).astype(np.float32)
+//! expect = (lambda t: (t - t.mean(axis=(1, 2), keepdims=True)) * t.max(axis=2, keepdims=True))(x.astype(np.float64).reshape(4, 4, 8)).astype(np.float32)
+//! tol 1e-5
+//! kernels 1
+skein 1;
+(x: f32[n, d]) => foreach (x.tiles(4) as t) => (t - mean(t)) * max(t, axis: 1, keepdims: true)

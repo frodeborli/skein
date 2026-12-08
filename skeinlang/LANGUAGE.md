@@ -562,8 +562,16 @@ These rules come from Markini (`~/dev/markini/docs/SEMANTICS.md`), adapted to a 
 - `&` and reassignment reuse memory in place whenever the old value is dead.
 - State is rewritten into loop-carried versions (SSA); reductions become tree reductions; `merge` allows split-and-merge of sequential
   loops.
-- Code generation for the kernel level: Slang first (CUDA, Vulkan/SPIR-V, Metal, D3D, CPU), matrix units where present (tensor cores,
-  cooperative matrices, simdgroup matrices), plain arithmetic elsewhere; tile sizes measured per device, never hard-coded.
+- Code generation for the kernel level: **one generator, Slang, for every backend** (Frode, 2026-12-08): graph → fusion groups →
+  kernel-level SkeinLang (loops over rows and tiles) → Slang → CUDA (PTX), Vulkan (SPIR-V), Metal, CPU. A kernel the compiler forms
+  from a fusion group and a kernel written by hand in SkeinLang take the same path. Matrix units where present (tensor cores,
+  cooperative matrices, simdgroup matrices), plain arithmetic elsewhere; tile sizes and launch shapes measured per device (autotune) and
+  kept on disk with the compiled kernels, never hard-coded. Slang is an optional dependency: without it the lowering is today's graph.
+  Generated kernels are launched by the backend that owns the device (on ggml-cuda as a part of a split ggml graph), and each is checked
+  against the graph it replaces on the reference backend (the decomposition: the backends that do not run it run that). Products keep
+  their existing kernels (cuBLAS, ggml's quantised products, the plugin's) until a generated one measures faster. Round 1 (compiler
+  track): a parallel `foreach` over rows or tiles, its reductions and an inner `foreach sequential` whose state is a number per row, on
+  CUDA (README.md, "Generated kernels").
 - Gradients: derived from definitions; gather and scatter are each other's transposes.
   - A sequential loop's backward pass needs the state entering each step (for a layer stack: the `h` entering each layer). By default it
     keeps those (one state per step: what ordinary training keeps per layer) and recomputes what happens inside a step. With activation
@@ -792,11 +800,12 @@ What a domain needs is a library module built from general features. Ideas kept 
     cycle of that graph can form cycles at run time; reference counting frees everything else exactly, and the compiler knows which
     fields close each loop. (Bacon and Rajan's cycle collector, 2001, skipped classes proven acyclic; here the whole structure is known.)
   - The sum of the pools is the program's maximum memory, known before it runs, which fits the Project's budgets.
-- **Loops compiled to kernels** (Frode, 2026-11-20: the direction, not current work). A tiled `foreach` whose sizes are known when
-  building compiles to one GPU kernel: the outer parallel `foreach` becomes the thread blocks; the inner `merge` or sequential loop a
-  loop inside the kernel, its state in registers or shared memory; products of tiles (`qt @ kt.transpose()`) use the tensor cores. The
-  first form is CUDA C compiled with NVRTC, launched through pjrt's custom call and as a part of a split ggml-cuda graph; MLIR comes
-  later. Until then `flash.skein` (fl01) is correct but not FlashAttention-fast: it is lowered onto libskein's graph operations (on
+- **Loops compiled to kernels** (Frode, 2026-11-20; started 2026-12-08, the compiler track). A tiled `foreach` whose sizes are known
+  when building compiles to one GPU kernel: the outer parallel `foreach` becomes the thread blocks; the inner `merge` or sequential loop
+  a loop inside the kernel, its state in registers or shared memory; products of tiles (`qt @ kt.transpose()`) use the tensor cores. The
+  code is generated in Slang (above, "How it compiles": one generator for every backend, Slang decided over CUDA C through NVRTC),
+  launched as a part of a split ggml-cuda graph (later through pjrt's custom call too). Until it covers tiles with products and `merge`
+  state, `flash.skein` (fl01) is correct but not FlashAttention-fast: it is lowered onto libskein's graph operations (on
   pjrt one scan over the key tiles, the skipped ones selected away; on ggml and reference the key loop unrolled with the skipped tiles
   not computed), and models use libskein's named `attention` operation, which backends run as their own fused kernels.
 - Graphics shaders: see "Room for graphics".

@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// generated kernels: a scan per row, then a reduction of what it yields and of the row: the running sums of each row divided by the row's
+// largest magnitude (the scan's results read by a reduction and by the outputs)
+//! input x = rng.standard_normal((5, 64)).astype(np.float32)
+//! expect = (np.cumsum(x.astype(np.float64), axis=1) / np.abs(np.cumsum(x.astype(np.float64), axis=1)).max(axis=1, keepdims=True) + x.max(axis=1, keepdims=True)).astype(np.float32)
+//! tol 1e-5
+//! kernels 1
+skein 1;
+(x: f32[n, d]) => foreach (x as r) {
+    let s = 0.0;
+    let c = foreach sequential (r as v) { s += v; yield s; };
+    yield c / max(abs(c)) + max(r);
+}

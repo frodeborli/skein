@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// generated kernels: positions from the data in the row's loop (a gather of each row by its own indices). Not a kernel in round 1: the lowering
+// checks such positions when the program runs, and the check reads the loop's values (the kernel would have to give the check's values too)
+//! input x = rng.standard_normal((4, 10)).astype(np.float32)
+//! input i = rng.integers(0, 10, (4, 6)).astype(np.int64)
+//! expect = np.take_along_axis(x, i, axis=1) * 3
+//! tol 1e-6
+//! kernels 0
+skein 1;
+(x: f32[n, d], i: i64[n, m]) => foreach (zip(x, i) as [r, p]) => r[p] * 3

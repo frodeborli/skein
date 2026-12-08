@@ -141,6 +141,9 @@ struct RunOptions {
 	bool prune = true;              /* an if on a loop's position builds only its rows; a loop with state and such an if runs element by element (round 78; false: as before, to compare) */
 	bool pushdown = true;           /* reading part of a foreach's result computes only that part (false: everything, to compare) */
 	bool explain = false;           /* a diagnostic (severity "info") of the named operations used and the placement's operations per stage */
+	/* (compiler round 1) lowered: each parallel foreach over rows (not inside another loop) whose value is its yields becomes one generated kernel
+	 * (kernel.cpp: an external node "skein.kernel" whose decomposition is the loop as lowered); a backend that claims it runs the kernel */
+	bool kernels = false;
 	/* (round 94, sk_lang_build only) false: positions read from data are not checked (no run checks, no clamped copy of the index): the host
 	 * vouches for them (a Generator's slots and token ids); an out-of-bounds position is then undefined */
 	bool checks = true;

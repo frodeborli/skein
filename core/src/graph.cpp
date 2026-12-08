@@ -657,7 +657,7 @@ struct Policy {
 	bool replan = false;                            /* (round 99) replan: a recorded plan that cannot be replayed exactly (a device missing, another build of Skein or
 	                                                 * a plugin) or a device failing at run time is a warning and a new plan, not an error. Not part of the plans' key */
 	std::string key() const { return std::string(1, (char)('0' + prio)) + (char)('0' + prec) + (char)('0' + det) + (char)('0' + fused) + (char)('0' + num); }
-	void apply(sk_program &p) const { p.prefer = prio; p.matmul_precision = prec; p.deterministic = det; p.fused_kernels = fused; p.numerics = num; }
+	void apply(sk_program &p) const { p.prefer = prio; p.matmul_precision = prec; p.deterministic = det; p.fused_kernels = fused; p.numerics = num; p.device = device.empty() ? nullptr : interned(device); }
 	std::string json() const
 	{
 		return std::string("{\"prefer\":\"") + sk_prefer_name((sk_prefer)prio) + "\",\"matmul_precision\":\"" + sk_precision_name((sk_precision)prec)
@@ -1633,7 +1633,7 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 	bool strip = b->has_q8_1 && !keeps_q8_1(pol.num, pol.prio, be, pol.device);
 	Policy rp = pol;
 	if (rp.num == SK_NUMERICS_AUTO) rp.num = strip ? SK_NUMERICS_EXACT : SK_NUMERICS_MIXED;
-	std::string rkey = be->name + '\0' + rp.key() + (strip ? "x" : "") + (sc ? sc->sig : std::string());   /* (claims may depend on the policy: the precision of products, fused kernels; and with sc on the sizes) */
+	std::string rkey = be->name + '\0' + rp.key() + (strip ? "x" : "") + (sc ? sc->sig : std::string()) + '\0' + pol.device;   /* (and the device: compiler round 1) */   /* (claims may depend on the policy: the precision of products, fused kernels; and with sc on the sizes) */
 	auto it = b->resolved.find(rkey);
 	if (it != b->resolved.end()) { rp.apply(it->second->prog->p); return it->second; }
 	Bound *cur = b;
@@ -1677,6 +1677,7 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 			}
 			nodes.insert(cur->prog->step_expr[i]);
 			if (SKOP_IS_NAMED(s.op)) why_all.push_back(std::string(s.op_name) + " on " + be->name + ": " + (why[0] ? why : "not claimed"));
+			else if (s.op == SKOP_EXTERNAL && s.name && !strcmp(s.name, "skein.kernel")) why_all.push_back(std::string("generated kernel (") + kernel_label(s) + ") on " + be->name + ": " + (why[0] ? why : "not claimed"));
 		}
 		if (nodes.empty()) break;
 		if (getenv("SKEIN_PLACE_DEBUG")) for (const std::string &w : why_all) fprintf(stderr, "decomposed (round %d, policy %s): %s\n", round, rp.key().c_str(), w.c_str());

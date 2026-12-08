@@ -950,7 +950,9 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 		BackendRec *had = nullptr;
 		for (size_t d = 0; d < nd; d++) {
 			BackendRec *be = (BackendRec *)ac.devs[d]->user;
-			const sk_program *ask = be && (be->b.flags & SK_BACKEND_STATIC_SHAPES) ? &sp : p;
+			sk_program askd = be && (be->b.flags & SK_BACKEND_STATIC_SHAPES) ? sp : *p;
+			askd.device = ac.devs[d]->device;   /* (compiler round 1: the device asked about: a generated kernel is claimed per device) */
+			const sk_program *ask = &askd;
 			if (be && conv_extra && strcmp(ac.devs[d]->backend, "reference") && !(conv_implicit && ac.devs[d]->kind == PL_CUDA) && backend_claims(be, ask, i, nullptr, 0))
 				peak[(size_t)i * nd + d] = conv_extra + (ac.devs[d]->emulated_f32 ? conv_emul : 0);
 			if (!be || backend_claims(be, ask, i, nullptr, 0)) continue;
@@ -1197,6 +1199,8 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 		if (!s.decomposable) continue;
 		bool ok = backend_claims(st->be, sp, i, why, sizeof why);
 		if (SKOP_IS_NAMED(s.op)) st->named.push_back(std::string(s.op_name) + (ok ? ": kernel" : std::string(": decomposed (") + why + ")"));
+		else if (s.op == SKOP_EXTERNAL && s.name && !strcmp(s.name, "skein.kernel"))   /* (compiler round 1) a generated kernel: run as one, or why not */
+			st->named.push_back(std::string("generated kernel (") + kernel_label(s) + (ok ? "): generated code" : std::string("): decomposed (") + why + ")"));
 		if (!ok) {
 			if (pl->require_kernels && SKOP_IS_NAMED(s.op)) return pfail(SK_E_VALUE, "require_kernels: %s in stage %u would be decomposed on %s: %s", s.op_name, si, st->t->name, why);
 			unclaimed.push_back(i);
@@ -1407,6 +1411,7 @@ sk_status build_stages(PPlan *pl)
 		for (uint32_t i = 0; i < p->nsteps; i++) if (pl->out.step_stage[i] == (int32_t)si && p->steps[i].op != SKOP_EXTERNAL && (last[i] > (int32_t)si || is_out[i])) outs.push_back((int32_t)i);
 		build_sub(p, set, outs, st->sub);
 		st->sub.p.matmul_precision = p->matmul_precision; st->sub.p.prefer = p->prefer; st->sub.p.deterministic = p->deterministic; st->sub.p.fused_kernels = p->fused_kernels;
+		st->sub.p.device = interned(st->t->device);   /* (compiler round 1: claims may depend on the device) */
 		for (int32_t ps_i : st->sub.param_src) {
 			st->sub.params.push_back(pl->params.empty() ? nullptr : pl->params[ps_i]);
 			st->sub.param_paths.push_back(pl->param_paths.empty() ? nullptr : pl->param_paths[ps_i]);
@@ -1433,6 +1438,7 @@ sk_status build_stages(PPlan *pl)
 		for (const std::string &o : opts) ov.push_back(o.c_str());
 		char why[300] = "";
 		st->sub.p.matmul_precision = p->matmul_precision; st->sub.p.prefer = p->prefer; st->sub.p.deterministic = p->deterministic; st->sub.p.fused_kernels = p->fused_kernels;   /* (the whole program's resolved policy) */
+		st->sub.p.device = interned(st->t->device);
 		st->sub.p.numerics = keeps_q8_1(p->numerics, p->prefer, st->be, st->t->device) ? (p->numerics == SK_NUMERICS_AUTO ? SK_NUMERICS_MIXED : p->numerics) : SK_NUMERICS_EXACT;
 		if (st->be->b.flags & SK_BACKEND_CONST_PARAMS) {   /* (before supports(): a captured tensor's values may decide, as when the placement asked) */
 			st->sub.p.params = st->sub.params.data();
@@ -2755,6 +2761,7 @@ LookupFront *lookup_front_make(BackendRec *be, const sk_program *p, const DLMana
 	SubProg &s = f->sub;
 	s.p.matmul_precision = p->matmul_precision; s.p.prefer = p->prefer; s.p.deterministic = p->deterministic; s.p.fused_kernels = p->fused_kernels; s.p.numerics = p->numerics;
 	s.p.scalar_values = p->scalar_values;
+	s.p.device = interned(d->name);
 	for (int32_t ps : s.param_src) {
 		s.params.push_back(params[ps]);
 		s.param_paths.push_back(p->param_paths ? p->param_paths[ps] : nullptr);

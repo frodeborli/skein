@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// generated kernels: slices and a concatenation in the row's loop (RoPE's rotate-half): index arithmetic in the kernel
+//! input x = rng.standard_normal((5, 16)).astype(np.float32)
+//! expect = np.concatenate([-x[:, 8:], x[:, :8]], axis=1) * 2 + x
+//! tol 1e-6
+//! kernels 1
+skein 1;
+(x: f32[n, d]) => foreach (x as r) => concat([-r.last(8), r.first(8)], axis: 0) * 2 + r

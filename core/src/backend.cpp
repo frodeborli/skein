@@ -53,16 +53,6 @@ void host_log(int level, const char *message)
 sk_status host_fail(sk_status st, const char *message) { return fail(st, "%s", message ? message : ""); }
 sk_status host_fail_detail(sk_status st, const char *message, const char *detail) { return fail_detail(st, message, detail); }
 
-const char *host_cache_dir()
-{
-	static std::string dir;
-	static std::once_flag once;
-	std::call_once(once, [] {
-		const char *e = getenv("SKEIN_CACHE_DIR"), *x = getenv("XDG_CACHE_HOME"), *h = getenv("HOME");
-		dir = e && *e ? e : x && *x ? std::string(x) + "/skein" : h ? std::string(h) + "/.cache/skein" : "/tmp/skein-cache";
-	});
-	return dir.c_str();
-}
 
 void load_plugin(const std::string &path)
 {
@@ -108,6 +98,17 @@ void load_path(const std::string &p)
 }
 
 } // namespace
+
+const char *host_cache_dir()
+{
+	static std::string dir;
+	static std::once_flag once;
+	std::call_once(once, [] {
+		const char *e = getenv("SKEIN_CACHE_DIR"), *x = getenv("XDG_CACHE_HOME"), *h = getenv("HOME");
+		dir = e && *e ? e : x && *x ? std::string(x) + "/skein" : h ? std::string(h) + "/.cache/skein" : "/tmp/skein-cache";
+	});
+	return dir.c_str();
+}
 
 thread_local sk_context *tl_hint_ctx = nullptr;
 void hint(int level, const char *message) { host_log(level, message); }

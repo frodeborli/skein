@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// generated kernels: Float16 and BFloat16 rows: read as they are held, computed in Float32 where the program casts, rounded to their dtype
+//! input x = rng.standard_normal((4, 96)).astype(np.float16)
+//! expect a = (x.astype(np.float32) * np.float32(3) - x.astype(np.float32).sum(axis=1, keepdims=True)).astype(np.float16)
+//! expect b = (x.astype(np.float32) * 2).astype(np.float16)
+//! tol 2e-3
+//! kernels 2
+skein 1;
+(x: f16[n, d]) => {
+    a: foreach (x as r) { let f = f32(r); yield f16(f * 3 - sum(f)); },
+    b: foreach (x as r) => r * 2
+}

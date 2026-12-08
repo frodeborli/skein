@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// generated kernels: RMSNorm written per row (a reduction, then the row scaled): one kernel, the reduction a tree over the row's threads
+//! input x = rng.standard_normal((6, 1000)).astype(np.float32)
+//! input w = rng.standard_normal(1000).astype(np.float32)
+//! expect = (x.astype(np.float64) / np.sqrt((x.astype(np.float64) ** 2).mean(axis=1, keepdims=True) + 1e-6) * w).astype(np.float32)
+//! tol 1e-5
+//! kernels 1
+skein 1;
+(x: f32[n, d], w: f32[d]) => foreach (x as r) { let ms = sum(r * r) / d; yield r / sqrt(ms + 0.000001) * w; }

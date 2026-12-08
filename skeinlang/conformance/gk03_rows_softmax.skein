@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// generated kernels: softmax written per row (max, exp, sum): one kernel of two reductions
+//! input x = (rng.standard_normal((4, 300)) * 3).astype(np.float32)
+//! expect = softmax(x.astype(np.float64), axis=1).astype(np.float32)
+//! tol 1e-5
+//! kernels 1
+skein 1;
+(x: f32[n, d]) => foreach (x as r) { let e = exp(r - max(r)); yield e / sum(e); }
