@@ -361,8 +361,9 @@ $q->compute($g, $in);                                      // the same plan, the
 Float32 products default to `'medium'` (BFloat16 inputs, Float32 accumulation, as `torch.set_float32_matmul_precision('medium')`; on the measured
 training runs within PyTorch's own bfloat16-autocast deviation). `'high'` is TF32-class, `'highest'` true Float32; set it per product
 (`new MatMul($a, $b, 'highest')`), per recipe (`$p->add($g, matmulPrecision: 'highest')`) or per project (`new Project(matmulPrecision: 'highest')`).
-Each level has its tolerance in `op_schema('matmul')`, and a backend runs a
-product only at a level it meets. ggml measures each GPU's Float32 products (ggml-cuda: TF32, `'high'`; ggml-vulkan and ggml-metal: Float16-staged
+Each level's bound, relative to S = the sum of |a b| of an output over its K products: `'medium'` (2^-7 + 2^-16 + K 2^-24) S (both operands may
+be rounded to BFloat16), `'high'` (2^-10 + K 2^-24) S, `'highest'` K 2^-24 S (`op_schema('matmul')`; the tests check against it,
+bindings/php/tests/matmul_bound.inc). A backend runs a product only at a level it meets. Convolutions and their gradients follow the same levels. ggml measures each GPU's Float32 products (ggml-cuda: TF32, `'high'`; ggml-vulkan and ggml-metal: Float16-staged
 above 8 rows) and meets the levels above them by emulation: `'highest'` on ggml-cuda as three TF32 products of split operands (3xTF32),
 `'high'` and `'highest'` on ggml-vulkan and ggml-metal in parts of 8 rows; the placement counts the emulation's temporaries. ggml-cpu and the
 reference are always Float32. (A Float32 model on CUDA under `prefer: 'accuracy'` agrees with the CPU as PyTorch's CUDA Float32 does.) Other dtypes are not affected.

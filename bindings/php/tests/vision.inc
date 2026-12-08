@@ -2,6 +2,7 @@
 /* conv2d and group_norm on a backend against the reference backend (their decompositions, Float32 products at 'highest'), within their
  * contracts: conv2d's sums as matmul's at the precision asked (op_schema('matmul'): relative to S = the sum of |x w| of each output, which is
  * conv2d(|x|, |w|)), group_norm 1e-5 of the largest value. Used by ggml/conv2d.phpt and ggml/group_norm.phpt. */
+require_once __DIR__ . '/matmul_bound.inc';
 use Buffers\{Buffer, DType, Tensor};
 use Skein\{Cast, Contiguous, Conv2d, Graph, GroupNorm, Input, LayerNorm, Maximum, Neg, Silu};
 
@@ -50,7 +51,7 @@ function vis_conv_check(array $targets, array $precisions = ['medium', 'high', '
 {
     mt_srand(23);
     $bad = 0; $n = 0;
-    $bound = ['medium' => 2 ** -8 + 2 ** -17, 'high' => 2 ** -10, 'highest' => 0.0];
+    $bound = ['medium' => matmul_bound('medium'), 'high' => matmul_bound('high'), 'highest' => 0.0];
     $ref = new Skein\Project(backend: 'reference', matmulPrecision: 'highest');
     foreach (vis_conv_cases() + $extra as $name => [$xs, $ws, $b, $st, $pad, $dil]) {
         foreach ([DType::Float32, DType::Float16, DType::BFloat16] as $wdt) {

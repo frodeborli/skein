@@ -34,7 +34,8 @@ foreach (vis_conv_cases() as $name => [$xs, $ws, $b, $st, $pad, $dil]) {
     unset($in['b']);   /* (no gradient reads the bias) */
     $want = array_map('vis_flat', $ref->compute($g, $in));
     $S = array_map('vis_flat', $ref->compute($sg, $in));
-    foreach ($targets as $label => $opts) foreach (['highest' => 2e-6, 'medium' => 2e-3] as $prec => $tol) {
+    foreach ($targets as $label => $opts) foreach (['highest' => 0, 'high' => 0, 'medium' => 0] as $prec => $tol) {
+        $tol = matmul_bound($prec) + 2e-6;   /* (matmul's contract, matmul_bound.inc; the sums' order: 2e-6. 'high' (widen round 13): no operand rounded below TF32) */
         $n++;
         $got = array_map('vis_flat', (new Skein\Project(backend: 'ggml', options: $opts, matmulPrecision: $prec))->compute($g, $in));
         foreach ($want as $k => $wv) {

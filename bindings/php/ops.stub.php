@@ -496,7 +496,7 @@ final class Prod extends Operation
  * One operation: $e->op is Op::Matmul; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, a, b).
  * Numerics: float: summation order is free; Float32 x Float32 at a precision, relative to S = sum |a b|: highest K 2^-24 S, high (2^-10 + K
- * 2^-24) S, medium (2^-8 + 2^-17 + K 2^-24) S
+ * 2^-24) S, medium (2^-7 + 2^-16 + K 2^-24) S (both operands rounded to BFloat16)
  * Gradient: g b^T and a^T g, summed over broadcast batch axes
  * @param ?Precision $precision Float32 products: 'medium' | 'high' | 'highest' (PyTorch's levels; absent: the project's setting
  * matmul_precision for the recipe, then what prefer implies)

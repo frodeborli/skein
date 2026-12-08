@@ -23,7 +23,7 @@ foreach ([32, 300] as $T) {   // (32: a batched decode step past the 16 rows of 
         $pm = new Project(backend: 'ggml', options: ['device' => $dev], matmulPrecision: 'medium');
         $med = nop_flat($pm->compute($g, ['x' => $x, 'w' => $w])[0]);
         $hi = nop_flat((new Project(backend: 'ggml', options: ['device' => $dev], matmulPrecision: 'highest'))->compute($g, ['x' => $x, 'w' => $w])[0]);
-        $line = "$T rows, $dev: medium " . ($err($med) <= 2 ** -8 ? 'within 2^-8 S' : 'off by ' . $err($med)) . ', highest ' . ($err($hi) <= 2 ** -20 ? 'within 2^-20 S' : 'off by ' . $err($hi));
+        $line = "$T rows, $dev: medium " . ($err($med) <= matmul_bound('medium', $K) ? 'within its bound' : 'off by ' . $err($med)) . ', highest ' . ($err($hi) <= 2 ** -20 ? 'within 2^-20 S' : 'off by ' . $err($hi));
         if (str_starts_with($dev, 'ggml-cuda')) {
             $f32 = nop_flat((new Project(backend: 'ggml', options: ['device' => $dev, 'linear_kernel' => 'off'], matmulPrecision: 'medium'))->compute($g, ['x' => $x, 'w' => $w])[0]);
             $line .= $med !== $f32 ? ', the staged BFloat16 product (not the one of linear_kernel=off)' : ', NOT the staged product';

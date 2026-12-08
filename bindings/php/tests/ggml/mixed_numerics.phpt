@@ -35,7 +35,7 @@ foreach ([1, 2, 3, 8, 32] as $T) {
     $err = 0; $mv = nop_flat($m); $sc = max(array_map('abs', $plain));
     foreach ($plain as $i => $v) $err = max($err, abs($v - $mv[$i]) / $sc);
     printf("T=%d: mixed %s, %s llama.cpp's; parts %d%s; q4k_mma_rows=none: %s\n", $T, $own ? 'own product' : 'ggml', $bits($m) === $bits($l) ? 'bits of' : 'not', $mi['parts'],
-        $own ? '; within \'medium\' of the unquantised product: ' . ($err < 2 ** -8 ? 'yes' : "no ($err)") : '', $ni['own_nodes'] === 0 && $bits($n) === $bits($l) ? "llama.cpp's" : 'own');
+        $own ? '; within \'medium\' of the unquantised product: ' . ($err < matmul_bound('medium') ? 'yes' : "no ($err)") : '', $ni['own_nodes'] === 0 && $bits($n) === $bits($l) ? "llama.cpp's" : 'own');
     if ($T === 8) {
         foreach (['mixed', 'exact'] as $num) {
             $seen = [];

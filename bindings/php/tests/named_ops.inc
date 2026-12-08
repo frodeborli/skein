@@ -2,6 +2,7 @@
 /* Every named operation on random inputs: a backend's result (its kernel where it claims the operation, else the decomposition it compiles)
  * against the reference backend (the decomposition, the definition), within the operation's numerical contract. Used by ggml/named_ops.phpt.
  * named_ops_check($targets) prints one line per case that is out of tolerance, then a summary. */
+require_once __DIR__ . '/matmul_bound.inc';
 use Buffers\{Buffer, DType, Tensor};
 const ROPE_TOL = 1e-6 * (1 + 4096) * 1.19;   /* rope(): a kernel computing its own angles: 1e-6 (1 + position) attn_factor max|x| (op_schema("rope")), positions up to 4096 here */
 use Skein\{Graph, Input};

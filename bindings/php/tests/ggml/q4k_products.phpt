@@ -17,7 +17,7 @@ for ($i = 0; $i < $nb * 144; $i++) $bytes .= chr(mt_rand(0, 255));
 for ($b = 0; $b < $nb; $b++) foreach ([0, 2] as $o) $bytes[$b * 144 + $o + 1] = chr(mt_rand(0, 255) & 0x2B);   // small finite Float16 d and dmin
 $w = new Quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [strlen($bytes)]), 'q4_k', [$N, $K]);
 $wd = nop_flat((new Project(backend: 'reference'))->compute((new Graph(['w' => new Cast($w, DType::Float32)])), [])[0]);   // the dequantised weight [N, K]
-$tol = 2 ** -8 + 2 ** -17 + $K * 2 ** -24;
+$tol = matmul_bound('medium', $K);
 $cudaOwn = true;
 foreach ([1, 3, 8, 12, 16, 32, 40] as $T) {
     $x = nop_rand([$T, $K], 2);
