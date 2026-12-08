@@ -1448,7 +1448,7 @@ static bool elementwise_op(int32_t op)
  * ggml decomposes the attention's gradient, whose scores [heads, T, T] were not counted: 0.8 GB short at 4096 tokens). policy: the program
  * whose resolved policy (precision, prefer, fused kernels) the claims see */
 bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t *ops, uint64_t *bytes, uint64_t *peak, BackendRec *be, const sk_program *policy, int depth,
-	uint64_t *peak_emulated)
+	uint64_t *peak_emulated, uint64_t align)
 {
 	sk_context *ctx = x->ctx;
 	std::vector<sk_expr *> ph, outs;
@@ -1530,8 +1530,31 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 					/* (widen round 9) a Float16 or BFloat16 product: held as ggml makes it, in Float32 (its readers widen it anyway) */
 					n = s.op == SKOP_MATMUL && (s.dtype == SK_BFLOAT16 || s.dtype == SK_FLOAT16) ? 4 * n : (n * desc(s.dtype).bits + 7) / 8;
 					*bytes += n;
+					/* (widen round 14) alive, a value takes its bytes rounded up to the device's alignment (sk_backend_device.value_alignment, as place.c
+					 * counts a stage's own values): the memory gate's RNN step (its scans decomposed into a few hundred values of 24 to 96 bytes,
+					 * each 128 on ggml-cuda) held 1.05 times the estimate once the emulation's extra at 'high' no longer covered it */
+					if (align > 1) n = (n + align - 1) / align * align;
 					largest = std::max(largest, n);
 					bool view = s.op == SKOP_RESHAPE || s.op == SKOP_PERMUTE_DIMS || s.op == SKOP_SLICE || s.op == SKOP_BROADCAST_TO;   /* (backends make these views, or read them as they are) */
+					/* (widen round 14) but a permutation that moves an axis of more than one element is a copy where the backend's operations
+					 * want their rows contiguous (ggml: permute() made contiguous), and a broadcast one where it is not read by a broadcasting
+					 * operation (ggml's REPEAT): values of their own, alive until their last reader. The memory gate's RNN step on ggml-cuda (its
+					 * scans decomposed: 105 such copies and 49 repeats of 24 to 96 bytes, each 128 there) held 1.015 times the estimate with the
+					 * values aligned. SKEIN_PLACE_VIEWS_FREE=1: counted as views (as before) */
+					if (view && (s.op == SKOP_PERMUTE_DIMS || s.op == SKOP_BROADCAST_TO) && !getenv("SKEIN_PLACE_VIEWS_FREE")) {
+						bool moves = s.op == SKOP_BROADCAST_TO;
+						if (!moves) {
+							const sk_step &o = st[s.operands[0]];
+							int last_ax = -1;   /* (the axes of more than one element in the result's order: a copy unless still in their order) */
+							for (int a = 0; a < s.ndim && a < SK_MAX_NDIM; a++) {
+								int src = (int)s.iv[a];
+								if (src < 0 || src >= o.ndim || o.dims[src] == 1) continue;
+								if (src < last_ax) moves = true;
+								last_ax = src;
+							}
+						}
+						if (moves) view = false;
+					}
 					if (!getenv("SKEIN_PLACE_NO_WIDENED")) {   /* (SKEIN_PLACE_NO_WIDENED=1: as before round 10) */
 						if (made_cont[i]) view = false;
 						if (widened[i] && !view && s.op != SKOP_MATMUL) n *= 3;   /* (its 16 bits and the 32 of its widened copy; a product's is held in Float32 already) */
@@ -1574,7 +1597,7 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 					for (int a = 0; a < os.ndim && a < SK_MAX_NDIM; a++) ti[j].dims[a] = os.dims[a];
 				}
 				uint32_t io = 0; uint64_t ib = 0, ip = 0;
-				if (decomposition_stats(d->prog->step_expr[i], ti, &io, &ib, &ip, be, policy, depth + 1) && ip > n) *peak = std::max(*peak, live + ip - n);
+				if (decomposition_stats(d->prog->step_expr[i], ti, &io, &ib, &ip, be, policy, depth + 1, nullptr, align) && ip > n) *peak = std::max(*peak, live + ip - n);
 			}
 			live -= freed[k];
 		}

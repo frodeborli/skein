@@ -1011,6 +1011,7 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 			own_cuda = true;
 		}
 		BackendRec *had = nullptr;
+		uint64_t had_al = 0;
 		for (size_t d = 0; d < nd; d++) {
 			BackendRec *be = (BackendRec *)ac.devs[d]->user;
 			sk_program askd = be && (be->b.flags & SK_BACKEND_STATIC_SHAPES) ? sp : *p;
@@ -1025,8 +1026,9 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 			uint64_t ws = 0;
 			if (workspace(d, &ws)) peak[(size_t)i * nd + d] = ws;
 			if (!be || backend_claims(be, ask, i, nullptr, 0)) continue;
-			if (!have || (s.op == SKOP_SCAN && be != had)) {   /* (a loop: per backend, which claims the named operations in it or not) */
-				had = be;   /* the decomposition at the typical and the maximum sizes of its operands */
+			const uint64_t al = ac.devs[d]->value_alignment > 1 ? ac.devs[d]->value_alignment : 1;
+			if (!have || (s.op == SKOP_SCAN && be != had) || al != had_al) {   /* (a loop: per backend, which claims the named operations in it or not; per alignment) */
+				had = be; had_al = al;   /* the decomposition at the typical and the maximum sizes of its operands */
 				std::vector<Type> ti(s.noperands), tm(s.noperands);
 				for (uint32_t j = 0; j < s.noperands; j++) {
 					const sk_step &os = p->steps[s.operands[j]];
@@ -1036,8 +1038,8 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 						tm[j].dims[a] = dmax[(size_t)s.operands[j] * SK_MAX_NDIM + a];
 					}
 				}
-				decomposition_stats(g->step_expr[i], ti, &o, &b, &pk2, be, p);
-				decomposition_stats(g->step_expr[i], tm, &o2, &b2, &pk, be, p, 0, &pke);
+				decomposition_stats(g->step_expr[i], ti, &o, &b, &pk2, be, p, 0, nullptr, al);
+				decomposition_stats(g->step_expr[i], tm, &o2, &b2, &pk, be, p, 0, &pke, al);
 				have = true;
 			}
 			ops[(size_t)i * nd + d] = o > 1 ? o - 1 : 0;

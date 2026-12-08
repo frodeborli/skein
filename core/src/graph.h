@@ -146,7 +146,7 @@ bool backend_claims(BackendRec *be, const sk_program *p, uint32_t i, char *why, 
 /* what the decomposition of the node x (a named operation or a decomposable external node) costs for operands of the types `in`, down to primitives:
  * its operations, the bytes of their results, the largest of them */
 bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t *ops, uint64_t *bytes, uint64_t *peak, BackendRec *be = nullptr, const sk_program *policy = nullptr, int depth = 0,
-	uint64_t *peak_emulated = nullptr);
+	uint64_t *peak_emulated = nullptr, uint64_t align = 1);
 /* the option that makes the decomposition of a named operation an error (require_kernels=true) */
 bool kernels_required(const std::vector<std::string> &options);
 
