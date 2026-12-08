@@ -414,6 +414,7 @@ struct PPlan {
 	std::vector<uint32_t> dc_ops;              /* the planner's costs of decompositions (decomp_costs) */
 	std::vector<uint64_t> dc_bytes, dc_peak;
 	std::vector<uint8_t> resident;            /* (archs round 9) targets x params: held on the target for another graph of the project (project_resident()) */
+	std::vector<uint8_t> dequant;             /* (archs round 10) targets x params: a block-quantised captured tensor the target holds dequantised (weight_as_is()) */
 	/* replicas */
 	std::vector<std::unique_ptr<PPlan>> reps;
 	std::unique_ptr<std::atomic<int>[]> busy;
@@ -1104,6 +1105,25 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		for (size_t d = 0; d < ac.devs.size(); d++)
 			pl->in_place_dev[d] = pl->in_place_on.count(ac.devs[d]->device) || (ac.devs[d]->kind == PL_CPU && pl->in_place_on.count("cpu"));
 		in.in_place = pl->in_place.get(); in.in_place_dev = pl->in_place_dev.get();
+	}
+	{   /* (archs round 10) the block-quantised captured tensors a target holds dequantised (its backend's weight_as_is() says 0): their conversion
+		 * counts at the converted size there (folded_bytes()). ggml-cpu held a K-quant model's weights as Float32 where their blocks were counted:
+		 * qwen3-8b Q4_K_M, about 4.9 GB estimated and 32 GB made, was killed by the 40G memory cap while it compiled */
+		const sk_program *pp = pl->prog;
+		const uint32_t np = pp->nparams;
+		std::vector<int32_t> pdt(np, -1);
+		for (uint32_t i = 0; i < pp->nsteps; i++) if (pp->steps[i].kind == SK_STEP_PARAM && (uint32_t)pp->steps[i].index < np) pdt[pp->steps[i].index] = pp->steps[i].dtype;
+		bool anyq = false;
+		for (int32_t dt : pdt) anyq |= dt >= 0 && SK_DTYPE_IS_QUANT(dt);
+		pl->dequant.assign(anyq ? ac.devs.size() * np : 0, 0);
+		bool any = false;
+		for (size_t d = 0; anyq && d < ac.devs.size(); d++) {
+			BackendRec *be = (BackendRec *)ac.devs[d]->user;
+			if (!be || be->b.struct_size < offsetof(sk_backend, weight_as_is) + sizeof be->b.weight_as_is || !be->b.weight_as_is) continue;
+			for (uint32_t k = 0; k < np; k++)
+				if (pdt[k] >= 0 && SK_DTYPE_IS_QUANT(pdt[k]) && be->b.weight_as_is(be->b.state, ac.devs[d]->device, pdt[k], pp) == 0) { pl->dequant[d * np + k] = 1; any = true; }
+		}
+		if (any) in.dequant = (const bool *)pl->dequant.data();
 	}
 	if (!tl_run_graph && getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: made for no graph (what its project holds not asked)\n");
 	if (tl_run_graph && !pl->params.empty()) {   /* (archs round 9) the weights the project's other graphs hold on a target now, as its accounting has

@@ -8624,6 +8624,17 @@ sk_status g_plan_memory_kinds(void *, void *plan, sk_plan_memory *out)
 	return SK_OK;
 }
 
+/* (archs round 10) sk_backend.weight_as_is: ggml-cpu multiplies a block type as it is where cpu_dot_q8() says so (its products of a Q8_1
+ * activation; the others are dequantised to Float32 when the plan is made), the GPUs every block type they have a product for */
+int32_t g_weight_as_is(void *, const char *device, int32_t dtype, const sk_program *p)
+{
+	int d = device ? dev_by_name(device) : -1;
+	ggml_type t = SK_DTYPE_IS_QUANT(dtype) ? gtype(dtype) : GGML_TYPE_COUNT;
+	if (d < 0 || t == GGML_TYPE_COUNT || !ggml_is_quantized(t)) return -1;
+	if (devs[d].cpu) return cpu_dot_q8(t, p) ? 1 : 0;
+	return 1;
+}
+
 sk_status g_plan_reside(void *, void *plan, int where, const char *spill_dir)
 {
 	Plan *pl = (Plan *)plan;
@@ -8822,6 +8833,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	b.plan_memory = g_plan_memory;
 	b.plan_memory_shared = g_plan_memory_shared;
 	b.plan_memory_kinds = g_plan_memory_kinds;
+	b.weight_as_is = g_weight_as_is;
 	b.plan_reside = g_plan_reside;
 	b.tensor_reside = g_tensor_reside;
 	b.claims = g_claims;

@@ -52,6 +52,7 @@ typedef struct {
 	bool host_stage;                   /* (widen round 10) a stage on a host target: in->input_away and in->out_away held twice */
 	bool in_place_on;                  /* (widen round 10) the results written into an input's memory (in->in_place) are not state: a stage on the device of that memory */
 	const bool *res_now;               /* (archs round 9) nparams: the captured tensors held on the stage's device already (in->resident's row), or NULL */
+	const bool *dq_now;                /* (archs round 10) nparams: the block-quantised ones the stage's device holds dequantised (in->dequant's row), or NULL */
 } pctx;
 
 /* the size of dimension `ax` of `s`: its declared size, the named bound, or what the actual input had, or the assumed extent */
@@ -476,7 +477,8 @@ static uint64_t folded_bytes(const pctx *c, int32_t i)
 		if (p->steps[k].op == SKOP_CAST && SK_DTYPE_IS_QUANT(o->dtype)) dq = true;
 		k = p->steps[k].operands[0];
 	}
-	if (dq && k >= 0 && p->steps[k].kind == SK_STEP_PARAM && (p->numerics == SK_NUMERICS_LLAMACPP || p->numerics == SK_NUMERICS_MIXED || (p->numerics == SK_NUMERICS_AUTO && p->prefer == 1)))
+	if (dq && k >= 0 && p->steps[k].kind == SK_STEP_PARAM && (p->numerics == SK_NUMERICS_LLAMACPP || p->numerics == SK_NUMERICS_MIXED || (p->numerics == SK_NUMERICS_AUTO && p->prefer == 1))
+		&& !(c->dq_now && c->dq_now[p->steps[k].index]))   /* (archs round 10: not where the device holds it dequantised, in->dequant) */
 		return c->param_bytes[p->steps[k].index];
 	if (rows_cast(c, i)) return c->param_bytes[p->steps[p->steps[i].operands[0]].index];   /* (archs round 10) only its rows are converted */
 	return step_bytes(c, &p->steps[i], true);
@@ -1566,11 +1568,14 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 				}
 			}
 		}
-		for (uint32_t d = 0; in->resident && d < nd && d < 32; d++) {   /* (archs round 9) a device with weights held already: its own table, those weights free there */
-			const bool *row = in->resident + (size_t)d * p->nparams;
+		for (uint32_t d = 0; (in->resident || in->dequant) && d < nd && d < 32; d++) {   /* (archs round 9) a device with weights held already: its own table, those weights free there;
+			 * (archs round 10) one that holds block-quantised weights dequantised: its own table, their conversions at the converted size */
+			const bool *row = in->resident ? in->resident + (size_t)d * p->nparams : NULL;
+			const bool *dqr = in->dequant ? in->dequant + (size_t)d * p->nparams : NULL;
 			bool any = false;
-			for (uint32_t k = 0; k < p->nparams && !any; k++) any = row[k];
+			for (uint32_t k = 0; k < p->nparams && !any; k++) any = (row && row[k]) || (dqr && dqr[k]);
 			if (!any) continue;
+			c.dq_now = dqr;
 			mem_dev[d] = emalloc((size_t)M * M * sizeof(uint64_t));
 			c.in_place_on = in->in_place && in->in_place_dev && in->in_place_dev[d];
 			c.host_stage = !c.in_place_on && in->host_dev && in->host_dev[d] && (in->input_away || in->out_away);
@@ -1585,7 +1590,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 					if (a.weights + a.state + a.maxstep > (maxcap ? maxcap : UINT64_MAX) && !host_take[c.op_step[q]]) break;
 				}
 			}
-			c.res_now = NULL;
+			c.res_now = NULL; c.dq_now = NULL;
 		}
 		c.in_place_on = c.host_stage = false;
 		sacc_free(&a);
@@ -1679,6 +1684,7 @@ done_dp:
 			c.in_place_on = !host && in->in_place && in->in_place_dev && in->in_place_dev[blks[s].dev];
 			c.host_stage = !host && in->host_dev && !c.in_place_on && in->host_dev[blks[s].dev];
 			c.res_now = !host && in->resident ? in->resident + (size_t)blks[s].dev * p->nparams : NULL;
+			c.dq_now = !host && in->dequant ? in->dequant + (size_t)blks[s].dev * p->nparams : NULL;
 			for (uint32_t k = first; k < last; k++) { sacc_add(&a, &c, k, is_output, host_take); stage_of_pos[k] = (int32_t)s; }
 			st[s].dev = host ? in->host : devs[blks[s].dev].dev;
 			st[s].first = first; st[s].last = last; st[s].host_take = host;
@@ -1709,7 +1715,7 @@ done_dp:
 		}
 		sacc_free(&a);
 		c.in_place_on = c.host_stage = false;
-		c.res_now = NULL;
+		c.res_now = NULL; c.dq_now = NULL;
 		out->time_s = total;
 		out->measured = profdoc != NULL;
 	}

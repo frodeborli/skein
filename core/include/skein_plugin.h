@@ -384,6 +384,12 @@ typedef struct sk_backend {
 	/* Optional (round 96): a waitable that becomes readable when the deferred runs that write the tensor (its DLPack data pointer, as a run was
 	 * given it) are done: *fd an eventfd or pipe end the caller closes, or -1 (nothing pending). SK_E_UNSUPPORTED: not this backend's tensor */
 	sk_status (*tensor_ready)(void *state, const void *data, int64_t *fd);
+	/* Optional (archs round 10): whether the device multiplies a captured block-quantised weight of dtype (an SK_* block type) as it is, in its
+	 * blocks, for program p's products of it (p's numerics, prefer and deterministic): 1 yes, 0 it holds a dequantised copy (the cast's dtype),
+	 * -1 unknown. The placement counts the weight's dequantisation at its block size under the numerics that keep activation quantisations
+	 * (llama.cpp, mixed, auto under speed) only where this does not say 0 (ggml-cpu held a K-quant model as Float32 where 4.9 of 32 GB were
+	 * estimated: killed by the memory cap while compiling). NULL: as -1 */
+	int32_t (*weight_as_is)(void *state, const char *device, int32_t dtype, const sk_program *p);
 } sk_backend;
 
 typedef struct sk_plan_memory {

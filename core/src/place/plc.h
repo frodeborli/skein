@@ -138,6 +138,9 @@ typedef struct {
 	/* optional (archs round 9), ndev x nparams: captured tensors held on target d for another graph of the project now (a graph of the same weights
 	 * placed before): they take no new memory there, and that target's usable memory is less all of them (read by this plan or not). NULL: none */
 	const bool *resident;
+	/* optional (archs round 10), ndev x nparams: block-quantised captured tensors target d holds dequantised (sk_backend.weight_as_is): their
+	 * conversion counts at its converted size there under every numerics. NULL: none */
+	const bool *dequant;
 	const bool *off;                   /* internal (pl_place): nsteps, steps that another stage of the plan computes (the planner leaves them out) */
 	void (*probe)(void *ctx, pl_target *t);
 	void *ctx;
