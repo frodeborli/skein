@@ -842,6 +842,11 @@ uint64_t observed_extent(const sk_program *p, const DLManagedTensorVersioned *co
 	return m;
 }
 
+/* (archs round 10) the plan being placed on this thread (same_placement()) */
+static thread_local const PPlan *tl_placing = nullptr;
+struct PlacingNow { const PPlan *was; explicit PlacingNow(const PPlan *pl) : was(tl_placing) { tl_placing = pl; } ~PlacingNow() { tl_placing = was; } };
+
+
 /* the placement into out (targets that failed left out); report: the input of the planner for pl_place_report */
 /* the Prog of a program libskein built (the placer is compiled with one), or NULL */
 static const Prog *prog_of(const sk_program *p)
@@ -1094,7 +1099,11 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		 * whether this plan reads them or not. gpt-oss-120b's decode and prefill graphs were cut at different layers, and the second's 2.17 GB of
 		 * weights not held by the first did not fit the full 3090 ("no memory on ggml-cuda:0 for the weights"). Host targets: unchanged */
 		const uint32_t np = pl->prog->nparams;
-		std::map<std::string, std::set<const void *>> held = project_resident(tl_run_graph);
+		std::map<std::string, std::set<const void *>> held;
+		{
+			PlacingNow now(pl);
+			held = project_resident(tl_run_graph);
+		}
 		if (getenv("SKEIN_PLACE_DEBUG")) { size_t n = 0; for (auto &h : held) n += h.second.size(); fprintf(stderr, "placement: the project's other graphs hold %zu captured tensors on %zu targets\n", n, held.size()); }
 		pl->resident.assign((size_t)ac.devs.size() * np, 0);
 		bool any = false;
@@ -2328,6 +2337,28 @@ sk_status placement_estimate(const Prog &prog, const std::vector<sk_scalar> &sca
 	if (links) for (auto &t : pl->targets) { pl_prof pf; pl_profile_for(t.get(), pl->profile_doc, &pf, nullptr, nullptr); (*links)[t->phys] = pf.link; }
 	pl_place_free(&out);
 	return SK_OK;
+}
+
+bool same_placement(void *plan)
+{
+	const PPlan *o = (const PPlan *)plan, *me = tl_placing;
+	if (!o || !me || !o->prog || !me->prog) return false;
+	if (o == me) return true;   /* (make_placement() frees its stages before it makes the new ones: nothing of them is held then) */
+	const sk_program *a = o->prog, *b = me->prog;   /* (a plan of its own, Project::placement()'s, or another copy of the recipe: the same steps on the same captured tensors) */
+	if (a == b) return true;
+	if (a->nsteps != b->nsteps || a->nparams != b->nparams || a->noutputs != b->noutputs || o->params.size() != me->params.size()) return false;
+	for (size_t k = 0; k < o->params.size(); k++) {
+		const DLManagedTensorVersioned *x = o->params[k], *y = me->params[k];
+		if (!x != !y || (x && (const uint8_t *)x->dl_tensor.data + x->dl_tensor.byte_offset != (const uint8_t *)y->dl_tensor.data + y->dl_tensor.byte_offset)) return false;
+	}
+	for (uint32_t i = 0; i < a->nsteps; i++) {
+		const sk_step &x = a->steps[i], &y = b->steps[i];
+		if (x.kind != y.kind || x.op != y.op || x.index != y.index || x.dtype != y.dtype || x.ndim != y.ndim || x.noperands != y.noperands || x.niv != y.niv) return false;
+		if (x.ndim > 0 && (!x.dims != !y.dims || (x.dims && memcmp(x.dims, y.dims, x.ndim * sizeof(int64_t))))) return false;
+		if (x.noperands && memcmp(x.operands, y.operands, x.noperands * sizeof(int32_t))) return false;
+		if (x.niv && memcmp(x.iv, y.iv, x.niv * sizeof(int64_t))) return false;
+	}
+	return true;
 }
 
 bool placed_stages(void *plan, std::vector<PlacedStage> &out, bool try_only)

@@ -1499,14 +1499,14 @@ std::map<std::string, std::set<const void *>> project_resident(const sk_graph *g
 	std::vector<std::pair<std::shared_ptr<Compiled>, std::vector<StateRef>>> todo;
 	{
 		std::lock_guard<std::mutex> l(p->mu);
-		for (auto &h : p->holders) if (h.first != g) if (auto c = h.second.c.lock()) todo.push_back({ c, h.second.st });
-		for (auto &h : p->placed) if (h.first != g && !p->holders.count(h.first)) if (auto c = h.second.lock()) todo.push_back({ c, {} });
+		for (auto &h : p->holders) if (h.first != g) if (auto c = h.second.c.lock()) if (c->be != &placer_rec || !same_placement(c->plan)) todo.push_back({ c, h.second.st });
+		for (auto &h : p->placed) if (h.first != g && !p->holders.count(h.first)) if (auto c = h.second.lock()) if (c->be != &placer_rec || !same_placement(c->plan)) todo.push_back({ c, {} });
 	}
-	{   /* g's own plans (another shape of the same graph: a model's prefill and its decode step), and the stages the plan being placed has now (an
-		 * earlier placement of it: they keep their weights until the new ones replace them, and the new stages read those) */
+	{   /* g's own plans of other programs (another shape of the same graph: a model's prefill and its decode step); not those of the program being
+		 * placed (same_placement(): its own stages are freed before the new ones are made) */
 		sk_graph *gg = const_cast<sk_graph *>(g);
-		std::unique_lock<std::recursive_mutex> gl(gg->mu, std::try_to_lock);
-		if (gl.owns_lock()) {
+		std::unique_lock<std::recursive_mutex> gl(gg->mu, std::defer_lock);
+		if (!tl_report && gl.try_lock()) {
 			std::set<std::shared_ptr<Compiled>> mine;
 			std::function<void(Bound *)> walk = [&](Bound *b) {
 				if (b->compiled) mine.insert(b->compiled);
@@ -1514,7 +1514,7 @@ std::map<std::string, std::set<const void *>> project_resident(const sk_graph *g
 				for (auto &e : b->expanded) if (e.second) walk(e.second.get());
 			};
 			for (auto &e : gg->cache) if (e.second) walk(e.second.get());
-			for (auto &c : mine) todo.push_back({ c, {} });
+			for (auto &c : mine) if (c->be != &placer_rec || !same_placement(c->plan)) todo.push_back({ c, {} });
 		}
 	}
 	/* (the rows as refresh() makes them, without the project's lock; a placed plan another thread is placing now is left out: try_only) */

@@ -299,11 +299,22 @@ struct PlacedStage { std::string target, device, phys; uint64_t total = 0; Backe
 bool placed_stages(void *plan, std::vector<PlacedStage> &out, bool try_only = false);
 /* (archs round 9) per target ("backend:device"), the captured tensors (data pointers) that the graphs of g's project (g's own plans too) hold there now, as
  * the project's accounting has them (their compiled plans, the weights on the device); a placement of g's program counts them as held already */
-std::map<std::string, std::set<const void *>> project_resident(const sk_graph *g);   /* (and g's own plans, the one being placed included) */
+std::map<std::string, std::set<const void *>> project_resident(const sk_graph *g);   /* (and g's own plans of other programs: same_placement()) */
 void project_placed(const sk_graph *g, const std::shared_ptr<Compiled> &c);   /* (archs round 9) g's placement made by Project::placement(): it holds what its stages hold */
 /* (archs round 9) the graph whose run is placing its program on this thread (set around a run: the placement is made at its first run) */
 extern thread_local const sk_graph *tl_run_graph;
 struct RunGraph { const sk_graph *was; explicit RunGraph(const sk_graph *g) : was(tl_run_graph) { tl_run_graph = g; } ~RunGraph() { tl_run_graph = was; } };
+/* (archs round 10) whether a plan of the graph's is a placement of the program being placed on this thread: that plan itself (make_placement()
+ * frees its stages before it makes the new ones), or another of the same steps on the same captured tensors (the plan Project::placement() places
+ * to report, a copy of the recipe). project_resident() leaves such plans out: counted as held, a placement made again after a stage needed more
+ * than estimated took the weights of the stages it had just freed as free, cut the program around them and ended in another plan
+ * (Qwen2.5-0.5B under a 1500M budget: two stages on the GPU instead of one), and Project::placement() showed another plan than the one that runs */
+bool same_placement(void *plan);
+/* (archs round 10) set around Project::placement()'s report: project_resident() leaves out all of the graph's own plans. The report places a plan
+ * of its own (another program object than the one its runs compiled), and the plan its runs use was made before any of the graph's stages held
+ * anything; counted as held, those stages made the report another plan than the one that runs */
+extern thread_local bool tl_report;
+struct ReportScope { bool was; ReportScope() : was(tl_report) { tl_report = true; } ~ReportScope() { tl_report = was; } };
 /* the policy the options resolve to (prefer, matmul_precision, deterministic, fused_kernels, numerics: what plan_for() gives a program it compiles)
  * written into p; false when an option's value is not valid */
 bool apply_policy_of(std::vector<std::string> opts, sk_program &p);

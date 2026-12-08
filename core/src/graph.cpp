@@ -2114,6 +2114,7 @@ static sk_status default_fall_back(sk_graph *g, Bound *b, const sk_binding *inpu
 }
 
 thread_local const sk_graph *tl_run_graph = nullptr;
+thread_local bool tl_report = false;
 
 sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, RunPrep &rp)
 {
@@ -3141,6 +3142,7 @@ SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_
 	if (!g || !json_out || (n && !inputs)) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_placement(): NULL argument");
 	*json_out = nullptr;
 	RunGraph rg(g);   /* (archs round 9) the plan it shows is the one the graph runs: placed with what its project holds */
+	ReportScope rs;
 	/* a graph on one device (a backend and its option device): the plan of the one-device placement (what the device holds, by kind) */
 	std::string one = placement_requested(g->options) ? std::string() : option_of(g->options, "device");
 	if (one.empty() && !placement_requested(g->options)) {
