@@ -167,7 +167,8 @@ void plan_rows(BackendRec *be, void *plan, const PlacedStage *ps, Rows &rows)
 	if (sh > r.shared) r.shared = sh;
 	r.plan_memory += need;
 	for (size_t i = 0; i < m.nweights; i++) {
-		r.ids[m.weight_ids[i]] = m.weight_bytes[i];
+		uint64_t &b = r.ids[m.weight_ids[i]];   /* (ternary round 9: a buffer two plans read parts of: the larger part) */
+		b = std::max(b, m.weight_bytes[i]);
 		if (m.weight_droppable) r.drop[m.weight_ids[i]] = m.weight_droppable[i];
 		if (m.weight_host) r.host[m.weight_ids[i]] = m.weight_host[i];
 	}
@@ -541,7 +542,10 @@ Held held_on(sk_project *p, const std::string &phys, const sk_graph *self)
 			if (e.second.running) h.running += r.wbytes() + r.working;
 			if (r.resident) {
 				if (r.ids.empty()) { h.weights += r.weights; w.weights += r.weights; }
-				for (auto &i : r.ids) if (!h.ids.count(i.first)) { h.ids[i.first] = i.second; h.weights += i.second; w.weights += i.second; }
+				for (auto &i : r.ids) {   /* (a buffer once; ternary round 9: the larger of the parts graphs read of it) */
+					uint64_t &b = h.ids[i.first];
+					if (i.second > b) { h.weights += i.second - b; w.weights += i.second - b; b = i.second; }
+				}
 			} else w.resident = false;
 			for (auto &s : r.st) if (!h.st.count(s.first) && !p->st_away.count(s.first)) { h.st[s.first] = s.second; h.state += s.second; w.state += s.second; }
 			if (r.placed) { h.state += r.state; w.state += r.state; }
@@ -908,7 +912,7 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 				if (n.device.empty()) n.device = e.second.device;
 				n.phys = e.second.phys;
 				n.weights += e.second.ids.empty() ? e.second.weights : 0;
-				for (auto &i : e.second.ids) n.ids[i.first] = i.second;
+				for (auto &i : e.second.ids) n.ids[i.first] = std::max(n.ids[i.first], i.second);
 				for (auto &s : e.second.st) n.st[s.first] = s.second;
 				if (e.second.placed) n.state += e.second.state;
 				n.working = std::max(n.working, e.second.working);

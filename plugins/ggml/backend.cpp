@@ -1243,6 +1243,9 @@ struct Plan {
 	std::map<ggml_tensor *, std::string> wkey;   /* weights that other plans may have made already: what they are made of (a captured tensor, how) */
 	std::map<ggml_tensor *, std::vector<int32_t>> wjoined;   /* weights that are captured tensors (their slots) as they are, one after another (Tr::join_products()) */
 	std::vector<std::shared_ptr<struct WBuf>> held;   /* the weight memory of the plans whose weights this one uses, and its own */
+	/* (ternary round 9) per buffer of another plan's that it shares (WBuf::id): the bytes of the tensors it reads there. A plan is charged those,
+	 * not the whole buffer (a stage plan that found one 1 MiB mask in an unrelated plan's 1.9 GB of weights was charged the 1.9 GB) */
+	std::map<uint64_t, uint64_t> reads;
 	std::mutex run_mu;
 	~Plan()
 	{
@@ -8212,8 +8215,8 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 			if (h->where) return oom(pl.get(), "the weights another plan holds (brought back to the device)");
 			kv.first->data = it->second.data;
 			kv.first->buffer = it->second.buffer;
-			pl->held.push_back(h);
-			shared.insert(kv.first);
+			if (shared.insert(kv.first).second) pl->reads[h->id] += ggml_nbytes(kv.first);
+			if (std::find(pl->held.begin(), pl->held.end(), h) == pl->held.end()) pl->held.push_back(h);
 		}
 	}
 	if (getenv("SKEIN_GGML_TRACE")) {   /* stderr: the weights' bytes by type (those another plan holds already counted apart) */
@@ -8988,6 +8991,13 @@ void plan_gone(Plan *pl)
 	if (kept) pl->wctx = nullptr;   /* (now the memory's) */
 }
 
+/* (ternary round 9) the bytes of weight buffer h that plan pl is charged: all of it when it made it, else the bytes of the tensors it reads there */
+uint64_t plan_share(const Plan *pl, const WBuf *h)
+{
+	auto it = pl->reads.find(h->id);
+	return it == pl->reads.end() ? h->bytes : std::min<uint64_t>(it->second, h->bytes);
+}
+
 sk_status g_plan_memory_kinds(void *, void *plan, sk_plan_memory *out)
 {
 	Plan *pl = (Plan *)plan;
@@ -9004,10 +9014,12 @@ sk_status g_plan_memory_kinds(void *, void *plan, sk_plan_memory *out)
 	std::set<uint64_t> seen;
 	for (auto &h : pl->held) {
 		if (!seen.insert(h->id).second) continue;
+		/* (ternary round 9) another plan's buffer: the bytes of its tensors this plan reads (its own: all of it) */
+		uint64_t b = plan_share(pl, h.get());
 		ids.push_back(h->id);
-		bytes.push_back(h->bytes);
-		drop.push_back(h->droppable);
-		host.push_back(h->where ? h->host_bytes() : 0);   /* (racy while it moves: an estimate) */
+		bytes.push_back(b);
+		drop.push_back(std::min<uint64_t>(h->droppable, b));
+		host.push_back(h->where ? std::min<uint64_t>(h->host_bytes(), b) : 0);   /* (racy while it moves: an estimate) */
 		if (h->where) out->resident = false;
 	}
 	out->weight_ids = ids.data();
@@ -9035,6 +9047,9 @@ sk_status g_plan_reside(void *, void *plan, int where, const char *spill_dir)
 	std::lock_guard<std::recursive_mutex> lk(g_mu);
 	for (auto &h : pl->held) {
 		if (where == SK_RESIDE_DEVICE) { if (h->where && !wbuf_restore(h.get())) return oom(pl, "its weights (brought back to the device)"); }
+		/* (ternary round 9) another plan's buffer, of which it reads less than half, stays while any other plan reads it: moving it off frees
+		 * memory this plan is not charged, and makes its plans bring it back */
+		else if (plan_share(pl, h.get()) * 2 < h->bytes && std::any_of(h->users.begin(), h->users.end(), [pl](Plan *u) { return u != pl; })) continue;
 		else if (!wbuf_evict(h.get(), where, spill_dir)) return fail(SK_E_IO, "ggml: the weights could not be written to the spill directory %s", spill_dir ? spill_dir : "");
 	}
 	return SK_OK;
