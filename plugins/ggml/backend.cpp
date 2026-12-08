@@ -7491,7 +7491,12 @@ void recount_uses(Plan *pl, ggml_cgraph *gf)
 }
 /* the backend's own reordering of the graph (graph_optimize). Since ggml 1.0 the backend also asks for tensors to stay allocated until a node
  * (a fused kernel there reads them: ggml-cuda's gate + up + GLU product of MMQ): as ggml_backend_sched does, an empty view after that node
- * takes them as sources, so the allocator frees them only after it. Where the graph has no room for those nodes, the tensors are kept as outputs */
+ * takes them as sources, so the allocator frees them only after it. Where the graph has no room for those nodes, the tensors are kept as outputs.
+ * The view goes after that node and after every tensor it keeps: ggml-metal matches its fusions by the operations of consecutive nodes alone
+ * (ggml_metal_fusion_add_alloc_deps), so two neighbouring ADDs that do not read each other ask that the first's operands live until the
+ * second, which its reordering then moves ahead of them (the gradient of tanh gelu). A view placed after that node read tensors made after
+ * it, and order_for_memory()'s expansion of the graph in that order made ggml abort (ggml_build_forward_expand: the last node added was not
+ * the view, its sources were) */
 void optimize_graph(Plan *pl, ggml_cgraph *gf)
 {
 #ifdef SKEIN_GGML_PREC_ACC
@@ -7522,18 +7527,30 @@ void optimize_graph(Plan *pl, ggml_cgraph *gf)
 	ggml_init_params ip = { extra * ggml_tensor_overhead(), nullptr, true };
 	ggml_context *c = ggml_init(ip);
 	pl->dctxs.push_back(c);
+	std::unordered_map<const ggml_tensor *, int> pos;
+	for (int j = 0; j < gf->n_nodes; j++) pos[gf->nodes[j]] = j;
+	std::vector<std::vector<ggml_tensor *>> after((size_t)gf->n_nodes);   /* the views to place after node j: after `until` and what they keep */
+	for (int j = 0; j < gf->n_nodes; j++) {   /* (in the graph's order: the same order every time) */
+		auto it = keep.find(gf->nodes[j]);
+		if (it == keep.end()) continue;
+		const std::vector<ggml_tensor *> &kept = it->second;
+		for (size_t q = 0; q < kept.size(); q += GGML_MAX_SRC) {
+			ggml_tensor *dep = ggml_view_tensor(c, kept[q]);
+			pl->keep_views.insert(dep);
+			int at = j;
+			for (size_t s2 = 0; s2 < GGML_MAX_SRC && q + s2 < kept.size(); s2++) {
+				dep->src[s2] = kept[q + s2];
+				auto w = pos.find(dep->src[s2]);
+				if (w != pos.end()) at = std::max(at, w->second);
+			}
+			after[(size_t)at].push_back(dep);
+		}
+	}
 	std::vector<ggml_tensor *> order;
 	order.reserve((size_t)gf->n_nodes + extra);
 	for (int j = 0; j < gf->n_nodes; j++) {
 		order.push_back(gf->nodes[j]);
-		auto it = keep.find(gf->nodes[j]);
-		if (it == keep.end()) continue;
-		for (size_t k = 0; k < it->second.size(); k += GGML_MAX_SRC) {
-			ggml_tensor *dep = ggml_view_tensor(c, it->second[k]);
-			pl->keep_views.insert(dep);
-			for (size_t s2 = 0; s2 < GGML_MAX_SRC && k + s2 < it->second.size(); s2++) dep->src[s2] = it->second[k + s2];
-			order.push_back(dep);
-		}
+		order.insert(order.end(), after[(size_t)j].begin(), after[(size_t)j].end());
 	}
 	gf->n_nodes = (int)order.size();
 	std::copy(order.begin(), order.end(), gf->nodes);
