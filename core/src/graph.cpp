@@ -2,7 +2,8 @@
 /* Graphs: program construction from an expression DAG, plan caching, backend selection, substitution (with_inputs, decompositions),
  * synchronous runs and copies. Ported from ext-buffers-graph (graph.c, backend.c). */
 #ifndef _WIN32
-#include <unistd.h>   /* (environ) */
+#include <unistd.h>
+extern char **environ;   /* (POSIX: declared by no header on macOS) */
 #endif
 #include "graph.h"
 #include <algorithm>
