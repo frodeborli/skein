@@ -857,6 +857,7 @@ typedef struct {
 	uint32_t *cand;                    /* positions */
 	uint64_t *mem;                     /* M x M: memory of the block between two candidates, UINT64_MAX: nothing holds it */
 	uint64_t *xmem;                    /* nd x M x M: what the decompositions of the block need beyond that on device d (NULL: nothing) */
+	uint64_t *macts;                   /* (widen round 13) M x M: of mem, the block's activations by the rules (sacc_acts(): no weights, no state) */
 	uint64_t *mem_ip;                  /* (widen round 10) M x M: mem on a device that holds the destinations of in->in_place (ip_dev) */
 	const bool *ip_dev;
 	uint64_t *mem_host;                /* (widen round 10) M x M: mem on a host target (in->host_dev) */
@@ -959,6 +960,21 @@ static uint64_t blk_mem(const dpc *x, int d, size_t i, size_t j)
 	if (x->mem_host && d < (int)x->nd && x->host_dev[d]) return x->mem_host[i * x->M + j];
 	return x->mem[i * x->M + j];
 }
+
+/* (widen round 13) a block's workspace on device d beyond its rules (walk: the largest decomposition's values and scratch), before the fit check has
+ * its own figure: the whole program's figure (graph_bytes, what its backend's allocator lays every value out in, with the block's scratch) bounds it
+ * (a part's values are among the whole's): the figure less the block's activations by the rules (macts; its memory, mem, holds its weights too, and
+ * the figure less those came to nothing for a block with a looked-up table: skein-std ProjectTest's chat took its 593 MB table onto a card it then
+ * did not fit). The
+ * stages (pl_place's conversion) bound a part the same way; the whole program there takes the figure (e8a2e88). Without the bound the DP measured a part on the card by its walk while the whole program on the card had come down to the allocator's
+ * figure (e8a2e88), and a card capped from that never got the part (skein-std SplitTest's capped training step ran on the CPU) */
+static uint64_t part_ws(const dpc *x, const pl_place_in *in, uint32_t d, size_t i, size_t j, uint64_t walk, uint64_t ms)
+{
+	if (!in->graph_bytes || !in->graph_bytes[d] || getenv("SKEIN_PLACE_NO_PART_BOUND")) return walk;
+	const uint64_t rules = x->macts[i * x->M + j], fig = in->graph_bytes[d] + ms, w = fig > rules ? fig - rules : 0;
+	return w < walk ? w : walk;
+}
+
 
 /* the cheapest chain of blocks; usable: the memory each device may use in this attempt. monotone: a device appears at most once, in the order listed */
 static bool run_dp(const dpc *x, bool monotone, const uint64_t *usable, const double *weight, blk *out, uint32_t *nout, double *cost_out)
@@ -1366,7 +1382,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 	const skj *profdoc = NULL;
 	bool ok = false;
 	uint32_t *allow = NULL, *cand = NULL;
-	uint64_t *mem = NULL, *mem_ip = NULL, *mem_host = NULL, *mem_dev[32] = { NULL };
+	uint64_t *mem = NULL, *mem_ip = NULL, *mem_host = NULL, *macts = NULL, *mem_dev[32] = { NULL };
 	uint32_t *bad = NULL;
 	double *tp = NULL, *xt = NULL;
 	blk blks[256], blks_m[256], blks_f[256];
@@ -1659,6 +1675,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 		{ uint32_t m = 0; for (uint32_t q = 0; q <= c.n; q++) if (isc[q]) cand[m++] = q; }
 		efree(isc);
 		mem = emalloc((size_t)M * M * sizeof(uint64_t));
+		macts = ecalloc((size_t)M * M, sizeof(uint64_t));
 		if (in->in_place && in->in_place_dev) mem_ip = emalloc((size_t)M * M * sizeof(uint64_t));
 		if (in->host_dev && (in->input_away || in->out_away)) mem_host = emalloc((size_t)M * M * sizeof(uint64_t));
 		sacc_init(&a, p);
@@ -1674,7 +1691,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 				for (uint32_t k = 0; k < M; k++) t[(size_t)i * M + k] = UINT64_MAX;
 				for (uint32_t q = cand[i]; q < c.n && j < M; q++) {
 					sacc_add(&a, &c, q, is_output, host_take);
-					while (j < M && cand[j] == q + 1) { t[(size_t)i * M + j] = sacc_total(&a, &c, q + 1); j++; }
+					while (j < M && cand[j] == q + 1) { t[(size_t)i * M + j] = sacc_total(&a, &c, q + 1); if (ip == 0) macts[(size_t)i * M + j] = sacc_acts(&a, &c, q + 1); j++; }
 					if (a.weights + a.state + a.maxstep > (maxcap ? maxcap : UINT64_MAX) && !host_take[c.op_step[q]]) break;   /* no device holds more */
 				}
 			}
@@ -1716,7 +1733,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 
 			memset(&x, 0, sizeof x);
 			memcpy(x.mem_dev, mem_dev, sizeof x.mem_dev);
-			x.c = &c; x.is_output = is_output; x.host_take = host_take; x.nd = nd; x.M = M; x.cand = cand; x.mem = mem; x.mem_ip = mem_ip; x.ip_dev = in->in_place_dev; x.mem_host = mem_host; x.host_dev = in->host_dev; x.bad = bad; x.tp = tp; x.pr = pr;
+			x.c = &c; x.is_output = is_output; x.host_take = host_take; x.nd = nd; x.M = M; x.cand = cand; x.mem = mem; x.macts = macts; x.mem_ip = mem_ip; x.ip_dev = in->in_place_dev; x.mem_host = mem_host; x.host_dev = in->host_dev; x.bad = bad; x.tp = tp; x.pr = pr;
 			for (uint32_t d = 0; d < nd; d++) x.maxops[d] = in->devs[d]->max_stage_ops;
 			x.xmem = NULL;
 			if (in->decomp_peak) {   /* per device and block: the largest intermediate of a decomposition that device runs in it (and the largest scratch) */
@@ -1728,7 +1745,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 						uint64_t v = in->decomp_peak[(size_t)c.op_step[q] * nd + d];
 						if (v > mx) mx = v;
 						if (in->step_scratch && in->step_scratch[(size_t)c.op_step[q] * nd + d] > ms) ms = in->step_scratch[(size_t)c.op_step[q] * nd + d];
-						while (j < M && cand[j] == q + 1) { x.xmem[((size_t)d * M + i) * M + j] = mx + ms; j++; }
+						while (j < M && cand[j] == q + 1) { x.xmem[((size_t)d * M + i) * M + j] = part_ws(&x, in, d, i, j, mx + ms, ms); j++; }
 					}
 				}
 			}
@@ -1860,16 +1877,20 @@ done_dp:
 				st[s].decomp = xm;
 				/* (widen round 12) the whole program on one device: at least what its backend's allocator lays it out in (ggml's gallocr, whose free
 				 * blocks fragment: Float16 experts gathered on ggml-cpu took 160 MB where its values' walk peaks at 128) */
-				uint64_t fig = first == 0 && last == c.n && in->graph_bytes && in->graph_bytes[blks[s].dev] ? in->graph_bytes[blks[s].dev] + ms : 0;
+				uint64_t fig = in->graph_bytes && in->graph_bytes[blks[s].dev] ? in->graph_bytes[blks[s].dev] + ms : 0;
+				bool own = first == 0 && last == c.n;
 				/* (widen round 13) a stage of part of the program: the figure the fit check had its backend's allocator give for the stage's own program
-				 * (placement.cpp's stage_fit(), its scratch included), by the same rule */
+				 * (placement.cpp's stage_fit(), its scratch included), by the same rule; until it has one, the whole program's figure bounds the walk
+				 * (as part_ws() in the DP) */
 				for (uint32_t e = 0; e < in->nstage_extra; e++)
 					if (in->stage_extra[e].dev == (uint32_t)blks[s].dev && in->stage_extra[e].first == (uint32_t)c.op_step[first] && in->stage_extra[e].last == (uint32_t)c.op_step[last - 1])
-						fig = in->stage_extra[e].bytes;
+						fig = in->stage_extra[e].bytes, own = true;
 				if (fig) {   /* (its figure covers every value the lowering makes: it takes the place of the walk's, xm, not added to it) */
 					const uint64_t rules = st[s].acts - xm;
-					st[s].acts = rules > fig ? rules : fig;
-					st[s].decomp = st[s].acts - rules;
+					uint64_t w = fig > rules ? fig - rules : 0;
+					if (!own && (w > xm || getenv("SKEIN_PLACE_NO_PART_BOUND"))) w = xm;
+					st[s].acts = rules + w;
+					st[s].decomp = w;
 				}
 			}
 			st[s].cross_out = last < c.n ? c.cross_typ[last] : 0;
@@ -1914,6 +1935,7 @@ done:
 	if (allow) efree(allow);
 	if (cand) efree(cand);
 	if (mem) efree(mem);
+	if (macts) efree(macts);
 	if (mem_ip) efree(mem_ip);
 	for (uint32_t d = 0; d < 32; d++) if (mem_dev[d]) efree(mem_dev[d]);
 	if (mem_host) efree(mem_host);
