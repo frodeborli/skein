@@ -252,3 +252,19 @@ t('layers (round 66): Conv1d, ConvTranspose2d and RMSNorm: PyTorch\'s parameter 
     $ms = (1 + 4 + 9 + 0.25 + 0 + 1) / 6;
     close($rn->compute(['x3' => $v3])->toArray(), [[1 / sqrt($ms + 1.1920928955078125e-7), -2 / sqrt($ms + 1.1920928955078125e-7), 3 / sqrt($ms + 1.1920928955078125e-7), 0.5 / sqrt($ms + 1.1920928955078125e-7), 0.0, 1 / sqrt($ms + 1.1920928955078125e-7)], array_fill(0, 6, 2 / sqrt(4 + 1.1920928955078125e-7))], 1e-6, 'RMSNorm: x / sqrt(mean(x^2) + eps)');
 });
+
+t('AvgPool2d over the whole of an unpadded input (global average pooling, ResNet\'s last) is one sum over both axes, not kh kw one-element slices (widen round 14: 49 slices and adds for a 7 x 7, each slice\'s gradient a padding of the whole): each plane\'s mean, within Float32 rounding', function () {
+    $x = new Input('x', DType::Float32, [2, 3, 7, 7]);
+    $y = new AvgPool2d(7, $x);
+    $v = []; mt_srand(3);
+    for ($i = 0; $i < 2 * 3 * 49; $i++) $v[] = mt_rand() / mt_getrandmax() - 0.5;
+    $g = new Skein\Graph(['y' => $y]);
+    $got = flat(P()->compute($g, ['x' => F($v, [2, 3, 7, 7])])[0]);
+    $ops = P()->stats($g)['plans'][0]['operations'] ?? 0;
+    check($ops > 0 && $ops < 8, "$ops operations (the windows' slices: about 100)");
+    check(count($got) === 6, 'shape: ' . count($got) . ' values');
+    foreach ($got as $p => $g) {
+        $m = array_sum(array_slice($v, 49 * $p, 49)) / 49;
+        check(abs($g - $m) <= 1e-6, "plane $p: $g, the mean $m");
+    }
+});

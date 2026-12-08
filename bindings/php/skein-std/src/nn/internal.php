@@ -16,6 +16,9 @@ function pool2d(Tensor|Expression $x, array|int $kernel, array|int|null $stride,
     if ($ph || $pw) $x = new Pad($x, [[0, 0], [0, 0], [$ph, $ph], [$pw, $pw]], $max ? -INF : 0);
     $ho = intdiv($h + 2 * $ph - $kh, $sh) + 1;
     $wo = intdiv($wd + 2 * $pw - $kw, $sw) + 1;
+    /* (widen round 14) one window over the whole of an unpadded input (global average pooling, ResNet's last): one sum over both axes. As kh kw
+     * one-element slices it was 49 slices and adds for ResNet-50's 7 x 7, each slice's gradient a padding of the whole */
+    if (!$max && $ho === 1 && $wo === 1 && !$ph && !$pw && $kh === $h && $kw === $wd) return new Sum($x, [2, 3], true) / ($kh * $kw);
     $y = null;
     for ($i = 0; $i < $kh; $i++) for ($j = 0; $j < $kw; $j++) {
         $s = new Slice($x, [[null, null], [null, null], [$i, $i + $sh * ($ho - 1) + 1, $sh], [$j, $j + $sw * ($wo - 1) + 1, $sw]]);
