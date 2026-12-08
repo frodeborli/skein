@@ -44,7 +44,7 @@ foreach (['on' => [], 'off' => ['run_graph' => 'off']] as $mode => $o) {
 }
 // no own node: ggml's own graphs, the run not captured whole
 $g2 = new Graph(['y' => new Tanh(new MatMul(new Input('x', DType::Float16, [null, $N]), $m))]);
-$p2 = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0']);
+$p2 = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0', 'mv16' => 'off']);   // (ternary round 7: a product of 4 rows of a small weight is the plugin's own node by default)
 foreach (range(1, 4) as $k) $p2->compute($g2, ['x' => Buffer::fromString(pack('g*', ...array_fill(0, 4 * $N, $k / 8)))->view(DType::Float32, [4, $N])->convert(DType::Float16)]);
 $i = $info($p2, $g2);
 echo 'no own node: ', array_sum(array_column($i, 'run_graph_captures')) ? 'captured' : 'not captured', "\n";

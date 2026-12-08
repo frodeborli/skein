@@ -1,5 +1,5 @@
 --TEST--
-ggml-cuda, ternary round 7: a Float16, BFloat16 or Float32 weight of few rows times 2 to 16 activation rows is the plugin's own product (mv_f16.cuh: each product exact, Float32 sums), not ggml-cuda's tile kernel on fewer blocks than the device has SMs: within Float32 summation of the exact product (ggml's kernel rounds the activation to Float16, much farther off), more plugin nodes than with option mv16=off (ggml's); weight rows not a multiple of a block's (50); 1 row and 17 rows not this product
+ggml-cuda, ternary round 7: a Float16, BFloat16 or Float32 weight of few rows times 2 to 16 activation rows is the plugin's own product (mv_f16.cuh: each product exact, Float32 sums), not ggml-cuda's tile kernel on fewer blocks than the device has SMs: within Float32 summation of the exact product (ggml's kernel rounds the activation to Float16, much farther off), more plugin nodes than with option mv16=off (ggml's); weight rows not a multiple of a block's (50); 1 row not this product; 17 rows of a Float16 weight go in parts of 16 rows (round 84), and the first part is (BFloat16 and Float32 weights of 17 rows: other paths)
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin');
 if (!in_array('ggml-cuda:0', Skein\backends()['ggml'], true)) die('skip needs ggml-cuda'); ?>
@@ -48,13 +48,13 @@ Float16, 96 weight rows, 2 rows: the plugin's product, within Float32 sums
 Float16, 96 weight rows, 3 rows: the plugin's product, within Float32 sums
 Float16, 96 weight rows, 8 rows: the plugin's product, within Float32 sums
 Float16, 96 weight rows, 16 rows: the plugin's product, within Float32 sums
-Float16, 96 weight rows, 17 rows: not the plugin's
+Float16, 96 weight rows, 17 rows: the plugin's product, within Float32 sums
 Float16, 50 weight rows, 1 rows: not the plugin's
 Float16, 50 weight rows, 2 rows: the plugin's product, within Float32 sums
 Float16, 50 weight rows, 3 rows: the plugin's product, within Float32 sums
 Float16, 50 weight rows, 8 rows: the plugin's product, within Float32 sums
 Float16, 50 weight rows, 16 rows: the plugin's product, within Float32 sums
-Float16, 50 weight rows, 17 rows: not the plugin's
+Float16, 50 weight rows, 17 rows: the plugin's product, within Float32 sums
 BFloat16, 96 weight rows, 1 rows: not the plugin's
 BFloat16, 96 weight rows, 2 rows: the plugin's product, within Float32 sums
 BFloat16, 96 weight rows, 3 rows: the plugin's product, within Float32 sums

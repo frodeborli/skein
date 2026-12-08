@@ -1951,8 +1951,8 @@ struct Tr {
 			&& xa->ne[2] == 1 && xa->ne[3] == 1 && parts > 1 && parts * ts < ts + 8 && ggml_is_contiguous(xa)) {
 			std::vector<ggml_tensor *> ps;
 			for (int64_t c0 = 0; c0 < xa->ne[1]; c0 += 16) {
-				ggml_tensor *pr = ggml_mul_mat(g, wt, ggml_view_2d(g, xa, xa->ne[0], std::min<int64_t>(16, xa->ne[1] - c0), xa->nb[1], (size_t)c0 * xa->nb[1]));
-				ggml_mul_mat_set_prec(pr, GGML_PREC_F32);
+				/* (each part as a product of its rows alone: the plugin's own kernel where it takes them, ternary round 7) */
+				ggml_tensor *pr = mul_mat_f32(wt, ggml_view_2d(g, xa, xa->ne[0], std::min<int64_t>(16, xa->ne[1] - c0), xa->nb[1], (size_t)c0 * xa->nb[1]), nullptr, prec);
 				ps.push_back(pr);
 			}
 			while (ps.size() > 1) {
