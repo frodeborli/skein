@@ -15,7 +15,7 @@ $targets = array_values(array_filter(Skein\backends()['ggml'], fn($d) => in_arra
 $ref = new Skein\Project(backend: 'reference');
 $x = new Input('x', DType::Float32, [3, 37, 200]); $r = new Input('r', DType::Float32, [3, 37, 200]);
 $w = new Input('w', DType::Float32, [200]); $b = new Input('b', DType::Float32, [200]);
-$in = ['x' => vis_rand([3, 37, 200], 2.0, null, 0.5), 'r' => vis_rand([3, 37, 200]), 'w' => vis_rand([200], 1.0, null, 1.0), 'b' => vis_rand([200])];
+$all = ['x' => vis_rand([3, 37, 200], 2.0, null, 0.5), 'r' => vis_rand([3, 37, 200]), 'w' => vis_rand([200], 1.0, null, 1.0), 'b' => vis_rand([200])];
 $cases = [
     'layer_norm' => fn() => new Graph(grad(new Sum(new Mul(new LayerNorm($x, $w, $b), $r)), ['x' => $x, 'w' => $w, 'b' => $b])),
     'gelu' => fn() => new Graph(grad(new Sum(new Mul(new Gelu($x), $r)), ['x' => $x])),
@@ -24,6 +24,7 @@ $cases = [
 $bad = 0;
 foreach ($cases as $name => $make) {
     $g = $make();
+    $in = array_intersect_key($all, $g->inputs);
     $want = array_map('vis_flat', $ref->compute($g, $in));
     foreach ($targets as $d) {
         $p = new Skein\Project(backend: 'ggml', options: ['device' => $d], prefer: 'accuracy');
@@ -37,7 +38,7 @@ foreach ($cases as $name => $make) {
         putenv('SKEIN_NO_NORM_GELU_GRAD=1');
         $g2 = $make();
         $p2 = new Skein\Project(backend: 'ggml', options: ['device' => $d], prefer: 'accuracy');
-        $p2->compute($g2, $in);
+        $p2->compute($g2, array_intersect_key($in, $g2->inputs));   /* (the decomposition's gradient reads no bias) */
         $nodes[] = $p2->plan($g2)['plans'][0]['info']['nodes'];
         putenv('SKEIN_NO_NORM_GELU_GRAD');
         if (!($nodes[0] < $nodes[1])) { $bad++; echo "$name on $d: not fewer nodes than the decomposition's gradient: ", json_encode($nodes), "\n"; }

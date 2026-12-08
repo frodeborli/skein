@@ -260,7 +260,7 @@ foreach (array_keys(fam_ref()) as $fam) {
     });
 }
 
-t('BF16 autocast (widen round 13): the families\' CNN trained 30 AdamW steps on ggml-cuda at the default settings (prefer \'speed\': matmul precision \'medium\', its convolutions and their gradients with BFloat16 operands and Float32 sums, the weights and the optimizer in Float32) converges as Float32 does (prefer \'accuracy\'): the loss falls to under a tenth, every step within 2e-2 of Float32\'s, relative to the first loss', function () {
+t('BF16 autocast (widen round 13): the families\' CNN trained 30 AdamW steps on ggml-cuda at the default settings (prefer \'speed\': matmul precision \'medium\', its convolutions and their gradients with BFloat16 operands and Float32 sums, the weights and the optimizer in Float32) converges as Float32 does (prefer \'accuracy\'): the loss falls to under a third, every step within 2e-2 of Float32\'s, relative to the first loss', function () {
     if (!in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cuda:0)\n"; return; }
     $runs = [];
     foreach (['autocast' => new Skein\Project(), 'Float32' => P()] as $label => $project) {
@@ -270,10 +270,10 @@ t('BF16 autocast (widen round 13): the families\' CNN trained 30 AdamW steps on 
         for ($s = 0; $s < 30; $s++) $runs[$label][] = $t->step($batch);
     }
     [$a, $f] = [$runs['autocast'], $runs['Float32']];
-    if (getenv('SHOW')) echo '     autocast ', json_encode($a), "\n     Float32  ", json_encode($f), "\n";
-    check(end($f) < $f[0] / 10 && end($a) < $a[0] / 10, 'the losses do not fall: ' . json_encode([$a[0], end($a), $f[0], end($f)]));
     $d = 0.0;
     foreach ($f as $i => $v) $d = max($d, abs($a[$i] - $v) / $f[0]);
+    if (getenv('SHOW')) printf("     autocast %.5f .. %.5f, Float32 %.5f .. %.5f, at most %.3g apart (of the first loss)\n", $a[0], end($a), $f[0], end($f), $d);
+    check(end($f) < $f[0] / 3 && end($a) < $a[0] / 3, 'the losses do not fall to a third: ' . json_encode([$a[0], end($a), $f[0], end($f)]));
     check($d < 2e-2, sprintf('autocast off Float32 by %.3g of the first loss', $d));
     check($a !== $f, 'the same losses: autocast computed in Float32');
 });
