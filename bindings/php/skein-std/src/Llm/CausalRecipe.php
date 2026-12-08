@@ -64,4 +64,31 @@ abstract class CausalRecipe extends \Skein\Recipe
         foreach ($this->stateSpec($cap, $pool) as $k => [$dt, $shape]) $state[$k] = new Input($k, $dt, $shape);
         return new Graph($this->decoder(new Input('tokens', DType::Int64, [$rows, $t]), new Input('positions', DType::Int64, [$rows]), new Input('slots', DType::Int64, [$rows]), $state));
     }
+
+    /**
+     * (archs round 11) What the recipe's decoder became, for a host to read: its standard-library calls that libskein turned into named operations
+     * (a backend has a kernel for those: rmsNorm, rope, attentionSlots, gatedDeltaRule ...) with how many times each, and the build's other notes
+     * (loops run element by element, parts of a computation read or skipped). A recipe that writes out what a named operation would do shows as
+     * fewer named operations; its time is in the primitives a backend runs one by one.
+     *
+     * @return array{named: array<string, int>, notes: list<string>}
+     */
+    public function explain(): array
+    {
+        $this->explaining = true;
+        $this->explained = [];
+        try { $this->step('batch', 'seq', 16, 1); }
+        finally { $this->explaining = false; }
+        $named = $notes = [];
+        foreach ($this->explained as $msg) {
+            foreach (explode('; ', $msg) as $part) {
+                if (preg_match('/^(?:built; )?the standard library\'s calls that became libskein\'s named operations: (.*)$/', $part, $m)) {
+                    preg_match_all('/(\w+) (\d+)/', $m[1], $all, PREG_SET_ORDER);
+                    foreach ($all as [, $n, $c]) $named[$n] = ($named[$n] ?? 0) + (int)$c;
+                } elseif ($part !== 'built') $notes[] = $part;
+            }
+        }
+        ksort($named);
+        return ['named' => $named, 'notes' => $notes];
+    }
 }

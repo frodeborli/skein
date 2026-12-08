@@ -27,6 +27,11 @@ abstract class Recipe
      *  activations the graph's setting 'numerics' resolves per device: give the graph that setting when it is added to a project) */
     public string $numerics = 'exact';
 
+    /** whether call() asks the build for its notes, and keeps their messages in $explained (explain()) */
+    protected bool $explaining = false;
+    /** @var list<string> */
+    protected array $explained = [];
+
     /** @var array<string, \Closure> the record `w`: a Closure per tensor */
     private array $w = [];
     private string $cfgFile;
@@ -63,6 +68,12 @@ abstract class Recipe
         return (self::$root ?? dirname(__DIR__, 4) . '/models') . '/' . static::RECIPE;
     }
 
+    /** the recipe file this instance runs: the facade's (path()); a recipe given as a file (Skein\Llm\FileRecipe) is its own */
+    protected function file(): string
+    {
+        return static::path();
+    }
+
     /**
      * The recipe's function $fn of the config, called with $literals (values known when building: ints, floats, bools, strings, DTypes) and, when
      * it returns a function (a model: decoder(cfg) => (tokens, ...) => ...), that function called with $tensors (and the weights as `w`).
@@ -71,10 +82,12 @@ abstract class Recipe
      */
     protected function call(string $fn, array $literals = [], ?array $tensors = null, array $options = []): array
     {
-        $path = static::path();
+        $path = $this->file();
         $args = implode('', array_map(fn($v) => ', ' . self::literal($v), $literals));
         $src = 'skein 1; use ' . json_encode($path) . " $fn; use " . json_encode($this->cfgFile) . " as cfg; $fn(cfg$args)";
-        return \Skein\lang\build(dirname($path) . '/(facade).skein', $tensors === null ? [] : $tensors + ['w' => $this->w], $src, $options + ['checks' => $this->checks, 'numerics' => $this->numerics]);
+        $r = \Skein\lang\build(dirname($path) . '/(facade).skein', $tensors === null ? [] : $tensors + ['w' => $this->w], $src, $options + ['checks' => $this->checks, 'numerics' => $this->numerics] + ($this->explaining ? ['explain' => true] : []));
+        if ($this->explaining) array_push($this->explained, ...array_column($r['notes'], 'message'));
+        return $r;
     }
 
     private static function literal(mixed $v): string

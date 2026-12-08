@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// The dense decoder-only transformer of the Llama family (archs round 11): RMSNorm, grouped query attention with rotary embeddings (the halves
+// rotated: a Hugging Face checkpoint's layout, and the GGUF files of architectures whose weights llama.cpp does not permute: qwen2, qwen3), a
+// SwiGLU MLP. Llama 2, Mistral, SmolLM2, Qwen2 (biases of the q, k, v projections), Qwen3 (RMSNorm of each head's query and key). Not here: rotary
+// scaling (llama3, yarn, linear: Llama 3.1 and 3.2 need the class), sliding windows, mixtures of experts.
+//
+// The step of continuous batching as qwen3_5.skein's: decoder(cfg) takes b rows of t tokens at positions[r] .. in slots[r] of the pools k.<l> and
+// v.<l> (one pair per layer, [pool, cap, kv heads, head dim]); states() makes the pools. w: the checkpoint's tensors by their Hugging Face names;
+// the host gives vectors in Float32 and matrices in the dtype it holds them in. Computes in Float32.
+skein 1;
+
+_dims(cfg) {
+    let rope = (key, otherwise) => has(cfg, "rope_parameters") && has(cfg.rope_parameters, key) ? cfg.rope_parameters[key] : has(cfg, key) ? cfg[key] : otherwise;
+    assert(!has(cfg, "rope_scaling") || has(cfg.rope_scaling, "rope_type") && cfg.rope_scaling.rope_type == "default" || has(cfg.rope_scaling, "type") && cfg.rope_scaling.type == "default",
+        "llama.skein: rotary scaling is not implemented here (rope_scaling)");
+    assert(!has(cfg, "rope_parameters") || !has(cfg.rope_parameters, "rope_type") || cfg.rope_parameters.rope_type == "default", "llama.skein: rotary scaling is not implemented here (rope_parameters)");
+    assert(!has(cfg, "rope_interleaved") || !cfg.rope_interleaved, "llama.skein: the rotary embedding of adjacent pairs (a GGUF llama file) is not implemented here");
+    assert(!has(cfg, "sliding_window") || cfg.sliding_window == 0, "llama.skein: sliding windows are not implemented here");
+    assert(!has(cfg, "num_experts"), "llama.skein: mixtures of experts are not implemented here");
+    {
+        layers: cfg.num_hidden_layers, h: cfg.num_attention_heads, kvh: cfg.num_key_value_heads,
+        d: has(cfg, "head_dim") ? cfg.head_dim : intdiv(cfg.hidden_size, cfg.num_attention_heads),
+        theta: rope("rope_theta", 10000.0), eps: has(cfg, "rms_norm_eps") ? cfg.rms_norm_eps : 1e-5
+    }
+}
+
+// the key and value pools of pool sequences of up to cap positions: k.<l> and v.<l> of layer l (zeros)
+states(cfg, cap: int, pool: int, kvDtype, stateDtype) {
+    let m = _dims(cfg);
+    let s = {};
+    foreach sequential (0 to m.layers - 1 as l) {
+        s[`k.${l}`] = zeros([pool, cap, m.kvh, m.d], kvDtype);
+        s[`v.${l}`] = zeros([pool, cap, m.kvh, m.d], kvDtype);
+    }
+    s
+}
+
+// x through the linear layer `name` of w: a dense weight (name.weight) with its bias when it has one, or a 4-bit one of compressed-tensors
+_lin(x, w, name) {
+    let y = if (has(w, `${name}.weight_packed`)) {
+        linear4(x, w[`${name}.weight_packed`], w[`${name}.weight_scale`], w[`${name}.weight_zero_point`])
+    } else { x @ f32(w[`${name}.weight`]).transpose() };
+    has(w, `${name}.bias`) ? y + f32(w[`${name}.bias`]) : y
+}
+
+decoder(cfg) => (tokens: i64[b, t], positions: i64[b], slots: i64[b], w, state) => {
+    let m = _dims(cfg);
+    let p = has(w, "model.language_model.embed_tokens.weight") ? "model.language_model." : "model.";
+    let lw = (l, rest) => w[`${p}layers.${l}.${rest}`];
+    let norm = (x, weight) => rmsNorm(x, f32(weight), eps: m.eps);
+    let embed = w[`${p}embed_tokens.weight`];
+    let x = f32(foreach (tokens as row) => take(embed, row, axis: 0));   // [b, t, hidden]
+    let pos = reshape(reshape(positions, [b, 1]) + range(t), [b, 1, t]);
+    let st = state;
+    let pending = zeros([b, t, cfg.hidden_size], f32);
+    foreach sequential (0 to m.layers - 1 as l) {
+        if (l > 0) { x = x + pending; }
+        let h = norm(x, lw(l, "input_layernorm.weight"));
+        let heads = (name, n) => reshape(h._lin(w, `${p}layers.${l}.self_attn.${name}`), [b, t, n, m.d]);
+        let headNorm = (y, name) => has(w, `${p}layers.${l}.self_attn.${name}.weight`) ? norm(y, lw(l, `self_attn.${name}.weight`)) : y;
+        let q = permute(headNorm(heads("q_proj", m.h), "q_norm"), [0, 2, 1, 3]);
+        let k = permute(headNorm(heads("k_proj", m.kvh), "k_norm"), [0, 2, 1, 3]);
+        let qr = permute(rope(q, pos, theta: m.theta), [0, 2, 1, 3]);
+        let kr = permute(rope(k, pos, theta: m.theta), [0, 2, 1, 3]);
+        let a = attentionSlots(qr, kr, heads("v_proj", m.kvh), st[`k.${l}`], st[`v.${l}`], positions, slots);
+        st[`k.${l}`] = a.k;
+        st[`v.${l}`] = a.v;
+        x = x + reshape(a.out, [b, t, m.h * m.d])._lin(w, `${p}layers.${l}.self_attn.o_proj`);
+        let mh = norm(x, lw(l, "post_attention_layernorm.weight"));
+        pending = (silu(mh._lin(w, `${p}layers.${l}.mlp.gate_proj`)) * mh._lin(w, `${p}layers.${l}.mlp.up_proj`))._lin(w, `${p}layers.${l}.mlp.down_proj`);
+    }
+    let last = (y) => reshape(y.slice(t - 1, 1, axis: 1), [b, cfg.hidden_size]);
+    let final = norm(last(x) + last(pending), w[`${p}norm.weight`]);
+    let head = has(w, "lm_head.weight") ? w["lm_head.weight"] : embed;
+    let logits = final @ f32(head).transpose();
+    {
+        logits: logits, next: foreach (logits as row) => argmax(row), out: st
+    }
+};

@@ -31,15 +31,20 @@ function qwen3_5(Weights $weights, array $config, DType $dtype = DType::Float32)
  *        exact elsewhere; every other product is exact under all three
  * @param ?Weights $weights a model directory's weights read through another Weights (Skein\train\Parameters: the parameters as inputs, for training)
  * @param ?\Skein\Project $project the model's runtime, with $name, $rank, $slots, $devices and $settings: CausalLM::__construct() (Project::load() gives them)
+ * @param ?string $recipe (archs round 11) a SkeinLang decoder (a .skein file: Skein\Llm\CausalRecipe's contract) that builds the model instead of a PHP class: a RecipeLM over
+ *        the checkpoint's tensors under the names the recipe reads (a directory's: the Hugging Face names; a GGUF file's: the same, or its own when the recipe is for an
+ *        architecture Skein has no mapping for). Null: the directory's model.skein when it has one, else the class of its model_type
  */
 function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'auto', ?Weights $weights = null, ?\Skein\Project $project = null, ?string $name = null,
-    string $rank = 'normal', int|string|null $slots = null, ?string $devices = null, array $settings = []): CausalLM
+    string $rank = 'normal', int|string|null $slots = null, ?string $devices = null, array $settings = [], ?string $recipe = null): CausalLM
 {
     $rt = ['numerics' => $numerics, 'project' => $project, 'name' => $name, 'rank' => $rank, 'slots' => $slots, 'devices' => $devices, 'settings' => $settings];
     /* (round 83) the dense weights held in $dtype, the activations in Float32 (llama.cpp's F16 model): a product reads the narrow weight as it is,
      * no cast of an activation around every operation. A model being trained (its weights Skein\train\Parameters) computes in $dtype, as before */
     $compute = $weights instanceof \Skein\train\Parameters ? $dtype : DType::Float32;
     $rt += ['weightDtype' => $dtype];
+    if ($recipe === null && is_dir($dir) && is_file("$dir/model.skein")) $recipe = "$dir/model.skein";
+    if ($recipe !== null) return recipe_model($dir, $recipe, $dtype, $compute, $numerics, $weights, $rt);
     if (is_file($dir) && str_ends_with(strtolower($dir), '.gguf')) {   /* a GGUF file: its tensors under the Hugging Face names, its metadata as the configuration */
         $weights = new \Skein\gguf\Weights($dir);
         if (in_array($weights->arch, ['bert', 'nomic-bert'], true)) throw new \RuntimeException("$dir is an embedding encoder ({$weights->arch}): Skein\\models\\encoder() loads those");
@@ -79,6 +84,46 @@ function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'au
     };
     $m->source = $dir;
     if (isset($note)) $m->cacheNote = $note;
+    return $m;
+}
+
+/**
+ * (archs round 11) A recipe's test run against a loaded model: $test is the test file's content (skein-recipes' *.test.json: prompt_ids and output_ids, sampling
+ * "greedy"; a path to the file reads it) and the model decodes greedily from prompt_ids for as many tokens as output_ids has. The result: ok, expected, got,
+ * and first_difference (the index of the first token that differs, null when they all match). The model is whatever load() gave: the recipe's, or a class for
+ * the same checkpoint to compare against. $options: the Generator's (default: its backend choice)
+ *
+ * @return array{ok: bool, expected: list<int>, got: list<int>, first_difference: ?int}
+ */
+function verify(CausalLM $model, array|string $test, array $options = []): array
+{
+    if (is_string($test)) $test = json_decode(file_get_contents($test), true, 512, JSON_THROW_ON_ERROR);
+    if (($test['sampling'] ?? 'greedy') !== 'greedy') throw new \InvalidArgumentException("verify(): sampling '{$test['sampling']}' is not greedy");
+    $want = array_map('intval', $test['output_ids'] ?? throw new \InvalidArgumentException('verify(): the test has no output_ids'));
+    $prompt = array_map('intval', $test['prompt_ids'] ?? throw new \InvalidArgumentException('verify(): the test has no prompt_ids'));
+    $got = iterator_to_array((new Generator($model, count($prompt) + count($want) + 1, $options))->generate($prompt, count($want)), false);
+    $at = null;
+    foreach ($want as $i => $t) if (($got[$i] ?? null) !== $t) { $at = $i; break; }
+    return ['ok' => $at === null && count($got) === count($want), 'expected' => $want, 'got' => $got, 'first_difference' => $at];
+}
+
+/** (archs round 11) a RecipeLM of the checkpoint $dir (a model directory or a GGUF file) run by the recipe file $recipe: load()'s $recipe */
+function recipe_model(string $dir, string $recipe, DType $dtype, DType $compute, string $numerics, ?Weights $weights, array $rt): RecipeLM
+{
+    if (is_file($dir) && str_ends_with(strtolower($dir), '.gguf')) {
+        $weights = new \Skein\gguf\Weights($dir, own: true);
+        $config = $weights->config();
+        $cache = DType::Float16;
+    } else {
+        $config = internal\config($dir);
+        $weights ??= new Weights($dir);
+        $cache = $dtype;
+    }
+    if ($numerics === 'llama.cpp' && !$weights instanceof \Skein\gguf\Weights) throw new \ValueError("numerics 'llama.cpp' is for GGUF files");
+    $r = new \Skein\Llm\FileRecipe($recipe, $weights, $config, $dtype, $cache, $numerics);
+    $m = new RecipeLM($weights, $config, $r, $compute, $cache, ...['slots' => 1] + array_filter($rt, fn($v, $k) => $k !== 'slots' || $v !== null, ARRAY_FILTER_USE_BOTH));   // (a recipe's decoder is the batch form: one slot unless asked for more)
+    if ($weights instanceof \Skein\gguf\Weights) $m->cacheLayout = 'positions';   // (llama.cpp's layout of the caches)
+    else $m->source = $dir;
     return $m;
 }
 

@@ -28,20 +28,28 @@ final class Weights extends \Skein\safetensors\Weights
     ];
     private const GLOBAL = ['token_embd' => 'model.embed_tokens', 'output_norm' => 'model.norm', 'output' => 'lm_head', 'rope_freqs' => 'model.rope_freqs', 'per_layer_token_embd' => 'model.embed_tokens_per_layer', 'per_layer_model_proj' => 'model.per_layer_model_projection', 'per_layer_proj_norm' => 'model.per_layer_projection_norm', 'rope_factors_short' => 'model.rope_factors_short', 'rope_factors_long' => 'model.rope_factors_long'];
 
-    public function __construct(string $path)
+    /** (archs round 11) whether the architecture has no mapping here and the file is read under its own tensor names (the $own argument) */
+    public readonly bool $own;
+
+    /**
+     * @param bool $own (archs round 11) accept an architecture that has no mapping here (a recipe for it reads the file: load()'s `recipe`): its tensors keep their
+     *        GGUF names (token_embd.weight, blk.0.attn_q.weight ...) and config() is its metadata as a record, see ownConfig(). Architectures with a mapping are unchanged
+     */
+    public function __construct(string $path, bool $own = false)
     {
         $this->file = new GgufFile($path);
         $this->arch = (string)($this->file->metadata['general.architecture'] ?? '');
         $this->family = self::ALIAS[$this->arch] ?? $this->arch;
-        if (!in_array($this->arch, self::ARCHS, true)) {
-            throw new \RuntimeException("$path: the GGUF architecture '{$this->arch}' has no mapping to a model builder here (" . implode(', ', self::ARCHS) . ")");
+        $this->own = $own && !in_array($this->arch, self::ARCHS, true);
+        if (!$this->own && !in_array($this->arch, self::ARCHS, true)) {
+            throw new \RuntimeException("$path: the GGUF architecture '{$this->arch}' has no mapping to a model builder here (" . implode(', ', self::ARCHS) . "); a SkeinLang recipe for it loads the file under its own tensor names: Skein\\models\\load(\$path, recipe: ...)");
         }
         $entries = [];
         $blocks = $this->blocks();
         foreach ($this->file->tensors as $name => $t) {
             // (round 98) the blocks after the model's (Qwen3.5/3.6 files with the multi-token-prediction block, nextn_predict_layers: its
             // blk.<n>.nextn.*): kept under their GGUF names, read by nothing yet
-            $hf = (in_array($this->arch, self::ENCODERS, true) ? $name : null) ?? ($this->arch === 'clip' ? self::visionName($name) : null) ?? self::hfName($name, $this->family, isset($this->file->metadata["{$this->arch}.expert_count"])) ?? (str_starts_with($name, 'v.') || str_starts_with($name, 'mm.') ? "vision.gguf.$name" : null) ?? (preg_match('/^blk\.(\d+)\./', $name, $mm) && (int)$mm[1] >= $blocks ? "mtp.gguf.$name"
+            $hf = $this->own ? $name : (in_array($this->arch, self::ENCODERS, true) ? $name : null) ?? ($this->arch === 'clip' ? self::visionName($name) : null) ?? self::hfName($name, $this->family, isset($this->file->metadata["{$this->arch}.expert_count"])) ?? (str_starts_with($name, 'v.') || str_starts_with($name, 'mm.') ? "vision.gguf.$name" : null) ?? (preg_match('/^blk\.(\d+)\./', $name, $mm) && (int)$mm[1] >= $blocks ? "mtp.gguf.$name"
                 : throw new \RuntimeException("$path: no mapping for the tensor '$name'"));
             $e = ['file' => $path, 'shape' => $t['shape'], 'offset' => $t['offset'], 'length' => $t['length'], 'dtypeName' => $t['typeName'], 'dtype' => self::DENSE[$t['typeName']] ?? null];
             if (isset(self::QUANT[$t['typeName']])) {
@@ -197,6 +205,7 @@ final class Weights extends \Skein\safetensors\Weights
     {
         $m = $this->file->metadata;
         $a = $this->arch;
+        if ($this->own) return $this->ownConfig();
         $f = $this->family;
         $hidden = (int)$m["$a.embedding_length"];
         $first = fn($v) => is_array($v) ? (int)max($v) : (int)$v;   // (Gemma 4: per-layer arrays)
@@ -269,6 +278,32 @@ final class Weights extends \Skein\safetensors\Weights
             'bos_token_id' => $m['tokenizer.ggml.bos_token_id'] ?? null,
             'eos_token_id' => $m['tokenizer.ggml.eos_token_id'] ?? null,
         ];
+    }
+
+    /**
+     * (archs round 11) The metadata of a file of an architecture without a mapping as the recipe's cfg: "<arch>.a.b" is cfg.a.b (a record, nested at each dot:
+     * cfg.attention.head_count, cfg.rope.freq_base), "general.x" is cfg.general.x, the tokenizer's arrays are left out (tokenizer()); and the keys the host
+     * itself reads: model_type (the architecture's name), vocab_size, hidden_size (embedding_length) and num_hidden_layers (block_count)
+     */
+    private function ownConfig(): array
+    {
+        $out = [];
+        foreach ($this->file->metadata as $k => $v) {
+            if (str_starts_with($k, 'tokenizer.')) continue;
+            if (str_starts_with($k, $this->arch . '.')) $k = substr($k, strlen($this->arch) + 1);
+            $at = &$out;
+            $path = explode('.', $k);
+            $leaf = array_pop($path);
+            foreach ($path as $p) {
+                if (isset($at[$p]) && !is_array($at[$p])) continue 2;   // (a value where a record is wanted: the shorter key wins)
+                $at = &$at[$p];
+            }
+            if (!isset($at[$leaf]) || !is_array($at[$leaf])) $at[$leaf] = $v;
+            unset($at);
+        }
+        $m = $this->file->metadata;
+        return $out + ['model_type' => $this->arch, 'hidden_size' => (int)($m["{$this->arch}.embedding_length"] ?? 0), 'num_hidden_layers' => (int)($m["{$this->arch}.block_count"] ?? 0),
+            'vocab_size' => (int)($m["{$this->arch}.vocab_size"] ?? count($m['tokenizer.ggml.tokens'] ?? []))];
     }
 
     public function tokenizer(): \Skein\tokenizers\Tokenizer
