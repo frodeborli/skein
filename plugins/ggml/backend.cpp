@@ -9363,7 +9363,14 @@ uint64_t plan_need(const Plan *pl)
 {
 	uint64_t b = pl->compute_bytes + vis_scratch(pl);
 	for (ggml_context *c : { pl->wctx, pl->ictx })
-		for (ggml_tensor *t = c ? ggml_get_first_tensor(c) : nullptr; t; t = ggml_get_next_tensor(c, t)) if (t->data != lazy_mark) b += ggml_nbytes(t);
+		for (ggml_tensor *t = c ? ggml_get_first_tensor(c) : nullptr; t; t = ggml_get_next_tensor(c, t)) {
+			if (t->data == lazy_mark) continue;
+			/* (widen round 13) what the tensor takes in its buffer: its allocation size padded to the buffer's alignment, as ggml lays the tensors of
+			 * a context out (the placement rounds each weight so since round 12; the memory gate's RNN forward on ggml-cuda, 1 KB of small weights,
+			 * held 0.487 of its estimate counting the bare bytes) */
+			if (t->buffer) b += GGML_PAD(ggml_backend_buffer_get_alloc_size(t->buffer, t), ggml_backend_buffer_get_alignment(t->buffer));
+			else b += ggml_nbytes(t);
+		}
 	return b;
 }
 
