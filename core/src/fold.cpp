@@ -539,7 +539,7 @@ const sk_program *fold_recipe_of(const DLManagedTensorVersioned *t)
 	return it == by_data.end() ? nullptr : &it->second->recipe->prog->p;
 }
 
-Bound *bound_folded(sk_context *ctx, Bound *b)
+Bound *bound_folded(sk_context *ctx, Bound *b, bool stage)
 {
 	if (no_fold()) return b;
 	auto have = b->expanded.find("\x01fold");
@@ -595,21 +595,29 @@ Bound *bound_folded(sk_context *ctx, Bound *b)
 		 * weight reads the weight); folded in, the result was a new layout the ggml plugin copied back at upload, a weight made there that
 		 * reside('drop') kept in host memory: ProjectTest 'weights moved to host memory and back', qwen3_5-tiny's reordered GDN weights) */
 		const bool layout = s.op == SKOP_PERMUTE_DIMS || s.op == SKOP_BROADCAST_TO || s.op == SKOP_SLICE;
-		if (real[i] && leaf[i] && !layout && step_bytes(s) <= std::max(in_bytes(i), (uint64_t)1 << 20)) { roots.push_back(i); return; }
+		/* (ternary round 8) a placed stage's: only parts that read a weight. A table made from nothing (an attention's causal mask) depends only
+		 * on the shapes; folded per stage it was a captured tensor per shape, held and uploaded besides the weights */
+		const uint64_t wb = in_bytes(i);
+		if (real[i] && leaf[i] && !layout && (!stage || wb > 0) && step_bytes(s) <= std::max(wb, (uint64_t)1 << 20)) { roots.push_back(i); return; }
 		for (uint32_t j = 0; j < s.noperands; j++) choose((uint32_t)s.operands[j]);
 	};
 	for (uint32_t i = 0; i < n; i++) if (cst[i] && used_live[i] && !out[i]) choose(i);
 	if (roots.empty()) { b->expanded["\x01fold"].reset(); return b; }
 	std::map<const sk_expr *, sk_expr *> rep;
 	std::vector<sk_expr *> made;
+	/* (ternary round 8) one captured tensor per folded value: the same part made by several decompositions (each attention's mask, each layer's
+	 * 1 + w of one weight) is one weight of the program, not one per use (a plan held and uploaded each separately) */
+	std::map<const Folded *, sk_expr *> one;
 	for (uint32_t r : roots) {
 		sk_expr *x = P.step_expr[r];
 		std::shared_ptr<Folded> f = fold_part(x);
 		if (!f) continue;
+		if (auto it = one.find(f.get()); it != one.end()) { rep[x] = it->second; continue; }
 		DLManagedTensorVersioned *v = view_of(f->t, folded_release, new std::shared_ptr<Folded>(f));
 		sk_expr *e = tensor_new(ctx, v);
 		if (!e) { v->deleter(v); clear_error(); continue; }
 		rep[x] = e;
+		one[f.get()] = e;
 		made.push_back(e);
 	}
 	Bound *nb = nullptr;

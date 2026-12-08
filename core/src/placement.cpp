@@ -1188,6 +1188,7 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 
 /* a stage whose backend does not claim some of its named operations: the stage's expressions (its inputs as placeholders "#<step>"), those operations
  * replaced by their decompositions (again on the result until the backend claims every named step left), and the stage's program made from that */
+uint64_t dl_bytes(const DLManagedTensorVersioned *t);
 static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 {
 	const sk_program *p = pl->prog, *sp = &st->sub.p;
@@ -1312,6 +1313,13 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 		cur = slot.get();
 		cp_prog = at_size(cur);
 	}
+	/* (ternary round 8) the parts of weights only that the decompositions made, folded into weights of their own, as on one device (an
+	 * rms_norm's 1 + w ran at every step of a stage that decomposed it): one captured tensor per value, counted with the stage's weights below.
+	 * Not the tables made from nothing (an attention's causal mask: per shape, not a weight) */
+	std::set<int32_t> read_before;   /* (the program's params the stage read before: those it reads no more are not its weights) */
+	for (sk_expr *pe : cur->params)
+		for (uint32_t q = 0; q < p->nsteps; q++) if (p->steps[q].kind == SK_STEP_PARAM && g->step_expr[q] == pe) { read_before.insert(p->steps[q].index); break; }
+	cur = bound_folded(ctx, cur, true);
 	/* the stage's program: the bound's, with where its inputs, params and scalars come from */
 	const Prog *bp = cur->prog.get();
 	SubProg n;
@@ -1356,6 +1364,14 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 	}
 	n.p.outputs = n.outputs.data();
 	n.p.noutputs = (uint32_t)n.outputs.size();
+	{   /* (ternary round 8) the stage's weights: its own tensors (folded values, a decomposition's constants) held besides the program's params,
+	     * less the params the folding replaced (read no more) */
+		uint64_t own = 0, gone = 0;
+		for (const DLManagedTensorVersioned *t : n.own_params) own += dl_bytes(t);
+		for (int32_t src : read_before) if (std::find(n.param_src.begin(), n.param_src.end(), src) == n.param_src.end()) gone += dl_bytes(pl->params.empty() ? nullptr : pl->params[src]);
+		pl_stage &ps = pl->out.st[si];
+		ps.weights = ps.weights + own > gone ? ps.weights + own - gone : 0;
+	}
 	st->sub = std::move(n);
 	st->sub.p.outputs = st->sub.outputs.data();
 	st->bound = std::move(b);
@@ -2554,7 +2570,8 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 		if (st->plan && st->be->b.plan_memory && st->be->b.plan_memory(st->be->b.state, st->plan, &need) != SK_OK) need = 0;
 		if (!st->plan || st->be->b.struct_size < offsetof(sk_backend, plan_memory_shared) + sizeof st->be->b.plan_memory_shared || !st->be->b.plan_memory_shared
 			|| st->be->b.plan_memory_shared(st->be->b.state, st->plan, &shared) != SK_OK) shared = 0;
-		smart_str_append_printf(&s, "%s{\"target\":\"%s\",\"runs\":%" PRIu64 ",\"ms_per_run\":%.17g,\"backend_bytes\":%" PRIu64 ",\"backend_shared_bytes\":%" PRIu64 ",\"named\":[", i ? "," : "", st->t->name, r, r ? (double)st->ns.load() / r / 1e6 : 0.0, need, shared);
+		smart_str_append_printf(&s, "%s{\"target\":\"%s\",\"runs\":%" PRIu64 ",\"ms_per_run\":%.17g,\"backend_bytes\":%" PRIu64 ",\"backend_shared_bytes\":%" PRIu64 ",\"weights\":%" PRIu64 ",\"own_tensors\":%zu,\"named\":[", i ? "," : "", st->t->name, r, r ? (double)st->ns.load() / r / 1e6 : 0.0, need, shared,
+			pl->stages.size() == pl->out.n ? pl->out.st[i].weights : (uint64_t)0, st->sub.own_params.size());   /* (ternary round 8: its weights as estimated, its own tensors counted) */
 		for (size_t k = 0; k < st->named.size(); k++) {
 			smart_str_appends(&s, k ? ",\"" : "\"");
 			for (const char *c = st->named[k].c_str(); *c; c++) { if (*c == '"' || *c == '\\') smart_str_appendc(&s, '\\'); smart_str_appendc(&s, (unsigned char)*c < 0x20 ? ' ' : *c); }
