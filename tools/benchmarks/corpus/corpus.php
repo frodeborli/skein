@@ -13,7 +13,7 @@
  *   php tools/benchmarks/corpus/corpus.php [--cases FILE] [--steps N] [--only NAME[,NAME]] [--out DIR]
  *
  * Every run loads a model: under gpu.lock, the 40G cap and a time limit as the rules say (this script starts them itself: it takes the lock for one run at a
- * time, never while it writes the ledger; CORPUS_NO_LOCK=1 for the tiny models of its test). The worker mode (--worker) is the driver's.
+ * time, or run it under `flock gpu.lock` with CORPUS_LOCK_HELD=1 for the whole corpus; CORPUS_NO_LOCK=1 for the tiny models of its test). The worker mode (--worker) is the driver's.
  */
 $root = dirname(__DIR__, 3);
 $o = getopt('', ['cases:', 'steps:', 'only:', 'out:', 'worker:', 'device:', 'mode:']);
@@ -61,7 +61,8 @@ $run = function (int $i, string $device, string $mode) use ($o, $steps, $lock, $
     $env = ['SKEIN_PROFILE' => 'none', 'SKEIN_PLUGIN_PATH' => getenv('SKEIN_PLUGIN_PATH') ?: "$build/cmake/plugins/ggml/libskein-backend-ggml.so"];
     if ($mode === 'prof') $env['GGML_CUDA_DISABLE_GRAPHS'] = '1';
     $envs = implode(' ', array_map(fn($k, $v) => "$k=" . escapeshellarg($v), array_keys($env), $env));
-    $guard = getenv('CORPUS_NO_LOCK') ? 'timeout -k 10 600' : "flock $lock setsid timeout -k 10 1500 systemd-run --user --scope -q -p MemoryMax=40G -p MemorySwapMax=0 numactl --cpunodebind=0 --membind=0";   // (the test of this tool runs tiny models without)
+    $caps = "setsid timeout -k 10 1500 systemd-run --user --scope -q -p MemoryMax=40G -p MemorySwapMax=0 numactl --cpunodebind=0 --membind=0";
+    $guard = getenv('CORPUS_NO_LOCK') ? 'timeout -k 10 600' : (getenv('CORPUS_LOCK_HELD') ? $caps : "flock $lock $caps");   // (the caller holds gpu.lock for the whole corpus: CORPUS_LOCK_HELD=1; the test of this tool runs tiny models with neither: CORPUS_NO_LOCK=1)
     $cmd = "$guard env $envs "
         . 'php -n -d memory_limit=-1 -d extension=intl -d extension=mbstring -d extension=' . escapeshellarg("$build/buffers/modules/buffers.so") . ' -d extension=' . escapeshellarg("$build/php/modules/skein.so") . ' '
         . escapeshellarg(__FILE__) . ' --worker ' . $i . ' --device ' . escapeshellarg($device) . ' --mode ' . $mode . ' --steps ' . $steps . (isset($o['cases']) ? ' --cases ' . escapeshellarg($o['cases']) : '') . ' 2>&1';
