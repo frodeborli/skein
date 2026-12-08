@@ -124,6 +124,8 @@ Each facade is a class with:
 
 The method body is one call: build the recipe (`Skein\lang\build`, with the source `skein 1; use "<recipe>" decoder; use "<dir>/config.json" as cfg; decoder(cfg)`: SkeinLang imports functions by name and has no module aliases) with the checkpoint's tensors as `w`.
 
+(Archs round 11) A recipe needs no facade of its own to run: `Skein\Llm\FileRecipe` is the generic one, `Skein\models\RecipeLM` the model over it, and `load()` makes it of a `model.skein` or `recipe:` (STATUS.md, "Models as recipes alone").
+
 The generated files are committed. A test fails when a recipe changes and its facade was not regenerated, as `ops.stub.php` already
 has. Only the generator is hand-written. The facades never hold maths; anything a facade would need beyond that one call belongs
 in the shared host library (next sections).

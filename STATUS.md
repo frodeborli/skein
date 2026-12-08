@@ -69,6 +69,25 @@ and reports its first differences as informational, not counted in the contract.
 
 Not supported: Go-language chat templates, vision towers other than Qwen3.5's, video, Unigram tokenizers and SentencePiece vocabularies with a normalisation map ([README-PHP.md, "Known gaps"](README-PHP.md#known-gaps)).
 
+### Models as recipes alone (archs round 11, 2026-12-08; issue #3)
+
+- `Skein\models\load($dir)` gives a `RecipeLM` (`src/models/RecipeLM.php`, over `Skein\Llm\FileRecipe`) when the directory has a `model.skein`, or when `recipe:` names a
+  file, for a model directory or a GGUF file: no PHP class and no generated facade, so a new architecture of known operations needs only files. The recipe meets
+  `CausalRecipe`'s contract (`states(cfg, cap, pool, kvDtype, stateDtype)`, `decoder(cfg)` with slots); the Generator runs it as any model (one slot unless
+  `slots:` says more). Test: `tests/RecipeModelTest.php`, with the Qwen3.5 recipe on the tiny checkpoint giving the class's greedy tokens.
+- A GGUF file of an architecture without a mapping (`Weights(own: true)`, what `load(..., recipe:)` asks for) keeps its tensors under their GGUF names and gives
+  its metadata as the recipe's `cfg`: `<arch>.a.b` is `cfg.a.b` (a record, nested at each dot), `general.x` is `cfg.general.x`, the tokenizer's arrays are left out;
+  `model_type`, `hidden_size`, `num_hidden_layers` and `vocab_size` are added for the host. Without a recipe the error says so.
+- `models/llm/llama.skein`: the dense decoder (Llama 2, Mistral, SmolLM2, Qwen2 with biases, Qwen3 with QK norm; HF layout, rotate-half). It refuses by assertion what
+  it does not implement: rotary scaling (Llama 3.1/3.2), interleaved rope (a GGUF llama file), sliding windows, experts.
+- `$model->recipe()->explain()` returns `named` (the standard-library calls that became libskein's named operations, with counts) and `notes`;
+  `Skein\models\verify($model, $test)` runs a skein-recipes test file (prompt_ids, output_ids, greedy) and says where the tokens first differ; a recipe may say
+  `// requires skein <version>` and `FileRecipe` refuses an older Skein. What `skein 1;` and std promise across releases is not decided here (LANGUAGE.md: draft).
+- `SKEIN_GGML_OP_TIMES=1` (with `GGML_CUDA_DISABLE_GRAPHS=1` on CUDA): a plan computes node by node, each waited for, and `backend_info` gives `run_op_times`
+  (the 14 costliest `<skein op> > <ggml op> <type>` as [name, nodes, ns]) and `run_op_total_ns`. `tools/benchmarks/corpus/corpus.php` runs the corpus
+  (`cases.json`: recipe x checkpoint x device) as class, recipe and profiled recipe and writes the ledger (`runs/archs/corpus/corpus.md`): verdicts, step times,
+  and the decode share of what is not a named operation.
+
 ### Image input: Qwen3.5/3.6/3.8 (widen round 1, 2026-12-05)
 
 `Skein\models\QwenVision` (the Qwen3-VL/Qwen3.5 vision tower, from a model directory or llama.cpp's mmproj GGUF, which is also Ollama's
