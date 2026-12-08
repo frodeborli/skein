@@ -18,39 +18,33 @@ $nodes = function (Project $p, Graph $g) { $i = $p->plan($g)['plans'][0]['info']
 $g = new Graph(['y' => new Erf(new Input('x', DType::Float32, [256, 1024]))]);
 $in = ['x' => $f([256, 1024], 3.0)];
 $want = $flat((new Project(backend: 'reference'))->compute($g, $in)[0]);
-$pr = [];
-foreach ([false, true] as $off) {
-    putenv($off ? 'SKEIN_GGML_NO_OWN_ERF=1' : 'SKEIN_GGML_NO_OWN_ERF');
-    $p = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0']);
-    $got = $flat($p->compute($g, $in)[0]);
-    $err = 0; foreach ($want as $k => $w) $err = max($err, abs($got[$k] - $w));
-    $pr[$off ? 'polynomial' : 'own'] = [$err, $nodes($p, $g)];
-}
-putenv('SKEIN_GGML_NO_OWN_ERF');
-printf("erf: own kernel within 2e-7: %s, one node: %s; the polynomial within 2e-7: %s, more nodes: %s\n", var_export($pr['own'][0] <= 2e-7, true), var_export($pr['own'][1] === [1, 1], true),
-    var_export($pr['polynomial'][0] <= 2e-7, true), var_export($pr['polynomial'][1][0] > 5, true));
-// AdamW: three updates of one step
+$p = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0']);
+$got = $flat($p->compute($g, $in)[0]);
+$err = 0; foreach ($want as $k => $w) $err = max($err, abs($got[$k] - $w));
+printf("erf: own kernel within 2e-7: %s, one node: %s\n", var_export($err <= 2e-7, true), var_export($nodes($p, $g) === [1, 1], true));
+// AdamW: one update, then three of one step (the off-switches are read once a process: SKEIN_GGML_NO_ADAMW_SHARE=1 by hand)
 $N = 64;
 $I = fn(string $n, array $s) => new Input($n, DType::Float32, $s);
-$t = $I('t', []);
-$outs = [];
-foreach (['a', 'b', 'c'] as $k) {
-    [$w2, $m2, $v2] = array_values((new Adamw($I("w$k", [$N]), $I("g$k", [$N]), $I("m$k", [$N]), $I("v$k", [$N]), $t))->results);
-    $outs += ["w$k" => $w2, "m$k" => $m2, "v$k" => $v2];
-}
-$g = new Graph($outs);
-$in = ['t' => Buffer::fromString(pack('g', 3))->view(DType::Float32, [])];
-foreach (['a', 'b', 'c'] as $j => $k) $in += ["w$k" => $f([$N], 1 + $j), "g$k" => $f([$N], 0.1), "m$k" => $f([$N], 0.01), "v$k" => $f([$N], 0.001)];
-$r = [];
-foreach ([false, true] as $off) {
-    putenv($off ? 'SKEIN_GGML_NO_ADAMW_SHARE=1' : 'SKEIN_GGML_NO_ADAMW_SHARE');
+$run = function (array $ks) use ($I, $N, $f, $flat, $nodes) {
+    $t = $I('t', []);
+    $outs = [];
+    foreach ($ks as $k) {
+        [$w2, $m2, $v2] = array_values((new Adamw($I("w$k", [$N]), $I("g$k", [$N]), $I("m$k", [$N]), $I("v$k", [$N]), $t))->results);
+        $outs += ["w$k" => $w2, "m$k" => $m2, "v$k" => $v2];
+    }
+    $g = new Graph($outs);
+    $in = ['t' => Buffer::fromString(pack('g', 3))->view(DType::Float32, [])];
+    foreach ($ks as $j => $k) $in += ["w$k" => $f([$N], 1 + $j), "g$k" => $f([$N], 0.1), "m$k" => $f([$N], 0.01), "v$k" => $f([$N], 0.001)];
+    $want = array_map($flat, (new Project(backend: 'reference'))->compute($g, $in));
     $p = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0']);
-    $res = $p->compute($g, $in);
-    $r[] = [array_map($flat, $res), $nodes($p, $g)[0]];
-}
-putenv('SKEIN_GGML_NO_ADAMW_SHARE');
-printf("adamw: the same results: %s; shared, at least 24 nodes fewer: %s\n", var_export($r[0][0] === $r[1][0], true), var_export($r[0][1] + 24 <= $r[1][1], true));
+    $got = array_map($flat, $p->compute($g, $in));
+    $err = 0; foreach ($want as $o => $w) foreach ($w as $k => $x) $err = max($err, abs($got[$o][$k] - $x) / max(1.0, abs($x)));
+    return [$err, $nodes($p, $g)[0]];
+};
+[$e1, $n1] = $run(['a']);
+[$e3, $n3] = $run(['a', 'b', 'c']);
+printf("adamw: within 1e-6 of the reference: %s; two more updates cost at least 24 nodes less than two more vectors: %s\n", var_export(max($e1, $e3) <= 1e-6, true), var_export($n3 + 24 <= 3 * $n1, true));
 ?>
 --EXPECT--
-erf: own kernel within 2e-7: true, one node: true; the polynomial within 2e-7: true, more nodes: true
-adamw: the same results: true; shared, at least 24 nodes fewer: true
+erf: own kernel within 2e-7: true, one node: true
+adamw: within 1e-6 of the reference: true; two more updates cost at least 24 nodes less than two more vectors: true

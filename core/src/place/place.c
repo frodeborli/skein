@@ -765,7 +765,10 @@ static void fit_error(const pctx *c, const pdev *devs, uint32_t nd, const bool *
 			if (c->in->step_scratch && nd && c->in->step_scratch[(size_t)c->op_step[q] * nd] > ms) ms = c->in->step_scratch[(size_t)c->op_step[q] * nd];
 		}
 		mx = sacc_acts(&a, c, c->n) + xm + ms;
-		if (c->in->graph_bytes && nd && c->in->graph_bytes[0] + ms > mx) mx = c->in->graph_bytes[0] + ms;   /* (widen round 12: the allocator's own figure) */
+		if (c->in->graph_bytes && nd && c->in->graph_bytes[0]) {   /* (widen round 12: the allocator's own figure, in place of the walk's) */
+			const uint64_t rules = mx - xm - ms;
+			mx = rules > c->in->graph_bytes[0] + ms ? rules : c->in->graph_bytes[0] + ms;
+		}
 		if (getenv("SKEIN_PLACE_DEBUG"))
 			fprintf(stderr, "placement: does not fit: weights %" PRIu64 ", state %" PRIu64 " + results %" PRIu64 ", activations %" PRIu64 " = exec %" PRIu64 " peak %" PRIu64 " end %" PRIu64 " fused %" PRIu64 " largest %" PRIu64 " param-sized %" PRIu64 " (x%d) ops %u decompositions %" PRIu64 "\n",
 				w, st, outb, mx, a.exec, a.peak, c->cross_max[c->n] + a.outs, a.fused, a.maxstep, a.named, SK_PLACE_MARGIN_PARAM_SIZED, a.nops, xm);
@@ -1846,7 +1849,11 @@ done_dp:
 				/* (widen round 12) the whole program on one device: at least what its backend's allocator lays it out in (ggml's gallocr, whose free
 				 * blocks fragment: Float16 experts gathered on ggml-cpu took 160 MB where its values' walk peaks at 128) */
 				const uint64_t gb = first == 0 && last == c.n && in->graph_bytes ? in->graph_bytes[blks[s].dev] : 0;
-				if (gb && gb + ms > st[s].acts) { st[s].decomp += gb + ms - st[s].acts; st[s].acts = gb + ms; }
+				if (gb) {   /* (its figure covers every value the lowering makes: it takes the place of the walk's, xm, not added to it) */
+					const uint64_t rules = st[s].acts - xm;
+					st[s].acts = rules > gb + ms ? rules : gb + ms;
+					st[s].decomp = st[s].acts - rules;
+				}
 			}
 			st[s].cross_out = last < c.n ? c.cross_typ[last] : 0;
 			st[s].time = tp[(size_t)blks[s].dev * W + last] - tp[(size_t)blks[s].dev * W + first] + (host ? 0 : pf->run_ovh);
