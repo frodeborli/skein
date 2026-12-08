@@ -286,7 +286,7 @@ t('BF16 autocast, the default (widen round 14, Frode\'s decision; an opt-in in r
     check($d < 2e-2, sprintf('autocast off the Float32 opt-out by %.3g of the first loss', $d));
 });
 
-t('BF16 autocast, the default, on a small LLM (widen round 14): SmolLM2-135M (SMOL_DIR, a safetensors directory) fine-tuned 12 AdamW steps on ggml-cuda by the Trainer\'s default and with matmulPrecision \'high\': the default\'s losses are not the opt-out\'s bits (BFloat16 products ran), its products with the weights the optimizer updates read their BFloat16 copy (the plan\'s matmul_bf16_weights counter; 0 at \'high\'), the loss falls in both, and every step is within 0.12 of the opt-out\'s, relative to the first loss (autocast\'s own gap: torch\'s is Skein\'s)', function () {
+t('BF16 autocast, the default, on a small LLM (widen round 14): SmolLM2-135M (SMOL_DIR, a safetensors directory) fine-tuned 12 AdamW steps on ggml-cuda by the Trainer\'s default and with matmulPrecision \'high\': the default\'s losses are not the opt-out\'s bits (BFloat16 products ran), its products with the weights the optimizer updates read their BFloat16 copy (the plan\'s matmul_bf16_weights counter; 0 at \'high\'), the loss falls in both, and the largest step gap to the opt-out (relative to the first loss) within 1.5 times torch\'s bf16-autocast gap in the same setup (data/autocast-gap-smollm2.json)', function () {
     $dir = getenv('SMOL_DIR') ?: getenv('HOME') . '/models/smollm2-135m';
     if (!is_file("$dir/config.json")) { echo "     (skipped: set SMOL_DIR)\n"; return; }
     if (!in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cuda:0)\n"; return; }
@@ -313,9 +313,11 @@ t('BF16 autocast, the default, on a small LLM (widen round 14): SmolLM2-135M (SM
     check($a !== $f, 'the default computed the opt-out\'s bits: no BFloat16 products');
     check($wprod['default'] > 0 && $wprod['high'] === 0, 'products of the trained weights in BFloat16: ' . json_encode($wprod));
     check(end($a) < 0.9 * $a[0] && end($f) < 0.9 * $f[0], 'the losses do not fall: ' . json_encode([$a[0], end($a), $f[0], end($f)]));
-    /* (BF16 autocast's own gap, not Skein's: torch eager's bf16 autocast against its fp32 on SmolLM2, B 4 T 1024 lr 1e-5, 13 steps: 12.367 against
-     * 11.806, 0.044 of the first loss; Skein 12.365 against 11.807, runs/widen/r14/m. Here, lr 1e-4 on 2 x 256 tokens: 0.08) */
-    check($d < 0.12, sprintf('autocast off the Float32 opt-out by %.3g of the first loss', $d));
+    /* (relative to what autocast itself does: torch's bf16-autocast gap against fp32 in this exact setup, data/autocast-gap-smollm2.json, made by
+     * tools/benchmarks/training/autocast_gap.py; Skein's gap within 1.5 times it) */
+    $fx = json_decode(file_get_contents(__DIR__ . '/data/autocast-gap-smollm2.json'), true);
+    if (getenv('SHOW')) printf("     torch's gap %.3g, Skein's %.3g (%.2f times)\n", $fx['gap'], $d, $d / $fx['gap']);
+    check($d <= 1.5 * $fx['gap'], sprintf('autocast off the Float32 opt-out by %.3g of the first loss, torch\'s own gap %.3g (bound 1.5 times)', $d, $fx['gap']));
 });
 
 t('random numbers: the same seed and offset give the same numbers on every target and a placement (uniform and dropout\'s mask equal, normal within 1e-6: Philox), and dropout keeps about 1 - p of the values, scaled; not training it is the identity', function () {
