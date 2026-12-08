@@ -25,7 +25,8 @@ $dir = sys_get_temp_dir() . '/skein-fold-cache-' . getmypid();
 @mkdir($dir);
 $file = "$dir/w.bin";
 file_put_contents($file, pack('f*', ...array_map(fn($k) => ($k % 251) - 125.25, range(0, 256 * 64 - 1))));
-$args = explode("\0", rtrim((string)file_get_contents('/proc/self/cmdline'), "\0"));
+$args = is_readable('/proc/self/cmdline') ? explode("\0", rtrim((string)file_get_contents('/proc/self/cmdline'), "\0"))
+    : preg_split('/\s+/', trim((string)shell_exec('ps -o args= -p ' . getmypid())));   // (macOS: no /proc; as deterministic_plan.phpt)
 $php = [];
 for ($i = 1; $i < count($args) && !str_ends_with($args[$i], '.php'); $i++) if ($args[$i] !== '-f') $php[] = escapeshellarg($args[$i]);
 $child = fn(string $env, ?string $w = null) => trim((string)shell_exec("$env SKEIN_CACHE_DIR=" . escapeshellarg("$dir/cache") . ' ' . escapeshellarg(PHP_BINARY) . ' ' . implode(' ', $php) . ' ' . escapeshellarg(__FILE__) . ' run ' . escapeshellarg($w ?? $file) . ' 2>&1'));
