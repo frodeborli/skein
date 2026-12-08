@@ -93,10 +93,29 @@ t('activation checkpointing saves memory on ggml (round 43): a 12-layer llama at
             $loss = $t->step(next_token_batch($row));
             $p = $t->placement();
             foreach ($p['beyond_estimate'] as $dev => $b) check($b === 0, sprintf('checkpointing %s: %s needed %d bytes more than estimated', $ck ? 'on' : 'off', $dev, $b));
+            foreach (estimate_and_measured($p) as $dev => $x) {   /* (widen round 14) the estimate an upper bound, and not more than twice what is held: the memory gate's 0.5 .. 1 */
+                $q = ($x['held'] + $x['shared']) / $x['est'];
+                check($q >= 0.5 && $q <= 1.0, sprintf('checkpointing %s on %s: held / estimate %.3f (%d of %d bytes)', $ck ? 'on' : 'off', $dev, $q, $x['held'] + $x['shared'], $x['est']));
+            }
             $r[] = ['loss' => $loss, 'measured' => $p['ran'][0]['backend_shared_bytes'], 'estimated' => $p['stages'][0]['activations']];
         }
-        /* automatic: a cap between the two needs, and checkpointing is chosen, with what it costs */
-        $t = new Trainer(load($dir), loss: fn($o, $b) => new CrossEntropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-3), devices: ['ggml:ggml-cpu:0' => '26M'], project: P());
+        /* automatic: a cap between the two needs, and checkpointing is chosen, with what it costs. (widen round 14) The cap is derived from the
+         * fit check's own needs, not a constant: a fixed 26M stopped fitting even with checkpointing once the estimate counted copying permutes
+         * and aligned values. A need is the plan's DoesNotFitException breakdown, asked again at the cap it names until the step fits: under a
+         * cap far below it the plan counts the step's results as the host's (state 5.2 MB here against 10.4 MB at the operating point), at the
+         * operating point as the device's. Each Trainer in a project of its own (no program another one compiled) */
+        $need = function (bool $ck) use ($dir, $row): int {
+            for ($cap = 1 << 20, $i = 0; $i < 6; $i++) {
+                $t = new Trainer(load($dir), loss: fn($o, $b) => new CrossEntropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-3), devices: ['ggml:ggml-cpu:0' => $cap], checkpointLayers: $ck, project: new Skein\Project(prefer: 'accuracy'));
+                try { $t->step(next_token_batch($row)); return $cap; }
+                catch (RuntimeException $e) { if (!$e->getPrevious() instanceof Skein\DoesNotFitException) throw $e; $cap = max($e->getPrevious()->breakdown['needed'], $cap + 1); }
+            }
+            throw new RuntimeException("no cap the step fits found (the last asked: $cap bytes)");
+        };
+        [$on, $off] = [$need(true), $need(false)];
+        check($off > $on, sprintf('the step needs %.1f MB with checkpointing, %.1f MB without', $on / 2**20, $off / 2**20));
+        echo sprintf("     (the step needs %.1f MB with checkpointing, %.1f MB without: a cap of %.1f MB)\n", $on / 2**20, $off / 2**20, ($on + $off) / 2**21);
+        $t = new Trainer(load($dir), loss: fn($o, $b) => new CrossEntropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-3), devices: ['ggml:ggml-cpu:0' => intdiv($on + $off, 2)], project: new Skein\Project(prefer: 'accuracy'));
         $t->step(next_token_batch($row));
         $why = implode("\n", $t->placement()['explain']);
         check($t->model->checkpointLayers, "automatic: $why");
@@ -234,4 +253,19 @@ t('placement memory (archs round 9): a Generator halves a prefill chunk on a ref
     $got = null;
     try { $got = $toks($g); } catch (Skein\DoesNotFitException $e) { $got = $e->getMessage() . ' ' . $bd($e->breakdown); }
     check($got === $want && $g->chunk < 256, "activations short: chunk {$g->chunk}, tokens " . json_encode($got) . ' want ' . json_encode($want));
+});
+
+t('placement() with $into (widen round 15): a result a run writes into its input\'s tensor counts as that memory, before any run has shown it; the Trainer\'s automatic checkpointing asks the plan of the step as it runs', function () {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: it needs the CPU of the ggml plugin)\n"; return; }
+    $n = 1 << 18;
+    $x = (new Buffers\Buffer(4 * $n))->view(DType::Float32, [$n]);
+    $g = new Skein\Graph(['y' => new Skein\Add(new Input('x', DType::Float32, [$n]), 1.0)]);
+    $state = fn(array $p) => array_sum(array_column($p['stages'], 'state'));
+    $p = new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0']);
+    $p->add($g);
+    $own = $state($p->placement($g, ['x' => $x]));
+    $in = $state($p->placement($g, ['x' => $x], ['y' => $x]));
+    $other = $state($p->placement($g, ['x' => $x], ['y' => (new Buffers\Buffer(4 * $n))->view(DType::Float32, [$n])]));
+    check($own >= 8 * $n && $in === $own - 4 * $n && $other === $own, "state: results of their own $own, written into x $in, into another tensor $other");
+    try { $p->placement($g, ['x' => $x], ['z' => $x]); check(false, 'an unknown output: no error'); } catch (Throwable $e) { check(str_contains($e->getMessage(), "Unknown output 'z'"), get_class($e) . ': ' . $e->getMessage()); }
 });

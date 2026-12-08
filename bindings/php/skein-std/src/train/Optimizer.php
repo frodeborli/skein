@@ -198,20 +198,31 @@ abstract class Optimizer
     }
 
     /**
+     * Where step() writes the results of $graph (graph()): output name => Tensor: the new parameters into the tensors of $values, the new state
+     * into those of $state, $also's outputs into its tensors, the loss (and 'finite') into new ones. Project::placement()'s $into: the plan of
+     * the step as it runs, its new values counted in the memory of the old (widen round 15)
+     */
+    public function destinations(Graph $graph, array $values, array $state, array $also = []): array
+    {
+        $into = ['loss' => (new Buffer($graph->outputs['loss']->dtype->byteSize()))->view($graph->outputs['loss']->dtype, [])] + $also;
+        foreach ($values as $name => $v) {
+            $into[$name] = $v;
+            foreach ($this->slots() as $k) if (isset($state["$k.$name"])) $into["$k.$name"] = $state["$k.$name"];
+        }
+        if (isset($graph->outputs['finite'])) $into['finite'] = (new Buffer(4))->view(DType::Float32, []);
+        return $into;
+    }
+
+    /**
      * Runs step $t (1, 2, ...) of $graph (graph()): writes the new parameters into the tensors of $values and the new state into those of $state
      * (computeInto: in place, so a backend may update them in their own memory), and the outputs $also of graph() into the tensors of $also (name
      * => Tensor); returns the loss (before the update).
      */
     public function step(Graph $graph, array $values, array $state, int $t, array $data, array $also = []): float
     {
-        $loss = (new Buffer($graph->outputs['loss']->dtype->byteSize()))->view($graph->outputs['loss']->dtype, []);
-        $into = ['loss' => $loss] + $also;
-        foreach ($values as $name => $v) {
-            $into[$name] = $v;
-            foreach ($this->slots() as $k) if (isset($state["$k.$name"])) $into["$k.$name"] = $state["$k.$name"];
-        }
-        $finite = null;
-        if (isset($graph->outputs['finite'])) $into['finite'] = $finite = (new Buffer(4))->view(DType::Float32, []);
+        $into = $this->destinations($graph, $values, $state, $also);
+        $loss = $into['loss'];
+        $finite = $into['finite'] ?? null;
         ($this->project ?? \Skein\Project::default())->computeInto($graph, $into, array_intersect_key($values + $state + $data + $this->inputs($t), $graph->inputs));   /* (Parameters bind themselves: not inputs) */
         if ($finite && $this->lossScaler) $this->lossScaler->update($finite->value > 0);
         return (float)$loss->value;

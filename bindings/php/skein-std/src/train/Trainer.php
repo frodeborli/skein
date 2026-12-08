@@ -250,11 +250,18 @@ final class Trainer
          * the CPU). Checkpointing frees the layers' activations, not the weights, their gradients or the optimizer's state: where those
          * dominate (short sequences) it changes little, and the plan says so by fitting either way */
         $in = fn(Graph $g) => array_intersect_key($all, $g->inputs);
+        /* (widen round 15) the plan of the step as step() runs it: its new values written into the old ones' memory. Without, a first plan
+         * counted them as state of their own (a 12-layer llama: 10.4 MB, not 5.2) and refused a checkpointed step that then ran */
+        $into = function (Graph $g) {
+            $also = [];
+            foreach ($this->buffers as $n => $p) if (isset($g->outputs["update.$n"])) $also["update.$n"] = $p->value;
+            return $this->optimizer->destinations($g, $this->values(), $this->state, $also);
+        };
         $activations = fn(array $p) => max(array_column($p['stages'], 'activations'));   // (the largest stage's: those of several devices are not one memory)
         $targets = fn(array $p) => count(array_unique(array_column($p['stages'], 'target')));
         $kept = $make(false);
         try {
-            $off = $this->project->placement($kept, $in($kept));
+            $off = $this->project->placement($kept, $in($kept), $into($kept));
             $acts = $activations($off);
         } catch (\Skein\DoesNotFitException $e) {
             $off = null;
@@ -263,7 +270,7 @@ final class Trainer
         $use = false;
         if ($off === null || $targets($off) > 1) {
             $ck = $make(true);
-            $on = $this->project->placement($ck, $in($ck));   // (does not fit either: the error says what to do, step())
+            $on = $this->project->placement($ck, $in($ck), $into($ck));   // (does not fit either: the error says what to do, step())
             $use = $off === null || $targets($on) < $targets($off);
         }
         $this->checkpointWhy[$key] = $use

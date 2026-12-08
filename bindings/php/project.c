@@ -406,12 +406,19 @@ PHP_METHOD(Skein_Project, placement)
 	zend_string **names = NULL;
 	ps_operand *ops = NULL;
 	char *json = NULL;
-	ZEND_PARSE_PARAMETERS_START(1, 2) Z_PARAM_OBJ(recipe) Z_PARAM_OPTIONAL Z_PARAM_ARRAY_HT(inputs) ZEND_PARSE_PARAMETERS_END();
+	HashTable *into = NULL;   /* (widen round 15) output name => the Tensor a run writes it into (computeInto()'s $into) */
+	sk_binding *ib = NULL;
+	uint32_t ni = 0;
+	zend_string **inames = NULL;
+	ps_operand *iops = NULL;
+	ZEND_PARSE_PARAMETERS_START(1, 3) Z_PARAM_OBJ(recipe) Z_PARAM_OPTIONAL Z_PARAM_ARRAY_HT(inputs) Z_PARAM_ARRAY_HT_OR_NULL(into) ZEND_PARSE_PARAMETERS_END();
 	sk_graph *rt = recipe_runtime(ZEND_THIS, recipe);
 	if (!rt) RETURN_THROWS();
 	if (inputs && !ps_bindings(inputs, &b, &n, &names, &ops)) { sk_graph_release(rt); RETURN_THROWS(); }
-	sk_status st = sk_graph_placement(rt, b, n, &json);
+	if (into && !ps_bindings(into, &ib, &ni, &inames, &iops)) { if (inputs) ps_bindings_free(b, n, names, ops); sk_graph_release(rt); RETURN_THROWS(); }
+	sk_status st = sk_graph_placement_into(rt, b, n, ib, ni, &json);
 	if (inputs) ps_bindings_free(b, n, names, ops);
+	if (into) ps_bindings_free(ib, ni, inames, iops);
 	sk_graph_release(rt);
 	if (st != SK_OK) { ps_throw(); RETURN_THROWS(); }
 	json_out(return_value, json);

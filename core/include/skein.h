@@ -588,6 +588,10 @@ SK_API void sk_free_string(char *s);
  * "report"}. Weights include constants converted when loading (a cast of weights counts in its new dtype, not as an activation).
  * A placement that does not fit fails with SK_E_DOES_NOT_FIT, the breakdown in sk_error.detail. Handed over; sk_free_string. */
 SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_t ninputs, char **json_out);
+/* sk_graph_placement_into: the plan of a run that writes the outputs named by `into` (tensor bindings) into those tensors, as sk_run with
+ * destinations would: a destination that is the memory of an input (a training step's new weights and optimizer state) counts as that input's
+ * memory, not as state of its own, before any run has shown it (widen round 15). ninto 0: sk_graph_placement. */
+SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, size_t ninputs, const sk_binding *into, size_t ninto, char **json_out);
 /* The plans the graph has compiled (a plan per set of outputs computed, per input shape signature for backends with static shapes), as JSON
  * {"plans": [{"backend", "outputs", "operations", "compile_ms" (the backend's compile()), "plan_cache_hits" (later builds that found the plan),
  * "runs", "ms_per_run" (synchronous runs), "backend_info" (the backend's own: sk_backend.plan_info)}]}. Handed over; sk_free_string. */

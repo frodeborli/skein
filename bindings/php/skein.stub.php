@@ -457,9 +457,11 @@ final class Project implements \JsonSerializable
      * in place, never moved), the hand-overs of the runs so far, and a readable report. Placed over several devices with the backend 'auto' and the
      * options 'devices' (a list of targets, or target => memory cap), 'placement', 'dimensions', 'pins' (operation => target), 'profile', 'workload',
      * 'simulate' (target => ['kind' => 'cuda', 'memory' => '24G', 'backend' => ...]: devices that do not exist, planning only), given to add() or
-     * new Project(). $inputs give the sizes of unknown dimensions when there are no bounds. A plan that does not fit throws Skein\DoesNotFitException.
+     * new Project(). $inputs give the sizes of unknown dimensions when there are no bounds. $into (output name => Tensor, as computeInto()'s): the
+     * plan of a run that writes those outputs into those tensors, a destination that is an input's tensor counted as that input's memory (a
+     * training step's new weights), before any run has shown it. A plan that does not fit throws Skein\DoesNotFitException.
      */
-    public function placement(Graph|Expression $recipe, array $inputs = []): array {}
+    public function placement(Graph|Expression $recipe, array $inputs = [], ?array $into = null): array {}
     /**
      * The plans the recipe has compiled and run here: `['plans' => [['backend', 'outputs', 'operations', 'compile_ms', 'plan_cache_hits', 'runs',
      * 'ms_per_run', 'policy' (the resolved settings), 'backend_info'], ...], 'batching' => [...]]`.

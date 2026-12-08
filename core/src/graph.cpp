@@ -3202,7 +3202,12 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 
 SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_t n, char **json_out)
 {
-	if (!g || !json_out || (n && !inputs)) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_placement(): NULL argument");
+	return sk_graph_placement_into(g, inputs, n, nullptr, 0, json_out);
+}
+
+SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, size_t n, const sk_binding *into, size_t ninto, char **json_out)
+{
+	if (!g || !json_out || (n && !inputs) || (ninto && !into)) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_placement(): NULL argument");
 	*json_out = nullptr;
 	RunGraph rg(g);   /* (archs round 9) the plan it shows is the one the graph runs: placed with what its project holds */
 	ReportScope rs;
@@ -3215,8 +3220,33 @@ SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_
 	HintScope hs(g->ctx);
 	std::lock_guard<std::recursive_mutex> lock(g->mu);
 	std::vector<uint32_t> req;
-	for (uint32_t i = 0; i < g->outs.size(); i++) req.push_back(i);
-	if (!g->last_req.empty() && g->cache.count(g->last_req)) req = g->last_req;   /* the plan of the last run (computeInto() of some outputs): the hand-over counts are its */
+	std::vector<char> ip;   /* (widen round 15) with destinations: which of them are the memory of an input, on which devices */
+	std::set<std::string> ip_on;
+	if (ninto) {
+		auto tensor_of = [](const sk_binding &x) -> const DLManagedTensorVersioned * {   /* (a binding's tensor, also as an expression: ps_bindings()) */
+			if (x.value.kind == SK_OPERAND_TENSOR) return x.value.u.tensor;
+			return x.value.kind == SK_OPERAND_EXPR && x.value.u.expr && x.value.u.expr->op == OP_TENSOR ? x.value.u.expr->tensor : nullptr;
+		};
+		for (size_t i = 0; i < ninto; i++) {
+			uint32_t k = 0;
+			while (k < g->out_names.size() && (!into[i].name || g->out_names[k] != into[i].name)) k++;
+			if (k == g->out_names.size()) return fail(SK_E_VALUE, "Unknown output '%s'", into[i].name ? into[i].name : "(null)");
+			const DLManagedTensorVersioned *o = tensor_of(into[i]);
+			if (!o) return fail(SK_E_VALUE, "placement(): the destination of '%s' is not a tensor", into[i].name);
+			req.push_back(k);
+			char same = 0;
+			for (size_t j = 0; j < n && !same && o->dl_tensor.data; j++) {
+				const DLManagedTensorVersioned *t = tensor_of(inputs[j]);
+				same = t && t->dl_tensor.data && (const char *)t->dl_tensor.data + t->dl_tensor.byte_offset == (const char *)o->dl_tensor.data + o->dl_tensor.byte_offset
+					&& t->dl_tensor.device.device_type == o->dl_tensor.device.device_type && t->dl_tensor.device.device_id == o->dl_tensor.device.device_id;
+			}
+			ip.push_back(same);
+			if (same) ip_on.insert(device_name_of(o->dl_tensor.device));
+		}
+	} else {
+		for (uint32_t i = 0; i < g->outs.size(); i++) req.push_back(i);
+		if (!g->last_req.empty() && g->cache.count(g->last_req)) req = g->last_req;   /* the plan of the last run (computeInto() of some outputs): the hand-over counts are its */
+	}
 	std::unique_ptr<Bound> &slot = g->cache[req];
 	if (!slot) {
 		std::vector<sk_dim_range> ranges;
@@ -3225,7 +3255,7 @@ SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_
 		if (!slot) { g->cache.erase(req); return last_status(); }
 	}
 	Bound *b = bound_folded(g->ctx, slot.get());   /* (ternary round 5: placed as it runs, its parts of only weights and constants folded into weights) */
-	if (!n && g->last_placed) {   /* (placed per shape: the last run's) */
+	if (!n && !ninto && g->last_placed) {   /* (placed per shape: the last run's) */
 		std::string json;
 		sk_status st = placement_json(g->last_placed->plan, nullptr, g->last_placed_names, json);
 		if (st != SK_OK) return st;
@@ -3247,7 +3277,8 @@ SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_
 		}
 	}
 	std::string json;
-	sk_status st = placement_json(c->plan, n ? ins.data() : nullptr, b->names, json, req == g->last_req ? &g->last_in_place : nullptr, &g->last_in_place_on);
+	sk_status st = ninto ? placement_json(c->plan, n ? ins.data() : nullptr, b->names, json, &ip, &ip_on)
+		: placement_json(c->plan, n ? ins.data() : nullptr, b->names, json, req == g->last_req ? &g->last_in_place : nullptr, &g->last_in_place_on);
 	if (st == SK_OK && !json.empty() && json[0] == '{') json = "{\"metadata\":" + metadata_json(g) + ",\"policy\":" + (c->policy.empty() ? "null" : c->policy) + "," + json.substr(1);   /* (what describes the plan: the model's numerics, the resolved policy) */
 	if (st != SK_OK) return st;
 	project_placed(g, c);
