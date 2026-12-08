@@ -36,6 +36,9 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
+#define st_mtim st_mtimespec   /* (macOS names the modification time so) */
+#endif
 #include <unistd.h>
 
 namespace sk {
