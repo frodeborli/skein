@@ -201,6 +201,10 @@ function softmax_grad(\Buffers\TensorAggregate $dy, \Buffers\TensorAggregate $x,
 /** the gradient of Silu for $dy, the gradient of its result */
 /** batch normalisation of x [N, C, ...] with the batch's statistics: [y, the mean [C], the biased variance [C]] (statistics in Float32); the running statistics are the caller's */
 function batch_norm(\Buffers\TensorAggregate $x, \Buffers\TensorAggregate|null $weight = null, \Buffers\TensorAggregate|null $bias = null, float $eps = 1e-5): array {}
+/** the gradients of layer_norm with a weight and a bias: dy, x, the weight and the bias: [dx, dweight, dbias] (a backend's backward kernel, else the gradient of layer_norm's decomposition) */
+function layer_norm_grad(\Buffers\TensorAggregate $dy, \Buffers\TensorAggregate $x, \Buffers\TensorAggregate $weight, \Buffers\TensorAggregate $bias, float $eps = 1e-5): array {}
+/** the gradient of Gelu for $dy, the gradient of its result */
+function gelu_grad(\Buffers\TensorAggregate $dy, \Buffers\TensorAggregate $x, bool $approximate = false): Expression {}
 /** the gradients of batch_norm's y: dy, x, the weight and the bias: [dx, dweight, dbias] (a backend's backward kernels, else the gradient of batch_norm's decomposition) */
 function batch_norm_grad(\Buffers\TensorAggregate $dy, \Buffers\TensorAggregate $x, \Buffers\TensorAggregate $weight, \Buffers\TensorAggregate $bias, float $eps = 1e-5): array {}
 /** the gradients of conv2d: dy [N, O, Ho, Wo], x [N, C, H, W], the weight [O, C / groups, KH, KW] and conv2d's settings: [dx, dw] (a backend's backward kernels, else the gradient of conv2d's decomposition) */

@@ -70,6 +70,8 @@ const NOp &nop(int op)
 			{ "dilation_h", SK_ATTR_INT, 1, false }, { "dilation_w", SK_ATTR_INT, 1, false }, { "groups", SK_ATTR_INT, 1, false } } },
 		{ "batch_norm", 1, 3, 3, { { "eps", SK_ATTR_FLOAT, 1e-5, false } } },
 		{ "batch_norm_grad", 4, 4, 3, { { "eps", SK_ATTR_FLOAT, 1e-5, false } } },
+		{ "layer_norm_grad", 4, 4, 3, { { "eps", SK_ATTR_FLOAT, 1e-5, false } } },
+		{ "gelu_grad", 2, 2, 1, { { "approximate", SK_ATTR_BOOL, 0, false } } },
 	};
 	return t[op - SKOP_FIRST_NAMED];
 }
@@ -290,7 +292,7 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		return true;
 	}
 	case SKOP_RMS_NORM_GRAD: outs.push_back(in[1]->t); outs.push_back(in[2]->t); return true;   /* dy, x, w: dx, dw */
-	case SKOP_SOFTMAX_GRAD: case SKOP_SILU_GRAD: case SKOP_ROPE_GRAD: outs.push_back(in[1]->t); return true;   /* dy, x, ...: dx */
+	case SKOP_SOFTMAX_GRAD: case SKOP_SILU_GRAD: case SKOP_ROPE_GRAD: case SKOP_GELU_GRAD: outs.push_back(in[1]->t); return true;   /* dy, x, ...: dx */
 	case SKOP_CROSS_ENTROPY: {   /* logits [..., V], targets [...]: -log_softmax(logits)[target], its mean, sum or every one (Float32, Float64 for Float64) */
 		int64_t red = attr_i(at, "reduction");
 		if (red < 0 || red > 2) { fail(SK_E_VALUE, "cross_entropy(): the reduction is 0 (mean), 1 (sum) or 2 (none), not %" PRId64, red); return false; }
@@ -327,7 +329,7 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		outs.push_back(st); outs.push_back(st);
 		return true;
 	}
-	case SKOP_BATCH_NORM_GRAD:   /* dy, x, weight, bias: dx, dweight, dbias */
+	case SKOP_BATCH_NORM_GRAD: case SKOP_LAYER_NORM_GRAD:   /* dy, x, weight, bias: dx, dweight, dbias */
 		outs.push_back(in[1]->t); outs.push_back(in[2]->t); outs.push_back(in[3]->t); return true;
 	case SKOP_ADAMW:   /* p, g, m, v, t[, lr, beta1, beta2, eps, weight_decay]: p, m, v */
 		if (n != 5 && n != 10) { fail(SK_E_VALUE, "adamw(): p, g, m, v, t and, as values of the run, all five of lr, beta1, beta2, eps, weight_decay or none (%u operands given)", n); return false; }
@@ -916,14 +918,15 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		Ref wd = b.cast(b.reshape(wq, { n, k }), xdt);
 		return { b.matmul(x, b.permute(wd, { 1, 0 })) };
 	}
-	case SKOP_RMS_NORM_GRAD: case SKOP_SOFTMAX_GRAD: case SKOP_SILU_GRAD: case SKOP_ROPE_GRAD: case SKOP_CROSS_ENTROPY_GRAD: case SKOP_CONV2D_GRAD: case SKOP_BATCH_NORM_GRAD: {
+	case SKOP_RMS_NORM_GRAD: case SKOP_SOFTMAX_GRAD: case SKOP_SILU_GRAD: case SKOP_ROPE_GRAD: case SKOP_CROSS_ENTROPY_GRAD: case SKOP_CONV2D_GRAD: case SKOP_BATCH_NORM_GRAD:
+	case SKOP_LAYER_NORM_GRAD: case SKOP_GELU_GRAD: {
 		/* the gradients of the decomposition of the operation (its operands: o[1..]) for the gradient o[0] of its result; rope: of x only (its frequency
 		 * factors, a constant of the model, get none); cross_entropy: of the logits; conv2d: of x and the weight */
 		int base = op == SKOP_RMS_NORM_GRAD ? SKOP_RMS_NORM : op == SKOP_SOFTMAX_GRAD ? SKOP_SOFTMAX : op == SKOP_SILU_GRAD ? SKOP_SILU : op == SKOP_ROPE_GRAD ? SKOP_ROPE
-			: op == SKOP_CONV2D_GRAD ? SKOP_CONV2D : op == SKOP_BATCH_NORM_GRAD ? SKOP_BATCH_NORM : SKOP_CROSS_ENTROPY;
+			: op == SKOP_CONV2D_GRAD ? SKOP_CONV2D : op == SKOP_BATCH_NORM_GRAD ? SKOP_BATCH_NORM : op == SKOP_LAYER_NORM_GRAD ? SKOP_LAYER_NORM : op == SKOP_GELU_GRAD ? SKOP_GELU : SKOP_CROSS_ENTROPY;
 		std::vector<Ref> ao(o.begin() + 1, o.end());
 		Ref y = decompose_op(b, base, ao, at)[0];
-		uint32_t nw = op == SKOP_BATCH_NORM_GRAD ? 3 : op == SKOP_RMS_NORM_GRAD || op == SKOP_CONV2D_GRAD ? 2 : 1;
+		uint32_t nw = op == SKOP_BATCH_NORM_GRAD || op == SKOP_LAYER_NORM_GRAD ? 3 : op == SKOP_RMS_NORM_GRAD || op == SKOP_CONV2D_GRAD ? 2 : 1;
 		sk_expr *wrt[3] = { o[1].p, nw > 1 ? o[2].p : nullptr, nw > 2 ? o[3].p : nullptr }, *g[3] = { nullptr, nullptr, nullptr };
 		if (sk_grad(b.ctx, y.p, o[0].p, wrt, nw, g) != SK_OK) raise_last();
 		std::vector<Ref> r;

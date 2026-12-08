@@ -214,6 +214,11 @@ std::vector<OpDef> &defs()
 			{ "batch_norm_grad", SK_OP_NAMED, "the gradients of batch_norm's y (what grad() writes for it when only y has a gradient): dy, x, weight, bias and eps; results dx, dweight, dbias. Defined by its decomposition: grad() of batch_norm's",
 				{ P("dy", "float"), P("x", "float"), P("weight", "float"), P("bias", "float") }, { AF("eps", "", 1e-5) }, { "dx", "dweight", "dbias" },
 				"float: relative 1e-5 of the Float32 sums", "", "(decomposition)" },
+			{ "layer_norm_grad", SK_OP_NAMED, "the gradients of layer_norm with a weight and a bias (what grad() writes for it): dy, x, weight, bias and eps; results dx, dweight, dbias. Defined by its decomposition: grad() of layer_norm's",
+				{ P("dy", "float"), P("x", "float"), P("weight", "float"), P("bias", "float") }, { AF("eps", "", 1e-5) }, { "dx", "dweight", "dbias" },
+				"float: relative 1e-5 of the Float32 sums", "", "(decomposition)" },
+			{ "gelu_grad", SK_OP_NAMED, "the gradient of gelu: dy, x; result dx. Defined by its decomposition: grad() of gelu's", { P("dy", "float"), P("x", "float") },
+				{ A("approximate", SK_ATTR_BOOL, "as gelu's", true, 0) }, { "dx" }, "float: relative 1e-5", "", "(decomposition)" },
 			{ "tensor", SK_OP_PSEUDO, "a captured tensor (sk_constant)", {}, {}, { "y" }, "", "", "" },
 		};
 	});

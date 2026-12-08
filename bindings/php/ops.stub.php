@@ -739,7 +739,8 @@ final class RmsNorm extends Operation
  * One operation: $e->op is Op::LayerNorm; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: float: relative 1e-5 of the Float32 statistics
- * Gradient: the gradient of its decomposition
+ * Gradient: with a weight and a bias: layer_norm_grad (a backward kernel, or the gradient of the decomposition); else the gradient of its
+ * decomposition
  */
 final class LayerNorm extends Operation
 {
@@ -778,7 +779,7 @@ final class Silu extends Operation
  * One operation: $e->op is Op::Gelu; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
  * Numerics: float: as its decomposition
- * Gradient: the gradient of its decomposition
+ * Gradient: its _grad operation (a backward kernel, or the gradient of the decomposition)
  */
 final class Gelu extends Operation
 {
@@ -1310,4 +1311,37 @@ final class BatchNorm extends Operation
 final class BatchNormGrad extends Operation
 {
     public function __construct(\Buffers\TensorAggregate|string|null $dy, \Buffers\TensorAggregate|string|null $x, \Buffers\TensorAggregate|string|null $weight, \Buffers\TensorAggregate|string|null $bias, float $eps = 1.0E-5) {}
+}
+
+/**
+ * The gradients of layer_norm with a weight and a bias (what grad() writes for it): dy, x, weight, bias and eps; results dx, dweight, dbias.
+ * Defined by its decomposition: grad() of layer_norm's.
+ *
+ * One operation: $e->op is Op::LayerNormGrad; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this
+ * class.
+ * Its results: ->dx, ->dweight, ->dbias (each an object of this class; $results has them all by name). The object is the first, ->dx.
+ * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, dy, x, weight, bias).
+ * Numerics: float: relative 1e-5 of the Float32 sums
+ * Gradient: the gradient of its decomposition
+ * @property-read Expression $dx result 0 ('dx' of the operation table)
+ * @property-read Expression $dweight result 1 ('dweight' of the operation table)
+ * @property-read Expression $dbias result 2 ('dbias' of the operation table)
+ */
+final class LayerNormGrad extends Operation
+{
+    public function __construct(\Buffers\TensorAggregate|string|null $dy, \Buffers\TensorAggregate|string|null $x, \Buffers\TensorAggregate|string|null $weight, \Buffers\TensorAggregate|string|null $bias, float $eps = 1.0E-5) {}
+}
+
+/**
+ * The gradient of gelu: dy, x; result dx. Defined by its decomposition: grad() of gelu's.
+ *
+ * One operation: $e->op is Op::GeluGrad; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
+ * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, dy, x).
+ * Numerics: float: relative 1e-5
+ * Gradient: the gradient of its decomposition
+ * @param bool $approximate as gelu's
+ */
+final class GeluGrad extends Operation
+{
+    public function __construct(\Buffers\TensorAggregate|string|null $dy, \Buffers\TensorAggregate|string|null $x, bool $approximate = false) {}
 }

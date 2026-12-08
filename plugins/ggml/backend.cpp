@@ -2153,6 +2153,19 @@ struct Tr {
 	/* a constant of the shape ne: computed where it is needed (an arange scaled to 0, plus c). ggml_fill() of a shape's template made the template
 	 * a leaf of the graph, and ggml's allocator lays leaves out before everything else: a training step's 900 of them, each freed after its fill,
 	 * left more holes than the allocator keeps track of (it aborted the process) */
+	/* erf of a contiguous Float32 x of shape ne: Abramowitz and Stegun 7.1.26, sign(x) (1 - poly(t) exp(-x^2)), t = 1 / (1 + 0.3275911 |x|),
+	 * |error| <= 1.5e-7 (ggml has no erf) */
+	ggml_tensor *erf_poly(ggml_tensor *x, const int64_t ne[4])
+	{
+		ggml_tensor *t = ggml_div(g, filled(ne, 1.0f), ggml_scale_bias(g, ggml_abs(g, x), 0.3275911f, 1.0f));
+		const float c[5] = { 0.254829592f, -0.284496736f, 1.421413741f, -1.453152027f, 1.061405429f };
+		ggml_tensor *poly = ggml_scale_bias(g, t, c[4], c[3]);
+		for (int k = 2; k >= 0; k--) poly = ggml_add(g, ggml_mul(g, poly, t), filled(ne, c[k]));
+		poly = ggml_mul(g, poly, t);
+		ggml_tensor *e = ggml_mul(g, poly, ggml_exp(g, ggml_neg(g, ggml_mul(g, x, x))));
+		return ggml_mul(g, ggml_sgn(g, x), ggml_scale_bias(g, e, -1.0f, 1.0f));
+	}
+
 	ggml_tensor *filled(const int64_t ne[4], float c)
 	{
 		int64_t n = ne[0] * ne[1] * ne[2] * ne[3];
@@ -3752,14 +3765,7 @@ bool Tr::step(uint32_t i)
 			break;
 		}
 #endif
-		ggml_tensor *x = cont(f32(O(0).t)), *ax = ggml_abs(g, x);
-		ggml_tensor *t = ggml_div(g, filled(ne, 1.0f), ggml_scale_bias(g, ax, 0.3275911f, 1.0f));
-		const float c[5] = { 0.254829592f, -0.284496736f, 1.421413741f, -1.453152027f, 1.061405429f };
-		ggml_tensor *poly = ggml_scale_bias(g, t, c[4], c[3]);
-		for (int k = 2; k >= 0; k--) poly = ggml_add(g, ggml_mul(g, poly, t), filled(ne, c[k]));
-		poly = ggml_mul(g, poly, t);
-		ggml_tensor *e = ggml_mul(g, poly, ggml_exp(g, ggml_neg(g, ggml_mul(g, x, x))));
-		r = as_dt(ggml_mul(g, ggml_sgn(g, x), ggml_scale_bias(g, e, -1.0f, 1.0f)), dt);
+		r = as_dt(erf_poly(cont(f32(O(0).t)), ne), dt);
 		break;
 	}
 	case SKOP_RECIPROCAL: {
@@ -4731,6 +4737,21 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		if (x.dims[x.ndim - 1] > INT32_MAX) NOC("layer_norm: a last dimension above 2^31");
 		return true;
 	}
+	case SKOP_LAYER_NORM_GRAD: {   /* (widen round 13) dy, x, weight, bias: ggml-cuda the plugin's own (vision.cu); elsewhere ggml's sums and broadcasts */
+		const sk_step &x = p->steps[s.operands[1]];
+		if (x.ndim < 1 || x.ndim > 4) NOC("layer_norm_grad of %d dimensions (ggml has 4)", x.ndim);
+		for (uint32_t j = 0; j < 2; j++) for (int a = 0; a < x.ndim; a++) if (dim(s.operands[j], a) <= 0 || dim(s.operands[j], a) != x.dims[a]) NOC("layer_norm_grad: unknown dimensions, an empty tensor, or dy not x's shape");
+		for (uint32_t j = 0; j < 4; j++) if (!is_floatish(p->steps[s.operands[j]].dtype) || p->steps[s.operands[j]].dtype == SK_FLOAT64) NOC("layer_norm_grad of an integer or in Float64");
+		for (uint32_t j = 2; j < 4; j++) { const sk_step &w = p->steps[s.operands[j]]; if (w.ndim != 1 || w.dims[0] != x.dims[x.ndim - 1]) NOC("layer_norm_grad: a weight or bias that is not [D]"); }
+		int64_t n = 1;
+		for (int a = 0; a < x.ndim; a++) n *= x.dims[a];
+		if (n + 2 * x.dims[x.ndim - 1] > INT32_MAX) NOC("layer_norm_grad: sizes above 2^31");
+		return true;
+	}
+	case SKOP_GELU_GRAD:   /* (widen round 13) dy, x: ggml-cuda the plugin's own (vision.cu); elsewhere ggml's operations */
+		if (!is_floatish(s.dtype) || s.dtype == SK_FLOAT64 || !is_floatish(p->steps[s.operands[0]].dtype)) NOC("gelu_grad of an integer or in Float64");
+		for (int a = 0; a < s.ndim; a++) if (s.dims[a] < 0 || dim(s.operands[0], a) != s.dims[a]) NOC("gelu_grad: unknown dimensions, or dy not x's shape");
+		return true;
 	case SKOP_GROUP_NORM: {
 		const sk_step &x = p->steps[s.operands[0]];
 		if (x.ndim < 2 || x.ndim > 4) NOC("group_norm of %d dimensions (ggml has 4)", x.ndim);
@@ -5557,6 +5578,68 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			return ggml_reshape_4d(g, r, n0, S, Hk, B);
 		};
 		res[i] = { { dq, SK_FLOAT32 }, { heads(dk, D), SK_FLOAT32 }, { heads(dv, Dv), SK_FLOAT32 } };
+		return true;
+	}
+	case SKOP_LAYER_NORM_GRAD: {   /* (widen round 13) dy, x, weight, bias: dx = rstd (g - mean(g) - xh mean(g xh)), g = dy w, xh = (x - mean) rstd; dweight = the sum
+	                               * over the rows of dy xh, dbias of dy. The gradient of the decomposition was about ten passes over [rows, D] (ViT-B/16's step) */
+		const sk_step &xs = st(1);
+		const int64_t D = xs.dims[xs.ndim - 1];
+		int64_t rows = 1;
+		for (int a = 0; a + 1 < xs.ndim; a++) rows *= xs.dims[a];
+		const float eps = (float)attr_f(s, "eps", 1e-5);
+		const int dxt = xs.dtype, dwt = st(2).dtype, dbt = st(3).dtype;
+		int64_t xne[4];
+		ne_of(xs, xne);
+		ggml_tensor *dy = ggml_reshape_2d(g, f32(cont(O(0).t)), D, rows), *x = ggml_reshape_2d(g, f32(cont(O(1).t)), D, rows), *w = f32(cont(O(2).t));
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		if (cuda && pl->vis_norm) {
+			VisOp op;
+			op.kind = VIS_LAYER_NORM_GRAD; op.N = rows; op.D = D; op.eps = eps;
+			pl->vis_ops.push_back(op);
+			pl->own_ops = true;
+			ggml_tensor *args[3] = { dy, x, w };
+			ggml_tensor *r = ggml_custom_4d(g, GGML_TYPE_F32, rows * D + 2 * D, 1, 1, 1, args, 3, own_op_cpu, 1, &pl->vis_ops.back());   /* [dx | dw | db] */
+			const size_t f = sizeof(float);
+			res[i] = { { as_dt(shaped(ggml_view_1d(g, r, rows * D, 0), xne), dxt), dxt }, { as_dt(ggml_view_1d(g, r, D, rows * D * f), dwt), dwt },
+			           { as_dt(ggml_view_1d(g, r, D, (rows * D + D) * f), dbt), dbt } };
+			return true;
+		}
+#endif
+		ggml_tensor *cen = ggml_sub(g, x, ggml_scale(g, ggml_sum_rows(g, x), 1.0f / (float)D));
+		ggml_tensor *sd = ggml_sqrt(g, ggml_scale_bias(g, ggml_scale(g, ggml_sum_rows(g, ggml_sqr(g, cen)), 1.0f / (float)D), 1.0f, eps));   /* [1, rows] */
+		ggml_tensor *xh = ggml_div(g, cen, sd), *gw = ggml_mul(g, dy, w);
+		ggml_tensor *a = ggml_scale(g, ggml_sum_rows(g, gw), 1.0f / (float)D), *b = ggml_scale(g, ggml_sum_rows(g, ggml_mul(g, gw, xh)), 1.0f / (float)D);
+		ggml_tensor *dx = ggml_div(g, ggml_sub(g, ggml_sub(g, gw, a), ggml_mul(g, xh, b)), sd);
+		auto col_sum = [&](ggml_tensor *t) { return ggml_reshape_1d(g, ggml_sum_rows(g, ggml_cont(g, ggml_transpose(g, t))), D); };   /* [D, rows] -> [D] */
+		res[i] = { { as_dt(shaped(dx, xne), dxt), dxt }, { as_dt(col_sum(ggml_mul(g, dy, xh)), dwt), dwt }, { as_dt(col_sum(dy), dbt), dbt } };
+		return true;
+	}
+	case SKOP_GELU_GRAD: {   /* (widen round 13) dy, x: dy gelu'(x) (erf: Phi(x) + x phi(x); tanh form: its derivative) */
+		const bool tf = attr_i(s, "approximate", 0) != 0;
+		ggml_tensor *dy = f32(cont(O(0).t)), *x = f32(cont(O(1).t));
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		if (cuda) {
+			VisOp op;
+			op.kind = VIS_GELU_GRAD; op.N = ggml_nelements(x); op.tanh_form = tf;
+			pl->vis_ops.push_back(op);
+			pl->own_ops = true;
+			ggml_tensor *args[2] = { dy, x };
+			v[i] = { as_dt(ggml_custom_4d(g, GGML_TYPE_F32, x->ne[0], x->ne[1], x->ne[2], x->ne[3], args, 2, own_op_cpu, 1, &pl->vis_ops.back()), s.dtype), s.dtype };
+			return true;
+		}
+#endif
+		int64_t ne[4] = { x->ne[0], x->ne[1], x->ne[2], x->ne[3] };
+		ggml_tensor *d;
+		if (tf) {
+			ggml_tensor *x2 = ggml_mul(g, x, x);
+			ggml_tensor *t = tanh_of(ggml_scale(g, ggml_add(g, x, ggml_mul(g, ggml_scale(g, x2, 0.044715f), x)), 0.7978845608028654f));
+			ggml_tensor *dt = ggml_mul(g, ggml_scale_bias(g, x2, 3.0f * 0.044715f * 0.7978845608028654f, 0.7978845608028654f), ggml_scale_bias(g, ggml_mul(g, t, t), -0.5f, 0.5f));   /* 0.5 (1 - t^2) c (1 + 3 k x^2) */
+			d = ggml_add(g, ggml_scale_bias(g, t, 0.5f, 0.5f), ggml_mul(g, x, dt));
+		} else {
+			ggml_tensor *pdf = ggml_scale(g, ggml_exp(g, ggml_scale(g, ggml_mul(g, x, x), -0.5f)), 0.3989422804014327f);
+			d = ggml_add(g, ggml_scale_bias(g, erf_poly(ggml_scale(g, x, 0.7071067811865476f), ne), 0.5f, 0.5f), ggml_mul(g, x, pdf));
+		}
+		v[i] = { as_dt(ggml_mul(g, dy, d), s.dtype), s.dtype };
 		return true;
 	}
 	case SKOP_SILU_GRAD:   /* dy, x: SILU_BACK */

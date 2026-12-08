@@ -1106,6 +1106,27 @@ ZEND_FUNCTION(Skein_batch_norm_grad)
 	named(return_value, PS_OP_BatchNormGrad, zs, 4, at, 1, 3);
 }
 
+ZEND_FUNCTION(Skein_layer_norm_grad)
+{
+	zval *dy, *x, *w, *b;
+	double eps = 1e-5;
+
+	ZEND_PARSE_PARAMETERS_START(4, 5) Z_PARAM_ZVAL(dy) Z_PARAM_ZVAL(x) Z_PARAM_ZVAL(w) Z_PARAM_ZVAL(b) Z_PARAM_OPTIONAL Z_PARAM_DOUBLE(eps) ZEND_PARSE_PARAMETERS_END();
+	zval *zs[4] = { dy, x, w, b };
+	sk_attr at[1] = { a_float("eps", eps) };
+	named(return_value, PS_OP_LayerNormGrad, zs, 4, at, 1, 3);
+}
+
+ZEND_FUNCTION(Skein_gelu_grad)
+{
+	zval *zs[2];
+	bool approximate = false;
+
+	ZEND_PARSE_PARAMETERS_START(2, 3) Z_PARAM_ZVAL(zs[0]) Z_PARAM_ZVAL(zs[1]) Z_PARAM_OPTIONAL Z_PARAM_BOOL(approximate) ZEND_PARSE_PARAMETERS_END();
+	sk_attr at[1] = { a_bool("approximate", approximate) };
+	named(return_value, PS_OP_GeluGrad, zs, 2, at, 1, 1);
+}
+
 ZEND_FUNCTION(Skein_group_norm)
 {
 	zval *x, *w = NULL, *b = NULL;

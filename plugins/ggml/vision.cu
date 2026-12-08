@@ -24,6 +24,7 @@
 namespace {
 
 constexpr size_t STAGE_BYTES = (size_t)128 << 20;   /* the staged columns of one band, at most (one output row where a row alone is more) */
+constexpr int LNG_ROWS = 64;   /* (widen round 13) layer_norm_grad: the rows of a band of the column sums (Float32 within it, double across bands) */
 constexpr int GN_PER_THREAD = 64, GN_THREADS = 256, GN_CHUNK = GN_PER_THREAD * GN_THREADS;
 
 /* (widen round 12) the scratch memory an operation asks for, in parts (staged columns, a product's result, partial sums): the kernels take their
@@ -68,6 +69,11 @@ void scratch_need(const VisOp &o, size_t need[SCRATCH_SLOTS])
 		const int64_t G = std::max<int64_t>(1, std::min<int64_t>(o.N, (int64_t)(2 * STAGE_BYTES / 4) / std::max<int64_t>(1, (K + o.O) * M)));
 		need[4] = (size_t)(K * G * M) * 4;
 		need[5] = (size_t)(o.O * G * M) * 4;
+		break;
+	}
+	case VIS_LAYER_NORM_GRAD: {   /* (widen round 13) each row's mean and rstd; the column sums' partials per band of LNG_ROWS rows */
+		need[1] = (size_t)(2 * o.D * ((o.N + LNG_ROWS - 1) / LNG_ROWS)) * sizeof(double);
+		need[2] = (size_t)(2 * o.N) * sizeof(float);
 		break;
 	}
 	case VIS_BATCH_NORM: case VIS_BATCH_NORM_GRAD: {
@@ -625,6 +631,71 @@ template <int NV> __global__ void vis_layer_norm_kept(const float *x, float *y, 
 		if (b) r += b[i];
 		yr[i] = r;
 	}
+}
+
+/* (widen round 13) layer_norm's gradients. A warp a row: its mean and rstd again (as the forward's), then with g = dy w and xh = (x - mean) rstd,
+ * dx = rstd (g - mean(g) - xh mean(g xh)); the row's mean and rstd kept for the column sums. Then dweight = sum over the rows of dy xh and
+ * dbias of dy: a thread a column and band of LNG_ROWS rows (Float32), the bands' partial sums in double, added in their order (the same result on
+ * every run). The gradient of the decomposition was about ten passes over [rows, D] and as many full-size values */
+__global__ void vis_ln_grad_rows(const float *dy, const float *x, const float *w, float *dx, float *stats, int D, int64_t rows, float eps)
+{
+	const int64_t row = (int64_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+	if (row >= rows) return;
+	const int lane = threadIdx.x % 32;
+	const float *xr = x + row * D, *dr = dy + row * D;
+	float acc = 0.0f;
+	for (int i = lane; i < D; i += 32) acc += xr[i];
+	double s = acc;
+	for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+	const float mean = (float)(s / D);
+	acc = 0.0f;
+	for (int i = lane; i < D; i += 32) { const float d = xr[i] - mean; acc += d * d; }
+	s = acc;
+	for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+	const float rstd = 1.0f / sqrtf((float)(s / D) + eps);
+	float a = 0.0f, b = 0.0f;
+	for (int i = lane; i < D; i += 32) { const float g = dr[i] * w[i]; a += g; b += g * ((xr[i] - mean) * rstd); }
+	double sa = a, sb = b;
+	for (int off = 16; off > 0; off >>= 1) { sa += __shfl_xor_sync(0xffffffffu, sa, off); sb += __shfl_xor_sync(0xffffffffu, sb, off); }
+	const float ma = (float)(sa / D), mb = (float)(sb / D);
+	float *o = dx + row * D;
+	for (int i = lane; i < D; i += 32) o[i] = rstd * (dr[i] * w[i] - ma - (xr[i] - mean) * rstd * mb);
+	if (lane == 0) { stats[2 * row] = mean; stats[2 * row + 1] = rstd; }
+}
+
+__global__ void vis_ln_grad_cols(const float *dy, const float *x, const float *stats, double *part, int D, int64_t rows)
+{
+	const int d = blockIdx.x * blockDim.x + threadIdx.x;
+	if (d >= D) return;
+	const int64_t r0 = (int64_t)blockIdx.y * LNG_ROWS, r1 = min(rows, r0 + LNG_ROWS);
+	float sw = 0.0f, sb = 0.0f;
+	for (int64_t r = r0; r < r1; r++) { const float g = dy[r * D + d]; sw += g * ((x[r * D + d] - stats[2 * r]) * stats[2 * r + 1]); sb += g; }
+	part[((int64_t)blockIdx.y * D + d) * 2] = sw;
+	part[((int64_t)blockIdx.y * D + d) * 2 + 1] = sb;
+}
+
+__global__ void vis_ln_grad_finish(const double *part, float *dw, float *db, int D, int P)
+{
+	const int d = blockIdx.x * blockDim.x + threadIdx.x;
+	if (d >= D) return;
+	double sw = 0.0, sb = 0.0;
+	for (int p = 0; p < P; p++) { sw += part[((int64_t)p * D + d) * 2]; sb += part[((int64_t)p * D + d) * 2 + 1]; }
+	dw[d] = (float)sw; db[d] = (float)sb;
+}
+
+/* (widen round 13) gelu's gradient in one pass: dy (Phi(x) + x phi(x)); the tanh form's: dy (0.5 (1 + t) + 0.5 x (1 - t^2) c (1 + 3 k x^2)),
+ * t = tanh(c (x + k x^3)). The gradient of the decomposition was about ten passes (erf's own since round 12) */
+__global__ void vis_gelu_grad(const float *dy, const float *x, float *dx, int64_t n, bool tanh_form)
+{
+	const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+	if (i >= n) return;
+	const float v = x[i];
+	float d;
+	if (tanh_form) {
+		const float c = 0.7978845608028654f, k = 0.044715f, t = tanhf(c * (v + k * v * v * v));
+		d = 0.5f * (1.0f + t) + 0.5f * v * (1.0f - t * t) * c * (1.0f + 3.0f * k * v * v);
+	} else d = normcdff(v) + v * 0.3989422804014327f * expf(-0.5f * v * v);
+	dx[i] = dy[i] * d;
 }
 
 /* y [N][C][H s][W s]: each value of x [N][C][H][W] repeated s times along H and W */
@@ -1393,6 +1464,26 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		break;
 	case VIS_GROUP_NORM:
 		rc = group_norm(ctx, *op, (const float *)t->src[0]->data, op->weight ? (const float *)t->src[1]->data : nullptr, op->bias ? (const float *)t->src[2]->data : nullptr, (float *)t->data);
+		break;
+	case VIS_LAYER_NORM_GRAD: {
+		const int64_t rows = op->N;
+		const int D = (int)op->D, P = (int)((rows + LNG_ROWS - 1) / LNG_ROWS);
+		size_t need[SCRATCH_SLOTS];
+		void *at[SCRATCH_SLOTS];
+		scratch_need(*op, need);
+		if (!scratch_parts(ctx->device, need, at) || !at[1] || !at[2]) { rc = 1; break; }
+		float *dx = (float *)t->data, *dw = dx + rows * D, *db = dw + D, *stats = (float *)at[2];
+		const float *dy = (const float *)t->src[0]->data, *x = (const float *)t->src[1]->data, *w = (const float *)t->src[2]->data;
+		cudaStream_t st = ctx->stream();
+		vis_ln_grad_rows<<<(unsigned)((rows + 3) / 4), 128, 0, st>>>(dy, x, w, dx, stats, D, rows, op->eps);
+		vis_ln_grad_cols<<<dim3((unsigned)((D + 255) / 256), (unsigned)P), 256, 0, st>>>(dy, x, stats, (double *)at[1], D, rows);
+		vis_ln_grad_finish<<<(unsigned)((D + 255) / 256), 256, 0, st>>>((const double *)at[1], dw, db, D, P);
+		rc = 0;
+		break;
+	}
+	case VIS_GELU_GRAD:
+		vis_gelu_grad<<<blocks(op->N), 256, 0, ctx->stream()>>>((const float *)t->src[0]->data, (const float *)t->src[1]->data, (float *)t->data, op->N, op->tanh_form);
+		rc = 0;
 		break;
 	case VIS_LAYER_NORM: {
 		const int64_t rows = op->N;

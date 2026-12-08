@@ -104,6 +104,9 @@ typedef enum sk_program_op {
 	SKOP_BATCH_NORM,                      /* (widen round 11) x [N, C, ...] normalised per channel with the batch's statistics (+ weight [C], bias [C]); attribute eps;
 	                                       * results y, the mean [C] and the biased variance [C] (Float32; Float64 for Float64) */
 	SKOP_BATCH_NORM_GRAD,                 /* its gradients: dy, x, weight, bias -> dx, dweight, dbias (eps); else the gradient of batch_norm's decomposition */
+	SKOP_LAYER_NORM_GRAD,                 /* (widen round 13) layer_norm's gradients with a weight and a bias: dy, x, weight, bias -> dx, dweight, dbias (eps); else
+	                                       * the gradient of layer_norm's decomposition (its definition) */
+	SKOP_GELU_GRAD,                       /* (widen round 13) gelu's gradient: dy, x -> dx (approximate); else the gradient of gelu's decomposition */
 	SKOP_COUNT
 } sk_program_op;
 #define SKOP_FIRST_NAMED SKOP_RMS_NORM

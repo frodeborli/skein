@@ -96,7 +96,8 @@ const char *grad_contract(int op)
 	default:
 		if (op == SKOP_ATTENTION) return "attention_grad (a backward kernel, or the gradient of the decomposition: its definition); the mask: none";
 		if (op == SKOP_RMS_NORM) return "rms_norm_grad with a weight (a backward kernel, or the gradient of the decomposition); without: the gradient of its decomposition";
-		if (op == SKOP_SOFTMAX || op == SKOP_SILU) return "its _grad operation (a backward kernel, or the gradient of the decomposition)";
+		if (op == SKOP_SOFTMAX || op == SKOP_SILU || op == SKOP_GELU) return "its _grad operation (a backward kernel, or the gradient of the decomposition)";
+		if (op == SKOP_LAYER_NORM) return "with a weight and a bias: layer_norm_grad (a backward kernel, or the gradient of the decomposition); else the gradient of its decomposition";
 		if (op == SKOP_BATCH_NORM) return "with a weight and a bias, y alone differentiated: batch_norm_grad (backward kernels, or the gradient of the decomposition); else the gradient of its decomposition";
 		if (op == SKOP_CONV2D) return "x and the weight: conv2d_grad (backward kernels, or the gradient of the decomposition); the bias: dy summed over N, Ho and Wo";
 		if (op == SKOP_ROPE) return "x: rope_grad (a backward kernel, or the gradient of the decomposition); the positions and the frequency factors: none";
@@ -512,6 +513,9 @@ std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &se
 			     * the decomposition): dy first, then the operation's operands; results the gradients of x (and the weight), the rest none */
 				int gop = x->op == SKOP_RMS_NORM && x->n == 2 && x->in[0] != x->in[1] ? SKOP_RMS_NORM_GRAD : x->op == SKOP_SOFTMAX ? SKOP_SOFTMAX_GRAD : x->op == SKOP_SILU ? SKOP_SILU_GRAD
 					: x->op == SKOP_ROPE ? SKOP_ROPE_GRAD : x->op == SKOP_CROSS_ENTROPY ? SKOP_CROSS_ENTROPY_GRAD
+					/* (widen round 13: layer_norm with a weight and a bias, gelu; SKEIN_NO_NORM_GELU_GRAD=1: the gradients of their decompositions) */
+					: x->op == SKOP_LAYER_NORM && x->n == 3 && x->in[0] != x->in[1] && x->in[0] != x->in[2] && x->in[1] != x->in[2] && !getenv("SKEIN_NO_NORM_GELU_GRAD") ? SKOP_LAYER_NORM_GRAD
+					: x->op == SKOP_GELU && !getenv("SKEIN_NO_NORM_GELU_GRAD") ? SKOP_GELU_GRAD
 					: x->op == SKOP_CONV2D && x->in[0] != x->in[1] && !getenv("SKEIN_NO_CONV2D_GRAD") ? SKOP_CONV2D_GRAD : -1;   /* (widen round 11: conv2d_grad; SKEIN_NO_CONV2D_GRAD=1: the gradient of the decomposition) */
 				if (gop >= 0 && gk[0].p && named_noutputs(x->op) == 1) {
 					const uint32_t nin = gop == SKOP_CONV2D_GRAD ? 2 : x->n;   /* (conv2d's bias: the sum of dy over N, Ho and Wo, below) */
@@ -519,7 +523,7 @@ std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &se
 					v[0].kind = SK_OPERAND_EXPR; v[0].u.expr = gk[0].p;
 					for (uint32_t k = 0; k < nin; k++) { v[k + 1].kind = SK_OPERAND_EXPR; v[k + 1].u.expr = x->in[k]; }
 					uint32_t ng = named_noutputs(gop);
-					sk_expr *r[2] = { nullptr, nullptr };
+					sk_expr *r[3] = { nullptr, nullptr, nullptr };
 					if (sk_apply(b.ctx, b.id(named_name(gop)), v.data(), v.size(), x->ext->attrs.v.data(), x->ext->attrs.v.size(), r, ng) != SK_OK) raise_last();
 					share.assign(x->n, Ref());
 					for (uint32_t k = 0; k < ng; k++) share[k] = Ref(r[k]);

@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: fe14a1facce7b4744aa697b5d303f3eedc8b83b1 */
+ * Stub hash: ac48abc88ea5c8fe91e62442e1e3a69ad910b3f3 */
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Reshape___construct, 0, 0, 2)
 	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
@@ -449,6 +449,14 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_BatchNormGrad___construct, 0, 0, 4)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, eps, IS_DOUBLE, 0, "1.0E-5")
 ZEND_END_ARG_INFO()
 
+#define arginfo_class_Skein_LayerNormGrad___construct arginfo_class_Skein_BatchNormGrad___construct
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_GeluGrad___construct, 0, 0, 2)
+	ZEND_ARG_OBJ_TYPE_MASK(0, dy, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, approximate, _IS_BOOL, 0, "false")
+ZEND_END_ARG_INFO()
+
 ZEND_METHOD(Skein_Reshape, __construct);
 ZEND_METHOD(Skein_Permute, __construct);
 ZEND_METHOD(Skein_BroadcastTo, __construct);
@@ -536,6 +544,8 @@ ZEND_METHOD(Skein_SsmScan, __construct);
 ZEND_METHOD(Skein_Conv2dGrad, __construct);
 ZEND_METHOD(Skein_BatchNorm, __construct);
 ZEND_METHOD(Skein_BatchNormGrad, __construct);
+ZEND_METHOD(Skein_LayerNormGrad, __construct);
+ZEND_METHOD(Skein_GeluGrad, __construct);
 
 static const zend_function_entry class_Skein_Reshape_methods[] = {
 	ZEND_ME(Skein_Reshape, __construct, arginfo_class_Skein_Reshape___construct, ZEND_ACC_PUBLIC)
@@ -969,5 +979,15 @@ static const zend_function_entry class_Skein_BatchNorm_methods[] = {
 
 static const zend_function_entry class_Skein_BatchNormGrad_methods[] = {
 	ZEND_ME(Skein_BatchNormGrad, __construct, arginfo_class_Skein_BatchNormGrad___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_LayerNormGrad_methods[] = {
+	ZEND_ME(Skein_LayerNormGrad, __construct, arginfo_class_Skein_LayerNormGrad___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_GeluGrad_methods[] = {
+	ZEND_ME(Skein_GeluGrad, __construct, arginfo_class_Skein_GeluGrad___construct, ZEND_ACC_PUBLIC)
 	ZEND_FE_END
 };
