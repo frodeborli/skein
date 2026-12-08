@@ -19,6 +19,12 @@ void skein_awq_repack(const uint8_t *qb, const uint16_t *sb, const uint8_t *zb, 
 	awq_repack(awq_layout_of(K, N), qb, sb, zb, dst, r0, r1);
 }
 
+/* rows [r0, r1) of a part of a joined weight (N rows in all): the part's row n is the device copy's row off + n (ternary round 8) */
+void skein_awq_repack_part(const uint8_t *qb, const uint16_t *sb, const uint8_t *zb, uint8_t *dst, int64_t K, int64_t N, int64_t off, int64_t r0, int64_t r1)
+{
+	awq_repack(awq_layout_of(K, N), qb, sb, zb, dst, r0, r1, off);
+}
+
 /* the padded rows of the device copy (Np) */
 int64_t skein_awq_rows(int64_t K, int64_t N) { return awq_layout_of(K, N).Np; }
 

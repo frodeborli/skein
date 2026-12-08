@@ -39,16 +39,18 @@ static inline awq_layout awq_layout_of(int64_t K, int64_t N)
 }
 
 // rows [r0, r1) of the AWQ weight into dst (the layout's buffer): qb UInt4 [N][K] (element e in the low nibble of byte e / 2 when e is even),
-// sb Float16 bits [N][K/32], zb UInt4 [N][K/32] (element n K/32 + b; nullptr: z = 8). Padded rows and groups are written as zero.
-static inline void awq_repack(const awq_layout &l, const uint8_t *qb, const uint16_t *sb, const uint8_t *zb, uint8_t *dst, int64_t r0, int64_t r1)
+// sb Float16 bits [N][K/32], zb UInt4 [N][K/32] (element n K/32 + b; nullptr: z = 8). Padded rows and groups are written as zero. off: the
+// rows are those of a part of the weight, row n going to row off + n (a joined weight: the parts' rows one after another).
+static inline void awq_repack(const awq_layout &l, const uint8_t *qb, const uint16_t *sb, const uint8_t *zb, uint8_t *dst, int64_t r0, int64_t r1, int64_t off = 0)
 {
 	const int64_t nb = l.K / 32;
 	for (int64_t n = r0; n < r1; n++) {
-		uint8_t *qd = dst + l.q_off + (size_t)(n * l.C) * 64;
-		uint16_t *sd = (uint16_t *)(dst + l.s_off) + (size_t)(n * l.C) * 4;
-		uint16_t *zd = (uint16_t *)(dst + l.z_off) + (size_t)(n * l.C);
+		const int64_t nd = n + off;
+		uint8_t *qd = dst + l.q_off + (size_t)(nd * l.C) * 64;
+		uint16_t *sd = (uint16_t *)(dst + l.s_off) + (size_t)(nd * l.C) * 4;
+		uint16_t *zd = (uint16_t *)(dst + l.z_off) + (size_t)(nd * l.C);
 		memset(qd, 0, (size_t)l.C * 64); memset(sd, 0, (size_t)l.C * 8); memset(zd, 0, (size_t)l.C * 2);
-		if (n >= l.N) continue;
+		if (nd >= l.N) continue;
 		for (int64_t b = 0; b < nb; b++) {
 			const int64_t c = b / 4, G = b % 4, idx = n * nb + b;
 			const int z = zb ? (zb[idx / 2] >> (4 * (idx & 1))) & 15 : 8;

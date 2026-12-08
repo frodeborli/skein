@@ -1358,6 +1358,7 @@ void skein_q2s_repack(const uint8_t *blocks, uint8_t *dst, int64_t K, int64_t N,
 int skein_q2s_mul(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t B);
 int64_t skein_awq_rows(int64_t K, int64_t N);
 void skein_awq_repack(const uint8_t *qb, const uint16_t *sb, const uint8_t *zb, uint8_t *dst, int64_t K, int64_t N, int64_t r0, int64_t r1);
+void skein_awq_repack_part(const uint8_t *qb, const uint16_t *sb, const uint8_t *zb, uint8_t *dst, int64_t K, int64_t N, int64_t off, int64_t r0, int64_t r1);
 int skein_awq_mul(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t B, bool det, int mv_rows, int64_t mmq_from,
                   bool staged, float *const *more_y, const int64_t *more_n, int more);
 bool skein_mmid_capturable(const ggml_tensor *node, int device);
@@ -1528,6 +1529,14 @@ struct Tr {
 	struct Join { std::vector<uint32_t> steps; std::vector<int32_t> params; std::vector<int64_t> off; int64_t N = 0, K = 0; ggml_type type = GGML_TYPE_F32; int prec = 0; ggml_tensor *r = nullptr; };
 	std::vector<Join> joins;
 	std::map<uint32_t, size_t> join_of;   /* product step -> its join */
+	/* (ternary round 8) the same for the plugin's own 4-bit AWQ products (matmul_nbits, ggml-cuda): of one activation, with the same K, scales'
+	 * dtype (Float16) and zero points or none, weights read by nothing else: one product of the weights' rows one after another (one device copy,
+	 * repacked once), each product a view of its rows. A model's gate and up, its q, k and v (and a linear attention's qkv and z) become one
+	 * product each: fewer launches, the activation staged once. Only where the plugin's own product runs them whatever the rows (not at
+	 * precision 'highest', where more than 4 rows go to ggml's), so that every plan of a model holds the same joined weight */
+	struct NbJoin { std::vector<uint32_t> steps; std::vector<int64_t> off; int64_t N = 0, K = 0; ggml_tensor *r = nullptr; };
+	std::vector<NbJoin> nbjoins;
+	std::map<uint32_t, size_t> nbjoin_of;
 	void join_products();
 
 	/* guard(): per index use, what it is and, as a 1-d Float32, either its indices minus their clamped values (a few indices: nonzero where one
@@ -2981,6 +2990,41 @@ void Tr::join_products()
 		for (uint32_t st : kv.second.steps) join_of[st] = joins.size();
 		joins.push_back(kv.second);
 	}
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	if (cuda && pl->awq_kernel && q4k_mma_dev()) {
+		struct NKey { int32_t x; int64_t K; bool z; bool operator<(const NKey &o) const { return std::tie(x, K, z) < std::tie(o.x, o.K, o.z); } };
+		std::map<NKey, NbJoin> nby;
+		auto own_param = [&](int32_t k) { return k >= 0 && p->steps[k].kind == SK_STEP_PARAM && uses[k] == 1; };
+		for (uint32_t i = 0; i < p->nsteps; i++) {
+			const sk_step &s = p->steps[i];
+			if (s.kind != SK_STEP_OP || s.op != SKOP_MATMUL_NBITS || s.noperands < 3) continue;
+			const int64_t N = attr_i(s, "N", 0), K = attr_i(s, "K", 0);
+			if (N <= 0 || K <= 0 || K % 32 || attr_i(s, "block_size", 0) != 32 || p->steps[s.operands[2]].dtype != SK_FLOAT16) continue;
+			bool ok = own_param(s.operands[1]) && own_param(s.operands[2]) && (s.noperands < 4 || own_param(s.operands[3]));
+			const sk_step &xs = p->steps[s.operands[0]];
+			const bool aq = !float_qmm && p->numerics == SK_NUMERICS_MIXED && xs.kind == SK_STEP_OP && xs.op == SKOP_CAST
+				&& p->steps[xs.operands[0]].kind == SK_STEP_OP && p->steps[xs.operands[0]].op == SKOP_CAST && p->steps[xs.operands[0]].dtype == SK_Q8_1;
+			if (!ok || (!aq && sk_step_precision(p, &s) >= SK_PRECISION_HIGHEST)) continue;
+			NbJoin &J = nby[{ s.operands[0], K, s.noperands > 3 }];
+			J.K = K; J.steps.push_back(i); J.off.push_back(J.N); J.N += N;
+		}
+		for (auto &kv : nby) {
+			if (kv.second.steps.size() < 2) continue;
+			pl->joined += (int)kv.second.steps.size();
+			for (uint32_t st : kv.second.steps) nbjoin_of[st] = nbjoins.size();
+			nbjoins.push_back(kv.second);
+		}
+		if (getenv("SKEIN_GGML_TRACE") && !check && !nbjoins.empty()) {
+			std::map<std::string, int> c;
+			for (const NbJoin &J : nbjoins) {
+				std::string k = std::to_string(J.steps.size()) + " 4-bit AWQ products (K " + std::to_string(J.K) + ", rows";
+				for (uint32_t st : J.steps) k += " " + std::to_string(attr_i(p->steps[st], "N", 0));
+				c[k + ")"]++;
+			}
+			for (auto &e : c) fprintf(stderr, "joined %3d x %s\n", e.second, e.first.c_str());
+		}
+	}
+#endif
 	if (getenv("SKEIN_GGML_TRACE") && !check && !joins.empty()) {   /* stderr: the joins, by the number of products and their rows */
 		std::map<std::string, int> c;
 		for (const Join &J : joins) {
@@ -5905,6 +5949,47 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		if (cuda && pl->awq_kernel && sdt == SK_FLOAT16 && K % 32 == 0 && N > 0 && q4k_mma_dev()) {
 			const int64_t rows = ggml_nelements(O(0).t) / K;
 			const bool highest = !aq && sk_step_precision(p, &s) >= SK_PRECISION_HIGHEST;
+			if (auto jt = nbjoin_of.find(i); jt != nbjoin_of.end()) {   /* (ternary round 8) one of joined products: its rows of the one product */
+				NbJoin &J = nbjoins[jt->second];
+				if (!J.r) {
+					struct Part { const uint8_t *q, *s, *z; int64_t N; };
+					std::vector<Part> parts;
+					std::string key = "awqj";
+					for (uint32_t st : J.steps) {
+						const sk_step &u = p->steps[st];
+						Part pt{ check ? nullptr : param_bytes(p, u.operands[1]), check ? nullptr : param_bytes(p, u.operands[2]),
+						         check || u.noperands < 4 ? nullptr : param_bytes(p, u.operands[3]), attr_i(u, "N", 0) };
+						if (!check && (!pt.q || !pt.s || (u.noperands > 3 && !pt.z))) return no("matmul_nbits: a joined product's weights are not in host memory");
+						char b[64]; snprintf(b, sizeof b, ":%p:%p:%p", (const void *)pt.q, (const void *)pt.s, (const void *)pt.z); key += b;
+						parts.push_back(pt);
+					}
+					const int64_t JN = J.N, Np = skein_awq_rows(K, JN);
+					HostFill wf;
+					if (!check) wf = [K, JN, Np, parts](uint8_t *d) {
+						int64_t off = 0;
+						for (const Part &pt : parts) {
+							par_for(pt.N, 1, [&](int64_t lo, int64_t hi) { skein_awq_repack_part(pt.q, (const uint16_t *)pt.s, pt.z, d, K, JN, off, lo, hi); }, K);
+							off += pt.N;
+						}
+						skein_awq_repack(nullptr, nullptr, nullptr, d, K, JN, JN, Np);   /* (the padded rows: zero) */
+					};
+					int64_t wne[4] = { (int64_t)skein_awq_bytes(K, JN), 1, 1, 1 };
+					ggml_tensor *wt = host_weight(GGML_TYPE_I8, wne, std::move(wf), key);
+					ggml_tensor *xa = cont(f32(aq ? v[p->steps[xs.operands[0]].operands[0]].t : O(0).t));
+					xa = ggml_reshape_2d(g, xa, K, ggml_nelements(xa) / K);
+					ggml_tensor *args[2] = { xa, wt };
+					pl->own_ops = true;
+					const int mvr = highest ? 4 : std::min(4, pl->awq_mv_rows);
+					J.r = ggml_custom_4d(g, GGML_TYPE_F32, JN, xa->ne[1], 1, 1, args, 2, own_op_cpu, 1, &awq_own[p->deterministic > 0 ? 1 : 0][mvr][aq ? 1 : 0]);
+				}
+				size_t m = 0;
+				while (J.steps[m] != i) m++;
+				int64_t ne[4];
+				if (!ne_of(s, ne)) return false;
+				ggml_tensor *view = ggml_view_2d(g, J.r, N, J.r->ne[1], J.r->nb[1], (size_t)J.off[m] * sizeof(float));
+				v[i] = { as_dt(shaped(view, ne), x.dtype), x.dtype };
+				return true;
+			}
 			if (!highest || rows <= 4) {
 				const int mvr = highest ? 4 : std::min(4, pl->awq_mv_rows);
 				const int64_t Np = skein_awq_rows(K, N);
