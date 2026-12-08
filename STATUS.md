@@ -1019,7 +1019,13 @@ Round 99 (2026-11-30), deterministic plans, a free-memory note, and a load-indep
   moments are computed in the state's memory (a 1024 × 1024 weight's step: 1.5 weights of graph memory on ggml-cuda against 4.1 with
   ggml's copies; `SKEIN_GGML_NO_COPY_IN_PLACE=1`). Round 12 profiled both against torch: ResNet-50's gap is element-wise passes (65 ms a
   step against 12.6), copies (39 against 5) and the staged convolutions' im2col and col2im (28); ViT's was erf's polynomial in GELU's
-  gradient (now one kernel on ggml-cuda) and other element-wise passes. What remains is ranked there.
+  gradient (now one kernel on ggml-cuda) and other element-wise passes. What remains is ranked there. Round 13: ResNet-50 176.6 images/s
+  (its convolutions and their gradients at 'medium', the default under prefer 'speed', with BFloat16 operands and Float32 sums, as
+  autocast; the weights and AdamW stay Float32; `SKEIN_GGML_NO_BF16_CONV=1`: Float32 columns and TF32), ViT-B/16 214.7 images/s, above
+  torch's 182 in TF32 eager (layer_norm_grad and gelu_grad, named operations with the plugin's kernels on ggml-cuda;
+  `SKEIN_NO_NORM_GELU_GRAD=1`: the gradients of the decompositions). **Contract change for the release notes**:
+  matmul's 'medium' bound is now (2^-7 + 2^-16 + K 2^-24) S, both operands rounded to BFloat16 (it said 2^-8 + 2^-17, one operand's
+  rounding, which the BFloat16 products of activations at 'medium' already exceeded); 'high' and 'highest' are unchanged.
 
 ## Memory and placement
 
@@ -1037,6 +1043,9 @@ Round 99 (2026-11-30), deterministic plans, a free-memory note, and a load-indep
 
 - **Memory estimate**: each placed stage has an estimate. The memory gate requires the memory actually held to be between 0.5 and 1 times the estimate, per model family, for the pipeline graphs, language models and checkpointed training. All rows passed in round 67 (`runs/r67/gates.out`, both precisions).
 - **Training steps' memory** (widen round 10, `runs/widen/round10.md`): a result written into the memory of an input (computeInto() with a state as its own destination: an optimizer's new weights and moments) is no state of its own (`SKEIN_PLACE_NO_IN_PLACE=1`: off); a host target (ggml-cpu) takes what is left under the process's cgroup limit and MemAvailable, not the machine's memory (`SKEIN_PLACE_NO_HOST_LIMIT=1`), and holds inputs from and results to a GPU twice; a checkpointed loop with decomposed named operations is estimated in the order the plugin runs it, with the Float32 copies of 16-bit operands (`SKEIN_PLACE_NO_LATE_ORDER=1`, `SKEIN_PLACE_NO_WIDENED=1`). Qwen3-0.6B's checkpointed step at 2048 tokens, killed at the 40 GB cap before, runs (card + a 2-operation CPU stage), and with the card capped at 12 GB is refused with DoesNotFitException.
+- **Split plans** (widen round 13): after the plan is chosen, each stage's own program is laid out by its backend's allocator
+  (`step_workspace()`'s graph_bytes); a stage estimated below that is raised by the difference and the plan made again (the allocator's
+  free blocks fragment: Float16 experts gathered on ggml-cpu took 160 MB where the walk of the values peaks at 128).
 - **Several devices**: graphs are split over several devices and projects share memory budgets ([docs/design/project.md](docs/design/project.md)).
 - **Lookup-table rule** (rounds 67–68): a table the graph only looks rows up in stays in host memory, and each run sends only the rows it reads. Block-quantised GGUF tables are included. Tied embeddings stay on the device. In round 67's memory gate:
   - The 27B held 2425.0 MB less (the table's size), with identical tokens.

@@ -71,10 +71,10 @@ Llama 3.2 1B LoRA, B = 4, T = 512:
 
 ResNet-50 and ViT-B/16, batch 32 (images/s; Skein computes an `Expression`'s layers in their Parameters' dtype: Float32, TF32 products):
 
-| Model | Skein before | Skein round 5 | Skein round 6 | Skein round 7 | Skein round 11 | Skein round 12 | torch fp32 eager / compile | torch tf32 eager / compile | torch bf16 eager / compile |
-|---|---|---|---|---|---|---|---|---|---|
-| ResNet-50 | 41.5, 9.6 GB | 51.3, 9.6 GB | 64.4, 9.6 GB | 64.1, 9.6 GB | 159.4 | **161.5** | 395 / 369, 5.5 GB | 489 / 562, 4.5 GB | 768 / 992, 2.4 GB |
-| ViT-B/16 | 38.5, 6.7 GB | 65.5, 6.3 GB | 111.4, 5.9 GB | 116.6, 5.9 GB | 119.2 | **156.4** | 139 / 150, 5.5 GB | 182 / 203, 5.5 GB | 363 / 428, 4.0 GB |
+| Model | Skein before | Skein round 5 | Skein round 6 | Skein round 7 | Skein round 11 | Skein round 12 | Skein round 13 | torch fp32 eager / compile | torch tf32 eager / compile | torch bf16 eager / compile |
+|---|---|---|---|---|---|---|---|---|---|---|
+| ResNet-50 | 41.5, 9.6 GB | 51.3, 9.6 GB | 64.4, 9.6 GB | 64.1, 9.6 GB | 159.4 | 161.5 | **176.6** | 395 / 369, 5.5 GB | 489 / 562, 4.5 GB | 768 / 992, 2.4 GB |
+| ViT-B/16 | 38.5, 6.7 GB | 65.5, 6.3 GB | 111.4, 5.9 GB | 116.6, 5.9 GB | 119.2 | 156.4 | **214.7** | 139 / 150, 5.5 GB | 182 / 203, 5.5 GB | 363 / 428, 4.0 GB |
 
 The first step of a model: Skein 1.2 to 10 s (the plan's compile and the upload); torch eager 0.7 to 29 s (cuDNN's autotune on the
 vision models); torch.compile 9 to 107 s.
@@ -275,6 +275,28 @@ element-wise work and copies, about 190 ms against 35: the products of activatio
 scales 16, transposes 11. By bytes written (`SKEIN_GGML_TRACE`): erf's polynomial in GELU's gradient 24 GB of the step's (round 12: one
 kernel, 0.265 to 0.205 s), products 11.5 GB, adds 6.0 GB, the permutes' copies 3.8 GB, the sums' transposes 2.9 GB. Next: layer norm's
 gradient and GELU's as kernels of their own (each about ten passes now).
+
+## Fixed in round 13
+
+1. **BF16 autocast of convolutions.** At matmul precision 'medium' (the default under prefer 'speed', and what the `Trainer` keeps for an
+   Expression without a precision) a conv2d whose Float32 weight is a training step's (not a captured tensor) rounds the weight to BFloat16
+   in the graph and stages its columns in BFloat16 with Float32 sums; conv2d_grad does the same for dy, x's columns and the weight, the
+   columns' gradient in Float32. Both were Float32 columns and TF32 products. The weights and AdamW stay Float32 (master weights); no loss
+   scaling (BFloat16 has Float32's range). The 16-bit staged convolution takes whole samples side by side with one batched product, as
+   round 11's Float32 path. `SKEIN_GGML_NO_BF16_CONV=1`: as before. Convergence: skein-std FamiliesTest 'BF16 autocast' (the families'
+   CNN, 30 AdamW steps against prefer 'accuracy'); numerics: tests/ggml/conv2d_bf16_medium.phpt (the BFloat16-rounded operands' result at
+   'highest' within 1e-5 of the absolute sums).
+2. **layer_norm_grad and gelu_grad**, named operations (the gradients of the decompositions are their definition): on ggml-cuda a warp a
+   row for dx and banded column sums for the weight and bias, gelu's in one pass; elsewhere ggml's sums and broadcasts.
+   `SKEIN_NO_NORM_GELU_GRAD=1`: the decompositions' gradients. Test: tests/ggml/layer_norm_gelu_grad.phpt.
+3. Matmul's 'medium' contract is now (2^-7 + 2^-16 + K 2^-24) S, both operands rounded to BFloat16 (it said 2^-8 + 2^-17, one operand's
+   rounding; conv2d_grad at 'medium' measured up to 4.5e-3 S).
+
+| images/s (`runs/widen/r13/t/exp1.out`, `exp2.out`) | ResNet-50 | ViT-B/16 |
+|---|---|---|
+| round 13 | 176.6 (again 176.4, 176.2) | 214.7 |
+| no BF16 convolutions | 161.8 (again 161.5) | 216.4 |
+| no layer_norm_grad / gelu_grad | 176.7 | 156.3 |
 
 ## Fixed in round 12
 
