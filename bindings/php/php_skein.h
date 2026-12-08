@@ -14,7 +14,7 @@
 
 extern zend_module_entry skein_module_entry;
 #define phpext_skein_ptr &skein_module_entry
-#define PHP_SKEIN_VERSION "0.1.0-beta1"
+#define PHP_SKEIN_VERSION "0.1.0-beta2"
 
 #if defined(ZTS) && defined(COMPILE_DL_SKEIN)
 ZEND_TSRMLS_CACHE_EXTERN()

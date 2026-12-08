@@ -86,8 +86,8 @@ SK_API const sk_error *sk_last_error(void);        /* never NULL; status SK_OK i
  *    sk_job_error() returns it at any time, from any thread, as often as needed; when sk_job_poll/wait/results report
  *    the failure, they also copy it into the calling thread's sk_last_error() for convenience. */
 SK_API uint32_t sk_abi_version(void);
-#define SKEIN_VERSION "0.1.0-beta1"    /* the release (semantic version; sk_version() is the library's at run time) */
-SK_API const char *sk_version(void);                /* SKEIN_VERSION of the library loaded, e.g. "0.1.0-beta1" */
+#define SKEIN_VERSION "0.1.0-beta2"    /* the release (semantic version; sk_version() is the library's at run time) */
+SK_API const char *sk_version(void);                /* SKEIN_VERSION of the library loaded, e.g. "0.1.0-beta2" */
 
 /* ===================================================================================================================
  * Element types (the order and names of ext-buffers' DType; DLPack mapping available)
