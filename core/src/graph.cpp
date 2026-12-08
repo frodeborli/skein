@@ -2417,8 +2417,12 @@ static sk_status default_fall_back(sk_graph *g, Bound *b, const sk_binding *inpu
 thread_local const sk_graph *tl_run_graph = nullptr;
 thread_local bool tl_report = false;
 
+/* (tp round 1) the graph whose plans this thread compiles (sk_host_api.device_memory_left: its project's budgets) */
+thread_local const sk_graph *tl_compiling = nullptr;
+
 sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, RunPrep &rp)
 {
+	struct Compiling { const sk_graph *was; Compiling(const sk_graph *g) : was(tl_compiling) { tl_compiling = g; } ~Compiling() { tl_compiling = was; } } compiling(g);
 	std::lock_guard<std::recursive_mutex> lock(g->mu);
 	rp.g = g;
 	std::unique_ptr<Bound> &slot = g->cache[req];

@@ -279,6 +279,11 @@ typedef struct sk_host_api {
 	/* (archs round 10) the bytes of host memory the process may still take (its cgroup's cap or the machine's, less what it holds), as the
 	 * placement reads it; UINT64_MAX: unknown. A backend in host memory checks a plan's allocations against it before it makes them */
 	uint64_t (*host_memory_left)(void);
+	/* (tp round 1) the bytes a plan being compiled on this thread may still allocate on a device (backend name, the backend's device name) under
+	 * the budget of the project it is compiled for: the budget of the device's physical device less what the project's graphs hold there;
+	 * UINT64_MAX: no budget. A backend checks the weights it is about to allocate against it before it allocates them: a budget is a limit
+	 * on what the process takes from the device (on a GPU shared with other processes, more than the budget may well be free) */
+	uint64_t (*device_memory_left)(const char *backend, const char *device);
 } sk_host_api;
 
 /* ---- a backend ---- */

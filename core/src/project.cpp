@@ -1603,6 +1603,32 @@ std::string project_caps(const sk_graph *g)
 	return s.empty() ? s : s + "}";
 }
 
+/* (tp round 1) sk_host_api.device_memory_left: what a plan compiled now for the graph prepared on this thread may still allocate on a device under
+ * its project's budget there (the budget of the physical device less what the project's graphs hold on it, this graph's other plans included).
+ * The budget was checked only when a run took its lease, after the compile: ggml had allocated a plan's weights by then, and a model that did
+ * not fit its budget took the device's memory past it until it was refused (lw1, a GPU shared with a production service: 28.6 GB asked for
+ * under a 6 GB budget). No graph, no project budget, a device the project does not list: UINT64_MAX */
+extern thread_local const sk_graph *tl_compiling;
+uint64_t device_memory_left_api(const char *backend, const char *device)
+{
+	const sk_graph *g = tl_compiling;
+	if (!g || !backend || !device) return UINT64_MAX;
+	sk_project *p = project_of(g);
+	if (!p->budgets.load()) return UINT64_MAX;
+	std::string target = std::string(backend) + ":" + device, phys;
+	{
+		std::lock_guard<std::mutex> l(p->mu);
+		for (const auto &d : p->devs) if (d.target == target) { phys = d.phys; break; }
+		if (phys.empty() || p->cap(phys) == UINT64_MAX) return UINT64_MAX;
+	}
+	refresh(p);
+	std::lock_guard<std::mutex> l(p->mu);
+	uint64_t cap = p->cap(phys);
+	Held h = held_on(p, phys, nullptr);
+	uint64_t held = h.weights + h.state + h.working;
+	return held >= cap ? 0 : cap - held;
+}
+
 sk_status project_compile_failed(sk_graph *g, sk_status st)
 {
 	sk_project *p = project_of(g);

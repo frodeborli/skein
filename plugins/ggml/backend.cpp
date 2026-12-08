@@ -9341,6 +9341,19 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 			return oom(pl.get(), what);
 		}
 	}
+	/* (tp round 1) any device: its weights against what the project's budget there still allows (sk_host_api.device_memory_left), before they are
+	 * allocated. A budget was checked only after the compile, which had taken the memory by then: on a GPU shared with other processes the
+	 * plan's weights took more than the budget until the run was refused (lw1: 28.6 GB asked for on an L4 under a 6 GB budget) */
+	if (any_own && host->struct_size >= offsetof(sk_host_api, device_memory_left) + sizeof host->device_memory_left && host->device_memory_left) {
+		uint64_t want = 0;
+		for (ggml_tensor *t : own_t) want += ggml_nbytes(t);
+		uint64_t left = host->device_memory_left("ggml", devs[pl->dev].name.c_str());
+		if (left != UINT64_MAX && want > left) {
+			char what[160];
+			snprintf(what, sizeof what, "its weights (%.2f GB; the project's budget on %s allows %.2f GB more)", want / 1e9, devs[pl->dev].name.c_str(), left / 1e9);
+			return oom(pl.get(), what);
+		}
+	}
 	pl->wbuf = any_own ? ggml_backend_alloc_ctx_tensors(pl->wctx, pl->be) : nullptr;
 	if (!pl->wbuf && any_own) {   /* (0.1.0-beta2) weights of no elements only: ggml allocates no buffer for nothing (NULL, which is not out of memory) */
 		bool empty = true;
