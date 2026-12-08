@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /* Graphs: program construction from an expression DAG, plan caching, backend selection, substitution (with_inputs, decompositions),
  * synchronous runs and copies. Ported from ext-buffers-graph (graph.c, backend.c). */
+#ifndef _WIN32
+#include <unistd.h>   /* (environ) */
+#endif
 #include "graph.h"
 #include <algorithm>
 #include <set>
@@ -1181,6 +1184,16 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 	std::unique_ptr<LookupFront, void (*)(LookupFront *)> front(be != &placer_rec && be->b.run != reference_backend.run ? lookup_front_make(be, &prog->p, prog->params.data(), options) : nullptr, lookup_front_free);
 	prog->p.param_paths = nullptr; prog->p.param_offsets = nullptr;
 	if (front) { key.push_back(0); key.append(lookup_front_key(front.get())); }
+	{   /* (widen round 13) the SKEIN_ settings of the environment: a backend reads switches there when it compiles (SKEIN_GGML_NO_OWN_ERF ...), so a
+	     * plan made under other settings is not this one. A test that turned a switch on with putenv() was given the plan made without it */
+		key.push_back(0);
+#ifdef _WIN32
+		char **env = _environ;
+#else
+		char **env = environ;
+#endif
+		for (char **e = env; e && *e; e++) if (!strncmp(*e, "SKEIN_", 6)) { key.append(*e); key.push_back(0); }
+	}
 	if (be->b.flags & SK_BACKEND_CONST_PARAMS) {   /* the plan holds the values of these very tensors, and may rely on its integer scalars' ranges */
 		key.push_back(0);
 		for (const DLManagedTensorVersioned *t : prog->params) tensor_identity(key, t);
