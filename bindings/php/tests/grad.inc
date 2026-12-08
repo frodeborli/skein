@@ -126,22 +126,28 @@ function gfd_backend_check(array $targets, callable $tol): int
         $ins = [];
         foreach ($vals as $k => $t) $ins[$k] = new Skein\Input($k, $t->dtype, $t->shape->toArray());
         $loss = null;
+        $terms = [];
         $outs = $f($ins);
         foreach (is_array($outs) ? $outs : [$outs] as $o) {
             if (!gfd_isfloat($o->dtype)) continue;
             $r = (new Cast(gfd_rand(gfd_compute($o, $vals)->shape->toArray()), DType::Float32))->compute();
-            $term = new Sum(new Mul($o, $r));
+            $term = $terms[] = new Sum(new Mul($o, $r));
             $loss = $loss === null ? $term : $loss + $term;
         }
         $wrt = array_filter($ins, fn($in) => gfd_isfloat($in->dtype));
         $g = new Skein\Graph(array_values(Skein\grad($loss, $wrt)) + ['loss' => $loss]);
         $want = array_map('gfd_flat', (new Skein\Project(backend: 'reference'))->compute($g, $vals));
+        /* the loss is compared at the size of its terms: Float32 rounds the sum there, and terms that cancel leave a loss far smaller than its
+         * rounding (slices, pads, concat: 2.06 - 4.05 + 1.93 = -0.064; ggml 1.0's ggml-cpu on the Mac, one ulp off in a term of 4, was 1.3e-5
+         * of the loss) */
+        $tg = new Skein\Graph($terms);
+        $lscale = array_sum(array_map(fn($t) => abs(gfd_flat($t)[0]), (new Skein\Project(backend: 'reference'))->compute($tg, array_intersect_key($vals, $tg->inputs))));
         foreach ($targets as $label => [$be, $opts]) {
             try { $got = array_map(fn($t) => gfd_flat($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get())), (new Skein\Project(backend: $be, options: $opts))->compute($g, $vals)); }
             catch (Throwable $e) { if (str_contains($e->getMessage(), 'at matmul precision')) continue;   /* (a device that declines the product by its precision contract: ggml-metal's batched Float32 products) */
                 $bad++; echo "$name on $label: ", $e->getMessage(), "\n"; continue; }
             foreach ($want as $j => $w) {
-                $scale = \max(1e-30, \max(array_map('abs', $w)));
+                $scale = \max(1e-30, \max(array_map('abs', $w)), $j === array_key_last($want) ? $lscale : 0.0);
                 $diff = 0.0;
                 foreach ($w as $e => $v) $diff = \max($diff, \abs($v - $got[$j][$e]));
                 if (!($diff <= $tol($label) * $scale)) { $bad++; printf("%s on %s: output %s differs by %.3g of the largest\n", $name, $label, $j, $diff / $scale); }
