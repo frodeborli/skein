@@ -369,6 +369,16 @@ Round 91 (2026-11-22), Skein's own quantised product for 1 to 16 rows (docs/desi
   What is left of AWQ B = 8 against vLLM (runs/ternary/round8.md): host time, the device idle about 3 ms of a 27.3 ms step (the batched
   calls' binding and checks; the prepared call is not done); the 4-bit products 19.3 ms against Marlin's 18.2, the activation staging 0.64,
   norms and element-wise kernels about 0.5 more than vLLM's fused ones, the gated delta 0.22.
+- Prepared calls (ternary round 9): `Project::prepare($graph, $into, $inputs)` returns a `Skein\Call`; `run()` runs it again, reading its
+  tensors as written in place, `run($inputs)` with other tensors in the place of prepared inputs. It keeps the DLPack exports of the
+  bindings and destinations (131 and 129 for the 27B's step), the outputs' names and the buffers to invalidate. Generator's batched path
+  (a sequence a fiber) uses one per sequence. With libskein skipping the destinations' placing for calls that queue for a batched pass, a
+  call's host time until it waits went 0.125 -> 0.056 ms and the B = 8 step's host gap 1.47 -> 0.84 ms (AWQ). Decode A/B (runs/ternary/
+  round9.md): AWQ B = 8 295.5 -> 305.6/300.4, B = 16 463.8 -> 479.9/478.2 (vLLM 304.7, 297.3); bonsai-2 B = 8 372.2 -> 384.6/385.3, B = 16 544.7 -> 559.0/582.7 (llama.cpp 205.1,
+  378.3); B = 1 unchanged. `tests/prepared_call.phpt`, `tests/ggml/prepared_call_batched.phpt`.
+- Weights shared between plans are charged by tensor (ternary round 9): a plan reading part of another plan's weight buffer is charged
+  the bytes it reads there (memory(), placement(), the leases), and its reside() leaves a buffer it reads less than half of while
+  another plan reads it. The buffer itself lives while any plan reads any of its tensors. `tests/ggml/shared_weight_charge.phpt`.
 - One CUDA graph a run for a plan with own nodes (option run_graph, default on; SKEIN_GGML_RUN_GRAPHS=0 off process-wide): ggml-cuda's
   own graphs are off for that plan's parts only (a flag of ggml's per part, set before each), other plans keep ggml's graphs. Decode
   tok/s, two runs each, on against off: AWQ 38.5/72.3/136.3/242.4/365.9 against 37.9/70.5/131.8/232.4/352.1 at B = 1/2/4/8/16;
