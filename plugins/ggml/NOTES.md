@@ -263,7 +263,7 @@ and computes products above 'medium' on that device in parts of that many rows; 
 Float16 staging is what 'medium' allowed there before). ggml_prec_set_src(F32) on the product does not help: ggml-vulkan then declines it, and
 ggml-cuda declines it on Ampere. Block-quantised products on ggml-vulkan say their activation may be Float16, not quantised
 (ggml_prec_set_src(F16) on devices with float_qmm), since ggml 1.0's batched Vulkan products may quantise it to Q8_1 otherwise.
-**Open (not built):** (1) ggml-metal has no GET_ROWS_BACK, so scatter_add (the gradient of take: an embedding's gradient) does not run on Metal;
+**Open (not built):** (1) (closed: scatter_add, the gradient of take, has its own host path on Metal, which has no GET_ROWS_BACK);
 (2) Gemma 3 on ggml-cpu (NEON) with numerics "llama.cpp" differs from llama.cpp at step 0; lead: NEON's Float16 dot products accumulate in half.
 
 Left for Monday and later: weights without a copy on unified memory (S2: ggml_backend_dev_buffer_from_host_ptr over the mapped GGUF, tensors

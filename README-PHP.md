@@ -905,7 +905,7 @@ $g = Skein\load('/out/model');                       // the same Graph: inputs, 
 ### Supported and verified
 
 Tokenizers: byte-level BPE (tokenizer.json), SentencePiece/BPE and WordPiece from GGUF metadata and CLIP's BPE (vocab.json + merges.txt). All are checked against Hugging Face / llama.cpp token ids. Chat
-templates (Jinja) are not supported, so the caller formats turns.
+templates: `Skein\chat\Template` renders a model's own Jinja template (from its GGUF, `chat_template.jinja` or `tokenizer_config.json`) as transformers does, and `Skein\chat\OutputParser` reads answers, reasoning and tool calls back; Go-language templates (Ollama) are not supported yet.
 
 | Architecture | Source | Verified against |
 |---|---|---|
