@@ -367,8 +367,7 @@ bindings/php/tests/matmul_bound.inc). A backend runs a product only at a level i
 Training is accurate by default: the `Trainer` computes a Float32 step at `'high'` (no operand rounded below TF32). BFloat16 autocast (an
 Expression's products, convolutions and their gradients with BFloat16 operands and Float32 sums, the weights and the optimizer in Float32) is
 an opt-in: `settings: ['matmulPrecision' => 'medium']`, a project's `matmulPrecision: 'medium'`, or `prefer: 'speed'` set on the project. On a
-3090 (round 13, batch 32): ResNet-50 176.6 images/s with autocast against 161.8 without, ViT-B/16 214.7 against 216.4 (its products are few
-next to its element-wise work); the families' CNN converged within 1.2e-3 of the first loss of the Float32 run over 30 AdamW steps. Inference
+3090 (round 13, batch 32): ResNet-50 176.8 images/s with autocast against 161.5 at 'high', ViT-B/16 217.5 against 178.1; the families' CNN converged within 1.2e-3 of the first loss of the Float32 run over 30 AdamW steps. Inference
 keeps the default above. ggml measures each GPU's Float32 products (ggml-cuda: TF32, `'high'`; ggml-vulkan and ggml-metal: Float16-staged
 above 8 rows) and meets the levels above them by emulation: `'highest'` on ggml-cuda as three TF32 products of split operands (3xTF32),
 `'high'` and `'highest'` on ggml-vulkan and ggml-metal in parts of 8 rows; the placement counts the emulation's temporaries. ggml-cpu and the

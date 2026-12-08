@@ -1021,7 +1021,7 @@ Round 99 (2026-11-30), deterministic plans, a free-memory note, and a load-indep
   step against 12.6), copies (39 against 5) and the staged convolutions' im2col and col2im (28); ViT's was erf's polynomial in GELU's
   gradient (now one kernel on ggml-cuda) and other element-wise passes. What remains is ranked there. Round 13: ResNet-50 176.6 images/s
   with BF16 autocast, an opt-in (the Trainer's settings matmulPrecision 'medium', or prefer 'speed' set by the user: its convolutions and their
-  gradients with BFloat16 operands and Float32 sums; the weights and AdamW stay Float32), 161.8 at the Trainer's default 'high', ViT-B/16 214.7 images/s, above
+  gradients with BFloat16 operands and Float32 sums; the weights and AdamW stay Float32), 161.8 at the Trainer's default 'high', ViT-B/16 214.7 images/s with autocast (178.1 at 'high'), above
   torch's 182 in TF32 eager (layer_norm_grad and gelu_grad, named operations with the plugin's kernels on ggml-cuda;
   `SKEIN_NO_NORM_GELU_GRAD=1`: the gradients of the decompositions). **Contract change for the release notes**:
   matmul's 'medium' bound is now (2^-7 + 2^-16 + K 2^-24) S, both operands rounded to BFloat16 (it said 2^-8 + 2^-17, one operand's

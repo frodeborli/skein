@@ -74,7 +74,7 @@ ResNet-50 and ViT-B/16, batch 32 (images/s; Skein computes an `Expression`'s lay
 | Model | Skein before | Skein round 5 | Skein round 6 | Skein round 7 | Skein round 11 | Skein round 12 | Skein round 13 | torch fp32 eager / compile | torch tf32 eager / compile | torch bf16 eager / compile |
 |---|---|---|---|---|---|---|---|---|---|---|
 | ResNet-50 | 41.5, 9.6 GB | 51.3, 9.6 GB | 64.4, 9.6 GB | 64.1, 9.6 GB | 159.4 | 161.5 | **176.6** (BF16 autocast; 161.8 at the default 'high') | 395 / 369, 5.5 GB | 489 / 562, 4.5 GB | 768 / 992, 2.4 GB |
-| ViT-B/16 | 38.5, 6.7 GB | 65.5, 6.3 GB | 111.4, 5.9 GB | 116.6, 5.9 GB | 119.2 | 156.4 | **214.7** | 139 / 150, 5.5 GB | 182 / 203, 5.5 GB | 363 / 428, 4.0 GB |
+| ViT-B/16 | 38.5, 6.7 GB | 65.5, 6.3 GB | 111.4, 5.9 GB | 116.6, 5.9 GB | 119.2 | 156.4 | **214.7** (BF16 autocast; 178.1 at the default 'high') | 139 / 150, 5.5 GB | 182 / 203, 5.5 GB | 363 / 428, 4.0 GB |
 
 The first step of a model: Skein 1.2 to 10 s (the plan's compile and the upload); torch eager 0.7 to 29 s (cuDNN's autotune on the
 vision models); torch.compile 9 to 107 s.
@@ -297,6 +297,7 @@ gradient and GELU's as kernels of their own (each about ten passes now).
 | round 13 | 176.6 (again 176.4, 176.2) | 214.7 |
 | no BF16 convolutions | 161.8 (again 161.5) | 216.4 |
 | no layer_norm_grad / gelu_grad | 176.7 | 156.3 |
+| the tip: Trainer default 'high' / opt-in 'medium' | 161.5 / 176.8 | 178.1 / 217.5 |
 
 ## Fixed in round 12
 
