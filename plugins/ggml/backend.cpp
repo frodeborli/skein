@@ -3741,7 +3741,7 @@ bool Tr::step(uint32_t i)
 #ifdef SKEIN_GGML_CUDA_KERNELS
 		/* (widen round 12) ggml-cuda: one kernel of the plugin's (CUDA's erff). The polynomial was about ten passes over x and two full-size
 		 * constants: in ViT-B/16's training step (GELU's gradient) 24 GB of writes, about 40 ms of its 265. SKEIN_GGML_NO_OWN_ERF=1: the polynomial */
-		static const bool no_own_erf = getenv("SKEIN_GGML_NO_OWN_ERF") != nullptr;
+		const bool no_own_erf = getenv("SKEIN_GGML_NO_OWN_ERF") != nullptr;
 		if (cuda && !no_own_erf) {
 			VisOp op;
 			op.kind = VIS_ERF; op.N = ggml_nelements(O(0).t);
@@ -5643,7 +5643,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		auto hat = [&](double b) { return ggml_div(g, c1(1.0), ggml_scale_bias(g, ggml_exp(g, ggml_scale(g, t, (float)std::log(b))), -1.0f, 1.0f)); };
 		/* (widen round 12) made once for the updates of one step: a model's updates share t and the hyperparameters, and the vector is 14 small
 		 * kernels (ResNet-50's step: 161 updates, about 2,250 of its 5,800 launches). SKEIN_GGML_NO_ADAMW_SHARE=1: one per update */
-		static const bool no_share = getenv("SKEIN_GGML_NO_ADAMW_SHARE") != nullptr;
+		const bool no_share = getenv("SKEIN_GGML_NO_ADAMW_SHARE") != nullptr;
 		std::string key = expr_key(s.operands[4]);
 		if (s.noperands > 5) for (uint32_t k = 5; k < s.noperands; k++) key += "|" + expr_key(s.operands[k]);
 		else { char b[160]; snprintf(b, sizeof b, "|%a|%a|%a|%a|%a", lr, b1, b2, eps, wd); key += b; }
