@@ -363,7 +363,13 @@ training runs within PyTorch's own bfloat16-autocast deviation). `'high'` is TF3
 (`new MatMul($a, $b, 'highest')`), per recipe (`$p->add($g, matmulPrecision: 'highest')`) or per project (`new Project(matmulPrecision: 'highest')`).
 Each level's bound, relative to S = the sum of |a b| of an output over its K products: `'medium'` (2^-7 + 2^-16 + K 2^-24) S (both operands may
 be rounded to BFloat16), `'high'` (2^-10 + K 2^-24) S, `'highest'` K 2^-24 S (`op_schema('matmul')`; the tests check against it,
-bindings/php/tests/matmul_bound.inc). A backend runs a product only at a level it meets. Convolutions and their gradients follow the same levels. ggml measures each GPU's Float32 products (ggml-cuda: TF32, `'high'`; ggml-vulkan and ggml-metal: Float16-staged
+bindings/php/tests/matmul_bound.inc). A backend runs a product only at a level it meets. Convolutions and their gradients follow the same levels.
+Training is accurate by default: the `Trainer` computes a Float32 step at `'high'` (no operand rounded below TF32). BFloat16 autocast (an
+Expression's products, convolutions and their gradients with BFloat16 operands and Float32 sums, the weights and the optimizer in Float32) is
+an opt-in: `settings: ['matmulPrecision' => 'medium']`, a project's `matmulPrecision: 'medium'`, or `prefer: 'speed'` set on the project. On a
+3090 (round 13, batch 32): ResNet-50 176.6 images/s with autocast against 161.8 without, ViT-B/16 214.7 against 216.4 (its products are few
+next to its element-wise work); the families' CNN converged within 1.2e-3 of the first loss of the Float32 run over 30 AdamW steps. Inference
+keeps the default above. ggml measures each GPU's Float32 products (ggml-cuda: TF32, `'high'`; ggml-vulkan and ggml-metal: Float16-staged
 above 8 rows) and meets the levels above them by emulation: `'highest'` on ggml-cuda as three TF32 products of split operands (3xTF32),
 `'high'` and `'highest'` on ggml-vulkan and ggml-metal in parts of 8 rows; the placement counts the emulation's temporaries. ggml-cpu and the
 reference are always Float32. (A Float32 model on CUDA under `prefer: 'accuracy'` agrees with the CPU as PyTorch's CUDA Float32 does.) Other dtypes are not affected.

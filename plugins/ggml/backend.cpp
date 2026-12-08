@@ -1145,6 +1145,7 @@ struct Plan {
 	std::vector<uint64_t> *step_ws = nullptr, *step_scratch = nullptr;   /* (widen round 12, g_step_workspace(): a check translation) per step, what it makes
 	                                                                     * beyond its results, and its own kernels' scratch */
 	int conv_implicit = 0, conv_staged = 0;  /* (round 99) the own convolutions by kernel: the implicit one, the staged columns and a product (g_plan_info) */
+	int conv_bf16 = 0;   /* (widen round 13) of those and the conv2d_grads, the ones whose Float32 operands are rounded to BFloat16 in the graph (autocast at 'medium') */
 	int vis_conv_kind = 0;                  /* option conv2d_kernel=gemm | implicit: the staged columns and cuBLAS's product, or the implicit kernel, whatever the shape */
 	bool vis_conv = true, vis_norm = true, vis_up = true, vis_attn = true, vis_linear = true;
 	bool vis_ce = true;                      /* option cross_entropy_kernel=off: cross_entropy and its gradient through ggml's kernels and one-hot labels, not vision.cu's */
@@ -5227,7 +5228,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			 * them, its weights kept in Float32. SKEIN_GGML_NO_BF16_CONV=1: Float32 columns and TF32 products, as round 11 */
 			const bool no_bf16 = getenv("SKEIN_GGML_NO_BF16_CONV") != nullptr;
 			if (!w16 && !no_f32 && xs.dtype == SK_FLOAT32 && ws.dtype == SK_FLOAT32) {
-				if (prec <= SK_PRECISION_MEDIUM && !no_bf16) { w16 = ggml_cast(g, f32(cont(O(1).t)), GGML_TYPE_BF16); wtype = VIS_W_BF16; }
+				if (prec <= SK_PRECISION_MEDIUM && !no_bf16) { w16 = ggml_cast(g, f32(cont(O(1).t)), GGML_TYPE_BF16); wtype = VIS_W_BF16; if (!check) pl->conv_bf16++; }
 				else { w16 = f32(cont(O(1).t)); wtype = VIS_W_F32; }
 				packed = false;
 				if (!check) pl->conv_staged++;
@@ -5350,6 +5351,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			op.Ho = Ho; op.Wo = Wo; op.exact = exact;
 			const bool no_bf16 = getenv("SKEIN_GGML_NO_BF16_CONV") != nullptr;   /* (widen round 13: conv2d's, above) */
 			op.half = sk_step_precision(p, &s) <= SK_PRECISION_MEDIUM && !no_bf16;
+			if (op.half && !check) pl->conv_bf16++;
 			pl->vis_ops.push_back(op);
 			pl->own_ops = true;
 			ggml_tensor *args[3] = { dy, x, op.half ? ggml_cast(g, wf, GGML_TYPE_BF16) : wf };
@@ -9043,8 +9045,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	snprintf(b, sizeof b, "},\"q2s_rows\":\"%lld:%lld\",\"q4k_mma_rows\":\"%lld:%lld\",\"awq_mmq_from\":%lld,\"quant_head\":%s,\"quant_head_sigmas\":%g,\"f16_sums\":%s,\"q4k_mma_sums\":\"%s\",", (long long)pl->q2s_from, (long long)pl->q2s_to, (long long)pl->mma_from, (long long)pl->mma_to,
 		(long long)pl->awq_mmq_from, pl->quant_head ? "true" : "false", (double)pl->quant_head_sigmas, pl->f16_sums ? "true" : "false", pl->q4k_ordered ? "ordered" : "atomic");
 	k += b;
-	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
-		pl->conv_implicit, pl->conv_staged, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
+	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
+		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
 	k += b;
 	snprintf(b, sizeof b, "\"tanh\":\"%s\",\"slots\":\"%d%d\",\"add_norm\":%s,\"run_graph\":%s,\"map_lookups\":%s,", pl->tanh_own_used ? "own" : "ggml", pl->conv_slots, pl->gdn_slots, pl->add_norm ? "true" : "false", pl->run_graph ? "true" : "false", pl->map_lookups ? "true" : "false");
 	k += b;

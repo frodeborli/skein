@@ -28,6 +28,9 @@ use Skein\models\CausalLM;
  * - where it runs ($devices): every device of the ggml plugin (GPUs and the CPU), placed by the planner; else the reference backend;
  * - the dtype a CausalLM computes in ($precision): training_precision() of the fastest device (BFloat16, Float16, or Float32); the weights are
  *   kept and updated in Float32 when it is narrower (master weights). An Expression computes in the dtypes of its Parameters;
+ * - the matmul precision of a Float32 step ($settings['matmulPrecision']): 'high' (no operand rounded below TF32); BFloat16 autocast of an
+ *   Expression's products and convolutions (the weights and the optimizer in Float32) only when asked: 'medium' in the settings or the project, or
+ *   prefer 'speed' set on the project or in the settings;
  * - loss scaling ($lossScaling): a LossScaler when the model computes in Float16, none otherwise;
  * - activation checkpointing ($checkpointLayers: each layer keeps only its input for the backward pass and computes its other values again there):
  *   on when the step does not fit the devices without it, or fits fewer of them with it (for a CausalLM that has it); placement()'s 'explain'
@@ -95,10 +98,12 @@ final class Trainer
         else [$this->precision, $this->precisionWhy] = [DType::Float32, 'Training precision: Float32' . ($model instanceof CausalLM ? ' (the reference backend).' : ' (an Expression: its Parameters decide).')];
         /* (widen round 6) Float32 training keeps Float32 products: at the default matmul precision ('medium') a device may compute a large product
          * of activations in BFloat16 (ggml-cuda: cuBLAS's BFloat16 product, as autocast's), which took SmolLM2's 13-step Float32 loss from
-         * 11.807 (torch's Float32: 11.806) to 12.365. A project's or add()'s own matmulPrecision stays; an Expression without a precision keeps
-         * the default (its large products in BFloat16: autocast) */
-        if ($this->precision === DType::Float32 && ($precision !== null || $model instanceof CausalLM) && !isset($this->settings['matmulPrecision'])
-            && !isset($this->project->settings()['matmul_precision'])) $this->settings['matmulPrecision'] = 'high';
+         * 11.807 (torch's Float32: 11.806) to 12.365. A project's or add()'s own matmulPrecision stays. (widen round 13) An Expression too: its
+         * convolutions and products in BFloat16 (autocast) only when asked, matmulPrecision 'medium' in the settings or the project, or prefer
+         * 'speed' set on the project or in the settings; accurate by default */
+        $prefer = $this->settings['prefer'] ?? (($this->project->settings()['prefer'] ?? null)['value'] ?? null);
+        if ($this->precision === DType::Float32 && !isset($this->settings['matmulPrecision']) && !isset($this->project->settings()['matmul_precision'])
+            && ($precision !== null || $model instanceof CausalLM || $prefer !== 'speed')) $this->settings['matmulPrecision'] = 'high';
         $this->lossScaler = $lossScaling instanceof LossScaler ? $lossScaling : ($lossScaling === false || ($lossScaling === null && $this->precision !== DType::Float16) ? null : new LossScaler());
         $this->optimizer->lossScaler = $this->lossScaler;
         if ($model instanceof CausalLM) {
