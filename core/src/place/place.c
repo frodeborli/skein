@@ -506,6 +506,36 @@ static int32_t fold_param(const pctx *c, int32_t i)
 	return k >= 0 && p->steps[k].kind == SK_STEP_PARAM ? (int32_t)p->steps[k].index : -1;
 }
 
+/* (archs round 10) the param a folded constant is made of (casts, reshapes and permutes of it), or -1 */
+static int32_t fold_src(const pctx *c, int32_t i)
+{
+	const sk_program *p = c->in->p;
+	int32_t k = i;
+	for (int depth = 0; depth < 16 && k >= 0 && p->steps[k].kind == SK_STEP_OP; depth++) {
+		if (p->steps[k].noperands != 1) return -1;
+		k = p->steps[k].operands[0];
+	}
+	return k >= 0 && p->steps[k].kind == SK_STEP_PARAM ? (int32_t)p->steps[k].index : -1;
+}
+
+/* (archs round 10) per param: the bytes it takes on a device as this program reads it there, its largest folded conversion (a Q8_0 weight
+ * dequantised to Float32) or itself. Held on a device for another graph of the project (in->resident), it is held so: the plugin's weight cache
+ * gives every plan the same conversion of a captured tensor (one copy), so it costs this plan nothing there and takes that much of the device.
+ * Counted as the param's own bytes, a graph that reads gpt-oss's dequantised weights another graph made took them as new weights (charged again)
+ * and the device's usable memory as larger by the difference */
+static void held_forms(const pctx *c, uint64_t *out)
+{
+	const sk_program *p = c->in->p;
+	for (uint32_t k = 0; k < p->nparams; k++) out[k] = c->param_bytes[k];
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		if (!c->folded[i] || fold_param(c, (int32_t)i) >= 0) continue;
+		int32_t k = fold_src(c, (int32_t)i);
+		if (k < 0) continue;
+		uint64_t b = folded_bytes(c, (int32_t)i);
+		if (b > out[k]) out[k] = b;
+	}
+}
+
 /* what a BFloat16 elementwise operation needs while it runs beyond its values: a backend without BFloat16 kernels for it (ggml-cuda's
  * binary, unary and activation kernels take Float32 and Float16) computes it in Float32, its operands and result copied to Float32 first and
  * the result rounded back, so twice their bytes. Round 63: a BFloat16 training step of SmolLM2-135M held 906 MB more on ggml-cuda than the
@@ -541,7 +571,11 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
 		if (c->folded[s->operands[j]]) {   /* a converted constant: its converted size, once per stage (the original counts only where it is used as it is) */
 			int32_t fp = fold_param(c, s->operands[j]);
 			if (fp >= 0) { if (!a->param_in[fp]) { a->param_in[fp] = true; if (c->res_now && c->res_now[fp]) a->reused += c->param_bytes[fp]; else a->weights += c->param_bytes[fp]; } continue; }
-			if (!a->param_in[p->nparams + s->operands[j]]) { a->param_in[p->nparams + s->operands[j]] = true; a->weights += folded_bytes(c, s->operands[j]); }
+			if (!a->param_in[p->nparams + s->operands[j]]) {
+				a->param_in[p->nparams + s->operands[j]] = true;
+				int32_t src = fold_src(c, s->operands[j]);   /* (archs round 10) held so for another graph: held_forms() */
+				if (src >= 0 && c->res_now && c->res_now[src]) a->reused += folded_bytes(c, s->operands[j]); else a->weights += folded_bytes(c, s->operands[j]);
+			}
 			continue;
 		}
 		if (host_take && host_take[slot] && o->kind == SK_STEP_PARAM) continue;   /* mapped, used in place */
@@ -1258,6 +1292,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 	}
 	profdoc = in->profile;
 	pl_profile_for(in->host, profdoc, &pr_host, NULL, NULL);
+	uint64_t *forms = NULL;   /* (archs round 10) held_forms(), when a device holds weights already */
 	for (uint32_t i = 0; i < in->ndev && nd < 32; i++) {
 		int g = -1;
 
@@ -1268,7 +1303,8 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 		if (in->resident && devs[nd].usable != UINT64_MAX) {   /* (archs round 9) weights held there for another graph of the project: they cost this plan
 			                                                     * nothing, and they take their part of the device's memory (or of its cap) whether this plan reads them or not */
 			uint64_t held = 0;
-			for (uint32_t k = 0; k < in->p->nparams; k++) if (in->resident[(size_t)i * in->p->nparams + k]) held += c.param_bytes[k];
+			if (!forms) { forms = emalloc((in->p->nparams + 1) * sizeof(uint64_t)); held_forms(&c, forms); }
+			for (uint32_t k = 0; k < in->p->nparams; k++) if (in->resident[(size_t)i * in->p->nparams + k]) held += forms[k];
 			devs[nd].usable = devs[nd].usable > held ? devs[nd].usable - held : 0;
 		}
 		devs[nd].workspace = ws;
@@ -1280,6 +1316,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 		devs[nd].group = g; group[nd] = g;
 		nd++;
 	}
+	if (forms) efree(forms);
 	for (int q = 0; q < ngroups; q++) if (group_cap[q] != UINT64_MAX) group_cap[q] = group_cap[q] > group_ws[q] ? group_cap[q] - group_ws[q] : 0;
 	for (uint32_t d = 0; d < nd; d++) usable[d] = devs[d].usable < group_cap[group[d]] ? devs[d].usable : group_cap[group[d]];
 	/* which operations are gathers in place on the host, and what is pinned where */
