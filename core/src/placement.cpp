@@ -422,6 +422,7 @@ struct PPlan {
 	std::vector<uint64_t> dc_bytes, dc_peak, dc_scratch, dc_graph;   /* (dc_graph: per device, step_workspace()'s graph_bytes) */
 	std::vector<uint8_t> resident;            /* (archs round 9) targets x params: held on the target for another graph of the project (project_resident()) */
 	std::vector<uint8_t> dequant;             /* (archs round 10) targets x params: a block-quantised captured tensor the target holds dequantised (weight_as_is()) */
+	std::vector<pl_stage_extra> stage_extra;   /* (widen round 13) plan_placement()'s fit check: blocks the backend lays out in more than the estimate */
 	/* replicas */
 	std::vector<std::unique_ptr<PPlan>> reps;
 	std::unique_ptr<std::atomic<int>[]> busy;
@@ -1062,6 +1063,8 @@ static bool gpu_memory(const PPlan *pl, const DLDevice &d)
 	return true;
 }
 
+static bool stage_fit(PPlan *pl, const AllowCtx &ac, const pl_plan_out &out, const std::vector<int64_t> &dtyp);
+
 sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, pl_plan_out &out, AllowCtx &ac, pl_place_in &in, std::vector<uint64_t> &caps, int mode,
 	std::vector<int64_t> &dmax, std::vector<int64_t> &dtyp)
 {
@@ -1242,11 +1245,21 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 	in.decomp_ops = pl->dc_ops.data(); in.decomp_bytes = pl->dc_bytes.data(); in.decomp_peak = pl->dc_peak.data(); in.step_scratch = pl->dc_scratch.data(); in.graph_bytes = pl->dc_graph.data();
 	char err[1500];
 	memset(&out, 0, sizeof out);
-	if (!pl_place(&in, &out, err, sizeof err)) {
-		sk_status st = out.fit_detail ? SK_E_DOES_NOT_FIT : SK_E_VALUE;
-		fail_detail(st, err, out.fit_detail);
+	pl->stage_extra.clear();
+	for (int round = 0;; round++) {
+		if (!pl_place(&in, &out, err, sizeof err)) {
+			sk_status st = out.fit_detail ? SK_E_DOES_NOT_FIT : SK_E_VALUE;
+			fail_detail(st, err, out.fit_detail);
+			pl_place_free(&out);
+			return st;
+		}
+		/* (widen round 13) the fit check: a stage of part of the program at least what its backend's allocator lays the stage's own program out in
+		 * (a whole-program stage has that already, graph_bytes); where a stage's estimate is below it, its block needs the difference more and the
+		 * plan is made again. The figures only grow, so a few rounds settle it */
+		if (round == 4 || !stage_fit(pl, ac, out, dtyp)) break;
+		in.stage_extra = pl->stage_extra.data(); in.nstage_extra = (uint32_t)pl->stage_extra.size();
 		pl_place_free(&out);
-		return st;
+		memset(&out, 0, sizeof out);
 	}
 	bool have_left = false, trimmed = false;   /* (one reading per plan, whatever the number of host stages) */
 	uint64_t left = UINT64_MAX;
@@ -1462,61 +1475,82 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 	return SK_OK;
 }
 
-sk_status build_stages(PPlan *pl)
+/* per stage of a placement (step_stage: each program step's stage, nst stages): its op steps in program order (with the values of earlier stages it
+ * computes again, recomputed()) and the steps it hands on; last: per step, the last stage that reads it (nst: a result of the program). Shared by
+ * build_stages() and the fit check (stage_fit()) */
+static void stage_sets(const sk_program *p, const int32_t *step_stage, uint32_t nst, std::vector<std::vector<int32_t>> &sets, std::vector<std::vector<int32_t>> &outs, std::vector<int32_t> &last)
 {
-	const sk_program *p = pl->prog;
-	std::vector<std::unique_ptr<Stage>> stages;
-	std::vector<int32_t> last(p->nsteps, -1);
 	std::vector<bool> is_out(p->nsteps, false);
 
+	last.assign(p->nsteps, -1);
 	for (uint32_t k = 0; k < p->noutputs; k++) is_out[p->outputs[k]] = true;
 	/* per stage: the values of earlier stages it computes again (recomputed()), with what they are made of that is such a value too */
-	std::vector<std::set<int32_t>> again(pl->out.n);
+	std::vector<std::set<int32_t>> again(nst);
 	for (uint32_t i = 0; i < p->nsteps; i++) {
-		int32_t si = pl->out.step_stage[i];
+		int32_t si = step_stage[i];
 		if (si < 0 || p->steps[i].kind != SK_STEP_OP) continue;
 		std::vector<int32_t> todo(p->steps[i].operands, p->steps[i].operands + p->steps[i].noperands);
 		while (!todo.empty()) {
 			int32_t o = todo.back();
 			todo.pop_back();
-			int32_t so = pl->out.step_stage[o];
+			int32_t so = step_stage[o];
 			if (so < 0 || so >= si || !recomputed(p, (uint32_t)o) || !again[si].insert(o).second) continue;
 			todo.insert(todo.end(), p->steps[o].operands, p->steps[o].operands + p->steps[o].noperands);
 		}
 	}
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		const sk_step &s = p->steps[i];
-		int32_t si = pl->out.step_stage[i];
+		int32_t si = step_stage[i];
 		if (si < 0 || s.kind != SK_STEP_OP) continue;
 		for (uint32_t j = 0; j < s.noperands; j++) if (last[s.operands[j]] < si && !again[si].count(s.operands[j])) last[s.operands[j]] = si;
 	}
-	for (uint32_t si = 0; si < pl->out.n; si++)   /* (what the values computed again read: handed over) */
+	for (uint32_t si = 0; si < nst; si++)   /* (what the values computed again read: handed over) */
 		for (int32_t i : again[si])
 			for (uint32_t j = 0; j < p->steps[i].noperands; j++) { int32_t o = p->steps[i].operands[j]; if (!again[si].count(o) && last[o] < (int32_t)si) last[o] = (int32_t)si; }
-	for (uint32_t k = 0; k < p->noutputs; k++) last[p->outputs[k]] = (int32_t)pl->out.n;
+	for (uint32_t k = 0; k < p->noutputs; k++) last[p->outputs[k]] = (int32_t)nst;
+	sets.assign(nst, {}); outs.assign(nst, {});
+	for (uint32_t si = 0; si < nst; si++) {
+		for (uint32_t i = 0; i < p->nsteps; i++) {
+			const sk_step &s = p->steps[i];
+			if ((step_stage[i] != (int32_t)si && !again[si].count((int32_t)i)) || s.kind != SK_STEP_OP || s.op == SKOP_CONSTANT || s.op == SKOP_RESULT) continue;
+			sets[si].push_back((int32_t)i);
+		}
+		for (uint32_t i = 0; i < p->nsteps; i++) if (step_stage[i] == (int32_t)si && p->steps[i].op != SKOP_EXTERNAL && (last[i] > (int32_t)si || is_out[i])) outs[si].push_back((int32_t)i);
+	}
+}
+
+/* the program of a stage (its op steps and the steps it hands on, stage_sets()), with the whole program's resolved policy and its parameters */
+static void stage_program(PPlan *pl, const std::vector<int32_t> &set, const std::vector<int32_t> &outs, SubProg &sub, const char *device)
+{
+	const sk_program *p = pl->prog;
+	build_sub(p, set, outs, sub);
+	sub.p.matmul_precision = p->matmul_precision; sub.p.prefer = p->prefer; sub.p.deterministic = p->deterministic; sub.p.fused_kernels = p->fused_kernels;
+	sub.p.device = interned(device);   /* (compiler round 1: claims may depend on the device) */
+	for (int32_t ps_i : sub.param_src) {
+		sub.params.push_back(pl->params.empty() ? nullptr : pl->params[ps_i]);
+		sub.param_paths.push_back(pl->param_paths.empty() ? nullptr : pl->param_paths[ps_i]);
+		sub.param_offsets.push_back(pl->param_offsets.empty() ? 0 : pl->param_offsets[ps_i]);
+	}
+}
+
+sk_status build_stages(PPlan *pl)
+{
+	const sk_program *p = pl->prog;
+	std::vector<std::unique_ptr<Stage>> stages;
+	std::vector<int32_t> last;
+	std::vector<std::vector<int32_t>> sets, outss;
+
+	stage_sets(p, pl->out.step_stage, pl->out.n, sets, outss, last);
 	for (uint32_t si = 0; si < pl->out.n; si++) {
 		std::unique_ptr<Stage> st(new Stage());
 		const pl_stage &ps = pl->out.st[si];
-		std::vector<int32_t> set, outs;
+		const std::vector<int32_t> &set = sets[si], &outs = outss[si];
 
 		st->t = ps.host_take ? pl->host.get() : ps.dev;
 		st->host_take = ps.host_take;
 		st->be = (BackendRec *)st->t->user;
 		if (!st->be) return pfail(SK_E_VALUE, "The simulated device '%s' cannot run a graph (it is for placement() only)", st->t->name);
-		for (uint32_t i = 0; i < p->nsteps; i++) {
-			const sk_step &s = p->steps[i];
-			if ((pl->out.step_stage[i] != (int32_t)si && !again[si].count((int32_t)i)) || s.kind != SK_STEP_OP || s.op == SKOP_CONSTANT || s.op == SKOP_RESULT) continue;
-			set.push_back((int32_t)i);
-		}
-		for (uint32_t i = 0; i < p->nsteps; i++) if (pl->out.step_stage[i] == (int32_t)si && p->steps[i].op != SKOP_EXTERNAL && (last[i] > (int32_t)si || is_out[i])) outs.push_back((int32_t)i);
-		build_sub(p, set, outs, st->sub);
-		st->sub.p.matmul_precision = p->matmul_precision; st->sub.p.prefer = p->prefer; st->sub.p.deterministic = p->deterministic; st->sub.p.fused_kernels = p->fused_kernels;
-		st->sub.p.device = interned(st->t->device);   /* (compiler round 1: claims may depend on the device) */
-		for (int32_t ps_i : st->sub.param_src) {
-			st->sub.params.push_back(pl->params.empty() ? nullptr : pl->params[ps_i]);
-			st->sub.param_paths.push_back(pl->param_paths.empty() ? nullptr : pl->param_paths[ps_i]);
-			st->sub.param_offsets.push_back(pl->param_offsets.empty() ? 0 : pl->param_offsets[ps_i]);
-		}
+		stage_program(pl, set, outs, st->sub, st->t->device);
 		if (st->host_take) {   /* a gather in place: libskein copies the rows itself (run_host_take) */
 			for (const sk_step &x : st->sub.steps) if (x.kind == SK_STEP_OP && x.op == SKOP_TAKE) {
 				st->lk.emplace_back(new Stage::Lk());
@@ -1576,6 +1610,54 @@ sk_status build_stages(PPlan *pl)
 	pl->stages = std::move(stages);
 	pl->last_use = last;
 	return SK_OK;
+}
+
+/* (widen round 13) plan_placement()'s fit check: per stage of part of the program on a backend that answers step_workspace(), its own program (as
+ * build_stages() makes it: stage_sets(), stage_program()) laid out by the backend's allocator, with the largest of its steps' scratch; a stage whose
+ * estimate is below that raises its block's entry in pl->stage_extra by the difference. Round 12 had the allocator's figure only for a stage of the
+ * whole program: ggml's gallocr fragments (Float16 experts gathered on ggml-cpu: 160 MB laid out where the walk of the values peaks at 128), and a
+ * stage of a split plan held more than its estimate. True: an entry was raised (the plan is made again) */
+static bool stage_fit(PPlan *pl, const AllowCtx &ac, const pl_plan_out &out, const std::vector<int64_t> &dtyp)
+{
+	const sk_program *p = pl->prog;
+	if (out.n < 2 || getenv("SKEIN_PLACE_NO_STEP_WORKSPACE")) return false;
+	std::vector<int32_t> last;
+	std::vector<std::vector<int32_t>> sets, outs;
+	bool raised = false;
+
+	stage_sets(p, out.step_stage, out.n, sets, outs, last);
+	for (uint32_t si = 0; si < out.n; si++) {
+		const pl_stage &ps = out.st[si];
+		if (ps.host_take || !ps.dev) continue;
+		BackendRec *be = (BackendRec *)ps.dev->user;
+		uint32_t d = 0;
+		while (d < ac.devs.size() && ac.devs[d] != ps.dev) d++;
+		if (d == ac.devs.size() || !be || be->b.struct_size < offsetof(sk_backend, step_workspace) + sizeof be->b.step_workspace || !be->b.step_workspace) continue;
+		SubProg sub;
+		stage_program(pl, sets[si], outs[si], sub, ps.dev->device);
+		sub.p.numerics = keeps_q8_1(p->numerics, p->prefer, be, ps.dev->device) ? (p->numerics == SK_NUMERICS_AUTO ? SK_NUMERICS_MIXED : p->numerics) : SK_NUMERICS_EXACT;
+		if (be->b.flags & SK_BACKEND_CONST_PARAMS) { sub.p.params = sub.params.data(); sub.p.param_paths = sub.param_paths.data(); sub.p.param_offsets = sub.param_offsets.data(); }
+		if (be->b.flags & SK_BACKEND_STATIC_SHAPES)   /* at the typical sizes, as decomp_costs() asks of the whole program */
+			for (size_t k = 0; k < sub.steps.size(); k++) {
+				sk_step &x = sub.steps[k];
+				const int32_t src = sub.step_src[k];
+				bool known = src >= 0 && x.ndim > 0 && x.ndim <= SK_MAX_NDIM;
+				for (int a = 0; known && a < x.ndim; a++) known = dtyp[(size_t)src * SK_MAX_NDIM + a] >= 0;
+				if (known) for (int a = 0; a < x.ndim; a++) sub.dims[k][a] = dtyp[(size_t)src * SK_MAX_NDIM + a];
+			}
+		std::vector<uint64_t> one(sub.p.nsteps), sc(sub.p.nsteps, 0);
+		uint64_t gb = 0, ms = 0;
+		if (be->b.step_workspace(be->b.state, &sub.p, ps.dev->device, one.data(), sc.data(), &gb) != SK_OK || !gb) continue;
+		for (uint64_t v : sc) if (v > ms) ms = v;
+		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s: its program laid out in %" PRIu64 " bytes (+ %" PRIu64 " scratch), estimated %" PRIu64 "\n", si, ps.dev->name, gb, ms, ps.acts);
+		if (gb + ms <= ps.acts) continue;
+		pl_stage_extra *e = nullptr;
+		for (pl_stage_extra &x : pl->stage_extra) if (x.dev == d && x.first == ps.first && x.last == ps.last_step) e = &x;
+		if (!e) { pl->stage_extra.push_back({ d, ps.first, ps.last_step, 0 }); e = &pl->stage_extra.back(); }
+		e->bytes += gb + ms - ps.acts;
+		raised = true;
+	}
+	return raised;
 }
 
 /* ---- what a backend keeps for itself, learned: <cache dir>/placement-learned.json {"<program hash>|<target>": bytes} ---- */

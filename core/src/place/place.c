@@ -1732,6 +1732,16 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 					}
 				}
 			}
+			for (uint32_t e = 0; e < in->nstage_extra; e++) {   /* (widen round 13) a block whose backend lays its program out in more than the estimate */
+				const struct pl_stage_extra *ex = &in->stage_extra[e];
+				uint32_t i = M, j = M;
+				if (ex->dev >= nd) continue;
+				for (uint32_t k = 0; k < M && i == M; k++) if (cand[k] < c.n && (uint32_t)c.op_step[cand[k]] == ex->first) i = k;
+				for (uint32_t k = i + 1; k < M && j == M; k++) if ((uint32_t)c.op_step[cand[k] - 1] == ex->last) j = k;
+				if (j == M) continue;
+				if (!x.xmem) x.xmem = ecalloc((size_t)nd * M * M + 1, sizeof(uint64_t));
+				x.xmem[((size_t)ex->dev * M + i) * M + j] += ex->bytes;
+			}
 			if ((in->input_home || in->out_home) && !getenv("SKEIN_PLACE_NO_HOME_COST")) {   /* (widen round 11) per device and block: moving what lives elsewhere */
 				double *rt = home_results(&c, pr, nd), acc[32];
 				uint32_t *seen = ecalloc(p->ninputs + 1, sizeof(uint32_t));
@@ -1855,6 +1865,10 @@ done_dp:
 					st[s].decomp = st[s].acts - rules;
 				}
 			}
+			for (uint32_t e = 0; !host && e < in->nstage_extra; e++)   /* (widen round 13: as the blocks above) */
+				if (in->stage_extra[e].dev == (uint32_t)blks[s].dev && in->stage_extra[e].first == (uint32_t)c.op_step[first] && in->stage_extra[e].last == (uint32_t)c.op_step[last - 1]) {
+					st[s].acts += in->stage_extra[e].bytes; st[s].decomp += in->stage_extra[e].bytes;
+				}
 			st[s].cross_out = last < c.n ? c.cross_typ[last] : 0;
 			st[s].time = tp[(size_t)blks[s].dev * W + last] - tp[(size_t)blks[s].dev * W + first] + (host ? 0 : pf->run_ovh);
 			if (s > 0) st[s].time += hop_time(&(dpc){ .nd = nd, .pr = pr }, blks[s - 1].dev, blks[s].dev, c.cross_typ[first]);
@@ -1884,6 +1898,7 @@ done_dp:
 	for (uint32_t i = 0; i < p->nsteps; i++) if (p->steps[i].kind == SK_STEP_OP && p->steps[i].op == SKOP_RESULT) out->step_stage[i] = out->step_stage[p->steps[i].operands[0]];
 	for (uint32_t s = 0; s < nb; s++) {   /* the stage list refers to program steps now */
 		st[s].nsteps = st[s].last - st[s].first;
+		st[s].last_step = (uint32_t)c.op_step[st[s].last - 1];
 		st[s].first = (uint32_t)c.op_step[st[s].first];
 	}
 	out->st = st; out->n = nb; st = NULL;

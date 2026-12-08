@@ -101,6 +101,8 @@ void pl_profile_for(pl_target *t, const skj *doc, pl_prof *p, void (*probe)(void
 enum { PL_PLACE_AUTO, PL_PLACE_PIPELINE, PL_PLACE_SINGLE, PL_PLACE_REPLICATE };
 enum { PL_HOME_NONE = -1, PL_HOME_HOST = -2, PL_HOME_OTHER = -3 };
 
+struct pl_stage_extra { uint32_t dev, first, last; uint64_t bytes; };   /* (widen round 13) pl_place_in.stage_extra */
+
 typedef struct {
 	const sk_program *p;
 	const DLManagedTensorVersioned *const *params, *const *inputs;   /* the actual tensors (inputs or its entries may be NULL) */
@@ -123,6 +125,10 @@ typedef struct {
 	                                    * a stage needs the largest of its steps' on top of decomp_peak's largest); NULL: none */
 	const uint64_t *graph_bytes;       /* (widen round 12) per device: what its backend's allocator lays the whole program's values out in (0: not known); a
 	                                    * stage of the whole program needs at least that and its scratch */
+	/* (widen round 13) optional: blocks that need more than their estimate (placement.cpp's fit check, after a plan: the backend's allocator lays the
+	 * block's own program out in more), a target's index, the program steps of the block's first and last operation, and the bytes beyond */
+	const struct pl_stage_extra *stage_extra;
+	uint32_t nstage_extra;
 	/* can target d run step i (a program of that one step)? NULL: every target runs everything */
 	bool (*allow)(void *ctx, uint32_t step, uint32_t d);
 	void *allow_ctx;
@@ -160,6 +166,7 @@ typedef struct {
 typedef struct {
 	pl_target *dev;
 	uint32_t first, last, nsteps;
+	uint32_t last_step;                /* (widen round 13) the program step of its last operation (first is that of its first) */
 	uint64_t weights, state, acts, cross_out;
 	uint64_t reused;                   /* (archs round 9) of weights: those held on the device already (pl_place_in.resident), no new memory */
 	uint64_t usable, workspace;
