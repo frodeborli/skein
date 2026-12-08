@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 7c693732fb8c2b22675e3377a9cd23cde550a687 */
+ * Stub hash: 5f0aac1970c6f367da9377210cb16ab3557fc3f2 */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_setup_async, 0, 1, IS_VOID, 0)
 	ZEND_ARG_OBJ_INFO(0, readableSuspendFn, Closure, 0)
@@ -305,6 +305,12 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Project_computeInto,
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, inputs, IS_ARRAY, 0, "[]")
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Project_prepare, 0, 2, Skein\\Call, 0)
+	ZEND_ARG_OBJ_INFO(0, recipe, Skein\\Graph, 0)
+	ZEND_ARG_TYPE_INFO(0, into, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, inputs, IS_ARRAY, 0, "[]")
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Project_placement, 0, 1, IS_ARRAY, 0)
 	ZEND_ARG_OBJ_TYPE_MASK(0, recipe, Skein\\Graph|Skein\\Expression, 0, NULL)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, inputs, IS_ARRAY, 0, "[]")
@@ -395,6 +401,12 @@ ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Project_load, 0, 1, S
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, devices, IS_STRING, 1, "null")
 ZEND_END_ARG_INFO()
 
+#define arginfo_class_Skein_Call___construct arginfo_class_Skein_Operation___construct
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Call_run, 0, 0, IS_VOID, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, inputs, IS_ARRAY, 0, "[]")
+ZEND_END_ARG_INFO()
+
 ZEND_FUNCTION(Skein_setup_async);
 ZEND_FUNCTION(Skein_reset_async);
 ZEND_FUNCTION(Skein_set_waiter);
@@ -457,6 +469,7 @@ ZEND_METHOD(Skein_Project, __construct);
 ZEND_METHOD(Skein_Project, add);
 ZEND_METHOD(Skein_Project, compute);
 ZEND_METHOD(Skein_Project, computeInto);
+ZEND_METHOD(Skein_Project, prepare);
 ZEND_METHOD(Skein_Project, placement);
 ZEND_METHOD(Skein_Project, stats);
 ZEND_METHOD(Skein_Project, leave);
@@ -480,6 +493,8 @@ ZEND_METHOD(Skein_Project, default);
 ZEND_METHOD(Skein_Project, setBudget);
 ZEND_METHOD(Skein_Project, setRunsPerRound);
 ZEND_METHOD(Skein_Project, load);
+ZEND_METHOD(Skein_Call, __construct);
+ZEND_METHOD(Skein_Call, run);
 
 static const zend_function_entry ext_functions[] = {
 #if (PHP_VERSION_ID >= 80400)
@@ -668,6 +683,7 @@ static const zend_function_entry class_Skein_Project_methods[] = {
 	ZEND_ME(Skein_Project, add, arginfo_class_Skein_Project_add, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, compute, arginfo_class_Skein_Project_compute, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, computeInto, arginfo_class_Skein_Project_computeInto, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Project, prepare, arginfo_class_Skein_Project_prepare, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, placement, arginfo_class_Skein_Project_placement, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, stats, arginfo_class_Skein_Project_stats, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, leave, arginfo_class_Skein_Project_leave, ZEND_ACC_PUBLIC)
@@ -691,5 +707,11 @@ static const zend_function_entry class_Skein_Project_methods[] = {
 	ZEND_ME(Skein_Project, setBudget, arginfo_class_Skein_Project_setBudget, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, setRunsPerRound, arginfo_class_Skein_Project_setRunsPerRound, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, load, arginfo_class_Skein_Project_load, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Call_methods[] = {
+	ZEND_ME(Skein_Call, __construct, arginfo_class_Skein_Call___construct, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Call, run, arginfo_class_Skein_Call_run, ZEND_ACC_PUBLIC)
 	ZEND_FE_END
 };

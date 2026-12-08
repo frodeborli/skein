@@ -182,6 +182,13 @@ static sk_graph *runtime(sk_project *p, zend_object *o)
 	return rt;
 }
 
+/* (ternary round 9: Skein\Call) the graph project object po runs for recipe o, a new reference; NULL after throwing */
+sk_graph *ps_project_runtime(zend_object *po, zend_object *o)
+{
+	if (!proj_from(po)->p) { zend_throw_error(NULL, "Skein\\Project is not constructed"); return NULL; }
+	return runtime(proj_from(po)->p, o);
+}
+
 /* compute() and computeInto() of a project (NULL: the default): a Graph's named outputs, or an Expression's value; into: computeInto()'s */
 void ps_project_compute(zend_object *project, zend_object *recipe, HashTable *inputs, zval *names, int nnames, zval *into, zval *return_value)
 {
@@ -361,6 +368,18 @@ PHP_METHOD(Skein_Project, computeInto)
 	ZVAL_UNDEF(&unused);
 	ps_project_compute(Z_OBJ_P(ZEND_THIS), recipe, inputs ? inputs : &empty, NULL, 0, into, &unused);
 	zval_ptr_dtor(&unused);
+	zend_hash_destroy(&empty);
+}
+
+PHP_METHOD(Skein_Project, prepare)
+{
+	zend_object *recipe;
+	HashTable *into, *inputs = NULL;
+	HashTable empty;
+	ZEND_PARSE_PARAMETERS_START(2, 3) Z_PARAM_OBJ_OF_CLASS(recipe, ps_ce_graph) Z_PARAM_ARRAY_HT(into) Z_PARAM_OPTIONAL Z_PARAM_ARRAY_HT(inputs) ZEND_PARSE_PARAMETERS_END();
+	if (!this_project(ZEND_THIS)) RETURN_THROWS();
+	zend_hash_init(&empty, 0, NULL, NULL, 0);
+	ps_call_new(Z_OBJ_P(ZEND_THIS), recipe, into, inputs ? inputs : &empty, return_value);
 	zend_hash_destroy(&empty);
 }
 

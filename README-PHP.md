@@ -159,6 +159,8 @@ $g->computeInto(['y' => $existing], ['x' => $input]);     // write into existing
 
 $p = new Skein\Project('ggml:ggml-cuda:0', prefer: 'accuracy');   // a runtime of your own: its devices and its settings
 [$y2, $l2] = $p->compute($g, ['x' => $input]);             // the same recipe, run there
+$call = $p->prepare($g, ['y' => $existing], ['x' => $input]);   // a computeInto() made once: its inputs and destinations handed over once
+$input[0][0] = 7.0; $call->run();                           // run again, reading the inputs as they are now (a decode step: its token, its position)
 ```
 
 `$g->compute()` and `$y->compute()` are `Project::default()->compute($g, ...)`: the default project, made on first use with every device

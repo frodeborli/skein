@@ -62,6 +62,20 @@ bool ps_tensor_dlpack(zend_object *tensor, ps_dl *out)
 	return fill_dlpack(tensor, &out->m, out->shape, out->strides, NULL, NULL);
 }
 
+/* (ternary round 9: Skein\Call) a buffer exported before, at base, made ready again as fill_dlpack() makes it: its pending work waited for, a
+ * host copy PHP wrote uploaded. 1: ready; 0: its memory is elsewhere now (export it again); -1: after throwing */
+int ps_buffer_ready(zend_object *buffer, const uint8_t *base)
+{
+	buffers_buffer_info bi;
+
+	memset(&bi, 0, sizeof bi);
+	if (buffers_buffer_get_info(buffer, &bi) == FAILURE) return -1;
+	if (bi.base != base) return 0;
+	if (bi.host_accessible && bi.pending && buffers_buffer_ensure_ready(buffer) == FAILURE) return -1;
+	if (!bi.host_accessible && bi.has_host_copy && bi.host_copy_dirty && !upload_host_copy(buffer, &bi)) return -1;
+	return 1;
+}
+
 /* a captured Tensor: the DLPack tensor holds the object; its deleter (run on this thread when the expression goes) releases it */
 typedef struct {
 	DLManagedTensorVersioned m;

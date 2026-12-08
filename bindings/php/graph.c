@@ -328,6 +328,27 @@ DLManagedTensorVersioned *ps_host_copy(const DLManagedTensorVersioned *v)
 	return &c->m;
 }
 
+/* sk_run(g) with o's outputs and destinations, asynchronous as the setup says (a fiber with a waiter: it waits there), and waits for it; false
+ * after throwing (*job: release it in any case) */
+static bool run_wait(sk_graph *g, const sk_binding *b, size_t n, sk_run_options *o, sk_job **job)
+{
+	sk_job_state state;
+	zval *waiter;
+
+	o->async_min_ns = ps_waiter() && EG(active_fiber) ? -1 : INT64_MAX;   /* (-1: the graph's option async_min_ns, else libskein's default) */
+	if (o->async_min_ns == -1 && ps_gather_set()) o->flags |= SK_RUN_GATHER;   /* (round 97: setup_async()'s gather closure) */
+	if (PSG(defer_runs)) { o->async_min_ns = INT64_MAX; o->flags |= SK_RUN_DEFER; }   /* (round 96: queued at once, in a fiber too; the value read later, Skein\ready()) */
+	if (sk_run(g, b, n, o, job) != SK_OK) { ps_throw(); return false; }
+	if (!ps_job_gather(*job)) return false;
+	if (sk_job_poll(*job, &state) != SK_OK && state != SK_JOB_RUNNING) { ps_throw(); return false; }
+	if (state == SK_JOB_RUNNING) {
+		waiter = ps_waiter();
+		if (waiter && !ps_job_wait_with(*job, waiter)) return false;
+		if (sk_job_wait(*job, -1, &state) != SK_OK) { ps_throw(); return false; }
+	}
+	return true;
+}
+
 /* Runs graph g for the requested outputs (names[nreq]); values[i] is what the caller sees as output i (an Expression or a Tensor, for
  * aliasing: an output that is a Tensor, or an Input, is returned as that very object). into: destinations (computeInto) or NULL.
  * single: return the one result instead of a list. */
@@ -336,10 +357,8 @@ static void run_graph(sk_graph *g, HashTable *bindings, const char **names, zval
 	run_inputs ri;
 	sk_run_options o;
 	sk_job *job = NULL;
-	sk_job_state state;
 	ps_dl *dst = NULL;
 	DLManagedTensorVersioned **dstp = NULL, **res = NULL;
-	zval *waiter;
 
 	HashTable *withp = NULL;
 	memset(&ri, 0, sizeof ri);
@@ -351,9 +370,6 @@ static void run_graph(sk_graph *g, HashTable *bindings, const char **names, zval
 	o.struct_size = sizeof o;
 	o.outputs = names;
 	o.noutputs = nreq;
-	o.async_min_ns = ps_waiter() && EG(active_fiber) ? -1 : INT64_MAX;   /* (-1: the graph's option async_min_ns, else libskein's default) */
-	if (o.async_min_ns == -1 && ps_gather_set()) o.flags |= SK_RUN_GATHER;   /* (round 97: setup_async()'s gather closure) */
-	if (PSG(defer_runs)) { o.async_min_ns = INT64_MAX; o.flags |= SK_RUN_DEFER; }   /* (round 96: queued at once, in a fiber too; the value read later, Skein\ready()) */
 	if (into) {
 		dst = ecalloc(nreq ? nreq : 1, sizeof(ps_dl));
 		dstp = ecalloc(nreq ? nreq : 1, sizeof(DLManagedTensorVersioned *));
@@ -384,14 +400,7 @@ static void run_graph(sk_graph *g, HashTable *bindings, const char **names, zval
 		}
 		bname = es.backend;
 	} else {
-	if (sk_run(g, ri.b, ri.n, &o, &job) != SK_OK) { ps_throw(); goto out; }
-	if (!ps_job_gather(job)) goto out;
-	if (sk_job_poll(job, &state) != SK_OK && state != SK_JOB_RUNNING) { ps_throw(); goto out; }
-	if (state == SK_JOB_RUNNING) {
-		waiter = ps_waiter();
-		if (waiter) { if (!ps_job_wait_with(job, waiter)) goto out; }
-		if (sk_job_wait(job, -1, &state) != SK_OK) { ps_throw(); goto out; }
-	}
+	if (!run_wait(g, ri.b, ri.n, &o, &job)) goto out;
 	if (into) goto out;
 	res = ecalloc(nreq ? nreq : 1, sizeof(DLManagedTensorVersioned *));
 	if (sk_job_results(job, res, nreq) != SK_OK) { ps_throw(); efree(res); res = NULL; goto out; }
@@ -545,6 +554,210 @@ out:
 	for (uint32_t q = 0; q < i; q++) zend_string_release(reqs[q]);
 	efree(req); efree(reqs); efree(values);
 	if (dst) efree(dst);
+}
+
+/* ---- Skein\Call (ternary round 9): a computeInto() made once (Project::prepare()), run again with only what changes ----
+ * It keeps what each computeInto() made again: the bindings and the destinations as DLPack tensors (exported once), the outputs' names, the
+ * buffers a run writes. A run checks each buffer once (ready, a host copy PHP wrote uploaded, still at its address: else everything is exported
+ * again), not each tensor's layout. */
+zend_class_entry *ps_ce_call;
+static zend_object_handlers call_handlers;
+
+typedef struct {
+	zend_object *project, *recipe;       /* held */
+	HashTable *bindings;                 /* held: name => Tensor, as the run sees them (Inputs' defaults, scalars as tensors) */
+	HashTable *into;                     /* held: output name => Tensor */
+	run_inputs ri;                       /* the bindings exported (ri.names: their names) */
+	uint32_t nreq;
+	zend_string **reqs;                  /* the outputs asked for */
+	const char **req;
+	zend_object **dst;                   /* borrowed from into */
+	ps_dl *dl;
+	DLManagedTensorVersioned **dlp;
+	zend_object **bufs;                  /* the distinct buffers of the bindings and destinations (borrowed: the tensors hold them) */
+	const uint8_t **bases;               /* where each was when exported */
+	uint32_t nbufs;
+	bool stale;                          /* export again before the next run */
+	zend_object std;
+} ps_call;
+
+static ps_call *call_from(zend_object *o) { return (ps_call *)((char *)o - XtOffsetOf(ps_call, std)); }
+
+static zend_object *call_create(zend_class_entry *ce)
+{
+	ps_call *c = zend_object_alloc(sizeof(ps_call), ce);
+
+	zend_object_std_init(&c->std, ce);
+	c->std.handlers = &call_handlers;
+	return &c->std;
+}
+
+static void call_unexport(ps_call *c)
+{
+	run_inputs_free(&c->ri);
+	memset(&c->ri, 0, sizeof c->ri);
+	if (c->bufs) efree(c->bufs);
+	if (c->bases) efree(c->bases);
+	c->bufs = NULL; c->bases = NULL; c->nbufs = 0;
+}
+
+static void call_free(zend_object *o)
+{
+	ps_call *c = call_from(o);
+
+	call_unexport(c);
+	for (uint32_t i = 0; c->reqs && i < c->nreq; i++) zend_string_release(c->reqs[i]);
+	if (c->reqs) efree(c->reqs);
+	if (c->req) efree(c->req);
+	if (c->dst) efree(c->dst);
+	if (c->dl) efree(c->dl);
+	if (c->dlp) efree(c->dlp);
+	if (c->bindings) zend_array_release(c->bindings);
+	if (c->into) zend_array_release(c->into);
+	if (c->recipe) OBJ_RELEASE(c->recipe);
+	if (c->project) OBJ_RELEASE(c->project);
+	zend_object_std_dtor(o);
+}
+
+static bool call_add_buffer(ps_call *c, zend_object *tensor)
+{
+	buffers_tensor_info ti;
+	buffers_buffer_info bi;
+
+	memset(&bi, 0, sizeof bi);
+	if (buffers_tensor_get_info(tensor, &ti) == FAILURE || buffers_buffer_get_info(ti.buffer, &bi) == FAILURE) return false;
+	for (uint32_t i = 0; i < c->nbufs; i++) if (c->bufs[i] == ti.buffer) return true;
+	c->bufs[c->nbufs] = ti.buffer;
+	c->bases[c->nbufs++] = bi.base;
+	return true;
+}
+
+/* the bindings and destinations as DLPack tensors, and their buffers; false after throwing */
+static bool call_export(ps_call *c, sk_graph *rt)
+{
+	call_unexport(c);
+	if (!run_inputs_make(c->bindings, rt, &c->ri)) return false;
+	c->bufs = ecalloc(c->ri.n + c->nreq + 1, sizeof(zend_object *));
+	c->bases = ecalloc(c->ri.n + c->nreq + 1, sizeof(uint8_t *));
+	uint32_t i = 0;
+	zval *v;
+	ZEND_HASH_FOREACH_VAL(c->bindings, v) {
+		ZVAL_DEREF(v);
+		if (c->ri.b[i++].value.kind == SK_VALUE_TENSOR && !call_add_buffer(c, Z_OBJ_P(v))) return false;
+	} ZEND_HASH_FOREACH_END();
+	for (i = 0; i < c->nreq; i++) {
+		if (!ps_tensor_dlpack(c->dst[i], &c->dl[i]) || !call_add_buffer(c, c->dst[i])) return false;
+		c->dlp[i] = &c->dl[i].m;
+	}
+	c->stale = false;
+	return true;
+}
+
+/* Project::prepare(): the call of graph recipe with destinations into and inputs, checked by a first export (a run checks the rest) */
+void ps_call_new(zend_object *project, zend_object *recipe, HashTable *into, HashTable *inputs, zval *return_value)
+{
+	ps_graph *g = graph_from(recipe);
+	zend_string *k;
+	zend_ulong h;
+	zval *z;
+	uint32_t i = 0;
+
+	if (!g->g) { zend_throw_error(NULL, "This Graph was not constructed"); return; }
+	if (!zend_hash_num_elements(into)) { zend_argument_value_error(2, "names at least one output (output name => Buffers\\Tensor)"); return; }
+	zend_object *o = call_create(ps_ce_call);
+	ps_call *c = call_from(o);
+	ZVAL_OBJ(return_value, o);
+	c->project = project; GC_ADDREF(project);
+	c->recipe = recipe; GC_ADDREF(recipe);
+	c->into = zend_array_dup(into);
+	c->nreq = zend_hash_num_elements(c->into);
+	c->reqs = ecalloc(c->nreq, sizeof(zend_string *));
+	c->req = ecalloc(c->nreq, sizeof(char *));
+	c->dst = ecalloc(c->nreq, sizeof(zend_object *));
+	c->dl = ecalloc(c->nreq, sizeof(ps_dl));
+	c->dlp = ecalloc(c->nreq, sizeof(DLManagedTensorVersioned *));
+	ZEND_HASH_FOREACH_KEY_VAL(c->into, h, k, z) {
+		ZVAL_DEREF(z);
+		c->reqs[i] = out_name(h, k);
+		c->req[i] = ZSTR_VAL(c->reqs[i]);
+		if (Z_TYPE_P(z) != IS_OBJECT || !buffers_is_tensor(Z_OBJ_P(z))) { i++; zend_type_error("prepare(): a Graph's outputs map output names to Buffers\\Tensor objects, %s given", zend_zval_type_name(z)); goto fail; }
+		if (!find_output(g, c->reqs[i])) { zend_value_error("Unknown output '%s'", c->req[i]); i++; goto fail; }
+		c->dst[i++] = Z_OBJ_P(z);
+	} ZEND_HASH_FOREACH_END();
+	sk_graph *rt = ps_project_runtime(project, recipe);
+	if (!rt) goto fail;
+	HashTable *withp = NULL;
+	bool ok = ps_bindings_with_parameters(rt, inputs, true, &withp);
+	if (ok) c->bindings = withp ? withp : zend_array_dup(inputs);
+	ok = ok && call_export(c, rt);
+	sk_graph_release(rt);
+	if (ok) return;
+fail:
+	c->nreq = i;   /* (the names made so far) */
+	zval_ptr_dtor(return_value);
+	ZVAL_UNDEF(return_value);
+}
+
+PHP_METHOD(Skein_Call, __construct)
+{
+	zend_throw_error(NULL, "A Skein\\Call is made by Skein\\Project::prepare()");
+}
+
+PHP_METHOD(Skein_Call, run)
+{
+	HashTable *inputs = NULL;
+	ZEND_PARSE_PARAMETERS_START(0, 1) Z_PARAM_OPTIONAL Z_PARAM_ARRAY_HT(inputs) ZEND_PARSE_PARAMETERS_END();
+	ps_call *c = call_from(Z_OBJ_P(ZEND_THIS));
+	if (!c->bindings) { zend_throw_error(NULL, "This Skein\\Call was not prepared"); RETURN_THROWS(); }
+	sk_graph *rt = ps_project_runtime(c->project, c->recipe);
+	if (!rt) RETURN_THROWS();
+	sk_job *job = NULL;
+	if (inputs) {   /* the inputs that change: each one of the call's, a Tensor, exported in its place */
+		zend_string *k;
+		zend_ulong h;
+		zval *v;
+		ZEND_HASH_FOREACH_KEY_VAL(inputs, h, k, v) {
+			ZVAL_DEREF(v);
+			zval *at = k ? zend_symtable_find(c->bindings, k) : zend_hash_index_find(c->bindings, h);
+			if (!at) { zend_argument_value_error(1, "names an input the call was not prepared with ('%s'): prepare() it with that input", k ? ZSTR_VAL(k) : "(a number)"); goto out; }
+			if (Z_TYPE_P(v) != IS_OBJECT || !buffers_is_tensor(Z_OBJ_P(v))) { zend_type_error("Input '%s' must be a Buffers\\Tensor, %s given", k ? ZSTR_VAL(k) : "", zend_zval_type_name(v)); goto out; }
+			ZVAL_DEREF(at);
+			if (Z_TYPE_P(at) == IS_OBJECT && Z_OBJ_P(at) == Z_OBJ_P(v)) continue;
+			zval cp;
+			ZVAL_COPY(&cp, v);
+			if (k) zend_symtable_update(c->bindings, k, &cp); else zend_hash_index_update(c->bindings, h, &cp);
+			c->stale = true;   /* (another tensor: its buffer is not among the call's) */
+		} ZEND_HASH_FOREACH_END();
+	}
+	sk_backend_spec es;
+	if (ps_eager_spec(&es)) {   /* eager mode: as computeInto() (one operation at a time) */
+		zval iz, unused;
+		ZVAL_ARR(&iz, c->into);
+		ZVAL_UNDEF(&unused);
+		ps_run_recipe(c->recipe, rt, c->bindings, NULL, 0, &iz, &unused);
+		zval_ptr_dtor(&unused);
+		goto out;
+	}
+	for (uint32_t i = 0; !c->stale && i < c->nbufs; i++) {
+		int r = ps_buffer_ready(c->bufs[i], c->bases[i]);
+		if (r < 0) goto out;
+		if (r == 0) c->stale = true;
+	}
+	if (c->stale && !call_export(c, rt)) { c->stale = true; goto out; }
+	if (!ps_upload_dirty()) goto out;
+	sk_run_options o;
+	memset(&o, 0, sizeof o);
+	o.struct_size = sizeof o;
+	o.outputs = c->req;
+	o.noutputs = c->nreq;
+	o.into = c->dlp;
+	o.ninto = c->nreq;
+	(void)run_wait(rt, c->ri.b, c->ri.n, &o, &job);
+	/* (the run wrote them, after a failure too: a host copy PHP read before is stale; the inputs too, a state updated in place) */
+	if (ps_b4.invalidate) for (uint32_t i = 0; i < c->nbufs; i++) ps_b4.invalidate(c->bufs[i]);
+out:
+	if (job) sk_job_release(job);
+	sk_graph_release(rt);
 }
 
 void ps_compute_expr(zend_object *self, HashTable *bindings, zend_object *into, zval *return_value)
@@ -1146,4 +1359,13 @@ void ps_graph_minit(void)
 	ps_ce_graph->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE;
 	ps_ce_graph->create_object = graph_create;
 	buffers_declare_virtual_props(ps_ce_graph, props, 4);
+
+	memcpy(&call_handlers, &std_object_handlers, sizeof call_handlers);
+	call_handlers.offset = XtOffsetOf(ps_call, std);
+	call_handlers.free_obj = call_free;
+	call_handlers.clone_obj = NULL;
+	INIT_CLASS_ENTRY(ce, "Skein\\Call", class_Skein_Call_methods);
+	ps_ce_call = zend_register_internal_class_ex(&ce, NULL);
+	ps_ce_call->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE;
+	ps_ce_call->create_object = call_create;
 }

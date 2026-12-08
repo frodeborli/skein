@@ -443,6 +443,15 @@ final class Project implements \JsonSerializable
      */
     public function computeInto(Graph|Expression $recipe, array|\Buffers\Tensor $into, array $inputs = []): void {}
     /**
+     * (ternary round 9) A computeInto() of a Graph made once, to run again and again: `$call = $project->prepare($graph, $into, $inputs);` then
+     * `$call->run()` at each step. The call keeps what each computeInto() makes again (the inputs and destinations handed to the runtime, the
+     * outputs looked up by name): for a model's decode step of 130 states that is most of the host time of a call. The tensors are the call's:
+     * write new values into them in place (a token, a position) and run() reads them; run($inputs) puts other Tensors in the place of inputs
+     * it was prepared with (then it hands every tensor over again, as computeInto() does). A call runs as computeInto() would, in this project
+     * (its settings when it runs), fibers' calls coalesce alike. Errors as computeInto()'s, at prepare() for what it checks then.
+     */
+    public function prepare(Graph $recipe, array $into, array $inputs = []): Call {}
+    /**
      * Where the recipe runs here: the stages (backend, device, the program steps, the memory of weights, state and activations, the bytes passed on),
      * the estimated time, per input the stage that reads it ('inputs' => [name => ['stage', 'backend', 'device']]: keep a state there and it is updated
      * in place, never moved), the hand-overs of the runs so far, and a readable report. Placed over several devices with the backend 'auto' and the
@@ -491,7 +500,7 @@ final class Project implements \JsonSerializable
      * Where the weights of the recipe's plans here are: 'host' (copied to host memory, the device memory freed), 'drop' (the device memory freed;
      * weights that are a mapped model file's tensors are read from it again; the others are kept in host memory), 'spill' (as 'drop', and what would
      * stay in host memory written to the spill directory) or 'device' (back; the next run does this itself). The project does this by itself to make
-     * room; this is the same by hand. Plans that share the weights follow. Results are bit-identical after a round trip.
+     * room; this is the same by hand. Plans that share the weights follow; weights of another recipe's plan of which this one reads less than half stay (ternary round 9: they are not what it is charged for). Results are bit-identical after a round trip.
      */
     public function reside(Graph|Expression $recipe, string $where): void {}
     /**
@@ -560,6 +569,18 @@ final class Project implements \JsonSerializable
      * then on (models(), save()); $path may be the name of a model it refers to (an opened folder's): its path, rank and devices then.
      */
     public function load(string $path, ?string $name = null, ?string $rank = null, array $options = [], ?string $devices = null): \Skein\models\CausalLM {}
+}
+
+/** (ternary round 9) A computeInto() made once: Project::prepare(). */
+final class Call
+{
+    /** @internal Project::prepare() makes calls */
+    public function __construct() {}
+    /**
+     * Runs the call: its graph's outputs into its destinations, from its inputs as they are now (written in place since the last run). $inputs:
+     * Tensors in the place of inputs the call was prepared with (an input it was not prepared with is a ValueError).
+     */
+    public function run(array $inputs = []): void {}
 }
 
 /**

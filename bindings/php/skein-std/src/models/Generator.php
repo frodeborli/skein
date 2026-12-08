@@ -1024,7 +1024,14 @@ final class Generator
             $seq->into[$want] = $into;
         }
         $into = $seq->into[$want];
-        $this->project->computeInto($this->graph, $into, $inputs);
+        if ($this->embedInGraph && $n === 1) {
+            // (ternary round 9) a decode step: the sequence's prepared call (Project::prepare()), its inputs and destinations handed over once, the
+            // token and position written in place (a computeInto() handed over the 27B's 131 inputs and 129 destinations each step)
+            if (($seq->callsOf ?? null) !== $this->graph) { $seq->calls = []; $seq->callsOf = $this->graph; }
+            ($seq->calls[$want] ??= $this->project->prepare($this->graph, $into, $inputs))->run();
+        } else {
+            $this->project->computeInto($this->graph, $into, $inputs);
+        }
         $seq->batched = true;   // (its caller is expected back with its next call: leave() when it ends)
         $seq->position += $n;
         return $want === 'next' ? (int)$seq->nextT[0] : 0;
