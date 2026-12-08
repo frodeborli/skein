@@ -118,3 +118,24 @@ t('archs round 11: models/llm/llama.skein, the dense decoder as a recipe alone, 
         try { $greedy(load($d, project: P())); check(false, 'no error'); } catch (Throwable $e) { check(str_contains($e->getMessage(), 'rotary scaling'), $e->getMessage()); }
     } finally { rm_dir($d); }
 });
+
+t('archs round 11: the corpus tool (tools/benchmarks/corpus/corpus.php) runs a recipe and its class on the tiny checkpoints, finds the same tokens, profiles the decode step by the Skein operation that made each node, and ledgers a recipe that fails (rotary scaling) as FAILS with its message', function () {
+    $b = getenv('BUILD') ?: '';
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true) || !is_file("$b/buffers/modules/buffers.so")) { echo "     (skipped: needs ggml-cpu:0 and BUILD)\n"; return; }
+    $root = dirname(__DIR__, 4);
+    $d = sys_get_temp_dir() . '/rc' . getmypid(); @mkdir($d);
+    mkdir("$d/scaled");
+    foreach (['config.json', 'model.safetensors'] as $f) copy(__DIR__ . "/data/llama-tiny/$f", "$d/scaled/$f");
+    $c = json_decode(file_get_contents("$d/scaled/config.json"), true); $c['rope_parameters']['rope_type'] = 'llama3';
+    file_put_contents("$d/scaled/config.json", json_encode($c));
+    file_put_contents("$d/cases.json", json_encode(['prompt_ids' => [5, 17, 3], 'cases' => [
+        ['name' => 'llama-tiny', 'recipe' => 'models/llm/llama.skein', 'model' => __DIR__ . '/data/llama-tiny', 'devices' => ['ggml-cpu:0']],
+        ['name' => 'llama-scaled', 'recipe' => 'models/llm/llama.skein', 'model' => "$d/scaled", 'devices' => ['ggml-cpu:0']],
+    ]]));
+    try {
+        $out = shell_exec('CORPUS_NO_LOCK=1 BUILD=' . escapeshellarg($b) . ' php -n -d extension=intl -d extension=mbstring ' . escapeshellarg("$root/tools/benchmarks/corpus/corpus.php") . ' --cases ' . escapeshellarg("$d/cases.json") . ' --steps 4 --out ' . escapeshellarg("$d/out") . ' 2>/dev/null');
+        check(preg_match('/\| llama-tiny \| ggml-cpu:0 \| [\d.]+ ms \| [\d.]+ ms \| tokens agree \|/', (string)$out) === 1, "agree row: $out");
+        check(preg_match('/\| llama-scaled \| ggml-cpu:0 \| .* FAILS: .*rotary scaling/', (string)$out) === 1, "FAILS row: $out");
+        check(str_contains((string)$out, '| matmul > MUL_MAT f32 | yes |') && str_contains((string)$out, '| no |'), "the profile rows: $out");
+    } finally { shell_exec('rm -rf ' . escapeshellarg($d)); }
+});

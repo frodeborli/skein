@@ -8186,11 +8186,13 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	snprintf(b, sizeof b, "\"f32_products\":{\"precision\":\"%s\",\"chunk_rows\":%d}},\"run_f32_class_from\":\"%s\",\"run_f32_probe_retries\":%d,\"run_input_copies\":%lld,\"run_result_reads\":%lld",
 		!dv ? "highest" : dv->precision ? sk_precision_name((sk_precision)dv->precision) : "below medium", dv ? dv->chunk_rows : 0, dv && !dv->cpu ? dv->class_from : "cpu", dv ? dv->probe_retries : 0, (long long)pl->last_sets, (long long)pl->last_reads);
 	k += b;
-	if (pl->op_prof) {   /* (archs round 11) SKEIN_GGML_OP_TIMES: the 14 costliest "<skein op> > <ggml op> <type>" as [name, nodes, ns] (the nodes of every run, their time summed) */
+	if (pl->op_prof) {   /* (archs round 11) SKEIN_GGML_OP_TIMES: run_op_total_ns of all and the 14 costliest "<skein op> > <ggml op> <type>" as [name, nodes, ns] (the nodes of every run, their time summed) */
 		std::vector<std::pair<int64_t, std::string>> v;
 		for (auto &e : pl->op_times) v.push_back({ e.second.second, "[\"" + e.first + "\"," + std::to_string(e.second.first) + "," + std::to_string(e.second.second) + "]" });
 		std::sort(v.rbegin(), v.rend());
-		k += ",\"run_op_times\":[";
+		int64_t total = 0;
+		for (auto &e : pl->op_times) total += e.second.second;
+		k += ",\"run_op_total_ns\":" + std::to_string(total) + ",\"run_op_times\":[";
 		for (size_t i = 0; i < v.size() && i < 14; i++) k += (i ? "," : "") + v[i].second;
 		k += "]";
 	}
