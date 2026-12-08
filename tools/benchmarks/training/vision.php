@@ -1,8 +1,9 @@
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
-/* vision.php <resnet50|vitb16> <batch> <steps>: a training step (AdamW, cross entropy over 1000 classes) of torchvision's ResNet-50 (v1.5:
+/* vision.php <resnet50|vitb16> <batch> <steps> [matmul precision]: a training step (AdamW, cross entropy over 1000 classes) of torchvision's ResNet-50 (v1.5:
  * the stride on the 3x3 convolution) or ViT-B/16 (224 px, 12 blocks of 768, 12 heads, MLP 3072, exact GELU; the patch embedding as the
  * reshape and product a 16x16 stride-16 convolution is), Float32 (an Expression computes in its Parameters' dtype), on ggml-cuda:0. Random
- * images and labels (fixed seed). Prints the first step's time, then images/s. */
+ * images and labels (fixed seed). Prints the first step's time, then images/s. The Trainer's default precision is 'high'; 'medium' is BF16
+ * autocast (widen round 13). */
 require getenv('SKEIN_STD') . '/vendor/autoload.php';
 use Buffers\{Buffer, DType};
 use Skein\{Expression, Input, Parameter, Relu, Reshape, Permute, Concat, BroadcastTo, Slice, CrossEntropy};
@@ -54,13 +55,14 @@ final class VitB16 extends Expression
 }
 
 [$_, $which, $n, $steps] = $argv; [$n, $steps] = [(int)$n, (int)$steps];
+$settings = isset($argv[4]) ? ['matmulPrecision' => $argv[4]] : [];
 Skein\seed(1);
 mt_srand(1);
 $img = Buffer::fromString(pack('g*', ...array_map(fn($i) => mt_rand() / mt_getrandmax() - 0.5, range(1, $n * 3 * 224 * 224))))->view(DType::Float32, [$n, 3, 224, 224]);
 $lab = Buffer::fromString(pack('q*', ...array_map(fn($i) => mt_rand(0, 999), range(1, $n))))->view(DType::Int64, [$n]);
 $x = new Input('images', DType::Float32, [$n, 3, 224, 224]);
 $net = $which === 'resnet50' ? new ResNet50($x, $n) : new VitB16($x, $n);
-$t = new Trainer($net, loss: fn($s, $b) => new CrossEntropy($s, $b['labels']), optimizer: new AdamW(lr: 1e-4), devices: ['ggml:ggml-cuda:0']);
+$t = new Trainer($net, loss: fn($s, $b) => new CrossEntropy($s, $b['labels']), optimizer: new AdamW(lr: 1e-4), devices: ['ggml:ggml-cuda:0'], settings: $settings);
 $batch = ['images' => $img, 'labels' => $lab];
 $t0 = microtime(true); $l0 = $t->step($batch); $first = microtime(true) - $t0;
 for ($i = 0; $i < 2; $i++) $t->step($batch);
