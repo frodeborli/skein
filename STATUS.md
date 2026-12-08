@@ -1057,6 +1057,8 @@ ggml phpt, skein-std, diffops), and the install tests in clean CUDA and Vulkan c
 - Numerics: Tanh to Float32's accuracy where ggml's isn't (CUDA 13's fast-math tanh, ggml-vulkan near zero); mul_mat_exact of values
   above 2^100.
 - Training: BF16/F16 gradient kernels, where() of a known condition folded, memory estimates of checkpointed steps that cover what is held.
+- C API: `sk_value` is `sk_operand` (`sk_operand_kind`, `SK_OPERAND_*`): OpenSSL's stack.h defines `sk_value` as a macro, which broke
+  PHP's static build with OpenSSL (issue #2). The ABI is unchanged.
 Known gaps: gpt-oss-20b decode behind llama.cpp (164 vs 200 tok/s at batch 1); a model split over two machines and the CPU (gpt-oss-120b)
 can fail when its graphs are cut differently (in progress); ResNet-50 training at 72 images/s against PyTorch's 395.
 
