@@ -25,6 +25,11 @@ function P(): Skein\Project
     return $p ??= new Skein\Project(prefer: 'accuracy');
 }
 
+/* (widen round 14) the tests load models, as README-PHP.md's Setup says to run them: without PHP's memory limit. Set here, for every test: it was
+ * set by some tests' ini_set(), which stays for the rest of the process, so a test after one of them passed in the full run and ran out of
+ * PHP's 128M when a filter ran it alone */
+ini_set('memory_limit', '-1');
+
 $GLOBALS['__t'] = ['pass' => 0, 'fail' => 0];
 
 function t(string $name, callable $fn): void
