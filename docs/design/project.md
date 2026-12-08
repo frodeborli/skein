@@ -212,7 +212,10 @@ given back at its end.
 
 > **As built.** The lease is checked *after* the plan is compiled, not before: ggml puts a plan's weights on the
 > device when it compiles it, and only then does the backend know what the plan needs. A refused run therefore gives back the weights its
-> compile uploaded (they are dropped, unless another graph shares them; its next run brings them back). A compile that runs out of device
+> compile uploaded (they are dropped, unless another graph shares them; its next run brings them back). Since tp round 1 the weights are
+> checked against the budget before they are allocated (sk_host_api.device_memory_left: the budget less what the project's graphs hold on
+> the device): a plan whose weights do not fit is refused before it takes the memory, which on a GPU shared with other processes matters (the
+> lease check alone let a compile take past the budget). A compile that runs out of device
 > memory in a project is turned into the same `DoesNotFitException` with the holders listed. Working memory is counted per device as the
 > **largest** working memory of the graphs there, not their sum: ggml's plans on one device share one graph buffer, each using it in turn.
 > Weights are counted per weight buffer, so the prefill and decode graphs of one model, which share their weights, count them once; state

@@ -1071,6 +1071,8 @@ Round 99 (2026-11-30), deterministic plans, a free-memory note, and a load-indep
   (`step_workspace()`'s graph_bytes); a stage estimated below that is raised by the difference and the plan made again (the allocator's
   free blocks fragment: Float16 experts gathered on ggml-cpu took 160 MB where the walk of the values peaks at 128).
 - **Several devices**: graphs are split over several devices and projects share memory budgets ([docs/design/project.md](docs/design/project.md)).
+- **Budgets before allocation** (tp round 1): a plan's weights are checked against the project's budget on their device before the ggml plugin allocates them (they were checked when the run took its lease, after the compile had taken the memory: on lw1's shared L4s a model under a 6 GB budget asked for 28.6 GB). Test: tests/ggml/budget_before_alloc.phpt.
+- **Open (tp round 1, lw1)**: a Generator placed over several GPUs fails at its second, longer prompt (placed again, its devices count its own first plan's weights: "available 0.0 KB, 399.6 MB, 341.7 MB"); with slots it does not fit 3 x 6.5 GB for Llama-3.1-8B BF16 (each stage given the prefill chunk's whole 1.53 GB activation estimate). runs/tp/round1.md.
 - **Lookup-table rule** (rounds 67–68): a table the graph only looks rows up in stays in host memory, and each run sends only the rows it reads. Block-quantised GGUF tables are included. Tied embeddings stay on the device. In round 67's memory gate:
   - The 27B held 2425.0 MB less (the table's size), with identical tokens.
   - An untied Qwen3-0.6B held 296.8 MB less, with identical tokens.
