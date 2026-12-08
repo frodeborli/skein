@@ -1042,9 +1042,9 @@ Round 100 (2026-11-30/12-01), general-purpose performance and correctness on mod
 
 ## Release state
 
-**0.1.0-beta2** (2026-12-07, main 32903b8). The same three packages (`skein/ext-skein` 0.1.0-beta2, `skein/std` 0.1.0-beta2,
+**0.1.0-beta2** (2026-12-08). The same three packages (`skein/ext-skein` 0.1.0-beta2, `skein/std` 0.1.0-beta2,
 `frodeborli/ext-buffers` 0.2.0-beta2 unchanged). PIE now builds ggml 1.0 (llama.cpp 29b52d3, b12600). Gates on the release commit: the
-3090 (phpt, ggml phpt 185, ctest 19, SkeinLang lowered on ggml-cpu/cuda/vulkan, skein-std 236, bonsai-2 and the GGUF greedy contracts of
+3090 (phpt, ggml phpt 186, ctest 19, SkeinLang lowered on ggml-cpu/cuda/vulkan, skein-std 236, bonsai-2 and the GGUF greedy contracts of
 qwen3-8b and gemma3-12b against llama.cpp), the RTX PRO 6000 Blackwell (ggml phpt 181), the Mac mini M4 with Metal (SkeinLang, ctest, phpt,
 ggml phpt, skein-std, diffops), and the install tests in clean CUDA and Vulkan containers. What changed:
 - Models: gpt-oss (attention sinks as an operand of attention and attention_kv, MXFP4, YaRN, the o200k pre-tokenizer), LFM3, Nemotron-H,
