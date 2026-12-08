@@ -730,7 +730,19 @@ sk_status resolve(PPlan *pl)
 bool recomputed(const sk_program *p, uint32_t i)
 {
 	const sk_step &s = p->steps[i];
-	return s.kind == SK_STEP_OP && s.op != SKOP_RESULT && (s.dtype == SK_BOOL || s.dtype == SK_Q8_1);
+	if (s.kind == SK_STEP_OP && s.op != SKOP_RESULT && (s.dtype == SK_BOOL || s.dtype == SK_Q8_1)) return true;
+	/* (archs round 10) a converted captured tensor (casts, reshapes and permutes of a param): the planner counts it in the stage that reads it,
+	 * converted when that stage is made, and never as a value handed over. Handed over, gpt-oss-20b's decode step converted its token table (Q8_0,
+	 * held on ggml-cuda for the prefill) to Float32 in a stage of its own on the GPU (2.93 GB, estimated 0) and sent the 2.32 GB to the CPU stage
+	 * that takes one row of it, every token */
+	uint32_t k = i;
+	for (int depth = 0; depth < 16; depth++) {
+		const sk_step &x = p->steps[k];
+		if (x.kind == SK_STEP_PARAM) return k != i;
+		if (x.kind != SK_STEP_OP || x.noperands != 1 || (x.op != SKOP_CAST && x.op != SKOP_RESHAPE && x.op != SKOP_PERMUTE_DIMS) || x.dtype == SK_Q8_1) return false;
+		k = (uint32_t)x.operands[0];
+	}
+	return false;
 }
 
 struct AllowCtx {
@@ -1424,8 +1436,8 @@ sk_status build_stages(PPlan *pl)
 		if (st->be->b.plan_memory) {   /* what the backend says the stage needs: a warning when it is more than the placement allowed */
 			uint64_t need = 0;
 			if (getenv("SKEIN_PLACE_DEBUG") && st->be->b.plan_memory(st->be->b.state, st->plan, &need) == SK_OK)
-				fprintf(stderr, "placement: stage %u on %s compiled: %u steps, the backend needs %.2f GB, estimated weights %.2f + state %.2f + activations %.2f GB\n", si, st->t->name,
-					st->sub.p.nsteps, need / 1e9, ps.weights / 1e9, ps.state / 1e9, ps.acts / 1e9);
+				fprintf(stderr, "placement: stage %u on %s compiled: %u steps, the backend needs %.2f GB, estimated weights %.2f + state %.2f + activations %.2f GB (live %.2f, exec %.2f, largest %.2f, param-sized %.2f, decompositions %.2f, %u operations)\n", si, st->t->name,
+					st->sub.p.nsteps, need / 1e9, ps.weights / 1e9, ps.state / 1e9, ps.acts / 1e9, ps.live / 1e9, ps.exec / 1e9, ps.largest / 1e9, ps.named / 1e9, ps.decomp / 1e9, ps.nops);
 			if (st->be->b.plan_memory(st->be->b.state, st->plan, &need) == SK_OK && ps.usable && need > ps.usable)
 				phint(SK_HINT_WARNING, "Stage %u on %s needs %" PRIu64 " bytes by the backend's own estimate, more than the %" PRIu64 " the placement allows it", si, st->t->name, need, ps.usable);
 		}
