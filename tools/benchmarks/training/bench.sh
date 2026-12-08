@@ -1,7 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # bench.sh <label> skein|torch <args...>: one run under the GPU lock with the run caps; the card's memory sampled every 100 ms, peak - idle printed
-R=/home-lvm/frode/skein/runs/widen/r5; L=$1; shift; who=$1; shift
+R=${OUT:-/home-lvm/frode/skein/runs/widen/r5}; L=$1; shift; who=$1; shift
+mkdir -p $R/m
 . /home-lvm/frode/skein/runs/r5/env.sh >/dev/null
 B=${BUILD:-/home-lvm/frode/skein/build/widen}
 export SKEIN_STD=${STD:-/home-lvm/frode/skein/widen/bindings/php/skein-std} SKEIN_PROFILE=none SKEIN_PLUGIN_PATH=$B/cmake/plugins/ggml/libskein-backend-ggml.so

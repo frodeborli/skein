@@ -2,7 +2,8 @@
 /* lm.php <model dir> <B> <T> <precision BFloat16|Float16|Float32> <ckpt on|off|auto> <steps> <full|lora> [backend ggml|pjrt]
  * Training throughput of a causal LM: full fine-tune through the Trainer (Float32 master weights, AdamW), or LoRA (rank 8, alpha 16, on
  * q_proj and v_proj, base weights in the given precision) through the optimizer's graph as examples/finetune_lora.php does. The same token
- * data as lm.py: row b position i = (b * 7919 + i * 31 + 3) % vocab. Prints compile (first step) time, then the steady steps' tokens/s. */
+ * data as lm.py: row b position i = (b * 7919 + i * 31 + 3) % vocab. Prints compile (first step) time, then the steady steps' tokens/s.
+ * MATMUL=medium: the Trainer's settings matmulPrecision (Float32 training is 'high' by default; 'medium' is BF16 autocast). */
 require getenv('SKEIN_STD') . '/vendor/autoload.php';
 use Buffers\{Buffer, DType};
 use Skein\{CrossEntropy, Input, Reduction};
@@ -21,7 +22,7 @@ $devices = $backend === 'ggml' ? ['ggml:ggml-cuda:0'] : null;
 if ($kind === 'full') {
     $t = new Trainer(Skein\models\load($dir), loss: fn($o, $b) => new CrossEntropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-5),
         precision: $dtype, devices: $devices, backend: $backend === 'pjrt' ? 'pjrt' : null,
-        checkpointLayers: ['on' => true, 'off' => false, 'auto' => null][$ckpt]);
+        checkpointLayers: ['on' => true, 'off' => false, 'auto' => null][$ckpt], settings: getenv('MATMUL') ? ['matmulPrecision' => getenv('MATMUL')] : []);
     $step = fn() => $t->step($batch);
 } else {
     $m = Skein\models\load($dir, $dtype);
@@ -44,8 +45,8 @@ for ($i = 0; $i < 2; $i++) $step();   /* (warm) */
 $t0 = microtime(true);
 for ($i = 0; $i < $steps; $i++) $l = $step();
 $dt = microtime(true) - $t0;
-printf("skein %s %s B=%d T=%d %s ckpt=%s: first step %.2f s (loss %.4f), %d steps %.3f s/step, %.0f tokens/s (loss %.4f)\n",
-    basename($dir), $kind, $B, $T, $prec, $ckpt, $first, $l0, $steps, $dt / $steps, $B * $T * $steps / $dt, $l);
+printf("skein %s %s B=%d T=%d %s%s ckpt=%s: first step %.2f s (loss %.4f), %d steps %.3f s/step, %.0f tokens/s (loss %.4f)\n",
+    basename($dir), $kind, $B, $T, $prec, getenv('MATMUL') ? ' ' . getenv('MATMUL') : '', $ckpt, $first, $l0, $steps, $dt / $steps, $B * $T * $steps / $dt, $l);
 if (isset($t) && getenv("EXPLAIN")) foreach ($t->placement()["explain"] ?? [] as $e) echo "  $e\n";
 if (getenv('STATS')) {
     $pr = isset($t) ? $t->project : $pr; $gg = isset($t) ? (fn() => end($this->graphs))->call($t) : $g;
