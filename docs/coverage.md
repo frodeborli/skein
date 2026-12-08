@@ -7,10 +7,11 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 
 | operation | reference fwd | reference grad | ggml-cuda:0 fwd | ggml-cuda:0 grad | ggml-vulkan:0 fwd | ggml-vulkan:0 grad | ggml-cpu:0 fwd | ggml-cpu:0 grad | pjrt fwd | pjrt grad | mac:reference fwd | mac:reference grad | mac:ggml-metal:0 fwd | mac:ggml-metal:0 grad | mac:ggml-cpu:0 fwd | mac:ggml-cpu:0 grad |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| abs | ok 13 | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 |
+| abs | ok 15 | ok 12 | 13/15 ok, 2 error | 10/12 ok, 2 error | 13/15 ok, 2 error | 10/12 ok, 2 error | 13/15 ok, 2 error | 10/12 ok, 2 error | 13/15 ok, 2 error | 10/12 ok, 2 error | ok 15 | ok 12 | 13/15 ok, 2 error | 10/12 ok, 2 error | 13/15 ok, 2 error | 10/12 ok, 2 error |
 | acos | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
-| add | ok 14 | ok 10 | 13/14 ok, 1 error | ok 10 | 13/14 ok, 1 error | ok 10 | 13/14 ok, 1 error | ok 10 | ok 14 | ok 10 | ok 14 | ok 10 | 13/14 ok, 1 error | ok 10 | 13/14 ok, 1 error | ok 10 |
+| add | ok 19 | ok 15 | 13/19 ok, 6 error | 10/15 ok, 5 error | 13/19 ok, 6 error | 10/15 ok, 5 error | 13/19 ok, 6 error | 10/15 ok, 5 error | 14/19 ok, 5 error | 10/15 ok, 5 error | ok 19 | ok 15 | 13/19 ok, 6 error | 10/15 ok, 5 error | 13/19 ok, 6 error | 10/15 ok, 5 error |
 | all | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · |
+| angle | ok 3 | ok 2 | 1/3 ok, 2 error | 0/2 ok, 2 error | 1/3 ok, 2 error | 0/2 ok, 2 error | 1/3 ok, 2 error | 0/2 ok, 2 error | 1/3 ok, 2 error | 0/2 ok, 2 error | ok 3 | ok 2 | 1/3 ok, 2 error | 0/2 ok, 2 error | 1/3 ok, 2 error | 0/2 ok, 2 error |
 | any | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · |
 | arange | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · | ok 5 | · |
 | argmax | ok 3 | · | ok 3 | · | ok 3 | · | ok 3 | · | ok 3 | · | ok 3 | · | ok 3 | · | ok 3 | · |
@@ -34,12 +35,14 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 | ceil | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 |
 | cholesky | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 |
 | clamp | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 |
+| complex | ok 4 | ok 4 | 0/4 ok, 4 error | 0/4 ok, 4 error | 0/4 ok, 4 error | 0/4 ok, 4 error | 0/4 ok, 4 error | 0/4 ok, 4 error | 0/4 ok, 4 error | 0/4 ok, 4 error | ok 4 | ok 4 | 0/4 ok, 4 error | 0/4 ok, 4 error | 0/4 ok, 4 error | 0/4 ok, 4 error |
 | concat | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
+| conj | ok 2 | ok 2 | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | ok 2 | ok 2 | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error |
 | contiguous | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 |
 | conv1d | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 |
 | conv2d | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 |
 | conv_transpose2d | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 |
-| cos | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 |
+| cos | ok 12 | ok 12 | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | ok 12 | ok 12 | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error |
 | cosh | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
 | cosine_similarity | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 |
 | cross_entropy | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 |
@@ -48,7 +51,7 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 | cumprod | ok 9 | ok 8 | 8/9 ok, 1 error | ok 8 | 8/9 ok, 1 error | ok 8 | 8/9 ok, 1 error | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | 8/9 ok, 1 error | ok 8 | 8/9 ok, 1 error | ok 8 |
 | cumsum | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 |
 | det | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
-| div | ok 11 | ok 10 | 10/11 ok, 1 error | ok 10 | 10/11 ok, 1 error | ok 10 | 10/11 ok, 1 error | ok 10 | ok 11 | ok 10 | ok 11 | ok 10 | 10/11 ok, 1 error | ok 10 | 10/11 ok, 1 error | ok 10 |
+| div | ok 15 | ok 14 | 10/15 ok, 5 error | 10/14 ok, 4 error | 10/15 ok, 5 error | 10/14 ok, 4 error | 10/15 ok, 5 error | 10/14 ok, 4 error | 11/15 ok, 4 error | 10/14 ok, 4 error | ok 15 | ok 14 | 10/15 ok, 5 error | 10/14 ok, 4 error | 10/15 ok, 5 error | 10/14 ok, 4 error |
 | eigh | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 |
 | eigvalsh | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 |
 | einsum | ok 18 | ok 18 | ok 18 | ok 18 | ok 18 | ok 18 | ok 18 | ok 18 | ok 18 | ok 18 | ok 18 | ok 18 | ok 18 | ok 18 | ok 18 | ok 18 |
@@ -56,10 +59,10 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 | embedding | ok 1 | ok 1 | ok 1 | ok 1 | ok 1 | ok 1 | ok 1 | ok 1 | ok 1 | ok 1 | ok 1 | ok 1 | ok 1 | ok 1 | ok 1 | ok 1 |
 | equal | ok 12 | · | ok 12 | · | ok 12 | · | ok 12 | · | ok 12 | · | ok 12 | · | ok 12 | · | ok 12 | · |
 | erf | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 |
-| exp | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 |
+| exp | ok 12 | ok 12 | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | ok 12 | ok 12 | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error |
 | expm1 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 |
-| fft | ok 8 | ok 8 | ok 8 | ok 8 | ok 8 | ok 8 | ok 8 | ok 8 | ok 8 | ok 8 | ok 8 | ok 8 | ok 8 | ok 8 | ok 8 | ok 8 |
-| fftn | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 |
+| fft | ok 10 | ok 10 | 8/10 ok, 2 error | 8/10 ok, 2 error | 8/10 ok, 2 error | 8/10 ok, 2 error | 8/10 ok, 2 error | 8/10 ok, 2 error | 8/10 ok, 2 error | 8/10 ok, 2 error | ok 10 | ok 10 | 8/10 ok, 2 error | 8/10 ok, 2 error | 8/10 ok, 2 error | 8/10 ok, 2 error |
+| fftn | ok 5 | ok 5 | 3/5 ok, 2 error | 3/5 ok, 2 error | 3/5 ok, 2 error | 3/5 ok, 2 error | 3/5 ok, 2 error | 3/5 ok, 2 error | 3/5 ok, 2 error | 3/5 ok, 2 error | ok 5 | ok 5 | 3/5 ok, 2 error | 3/5 ok, 2 error | 3/5 ok, 2 error | 3/5 ok, 2 error |
 | flip | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 |
 | floor | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 |
 | floor_divide | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 |
@@ -74,8 +77,9 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 | hardswish | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
 | hardtanh | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 |
 | huber_loss | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 |
-| ifft | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 |
+| ifft | ok 9 | ok 9 | 7/9 ok, 2 error | 7/9 ok, 2 error | 7/9 ok, 2 error | 7/9 ok, 2 error | 7/9 ok, 2 error | 7/9 ok, 2 error | 7/9 ok, 2 error | 7/9 ok, 2 error | ok 9 | ok 9 | 7/9 ok, 2 error | 7/9 ok, 2 error | 7/9 ok, 2 error | 7/9 ok, 2 error |
 | ifftn | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 |
+| imag | ok 2 | ok 2 | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | ok 2 | ok 2 | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error |
 | inv | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 |
 | irfft | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 |
 | irfftn | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 | ok 2 |
@@ -89,7 +93,7 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 | leaky_relu | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 |
 | less | ok 12 | · | ok 12 | · | ok 12 | · | ok 12 | · | ok 12 | · | ok 12 | · | ok 12 | · | ok 12 | · |
 | less_equal | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · |
-| log | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 |
+| log | ok 12 | ok 12 | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | ok 12 | ok 12 | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error |
 | log10 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
 | log1p | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 |
 | log2 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
@@ -101,7 +105,9 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 | logsumexp | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 |
 | lstsq | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 |
 | lu | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 |
-| matmul | ok 12 | ok 11 | ok 12 | ok 11 | ok 12 | ok 11 | ok 12 | ok 11 | ok 12 | ok 11 | ok 12 | ok 11 | ok 12 | ok 11 | ok 12 | ok 11 |
+| masked_scatter | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 |
+| masked_select | ok 6 | ok 5 | ok 6 | ok 5 | ok 6 | ok 5 | ok 6 | ok 5 | ok 6 | ok 5 | ok 6 | ok 5 | ok 6 | ok 5 | ok 6 | ok 5 |
+| matmul | ok 16 | ok 15 | 12/16 ok, 4 error | 11/15 ok, 4 error | 12/16 ok, 4 error | 11/15 ok, 4 error | 12/16 ok, 4 error | 11/15 ok, 4 error | 12/16 ok, 4 error | 11/15 ok, 4 error | ok 16 | ok 15 | 12/16 ok, 4 error | 11/15 ok, 4 error | 12/16 ok, 4 error | 11/15 ok, 4 error |
 | max | ok 10 | ok 9 | ok 10 | ok 9 | ok 10 | ok 9 | ok 10 | ok 9 | ok 10 | ok 9 | ok 10 | ok 9 | ok 10 | ok 9 | ok 10 | ok 9 |
 | max_pool2d | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 |
 | maximum | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 |
@@ -110,9 +116,10 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 | minimum | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 |
 | mish | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
 | mse_loss | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 |
-| mul | ok 13 | ok 10 | 12/13 ok, 1 error | ok 10 | 12/13 ok, 1 error | ok 10 | 12/13 ok, 1 error | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 | 12/13 ok, 1 error | ok 10 | 12/13 ok, 1 error | ok 10 |
-| neg | ok 13 | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 | ok 13 | ok 10 |
+| mul | ok 18 | ok 15 | 12/18 ok, 6 error | 10/15 ok, 5 error | 12/18 ok, 6 error | 10/15 ok, 5 error | 12/18 ok, 6 error | 10/15 ok, 5 error | 13/18 ok, 5 error | 10/15 ok, 5 error | ok 18 | ok 15 | 12/18 ok, 6 error | 10/15 ok, 5 error | 12/18 ok, 6 error | 10/15 ok, 5 error |
+| neg | ok 15 | ok 12 | 13/15 ok, 2 error | 10/12 ok, 2 error | 13/15 ok, 2 error | 10/12 ok, 2 error | 13/15 ok, 2 error | 10/12 ok, 2 error | 13/15 ok, 2 error | 10/12 ok, 2 error | ok 15 | ok 12 | 13/15 ok, 2 error | 10/12 ok, 2 error | 13/15 ok, 2 error | 10/12 ok, 2 error |
 | nll_loss | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 |
+| nonzero | ok 8 | · | ok 8 | · | ok 8 | · | ok 8 | · | ok 8 | · | ok 8 | · | ok 8 | · | ok 8 | · |
 | norm | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
 | not_equal | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · | ok 4 | · |
 | one_hot | ok 3 | · | ok 3 | · | ok 3 | · | ok 3 | · | ok 3 | · | ok 3 | · | ok 3 | · | ok 3 | · |
@@ -122,7 +129,8 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 | pow | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 |
 | prod | ok 13 | ok 12 | 12/13 ok, 1 error | ok 12 | 12/13 ok, 1 error | ok 12 | 12/13 ok, 1 error | ok 12 | ok 13 | ok 12 | ok 13 | ok 12 | 12/13 ok, 1 error | ok 12 | 12/13 ok, 1 error | ok 12 |
 | qr | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
-| reciprocal | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 |
+| real | ok 2 | ok 2 | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | ok 2 | ok 2 | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error |
+| reciprocal | ok 12 | ok 12 | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | ok 12 | ok 12 | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error |
 | relu | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 |
 | remainder | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 |
 | repeat_interleave | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 | ok 3 |
@@ -142,7 +150,7 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 | sigmoid | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 |
 | sign | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 |
 | silu | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 |
-| sin | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 |
+| sin | ok 12 | ok 12 | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | ok 12 | ok 12 | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error |
 | sinh | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 | ok 7 |
 | slice | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 |
 | slogdet | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 |
@@ -152,11 +160,11 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 | softsign | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
 | solve | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 | ok 6 |
 | sort | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 |
-| sqrt | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 | ok 10 |
+| sqrt | ok 12 | ok 12 | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | ok 12 | ok 12 | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error | 10/12 ok, 2 error |
 | stack | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 |
 | std | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 |
-| sub | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 | ok 12 | ok 10 |
-| sum | ok 11 | ok 10 | ok 11 | ok 10 | ok 11 | ok 10 | ok 11 | ok 10 | ok 11 | ok 10 | ok 11 | ok 10 | ok 11 | ok 10 | ok 11 | ok 10 |
+| sub | ok 16 | ok 14 | 12/16 ok, 4 error | 10/14 ok, 4 error | 12/16 ok, 4 error | 10/14 ok, 4 error | 12/16 ok, 4 error | 10/14 ok, 4 error | 12/16 ok, 4 error | 10/14 ok, 4 error | ok 16 | ok 14 | 12/16 ok, 4 error | 10/14 ok, 4 error | 12/16 ok, 4 error | 10/14 ok, 4 error |
+| sum | ok 13 | ok 12 | 11/13 ok, 2 error | 10/12 ok, 2 error | 11/13 ok, 2 error | 10/12 ok, 2 error | 11/13 ok, 2 error | 10/12 ok, 2 error | 11/13 ok, 2 error | 10/12 ok, 2 error | ok 13 | ok 12 | 11/13 ok, 2 error | 10/12 ok, 2 error | 11/13 ok, 2 error | 10/12 ok, 2 error |
 | svd | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 |
 | svdvals | ok 6 | ok 5 | ok 6 | ok 5 | ok 6 | ok 5 | ok 6 | ok 5 | ok 6 | ok 5 | ok 6 | ok 5 | ok 6 | ok 5 | ok 6 | ok 5 |
 | take | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 | ok 9 | ok 8 |
@@ -169,8 +177,11 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 | tril | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 |
 | triu | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 |
 | trunc | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 | ok 4 | ok 3 |
+| unique | ok 6 | · | ok 6 | · | ok 6 | · | ok 6 | · | ok 6 | · | ok 6 | · | ok 6 | · | ok 6 | · |
 | update_slice | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 | ok 4 |
 | variance | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 | ok 5 |
+| view_as_complex | ok 1 | ok 1 | 0/1 ok, 1 error | 0/1 ok, 1 error | 0/1 ok, 1 error | 0/1 ok, 1 error | 0/1 ok, 1 error | 0/1 ok, 1 error | 0/1 ok, 1 error | 0/1 ok, 1 error | ok 1 | ok 1 | 0/1 ok, 1 error | 0/1 ok, 1 error | 0/1 ok, 1 error | 0/1 ok, 1 error |
+| view_as_real | ok 2 | ok 2 | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | ok 2 | ok 2 | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error | 0/2 ok, 2 error |
 | where | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 | ok 5 | ok 4 |
 
 ## Deliberate refusals
@@ -181,6 +192,8 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 - `div` on ggml: true division of integers is Float64 (numpy's promotion), which ggml does not hold
 - `add|mul` on ggml: an integer input is taken within the largest bound (2^22, 2^20 .. 2^10) that proves ggml's Float32 arithmetic of it exact, and checked when uploaded: past it, an error instead of a rounded result (round 73)
 - `mul|sum|prod|matmul|cumsum|cumprod` on ggml: ggml computes integers in Float32 (exact within 2^24): arithmetic that no bound of its inputs (down to 2^10, checked when uploaded) proves exact runs on another device (round 73)
+- `(any case of a complex input or result)` on ggml: ggml has no complex numbers: a graph on ggml alone is refused at its first complex (or Float64 component) step; placement over a ggml device and reference:cpu runs those steps there (widen round 15)
+- `(any case of a complex input or result)` on pjrt: the StableHLO translation has no complex types yet (widen round 15; placement over pjrt and reference:cpu is not checked for them)
 
 ## Stated properties
 
@@ -203,4 +216,9 @@ Float32/Float16/BFloat16 and integer dtypes, ranks 0 to 6, size-0 and size-1 axe
 - ggml computes integers in Float32, exact within 2^24: it runs an integer operation only where libskein's static ranges prove its
   values within (shapes, captured tensors, dtype bounds; an Int32 or Int64 input or scalar is taken within the largest of 2^22, 2^20 .. 2^10 that proves the step, checked when uploaded, an error
   past it); the rest runs on another device, or is refused when ggml is the only one (round 73).
-- Not provided: eig (non-symmetric), matrix functions (expm, sqrtm), complex dtypes (complex values are [re, im] pairs in Skein\fft).
+- nonzero, masked_select, unique (widen round 15): the cases are their bounded form (size: n rows, ->count, the rest the fill), compared
+  with torch's exact result cut or padded to n; the exact form (no size) is the same operation with n the count, computed when it is built.
+  unique: torch has no gradient; Skein passes the values' gradient to the first element of each value (not compared).
+- complex dtypes (widen round 15): compared as their real and imaginary parts; the gradients are torch's convention (for a real loss L of
+  z = x + iy: dL/dx + i dL/dy). The reference backend computes them; ggml has none and pjrt's translation none yet (errors above).
+- Not provided: eig (non-symmetric), matrix functions (expm, sqrtm).

@@ -109,6 +109,14 @@ function diffops_build(string $op, array $I, array $a): array
         'binary_cross_entropy' => [new Skein\nn\functional\BinaryCrossEntropy($I['x'], $I['y'], $a['reduction'])],
         'smooth_l1_loss' => [new Skein\nn\functional\SmoothL1Loss($I['x'], $I['y'], $a['reduction'], $a['beta'])],
         'cosine_similarity' => [new Skein\nn\functional\CosineSimilarity($I['a'], $I['b'], $a['axis'])],
+        /* widen round 15: results whose size depends on the values, in their bounded form (size:, ->count) */
+        /* widen round 15: complex dtypes */
+        'complex' => [new Skein\Complex($I['a'], $I['b'])],
+        'real', 'imag', 'conj', 'angle', 'view_as_real', 'view_as_complex' => [diffops_new('', $op, $I['x'])],
+        'nonzero' => diffops_results(new Skein\Nonzero($I['x'], $a['size'], $a['fill']), 'indices', 'count'),
+        'masked_select' => diffops_results(new Skein\MaskedSelect($I['x'], $I['m'], $a['size'], $a['fill']), 'values', 'count'),
+        'masked_scatter' => [new Skein\MaskedScatter($I['x'], $I['m'], $I['u'])],
+        'unique' => diffops_results(new Skein\Unique($I['x'], $a['size'], $a['fill']), 'values', 'inverse', 'counts', 'count'),
         default => throw new LogicException("no case builder for $op"),
     };
 }
@@ -461,5 +469,40 @@ function diffops_cases(): array
         $add('conv2d', ['x' => $in('Float32', $sx), 'w' => $in('Float32', $sw)] + ($b ? ['b' => $in('Float32', [$sw[0]])] : []), ['stride' => $st, 'padding' => $p, 'dilation' => $d, 'groups' => $gr]);
     foreach ([[[2, 6, 4, 5], 3, true, 1e-5], [[1, 8, 3, 3], 8, true, 1e-6], [[3, 4, 7], 1, false, 1e-5], [[2, 6], 2, true, 1e-5]] as [$s, $gr, $w, $eps])
         $add('group_norm', ['x' => $in('Float32', $s)] + ($w ? ['w' => $in('Float32', [$s[1]]), 'b' => $in('Float32', [$s[1]])] : []), ['groups' => $gr, 'eps' => $eps]);
+    /* widen round 15: nonzero, masked_select, masked_scatter, unique in their bounded form: a size that holds every result, and one that cuts them */
+    foreach ([[], [7], [3, 1, 5], [0, 3], [2, 3, 1, 2]] as $s) $add('nonzero', ['x' => $in('Float32', $s, 'sparse')], ['size' => (int)array_product($s), 'fill' => 0], null, false);
+    $add('nonzero', ['x' => $in('Float32', [4, 5], 'sparse')], ['size' => 3, 'fill' => -1], null, false);
+    $add('nonzero', ['x' => $in('Bool', [3, 4], 'bool')], ['size' => 12, 'fill' => 0], null, false);
+    $add('nonzero', ['x' => $in('Int32', [3, 4], 'sparse')], ['size' => 12, 'fill' => 0], null, false);
+    foreach ([[[3, 4], [3, 4], 12, 0], [[3, 1], [3, 4], 12, 0], [[3, 4], [4], 12, -1], [[3, 4], [3, 4], 2, 0], [[0, 4], [0, 4], 3, 5]] as [$sx, $sm, $n, $f])
+        $add('masked_select', ['x' => $in('Float32', $sx), 'm' => $in('Bool', $sm, 'bool')], ['size' => $n, 'fill' => $f]);
+    $add('masked_select', ['x' => $in('Int32', [3, 4], 'int'), 'm' => $in('Bool', [3, 4], 'bool')], ['size' => 12, 'fill' => 0]);
+    foreach ([[[3, 4], [3, 4], [12]], [[3, 4], [4], [3, 4]], [[2, 3, 2], [2, 3, 2], [20]]] as [$sx, $sm, $su])
+        $add('masked_scatter', ['x' => $in('Float32', $sx), 'm' => $in('Bool', $sm, 'bool'), 'u' => $in('Float32', $su)]);
+    foreach ([['Float32', [3, 4], 'small', 12], ['Float32', [3, 4], 'small', 2], ['Int32', [20], 'int', 20], ['Float32', [2, 3, 2], 'n', 12], ['Float32', [0], 'n', 3], ['Float32', [], 'n', 1]] as [$dt, $s, $k, $n])
+        $add('unique', ['x' => $in($dt, $s, $k)], ['size' => $n, 'fill' => 0], null, false);   /* (torch has no gradient of unique) */
+
+    /* widen round 15: complex dtypes (Complex64 and Complex128): the parts, arithmetic, the functions of complex values, products, sums and
+     * transforms; the gradients torch's (conjugate Wirtinger) */
+    foreach ([[[3, 4], [3, 4]], [[3, 1], [1, 4]], [[], [2, 3]]] as [$sa, $sb]) $add('complex', ['a' => $in('Float32', $sa), 'b' => $in('Float32', $sb)]);
+    $add('complex', ['a' => $in('Float64', [5]), 'b' => $in('Float64', [5])]);
+    foreach (['Complex64', 'Complex128'] as $dt) {
+        foreach (['real', 'imag', 'conj', 'angle', 'abs', 'view_as_real', 'neg', 'exp', 'log', 'sqrt', 'sin', 'cos', 'reciprocal'] as $op) $add($op, ['x' => $in($dt, [3, 4], 'nz')]);
+        foreach (['add', 'sub', 'mul', 'div'] as $op) {
+            $add($op, ['a' => $in($dt, [3, 4]), 'b' => $in($dt, [3, 4], 'nz')]);
+            $add($op, ['a' => $in($dt, [2, 1, 3]), 'b' => $in($dt, [3], 'nz')]);
+        }
+        $add('matmul', ['a' => $in($dt, [3, 5]), 'b' => $in($dt, [5, 4])]);
+        $add('matmul', ['a' => $in($dt, [2, 3, 5]), 'b' => $in($dt, [5, 2])]);
+        $add('sum', ['x' => $in($dt, [3, 4, 5])], ['axis' => 1, 'keepdims' => false]);
+        $add('fft', ['x' => $in($dt, [3, 8])], ['n' => null, 'axis' => -1, 'norm' => 'backward']);
+        $add('ifft', ['x' => $in($dt, [6, 2])], ['n' => null, 'axis' => 0, 'norm' => 'ortho']);
+        $add('fftn', ['x' => $in($dt, [4, 6])], ['s' => null, 'axes' => null, 'norm' => 'backward']);
+    }
+    $add('add', ['a' => $in('Complex64', [3, 4]), 'b' => $in('Float32', [3, 4])], [], 'add of a complex and a real tensor');
+    $add('mul', ['a' => $in('Float32', [3, 4]), 'b' => $in('Complex64', [4])], [], 'mul of a real and a complex tensor');
+    $add('angle', ['x' => $in('Float32', [3, 4], 'n')], [], 'angle of a real tensor', false);
+    $add('view_as_complex', ['x' => $in('Float32', [3, 4, 2])]);
+
     return $c;
 }

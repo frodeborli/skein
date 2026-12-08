@@ -16,7 +16,8 @@ $targets = array_slice($argv, 2);
 @mkdir($out, 0777, true);
 
 function dt(string $n): DType { return constant(DType::class . "::$n"); }
-function isfloat(DType $d): bool { return in_array($d->name, ['Float64', 'Float32', 'Float16', 'BFloat16'], true); }
+function isfloat(DType $d): bool { return in_array($d->name, ['Float64', 'Float32', 'Float16', 'BFloat16', 'Complex64', 'Complex128'], true); }
+function iscomplex(DType $d): bool { return in_array($d->name, ['Complex64', 'Complex128'], true); }
 
 /** contiguous strides (elements) of a shape */
 function cstrides(array $shape): array
@@ -27,7 +28,7 @@ function cstrides(array $shape): array
     return $s;
 }
 
-/** values of a kind: n (about -2 .. 2), pos (0.1 .. 3), unit (-0.95 .. 0.95), prob (0.02 .. 0.98), nz (|x| 0.25 .. 2), int (-9 .. 9), nzint (±1 .. ±5), b22 (2^22 - 6 .. 2^22), b24 (odd, 2^24 - 5 .. 2^24 + 7), uint (0 .. 15), bool, idx:N (-N .. N-1), distinct (a permutation, scaled), shift (0 .. 7) */
+/** values of a kind: n (about -2 .. 2), pos (0.1 .. 3), unit (-0.95 .. 0.95), prob (0.02 .. 0.98), nz (|x| 0.25 .. 2), int (-9 .. 9), nzint (±1 .. ±5), b22 (2^22 - 6 .. 2^22), b24 (odd, 2^24 - 5 .. 2^24 + 7), uint (0 .. 15), bool, sparse (half zeros, the others -2 .. 2 in steps of 0.5), idx:N (-N .. N-1), distinct (a permutation, scaled), shift (0 .. 7) */
 function values(string $kind, int $n): array
 {
     $u = fn() => mt_rand() / mt_getrandmax();
@@ -40,6 +41,7 @@ function values(string $kind, int $n): array
         $kind === 'int' => mt_rand(-9, 9),
         $kind === 'uint' => mt_rand(0, 15),
         $kind === 'bool' => mt_rand(0, 1),
+        $kind === 'sparse' => mt_rand(0, 1) ? 0 : mt_rand(-4, 4) * 0.5,   /* (half of them zeros: nonzero) */
         $kind === 'shift' => mt_rand(0, 7),
         $kind === 'nzint' => mt_rand(0, 1) ? mt_rand(1, 5) : -mt_rand(1, 5),
         $kind === 'b22' => 4194304 - mt_rand(0, 6),   /* (an integer input at ggml's bound: 2^22 - 6 .. 2^22) */
@@ -60,6 +62,10 @@ function make_input(array $spec): Tensor
     if (isset($spec['values'])) $vals = $spec['values'];
     $store = match ($layout) { 'c' => $shape, 't' => array_reverse($shape), 's' => [...array_slice($shape, 0, -1), 2 * end($shape)] };
     $n = (int)array_product($store);
+    if (str_starts_with($spec['dtype'], 'Complex')) {   /* (widen round 15) complex: pairs (re, im) of the kind's values, contiguous */
+        $vals ??= values($spec['kind'] ?? 'n', 2 * $n);
+        return $n ? Buffer::fromString(pack('e*', ...$vals))->view(DType::Complex128, $shape)->convert($dt) : Buffer::fromString('')->view($dt, $shape);
+    }
     $vals ??= values($spec['kind'] ?? 'n', $n);
     $buf = $n ? Buffer::fromString(pack('e*', ...$vals))->view(DType::Float64, [$n])->convert($dt)->buffer : Buffer::fromString('');
     if ($layout === 'c') return $buf->view($dt, $shape);
@@ -74,7 +80,7 @@ function dump(Tensor $t, string $file): array
 {
     $t = host($t);
     $n = (int)array_product($t->shape->toArray());
-    file_put_contents($file, $n ? $t->convert(DType::Float64)->buffer->toString() : '');
+    file_put_contents($file, $n ? $t->convert(iscomplex($t->dtype) ? DType::Complex128 : DType::Float64)->buffer->toString() : '');   /* (complex: pairs) */
     return ['dtype' => $t->dtype->name, 'shape' => $t->shape->toArray(), 'file' => basename($file)];
 }
 
@@ -134,9 +140,12 @@ foreach ($cases as $id => $c) {
             $w = $want[$j];
             if (!isfloat($w->dtype)) continue;
             $cn = "cot$j";
-            $vals[$cn] = make_input(['dtype' => 'Float32', 'shape' => $w->shape->toArray(), 'kind' => 'n']);
+            $cdt = iscomplex($w->dtype) ? 'Complex64' : 'Float32';
+            $vals[$cn] = make_input(['dtype' => $cdt, 'shape' => $w->shape->toArray(), 'kind' => 'n']);
             $rec['cotangents'][$j] = dump($vals[$cn], "$dir/cot$j.f64");
-            $term = new Sum(new Mul(new Cast($o, DType::Float32), new Input($cn, DType::Float32, $w->shape->toArray())));
+            $ci = new Input($cn, dt($cdt), $w->shape->toArray());
+            /* (a complex result: the real loss re(o) re(c) + im(o) im(c), real(o conj(c))) */
+            $term = iscomplex($w->dtype) ? new Sum(new Cast(new Skein\Real(new Mul($o, new Skein\Conj($ci))), DType::Float32)) : new Sum(new Mul(new Cast($o, DType::Float32), $ci));
             $loss = $loss === null ? $term : new Add($loss, $term);
         }
         if ($loss !== null) {

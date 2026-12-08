@@ -22,6 +22,13 @@ TD = {'Float64': torch.float64, 'Float32': torch.float32, 'Float16': torch.float
       'Int16': torch.int16, 'Int8': torch.int8, 'UInt8': torch.uint8, 'Bool': torch.bool, 'UInt32': torch.int64, 'UInt64': torch.int64, 'UInt16': torch.int64}
 EPS = {'Float64': 2.0 ** -52, 'Float32': 2.0 ** -23, 'Float16': 2.0 ** -10, 'BFloat16': 2.0 ** -7}
 FLOATS = set(EPS)
+# (widen round 15) complex values: compared as their real view [..., 2] in the component dtype
+COMPONENT = {'Complex64': 'Float32', 'Complex128': 'Float64'}
+TD.update({'Complex64': torch.complex64, 'Complex128': torch.complex128})
+
+
+def comp(dt):
+    return COMPONENT.get(dt, dt)
 
 # what the contract allows: exact (bit for bit after rounding once), elem (a few ulp per element), comp (a composite: relative to the largest
 # magnitude), mm (a composite with Float32 products at matmul precision 'high')
@@ -29,7 +36,8 @@ EXACT = {'neg', 'abs', 'maximum', 'minimum', 'less', 'equal', 'where', 'cast', '
          'flip', 'update_slice', 'concat', 'contiguous', 'take', 'topk', 'set_rows', 'embedding', 'full', 'arange', 'repeat_interleave',
          'bitwise_and', 'bitwise_or', 'bitwise_xor', 'bitwise_left_shift', 'bitwise_right_shift',
          'greater', 'less_equal', 'greater_equal', 'not_equal', 'logical_and', 'logical_or', 'logical_not', 'isnan', 'isinf', 'isfinite', 'floor', 'ceil',
-         'trunc', 'round', 'sign', 'clamp', 'relu', 'hardtanh', 'stack', 'roll', 'tile', 'any', 'all', 'argmin', 'cummax', 'cummin', 'sort', 'argsort', 'take_along_axis', 'triu', 'tril', 'one_hot', 'max_pool2d'}
+         'trunc', 'round', 'sign', 'clamp', 'relu', 'hardtanh', 'stack', 'roll', 'tile', 'any', 'all', 'argmin', 'cummax', 'cummin', 'sort', 'argsort', 'take_along_axis', 'triu', 'tril', 'one_hot', 'max_pool2d',
+         'nonzero', 'masked_select', 'masked_scatter', 'unique', 'complex', 'real', 'imag', 'conj', 'view_as_real', 'view_as_complex'}
 ELEM = {'exp', 'log', 'sqrt', 'sin', 'cos', 'tanh', 'erf', 'sigmoid', 'reciprocal', 'rsqrt', 'log1p', 'silu', 'softplus', 'gelu', 'add', 'sub', 'mul', 'div', 'pow',
         'floor_divide', 'remainder', 'fmod', 'elu', 'leaky_relu', 'tan', 'atan', 'asin', 'acos', 'atan2', 'sinh', 'cosh', 'expm1', 'log2', 'log10',
         'hardsigmoid', 'hardswish', 'mish', 'selu', 'logsigmoid', 'softsign', 'glu'}
@@ -39,21 +47,27 @@ MM = {'matmul', 'attention', 'conv1d', 'conv2d', 'einsum', 'conv_transpose2d'}
 KNOWN_ERRORS = [
     ('pad', '', 'widths must be non-negative', 'negative widths (cropping) are refused, as numpy.pad does: slice() crops'),
     ('bitwise_.*', 'ggml', 'bitwise operations on integers|bitwise_.* is not translated', 'ggml has no integer bit operations (it holds integers as Int32 and computes in Float32)'),
-    ('bitcast', 'ggml', 'bitcast is not translated|bitcast of dtype 15|a Float64 input that is not only cast', 'ggml has no view that reads a tensor as another type (its views keep the type): on a ggml device, placement runs a bitcast on reference:cpu'),
-    ('div', 'ggml', 'div of dtype 15', 'true division of integers is Float64 (numpy\'s promotion), which ggml does not hold'),
+    ('bitcast', 'ggml', 'bitcast is not translated|bitcast of dtype (15|float64)|a Float64 input that is not only cast', 'ggml has no view that reads a tensor as another type (its views keep the type): on a ggml device, placement runs a bitcast on reference:cpu'),
+    ('div', 'ggml', 'div of dtype (15|float64)', 'true division of integers is Float64 (numpy\'s promotion), which ggml does not hold'),
     ('add|mul', 'ggml', 'past 2\\^[0-9]+: its arithmetic runs in Float32', 'an integer input is taken within the largest bound (2^22, 2^20 .. 2^10) that proves ggml\'s Float32 arithmetic of it exact, and checked when uploaded: past it, an error instead of a rounded result (round 73)'),
     ('mul|sum|prod|matmul|cumsum|cumprod', 'ggml', 'of integers not proven within 2\\^24', 'ggml computes integers in Float32 (exact within 2^24): arithmetic that no bound of its inputs (down to 2^10, checked when uploaded) proves exact runs on another device (round 73)'),
+    # (widen round 15) a case with a complex input: matched by complex_refusal() (whatever step the target refuses first), listed here for the document
+    ('(any case of a complex input or result)', 'ggml', '(never matched by name)', 'ggml has no complex numbers: a graph on ggml alone is refused at its first complex (or Float64 component) step; placement over a ggml device and reference:cpu runs those steps there (widen round 15)'),
+    ('(any case of a complex input or result)', 'pjrt', '(never matched by name)', 'the StableHLO translation has no complex types yet (widen round 15; placement over pjrt and reference:cpu is not checked for them)'),
 ]
 
 
 def load(d, spec):
     n = int(np.prod(spec['shape'])) if spec['shape'] else 1
+    c = spec['dtype'] in COMPONENT   # (complex: pairs, as [..., 2])
     a = np.fromfile(os.path.join(d, spec['file']), dtype='<f8') if n else np.zeros(0)
-    return a.reshape(spec['shape'])
+    return a.reshape(list(spec['shape']) + ([2] if c else []))
 
 
 def tens(a, dt):
     t = torch.from_numpy(np.array(a, dtype=np.float64))
+    if dt in COMPONENT:
+        return torch.view_as_complex(t.contiguous())   # (complex128: the input's values exactly)
     if dt in FLOATS:
         return t   # (exact: the input's values, computed in Float64)
     if dt == 'Bool':
@@ -95,7 +109,7 @@ def build(op, I, a, dts):
              'remainder': torch.remainder, 'fmod': torch.fmod, 'bitwise_and': torch.bitwise_and, 'bitwise_or': torch.bitwise_or, 'bitwise_xor': torch.bitwise_xor,
              'bitwise_left_shift': torch.bitwise_left_shift, 'bitwise_right_shift': torch.bitwise_right_shift, 'floor_divide': torch.floor_divide}[op]
         return [f(A2, B2)]
-    if op == 'div': return [A.double() / B.double()]
+    if op == 'div': return [A / B if A.is_complex() or B.is_complex() else A.double() / B.double()]
     if op == 'floor_divide' and A.is_floating_point() and B.is_floating_point(): return [torch.floor(A / B)]
     if op == 'pow': return [torch.pow(A, B)]
     if op == 'where': return [torch.where(I['c'], I['a'], I['b'])]
@@ -110,7 +124,7 @@ def build(op, I, a, dts):
         ax = a['axis']; kd = a['keepdims']
         dims = None if ax is None else ([ax] if isinstance(ax, int) else ax)
         if op == 'sum':
-            if not x.is_floating_point(): x = x.to(torch.int64)
+            if not x.is_floating_point() and not x.is_complex(): x = x.to(torch.int64)
             return [x.sum() if dims is None and not kd else x.sum(dim=dims if dims is not None else tuple(range(x.dim())), keepdim=kd)]
         if op == 'mean': return [x.mean() if dims is None and not kd else x.mean(dim=dims if dims is not None else tuple(range(x.dim())), keepdim=kd)]
         if op == 'prod':
@@ -122,7 +136,7 @@ def build(op, I, a, dts):
         f = torch.amax if op == 'max' else torch.amin
         return [f(x) if dims is None and not kd else f(x, dim=dims if dims is not None else tuple(range(x.dim())), keepdim=kd)]
     if op == 'argmax': return [torch.argmax(x, dim=a['axis'])]
-    if op == 'matmul': return [torch.matmul(A, B) if A.is_floating_point() else torch.matmul(A.to(torch.int64), B.to(torch.int64))]
+    if op == 'matmul': return [torch.matmul(A, B) if A.is_floating_point() or A.is_complex() else torch.matmul(A.to(torch.int64), B.to(torch.int64))]
     if op == 'reshape': return [x.reshape(a['shape'])]
     if op == 'permute': return [x.permute(*a['axes'])]
     if op == 'broadcast_to': return [torch.broadcast_to(x, a['shape'])]
@@ -242,6 +256,28 @@ def build(op, I, a, dts):
         y = getattr(torch, op)(x, dim=a['axis'])
         return [y if x.is_floating_point() else y.to(x.dtype)]
     if op in ('cummax', 'cummin'): return [getattr(torch, op)(x, dim=a['axis']).values]
+    if op == 'complex': return [torch.complex(I['a'], I['b'])]   # (widen round 15: complex dtypes)
+    if op in ('real', 'imag', 'angle'): return [getattr(torch, op)(x)]
+    if op == 'conj': return [torch.conj(x).resolve_conj()]
+    if op == 'view_as_real': return [torch.view_as_real(x)]
+    if op == 'view_as_complex': return [torch.view_as_complex(x.contiguous())]
+    if op in ('nonzero', 'masked_select', 'unique'):   # (widen round 15: the bounded form: size rows, those after the count the fill)
+        n, f = a['size'], a['fill']
+        def bounded(t):
+            if t.shape[0] >= n: return t[:n]
+            return torch.cat([t, torch.full((n - t.shape[0],) + tuple(t.shape[1:]), f, dtype=t.dtype)])
+        if op == 'nonzero':
+            i = torch.nonzero(x)
+            return [bounded(i), torch.tensor(i.shape[0])]
+        if op == 'masked_select':
+            v = torch.masked_select(x, I['m'])
+            return [bounded(v), torch.tensor(v.shape[0])]
+        v, inv, cnt = torch.unique(x, sorted=True, return_inverse=True, return_counts=True)
+        c = torch.cat([cnt, torch.zeros(max(0, n - cnt.shape[0]), dtype=cnt.dtype)])[:n]
+        return [bounded(v), inv, c, torch.tensor(v.shape[0])]
+    if op == 'masked_scatter':
+        m = torch.broadcast_to(I['m'], x.shape)
+        return [x.masked_scatter(m, I['u'])]
     if op in ('sort', 'argsort'):
         v, i = torch.sort(x, dim=a['axis'], descending=a['descending'], stable=True)
         return [v, i] if op == 'sort' else [i]
@@ -357,7 +393,9 @@ def neg_slice(x, ranges):
 
 
 def rounded(t, dt):
-    """the exact value rounded once to dtype dt, back in Float64 (NaN kept)"""
+    """the exact value rounded once to dtype dt, back in Float64 (NaN kept); complex: its real view [..., 2]"""
+    if dt in COMPONENT:
+        return rounded(torch.view_as_real(t.to(torch.complex128).resolve_conj()), COMPONENT[dt])
     if dt in FLOATS:
         return t.double().to(TD[dt]).double() if dt != 'Float64' else t.double()
     return t.double()
@@ -368,7 +406,7 @@ def magnitude(op, I, a, k, dts):
     if op == 'det' and k == 0:   # (Hadamard's bound: the product of the rows' norms)
         return I['a'].double().norm(dim=-1).prod(dim=-1).abs()
     if op in ('sum', 'mean', 'matmul', 'conv1d', 'conv2d', 'conv_transpose2d', 'scatter_add', 'einsum', 'cumsum', 'avg_pool2d', 'logsumexp'):
-        J = {n: (v.abs() if v.is_floating_point() else v) for n, v in I.items()}
+        J = {n: (v.abs() if v.is_floating_point() or v.is_complex() else v) for n, v in I.items()}
         with torch.no_grad():
             return build(op, J, a, dts)[k].double().abs()
     return None
@@ -420,20 +458,26 @@ def check_case(d, case):
     dts = {n: s['dtype'] for n, s in case['inputs'].items()}
     I = {n: tens(load(d, s), s['dtype']) for n, s in case['inputs'].items()}
     for n, t in I.items():
-        if t.is_floating_point(): t.requires_grad_(True)
+        if t.is_floating_point() or t.is_complex(): t.requires_grad_(True)
     out = {}
     try:
         want = build(op, I, a, dts)
     except Exception as ex:
         return {t: {'fwd': ('oracle', repr(ex)), 'grad': None} for t in case['targets']}
-    cls = 'exact' if op in EXACT else 'elem' if op in ELEM else 'mm' if op in MM else 'comp'
+    if op == 'abs' and dts.get('x') in COMPONENT: op_cls = 'elem'   # (a complex magnitude: a hypot, a few ulp)
+    else: op_cls = None
+    cls = op_cls or 'exact' if op in EXACT else 'elem' if op in ELEM else 'mm' if op in MM else 'comp'
     # the gradient: of sum_k sum(rounded(o_k) * cot_k), the float results
     gw = None
     if case.get('cotangents'):
         loss = 0
         for k, c in (case['cotangents'].items() if isinstance(case['cotangents'], dict) else enumerate(case['cotangents'])):
-            loss = loss + (want[int(k)].double() * tens(load(d, c), 'Float64')).sum()
-        fl = [n for n, t in I.items() if t.is_floating_point()]
+            w = want[int(k)]
+            if w.is_complex():   # (re(o) re(c) + im(o) im(c), as run.php's loss)
+                loss = loss + (torch.view_as_real(w.to(torch.complex128).resolve_conj()) * tens(load(d, c), 'Float64')).sum()
+            else:
+                loss = loss + (w.double() * tens(load(d, c), 'Float64')).sum()
+        fl = [n for n, t in I.items() if t.is_floating_point() or t.is_complex()]
         try:
             gs = torch.autograd.grad(loss, [I[n] for n in fl], allow_unused=True) if loss.requires_grad else [None] * len(fl)   # (none: bitcast)
         except Exception as ex:
@@ -457,6 +501,7 @@ def check_case(d, case):
                         if ro['dtype'] != o['dtype']: why.append('result %d: dtype %s, the reference %s' % (k, o['dtype'], ro['dtype']))
                     w = rounded(want[k].detach(), o['dtype'])
                     S = magnitude(op, {n: v.detach() for n, v in I.items()}, a, k, dts)
+                    if S is not None and o['dtype'] in COMPONENT: S = S.unsqueeze(-1).expand(tuple(S.shape) + (2,))
                     got = tens(load(d, o), 'Float64')
                     if op == 'topk' and k == 1 and tuple(got.shape) == tuple(w.shape):
                         # (which of equal values comes first is the backend's (op_schema('topk')): the indices must hold the k values, each once)
@@ -467,21 +512,29 @@ def check_case(d, case):
                                 bool((torch.sort(gi, dim=a['axis'])[0].diff(dim=a['axis']) > 0).all())
                         if not ok: why.append('result 1: indices that do not hold the k values once each')
                         continue
-                    m = compare(op, got, w, o['dtype'], S, cls, a.get('tol', 1.0))
+                    m = compare(op, got, w, comp(o['dtype']), S, cls, a.get('tol', 1.0))
                     if m: why.append('result %d: %s' % (k, m))
             else:
                 # (a gradient through a lower precision is rounded there, in torch too: the case's lowest precision sets the tolerance)
                 fo = (case['targets'].get(t, {}).get('fwd') or {}).get('outputs') or []
                 fo = fo.values() if isinstance(fo, dict) else fo
-                low = max([EPS.get(x, 0) for x in dts.values()] + [EPS.get(x['dtype'], 0) for x in fo])
+                low = max([EPS.get(comp(x), 0) for x in dts.values()] + [EPS.get(comp(x['dtype']), 0) for x in fo])
                 lowdt = {v: k for k, v in EPS.items()}.get(low, 'Float64')
                 for n, o in rr['outputs'].items():
-                    gdt = o['dtype'] if EPS.get(o['dtype'], 0) >= low else lowdt
-                    m = compare(op, tens(load(d, o), 'Float64'), rounded(gw[n], o['dtype'] if o['dtype'] in FLOATS else 'Float64'), gdt, None, 'mm' if cls == 'mm' else 'comp', a.get('tol', 1.0))
+                    gdt = comp(o['dtype']) if EPS.get(comp(o['dtype']), 0) >= low else lowdt
+                    m = compare(op, tens(load(d, o), 'Float64'), rounded(gw[n], o['dtype'] if o['dtype'] in FLOATS or o['dtype'] in COMPONENT else 'Float64'), gdt, None, 'mm' if cls == 'mm' else 'comp', a.get('tol', 1.0))
                     if m: why.append('d/d%s: %s' % (n, m))
             res[what] = ('mismatch', '; '.join(why)) if why else ('ok', None)
         out[t] = res
     return out
+
+
+def complex_refusal(op, dts, t, msg):
+    """(widen round 15) a target that has no complex numbers refusing a case of a complex input or result (KNOWN_ERRORS' complex entries)"""
+    if not any(dt in COMPONENT for dt in dts.values()) and op not in ('complex', 'view_as_complex'): return None
+    if 'ggml' in t and 'cannot run this graph' in (msg or ''): return 'ggml has no complex numbers'
+    if 'pjrt' in t: return 'the StableHLO translation has no complex types yet'
+    return None
 
 
 def known(op, t, msg):
@@ -508,7 +561,8 @@ def main():
             case = json.load(open(os.path.join(d, 'case.json')))
             for key in ('targets', 'inputs', 'attrs'):   # (PHP writes an empty array as [])
                 if not isinstance(case.get(key), dict): case[key] = {}
-            e = cases.setdefault(cid, {'label': case['label'], 'op': case['op'], 'res': {}, 'build': case.get('build_error'), 'gbuild': case.get('grad_build_error')})
+            e = cases.setdefault(cid, {'label': case['label'], 'op': case['op'], 'res': {}, 'build': case.get('build_error'), 'gbuild': case.get('grad_build_error'),
+                                       'dts': {n: sp['dtype'] for n, sp in case['inputs'].items()}})
             if case.get('build_error'): continue
             e['res'].update({name(t): r for t, r in check_case(d, case).items()})
     bad = 0
@@ -535,7 +589,7 @@ def main():
                         continue
                 kind, why = st
                 if kind == 'error':
-                    reason = known(c['op'], t, why)
+                    reason = known(c['op'], t, why) or complex_refusal(c['op'], c['dts'], t, why)
                     if not reason:
                         kind = 'unlisted error'
                 cnt = matrix.setdefault(c['op'], {}).setdefault(t, {}).setdefault(what, {})
@@ -596,7 +650,12 @@ def write_doc(path, targets, matrix, cases):
             '- ggml computes integers in Float32, exact within 2^24: it runs an integer operation only where libskein\'s static ranges prove its',
             '  values within (shapes, captured tensors, dtype bounds; an Int32 or Int64 input or scalar is taken within the largest of 2^22, 2^20 .. 2^10 that proves the step, checked when uploaded, an error',
             '  past it); the rest runs on another device, or is refused when ggml is the only one (round 73).',
-            '- Not provided: eig (non-symmetric), matrix functions (expm, sqrtm), complex dtypes (complex values are [re, im] pairs in Skein\\fft).']
+            '- nonzero, masked_select, unique (widen round 15): the cases are their bounded form (size: n rows, ->count, the rest the fill), compared',
+            '  with torch\'s exact result cut or padded to n; the exact form (no size) is the same operation with n the count, computed when it is built.',
+            '  unique: torch has no gradient; Skein passes the values\' gradient to the first element of each value (not compared).',
+            '- complex dtypes (widen round 15): compared as their real and imaginary parts; the gradients are torch\'s convention (for a real loss L of',
+            '  z = x + iy: dL/dx + i dL/dy). The reference backend computes them; ggml has none and pjrt\'s translation none yet (errors above).',
+            '- Not provided: eig (non-symmetric), matrix functions (expm, sqrtm).']
     open(path, 'w').write('\n'.join(out) + '\n')
 
 
