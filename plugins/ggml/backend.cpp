@@ -1088,6 +1088,8 @@ struct Plan {
 	int quant_heads = 0;                    /* argmaxes of a product read through a 4-bit copy of its weight (Tr::quant_head()): backend_info's quant_heads */
 	int joined = 0;                         /* products joined into others' (Tr::join_products()): backend_info's joined_products */
 	int indexed = 0;                        /* (archs round 10) products of chosen experts read where the weights are (ggml_mul_mat_id): backend_info's indexed_products */
+	double prefetch_ms = 0;                 /* (archs round 10) the time the read_ahead() of those weights took at compile: backend_info's weights_prefetch_ms */
+	int prefetch = 0;                       /* (archs round 10) weights read in place from a mapped file: 1 read ahead at compile, 2 not (more than the process may take): backend_info's weights_prefetch */
 	int threads = 0;                        /* ggml-cpu: the threads of a run (option threads=N; default: half the hardware threads) */
 	bool host_results = false;              /* option host_results: results without a destination in host memory (a pipeline stage's hand-overs) */
 	std::map<int, int64_t> mmq_from;        /* option mmq_from=<type>:<rows>,...: ggml-cuda, a product of that weight type with that many activation rows
@@ -1285,6 +1287,7 @@ struct WBuf {
 };
 /* whether the weight tensor i of a buffer is its captured tensor as it is, in host memory (SK_RESIDE_DROP reads it again; at compile only) */
 bool rereadable(const struct Plan *o, int32_t pi);
+void read_ahead(const uint8_t *at, size_t n);
 /* (archs round 10) the activation type of ggml-cpu's product with a weight of type t (its type traits' vec_dot_type; GGML_TYPE_COUNT: none),
  * read from ggml-cpu itself (ggml_get_type_traits_cpu, found at run time), so a block type ggml adds needs no change here; without them
  * (ggml-cpu not loaded) Q8_0 for the five types known to */
@@ -7951,6 +7954,17 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 			w->data = (void *)at; w->buffer = hb;
 			in_place_w.insert(w);
 		}
+		if (mapped) {   /* (archs round 10) read in when the plan is made (read_ahead()) when they fit what the process may still take: else each
+			 * page came in by a major fault on its first use. gpt-oss-20b on ggml-cpu, its experts read where the file has them:
+			 * 61,819 major faults, decode steps 0.11 to 1.09 s as the router picked experts not read yet (warm 108-128 ms, llama.cpp 91 ms) */
+			uint64_t left = host->struct_size >= offsetof(sk_host_api, host_memory_left) + sizeof host->host_memory_left && host->host_memory_left ? host->host_memory_left() : UINT64_MAX;
+			if (left == UINT64_MAX || mapped->bytes <= left) {
+				auto t0 = std::chrono::steady_clock::now();
+				for (auto &m : mapped->maps) read_ahead(m.first, m.second);
+				pl->prefetch = 1; pl->prefetch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+			}
+			else pl->prefetch = 2;
+		}
 		if (mapped) {   /* (archs round 9) the plan's weights all the same: a project counts them, and moving them off gives their pages back */
 			mapped->droppable = mapped->bytes;
 			pl->held.push_back(mapped);
@@ -8125,7 +8139,7 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 		if (!o && !no_op(t) && !in) parts++;
 		if (o) in = false; else if (!no_op(t)) in = true;
 	}
-	snprintf(buf, n, "{\"nodes\":%d,\"concat_nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 "}", nodes, concats, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, pl->indexed, pl->quant_heads, (long long)pl->pass_rows,
+	snprintf(buf, n, "{\"nodes\":%d,\"concat_nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 "}", nodes, concats, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, pl->indexed, pl->prefetch == 1 ? "read ahead" : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->prefetch_ms, pl->quant_heads, (long long)pl->pass_rows,
 		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared);
 	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
 	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */
@@ -8456,6 +8470,25 @@ bool wbuf_spill(WBuf *h, const char *dir)
 	h->spill = path;
 	for (auto &v : h->saved) std::vector<uint8_t>().swap(v);
 	return true;
+}
+
+/* (archs round 10) the pages of [at, at + n), a mapped file's, read into memory now (MADV_POPULATE_READ, Linux 5.14: the whole range; before it
+ * MADV_WILLNEED). Measured on Linux 6.8: MADV_WILLNEED, posix_fadvise(WILLNEED) and readahead(2) each read 1.25 MB of a 32 MB range and no more,
+ * so a background hint does not do it; reading the range in a thread of its own would outlive the mapping when the plan goes first */
+void read_ahead(const uint8_t *at, size_t n)
+{
+	static const uintptr_t ps = (uintptr_t)sysconf(_SC_PAGESIZE);
+	uintptr_t a = (uintptr_t)at & ~(ps - 1), e = ((uintptr_t)at + n + ps - 1) & ~(ps - 1);
+	if (e <= a) return;
+#if defined(__linux__)
+#ifndef MADV_POPULATE_READ
+#define MADV_POPULATE_READ 22
+#endif
+	if (madvise((void *)a, e - a, MADV_POPULATE_READ) == 0) return;
+#endif
+#if defined(MADV_WILLNEED)
+	madvise((void *)a, e - a, MADV_WILLNEED);
+#endif
 }
 
 /* the whole pages of [at, at + n) given back to the system: a mapped file's clean pages are read from it again on use. Paged out, not discarded
