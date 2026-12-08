@@ -7,6 +7,7 @@
  *        prompt_tok_s is the mean of the warm runs, as llama-bench measures it (it warms up first). The first run compiles (first_run_s, the
  *        cold figure) and the second captures the run's CUDA graph (second_run_s), so the warm runs are the third on (with 2 runs: the second)
  *   php skein.php greedy <model> <prompts.json> [new tokens, 128]   the greedy tokens of each of the eight greedy prompts
+ * SKEIN_PROJECT='cuda:0=6500M, cuda:1=6500M' loads the model into a project of those devices (each at most its budget) instead of SKEIN_DEVICE.
  * <model>: a GGUF file (Float32 activations, its own block formats) or a model directory, its dense weights held in the checkpoint's dtype (bfloat16:
  * BFloat16; a 4-bit checkpoint: Float16, its scales' dtype). PLAN_OPTS='{"...": ...}' adds plan options (the specialised kernels switched off).
  * BATCH_STATS=1 (batch): after each B, the dynamic batching's measures (Project::stats(): busy and idle shares, pass times, the callers' turnaround) on stderr.
@@ -18,6 +19,8 @@ use Buffers\DType;
 $P = json_decode(file_get_contents($pf), true, 8, JSON_THROW_ON_ERROR);
 $device = getenv('SKEIN_DEVICE') ?: 'ggml-cuda:0';
 $opts = ['backend' => 'ggml', 'device' => $device];
+$project = null;
+if ($pd = getenv('SKEIN_PROJECT')) { $project = new Skein\Project($pd); $opts = []; }   // a project's devices string ('cuda:0=6500M, cuda:1=6500M'): the model runs where the project places it
 if ($po = getenv('PLAN_OPTS')) $opts = json_decode($po, true, 4, JSON_THROW_ON_ERROR) + $opts;
 $dtype = DType::Float32;
 if (is_dir($file)) {
@@ -27,7 +30,7 @@ if (is_dir($file)) {
 $t0 = microtime(true);
 if ($mode === 'batch') {
     $bs = array_map('intval', explode(',', $argv[4])); $new = (int)($argv[5] ?? 128);
-    $model = Skein\models\load($file, $dtype, slots: max($bs), settings: ['maxBatch' => max(8, max($bs))]);
+    $model = Skein\models\load($file, $dtype, slots: max($bs), project: $project, settings: ['maxBatch' => max(8, max($bs))]);
     $gen = new Skein\models\Generator($model, 128 + $new + 8, $opts);
     Skein\setup_async(fn($s) => Fiber::suspend($s));
     $round = function (int $b, int $n) use ($gen, $P) {
@@ -59,7 +62,7 @@ if ($mode === 'batch') {
     }
 } elseif ($mode === 'prefill') {
     $n = (int)$argv[4]; $p = $P["p$n"];
-    $model = Skein\models\load($file, $dtype);
+    $model = Skein\models\load($file, $dtype, project: $project);
     $gen = new Skein\models\Generator($model, $n + 16, $opts);
     $runs = [];
     $nr = max(2, (int)(getenv('PREFILL_RUNS') ?: 5));   // (PREFILL_RUNS=n: n runs, for a profile's difference of two counts)
@@ -71,7 +74,7 @@ if ($mode === 'batch') {
     echo json_encode(['contender' => 'skein', 'prefill' => $n, 'prompt_tok_s' => round($n / $warm, 1), 'ttft_s' => round($warm, 4), 'first_run_s' => round($runs[0], 3), 'second_run_s' => round($runs[1], 4), 'warm_runs' => max(1, $nr - 2)]), "\n";
 } elseif ($mode === 'greedy') {
     $new = (int)($argv[4] ?? 128);
-    $model = Skein\models\load($file, $dtype, recipe: getenv("SKEIN_RECIPE") ?: null);
+    $model = Skein\models\load($file, $dtype, recipe: getenv("SKEIN_RECIPE") ?: null, project: $project);
     $gen = new Skein\models\Generator($model, max(array_map('count', $P['greedy'])) + $new + 8, $opts);
     foreach ($P['greedy'] as $k => $p) {
         $gen->reset(); $out = [];
