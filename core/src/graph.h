@@ -104,12 +104,15 @@ void scan_patch(Bound *b, const sk_expr *x);   /* a program of x's body (expande
  * and per step the operand codes rewritten to known shape values (empty: unchanged); scalars_read: the scalars the values came from; err: the first
  * step whose operands' shapes do not fit it (with the dimensions given, an error of the run) */
 void propagate(const sk_program *p, const DLManagedTensorVersioned *const *params, const sk_scalar *scalars, const std::function<int64_t(const sk_step &, int)> &input_dim,
-	std::vector<int64_t> &out, std::vector<std::vector<int64_t>> *out_iv = nullptr, std::vector<bool> *scalars_read = nullptr, Err *err = nullptr);
+	std::vector<int64_t> &out, std::vector<std::vector<int64_t>> *out_iv = nullptr, std::vector<bool> *scalars_read = nullptr, Err *err = nullptr,
+	std::vector<std::vector<int64_t>> *out_vals = nullptr, const std::function<bool(const sk_step &, std::vector<int64_t> &)> *input_val = nullptr);
+/* (archs round 10) out_vals: per step its shape value when known (a 0-d or small 1-d integer); input_val: the values of inputs the caller knows */
 
 /* the program of these roots; NULL after fail() */
 Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges);
 Bound *bound_decomposed(sk_context *ctx, Bound *b);   /* every named operation (and decomposable external node) replaced by primitives (NULL after the error) */
 Bound *bound_expand(sk_context *ctx, Bound *b, const std::set<const sk_expr *> &nodes);   /* those nodes replaced by their decompositions (one level) */
+std::shared_ptr<Prog> prog_specialised(const Bound *b, const std::function<int64_t(const sk_step &, int)> &input_dim, const std::function<bool(const sk_step &, std::vector<int64_t> &)> &input_val);   /* (archs round 10) b's program at its inputs' sizes */
 /* replaces inputs (bindings) and/or the nodes in `expand` by their decompositions (one level: a decomposition may contain named operations)
  * in the trees of roots; results get new references. known_inputs: the input names that bindings may name (NULL: the inputs of the trees). */
 bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const std::vector<sk_expr *> &roots, std::vector<sk_expr *> &results, const std::vector<std::string> *known_inputs,

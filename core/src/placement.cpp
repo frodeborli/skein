@@ -345,6 +345,7 @@ struct Stage {
 	BackendRec *be = nullptr;
 	SubProg sub;
 	std::unique_ptr<Bound> bound;              /* the stage with the named operations its backend does not claim decomposed (sub.p is its program) */
+	std::vector<std::shared_ptr<Prog>> specs;  /* (archs round 10) its decompositions' programs at its inputs' sizes (sub.p points into the last) */
 	std::vector<std::string> named;            /* per named operation of the stage: "op: kernel" or "op: decomposed (reason)" */
 	std::atomic<uint64_t> ns{0}, runs{0};      /* wall time of its runs after the first (inputs brought over included) */
 	void *plan = nullptr;
@@ -1181,17 +1182,49 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 	if (!b) return last_status();
 	Bound *cur = b.get();
 	const size_t named0 = st->named.size();
+	/* (archs round 10) the decomposition is made from the base's expressions, whose dimensions are symbolic where the program has any; a stage of a
+	 * program placed per shape (its steps' dimensions known) is claimed and compiled at its inputs' sizes, as the stage was: gpt-oss-20b's prefill
+	 * over ggml-cuda (capped at 6G) and ggml-cpu:0 decomposed attention_kv into a rope and an arange of unknown length, which ggml refused ("No target
+	 * of the placement can run the operation 'dim'") */
+	std::vector<std::vector<int64_t>> vals;   /* the shape values of the program's steps (a stage input computed by an earlier stage: a reshape's sizes) */
+	{
+		std::vector<int64_t> dd;
+		propagate(p, pl->params.empty() ? nullptr : pl->params.data(), nullptr, [](const sk_step &, int) -> int64_t { return -1; }, dd, nullptr, nullptr, nullptr, &vals);
+	}
+	auto src_of = [](Bound *x, const sk_step &s) -> int32_t {
+		const std::string &nm = s.index >= 0 && (size_t)s.index < x->names.size() ? x->names[s.index] : std::string();
+		return nm.size() < 2 || nm[0] != '#' ? -1 : (int32_t)atoi(nm.c_str() + 1);
+	};
+	auto at_size = [&](Bound *x) -> const Prog * {
+		std::shared_ptr<Prog> sp = prog_specialised(x, [&](const sk_step &s, int a) -> int64_t {
+			int32_t src = src_of(x, s);
+			if (src < 0 || (uint32_t)src >= p->nsteps) return -1;
+			const sk_step &o = p->steps[src];
+			return a < o.ndim && o.dims ? o.dims[a] : -1;
+		}, [&](const sk_step &s, std::vector<int64_t> &v) -> bool {
+			int32_t src = src_of(x, s);
+			if (src < 0 || (size_t)src >= vals.size() || vals[src].empty()) return false;
+			v = vals[src];
+			return true;
+		});
+		if (!sp) return x->prog.get();
+		st->specs.push_back(sp);
+		return sp.get();
+	};
+	const Prog *cp_prog = at_size(cur);
 	for (int round = 0; round < 16; round++) {   /* what the decompositions brought: claimed, or decomposed in turn */
 		std::set<const sk_expr *> more;
 		/* (widen round 8) the claims under the stage's policy: a bound made here has none (prefer unset, fused kernels off), so an unrolled loop's
 		 * attention and attention_grad (a checkpointed model's layers) ran as their decompositions: a LoRA step with checkpointing 0.84 s, 0.31 s without */
-		sk_program &cp = cur->prog->p;
-		cp.prefer = p->prefer; cp.matmul_precision = p->matmul_precision; cp.deterministic = p->deterministic; cp.fused_kernels = p->fused_kernels; cp.numerics = p->numerics;
-		for (uint32_t i = 0; i < cur->prog->p.nsteps; i++) {
-			const sk_step &s = cur->prog->steps[i];
+		for (sk_program *cpp : { &cur->prog->p, const_cast<sk_program *>(&cp_prog->p) }) {
+			sk_program &cp = *cpp;
+			cp.prefer = p->prefer; cp.matmul_precision = p->matmul_precision; cp.deterministic = p->deterministic; cp.fused_kernels = p->fused_kernels; cp.numerics = p->numerics;
+		}
+		for (uint32_t i = 0; i < cp_prog->p.nsteps; i++) {
+			const sk_step &s = cp_prog->steps[i];
 			char why[200];
 			if (!s.decomposable) continue;
-			bool ok = backend_claims(st->be, &cur->prog->p, i, why, sizeof why);
+			bool ok = backend_claims(st->be, &cp_prog->p, i, why, sizeof why);
 			if (SKOP_IS_NAMED(s.op)) {   /* (the report: the named operations a decomposition brought that the stage had not, once per operation and outcome) */
 				std::string r = std::string(s.op_name) + (ok ? ": kernel (in a decomposition)" : std::string(": decomposed (in a decomposition: ") + why + ")"), own = std::string(s.op_name) + ": ";
 				bool had = false;
@@ -1207,9 +1240,10 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 		std::unique_ptr<Bound> &slot = cur->expanded[st->be->name];
 		if (!slot && !(slot.reset(bound_expand(ctx, cur, more)), slot)) return last_status();
 		cur = slot.get();
+		cp_prog = at_size(cur);
 	}
-	/* the stage's program: the bound's, with where its inputs, params and scalars come from */
-	const Prog *bp = cur->prog.get();
+	/* the stage's program: the bound's (at its inputs' sizes), with where its inputs, params and scalars come from */
+	const Prog *bp = cp_prog;
 	SubProg n;
 	n.p = bp->p;
 	for (size_t k = 0; k < cur->names.size(); k++) {

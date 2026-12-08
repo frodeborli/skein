@@ -1802,6 +1802,41 @@ static std::shared_ptr<Compiled> specialised(sk_graph *g, Bound *b, BackendRec *
 	return c;
 }
 
+/* (archs round 10) b's program with the dimensions and shape values input_dim gives its inputs (a placed stage's decomposition, made from the
+ * base's symbolic expressions: decompose_stage); nullptr when nothing symbolic is resolved or the shapes do not fit */
+std::shared_ptr<Prog> prog_specialised(const Bound *b, const std::function<int64_t(const sk_step &, int)> &input_dim, const std::function<bool(const sk_step &, std::vector<int64_t> &)> &input_val)
+{
+	const sk_program *p = &b->prog->p;
+	if (!has_symbolic(*p)) return nullptr;
+	std::vector<int64_t> dims;
+	std::vector<std::vector<int64_t>> ivs;
+	Err perr;
+	propagate(p, b->prog->params.empty() ? nullptr : b->prog->params.data(), b->scalars.empty() ? nullptr : b->scalars.data(), input_dim, dims, &ivs, nullptr, &perr, nullptr, &input_val);
+	if (perr.st != SK_OK) return nullptr;
+	auto sp = std::make_shared<Prog>();
+	sp->base = b->prog;
+	sp->p = *p;
+	sp->steps.assign(p->steps, p->steps + p->nsteps);
+	sp->dims = dims;
+	sp->spec_ivs = ivs;
+	sp->params = b->prog->params;
+	sp->param_paths = b->prog->param_paths;
+	sp->param_offsets = b->prog->param_offsets;
+	sp->step_expr = b->prog->step_expr;
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		sk_step &s = sp->steps[i];
+		if (s.ndim > 0) {
+			int64_t *d = &sp->dims[(size_t)i * SK_MAX_NDIM];
+			for (int a = 0; a < s.ndim && a < SK_MAX_NDIM; a++) if (d[a] < 0) d[a] = s.dims[a];
+			s.dims = d;
+		}
+		if (!sp->spec_ivs[i].empty()) { s.iv = sp->spec_ivs[i].data(); s.niv = (uint32_t)sp->spec_ivs[i].size(); }
+	}
+	value_ranges(sp->steps.data(), (uint32_t)sp->steps.size(), b->scalars.empty() ? nullptr : b->scalars.data());
+	sp->p.steps = sp->steps.data();
+	return sp;
+}
+
 /* an input's dtype, device and shape as integers (Bound::Memo) */
 static void memo_key(const std::vector<const DLManagedTensorVersioned *> &ins, std::vector<int64_t> &key)
 {

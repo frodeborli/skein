@@ -67,8 +67,10 @@ static bool result_types(const sk_program *p, uint32_t i, const std::vector<Type
 }
 
 void propagate(const sk_program *p, const DLManagedTensorVersioned *const *params, const sk_scalar *scalars, const std::function<int64_t(const sk_step &, int)> &input_dim, std::vector<int64_t> &out,
-	std::vector<std::vector<int64_t>> *out_iv, std::vector<bool> *scalars_read, Err *err)
+	std::vector<std::vector<int64_t>> *out_iv, std::vector<bool> *scalars_read, Err *err, std::vector<std::vector<int64_t>> *out_vals,
+	const std::function<bool(const sk_step &, std::vector<int64_t> &)> *input_val)
 {
+	if (out_vals) out_vals->assign(p->nsteps, {});
 	if (out_iv) out_iv->assign(p->nsteps, {});
 	if (scalars_read) scalars_read->assign(p->nscalars, false);
 	std::vector<Shp> v(p->nsteps);
@@ -82,6 +84,8 @@ void propagate(const sk_program *p, const DLManagedTensorVersioned *const *param
 		for (int a = 0; a < s.ndim && a < SK_MAX_NDIM; a++) r.t.dims[a] = s.dims[a];
 		if (s.kind == SK_STEP_INPUT) {
 			for (int a = 0; a < s.ndim; a++) if (r.t.dims[a] < 0) r.t.dims[a] = input_dim(s, a);
+			std::vector<int64_t> iv;   /* (archs round 10) a shape value the caller knows (a placed stage's input computed by an earlier stage) */
+			if (input_val && *input_val && (*input_val)(s, iv) && !iv.empty() && iv.size() <= SK_MAX_NDIM) { r.has_val = true; r.nval = (int)iv.size(); memcpy(r.val, iv.data(), iv.size() * sizeof(int64_t)); }
 		} else if (s.kind == SK_STEP_PARAM) {
 			const DLManagedTensorVersioned *t = params ? params[s.index] : nullptr;
 			int64_t n = 1;
@@ -214,6 +218,7 @@ void propagate(const sk_program *p, const DLManagedTensorVersioned *const *param
 			}
 		}
 		for (int a = 0; a < s.ndim && a < SK_MAX_NDIM; a++) out[(size_t)i * SK_MAX_NDIM + a] = r.t.dims[a];
+		if (out_vals && r.has_val) (*out_vals)[i].assign(r.val, r.val + r.nval);
 	}
 }
 
