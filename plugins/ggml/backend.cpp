@@ -1141,6 +1141,7 @@ struct Plan {
 	                                         * plugin's own decode attention (attn_decode.cu: each row's slot read where it is, up to its filled length) */
 	std::deque<AdOp> ad_ops;
 	std::deque<VisOp> vis_ops;              /* the own conv2d, group_norm and upsampling nodes (vision.cu): each node's userdata */
+	uint64_t *step_graph = nullptr;   /* (widen round 12, g_step_workspace(): ggml's allocator's figure for the whole graph's values) */
 	std::vector<uint64_t> *step_ws = nullptr, *step_scratch = nullptr;   /* (widen round 12, g_step_workspace(): a check translation) per step, what it makes
 	                                                                     * beyond its results, and its own kernels' scratch */
 	int conv_implicit = 0, conv_staged = 0;  /* (round 99) the own convolutions by kernel: the implicit one, the staged columns and a product (g_plan_info) */
@@ -1563,7 +1564,7 @@ struct Tr {
 	ggml_tensor *guard(ggml_tensor *f, double lo, double hi, const std::string &what)
 	{
 		ggml_tensor *c = ggml_clamp(g, ggml_scale(g, f, 1.0f), (float)lo, (float)hi);   /* (ggml_clamp() is in place: a copy, so that f stays whole) */
-		if (!check) {   /* (the few kernels of a guard matter: a decode step has dozens of them) */
+		if (!check || pl->step_ws) {   /* (the few kernels of a guard matter: a decode step has dozens of them; step_workspace() measures them too) */
 			ggml_tensor *d = ggml_reshape_1d(g, ggml_sub(g, f, c), ggml_nelements(f));
 			bool few = ggml_nelements(f) <= 64;
 			bad.push_back({ few ? d : ggml_sum(g, ggml_step(g, ggml_abs(g, d))), what, !few });
@@ -3633,7 +3634,7 @@ bool Tr::step(uint32_t i)
 		}
 		r = s.op == SKOP_FLOOR_DIVIDE ? q : ggml_sub(g, a, ggml_mul(g, q, b));
 		if (s.op == SKOP_FMOD) r = ggml_sub(g, r, ggml_mul(g, ggml_step(g, ggml_neg(g, ggml_mul(g, r, a))), b));   /* (fmod: the dividend's sign; r - b where r and a differ) */
-		if (ints && s.op == SKOP_FMOD && !check) bad.push_back({ ggml_sum(g, eq0(b)), SK_MSG_MODULO_BY_ZERO, true });   /* (an error after the run, ext-buffers' rule) */
+		if (ints && s.op == SKOP_FMOD && (!check || pl->step_ws)) bad.push_back({ ggml_sum(g, eq0(b)), SK_MSG_MODULO_BY_ZERO, true });   /* (an error after the run, ext-buffers' rule) */
 		if (ints && s.op != SKOP_FLOOR_DIVIDE) r = select(eq0(b), filled(ne, 0.0f), r, ne);
 		if (!ints) {   /* (NumPy's divmod where an operand is infinite: x // ±inf is 0, or -1 where the signs differ, and x % ±inf x, or b where they
 		                * differ; ±inf // b and ±inf % b NaN, but for b = 0 (a / 0 as above). NaN stays NaN: 0 x) */
@@ -6424,6 +6425,11 @@ void squeeze(const sk_program *src, Squeezed &q)
 }
 
 /* builds the graph of p into pl (check: only whether it can) */
+struct BoundMark {
+	std::vector<ggml_tensor *> marked;
+	explicit BoundMark(Plan *pl);
+	~BoundMark() { for (ggml_tensor *t : marked) t->data = nullptr; }
+};
 void g_units(void *, const sk_program *p, int32_t *unit_of);   /* (below; step_workspace's walk) */
 bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_t whylen)
 {
@@ -6667,7 +6673,26 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 			if (held.count(t) && !last.count(t)) { live -= held[t]; held.erase(t); }   /* (read by nothing) */
 		}
 		*pl->step_scratch = ws_scratch;
-		for (uint32_t i = 0; i < p->nsteps; i++) if (p->steps[i].kind == SK_STEP_OP && !tr.lazy[i].empty()) ws[i] = UINT64_MAX;
+		bool all_made = true;
+		for (uint32_t i = 0; i < p->nsteps; i++) if (p->steps[i].kind == SK_STEP_OP && !tr.lazy[i].empty()) { ws[i] = UINT64_MAX; all_made = false; }
+		if (pl->step_graph && all_made) {   /* the allocator's own figure: ggml_gallocr_reserve_n_size() of this graph, the weights and inputs marked
+			                                 * as having memory of their own (as a plan's are). The walk above models liveness, not where gallocr's
+			                                 * free blocks fall: Float16 experts gathered on ggml-cpu took 160 MB where the walk peaked at 128 */
+			BoundMark bm(pl);
+			ggml_gallocr_t ga = ggml_gallocr_new(bt);
+			size_t g = 0;
+			if (ga && measure_values(ga, pl->gf, nullptr, nullptr, &g)) {
+				/* and what the plan holds besides the program's weights (plan_need(): its constants, made here, are no parameter of the program) */
+				std::unordered_set<ggml_tensor *> params;
+				for (uint32_t i = 0; i < p->nsteps; i++) if (p->steps[i].kind == SK_STEP_PARAM && tr.v[i].t) params.insert(root(tr.v[i].t));
+				for (ggml_context *c : { pl->wctx, pl->ictx })
+					for (ggml_tensor *t = c ? ggml_get_first_tensor(c) : nullptr; t; t = ggml_get_next_tensor(c, t))
+						if (!t->view_src && !params.count(t)) { g += ggml_nbytes(t); if (getenv("SKEIN_GGML_MEMDUMP")) fprintf(stderr, "[memdump] check: a plan's own tensor %s %zu\n", ggml_type_name(t->type), ggml_nbytes(t)); }
+				*pl->step_graph = g;
+			}
+			if (getenv("SKEIN_GGML_MEMDUMP")) fprintf(stderr, "[memdump] check graph (step_workspace): %d nodes, laid out in %zu bytes with the plan's own tensors\n", ggml_graph_n_nodes(pl->gf), g);
+			if (ga) ggml_gallocr_free(ga);
+		}
 		return true;   /* (a measure only: the rest of a check is not asked) */
 	}
 	if (!made_by.empty()) {
@@ -8396,11 +8421,6 @@ bool order_for_memory(Plan *pl)
 /* while the graph's values are measured, before the weights and inputs have their memory: those marked as having memory of their own (they do
  * by the run). Laid out with the values they were counted as values (a training step's weights and optimizer state: gigabytes), and 3554 of
  * them made more holes than ggml's allocator keeps track of: it aborted the process */
-struct BoundMark {
-	std::vector<ggml_tensor *> marked;
-	explicit BoundMark(Plan *pl);
-	~BoundMark() { for (ggml_tensor *t : marked) t->data = nullptr; }
-};
 
 uint64_t plan_need(const Plan *pl);
 static uint64_t vis_scratch(const Plan *pl);
@@ -9257,7 +9277,7 @@ sk_status g_plan_memory(void *, void *plan, uint64_t *bytes) { *bytes = plan_nee
 
 /* (widen round 12) step_workspace(): what each step's translation makes on the device besides its results (a check translation of the program, as
  * supports() makes: tensors without memory), and its own kernels' scratch (vision.cu). A step it cannot make: UINT64_MAX */
-sk_status g_step_workspace(void *, const sk_program *p, const char *device, uint64_t *bytes, uint64_t *scratch)
+sk_status g_step_workspace(void *, const sk_program *p, const char *device, uint64_t *bytes, uint64_t *scratch, uint64_t *graph_bytes)
 {
 	const int d = device ? dev_by_name(device) : -1;
 	if (d < 0 || !devs[d].dev) return SK_E_UNSUPPORTED;
@@ -9267,8 +9287,11 @@ sk_status g_step_workspace(void *, const sk_program *p, const char *device, uint
 		pl.dev = d;
 		pl.step_ws = &ws;
 		pl.step_scratch = &sc;
+		uint64_t gb = 0;
+		pl.step_graph = &gb;
 		char w[400] = "";
 		translate(&pl, p, true, w, sizeof w);   /* (false where an output is not made: the steps that were made are measured) */
+		if (graph_bytes) *graph_bytes = gb;
 	}
 	if (ws.size() != p->nsteps) return SK_E_UNSUPPORTED;   /* (the translation stopped before its steps) */
 	memcpy(bytes, ws.data(), ws.size() * sizeof(uint64_t));

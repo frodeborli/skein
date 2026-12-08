@@ -1,5 +1,5 @@
 --TEST--
-ggml: (archs round 6) the placement folds a gather of weights out of its estimate only where the plugin runs it as an indexed product (its units): the same experts read by two activation rows an id (a form the plugin gathers and dequantises in full) are estimated with the gathered copy. (widen round 12) The experts Q8_0, which ggml-cpu's integer products take as they are: Float16 experts it gathers and dequantises even one row an id (no integer product of Float16 weights there), which the estimate folded away (64 MB short of the 160 MB the plan held) until the plugin's step_workspace() measured its lowering; now counted (ggml's allocator still lays that graph out in 160 MB where the walk of its values peaks at 128: the estimate stays below what is held there, an open item)
+ggml: (archs round 6) the placement folds a gather of weights out of its estimate only where the plugin runs it as an indexed product (its units): the same experts read by two activation rows an id (a form the plugin gathers and dequantises in full) are estimated with the gathered copy. (widen round 12) The experts Q8_0, which ggml-cpu's integer products take as they are: Float16 experts it gathers and dequantises even one row an id (no integer product of Float16 weights there), which the estimate folded away (64 MB short of the 160 MB the plan held) until the plugin's step_workspace() measured its lowering; now counted; and ggml's allocator lays that graph out in 160 MB where the walk of its values peaks at 128 (its free blocks fragment): a stage of the whole program is estimated at least the allocator's own figure (step_workspace()'s graph_bytes, ggml_gallocr_reserve_n_size()), the estimate above what is held
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded');
 if (!in_array('ggml-cpu:0', Skein\backends()['ggml'], true)) die('skip no ggml-cpu:0'); ?>
@@ -26,11 +26,11 @@ foreach (['one row an id' => [1, 'q8_0'], 'two rows an id' => [2, 'q8_0'], 'Floa
     $p->compute($graph, $in);
     $pl = $p->placement($graph, $in);
     $s = $pl['stages'][0];
-    echo "$name: ", $s['activations'] >= $gathered ? 'the gathered copy is counted' : 'the gathered copy is folded away', $kind === 'f16' ? '' : '; the estimate above what is held: '
+    echo "$name: ", $s['activations'] >= $gathered ? 'the gathered copy is counted' : 'the gathered copy is folded away', '; the estimate above what is held: '
         . var_export($pl['ran'][0]['backend_bytes'] + $s['state'] <= $s['weights'] + $s['state'] + $s['activations'], true), "\n";
 }
 ?>
 --EXPECT--
 one row an id: the gathered copy is folded away; the estimate above what is held: true
 two rows an id: the gathered copy is counted; the estimate above what is held: true
-Float16 experts, one row an id: the gathered copy is counted
+Float16 experts, one row an id: the gathered copy is counted; the estimate above what is held: true

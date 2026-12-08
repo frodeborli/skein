@@ -121,6 +121,8 @@ typedef struct {
 	const uint32_t *decomp_ops; const uint64_t *decomp_bytes, *decomp_peak;
 	const uint64_t *step_scratch;      /* (widen round 12) per step and device: scratch memory the backend's own kernels keep for it (one buffer a device, kept:
 	                                    * a stage needs the largest of its steps' on top of decomp_peak's largest); NULL: none */
+	const uint64_t *graph_bytes;       /* (widen round 12) per device: what its backend's allocator lays the whole program's values out in (0: not known); a
+	                                    * stage of the whole program needs at least that and its scratch */
 	/* can target d run step i (a program of that one step)? NULL: every target runs everything */
 	bool (*allow)(void *ctx, uint32_t step, uint32_t d);
 	void *allow_ctx;

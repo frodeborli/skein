@@ -39,7 +39,8 @@ typedef struct {
 	uint64_t *cross_typ;               /* per cut position p (0..n): activation bytes alive across a cut before position p (typical sizes) */
 	uint64_t *cross_max;
 	uint64_t *out_res;                 /* per step: the bytes of its results the program returns that are steps of their own (SKOP_RESULT: an optimizer's update, a node of several results) */
-	uint64_t *param_bytes;             /* per param index */
+	uint64_t *param_bytes;             /* per param index (rounded up to align) */
+	uint64_t align;                    /* (widen round 12) the largest value_alignment of the placement's devices: every value's bytes rounded up to it */
 	uint64_t *param_extra;             /* scratch */
 	bool *folded;                      /* per program step: a constant converted when loading (a cast, reshape or permute of weights; backends fold it) */
 	int32_t *view_of;                  /* per program step: the INPUT step it is a view of (a reshape or permute of an input that no loop or callback
@@ -315,6 +316,8 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 		 * are mostly a few bytes each (the memory gate's CNN: 51 values of 4 bytes, 80 of 128, on the card), where the padding is most of them */
 		uint64_t al = 1;
 		for (uint32_t d = 0; d < in->ndev; d++) if (in->devs[d] && in->devs[d]->value_alignment > al) al = in->devs[d]->value_alignment;
+		c->align = al;
+		for (uint32_t k = 0; k < p->nparams; k++) c->param_bytes[k] = (c->param_bytes[k] + al - 1) / al * al;   /* (a weight's tensor too: a 4-byte constant takes 32 on ggml-cpu) */
 		for (uint32_t q = 0; q < c->n; q++) {
 			const sk_step *s = &p->steps[c->op_step[q]];
 
@@ -608,7 +611,8 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
 			if (!a->param_in[p->nparams + s->operands[j]]) {
 				a->param_in[p->nparams + s->operands[j]] = true;
 				int32_t src = fold_src(c, s->operands[j]);   /* (archs round 10) held so for another graph: held_forms() */
-				if (src >= 0 && c->res_now && c->res_now[src]) a->reused += folded_bytes(c, s->operands[j]); else a->weights += folded_bytes(c, s->operands[j]);
+				if (src >= 0 && c->res_now && c->res_now[src]) a->reused += folded_bytes(c, s->operands[j]);
+				else a->weights += (folded_bytes(c, s->operands[j]) + c->align - 1) / c->align * c->align;
 			}
 			continue;
 		}
@@ -761,6 +765,7 @@ static void fit_error(const pctx *c, const pdev *devs, uint32_t nd, const bool *
 			if (c->in->step_scratch && nd && c->in->step_scratch[(size_t)c->op_step[q] * nd] > ms) ms = c->in->step_scratch[(size_t)c->op_step[q] * nd];
 		}
 		mx = sacc_acts(&a, c, c->n) + xm + ms;
+		if (c->in->graph_bytes && nd && c->in->graph_bytes[0] + ms > mx) mx = c->in->graph_bytes[0] + ms;   /* (widen round 12: the allocator's own figure) */
 		if (getenv("SKEIN_PLACE_DEBUG"))
 			fprintf(stderr, "placement: does not fit: weights %" PRIu64 ", state %" PRIu64 " + results %" PRIu64 ", activations %" PRIu64 " = exec %" PRIu64 " peak %" PRIu64 " end %" PRIu64 " fused %" PRIu64 " largest %" PRIu64 " param-sized %" PRIu64 " (x%d) ops %u decompositions %" PRIu64 "\n",
 				w, st, outb, mx, a.exec, a.peak, c->cross_max[c->n] + a.outs, a.fused, a.maxstep, a.named, SK_PLACE_MARGIN_PARAM_SIZED, a.nops, xm);
@@ -1838,6 +1843,10 @@ done_dp:
 				xm += ms;
 				st[s].acts += xm;
 				st[s].decomp = xm;
+				/* (widen round 12) the whole program on one device: at least what its backend's allocator lays it out in (ggml's gallocr, whose free
+				 * blocks fragment: Float16 experts gathered on ggml-cpu took 160 MB where its values' walk peaks at 128) */
+				const uint64_t gb = first == 0 && last == c.n && in->graph_bytes ? in->graph_bytes[blks[s].dev] : 0;
+				if (gb && gb + ms > st[s].acts) { st[s].decomp += gb + ms - st[s].acts; st[s].acts = gb + ms; }
 			}
 			st[s].cross_out = last < c.n ? c.cross_typ[last] : 0;
 			st[s].time = tp[(size_t)blks[s].dev * W + last] - tp[(size_t)blks[s].dev * W + first] + (host ? 0 : pf->run_ovh);

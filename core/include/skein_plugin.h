@@ -409,8 +409,10 @@ typedef struct sk_backend {
 	 * i runs (its lowering's copies, index conversions and intermediates, as the backend's allocator lays them out), scratch[i] what its own
 	 * kernels keep for step i outside that memory (a device's one buffer, kept: a stage needs the largest of its steps'). UINT64_MAX in bytes:
 	 * not known (a step it cannot run as it is: libskein's own rules count it). At the program's shapes and the backend's default options.
+	 * *graph_bytes (may be NULL): what the backend's allocator lays out the values of a plan of the whole program in on the device (its own
+	 * figure, not a re-derivation), 0 if not known; a stage of the whole program is estimated at least that plus its scratch.
 	 * SK_E_UNSUPPORTED: none known */
-	sk_status (*step_workspace)(void *state, const sk_program *program, const char *device, uint64_t *bytes, uint64_t *scratch);
+	sk_status (*step_workspace)(void *state, const sk_program *program, const char *device, uint64_t *bytes, uint64_t *scratch, uint64_t *graph_bytes);
 } sk_backend;
 
 typedef struct sk_plan_memory {
