@@ -60,7 +60,7 @@ echo 'Float64 result: ', $y5->dtype->name, ', within matmul precision medium of 
 foreach (Project::default()->placement($g5)['stages'] as $st)
     if ($c = array_diff_key($st['op_counts'], ['cast' => 1])) echo '  ', $st['target'] === $expect ? 'the chosen device' : $st['target'], ': ', json_encode($c), "\n";
 $ev = array_values(array_filter(explode("\n", Project::default()->explain()), fn($l) => str_contains($l, 'names no device (outputs y)')));
-echo 'explain: ', var_export(count($ev) === 1 && str_contains($ev[0], 'contiguous of dtype 15') && str_contains($ev[0], "It runs placed over $expect"), true), "\n";
+echo 'explain: ', var_export(count($ev) === 1 && str_contains($ev[0], 'contiguous of dtype float64') && str_contains($ev[0], "It runs placed over $expect"), true), "\n";
 ?>
 --EXPECT--
 [[4,5],[10,11]]

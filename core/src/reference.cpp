@@ -464,6 +464,14 @@ static cx csqrt_(cx a)
 	return r;
 }
 
+/* (widen round 15) cos(x + iy) = cos x cosh y - i sin x sinh y (C99's ccos: the imaginary part of cos(x + 0i) is -sin(x) * 0) */
+static cx ccos_(cx a)
+{
+	double s = sin(a.re);
+	cx r = { cos(a.re) * cosh(a.im), a.im == 0 ? (s != s ? a.im : -s * a.im) : -s * sinh(a.im) };
+	return r;
+}
+
 static cx csin_(cx a)
 {
 	double c = cos(a.re);
@@ -560,6 +568,7 @@ static rv *do_unary(int op, rv *x)
 			case SKOP_LOG: v = clog_(a); break;
 			case SKOP_SQRT: v = csqrt_(a); break;
 			case SKOP_SIN: v = csin_(a); break;
+			case SKOP_COS: v = ccos_(a); break;
 			case SKOP_RECIPROCAL: v = cdiv(one, a); break;
 			}
 			((cx *)r->data)[k] = v;
@@ -625,6 +634,48 @@ static rv *do_binary(int op, rv *a, rv *b)
 	if (bad) { rv_free(r); r = NULL; fail(SK_E_VALUE, "%s", bad == 1 ? SK_MSG_NEGATIVE_POWER : bad == 2 ? SK_MSG_MODULO_BY_ZERO : SK_MSG_NEGATIVE_SHIFT); goto done; }
 	rv_quantize(r);
 done:
+	rv_free(ox);
+	rv_free(oy);
+	return r;
+}
+
+static rv *do_copy(const rv *x, const int64_t *shape, int nd);
+
+/* (widen round 15) the real or imaginary part of a complex x (real() of a real x: a copy), in the component dtype */
+static rv *do_part(int op, rv *x)
+{
+	Type out;
+	rv *r;
+
+	if (!infer_or_throw(op, NULL, 0, -1, &x, 1, &out)) return NULL;
+	if (x->cls != W_C) return do_copy(x, x->shape, x->ndim);
+	r = rv_new(out.dtype, out.ndim, out.dims);
+	if (!r) return NULL;
+	for (int64_t k = 0; k < r->n; k++) ((double *)r->data)[k] = op == SKOP_REAL ? ((cx *)x->data)[k].re : ((cx *)x->data)[k].im;
+	rv_quantize(r);
+	return r;
+}
+
+/* (widen round 15) re + i im, broadcast, in the complex dtype of the operands' promotion (each part as the component dtype holds it) */
+static rv *do_complex(rv *a, rv *b)
+{
+	rv *ops[2] = { a, b }, *x, *y, *ox = NULL, *oy = NULL, *r = NULL;
+	Type out;
+	int64_t idx[MAX_NDIM] = {0}, off[2] = {0, 0}, st[2][MAX_NDIM];
+
+	if (!infer_or_throw(SKOP_COMPLEX, NULL, 0, -1, ops, 2, &out)) return NULL;
+	x = rv_as(a, SK_FLOAT64, &ox);
+	y = x ? rv_as(b, SK_FLOAT64, &oy) : NULL;
+	if (x && y && (r = rv_new(out.dtype, out.ndim, out.dims))) {
+		bstrides(x, out.ndim, out.dims, st[0]);
+		bstrides(y, out.ndim, out.dims, st[1]);
+		for (int64_t k = 0; k < r->n; k++) {
+			((cx *)r->data)[k].re = ((double *)x->data)[off[0]];
+			((cx *)r->data)[k].im = ((double *)y->data)[off[1]];
+			odo(out.ndim, out.dims, idx, 2, st, off);
+		}
+		rv_quantize(r);
+	}
 	rv_free(ox);
 	rv_free(oy);
 	return r;
@@ -1310,6 +1361,8 @@ rv *eval_step(const sk_step *s, rv **ops, const sk_scalar *scalars)
 	case SKOP_WHERE: return do_where(ops[0], ops[1], ops[2]);
 	case SKOP_CAST: return ops[0]->dt == s->dtype && !ops[0]->weak ? do_copy(ops[0], ops[0]->shape, ops[0]->ndim) : rv_convert(ops[0], s->dtype);
 	case SKOP_BITCAST: return rv_bitcast(ops[0], s->dtype);
+	case SKOP_REAL: case SKOP_IMAG: return do_part(s->op, ops[0]);
+	case SKOP_COMPLEX: return do_complex(ops[0], ops[1]);
 	case SKOP_SUM: case SKOP_MAX: case SKOP_PROD: return do_reduce(s->op, s, ops[0]);
 	case SKOP_MATMUL: return do_matmul(ops[0], ops[1]);
 	case SKOP_TAKE: return do_take(s, ops[0], ops[1]);

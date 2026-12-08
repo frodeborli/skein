@@ -33,7 +33,8 @@ Refused by design, each with a clear error:
 - True division of integers on ggml (the result would be Float64).
 - Negative pad widths, everywhere.
 
-Not provided: non-symmetric `eig`, matrix functions (`expm`, `sqrtm`) and complex dtypes. The order of tied values in topk and sort on ggml GPUs is
+Not provided: non-symmetric `eig`, matrix functions (`expm`, `sqrtm`). Complex dtypes (Complex64, Complex128) since widen round 15: on the
+reference backend, placed there from ggml (which has no complex numbers); pjrt's translation has no complex types yet. The order of tied values in topk and sort on ggml GPUs is
 the backend's. [docs/coverage.md, "Stated properties"](docs/coverage.md#stated-properties) lists these.
 
 ## Models

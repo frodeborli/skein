@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 4a8596d685af6060a0f8eb0fced4e683d6be5af5 */
+ * Stub hash: feecca6ca35ed1e6b323277fe3c9feb1d0215050 */
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Reshape___construct, 0, 0, 2)
 	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
@@ -170,6 +170,15 @@ ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Bitcast___construct, 0, 0, 2)
 	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_OBJ_INFO(0, dtype, Buffers\\DType, 0)
+ZEND_END_ARG_INFO()
+
+#define arginfo_class_Skein_Real___construct arginfo_class_Skein_Neg___construct
+
+#define arginfo_class_Skein_Imag___construct arginfo_class_Skein_Neg___construct
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Complex___construct, 0, 0, 2)
+	ZEND_ARG_OBJ_TYPE_MASK(0, re, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_TYPE_MASK(0, im, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_RmsNorm___construct, 0, 0, 1)
@@ -508,6 +517,9 @@ ZEND_METHOD(Skein_Dim, __construct);
 ZEND_METHOD(Skein_ScatterMax, __construct);
 ZEND_METHOD(Skein_ScatterMin, __construct);
 ZEND_METHOD(Skein_Bitcast, __construct);
+ZEND_METHOD(Skein_Real, __construct);
+ZEND_METHOD(Skein_Imag, __construct);
+ZEND_METHOD(Skein_Complex, __construct);
 ZEND_METHOD(Skein_RmsNorm, __construct);
 ZEND_METHOD(Skein_LayerNorm, __construct);
 ZEND_METHOD(Skein_Softmax, __construct);
@@ -799,6 +811,21 @@ static const zend_function_entry class_Skein_ScatterMin_methods[] = {
 
 static const zend_function_entry class_Skein_Bitcast_methods[] = {
 	ZEND_ME(Skein_Bitcast, __construct, arginfo_class_Skein_Bitcast___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Real_methods[] = {
+	ZEND_ME(Skein_Real, __construct, arginfo_class_Skein_Real___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Imag_methods[] = {
+	ZEND_ME(Skein_Imag, __construct, arginfo_class_Skein_Imag___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Skein_Complex_methods[] = {
+	ZEND_ME(Skein_Complex, __construct, arginfo_class_Skein_Complex___construct, ZEND_ACC_PUBLIC)
 	ZEND_FE_END
 };
 

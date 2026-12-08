@@ -8,12 +8,7 @@ use function Skein\fft\internal\transform;
 /** the transform of a real input, its n/2 + 1 non-negative frequencies (see Fft) */
 final class Rfft extends Expression
 {
-    use \Skein\ItselfAs;
-    const ITSELF = 'real';
-
-    /** the real part (this object) */
-    public readonly Expression $real;
-    public readonly Expression $imag;
+    use Result;
 
     public function __construct(Tensor|Expression $x, ?int $n = null, int $axis = -1, string $norm = 'backward')
     {
@@ -23,8 +18,6 @@ final class Rfft extends Expression
         $len = $n ?? $x->shape[$ax];
         $r = array_fill(0, $nd, [null, null]);
         $r[$ax] = [0, intdiv($len, 2) + 1];
-        parent::__construct(new Slice($re, $r));
-        unset($this->real);   /* (itself: ItselfAs) */
-        $this->imag = new Slice($im, $r);
+        $this->result(new Slice($re, $r), new Slice($im, $r), false);
     }
 }

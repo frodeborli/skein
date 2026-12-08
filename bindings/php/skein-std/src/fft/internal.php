@@ -130,3 +130,22 @@ function transform(Tensor|Expression $re, Tensor|Expression|null $im, ?int $n, i
     if ($f != 1.0) [$xr, $xi] = [$xr * $f, $xi * $f];
     return [from_last($xr, $axis), from_last($xi, $axis)];
 }
+
+/**
+ * (widen round 15) a complex $re (and no $im) becomes its parts: true when it was complex. A transform takes the complex input as one complex
+ * tensor or as two real ones (re, im)
+ */
+function split(Tensor|Expression &$re, Tensor|Expression|null &$im): bool
+{
+    if (!\Skein\internal\is_complex($re)) return false;
+    if ($im !== null) throw new \ValueError('a complex input is one complex tensor, or its real and imaginary parts as two real ones: not a complex one and an imaginary part');
+    $im = new \Skein\Imag($re);
+    $re = new \Skein\Real($re);
+    return true;
+}
+
+/** whether a transform's result object is the complex one (its input was complex) */
+function is_complex_result(Expression $f): bool
+{
+    return \Skein\internal\is_complex($f);
+}

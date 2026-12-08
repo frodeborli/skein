@@ -3370,7 +3370,7 @@ bool Tr::step(uint32_t i)
 			O(j).t = b;
 		}
 	if (dt >= 0 && !is_floatish(dt) && dt != SK_BOOL && !(held(dt) == SK_INT32 && sk_dtype_bytes((sk_dtype)dt, 8) >= 8) && !(s.op == SKOP_TAKE && SK_DTYPE_IS_QUANT(dt)) && !(s.op == SKOP_CAST && dt == SK_Q8_1)
-		&& !(dt == SK_FLOAT64 && ((s.op == SKOP_CAST && is_floatish(O(0).dt)) || f64_ok((int32_t)i)))) return no("%s of dtype %d", s.op_name, dt);
+		&& !(dt == SK_FLOAT64 && ((s.op == SKOP_CAST && is_floatish(O(0).dt)) || f64_ok((int32_t)i)))) return no("%s of dtype %s", s.op_name, sk_dtype_name((sk_dtype)dt));   /* (the dtype by name: widen round 15) */
 	/* integers are computed in Float32 (round 73): an operation that reads or makes integers in Float32 runs here only where libskein's static
 	 * analysis (sk_step.has_range: shapes, literal values, dtype bounds) proves every integer it reads and makes within 2^24 in magnitude, where
 	 * Float32 holds them exactly; elsewhere (an Int64 input's arithmetic, a product past 2^24) the placement runs it on another device */

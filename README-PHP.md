@@ -451,6 +451,20 @@ node), `eager()`, `op_schema()`, `load()`, `save()`, `copy_into()`, `tensors_inf
 the loaders and tools (`data\`, `text\`, `train\`, `models\`, `gguf\`, `safetensors\`, `tokenizers\`, `nn\parameters()`, `nn\state_dict()`,
 `nn\load_state_dict()`). A function's own helpers that build recipes are in the `internal` namespaces and are not API.
 
+### Complex numbers
+
+`Complex64` and `Complex128` (Float32 and Float64 parts) are tensor dtypes (widen round 15). Build them with `new Complex($re, $im)` (torch.complex)
+or from bytes (`Buffer::fromString(pack('g*', re0, im0, re1, im1))->view(DType::Complex64, [2])`: ext-buffers' `fromArray()` takes no complex
+values); read them as `[re, im]` pairs (`toArray()`) or as parts: `Real`, `Imag`, `Conj`, `Abs` (the magnitude), `Angle`, `ViewAsReal`,
+`ViewAsComplex`. `+ - * / **`, `Neg`, `Exp`, `Log`, `Sqrt`, `Sin`, `Cos`, `Reciprocal`, `Sum`, `MatMul` and `Where` take them; `%`, comparisons,
+`Max` and the bitwise operators do not (no order). The Fourier transforms take a complex tensor and give one: `new Fft($z)` is complex, with
+`->real`, `->imag` and `->complex`; of real parts (`new Fft($re, $im)`) the object is the real part as before, and `->complex` the whole.
+
+Gradients follow torch's convention for complex values: for a real loss L of z = x + iy, the gradient is dL/dx + i dL/dy (the conjugate Wirtinger
+derivative); a holomorphic f passes `g * conj(f'(z))`, `Real` passes `g + 0i`, `Imag` `0 + gi`, and `Complex($re, $im)` gives `real(g)` and `imag(g)`
+to its parts. The reference backend computes complex values; ggml has no complex numbers, so a project over a ggml device and `reference:cpu` runs
+the complex steps there (a graph on ggml alone is refused, naming the dtype), and pjrt's translation has none yet (docs/coverage.md).
+
 ## Gradients and training
 
 `Skein\grad($y, $wrt, $seed = null)` is reverse-mode automatic differentiation in the core (`sk_grad()` in the C API). It returns, for each value of `$wrt` (Inputs, Tensors or intermediate Expressions; the keys are kept), the gradient of `$y` as an ordinary Expression over the same inputs. The result runs on any backend like any other graph. `grad()` is a function because it transforms a recipe, as `withInputs()` does, and builds no node of its own: the nodes it makes are objects of the operations' classes (`Skein\SoftmaxGrad`, `Skein\Mul`, ...).

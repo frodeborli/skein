@@ -13,6 +13,7 @@ final class Irfft extends Expression
 {
     public function __construct(Tensor|Expression $re, Tensor|Expression|null $im = null, ?int $n = null, int $axis = -1, string $norm = 'backward')
     {
+        internal\split($re, $im);   /* (a complex input: its parts) */
         if ($im !== null && $im->shape->toArray() !== $re->shape->toArray()) {   /* (one complex operand, as torch.complex(re, im) makes: its shape the
             * broadcast of both whether or not the frequencies read come from im; round 74: n 1 reads no imaginary part, and an im broadcast to 2^41
             * elements gave an x-shaped result where torch fails) */

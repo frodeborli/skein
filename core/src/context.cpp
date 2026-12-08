@@ -99,7 +99,7 @@ std::vector<OpDef> &defs()
 			{ "scatter_add", SK_OP_PRIMITIVE, "", { P("x"), P("indices", "integer"), P("updates") }, { A("axis", SK_ATTR_INT, "", true, 0) }, { "y" }, "float: accumulation order is free", "ScatterElements add", "stablehlo.scatter add" },
 			unary("shape_of", "any", "Shape", "stablehlo.get_dimension_size"),
 			{ "concat", SK_OP_PRIMITIVE, "", { P("tensors", "any", false, true) }, { A("axis", SK_ATTR_INT, "", true, 0) }, { "y" }, exact, "Concat", "stablehlo.concatenate" },
-			unary("cos", "float", "Cos", "stablehlo.cosine"),
+			unary("cos", "float|complex", "Cos", "stablehlo.cosine"),
 			unary("tanh", "float", "Tanh", "stablehlo.tanh"),
 			unary("erf", "float", "Erf", "chlo.erf"),
 			unary("sigmoid", "float", "Sigmoid", "stablehlo.logistic"),
@@ -113,6 +113,9 @@ std::vector<OpDef> &defs()
 			{ "scatter_max", SK_OP_PRIMITIVE, "x with each position that an index reaches (along the axis) the largest of the updates there (x's own value does not take part: include_self=False); the other positions as in x. NaN wins", { P("x", "integer|float"), P("indices", "integer"), P("updates") }, { A("axis", SK_ATTR_INT, "", true, 0) }, { "y" }, exact, "ScatterElements max (after the reached positions are set to the lowest value)", "stablehlo.scatter max" },
 			{ "scatter_min", SK_OP_PRIMITIVE, "x with each position that an index reaches (along the axis) the smallest of the updates there (x's own value does not take part: include_self=False); the other positions as in x. NaN wins", { P("x", "integer|float"), P("indices", "integer"), P("updates") }, { A("axis", SK_ATTR_INT, "", true, 0) }, { "y" }, exact, "ScatterElements min (after the reached positions are set to the highest value)", "stablehlo.scatter min" },
 			{ "bitcast", SK_OP_PRIMITIVE, "x's bytes read as the dtype, of the same size (integers and floating point of whole bytes: the bits kept, not the value)", { P("x", "integer|float") }, { A("dtype", SK_ATTR_DTYPE, "the dtype to read the bytes as") }, { "y" }, exact, "(none: ONNX has no bitcast)", "stablehlo.bitcast_convert" },
+			{ "real", SK_OP_PRIMITIVE, "the real part of a complex x, in its component dtype (Complex64: Float32); of a real floating point x, x", { P("x", "float|complex") }, {}, { "y" }, exact, "(none: ONNX has no complex tensors)", "stablehlo.real" },
+			{ "imag", SK_OP_PRIMITIVE, "the imaginary part of a complex x, in its component dtype (Complex64: Float32)", { P("x", "complex") }, {}, { "y" }, exact, "(none: ONNX has no complex tensors)", "stablehlo.imag" },
+			{ "complex", SK_OP_PRIMITIVE, "re + i im (torch.complex): two real floating point tensors (broadcast), the complex dtype of their promotion (Float32: Complex64)", { P("re", "float"), P("im", "float") }, {}, { "y" }, exact, "(none: ONNX has no complex tensors)", "stablehlo.complex" },
 			/* the named operations: each defined by its decomposition (ops.cpp); a backend that claims one runs a kernel within the contract */
 			{ "rms_norm", SK_OP_NAMED, "x * rsqrt(mean(x^2, last axis) + eps) * w (offset: 1 + w), the statistics in Float32 (Float64 for Float64), the result in the dtype of x; cast_before_scale: rounded to that dtype before the weight (Llama)",
 				{ P("x", "float"), P("weight", "float", true) }, { AF("eps", "", 1e-6), A("offset", SK_ATTR_BOOL, "the weight is applied as 1 + w", true, 0), A("cast_before_scale", SK_ATTR_BOOL, "", true, 0) }, { "y" },

@@ -69,6 +69,12 @@ function cast(\Buffers\TensorAggregate|int|float|bool $x, \Buffers\DType|string 
 
 /** $x's bytes read as $dtype, of the same size: the bits kept, not the value (integers and floating point of whole bytes; not Bool, complex or packed dtypes). */
 function bitcast(\Buffers\TensorAggregate|int|float|bool $x, \Buffers\DType $dtype): Expression {}
+/** The real part of a complex tensor in its component dtype (Complex64: Float32); a real floating point tensor is its own real part (torch.real). */
+function real(\Buffers\TensorAggregate|int|float|bool $x): Expression {}
+/** The imaginary part of a complex tensor in its component dtype (Complex64: Float32) (torch.imag). */
+function imag(\Buffers\TensorAggregate|int|float|bool $x): Expression {}
+/** re + i im (torch.complex): two real floating point tensors of one shape or broadcast, the complex dtype of their promotion (Float32: Complex64, Float64: Complex128). The gradients of complex values follow torch's convention (the conjugate Wirtinger derivative). */
+function complex(\Buffers\TensorAggregate|int|float|bool $re, \Buffers\TensorAggregate|int|float|bool $im): Expression {}
 
 /** $axis: an int, a list of ints, or null for all axes. Integer and Bool sums accumulate in Int64 (UInt64 for unsigned types). */
 function sum(\Buffers\TensorAggregate|int|float|bool $x, int|array|null $axis = null, bool $keepdims = false): Expression {}

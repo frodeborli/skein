@@ -224,6 +224,7 @@ FN_UNARY(cos, PS_OP_Cos) FN_UNARY(tanh, PS_OP_Tanh) FN_UNARY(erf, PS_OP_Erf) FN_
 FN_UNARY(sin, PS_OP_Sin) FN_UNARY(reciprocal, PS_OP_Reciprocal) FN_UNARY(contiguous, PS_OP_Contiguous) FN_UNARY(shape_of, PS_OP_ShapeOf)
 FN_BINARY(add, PS_OP_Add) FN_BINARY(sub, PS_OP_Sub) FN_BINARY(mul, PS_OP_Mul) FN_BINARY(div, PS_OP_Div)
 FN_BINARY(pow, PS_OP_Pow) FN_BINARY(maximum, PS_OP_Maximum) FN_BINARY(less, PS_OP_Less) FN_BINARY(equal, PS_OP_Equal)
+FN_UNARY(real, PS_OP_Real) FN_UNARY(imag, PS_OP_Imag) FN_BINARY(complex, PS_OP_Complex)   /* (widen round 15) */
 ZEND_FUNCTION(Skein_matmul)
 {
 	zval *a, *b;
@@ -923,6 +924,28 @@ static sk_expr *cast_to(sk_expr *e, int dt)
 	return ps_apply1(PS_OP_Cast, &o, 1, &at, 1);
 }
 
+static bool is_complex_dt(int dt) { return dt == BUFFERS_DT_COMPLEX32 || dt == BUFFERS_DT_COMPLEX64 || dt == BUFFERS_DT_COMPLEX128 || dt == BUFFERS_DT_BCOMPLEX32; }
+
+/* the dtype of + - * / ** with a complex operand (a PHP scalar takes the tensor's dtype; two tensors: libskein's promotion); -1 when neither is
+ * complex; -2 after throwing (%, bitwise operators and shifts: complex numbers have no order or bits; Bool with a complex) */
+static int complex_operands(uint8_t opcode, const int *dt, int n)
+{
+	if (!is_complex_dt(dt[0]) && (n == 1 || !is_complex_dt(dt[1]))) return -1;
+	if (n == 1 || !(opcode == ZEND_ADD || opcode == ZEND_SUB || opcode == ZEND_MUL || opcode == ZEND_DIV || opcode == ZEND_POW)) {
+		zend_type_error("Unsupported operand dtype for %s: complex tensors take + - * / and ** (%% and the bitwise operators need real or integer operands)", op_symbol(opcode));
+		return -2;
+	}
+	for (int i = 0; i < 2; i++) if (dt[i] == BUFFERS_DT_BOOL || dt[i] == BUFFERS_SCALAR_BOOL) {
+		zend_type_error("Unsupported operand dtypes for %s: %s and %s (Bool combines only with Bool; convert() to a numeric dtype)", op_symbol(opcode), operand_name(dt[0]), operand_name(dt[1]));
+		return -2;
+	}
+	if (dt[0] < 0) return dt[1];   /* (a PHP scalar: BUFFERS_SCALAR_*) */
+	if (dt[1] < 0) return dt[0];
+	sk_dtype r;
+	if (sk_dtype_promote((sk_dtype)dt[0], (sk_dtype)dt[1], &r) != SK_OK) { ps_throw(); return -2; }
+	return (int)r;
+}
+
 /* the operation of `op1 opcode op2` (op2 unused for ~); NULL after throwing, or without throwing when an operand is not one Skein takes (PHP's
  * own TypeError follows). The result has buffers_dtype_promote()'s dtype when the operands' dtypes are declared. */
 static sk_expr *operator_expr(uint8_t opcode, zval *op1, zval *op2)
@@ -950,7 +973,9 @@ static sk_expr *operator_expr(uint8_t opcode, zval *op1, zval *op2)
 	if (n == 2 && !ps_operand_from_zval(op2, 0, &o[1])) { release_ops(o, 1); return NULL; }
 	for (int i = 0; i < n; i++) dt[i] = operand_dtype(&o[i]);
 	if (dt[0] != -1 && (n == 1 || dt[1] != -1)) {
-		rt = buffers_dtype_promote(dt[0], n == 2 ? dt[1] : dt[0], opcode);
+		rt = complex_operands(opcode, dt, n);   /* (widen round 15) ext-buffers has no complex arithmetic; libskein has */
+		if (rt == -1) rt = buffers_dtype_promote(dt[0], n == 2 ? dt[1] : dt[0], opcode);
+		if (rt == -2) { release_ops(o, n); return NULL; }
 		if (rt < 0) { promote_error(opcode, dt[0], n == 2 ? dt[1] : -1); release_ops(o, n); return NULL; }
 		for (int i = 0; i < n; i++) {
 			if (o[i].kind == 2 && operand_class(rt) == CLS_INT && !int_fits(o[i].i, rt)) {

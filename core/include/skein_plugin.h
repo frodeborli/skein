@@ -76,6 +76,8 @@ typedef enum sk_program_op {
 	SKOP_EXTERNAL, SKOP_RESULT, SKOP_INPUT, SKOP_CONSTANT, SKOP_DIM, SKOP_TOPK_VALUES, SKOP_TOPK_INDICES,
 	SKOP_SCATTER_MAX, SKOP_SCATTER_MIN,   /* as SCATTER_ADD (iv[0] = axis), each position an index reaches the largest (smallest) of its updates, the others x's */
 	SKOP_BITCAST,   /* x's bytes read as step.dtype, a dtype of the same size (round 78) */
+	SKOP_REAL, SKOP_IMAG,   /* the real (imaginary) part of a complex x, in its component dtype; real of a real x: x (widen round 15) */
+	SKOP_COMPLEX,   /* re + i im of two real floating point operands (broadcast), the complex dtype of their promotion (widen round 15) */
 	/* the named operations (SKOP_FIRST_NAMED ..): attributes in step.attrs, each with a decomposition into the primitives above */
 	SKOP_RMS_NORM, SKOP_LAYER_NORM, SKOP_SOFTMAX, SKOP_SILU, SKOP_GELU, SKOP_SOFTPLUS, SKOP_ROPE, SKOP_ROPE_TABLES,
 	SKOP_ATTENTION, SKOP_ATTENTION_KV, SKOP_GATED_DELTA_RULE, SKOP_CAUSAL_CONV1D, SKOP_MATMUL_NBITS,

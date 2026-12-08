@@ -10,6 +10,7 @@ final class Irfftn extends Expression
 {
     public function __construct(Tensor|Expression $re, Tensor|Expression|null $im = null, ?array $s = null, ?array $axes = null, string $norm = 'backward')
     {
+        internal\split($re, $im);   /* (a complex input: its parts) */
         $axes = array_values($axes ?? ($s === null ? range(0, $re->ndim - 1) : range($re->ndim - count($s), $re->ndim - 1)));
         $k = count($axes) - 1;
         $im ??= $re * 0;

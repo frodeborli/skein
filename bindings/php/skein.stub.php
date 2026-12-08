@@ -78,6 +78,9 @@ enum Op: string
     case ScatterMax = 'scatter_max';
     case ScatterMin = 'scatter_min';
     case Bitcast = 'bitcast';
+    case Real = 'real';
+    case Imag = 'imag';
+    case Complex = 'complex';
     case RmsNorm = 'rms_norm';
     case LayerNorm = 'layer_norm';
     case Softmax = 'softmax';

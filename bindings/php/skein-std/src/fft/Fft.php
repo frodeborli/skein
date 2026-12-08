@@ -22,18 +22,12 @@ use function Skein\fft\internal\transform;
 /** the transform along $axis of the complex (re, im) ($im null: a real input), of length $n (cut or zero-padded) */
 final class Fft extends Expression
 {
-    use \Skein\ItselfAs;
-    const ITSELF = 'real';
-
-    /** the real part (this object) */
-    public readonly Expression $real;
-    public readonly Expression $imag;
+    use Result;
 
     public function __construct(Tensor|Expression $re, Tensor|Expression|null $im = null, ?int $n = null, int $axis = -1, string $norm = 'backward')
     {
+        $c = internal\split($re, $im);
         [$r, $i] = transform($re, $im, $n, $axis, $norm, false);
-        parent::__construct($r);
-        unset($this->real);   /* (itself: ItselfAs) */
-        $this->imag = $i;
+        $this->result($r, $i, $c);
     }
 }

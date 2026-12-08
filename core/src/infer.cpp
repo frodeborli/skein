@@ -14,7 +14,7 @@ const char *const op_names[OP_REGISTRY_COUNT] = {
 	"bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_left_shift", "bitwise_right_shift",
 	"where", "cast", "sum", "max", "prod", "matmul", "take", "full", "arange", "contiguous",
 	"scatter_add", "shape_of", "concat", "cos", "tanh", "erf", "sigmoid",
-	"external", "result", "input", "constant", "dim", "topk_values", "topk_indices", "scatter_max", "scatter_min", "bitcast",
+	"external", "result", "input", "constant", "dim", "topk_values", "topk_indices", "scatter_max", "scatter_min", "bitcast", "real", "imag", "complex",
 	"rms_norm", "layer_norm", "softmax", "silu", "gelu", "softplus", "rope", "rope_tables",
 	"attention", "attention_kv", "gated_delta_rule", "causal_conv1d", "matmul_nbits", "attention_grad", "rms_norm_grad", "softmax_grad", "silu_grad", "rope_grad", "cross_entropy", "cross_entropy_grad", "adamw", "shard", "philox", "set_rows", "scan", "while_loop", "cond", "custom_vjp", "clamp", "callback", "topk", "conv2d", "group_norm", "ssm_scan", "conv2d_grad", "batch_norm", "batch_norm_grad", "layer_norm_grad", "gelu_grad",
 	"tensor",
@@ -434,7 +434,7 @@ bool infer(int op, const int64_t *iv, uint32_t niv, int adt, const Type *in, uin
 	case SKOP_COS: case SKOP_TANH: case SKOP_ERF: case SKOP_SIGMOID:
 		if (x->dtype >= 0) {
 			int k = kind_of(x->dtype);
-			bool real_only = op == SKOP_COS || op == SKOP_TANH || op == SKOP_ERF || op == SKOP_SIGMOID;
+			bool real_only = op == SKOP_TANH || op == SKOP_ERF || op == SKOP_SIGMOID;   /* (cos of complex values: widen round 15, sin's gradient) */
 			if (op == SKOP_NEG ? k == K_BOOL : (real_only ? k != K_FLOAT : (k != K_FLOAT && k != K_COMPLEX))) {
 				ETYPE(e, op == SKOP_NEG ? "%s() is not defined for %s; cast() it to a number first (cast($x, DType::Int8))" : "%s() is not defined for %s; cast() it to a floating point type first (cast($x, DType::Float32))", op_names[op], dtname(x->dtype));
 				return false;
@@ -475,6 +475,28 @@ bool infer(int op, const int64_t *iv, uint32_t niv, int adt, const Type *in, uin
 		out->weak = 0;
 		out->dtype = adt;
 		return true;
+	case SKOP_REAL: case SKOP_IMAG:   /* (widen round 15) a complex x's parts, in its component dtype; real() of a real x is x */
+		*out = *x;
+		out->weak = 0;
+		if (x->dtype >= 0) {
+			int k = kind_of(x->dtype);
+			if (k == K_COMPLEX) out->dtype = fcomp(x->dtype);
+			else if (op == SKOP_IMAG || k != K_FLOAT) { ETYPE(e, "%s() takes a complex tensor%s, not %s", op_names[op], op == SKOP_REAL ? " (or a floating point one: itself)" : "", dtname(x->dtype)); return false; }
+		}
+		return true;
+	case SKOP_COMPLEX: {   /* (widen round 15) re + i im: real floating point operands, broadcast; the complex type of their promotion */
+		int c;
+		for (uint32_t i = 0; i < 2; i++) if (in[i].dtype >= 0 && !(kind_of(in[i].dtype) == K_FLOAT && !is_quant(in[i].dtype))) {
+			ETYPE(e, "complex() makes a complex tensor of two real floating point ones, not of %s; cast() it to Float32 or Float64 first", dtname(in[i].dtype));
+			return false;
+		}
+		c = resolve(in, 2, e);
+		if (c == -2) return false;
+		if (!broadcast(&in[0], &in[1], out, e)) return false;
+		out->weak = 0;
+		out->dtype = c >= 0 ? complex_of(c, e) : -1;
+		return out->dtype != -2;
+	}
 	case SKOP_BITCAST:   /* (the bytes of x as adt: one size, no Bool, no complex, no packed or block-quantised dtype) */
 		if (adt < 0) { ETYPE(e, "bitcast() needs a dtype"); return false; }
 		if (x->dtype >= 0) {

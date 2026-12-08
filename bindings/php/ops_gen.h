@@ -52,6 +52,9 @@ ZEND_FUNCTION(Skein_dim);
 ZEND_FUNCTION(Skein_scatter_max);
 ZEND_FUNCTION(Skein_scatter_min);
 ZEND_FUNCTION(Skein_bitcast);
+ZEND_FUNCTION(Skein_real);
+ZEND_FUNCTION(Skein_imag);
+ZEND_FUNCTION(Skein_complex);
 ZEND_FUNCTION(Skein_rms_norm);
 ZEND_FUNCTION(Skein_layer_norm);
 ZEND_FUNCTION(Skein_softmax);
@@ -141,44 +144,47 @@ ZEND_METHOD(Skein_Dim, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PA
 ZEND_METHOD(Skein_ScatterMax, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 48); }
 ZEND_METHOD(Skein_ScatterMin, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 49); }
 ZEND_METHOD(Skein_Bitcast, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 50); }
-ZEND_METHOD(Skein_RmsNorm, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 51); }
-ZEND_METHOD(Skein_LayerNorm, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 52); }
-ZEND_METHOD(Skein_Softmax, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 53); }
-ZEND_METHOD(Skein_Silu, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 54); }
-ZEND_METHOD(Skein_Gelu, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 55); }
-ZEND_METHOD(Skein_Softplus, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 56); }
-ZEND_METHOD(Skein_Rope, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 57); }
-ZEND_METHOD(Skein_RopeTables, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 58); }
-ZEND_METHOD(Skein_Attention, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 59); }
-ZEND_METHOD(Skein_AttentionKv, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 60); }
-ZEND_METHOD(Skein_GatedDeltaRule, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 61); }
-ZEND_METHOD(Skein_CausalConv1d, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 62); }
-ZEND_METHOD(Skein_MatMulNbits, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 63); }
-ZEND_METHOD(Skein_AttentionGrad, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 64); }
-ZEND_METHOD(Skein_RmsNormGrad, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 65); }
-ZEND_METHOD(Skein_SoftmaxGrad, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 66); }
-ZEND_METHOD(Skein_SiluGrad, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 67); }
-ZEND_METHOD(Skein_RopeGrad, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 68); }
-ZEND_METHOD(Skein_CrossEntropy, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 69); }
-ZEND_METHOD(Skein_CrossEntropyGrad, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 70); }
-ZEND_METHOD(Skein_Adamw, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 71); }
-ZEND_METHOD(Skein_Shard, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 72); }
-ZEND_METHOD(Skein_Philox, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 73); }
-ZEND_METHOD(Skein_SetRows, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 74); }
-ZEND_METHOD(Skein_Scan, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 75); }
-ZEND_METHOD(Skein_WhileLoop, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 76); }
-ZEND_METHOD(Skein_Cond, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 77); }
-ZEND_METHOD(Skein_CustomVjp, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 78); }
-ZEND_METHOD(Skein_Clamp, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 79); }
-ZEND_METHOD(Skein_Topk, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 80); }
-ZEND_METHOD(Skein_Conv2d, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 81); }
-ZEND_METHOD(Skein_GroupNorm, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 82); }
-ZEND_METHOD(Skein_SsmScan, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 83); }
-ZEND_METHOD(Skein_Conv2dGrad, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 84); }
-ZEND_METHOD(Skein_BatchNorm, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 85); }
-ZEND_METHOD(Skein_BatchNormGrad, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 86); }
-ZEND_METHOD(Skein_LayerNormGrad, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 87); }
-ZEND_METHOD(Skein_GeluGrad, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 88); }
+ZEND_METHOD(Skein_Real, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 51); }
+ZEND_METHOD(Skein_Imag, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 52); }
+ZEND_METHOD(Skein_Complex, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 53); }
+ZEND_METHOD(Skein_RmsNorm, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 54); }
+ZEND_METHOD(Skein_LayerNorm, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 55); }
+ZEND_METHOD(Skein_Softmax, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 56); }
+ZEND_METHOD(Skein_Silu, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 57); }
+ZEND_METHOD(Skein_Gelu, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 58); }
+ZEND_METHOD(Skein_Softplus, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 59); }
+ZEND_METHOD(Skein_Rope, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 60); }
+ZEND_METHOD(Skein_RopeTables, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 61); }
+ZEND_METHOD(Skein_Attention, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 62); }
+ZEND_METHOD(Skein_AttentionKv, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 63); }
+ZEND_METHOD(Skein_GatedDeltaRule, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 64); }
+ZEND_METHOD(Skein_CausalConv1d, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 65); }
+ZEND_METHOD(Skein_MatMulNbits, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 66); }
+ZEND_METHOD(Skein_AttentionGrad, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 67); }
+ZEND_METHOD(Skein_RmsNormGrad, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 68); }
+ZEND_METHOD(Skein_SoftmaxGrad, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 69); }
+ZEND_METHOD(Skein_SiluGrad, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 70); }
+ZEND_METHOD(Skein_RopeGrad, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 71); }
+ZEND_METHOD(Skein_CrossEntropy, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 72); }
+ZEND_METHOD(Skein_CrossEntropyGrad, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 73); }
+ZEND_METHOD(Skein_Adamw, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 74); }
+ZEND_METHOD(Skein_Shard, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 75); }
+ZEND_METHOD(Skein_Philox, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 76); }
+ZEND_METHOD(Skein_SetRows, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 77); }
+ZEND_METHOD(Skein_Scan, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 78); }
+ZEND_METHOD(Skein_WhileLoop, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 79); }
+ZEND_METHOD(Skein_Cond, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 80); }
+ZEND_METHOD(Skein_CustomVjp, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 81); }
+ZEND_METHOD(Skein_Clamp, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 82); }
+ZEND_METHOD(Skein_Topk, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 83); }
+ZEND_METHOD(Skein_Conv2d, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 84); }
+ZEND_METHOD(Skein_GroupNorm, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 85); }
+ZEND_METHOD(Skein_SsmScan, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 86); }
+ZEND_METHOD(Skein_Conv2dGrad, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 87); }
+ZEND_METHOD(Skein_BatchNorm, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 88); }
+ZEND_METHOD(Skein_BatchNormGrad, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 89); }
+ZEND_METHOD(Skein_LayerNormGrad, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 90); }
+ZEND_METHOD(Skein_GeluGrad, __construct) { ps_op_construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, 91); }
 
 #include "ops_arginfo.h"
 
@@ -251,6 +257,9 @@ const ps_op_class ps_op_classes[] = {
 	{ "Skein\\ScatterMax", PS_OP_ScatterMax, zif_Skein_scatter_max, 0x7u, class_Skein_ScatterMax_methods, NULL, NULL },
 	{ "Skein\\ScatterMin", PS_OP_ScatterMin, zif_Skein_scatter_min, 0x7u, class_Skein_ScatterMin_methods, NULL, NULL },
 	{ "Skein\\Bitcast", PS_OP_Bitcast, zif_Skein_bitcast, 0x1u, class_Skein_Bitcast_methods, NULL, NULL },
+	{ "Skein\\Real", PS_OP_Real, zif_Skein_real, 0x1u, class_Skein_Real_methods, NULL, NULL },
+	{ "Skein\\Imag", PS_OP_Imag, zif_Skein_imag, 0x1u, class_Skein_Imag_methods, NULL, NULL },
+	{ "Skein\\Complex", PS_OP_Complex, zif_Skein_complex, 0x3u, class_Skein_Complex_methods, NULL, NULL },
 	{ "Skein\\RmsNorm", PS_OP_RmsNorm, zif_Skein_rms_norm, 0x1u, class_Skein_RmsNorm_methods, NULL, NULL },
 	{ "Skein\\LayerNorm", PS_OP_LayerNorm, zif_Skein_layer_norm, 0x1u, class_Skein_LayerNorm_methods, NULL, NULL },
 	{ "Skein\\Softmax", PS_OP_Softmax, zif_Skein_softmax, 0x1u, class_Skein_Softmax_methods, NULL, NULL },

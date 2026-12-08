@@ -91,3 +91,22 @@ function factorial(int $k): float
     for ($i = 2; $i <= $k; $i++) $f *= $i;
     return $f;
 }
+
+/** (widen round 15) whether $x is of a complex dtype */
+function is_complex(Tensor|Expression $x): bool
+{
+    return in_array($x->dtype?->name, ['Complex64', 'Complex128', 'Complex32', 'BComplex32'], true);
+}
+
+/** |z| = k sqrt((re/k)^2 + (im/k)^2), k the larger of |re| and |im| (no overflow, as hypot); 0 at 0, where the gradient is 0 (torch's) */
+function complex_abs(Tensor|Expression $z): Expression
+{
+    $re = new \Skein\Real($z);
+    $im = new \Skein\Imag($z);
+    $k = new \Skein\Maximum(new \Skein\Abs($re), new \Skein\Abs($im));
+    $zero = new \Skein\Equal($k, 0.0);
+    $ks = new Where($zero, 1.0, $k);
+    $a = $re / $ks;
+    $b = $im / $ks;
+    return new Where($zero, 0.0, $ks * new \Skein\Sqrt(new Where($zero, 1.0, $a * $a + $b * $b)));   /* (the branch not taken stays finite: no NaN in the gradient) */
+}

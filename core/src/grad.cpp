@@ -32,6 +32,13 @@ struct G : Builder {
 
 	Ref ref(sk_expr *e) { return Ref::borrow(e); }
 	Ref zeros(const Ref &like) { return full(dims(like), 0.0, dtype(like)); }
+	/* (widen round 15) the conjugate of a complex value, a real one itself. The gradients follow torch's convention for complex values (the conjugate Wirtinger derivative): a holomorphic f passes g * conj(f'(z)) */
+	Ref cj(const Ref &z)
+	{
+		int dt = dtype(z);
+		if (dt < 0 || kind_of(dt) != K_COMPLEX) return z;
+		return bin("complex", un("real", z), un("neg", un("imag", z)));
+	}
 	Ref transpose2(const Ref &x)   /* the last two axes swapped */
 	{
 		int nd = ndim(x);
@@ -58,7 +65,7 @@ struct G : Builder {
 	}
 };
 
-bool is_diff(int dt) { return dt >= 0 && (dt == SK_Q8_1 || (is_float(dt) && !is_quant(dt))); }   /* (the block formats are of the float kind) */
+bool is_diff(int dt) { return dt >= 0 && (dt == SK_Q8_1 || ((is_float(dt) || kind_of(dt) == K_COMPLEX) && !is_quant(dt))); }   /* (the block formats are of the float kind) */
 int grad_dtype(int dt) { return dt == SK_Q8_1 ? SK_FLOAT32 : dt; }   /* (the gradient of a Q8_1 value is a Float32 one: straight-through) */
 
 }   // namespace
@@ -88,6 +95,9 @@ const char *grad_contract(int op)
 	case SKOP_SCATTER_ADD: return "x: the gradient; updates: a take of it (the indices: none)";
 	case SKOP_SCATTER_MAX: case SKOP_SCATTER_MIN: return "x: the gradient where no index reaches, else 0; updates: the gradient of their position, split evenly over the updates equal to its result (the indices: none)";
 	case SKOP_CONCAT: return "the slices of the gradient";
+	case SKOP_REAL: return "complex x: g + 0i (a real x: g)";
+	case SKOP_IMAG: return "0 + g i";
+	case SKOP_COMPLEX: return "re: real(g); im: imag(g) (summed over broadcast axes)";
 	case SKOP_TOPK_VALUES: return "scattered to the positions of the k values";
 	case SKOP_LESS: case SKOP_EQUAL: case SKOP_FLOOR_DIVIDE: case SKOP_BITWISE_AND: case SKOP_BITWISE_OR: case SKOP_BITWISE_XOR: case SKOP_BITWISE_LEFT_SHIFT:
 	case SKOP_BITWISE_RIGHT_SHIFT: case SKOP_TOPK_INDICES: case SKOP_BITCAST: case SKOP_FULL: case SKOP_ARANGE: case SKOP_SHAPE_OF: case SKOP_DIM:
@@ -203,14 +213,14 @@ void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
 		break;
 	}
 	case SKOP_NEG: if (diff(0)) out[0] = b.un("neg", g); break;
-	case SKOP_EXP: if (diff(0)) out[0] = b.mul(g, y); break;
-	case SKOP_LOG: if (diff(0)) out[0] = b.div(g, in(0)); break;
-	case SKOP_SQRT: if (diff(0)) out[0] = b.div(g, b.mul(y, 2.0)); break;
-	case SKOP_SIN: if (diff(0)) out[0] = b.mul(g, b.un("cos", in(0))); break;
-	case SKOP_COS: if (diff(0)) out[0] = b.un("neg", b.mul(g, b.un("sin", in(0)))); break;
-	case SKOP_RECIPROCAL: if (diff(0)) out[0] = b.un("neg", b.mul(g, b.mul(y, y))); break;
-	case SKOP_TANH: if (diff(0)) out[0] = b.mul(g, b.sub(1.0, b.mul(y, y))); break;
-	case SKOP_SIGMOID: if (diff(0)) out[0] = b.mul(g, b.mul(y, b.sub(1.0, y))); break;
+	case SKOP_EXP: if (diff(0)) out[0] = b.mul(g, b.cj(y)); break;
+	case SKOP_LOG: if (diff(0)) out[0] = b.div(g, b.cj(in(0))); break;
+	case SKOP_SQRT: if (diff(0)) out[0] = b.div(g, b.cj(b.mul(y, 2.0))); break;
+	case SKOP_SIN: if (diff(0)) out[0] = b.mul(g, b.cj(b.un("cos", in(0)))); break;
+	case SKOP_COS: if (diff(0)) out[0] = b.un("neg", b.mul(g, b.cj(b.un("sin", in(0))))); break;
+	case SKOP_RECIPROCAL: if (diff(0)) out[0] = b.un("neg", b.mul(g, b.cj(b.mul(y, y)))); break;
+	case SKOP_TANH: if (diff(0)) out[0] = b.mul(g, b.cj(b.sub(1.0, b.mul(y, y)))); break;
+	case SKOP_SIGMOID: if (diff(0)) out[0] = b.mul(g, b.cj(b.mul(y, b.sub(1.0, y)))); break;
 	case SKOP_ERF: if (diff(0)) out[0] = b.mul(g, b.mul(b.un("exp", b.un("neg", b.mul(in(0), in(0)))), 1.1283791670955126 /* 2 / sqrt(pi) */)); break;
 	case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_REMAINDER: case SKOP_FMOD: {
 		Ref a = in(0), c = in(1), ga, gc;
@@ -223,9 +233,9 @@ void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
 		switch (x->op) {
 		case SKOP_ADD: ga = g; gc = g; break;
 		case SKOP_SUB: ga = g; gc = b.un("neg", g); break;
-		case SKOP_MUL: ga = b.mul(g, c); gc = b.mul(g, a); break;
-		case SKOP_DIV: ga = b.div(g, c); gc = b.un("neg", b.div(b.mul(g, y), c)); break;
-		case SKOP_POW: ga = b.mul(g, b.mul(c, b.bin("pow", a, b.sub(c, 1.0)))); gc = b.mul(g, b.mul(y, b.un("log", a))); break;
+		case SKOP_MUL: ga = b.mul(g, b.cj(c)); gc = b.mul(g, b.cj(a)); break;
+		case SKOP_DIV: ga = b.div(g, b.cj(c)); gc = b.un("neg", b.mul(g, b.cj(b.div(y, c)))); break;
+		case SKOP_POW: ga = b.mul(g, b.cj(b.mul(c, b.bin("pow", a, b.sub(c, 1.0))))); gc = b.mul(g, b.cj(b.mul(y, b.un("log", a)))); break;
 		case SKOP_MAXIMUM: { Ref lt = b.less(a, c); ga = b.where(lt, 0.0, g); gc = b.where(lt, g, 0.0); break; }
 		case SKOP_REMAINDER: ga = g; gc = b.un("neg", b.mul(g, b.bin("floor_divide", a, c))); break;
 		case SKOP_FMOD: ga = g; gc = b.un("neg", b.mul(g, b.div(b.sub(a, y), c))); break;   /* trunc(x / y) = (x - fmod(x, y)) / y */
@@ -234,6 +244,12 @@ void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
 		if (diff(1)) out[1] = b.cast(b.unbroadcast(gc, c), grad_dtype(x->in[1]->t.dtype));
 		break;
 	}
+	case SKOP_REAL: if (diff(0)) out[0] = kind_of(x->in[0]->t.dtype) == K_COMPLEX ? b.bin("complex", g, b.zeros(g)) : g; break;
+	case SKOP_IMAG: if (diff(0)) out[0] = b.bin("complex", b.zeros(g), g); break;
+	case SKOP_COMPLEX:
+		if (diff(0)) out[0] = b.unbroadcast(b.un("real", g), in(0));
+		if (diff(1)) out[1] = b.unbroadcast(b.un("imag", g), in(1));
+		break;
 	case SKOP_WHERE: {
 		if (diff(1)) out[1] = b.unbroadcast(b.where(in(0), g, 0.0), in(1));
 		if (diff(2)) out[2] = b.unbroadcast(b.where(in(0), 0.0, g), in(2));
@@ -266,7 +282,7 @@ void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
 			Ref pz = ax.empty() ? nz : b.reduce("prod", nz, &ax, true), cz = ax.empty() ? zf : b.sum(zf, ax, true);
 			Ref others = b.where(b.equal(cz, (int64_t)0), b.div(b.broadcast_to(yk, xd), in(0)),
 				b.where(b.equal(cz, (int64_t)1), b.mul(zf, b.broadcast_to(pz, xd)), b.cast(b.full(Items{}, (int64_t)0, x->t.dtype), x->t.dtype)));
-			out[0] = b.mul(gb, others);
+			out[0] = b.mul(gb, b.cj(others));
 		}
 		else {
 			Ref hit = b.cast(b.equal(in(0), yk), x->t.dtype);
@@ -289,11 +305,11 @@ void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
 			if (na == 1) g2.insert(g2.end() - (nc == 1 ? 0 : 1), Item(1));
 			if (nc == 1) g2.push_back(Item(1));
 			Ref gg = b.reshape(g, g2);
-			if (diff(0)) out[0] = b.reshape(b.unbroadcast(b.matmul(gg, b.transpose2(c2)), a2), ad);
-			if (diff(1)) out[1] = b.reshape(b.unbroadcast(b.matmul(b.transpose2(a2), gg), c2), cd);
+			if (diff(0)) out[0] = b.reshape(b.unbroadcast(b.matmul(gg, b.cj(b.transpose2(c2))), a2), ad);
+			if (diff(1)) out[1] = b.reshape(b.unbroadcast(b.matmul(b.cj(b.transpose2(a2)), gg), c2), cd);
 			break;
 		}
-		if (diff(0)) out[0] = b.cast(b.unbroadcast(b.matmul(g, b.transpose2(c)), a), grad_dtype(x->in[0]->t.dtype));
+		if (diff(0)) out[0] = b.cast(b.unbroadcast(b.matmul(g, b.cj(b.transpose2(c))), a), grad_dtype(x->in[0]->t.dtype));
 		Items ad = b.dims(a), gd = b.dims(g);
 		bool known = true;
 		for (int k = 0; k < na - 1; k++) known = known && ad[k].is_int;
@@ -304,8 +320,8 @@ void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
 			                                            * the run, which a backend of static shapes cannot build) */
 			int64_t rows = 1;
 			for (int k = 0; k < na - 1; k++) rows = wmul(rows, ad[k].v);
-			out[1] = b.cast(b.matmul(b.transpose2(b.reshape(a, { Item(rows), ad[na - 1] })), b.reshape(g, { Item(rows), gd[gd.size() - 1] })), grad_dtype(x->in[1]->t.dtype));
-		} else if (diff(1)) out[1] = b.cast(b.unbroadcast(b.matmul(b.transpose2(a), g), c), grad_dtype(x->in[1]->t.dtype));
+			out[1] = b.cast(b.matmul(b.cj(b.transpose2(b.reshape(a, { Item(rows), ad[na - 1] }))), b.reshape(g, { Item(rows), gd[gd.size() - 1] })), grad_dtype(x->in[1]->t.dtype));
+		} else if (diff(1)) out[1] = b.cast(b.unbroadcast(b.matmul(b.cj(b.transpose2(a)), g), c), grad_dtype(x->in[1]->t.dtype));
 		break;
 	}
 	case SKOP_TAKE: if (diff(0)) out[0] = b.apply("scatter_add", { b.zeros(in(0)), in(1), g }, { Builder::a_int("axis", x->iv[0]) }); break;

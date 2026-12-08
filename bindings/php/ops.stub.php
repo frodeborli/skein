@@ -719,6 +719,45 @@ final class Bitcast extends Operation
 }
 
 /**
+ * The real part of a complex x, in its component dtype (Complex64: Float32); of a real floating point x, x.
+ *
+ * One operation: $e->op is Op::Real; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
+ * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
+ * Numerics: exact
+ * Gradient: complex x: g + 0i (a real x: g)
+ */
+final class Real extends Operation
+{
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x) {}
+}
+
+/**
+ * The imaginary part of a complex x, in its component dtype (Complex64: Float32).
+ *
+ * One operation: $e->op is Op::Imag; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
+ * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, x).
+ * Numerics: exact
+ * Gradient: 0 + g i
+ */
+final class Imag extends Operation
+{
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $x) {}
+}
+
+/**
+ * Re + i im (torch.complex): two real floating point tensors (broadcast), the complex dtype of their promotion (Float32: Complex64).
+ *
+ * One operation: $e->op is Op::Complex; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
+ * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, re, im).
+ * Numerics: exact
+ * Gradient: re: real(g); im: imag(g) (summed over broadcast axes)
+ */
+final class Complex extends Operation
+{
+    public function __construct(\Buffers\TensorAggregate|int|float|bool|string|null $re, \Buffers\TensorAggregate|int|float|bool|string|null $im) {}
+}
+
+/**
  * X * rsqrt(mean(x^2, last axis) + eps) * w (offset: 1 + w), the statistics in Float32 (Float64 for Float64), the result in the dtype of x;
  * cast_before_scale: rounded to that dtype before the weight (Llama).
  *
