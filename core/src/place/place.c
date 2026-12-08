@@ -151,6 +151,8 @@ static bool const_product(const sk_program *p, int32_t i)
 	return w->kind == SK_STEP_PARAM;
 }
 
+static bool rows_cast(const pctx *c, int32_t i);
+
 static void pctx_init(pctx *c, const pl_place_in *in)
 {
 	const sk_program *p = in->p;
@@ -310,6 +312,7 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 
 		c->bytes_max[q] = step_bytes(c, s, true);
 		c->bytes_typ[q] = step_bytes(c, s, false);
+		if (c->folded[c->op_step[q]] && rows_cast(c, c->op_step[q])) c->bytes_max[q] = c->bytes_typ[q] = 0;   /* (archs round 10) never made */
 	}
 	{   /* (round 103) a gather of weights (a take from a weight, or its converted copy) read only through casts, reshapes and permutes by products:
 		 * an indexed product (ggml's mul_mat_id) reads the selected weights where they are, and the gathered copy is never made. Counted, it
@@ -438,6 +441,28 @@ static void sacc_reset(sacc *a, const sk_program *p)
 	a->nops = 0;
 }
 
+/* (archs round 10) whether folded step i is a cast of a block-quantised param that only takes along its first axis read (a GGUF file's token
+ * embeddings): a backend gathers the rows from the table as it is and converts those (ggml's get_rows), the converted table is never made. Counted
+ * as made, gpt-oss-20b's embedding stage on ggml-cpu:0 had 16.22 GB of activations (7 x its 201088 x 2880 Float32 table: the value, the largest
+ * one and the margin of a param-sized value five times) where the backend needed 0.62 GB */
+static bool rows_cast(const pctx *c, int32_t i)
+{
+	const sk_program *p = c->in->p;
+	const sk_step *s = &p->steps[i];
+	bool any = false;
+	if (s->kind != SK_STEP_OP || s->op != SKOP_CAST || s->noperands != 1 || p->steps[s->operands[0]].kind != SK_STEP_PARAM || !SK_DTYPE_IS_QUANT(p->steps[s->operands[0]].dtype)) return false;
+	for (uint32_t k = 0; k < p->noutputs; k++) if (p->outputs[k] == i) return false;
+	for (uint32_t r = (uint32_t)i + 1; r < p->nsteps; r++) {
+		const sk_step *x = &p->steps[r];
+		for (uint32_t j = 0; j < x->noperands; j++) {
+			if (x->operands[j] != i) continue;
+			if (x->kind != SK_STEP_OP || x->op != SKOP_TAKE || j != 0 || x->niv < 1 || x->iv[0] != 0) return false;
+			any = true;
+		}
+	}
+	return any;
+}
+
 /* the bytes of a converted constant (folded) on the device: a block-quantised weight's dequantisation (a cast to a float type, reshaped or
  * permuted) stays in its blocks where the products read it so: under the numerics llama.cpp, and auto with the prefer 'speed' (each
  * device then multiplies it as it is: integer products of quantised activations, or a float product that dequantises on load) */
@@ -453,6 +478,7 @@ static uint64_t folded_bytes(const pctx *c, int32_t i)
 	}
 	if (dq && k >= 0 && p->steps[k].kind == SK_STEP_PARAM && (p->numerics == SK_NUMERICS_LLAMACPP || p->numerics == SK_NUMERICS_MIXED || (p->numerics == SK_NUMERICS_AUTO && p->prefer == 1)))
 		return c->param_bytes[p->steps[k].index];
+	if (rows_cast(c, i)) return c->param_bytes[p->steps[p->steps[i].operands[0]].index];   /* (archs round 10) only its rows are converted */
 	return step_bytes(c, &p->steps[i], true);
 }
 
