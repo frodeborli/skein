@@ -7966,6 +7966,19 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	std::vector<ggml_tensor *> own_t;   /* the weights this plan places on the device itself */
 	for (ggml_tensor *t = ggml_get_first_tensor(pl->wctx); t; t = ggml_get_next_tensor(pl->wctx, t)) if (!t->data && !t->view_src) own_t.push_back(t);
 	bool any_own = !own_t.empty();
+	/* (archs round 10) a device in host memory: its weights against what the process may still take (its cgroup's cap, libskein's reading), before
+	 * they are allocated and written. Allocated past it, the process was killed while it compiled (qwen3-8b Q4_K_M on ggml-cpu, its weights
+	 * dequantised to 32 GB under a 40G cap, after 975 s); refused here, a placement plans again with what it needs, a single plan is refused */
+	if (any_own && pl->host_mem && host->struct_size >= offsetof(sk_host_api, host_memory_left) + sizeof host->host_memory_left && host->host_memory_left) {
+		uint64_t want = 0;
+		for (ggml_tensor *t : own_t) want += ggml_nbytes(t);
+		uint64_t left = host->host_memory_left();
+		if (left != UINT64_MAX && want > left) {
+			char what[120];
+			snprintf(what, sizeof what, "its weights (%.2f GB; the process may take %.2f GB more)", want / 1e9, left / 1e9);
+			return oom(pl.get(), what);
+		}
+	}
 	pl->wbuf = any_own ? ggml_backend_alloc_ctx_tensors(pl->wctx, pl->be) : nullptr;
 	if (!pl->wbuf && any_own) {   /* (0.1.0-beta2) weights of no elements only: ggml allocates no buffer for nothing (NULL, which is not out of memory) */
 		bool empty = true;

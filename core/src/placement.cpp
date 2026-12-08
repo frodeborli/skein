@@ -236,6 +236,9 @@ static uint64_t host_memory_left(bool trim)
 	return total > held ? total - held : 0;
 }
 
+/* (archs round 10) what the process may still take (sk_host_api.host_memory_left: host_memory_left_api()) */
+uint64_t host_left_now() { return host_memory_left(false); }
+
 int kind_of(const sk_backend_device *d, const std::string &dev, bool host)
 {
 	if (host || !d || d->kind != SK_DEVICE_KIND_GPU) return PL_CPU;
@@ -3001,5 +3004,8 @@ std::string lookup_kept_words(const sk_program *p, const DLManagedTensorVersione
 	}
 	return s;
 }
+
+/* (archs round 10) sk_host_api.host_memory_left */
+uint64_t host_memory_left_api(void) { return host_left_now(); }
 
 } // namespace sk

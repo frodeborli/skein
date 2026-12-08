@@ -262,6 +262,9 @@ typedef struct sk_host_api {
 	 * their dtype's taken within [-input_bound, input_bound] (a backend that checks them when a run passes them: ggml's Float32 integers), and
 	 * captured integer tensors in host memory by their values (p->params); has, lo, hi: nsteps entries */
 	void (*value_ranges)(const sk_program *p, int64_t input_bound, int32_t *has, int64_t *lo, int64_t *hi);
+	/* (archs round 10) the bytes of host memory the process may still take (its cgroup's cap or the machine's, less what it holds), as the
+	 * placement reads it; UINT64_MAX: unknown. A backend in host memory checks a plan's allocations against it before it makes them */
+	uint64_t (*host_memory_left)(void);
 } sk_host_api;
 
 /* ---- a backend ---- */
