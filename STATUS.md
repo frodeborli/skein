@@ -357,6 +357,13 @@ Round 91 (2026-11-22), Skein's own quantised product for 1 to 16 rows (docs/desi
   scales that use all their bits it is rounded, up to half a Float16 ulp of m (2^-12 of it) on every weight of the group. The Q4_1 conversion is still what 'mixed' uses where the own kernel
   does not run: awq_kernel=off, ggml devices other than CUDA (Vulkan, the CPU), GPUs without the tensor-core path (q4k_mma_dev), and K not
   a multiple of 32. Products past 16 rows no longer use it (passes of 16, or MMQ on exact Q5_0).
+- Few weight rows times 2 to 16 activation rows (ternary round 7, `plugins/ggml/mv_f16.cuh`): a Float16, BFloat16 or Float32 weight whose
+  product ggml-cuda's tile kernel would run on fewer blocks than the device has SMs (32 weight rows a block) is the plugin's own kernel: blocks
+  of 32 rows times a K slice, the activation's slice in shared memory, exact products, Float32 sums added in slice order (deterministic).
+  Qwen3.5's joined in_proj_a/b (Float32, 96 rows, K 5120) at B = 8: 28.2 -> 8.7 + 1.8 us, 48 a step; the 27B AWQ step's GPU time 25.8 ->
+  24.9 ms, decode at B = 8 282.2/284.1 -> 287.8/289.8 tok/s (mv16=off against on). Option mv16=off; `tests/ggml/mv16.phpt`.
+  What is left of AWQ B = 8 against vLLM (runs/ternary/round7.md): the 4-bit products 19.9 ms against Marlin's 18.2, the activation staging
+  0.64, norms and element-wise kernels about 0.5 more than vLLM's fused ones, the gated delta 0.22.
 - One CUDA graph a run for a plan with own nodes (option run_graph, default on; SKEIN_GGML_RUN_GRAPHS=0 off process-wide): ggml-cuda's
   own graphs are off for that plan's parts only (a flag of ggml's per part, set before each), other plans keep ggml's graphs. Decode
   tok/s, two runs each, on against off: AWQ 38.5/72.3/136.3/242.4/365.9 against 37.9/70.5/131.8/232.4/352.1 at B = 1/2/4/8/16;
