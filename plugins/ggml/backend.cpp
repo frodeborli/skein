@@ -1123,6 +1123,9 @@ struct Plan {
 	                                         * computes this much longer; -1: every run fails, a device that breaks; -2: every compile runs out of memory); never a default */
 	uint64_t w_uploaded = 0, w_shared = 0;   /* (round 104) its weights written to the device at compile, and those of other plans it uses (plan_info) */
 	int64_t delay_row_us = 0;               /* (round 104) "<device>=<us>+<us a row>": and this much more a row of its inputs (a pass's cost that grows with its rows) */   /* (round 103) per run: its inputs' copies in and its results' out (the link), the whole run (g_plan_info) */
+	bool op_prof = false;                   /* (archs round 11) SKEIN_GGML_OP_TIMES=1 at compile: each run computes node by node, waiting for each, and adds the time to op_times (plan_info's run_op_times) */
+	std::unordered_map<const ggml_tensor *, std::string> step_of;   /* (op_prof) the name of the Skein operation whose step made the node */
+	std::map<std::string, std::pair<int64_t, int64_t>> op_times;     /* (op_prof) "<skein op> > <ggml op> <type>": the nodes of a run and their time in ns, summed over the runs */
 	int64_t part_ns = 0, part_n = 0;        /* (round 87, SKEIN_GGML_TRACE) the host's time in ggml's compute of the parts between own operations, and their number, a run */
 	int64_t pass_rows = 0;                  /* (round 87) its products of Float16 weights go in parts of this many rows past it (g_plan_info) */
 	bool attn_decode = true;                /* (round 93) option attn_decode=off: attention_kv over slot pools by the slots' gather and ggml's flash attention, not the
@@ -5976,6 +5979,7 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 	ggml_tensor *last_seen = nullptr;
 	static bool tm = getenv("SKEIN_GGML_TRACE") != nullptr;   /* stderr: the nodes per operation of each large plan, the time of each run */
 	pl->gf = ggml_new_graph_custom(pl->gctx, nt, false);
+	pl->op_prof = getenv("SKEIN_GGML_OP_TIMES") != nullptr;
 	tr.gf = pl->gf;
 	ggml_tensor *last_made = nullptr;
 	if (timing && !check) step_s["(join_products)"] = { std::chrono::duration<double>(std::chrono::steady_clock::now() - tj).count(), 1 };
@@ -5989,7 +5993,7 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 		}
 		if (!check) {
 			ggml_tensor *t = last_made ? ggml_get_next_tensor(tr.g, last_made) : ggml_get_first_tensor(tr.g);
-			for (; t; t = ggml_get_next_tensor(tr.g, t)) { pl->made[t] = p->steps[i].made; last_made = t; }
+			for (; t; t = ggml_get_next_tensor(tr.g, t)) { pl->made[t] = p->steps[i].made; last_made = t; if (pl->op_prof) pl->step_of[t] = p->steps[i].op_name ? p->steps[i].op_name : "?"; }
 		}
 		if (tm && !check && p->nsteps > 300) {
 			ggml_tensor *t = last_seen ? ggml_get_next_tensor(tr.g, last_seen) : ggml_get_first_tensor(tr.g);
@@ -6370,6 +6374,27 @@ bool run_capturable(Plan *pl)
 }
 #endif
 
+/* (archs round 11) a part of the graph computed by ggml; with SKEIN_GGML_OP_TIMES node by node, each waited for, its time added to the plan's op_times
+ * (a node's launch and wait included: a rank of what the nodes cost, not their sum) */
+ggml_status compute_part(Plan *pl, ggml_cgraph *part)
+{
+	if (!pl->op_prof) return ggml_backend_graph_compute_async(pl->be, part);
+	for (int i = 0; i < part->n_nodes; i++) {
+		ggml_tensor *t = part->nodes[i];
+		if (no_op(t)) continue;
+		ggml_cgraph one = graph_view(part, i, i + 1);
+		ggml_backend_synchronize(pl->be);
+		auto t0 = std::chrono::steady_clock::now();
+		ggml_status st = ggml_backend_graph_compute_async(pl->be, &one);
+		ggml_backend_synchronize(pl->be);
+		auto it = pl->step_of.find(t);
+		auto &e = pl->op_times[(it == pl->step_of.end() ? std::string("?") : it->second) + " > " + ggml_op_desc(t) + " " + ggml_type_name(t->type)];
+		e.first++; e.second += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+		if (st != GGML_STATUS_SUCCESS) return st;
+	}
+	return GGML_STATUS_SUCCESS;
+}
+
 ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: inside a capture of the whole run, not waited for) */
 {
 	ggml_cgraph *gf = pl->gf;
@@ -6386,7 +6411,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 			if (!g_run_graphs && pl->run_graph && !g_no_run_graphs && devs[pl->dev].cuda) skein_ggml_graph_off(pl->be, part.nodes[0], pl->ggml_graphs_off);
 #endif
 			auto p0 = std::chrono::steady_clock::now();
-			ggml_status st = ggml_backend_graph_compute_async(pl->be, &part);
+			ggml_status st = compute_part(pl, &part);
 			pl->part_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - p0).count();
 			pl->part_n++;
 			if (st != GGML_STATUS_SUCCESS) return st;
@@ -7228,7 +7253,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	ggml_status gs = GGML_STATUS_SUCCESS;
 	bool host_ops = pl->own_ops;   /* (own operations that read on the host: the uploads done first) */
 #ifdef SKEIN_GGML_CUDA_KERNELS
-	if (pl->own_ops && devs[pl->dev].cuda && !g_no_run_graphs) { if (pl->rg_ok < 0) pl->rg_ok = run_capturable(pl); host_ops = !pl->rg_ok; }
+	if (pl->own_ops && devs[pl->dev].cuda && !g_no_run_graphs) { if (pl->rg_ok < 0) pl->rg_ok = pl->op_prof ? 0 : run_capturable(pl); host_ops = !pl->rg_ok; }
 #endif
 	bool defer = may_defer && devs[pl->dev].cuda && !pl->bad_index && !host_ops && borrowed.b.empty() && !pl->host_results;   /* (ggml-cuda: one stream, its events; ggml-vulkan's
 	                                                                                                                * compute keeps state of the graph until its wait) */
@@ -7252,15 +7277,15 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		}
 		d.ver = d.g->wver;
 	}
-	auto compute = [&](bool capturing) { return pl->own_ops ? compute_own_ops(pl, capturing) : ggml_backend_graph_compute_async(pl->be, pl->gf); };
+	auto compute = [&](bool capturing) { return pl->own_ops ? compute_own_ops(pl, capturing) : compute_part(pl, pl->gf); };
 	bool done = false;   /* (after the uploads, before the reads: in the backend's order) */
 #ifdef SKEIN_GGML_CUDA_KERNELS
 	if ((g_run_graphs || (pl->own_ops && pl->run_graph && !g_no_run_graphs)) && devs[pl->dev].cuda) {   /* (round 88) the run as one CUDA graph: replayed while its key is the same; a run
 		                                       * of a new key computed directly, then captured the next time (ggml's pools warm, as ggml's own warm-up). (round 91) Also,
 		                                       * without SKEIN_GGML_RUN_GRAPHS, a plan with own nodes (each cuts ggml's graph into one more part, a launch each), ggml's own
 		                                       * graphs off for its parts only */
-		if (pl->rg_ok < 0) pl->rg_ok = run_capturable(pl);
-		pl->ggml_graphs_off = pl->rg_ok != 0;
+		if (pl->rg_ok < 0) pl->rg_ok = pl->op_prof ? 0 : run_capturable(pl);   /* (op_prof: node by node, nothing to capture) */
+		pl->ggml_graphs_off = pl->rg_ok != 0;   /* (op_prof: ggml's own graphs stay on, as its parts are single nodes now) */
 		if (pl->rg_ok) {
 			const uint64_t key = run_key(pl->gf);
 			const int hit = pl->rg_exec[0] && pl->rg_key[0] == key ? 0 : pl->rg_exec[1] && pl->rg_key[1] == key ? 1 : -1;
@@ -8158,9 +8183,18 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	/* the device's Float32 product class (product_class(): in the record, so a plan made on another class is another plan), where it came from and
 	 * the probes that had to be tried again (run_: not in the record) */
 	const Dev *dv = pl->dev >= 0 ? &devs[pl->dev] : nullptr;
-	snprintf(b, sizeof b, "\"f32_products\":{\"precision\":\"%s\",\"chunk_rows\":%d}},\"run_f32_class_from\":\"%s\",\"run_f32_probe_retries\":%d,\"run_input_copies\":%lld,\"run_result_reads\":%lld}",
+	snprintf(b, sizeof b, "\"f32_products\":{\"precision\":\"%s\",\"chunk_rows\":%d}},\"run_f32_class_from\":\"%s\",\"run_f32_probe_retries\":%d,\"run_input_copies\":%lld,\"run_result_reads\":%lld",
 		!dv ? "highest" : dv->precision ? sk_precision_name((sk_precision)dv->precision) : "below medium", dv ? dv->chunk_rows : 0, dv && !dv->cpu ? dv->class_from : "cpu", dv ? dv->probe_retries : 0, (long long)pl->last_sets, (long long)pl->last_reads);
 	k += b;
+	if (pl->op_prof) {   /* (archs round 11) SKEIN_GGML_OP_TIMES: the 14 costliest "<skein op> > <ggml op> <type>" as [name, nodes, ns] (the nodes of every run, their time summed) */
+		std::vector<std::pair<int64_t, std::string>> v;
+		for (auto &e : pl->op_times) v.push_back({ e.second.second, "[\"" + e.first + "\"," + std::to_string(e.second.first) + "," + std::to_string(e.second.second) + "]" });
+		std::sort(v.rbegin(), v.rend());
+		k += ",\"run_op_times\":[";
+		for (size_t i = 0; i < v.size() && i < 14; i++) k += (i ? "," : "") + v[i].second;
+		k += "]";
+	}
+	k += "}";
 	size_t len = strlen(buf);
 	if (len > 1 && len + k.size() + 1 < n) { buf[len - 1] = ','; memcpy(buf + len, k.c_str(), k.size() + 1); }
 }
