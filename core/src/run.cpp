@@ -1988,6 +1988,14 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 				j->rp = RunPrep(); job_free(j);
 				return fail(SK_E_STATE, "output '%s' cannot be written: the buffer of the tensor is read-only", nm.c_str());   /* (as copy_any()'s: before any backend writes it) */
 			}
+		}
+	}
+	/* (ternary round 9) the destinations a backend writes as they are, and which results go into the memory of the inputs: for a run of the
+	 * call's own. A call that queues for a batched run takes neither (that run finds its own), but the in-place answer the first time: 7 of
+	 * 8 calls of a decode step queue, and this was about 25 us of each */
+	auto place_dst = [&]() {
+		uint32_t nc = j->rp.c->prog->p.noutputs;
+		if (!into.empty()) {
 			Compiled *cc = j->rp.c.get();
 			std::call_once(cc->out_once, [cc] {
 				const sk_program &pp = cc->prog->p;
@@ -2049,7 +2057,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 				g->in_place_key.swap(key);
 			}
 		}
-	}
+	};
 	std::shared_ptr<Batcher> hold;   /* dynamic batching: this run holds the device while it runs asynchronously */
 	{
 		int64_t max_rows = 0, max_tokens = 0;
@@ -2137,6 +2145,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			}
 			if (hold->busy || hold->gathering > 0 || !hold->q.empty() || hold->owed > 0 || tl_queue || gather || (tl_call && hold->up_pending()) || expected) {   /* the device is taken (or a group of pieces): this call waits for the next batch */
 				if (rows >= 0 && (min_ns != INT64_MAX || tl_queue)) {
+					{ std::lock_guard<std::recursive_mutex> gl(g->mu); if (g->last_in_place.size() != j->dst.size()) place_dst(); }
 					if (!chan_open(j)) { job_free(j); return fail(SK_E_IO, "Cannot create the completion channel of a job"); }
 					static std::atomic<uint64_t> serials{ 0 };
 					j->serial = ++serials;
@@ -2172,6 +2181,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			}
 		}
 	}
+	place_dst();
 	j->lease_hold = hold;
 	j->min_ns = min_ns;
 	if (hold) {
