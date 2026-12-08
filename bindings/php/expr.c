@@ -724,8 +724,21 @@ PHP_METHOD(Skein_Expression, offsetGet)
 	ZEND_PARSE_PARAMETERS_START(1, 1)
 		Z_PARAM_ZVAL(off)
 	ZEND_PARSE_PARAMETERS_END();
+	if (Z_TYPE_P(off) == IS_OBJECT) {   /* (widen round 15) x[mask], a Bool mask: skein-std's Skein\MaskedSelect (exact size when the mask is known now) */
+		zend_string *cn = zend_string_init("Skein\\MaskedSelect", sizeof("Skein\\MaskedSelect") - 1, 0);
+		zend_class_entry *ce = zend_lookup_class(cn);
+		zend_string_release(cn);
+		if (!ce) {
+			if (!EG(exception)) zend_type_error("An Expression indexed by a Bool mask is Skein\\MaskedSelect, a class of skein-std (composer require skein/std)");
+			RETURN_THROWS();
+		}
+		object_init_ex(return_value, ce);
+		zend_call_known_instance_method_with_2_params(ce->constructor, Z_OBJ_P(return_value), NULL, ZEND_THIS, off);
+		if (EG(exception)) { zval_ptr_dtor(return_value); ZVAL_UNDEF(return_value); RETURN_THROWS(); }
+		return;
+	}
 	if (Z_TYPE_P(off) != IS_LONG) {
-		zend_type_error("An Expression is indexed by an int along its first axis, %s given", zend_zval_type_name(off));
+		zend_type_error("An Expression is indexed by an int along its first axis, or by a Bool mask (Skein\\MaskedSelect), %s given", zend_zval_type_name(off));
 		RETURN_THROWS();
 	}
 	if (!self_expr(ZEND_THIS)) RETURN_THROWS();
@@ -742,7 +755,7 @@ PHP_METHOD(Skein_Expression, offsetSet)
 		Z_PARAM_ZVAL(a)
 		Z_PARAM_ZVAL(b)
 	ZEND_PARSE_PARAMETERS_END();
-	zend_throw_error(NULL, "An Expression is immutable; use Skein\\UpdateSlice to build a modified copy");
+	zend_throw_error(NULL, "An Expression is immutable; use Skein\\UpdateSlice to build a modified copy (x[mask] = v: Skein\\MaskedScatter, or Skein\\Where for a scalar v)");
 }
 
 PHP_METHOD(Skein_Expression, offsetUnset)

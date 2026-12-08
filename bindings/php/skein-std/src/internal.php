@@ -92,6 +92,73 @@ function factorial(int $k): float
     return $f;
 }
 
+/**
+ * (widen round 15) whether $x's values are known now: no Input, Parameter, random draw or callback under it, so computing it once gives the
+ * values every later run would (the exact-size form of Nonzero, Unique, MaskedSelect counts its results when it is built)
+ */
+function known_now(Tensor|Expression $x): bool
+{
+    $seen = [];
+    $todo = [$x];
+    while ($todo) {
+        $e = array_pop($todo);
+        if (!$e instanceof Expression || isset($seen[spl_object_id($e)])) continue;
+        $seen[spl_object_id($e)] = true;
+        if ($e instanceof \Skein\Input || $e instanceof \Skein\Parameter || in_array($e->op, [\Skein\Op::Input, \Skein\Op::Philox, \Skein\Op::Callback], true)) return false;
+        foreach ($e->operands as $o) $todo[] = $o;
+    }
+    return true;
+}
+
+/** the static shape of $x (a list of ints), or a ValueError naming $who: data-dependent results need static shapes */
+function static_shape(Tensor|Expression $x, string $who): array
+{
+    $s = $x->shape->toArray();
+    foreach ($s as $d) if (!is_int($d)) throw new \ValueError("$who: the operand's shape must be static (a symbolic dimension: give it its size, Graph::withDimensions() does not fix it)");
+    return $s;
+}
+
+/** the size of a data-dependent result: $size as given (a bound), else the count of $mask computed now; a ValueError when it cannot be known */
+function result_size(?int $size, Tensor|Expression $operand, Expression $count, string $who): int
+{
+    if ($size !== null) {
+        if ($size < 0) throw new \ValueError("$who: size must be at least 0, $size given");
+        return $size;
+    }
+    if (!known_now($operand))
+        throw new \ValueError("$who: the number of results depends on values known only when the graph runs (it reads an Input, a Parameter, a random draw or a callback). Give size: n, a bound: the result has n rows, ->count says how many of them are valid (jax.numpy's size=)");
+    $t = $count->compute();
+    return (int)$t->toArray();
+}
+
+/**
+ * the dtype the positions of $len elements are counted in: Float32 while it holds them exactly (below 2^24: every backend computes it, ggml
+ * too, whose integers are Float32 inside), else Float64 (the reference backend, pjrt)
+ */
+function count_dtype(int $len): DType
+{
+    return $len < (1 << 24) ? DType::Float32 : DType::Float64;
+}
+
+/**
+ * the positions of the true elements of a flat Bool $m [L], in order, as n slots: [positions (Int64 [n]: those past the count are 0), the count
+ * (Int64, 0-d: may exceed n), valid (Bool [n]: the slot holds a position), the running count less one at each element ([L], in count_dtype(L):
+ * exact)]. Counted in count_dtype(L) and cast to Int64 at the end: ggml computes integers in Float32 and refuses integer scatters it cannot
+ * prove exact
+ */
+function compact(Expression $m, int $n): array
+{
+    $len = $m->shape[0];
+    $dt = count_dtype(max($len, $n + 1));
+    $mf = new \Skein\Cast($m, $dt);
+    $rank = new \Skein\Cumsum($mf) - 1.0;
+    $count = new \Skein\Sum($mf);
+    $dst = new \Skein\Cast(new Where(new \Skein\LogicalAnd($m, new Less($rank, (float)$n)), $rank, (float)$n), DType::Int64);
+    $pos = new Slice(new \Skein\ScatterMax(new \Skein\Full([$n + 1], 0.0, $dt), $dst, new \Skein\Arange(0, $len, 1, $dt)), [[0, $n]]);
+    $valid = new Less(new \Skein\Arange(0, $n, 1, $dt), $count);
+    return [new \Skein\Cast($pos, DType::Int64), new \Skein\Cast($count, DType::Int64), $valid, $rank];
+}
+
 /** (widen round 15) whether $x is of a complex dtype */
 function is_complex(Tensor|Expression $x): bool
 {

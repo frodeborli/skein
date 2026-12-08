@@ -185,9 +185,13 @@ abstract class Expression implements \Buffers\TensorAggregate, \ArrayAccess, \Js
     final public function withInputs(array|\SplObjectStorage $bindings): Expression {}
     /** Whether $offset is an int (it is not checked against the shape). */
     final public function offsetExists(mixed $offset): bool {}
-    /** A lazy slice along the first axis, like Tensor indexing: the axis is dropped. $offset must be an int in range, like Tensor indexing. */
+    /**
+     * A lazy slice along the first axis, like Tensor indexing: the axis is dropped. $offset must be an int in range, like Tensor indexing. A Bool
+     * Tensor or Expression as $offset (x[mask]) is new Skein\MaskedSelect($this, $offset): the selected elements, 1-d (skein-std; exact size when
+     * the mask is known now, else a ValueError that asks for MaskedSelect's size:).
+     */
     final public function offsetGet(mixed $offset): mixed {}
-    /** Always throws: an Expression is immutable; use Skein\UpdateSlice. */
+    /** Always throws: an Expression is immutable; use Skein\UpdateSlice (x[mask] = v: Skein\MaskedScatter, or Skein\Where for a scalar). */
     final public function offsetSet(mixed $offset, mixed $value): void {}
     /** Always throws: an Expression is immutable. */
     final public function offsetUnset(mixed $offset): void {}

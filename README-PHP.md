@@ -451,6 +451,41 @@ node), `eager()`, `op_schema()`, `load()`, `save()`, `copy_into()`, `tensors_inf
 the loaders and tools (`data\`, `text\`, `train\`, `models\`, `gguf\`, `safetensors\`, `tokenizers\`, `nn\parameters()`, `nn\state_dict()`,
 `nn\load_state_dict()`). A function's own helpers that build recipes are in the `internal` namespaces and are not API.
 
+### Results whose size depends on the values
+
+`Nonzero`, `Unique`, `MaskedSelect` and `x[mask]` (an Expression indexed by a Bool tensor) give as many results as the values say. Skein compiles
+a graph for its shapes, as JAX does, so it decides that size when the graph is built (widen round 15):
+
+- **Exact, where the size can be known now.** Without `size:`, the operand that decides the size (`Nonzero`'s and `Unique`'s input, the mask of
+  `MaskedSelect`) must be known when the expression is built: no `Input`, `Parameter`, random draw or callback under it. It is computed then, once,
+  and the result has exactly the size torch's has. Otherwise the constructor throws a `ValueError` that asks for `size:`: the size is never guessed.
+  (`MaskedSelect`'s `$x` may be anything: only the mask decides the size, so gradients flow to `$x` as torch's do.)
+- **Bounded, inside graphs.** With `size: n` (jax.numpy's `size=`) the result has n rows whatever the values. `->count` (Int64, 0-d) is how many
+  are valid; the rows after it are `fill:` (0 by default; `Unique`'s counts there are 0). **Overflow truncates:** when the true count exceeds n, the
+  result holds the first n (in torch's order) and nothing is raised; `->count` is still the true count, so `$r->count > n` is how the caller
+  sees it. This form runs on every backend, in a compiled step, a
+  pipeline or a Scan.
+- `x[mask] = v`: Expressions are immutable, so the new value is `new MaskedScatter($x, $mask, $v)` (torch's `masked_scatter`: the selected
+  positions take v's elements in order); its shape is x's, so it needs no size. For a scalar v it is `new Where($mask, v, $x)`.
+
+```php
+use Skein\{Nonzero, Unique, MaskedSelect, MaskedScatter, Input, Graph, Greater};
+use Buffers\{Tensor, DType};
+$x = Tensor::fromArray([[0, 1.5, 0], [2, 0, 3]], DType::Float32);
+(new Nonzero($x))->compute();                    // [[0, 1], [1, 0], [1, 2]]: counted now, exact
+$e = $x * 2.0;                                   // an Expression (indexing a Buffers\Tensor is ext-buffers', by ints)
+$e[new Greater($x, 1.0)];                        // x[mask], a MaskedSelect: [3, 4, 6]
+$u = new Unique(Tensor::fromArray([3, 1, 3], DType::Float32));   // ->values [1, 3], ->inverse [1, 0, 1], ->counts [1, 2]
+$in = new Input('x', DType::Float32, [6]);
+$nz = new Nonzero($in, size: 4, fill: -1);       // in a graph: 4 rows; $nz->count says how many are valid
+[$idx, $n] = (new Graph(['i' => $nz, 'n' => $nz->count]))->compute(['x' => Tensor::fromArray([0, 2, 0, 5, 1, 0], DType::Float32)]);   // [[1], [3], [4], [-1]], 3
+$y = new MaskedScatter($x, new Greater($x, 1.0), Tensor::fromArray([7, 8, 9], DType::Float32));   // x[x > 1] = [7, 8, 9]: [[0, 7, 0], [8, 0, 9]]
+```
+
+Gradients follow torch: `MaskedSelect` and `x[mask]` pass theirs to the selected elements, `MaskedScatter` to `$x` where it is not written and to
+`$v`'s elements written; `Nonzero` is integers. torch has no gradient for `unique`; `Unique`'s values pass theirs to the first element of each
+value. Every backend runs them (integer parts on ggml as its integer rules allow: README "Known gaps" and docs/coverage.md).
+
 ### Complex numbers
 
 `Complex64` and `Complex128` (Float32 and Float64 parts) are tensor dtypes (widen round 15). Build them with `new Complex($re, $im)` (torch.complex)
