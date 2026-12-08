@@ -28,6 +28,7 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"              /* (ggml_type_traits_cpu: cpu_dot_q8_0(), looked up at run time) */
 #include "ggml-backend-impl.h"   /* (graph_optimize: ggml/src of the pinned tree) */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -1086,6 +1087,7 @@ struct Plan {
 	int dev = -1;
 	int quant_heads = 0;                    /* argmaxes of a product read through a 4-bit copy of its weight (Tr::quant_head()): backend_info's quant_heads */
 	int joined = 0;                         /* products joined into others' (Tr::join_products()): backend_info's joined_products */
+	int indexed = 0;                        /* (archs round 10) products of chosen experts read where the weights are (ggml_mul_mat_id): backend_info's indexed_products */
 	int threads = 0;                        /* ggml-cpu: the threads of a run (option threads=N; default: half the hardware threads) */
 	bool host_results = false;              /* option host_results: results without a destination in host memory (a pipeline stage's hand-overs) */
 	std::map<int, int64_t> mmq_from;        /* option mmq_from=<type>:<rows>,...: ggml-cuda, a product of that weight type with that many activation rows
@@ -1283,6 +1285,18 @@ struct WBuf {
 };
 /* whether the weight tensor i of a buffer is its captured tensor as it is, in host memory (SK_RESIDE_DROP reads it again; at compile only) */
 bool rereadable(const struct Plan *o, int32_t pi);
+/* (archs round 10) whether ggml-cpu's product of a weight of type t quantises its activation to Q8_0 or Q8_1 (its vec_dot_type): of a Q8_1
+ * activation's values either gives back the same q and d, so the weight is used as it is, the program's product (ggml-cpu's K-quants quantise to Q8_K, which
+ * these values are not). Read from ggml-cpu's own type traits, so a block type ggml adds needs no change here (gpt-oss's MXFP4 experts were
+ * missing from the list this replaces: gathered and dequantised to Float32 every token, 5.6 s a decode step of gpt-oss-20b on ggml-cpu);
+ * without them (ggml-cpu not loaded) that list */
+bool cpu_dot_q8_0(ggml_type t)
+{
+	using traits_fn = const struct ggml_type_traits_cpu *(*)(enum ggml_type);
+	static traits_fn fn = (traits_fn)dlsym(RTLD_DEFAULT, "ggml_get_type_traits_cpu");
+	if (fn) { const ggml_type_traits_cpu *tr = fn(t); return tr && tr->vec_dot && (tr->vec_dot_type == GGML_TYPE_Q8_0 || tr->vec_dot_type == GGML_TYPE_Q8_1); }
+	return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_1 || t == GGML_TYPE_Q5_1;
+}
 std::atomic<uint64_t> wbuf_serial{1};
 std::mutex wcache_mu;
 struct WEntry { std::weak_ptr<WBuf> owner; ggml_backend_buffer_t buffer; void *data; };   /* buffer: the weight's own (ggml splits a large allocation into several) */
@@ -3714,7 +3728,7 @@ bool Tr::step(uint32_t i)
 				for (int d = 0; d < nd - 2; d++) { k *= p->steps[tk->operands[1]].dims[d]; rows *= a.dims[d]; }
 				/* (archs round 3) ggml-cpu's integer products quantise to Q8_0 for these types (the K-quants to Q8_K, which the Q8_1 values are not: those gather and dequantise
 				 * the chosen experts below, per token: Mixtral's 26 GB did not fit the 40 GB cap) */
-				const bool cpu_q8 = W->type == GGML_TYPE_Q4_0 || W->type == GGML_TYPE_Q5_0 || W->type == GGML_TYPE_Q8_0 || W->type == GGML_TYPE_Q4_1 || W->type == GGML_TYPE_Q5_1;
+				const bool cpu_q8 = cpu_dot_q8_0(W->type);
 				if (k > 0 && (rows == 1 || rows == k) && W->ne[0] == K && (!cpu || float_qmm || cpu_q8)) {
 					/* (ggml-cuda's integer product for one token, MMVQ, quantises the activation's source itself: no quantise/dequantise pair; see below) */
 					ggml_tensor *src_ = aq && !float_qmm ? v[p->steps[a.operands[0]].operands[0]].t : O(0).t;
@@ -3749,7 +3763,7 @@ bool Tr::step(uint32_t i)
 					ggml_tensor *&b2 = expert_act[{ src_, rows }];   /* (one tensor for the gate and the up products: ggml-cuda fuses them with their GLU when they read the same) */
 					if (!b2) b2 = rows == k ? ggml_reshape_3d(g, f32(cont(src_)), K, n_used, n_tok) : ggml_reshape_3d(g, f32(cont(src_)), K, rows, 1);
 					ggml_tensor *rid = runs(ggml_mul_mat_id(g, W, b2, ids2));   /* [out, k, 1] */
-					if (rid) { r = as_dt(shaped(rid, ne), dt); break; }
+					if (rid) { if (!check) pl->indexed++; r = as_dt(shaped(rid, ne), dt); break; }
 				}
 			}
 		}
@@ -3787,7 +3801,7 @@ bool Tr::step(uint32_t i)
 			if (qc) {
 				wt = v[src.operands[0]].t;
 				ggml_type wq = wt->type;
-				bool q8_dot = aq && (!cpu || wq == GGML_TYPE_Q4_0 || wq == GGML_TYPE_Q5_0 || wq == GGML_TYPE_Q8_0 || wq == GGML_TYPE_Q4_1 || wq == GGML_TYPE_Q5_1);
+				bool q8_dot = aq && (!cpu || cpu_dot_q8_0(wq));
 				/* ggml quantises the activation itself (to the same q and d, but where x / d is within an ulp of a half-integer: its division or rounding mode;
 				 * within the contract of Q8_1's products): give it the unquantised source, no quantise/dequantise pair. MMQ's Q4_K/Q5_K (more than 8 rows on
 				 * CUDA) take it too from ternary round 3 (below) */
@@ -8087,7 +8101,7 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 		if (!o && !no_op(t) && !in) parts++;
 		if (o) in = false; else if (!no_op(t)) in = true;
 	}
-	snprintf(buf, n, "{\"nodes\":%d,\"concat_nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 "}", nodes, concats, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, pl->quant_heads, (long long)pl->pass_rows,
+	snprintf(buf, n, "{\"nodes\":%d,\"concat_nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 "}", nodes, concats, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, pl->indexed, pl->quant_heads, (long long)pl->pass_rows,
 		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared);
 	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
 	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */
