@@ -278,8 +278,8 @@ gradient and GELU's as kernels of their own (each about ten passes now).
 
 ## Fixed in round 13
 
-1. **BF16 autocast of convolutions.** At matmul precision 'medium' (the default under prefer 'speed', and what the `Trainer` keeps for an
-   Expression without a precision) a conv2d whose Float32 weight is a training step's (not a captured tensor) rounds the weight to BFloat16
+1. **BF16 autocast of convolutions, an opt-in.** The `Trainer` computes a Float32 step at 'high' by default (accurate by default); at matmul
+   precision 'medium' (settings `matmulPrecision: 'medium'`, or prefer 'speed' set by the user) a conv2d whose Float32 weight is a training step's (not a captured tensor) rounds the weight to BFloat16
    in the graph and stages its columns in BFloat16 with Float32 sums; conv2d_grad does the same for dy, x's columns and the weight, the
    columns' gradient in Float32. Both were Float32 columns and TF32 products. The weights and AdamW stay Float32 (master weights); no loss
    scaling (BFloat16 has Float32's range). The 16-bit staged convolution takes whole samples side by side with one batched product, as
