@@ -1285,17 +1285,28 @@ struct WBuf {
 };
 /* whether the weight tensor i of a buffer is its captured tensor as it is, in host memory (SK_RESIDE_DROP reads it again; at compile only) */
 bool rereadable(const struct Plan *o, int32_t pi);
-/* (archs round 10) whether ggml-cpu's product of a weight of type t quantises its activation to Q8_0 or Q8_1 (its vec_dot_type): of a Q8_1
- * activation's values either gives back the same q and d, so the weight is used as it is, the program's product (ggml-cpu's K-quants quantise to Q8_K, which
- * these values are not). Read from ggml-cpu's own type traits, so a block type ggml adds needs no change here (gpt-oss's MXFP4 experts were
- * missing from the list this replaces: gathered and dequantised to Float32 every token, 5.6 s a decode step of gpt-oss-20b on ggml-cpu);
- * without them (ggml-cpu not loaded) that list */
-bool cpu_dot_q8_0(ggml_type t)
+/* (archs round 10) the activation type of ggml-cpu's product with a weight of type t (its type traits' vec_dot_type; GGML_TYPE_COUNT: none),
+ * read from ggml-cpu itself (ggml_get_type_traits_cpu, found at run time), so a block type ggml adds needs no change here; without them
+ * (ggml-cpu not loaded) Q8_0 for the five types known to */
+ggml_type cpu_dot_type(ggml_type t)
 {
 	using traits_fn = const struct ggml_type_traits_cpu *(*)(enum ggml_type);
 	static traits_fn fn = (traits_fn)dlsym(RTLD_DEFAULT, "ggml_get_type_traits_cpu");
-	if (fn) { const ggml_type_traits_cpu *tr = fn(t); return tr && tr->vec_dot && (tr->vec_dot_type == GGML_TYPE_Q8_0 || tr->vec_dot_type == GGML_TYPE_Q8_1); }
-	return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_1 || t == GGML_TYPE_Q5_1;
+	if (fn) { const ggml_type_traits_cpu *tr = fn(t); return tr && tr->vec_dot ? tr->vec_dot_type : GGML_TYPE_COUNT; }
+	return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_1 || t == GGML_TYPE_Q5_1 ? GGML_TYPE_Q8_0 : GGML_TYPE_COUNT;
+}
+
+/* (archs round 10) whether ggml-cpu multiplies a weight of type t as it is by program p's Q8_1 activation (the dense product's q8_dot and the
+ * indexed product of chosen experts alike): where it quantises the activation to Q8_0 or Q8_1, which give back the same q and d (the program's
+ * product; gpt-oss's MXFP4 experts were missing from the list this replaces); where it quantises to Q8_K (the K-quants), under the numerics
+ * 'mixed' and 'llama.cpp' (any contract: llama.cpp's own CPU product) unless the plan prefers accuracy or is deterministic. Else the weight is
+ * dequantised to Float32 (a dense weight once, chosen experts every run): an 8B Q4_K_M held as 32 GB of Float32 on the CPU, its decode at
+ * Float32's bandwidth */
+bool cpu_dot_q8(ggml_type t, const sk_program *p)
+{
+	ggml_type d = cpu_dot_type(t);
+	if (d == GGML_TYPE_Q8_0 || d == GGML_TYPE_Q8_1) return true;
+	return d == GGML_TYPE_Q8_K && (p->numerics == SK_NUMERICS_MIXED || p->numerics == SK_NUMERICS_LLAMACPP) && p->prefer != SK_PREFER_ACCURACY && p->deterministic <= 0;
 }
 std::atomic<uint64_t> wbuf_serial{1};
 std::mutex wcache_mu;
@@ -3728,7 +3739,7 @@ bool Tr::step(uint32_t i)
 				for (int d = 0; d < nd - 2; d++) { k *= p->steps[tk->operands[1]].dims[d]; rows *= a.dims[d]; }
 				/* (archs round 3) ggml-cpu's integer products quantise to Q8_0 for these types (the K-quants to Q8_K, which the Q8_1 values are not: those gather and dequantise
 				 * the chosen experts below, per token: Mixtral's 26 GB did not fit the 40 GB cap) */
-				const bool cpu_q8 = cpu_dot_q8_0(W->type);
+				const bool cpu_q8 = cpu_dot_q8(W->type, p);
 				if (k > 0 && (rows == 1 || rows == k) && W->ne[0] == K && (!cpu || float_qmm || cpu_q8)) {
 					/* (ggml-cuda's integer product for one token, MMVQ, quantises the activation's source itself: no quantise/dequantise pair; see below) */
 					ggml_tensor *src_ = aq && !float_qmm ? v[p->steps[a.operands[0]].operands[0]].t : O(0).t;
@@ -3801,7 +3812,7 @@ bool Tr::step(uint32_t i)
 			if (qc) {
 				wt = v[src.operands[0]].t;
 				ggml_type wq = wt->type;
-				bool q8_dot = aq && (!cpu || cpu_dot_q8_0(wq));
+				bool q8_dot = aq && (!cpu || cpu_dot_q8(wq, p));
 				/* ggml quantises the activation itself (to the same q and d, but where x / d is within an ulp of a half-integer: its division or rounding mode;
 				 * within the contract of Q8_1's products): give it the unquantised source, no quantise/dequantise pair. MMQ's Q4_K/Q5_K (more than 8 rows on
 				 * CUDA) take it too from ternary round 3 (below) */

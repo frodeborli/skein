@@ -3,7 +3,8 @@ ggml (archs round 10): the products of a mixture's chosen experts (a Q8_1 activa
 (mul_mat_id, reading the chosen experts where they are) on ggml-cpu for every weight type whose ggml-cpu product quantises the activation to Q8_0
 or Q8_1 (ggml-cpu's type traits: the same q and d as the program's), and gathered and dequantised for the others (K-quants: Q8_K; Float16,
 BFloat16); every result as the reference's. The rule was a list of five types: gpt-oss's MXFP4 experts were gathered and dequantised to
-Float32 every token, 5.6 s a decode step of gpt-oss-20b on ggml-cpu
+Float32 every token, 5.6 s a decode step of gpt-oss-20b on ggml-cpu. Under the numerics 'mixed' (what 'auto' is on ggml-cpu under the prefer
+'speed') the K-quants too, with ggml's Q8_K activation (near the reference's), unless the plan prefers accuracy or is deterministic
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) die('skip needs ggml-cpu:0'); ?>
 --ENV--
@@ -38,6 +39,22 @@ foreach ($types as $t => $blk) {
     $indexed = $p->stats($g)['plans'][0]['backend_info']['indexed_products'] ?? 0;
     printf("%s: %s, %s\n", $t, $indexed ? 'indexed' : 'gathered', $d <= 1e-4 * $m ? 'as the reference' : "differs by $d of $m");
 }
+// (archs round 10) the K-quants under the numerics 'mixed' (what 'auto' is on ggml-cpu under the prefer 'speed'): ggml's Q8_K activation, dense
+// and indexed alike, near the reference's product; under the prefer 'accuracy', or deterministic, the Float32 path as above
+foreach (['q4_k', 'q6_k', 'q4_0'] as $t) {
+    $blk = $types[$t];
+    $bytes = ''; for ($i = 0; $i < $E * $N * $K / $blk[0] * $blk[1]; $i++) $bytes .= chr(mt_rand(0, 0x3b));
+    $W = new Quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [strlen($bytes)]), $t, [$E, $N, $K]);
+    $g = new Graph(['y' => new MatMul($a, new Permute(new Cast(new Take($W, new Input('ids', DType::Int64, [$k]), 0), DType::Float32), [0, 2, 1]))]);
+    $want = nop_flat((new Project(backend: 'reference'))->compute($g, $in)[0]);
+    foreach (['mixed' => [], 'mixed, accuracy' => ['prefer' => 'accuracy'], 'mixed, deterministic' => ['deterministic' => true]] as $label => $args) {
+        $p = new Project(...($args + ['backend' => 'ggml', 'numerics' => 'mixed', 'options' => ['device' => 'ggml-cpu:0']]));
+        $got = nop_flat($p->compute($g, $in)[0]);
+        $d = 0; $m = 0; foreach ($want as $i => $v) { $d = max($d, abs($v - $got[$i])); $m = max($m, abs($v)); }
+        $indexed = $p->stats($g)['plans'][0]['backend_info']['indexed_products'] ?? 0;
+        printf("%s %s: %s, %s\n", $t, $label, $indexed ? 'indexed' : 'gathered', $d <= 1e-4 * $m ? 'as the reference' : ($d <= 1e-2 * $m ? 'within 1% of the largest value' : sprintf('%.2g of the largest', $d / $m)));
+    }
+}
 ?>
 --EXPECT--
 q4_0: indexed, as the reference
@@ -54,3 +71,12 @@ q2_0: indexed, as the reference
 q1_0: indexed, as the reference
 float16: gathered, as the reference
 bfloat16: gathered, as the reference
+q4_k mixed: indexed, within 1% of the largest value
+q4_k mixed, accuracy: gathered, as the reference
+q4_k mixed, deterministic: gathered, as the reference
+q6_k mixed: indexed, within 1% of the largest value
+q6_k mixed, accuracy: gathered, as the reference
+q6_k mixed, deterministic: gathered, as the reference
+q4_0 mixed: indexed, as the reference
+q4_0 mixed, accuracy: indexed, as the reference
+q4_0 mixed, deterministic: indexed, as the reference

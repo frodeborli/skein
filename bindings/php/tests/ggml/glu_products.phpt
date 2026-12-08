@@ -1,5 +1,5 @@
 --TEST--
-ggml (ternary round 2): silu(x Wg) * (x Wu) of Q4_K weights under llama.cpp's numerics (the Q8_1 activation), 64 and 512 rows: within relative 1e-3 of the reference backend on every device. On ggml-cuda the gate and up products and their GLU are one MMQ kernel: the plan counts the uses of its values again after it reorders its graph (the views that keep a fused kernel's operands allocated were counted as readers of the products, and ggml fused nothing: 32 GLU kernels of their own in Llama 3.1 8B's prefill)
+ggml (ternary round 2): silu(x Wg) * (x Wu) of Q4_K weights under llama.cpp's numerics (the Q8_1 activation), 64 and 512 rows: within relative 1e-3 of the reference backend on every device (ggml-cpu 1e-2: since archs round 10 its own Q8_K activation, llama.cpp's CPU product). On ggml-cuda the gate and up products and their GLU are one MMQ kernel: the plan counts the uses of its values again after it reorders its graph (the views that keep a fused kernel's operands allocated were counted as readers of the products, and ggml fused nothing: 32 GLU kernels of their own in Llama 3.1 8B's prefill)
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin'); ?>
 --FILE--
@@ -29,11 +29,13 @@ foreach ([64, 512] as $T) {
     foreach (Skein\backends()['ggml'] as $name) {
         $got = nop_flat((new Project(backend: 'ggml', options: ['device' => $name], numerics: 'llama.cpp'))->compute($g, ['x' => $x])[0]);
         $d = 0; foreach ($want as $i => $v) $d = max($d, abs($v - $got[$i]));
-        if (!($d <= 1e-3 * $m)) $bad[] = "$name differs by $d of $m";
+        /* (archs round 10) ggml-cpu runs Q4_K with its own Q8_K activation under these numerics, llama.cpp's CPU product: within 1e-2 */
+        $tol = str_starts_with($name, 'ggml-cpu') ? 1e-2 : 1e-3;
+        if (!($d <= $tol * $m)) $bad[] = "$name differs by $d of $m";
     }
-    echo "T=$T: ", $bad ? implode('; ', $bad) : 'every device within 1e-3', "\n";
+    echo "T=$T: ", $bad ? implode('; ', $bad) : 'every device within its tolerance', "\n";
 }
 ?>
 --EXPECT--
-T=64: every device within 1e-3
-T=512: every device within 1e-3
+T=64: every device within its tolerance
+T=512: every device within its tolerance
