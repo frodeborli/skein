@@ -1732,7 +1732,8 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 					}
 				}
 			}
-			for (uint32_t e = 0; e < in->nstage_extra; e++) {   /* (widen round 13) a block whose backend lays its program out in more than the estimate */
+			for (uint32_t e = 0; e < in->nstage_extra; e++) {   /* (widen round 13) a block whose own program its backend's allocator has laid out: that figure in
+			                                                  * place of the walk's, as for a stage of the whole program (below): max(the rules, the figure) */
 				const struct pl_stage_extra *ex = &in->stage_extra[e];
 				uint32_t i = M, j = M;
 				if (ex->dev >= nd) continue;
@@ -1740,7 +1741,8 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 				for (uint32_t k = i + 1; k < M && j == M; k++) if ((uint32_t)c.op_step[cand[k] - 1] == ex->last) j = k;
 				if (j == M) continue;
 				if (!x.xmem) x.xmem = ecalloc((size_t)nd * M * M + 1, sizeof(uint64_t));
-				x.xmem[((size_t)ex->dev * M + i) * M + j] += ex->bytes;
+				const uint64_t rules = blk_mem(&x, (int)ex->dev, i, j);
+				x.xmem[((size_t)ex->dev * M + i) * M + j] = ex->bytes > rules ? ex->bytes - rules : 0;
 			}
 			if ((in->input_home || in->out_home) && !getenv("SKEIN_PLACE_NO_HOME_COST")) {   /* (widen round 11) per device and block: moving what lives elsewhere */
 				double *rt = home_results(&c, pr, nd), acc[32];
@@ -1858,17 +1860,18 @@ done_dp:
 				st[s].decomp = xm;
 				/* (widen round 12) the whole program on one device: at least what its backend's allocator lays it out in (ggml's gallocr, whose free
 				 * blocks fragment: Float16 experts gathered on ggml-cpu took 160 MB where its values' walk peaks at 128) */
-				const uint64_t gb = first == 0 && last == c.n && in->graph_bytes ? in->graph_bytes[blks[s].dev] : 0;
-				if (gb) {   /* (its figure covers every value the lowering makes: it takes the place of the walk's, xm, not added to it) */
+				uint64_t fig = first == 0 && last == c.n && in->graph_bytes && in->graph_bytes[blks[s].dev] ? in->graph_bytes[blks[s].dev] + ms : 0;
+				/* (widen round 13) a stage of part of the program: the figure the fit check had its backend's allocator give for the stage's own program
+				 * (placement.cpp's stage_fit(), its scratch included), by the same rule */
+				for (uint32_t e = 0; e < in->nstage_extra; e++)
+					if (in->stage_extra[e].dev == (uint32_t)blks[s].dev && in->stage_extra[e].first == (uint32_t)c.op_step[first] && in->stage_extra[e].last == (uint32_t)c.op_step[last - 1])
+						fig = in->stage_extra[e].bytes;
+				if (fig) {   /* (its figure covers every value the lowering makes: it takes the place of the walk's, xm, not added to it) */
 					const uint64_t rules = st[s].acts - xm;
-					st[s].acts = rules > gb + ms ? rules : gb + ms;
+					st[s].acts = rules > fig ? rules : fig;
 					st[s].decomp = st[s].acts - rules;
 				}
 			}
-			for (uint32_t e = 0; !host && e < in->nstage_extra; e++)   /* (widen round 13: as the blocks above) */
-				if (in->stage_extra[e].dev == (uint32_t)blks[s].dev && in->stage_extra[e].first == (uint32_t)c.op_step[first] && in->stage_extra[e].last == (uint32_t)c.op_step[last - 1]) {
-					st[s].acts += in->stage_extra[e].bytes; st[s].decomp += in->stage_extra[e].bytes;
-				}
 			st[s].cross_out = last < c.n ? c.cross_typ[last] : 0;
 			st[s].time = tp[(size_t)blks[s].dev * W + last] - tp[(size_t)blks[s].dev * W + first] + (host ? 0 : pf->run_ovh);
 			if (s > 0) st[s].time += hop_time(&(dpc){ .nd = nd, .pr = pr }, blks[s - 1].dev, blks[s].dev, c.cross_typ[first]);

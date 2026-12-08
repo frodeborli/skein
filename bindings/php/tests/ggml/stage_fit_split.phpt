@@ -18,7 +18,7 @@ $g = new Permute(new Cast(new Take($w, $ids, 0), DType::Float32), [0, 1, 3, 2]);
 $graph = new Graph(['y' => new Tanh(new MatMul(new Input('x', DType::Float32, [1, $n, 1, $I]), $g))]);
 $in = ['x' => Buffer::fromString(str_repeat("\0", $n * $I * 4))->view(DType::Float32, [1, $n, 1, $I]),
        'ids' => Buffer::fromString(pack('l*', ...array_map(fn($i) => ($i * 5 + 1) % $E, range(0, $n - 1))))->view(DType::Int32, [1, $n])];
-$p = new Project(backend: 'auto', options: ['devices' => ['ggml:ggml-cuda:0' => '256M', 'ggml:ggml-cpu:0'], 'placement' => 'pipeline',
+$p = new Project(backend: 'auto', options: ['devices' => ['ggml:ggml-cuda:0' => '1G', 'ggml:ggml-cpu:0'], 'placement' => 'pipeline',
     'pins' => ['matmul' => 'ggml:ggml-cpu:0', 'tanh' => 'ggml:ggml-cuda:0']]);
 $p->compute($graph, $in);
 $pl = $p->placement($graph, $in);

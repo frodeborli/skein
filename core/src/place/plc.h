@@ -101,7 +101,7 @@ void pl_profile_for(pl_target *t, const skj *doc, pl_prof *p, void (*probe)(void
 enum { PL_PLACE_AUTO, PL_PLACE_PIPELINE, PL_PLACE_SINGLE, PL_PLACE_REPLICATE };
 enum { PL_HOME_NONE = -1, PL_HOME_HOST = -2, PL_HOME_OTHER = -3 };
 
-struct pl_stage_extra { uint32_t dev, first, last; uint64_t bytes; };   /* (widen round 13) pl_place_in.stage_extra */
+struct pl_stage_extra { uint32_t dev, first, last; uint64_t bytes; };   /* (widen round 13) pl_place_in.stage_extra: a block and its allocator's figure */
 
 typedef struct {
 	const sk_program *p;
@@ -125,8 +125,9 @@ typedef struct {
 	                                    * a stage needs the largest of its steps' on top of decomp_peak's largest); NULL: none */
 	const uint64_t *graph_bytes;       /* (widen round 12) per device: what its backend's allocator lays the whole program's values out in (0: not known); a
 	                                    * stage of the whole program needs at least that and its scratch */
-	/* (widen round 13) optional: blocks that need more than their estimate (placement.cpp's fit check, after a plan: the backend's allocator lays the
-	 * block's own program out in more), a target's index, the program steps of the block's first and last operation, and the bytes beyond */
+	/* (widen round 13) optional: blocks whose own program a backend's allocator has laid out (placement.cpp's fit check, after a plan): a target's
+	 * index, the program steps of the block's first and last operation, and that figure (with the stage's scratch). It takes the place of the walk's
+	 * workspace for that block, as graph_bytes does for the whole program: max(the rules, the figure) */
 	const struct pl_stage_extra *stage_extra;
 	uint32_t nstage_extra;
 	/* can target d run step i (a program of that one step)? NULL: every target runs everything */

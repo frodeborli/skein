@@ -1253,9 +1253,9 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 			pl_place_free(&out);
 			return st;
 		}
-		/* (widen round 13) the fit check: a stage of part of the program at least what its backend's allocator lays the stage's own program out in
-		 * (a whole-program stage has that already, graph_bytes); where a stage's estimate is below it, its block needs the difference more and the
-		 * plan is made again. The figures only grow, so a few rounds settle it */
+		/* (widen round 13) the fit check: a stage of part of the program is estimated by what its backend's allocator lays the stage's own program
+		 * out in, as a whole-program stage is (graph_bytes); a stage without that figure yet gets it and the plan is made again (at most four more
+		 * times: a new plan may choose other stages) */
 		if (round == 4 || !stage_fit(pl, ac, out, dtyp)) break;
 		in.stage_extra = pl->stage_extra.data(); in.nstage_extra = (uint32_t)pl->stage_extra.size();
 		pl_place_free(&out);
@@ -1613,10 +1613,11 @@ sk_status build_stages(PPlan *pl)
 }
 
 /* (widen round 13) plan_placement()'s fit check: per stage of part of the program on a backend that answers step_workspace(), its own program (as
- * build_stages() makes it: stage_sets(), stage_program()) laid out by the backend's allocator, with the largest of its steps' scratch; a stage whose
- * estimate is below that raises its block's entry in pl->stage_extra by the difference. Round 12 had the allocator's figure only for a stage of the
- * whole program: ggml's gallocr fragments (Float16 experts gathered on ggml-cpu: 160 MB laid out where the walk of the values peaks at 128), and a
- * stage of a split plan held more than its estimate. True: an entry was raised (the plan is made again) */
+ * build_stages() makes it: stage_sets(), stage_program()) laid out by the backend's allocator, with the largest of its steps' scratch: that figure is
+ * the block's entry in pl->stage_extra, which the planner takes in place of the walk's workspace, as for a stage of the whole program (graph_bytes).
+ * Round 12 had the allocator's figure only for a stage of the whole program: ggml's gallocr fragments (Float16 experts gathered on ggml-cpu: 160 MB
+ * laid out where the walk of the values peaks at 128), and a stage of a split plan held more than its estimate. True: an entry is new or changed
+ * (the plan is made again) */
 static bool stage_fit(PPlan *pl, const AllowCtx &ac, const pl_plan_out &out, const std::vector<int64_t> &dtyp)
 {
 	const sk_program *p = pl->prog;
@@ -1650,11 +1651,11 @@ static bool stage_fit(PPlan *pl, const AllowCtx &ac, const pl_plan_out &out, con
 		if (be->b.step_workspace(be->b.state, &sub.p, ps.dev->device, one.data(), sc.data(), &gb) != SK_OK || !gb) continue;
 		for (uint64_t v : sc) if (v > ms) ms = v;
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s: its program laid out in %" PRIu64 " bytes (+ %" PRIu64 " scratch), estimated %" PRIu64 "\n", si, ps.dev->name, gb, ms, ps.acts);
-		if (gb + ms <= ps.acts) continue;
 		pl_stage_extra *e = nullptr;
 		for (pl_stage_extra &x : pl->stage_extra) if (x.dev == d && x.first == ps.first && x.last == ps.last_step) e = &x;
+		if (e && e->bytes == gb + ms) continue;   /* (this plan already has it) */
 		if (!e) { pl->stage_extra.push_back({ d, ps.first, ps.last_step, 0 }); e = &pl->stage_extra.back(); }
-		e->bytes += gb + ms - ps.acts;
+		e->bytes = gb + ms;
 		raised = true;
 	}
 	return raised;
