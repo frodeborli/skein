@@ -1044,7 +1044,7 @@ Round 100 (2026-11-30/12-01), general-purpose performance and correctness on mod
 
 **0.1.0-beta2** (2026-12-08). The same three packages (`skein/ext-skein` 0.1.0-beta2, `skein/std` 0.1.0-beta2,
 `frodeborli/ext-buffers` 0.2.0-beta2 unchanged). PIE now builds ggml 1.0 (llama.cpp 29b52d3, b12600). Gates on the release commit: the
-3090 (phpt, ggml phpt 186, ctest 19, SkeinLang lowered on ggml-cpu/cuda/vulkan, skein-std 236, bonsai-2 and the GGUF greedy contracts of
+3090 (phpt, ggml phpt, ctest 20, SkeinLang lowered on ggml-cpu/cuda/vulkan, skein-std 236, bonsai-2 and the GGUF greedy contracts of
 qwen3-8b and gemma3-12b against llama.cpp), the RTX PRO 6000 Blackwell (ggml phpt 181), the Mac mini M4 with Metal (SkeinLang, ctest, phpt,
 ggml phpt, skein-std, diffops), and the install tests in clean CUDA and Vulkan containers. What changed:
 - Models: gpt-oss (attention sinks as an operand of attention and attention_kv, MXFP4, YaRN, the o200k pre-tokenizer), LFM3, Nemotron-H,
@@ -1057,6 +1057,13 @@ ggml phpt, skein-std, diffops), and the install tests in clean CUDA and Vulkan c
 - Numerics: Tanh to Float32's accuracy where ggml's isn't (CUDA 13's fast-math tanh, ggml-vulkan near zero); mul_mat_exact of values
   above 2^100.
 - Training: BF16/F16 gradient kernels, where() of a known condition folded, memory estimates of checkpointed steps that cover what is held.
+- CPU: ggml-cpu multiplies K-quant weights as they are under prefer 'speed' (ggml's Q8_K activation, as llama.cpp), dense and MoE alike;
+  'accuracy' and deterministic plans keep Float32. An 8B Q4_K_M on ggml-cpu alone: peak RSS about 5 GB, greedy contract with llama.cpp's
+  CPU run kept (before: dequantised to about 32 GB, killed under a 40G cap). MoE experts on ggml-cpu use the indexed product for every
+  weight type ggml quantises the activation to Q8_0/Q8_1 for (gpt-oss-20b CPU-only: 5.6 s -> 0.2-1.2 s a decode step).
+- Memory: a weight a device holds dequantised counts at that size (the backend's weight_as_is), and a host-memory device refuses
+  weights past what the process may still take before allocating them; a model's graphs share the weights the project already holds
+  (no second copy for prefill and decode), mapped weights are read in place on ggml-cpu.
 - C API: `sk_value` is `sk_operand` (`sk_operand_kind`, `SK_OPERAND_*`): OpenSSL's stack.h defines `sk_value` as a macro, which broke
   PHP's static build with OpenSSL (issue #2). The ABI is unchanged.
 Known gaps: gpt-oss-20b decode behind llama.cpp (164 vs 200 tok/s at batch 1); a model split over two machines and the CPU (gpt-oss-120b)
