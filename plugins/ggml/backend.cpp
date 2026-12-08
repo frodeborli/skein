@@ -6781,7 +6781,8 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 				for (uint32_t i = 0; i < p->nsteps; i++) if (p->steps[i].kind == SK_STEP_PARAM && tr.v[i].t) params.insert(root(tr.v[i].t));
 				for (ggml_context *c : { pl->wctx, pl->ictx })
 					for (ggml_tensor *t = c ? ggml_get_first_tensor(c) : nullptr; t; t = ggml_get_next_tensor(c, t))
-						if (!t->view_src && !params.count(t)) { g += ggml_nbytes(t); if (getenv("SKEIN_GGML_MEMDUMP")) fprintf(stderr, "[memdump] check: a plan's own tensor %s %zu\n", ggml_type_name(t->type), ggml_nbytes(t)); }
+						if (!t->view_src && !params.count(t)) { g += GGML_PAD(ggml_backend_buft_get_alloc_size(bt, t), ggml_backend_buft_get_alignment(bt));   /* (as plan_need() counts it, widen round 13) */
+							if (getenv("SKEIN_GGML_MEMDUMP")) fprintf(stderr, "[memdump] check: a plan's own tensor %s %zu\n", ggml_type_name(t->type), ggml_nbytes(t)); }
 				*pl->step_graph = g;
 			}
 			if (getenv("SKEIN_GGML_MEMDUMP")) fprintf(stderr, "[memdump] check graph (step_workspace): %d nodes, laid out in %zu bytes with the plan's own tensors\n", ggml_graph_n_nodes(pl->gf), g);
