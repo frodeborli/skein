@@ -7,9 +7,11 @@
  *        prompt_tok_s is the mean of the warm runs, as llama-bench measures it (it warms up first). The first run compiles (first_run_s, the
  *        cold figure) and the second captures the run's CUDA graph (second_run_s), so the warm runs are the third on (with 2 runs: the second)
  *   php skein.php greedy <model> <prompts.json> [new tokens, 128]   the greedy tokens of each of the eight greedy prompts
- * SKEIN_PROJECT='cuda:0=6500M, cuda:1=6500M' loads the model into a project of those devices (each at most its budget) instead of SKEIN_DEVICE.
- * <model>: a GGUF file (Float32 activations, its own block formats) or a model directory, its dense weights held in the checkpoint's dtype (bfloat16:
+ * SKEIN_PROJECT='cuda:0=6500M, cuda:1=6500M' loads the model into a project of those devices (each at most its budget), on the first of them;
+ * SKEIN_DEVICES='ggml:ggml-cuda:0,ggml:ggml-cuda:1' places the Generator over those targets (the Generator option devices, no timing trial).
+ * <model>: a GGUF file (Float32 activations, its own block formats, dense Float16/BFloat16 weights held as they are) or a model directory, its dense weights held in the checkpoint's dtype (bfloat16:
  * BFloat16; a 4-bit checkpoint: Float16, its scales' dtype). PLAN_OPTS='{"...": ...}' adds plan options (the specialised kernels switched off).
+ * EXPLAIN=1: the explanation of the step graph's placement (Project::explain()) on stderr at the end.
  * BATCH_STATS=1 (batch): after each B, the dynamic batching's measures (Project::stats(): busy and idle shares, pass times, the callers' turnaround) on stderr.
  * prompts.json: prompts.py's (the model's own tokenizer's ids).
  */
@@ -20,10 +22,13 @@ $P = json_decode(file_get_contents($pf), true, 8, JSON_THROW_ON_ERROR);
 $device = getenv('SKEIN_DEVICE') ?: 'ggml-cuda:0';
 $opts = ['backend' => 'ggml', 'device' => $device];
 $project = null;
-if ($pd = getenv('SKEIN_PROJECT')) { $project = new Skein\Project($pd); $opts = []; }   // a project's devices string ('cuda:0=6500M, cuda:1=6500M'): the model runs where the project places it
+if ($pd = getenv('SKEIN_PROJECT')) { $project = new Skein\Project($pd); $opts = []; }   // a project's devices string ('cuda:0=6500M, cuda:1=6500M'): its budgets, the first device
+if ($ds = getenv('SKEIN_DEVICES')) $opts = ['backend' => 'auto', 'devices' => explode(',', $ds), 'measure' => false];   // the Generator placed over these targets (in the project's budgets)
 if ($po = getenv('PLAN_OPTS')) $opts = json_decode($po, true, 4, JSON_THROW_ON_ERROR) + $opts;
 $dtype = DType::Float32;
-if (is_dir($file)) {
+if (!is_dir($file)) {   // (a GGUF of dense Float16 or BFloat16 weights, general.file_type 1 or 32: held as they are, as llama.cpp holds them; load()'s Float32 would double them)
+    $dtype = match ((new Skein\gguf\GgufFile($file))->metadata['general.file_type'] ?? 0) { 1 => DType::Float16, 32 => DType::BFloat16, default => DType::Float32 };
+} else {
     $c = json_decode(file_get_contents("$file/config.json"), true, 64, JSON_THROW_ON_ERROR);
     $dtype = isset($c['quantization_config']) ? DType::Float16 : (($c['torch_dtype'] ?? $c['dtype'] ?? '') === 'bfloat16' ? DType::BFloat16 : DType::Float16);
 }
@@ -82,3 +87,4 @@ if ($mode === 'batch') {
         echo json_encode(['prompt' => $k, 'tokens' => $out]), "\n";
     }
 } else { fwrite(STDERR, "usage: php skein.php batch|prefill|greedy <model> <prompts.json> ...\n"); exit(2); }
+if (getenv('EXPLAIN') && isset($gen)) fwrite(STDERR, ($project ?? Skein\Project::default())->explain($gen->graph()) . "\n");   // (EXPLAIN=1: where the step graph ran and why, on stderr)
