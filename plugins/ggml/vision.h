@@ -9,7 +9,7 @@
 struct ggml_backend;
 struct ggml_tensor;
 
-enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6, VIS_GEGLU = 7, VIS_ATTENTION_GRAD = 8, VIS_CROSS_ENTROPY = 9, VIS_CROSS_ENTROPY_GRAD = 10, VIS_CONV2D_GRAD = 11, VIS_BATCH_NORM = 12, VIS_BATCH_NORM_GRAD = 13, VIS_ERF = 14, VIS_LAYER_NORM_GRAD = 15, VIS_GELU_GRAD = 16 };
+enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6, VIS_GEGLU = 7, VIS_ATTENTION_GRAD = 8, VIS_CROSS_ENTROPY = 9, VIS_CROSS_ENTROPY_GRAD = 10, VIS_CONV2D_GRAD = 11, VIS_BATCH_NORM = 12, VIS_BATCH_NORM_GRAD = 13, VIS_ERF = 14, VIS_LAYER_NORM_GRAD = 15, VIS_GELU_GRAD = 16, VIS_MATMUL = 17 };
 enum { VIS_W_F16 = 0, VIS_W_BF16 = 1, VIS_W_F32 = 2 };   /* (VIS_W_F32, widen round 11: a Float32 weight as it is, conv2d's staged path; exact: Float32 products, else TF32) */
 
 struct VisOp {
@@ -46,6 +46,7 @@ struct VisOp {
 	/* q, k, v or the result as [B, T, H, D] (the layout a model has them in before its permute to heads first and after its permute back):
 	 * the kernel reads and writes them there, no copy */
 	bool q_rows_first = false, k_rows_first = false, v_rows_first = false, out_rows_first = false;
+	bool dy_rows_first = false;   /* (attention_grad, widen round 14: dy, and its results with out_rows_first, read and written in that layout too) */
 	/* attention_grad (the fused backward, widen round 7): srcs q [B, H, T, D], k and v [B, Hk, S, D], dy [B, H, T, D] (Float32, contiguous), causal or
 	 * no mask; the result one buffer [dq | dk | dv | lse and Dr [B, H, T] | [B, Hk, 64] (the largest |dy|, in pieces)] (Float32): the fields of attention, Sk the keys S */
 	bool causal = false;
@@ -56,6 +57,12 @@ struct VisOp {
 	/* conv2d_grad (widen round 11): srcs dy [N, O, Ho, Wo], x [N, C, H, W], w [O, C, KH, KW] (Float32, contiguous; conv2d's geometry fields); the result one
 	 * buffer [dx | dw] (Float32). exact: Float32 products (else TF32, as ggml-cuda's Float32 products) */
 	bool exact = false;
+	/* matmul (widen round 14): srcs a [K, M] and b [K, N] in ggml's order (ggml_mul_mat's operands; Float32, or BFloat16 both: half), each a 2-D view
+	 * whose K axis or other axis is the one with unit stride (a transposed view as it is: no copy); the result [M, N] (Float32) = a^T b. mm_ta: a's
+	 * K axis has unit stride (cuBLAS transposes it), mm_lda its other axis's stride in elements; mm_tb: b's other axis has unit stride. M = O, N, K = C;
+	 * exact: Float32 products (else TF32, as ggml-cuda's Float32 products) */
+	bool mm_ta = false, mm_tb = false;
+	int64_t mm_lda = 0, mm_ldb = 0;
 	/* batch_norm (widen round 11): srcs x [N, C, S], weight [C] and bias [C] or none (Float32); the result [y | mean [C] | biased var [C]]. Its
 	 * gradient: srcs dy, x, weight, mean, var; the result [dx | dweight | dbias]. N, C, S, eps, weight, bias */
 };

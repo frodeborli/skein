@@ -1145,6 +1145,8 @@ struct Plan {
 	std::vector<uint64_t> *step_ws = nullptr, *step_scratch = nullptr;   /* (widen round 12, g_step_workspace(): a check translation) per step, what it makes
 	                                                                     * beyond its results, and its own kernels' scratch */
 	int conv_implicit = 0, conv_staged = 0;  /* (round 99) the own convolutions by kernel: the implicit one, the staged columns and a product (g_plan_info) */
+	int matmul_views = 0;   /* (widen round 14) the products vision.cu's VIS_MATMUL computes (own_matmul()) */
+	int matmul_bf16_weights = 0;   /* (widen round 14) of those, the products of a weight the plan's optimizer updates, read as its BFloat16 copy (autocast) */
 	int conv_bf16 = 0;   /* (widen round 13) of those and the conv2d_grads, the ones whose Float32 operands are rounded to BFloat16 in the graph (autocast at 'medium') */
 	int vis_conv_kind = 0;                  /* option conv2d_kernel=gemm | implicit: the staged columns and cuBLAS's product, or the implicit kernel, whatever the shape */
 	bool vis_conv = true, vis_norm = true, vis_up = true, vis_attn = true, vis_linear = true;
@@ -1390,6 +1392,7 @@ int skein_gather_rows(ggml_backend_t be, const float *x, const int32_t *idx, flo
 int skein_q8_round(ggml_backend_t be, const float *x, float *dst, int64_t n);
 int skein_tanh(ggml_backend_t be, const float *x, float *y, int64_t n);
 int skein_select(ggml_backend_t be, const float *c, const float *a, const float *b, float *dst, int64_t n, int c1, int a1, int b1);
+int skein_select_gt(ggml_backend_t be, const float *x, const float *y, const float *a, const float *b, float *dst, int64_t n, int x1, int y1, int a1, int b1);
 int skein_scatter_add_rows(ggml_backend_t be, const float *m, const float *u, const int32_t *idx, float *dst, int64_t R, int64_t M, int64_t N);
 int skein_attn_decode(ggml_backend_t be, const float *q, const void *k, const void *v, const int32_t *sp, float *out, int B, int T, int H, int Hk, int D,
                       int64_t MAX, int64_t s_slot, int64_t s_pos, int64_t s_head, bool f16, float scale, int window);
@@ -1433,6 +1436,7 @@ char quant_head_own[2];
 static_assert(sizeof(ggml_custom_op_params) <= 56 && GGML_MAX_OP_PARAMS >= 60, "add_norm_own's eps after ggml's custom parameters");
 char scatter_rows_own;   /* (widen round 5) srcs m [R, M], u [R, N], indices [N] (I32) as scatter_add_own's, on ggml-cuda: atomicAdd (gdn_slots.cu, skein_scatter_add_rows) */
 char select_own;   /* (round 96) srcs c, a, b (Float32, each n values or one): [n], c != 0 ? a : b (where() on ggml-cuda, from 65536 values) */
+char select_gt_own;   /* (widen round 14) srcs x, y, a, b (Float32, each n values or one): [n], x - y > 0 ? a : b (select of step(x - y): ReLU, its gradient) */
 char tanh_own;       /* (ternary round 4) srcs x (Float32, contiguous): tanh to Float32's accuracy (exact_math.cu), where ggml's is an approximation */
 char q8_round_own;   /* (ternary round 2) srcs x (Float32, contiguous): x through ggml-cuda's Q8_0 quantisation and back (the Q8_1 cast's values, read dequantised) */
 char gather_own;   /* (round 96) srcs x [len, rows] (Float32), idx [k, rows] (Int32): [1, k, rows], x's values at idx per row (topk()'s values on ggml-cuda) */
@@ -1889,6 +1893,111 @@ struct Tr {
 		if (ggml_tensor *r = cuda && !ggml_is_contiguous(t) ? cont_transposed(t) : nullptr) return r;
 		return ggml_cont(g, t);
 	}
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	/* (widen round 14) t, [B, heads, rows, D] in our order, as the permute (copied or not) of a Float32 [B, rows, heads, D]: that, contiguous (a
+	 * model's split into heads). nullptr: not such a permute */
+	/* (widen round 14) a permute's copy (permute() copies every permute that is not contiguous): the permuted view it copied, for a reader that takes
+	 * strided operands (the product of views) */
+	static ggml_tensor *uncopied(ggml_tensor *t) { return t && t->op == GGML_OP_CONT && (t->src[0]->op == GGML_OP_PERMUTE || t->src[0]->op == GGML_OP_TRANSPOSE) ? t->src[0] : t; }
+	ggml_tensor *heads_split(ggml_tensor *t)
+	{
+		ggml_tensor *c = t && t->op == GGML_OP_CONT ? t->src[0] : t;
+		if (!c || c->op != GGML_OP_PERMUTE || c->type != GGML_TYPE_F32) return nullptr;
+		const int32_t *ax = (const int32_t *)c->op_params;
+		if (ax[0] != 0 || ax[1] != 2 || ax[2] != 1 || ax[3] != 3) return nullptr;
+		return cont(c->src[0]);
+	}
+	/* (widen round 14) ggml_mul_mat(wt, x) of computed Float32 values on ggml-cuda as vision.cu's product of views (VIS_MATMUL): wt [K, M] and x [K, ..]
+	 * as they are, a transposed view included, where ggml's product needs K contiguous in both and the translation copied the transpose of one or
+	 * both first (a training step's dW = dy^T x and dx = dy W: 905 copies, 19 ms of SmolLM2's 225 ms step at 4,096 tokens). At 'high' a TF32 product
+	 * (ggml-cuda's own for Float32), Float32 where exact; at 'medium' (a training step's autocast) both operands rounded to BFloat16 in the graph,
+	 * each in the order its bytes lie in (a transposed view: its bytes converted as they are, the view taken again), Float32 sums. nullptr: not
+	 * such a product (a batch of matrices, small sizes, an operand that is not a strided matrix). SKEIN_GGML_NO_OWN_MATMUL=1:
+	 * ggml's product of copies, as before */
+	/* (widen round 14) the held tensors an optimizer step of this plan updates (adamw's first operand): a training step's weights. At 'medium' their
+	 * products are autocast's, BFloat16 (a copy made once a step, shared by the forward's and the backward's products); a model's other weights
+	 * (inference, frozen ones) keep their products. SKEIN_GGML_NO_BF16_WEIGHTS=1: the trained weights' products as a frozen one's */
+	std::vector<int32_t> trained_steps;   /* the steps of the held tensors adamw updates */
+	bool trained_made = false;
+	std::map<std::tuple<const ggml_tensor *, size_t, int64_t, int64_t, size_t>, ggml_tensor *> bf16_copy;   /* (the producer, offset, ne0, ne1, nb1) -> its BFloat16 copy */
+	const ggml_tensor *trained_root(const ggml_tensor *t)
+	{
+		if (!trained_made) {
+			trained_made = true;
+			if (!getenv("SKEIN_GGML_NO_BF16_WEIGHTS"))
+				for (uint32_t k = 0; k < p->nsteps; k++) {
+					const sk_step &st_ = p->steps[k];
+					if (st_.kind != SK_STEP_OP || st_.op != SKOP_ADAMW || !st_.noperands) continue;
+					int32_t q = st_.operands[0];
+					while (q >= 0 && p->steps[q].kind == SK_STEP_OP && (p->steps[q].op == SKOP_RESHAPE || p->steps[q].op == SKOP_CONTIGUOUS)) q = p->steps[q].operands[0];
+					if (q >= 0) trained_steps.push_back(q);
+				}
+		}
+		const ggml_tensor *r = t;
+		while (r->view_src) r = r->view_src;
+		if (r->type != GGML_TYPE_F32 || !ggml_is_contiguous(r)) return nullptr;
+		for (int32_t q : trained_steps) {   /* (the steps' tensors read when asked: an input's tensor may be made after the first product) */
+			const ggml_tensor *u = v[q].t;
+			while (u && u->view_src) u = u->view_src;
+			if (u == r) return r;
+		}
+		return nullptr;
+	}
+	ggml_tensor *own_matmul(ggml_tensor *wt, ggml_tensor *x, int prec, bool exact)
+	{
+		if (!cuda || exact || getenv("SKEIN_GGML_NO_OWN_MATMUL") || prec > SK_PRECISION_HIGH || wt->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32) return nullptr;
+		/* (a model's own weight: its products as before at 'medium', TF32 (bf16_product's rule: inference keeps its weights' products), only the
+		 * copy of its transpose gone; a weight this plan's optimizer updates: autocast's, as an activation) */
+		bool weight = false, trained_w = false;
+		for (ggml_tensor *t : { wt, x }) {
+			const bool held = param_of.count(t) || (t->view_src && param_of.count(t->view_src));
+			if (prec <= SK_PRECISION_MEDIUM && trained_root(t)) trained_w = true;
+			else weight |= held;
+		}
+		if (wt->ne[2] != 1 || wt->ne[3] != 1 || x->ne[0] != wt->ne[0]) return nullptr;
+		const int64_t K = wt->ne[0], M = wt->ne[1];
+		if (ggml_is_contiguous(x)) x = ggml_reshape_2d(g, x, K, ggml_nelements(x) / K);
+		else if (x->ne[2] != 1 || x->ne[3] != 1) return nullptr;
+		const int64_t N = x->ne[1];
+		if (M < 64 || N < 64 || K < 64 || M > INT32_MAX || N > INT32_MAX || K > INT32_MAX) return nullptr;
+		/* an operand's layout: 1, its K axis of unit stride (rows of K); 2, its other axis (a transposed view); 0 neither. dense: no gaps */
+		auto lay = [](const ggml_tensor *t, int64_t *ld, bool *dense) {
+			const size_t e = ggml_type_size(t->type);
+			if (t->nb[0] == e && t->nb[1] % e == 0 && t->nb[1] >= e * (size_t)t->ne[0]) { *ld = (int64_t)(t->nb[1] / e); *dense = *ld == t->ne[0]; return 1; }
+			if (t->nb[1] == e && t->nb[0] % e == 0 && t->nb[0] >= e * (size_t)t->ne[1]) { *ld = (int64_t)(t->nb[0] / e); *dense = *ld == t->ne[1]; return 2; }
+			return 0;
+		};
+		int64_t lda, ldb;
+		bool da, db;
+		const int la = lay(wt, &lda, &da), lb = lay(x, &ldb, &db);
+		if (!la || !lb || lda > INT32_MAX || ldb > INT32_MAX) return nullptr;
+		const bool half = prec <= SK_PRECISION_MEDIUM && !weight;
+		if (half) {
+			if (!da || !db) return nullptr;
+			/* (the bytes in their own order converted, then the operand's view of them again: a contiguous conversion, not a transposing copy) */
+			auto to16 = [&](ggml_tensor *t, int l) {
+				ggml_tensor *k = l == 1 ? t : ggml_transpose(g, t);   /* (K contiguous: its rows) */
+				/* (a value read by two products, a weight by the forward's and dx's, an activation by the forward's and dW's, dy by dx's and dW's:
+				 * converted once, its copy kept for both, as autocast's cast cache; keyed by the node that made the bytes (not the root of the
+				 * views: an in-place operation's result is another value in the same memory), the offset and the shape) */
+				const ggml_tensor *n = k;
+				while (n->op == GGML_OP_VIEW || n->op == GGML_OP_RESHAPE || n->op == GGML_OP_TRANSPOSE || n->op == GGML_OP_PERMUTE) n = n->src[0];
+				ggml_tensor *&c = bf16_copy[{ n, k->view_src ? k->view_offs : 0, k->ne[0], k->ne[1], k->nb[1] }];
+				if (!c) c = ggml_cast(g, k, GGML_TYPE_BF16);
+				return l == 1 ? c : ggml_transpose(g, c);
+			};
+			wt = to16(wt, la); x = to16(x, lb);
+		}
+		VisOp op;
+		op.kind = VIS_MATMUL; op.O = M; op.N = N; op.C = K; op.half = half; op.exact = false;
+		op.mm_ta = la == 1; op.mm_tb = lb == 2; op.mm_lda = lda; op.mm_ldb = ldb;
+		if (!check) { pl->matmul_views++; if (half && trained_w) pl->matmul_bf16_weights++; }
+		pl->vis_ops.push_back(op);
+		pl->own_ops = true;
+		ggml_tensor *args[2] = { wt, x };
+		return ggml_custom_4d(g, GGML_TYPE_F32, M, N, 1, 1, args, 2, own_op_cpu, 1, &pl->vis_ops.back());
+	}
+#endif
 	/* (widen round 6) a view of contiguous bytes whose axes, adjacent ones in memory merged, are [b][a] or [b][a][c] of the bytes' [a][b][c]: made
 	 * contiguous as the transpose of a 3-dimensional view of the bytes, which ggml-cuda copies with its tiled transpose kernel. Its condition
 	 * (a source of ne[3] 1, the matrices packed) left the transposes of 4-dimensional values, [S, T, H, B] probabilities and the permutes of
@@ -2060,6 +2169,17 @@ struct Tr {
 				ggml_tensor *f = ggml_nelements(x) == 1 ? f32(x) : full_f32(x, ne);
 				return ggml_reshape_1d(g, cont(f), ggml_nelements(f));
 			};
+			/* (widen round 14) c the step of a difference x - y (max(x, 0) and the masks of its gradient, made of ReLU: a full tensor of the scalar, the
+			 * difference, its step and the select, four passes over the values of each of ResNet-50's 98 ReLUs and their gradients): one kernel
+			 * that compares as step() does. SKEIN_GGML_NO_SELECT_GT=1: the step as a value */
+			ggml_tensor *d = c->op == GGML_OP_UNARY && ggml_get_unary_op(c) == GGML_UNARY_OP_STEP && c->type == GGML_TYPE_F32 ? c->src[0] : nullptr;
+			if (d && d->op == GGML_OP_SUB && d->src[0]->type == GGML_TYPE_F32 && d->src[1]->type == GGML_TYPE_F32 && ggml_nelements(d) == n && !getenv("SKEIN_GGML_NO_SELECT_GT")) {
+				auto one = [](ggml_tensor *x) { return x->op == GGML_OP_REPEAT && ggml_nelements(x->src[0]) == 1 ? x->src[0] : x; };   /* (a broadcast scalar as its one value) */
+				ggml_tensor *args4[4] = { op(one(d->src[0])), op(one(d->src[1])), op(a), op(b) };
+				ggml_tensor *f = ggml_custom_4d(g, GGML_TYPE_F32, n, 1, 1, 1, args4, 4, own_op_cpu, 1, &select_gt_own);
+				pl->own_ops = true;
+				return ggml_reshape_4d(g, f, ne[0], ne[1], ne[2], ne[3]);
+			}
 			ggml_tensor *args[3] = { op(c), op(a), op(b) };
 			ggml_tensor *f = ggml_custom_4d(g, GGML_TYPE_F32, n, 1, 1, 1, args, 3, own_op_cpu, 1, &select_own);
 			pl->own_ops = true;
@@ -4137,8 +4257,31 @@ bool Tr::step(uint32_t i)
 			wt = host_weight(gtype(dst), wne, std::move(f), key);
 		} else {
 			ggml_tensor *b = f32(v[s.operands[1]].t);
+#ifdef SKEIN_GGML_CUDA_KERNELS
+			if (O(0).t && O(0).t->type == GGML_TYPE_F32 && a.dtype == SK_FLOAT32 && bs.dtype == SK_FLOAT32 && b->type == GGML_TYPE_F32) {
+				ggml_tensor *xo = uncopied(O(0).t);
+				if (ggml_tensor *own = own_matmul(ggml_transpose(g, uncopied(b)), xo, sk_step_precision(p, &s), exact)) {
+					const int64_t *xn = xo->ne;
+					r = as_dt(ggml_is_contiguous(xo) ? ggml_reshape_4d(g, own, own->ne[0], xn[1], xn[2], xn[3]) : own, dt);
+					break;
+				}
+			}
+#endif
 			wt = copy(ggml_transpose(g, b));
 		}
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		/* (widen round 14) a weight as it is (the transpose of the product's operand, or a captured one's) and an activation that is a transposed view:
+		 * the product of views, not a copy of the activation (x^T W^T, a training step's gradient of a product by its first operand) */
+		if (!direct && !mmq_pad && !post && O(0).t && O(0).t->type == GGML_TYPE_F32 && a.dtype == SK_FLOAT32 && bs.dtype == SK_FLOAT32
+			&& (!ggml_is_contiguous(uncopied(O(0).t)) || !ggml_is_contiguous(uncopied(wt)) || (sk_step_precision(p, &s) <= SK_PRECISION_MEDIUM && trained_root(wt)))) {
+			ggml_tensor *xo = uncopied(O(0).t);
+			if (ggml_tensor *own = own_matmul(uncopied(wt), xo, sk_step_precision(p, &s), exact)) {
+				const int64_t *xn = xo->ne;
+				r = as_dt(ggml_is_contiguous(xo) ? ggml_reshape_4d(g, own, own->ne[0], xn[1], xn[2], xn[3]) : own, dt);
+				break;
+			}
+		}
+#endif
 		ggml_tensor *xa = cont(direct ? v[p->steps[a.operands[0]].operands[0]].t : O(0).t);   /* a Float16 activation as it is: the product accumulates in Float32 either way */
 		bool bf16_product = false;   /* (below: a large product at precision medium on the tensor cores in BFloat16) */
 		/* (ggml-cuda gives every product of a Float16 activation to cuBLAS, which at Float32 precision first copies the whole weight to Float32: a
@@ -5544,15 +5687,26 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		if (cuda && pl->vis_attn_grad && s.noperands == 4 && D == Dv && skein_vision_attention_grad_has(D) && Hq * T * D <= INT32_MAX && Hk * S * D <= INT32_MAX) {
 			VisOp op;
 			op.kind = VIS_ATTENTION_GRAD; op.B = B; op.Hq = Hq; op.Hk = Hk; op.T = T; op.Sk = S; op.D = D; op.attn_scale = scale; op.causal = attr_i(s, "causal", 0) != 0;
+			/* (widen round 14) an operand that is the permute of [B, rows, heads, D] to heads first (a model's split into heads, and the gradient
+			 * of its join) read where it is; with q, k and v so, the gradients written as [B, rows, heads, D] and given as the permute of that (the
+			 * model's permute back is then a view): 19 copies a layer of SmolLM2's step, 19 of its 225 ms. SKEIN_GGML_NO_ATTN_GRAD_VIEWS=1: copies */
+			const bool no_views = getenv("SKEIN_GGML_NO_ATTN_GRAD_VIEWS") != nullptr;
+			ggml_tensor *q2 = no_views ? nullptr : heads_split(O(0).t), *k2 = no_views ? nullptr : heads_split(O(1).t), *v2 = no_views ? nullptr : heads_split(O(2).t), *d2 = no_views ? nullptr : heads_split(O(3).t);
+			op.q_rows_first = q2; op.k_rows_first = k2; op.v_rows_first = v2; op.dy_rows_first = d2; op.out_rows_first = q2 && k2 && v2;
 			pl->vis_ops.push_back(op);
 			pl->own_ops = true;
-			ggml_tensor *args[4] = { q, k, vv, dy };
+			ggml_tensor *args[4] = { q2 ? q2 : q, k2 ? k2 : k, v2 ? v2 : vv, d2 ? d2 : dy };
 			const int64_t nq = B * Hq * T * D, nk = B * Hk * S * D;
 			ggml_tensor *r = ggml_custom_4d(g, GGML_TYPE_F32, nq + 2 * nk + 2 * B * Hq * T + B * Hk * 64, 1, 1, 1, args, 4, own_op_cpu, 1, &pl->vis_ops.back());   /* [dq | dk | dv | lse, Dr | pass 0's 64 pieces of |dy|'s largest a key head (vision.cu, AG_SPLIT)] */
 			const size_t f = sizeof(float);
-			res[i] = { { ggml_view_4d(g, r, D, T, Hq, B, D * f, T * D * f, Hq * T * D * f, 0), SK_FLOAT32 },
-			           { ggml_view_4d(g, r, D, S, Hk, B, D * f, S * D * f, Hk * S * D * f, nq * f), SK_FLOAT32 },
-			           { ggml_view_4d(g, r, D, S, Hk, B, D * f, S * D * f, Hk * S * D * f, (nq + nk) * f), SK_FLOAT32 } };
+			if (op.out_rows_first)
+				res[i] = { { ggml_view_4d(g, r, D, T, Hq, B, Hq * D * f, D * f, T * Hq * D * f, 0), SK_FLOAT32 },
+				           { ggml_view_4d(g, r, D, S, Hk, B, Hk * D * f, D * f, S * Hk * D * f, nq * f), SK_FLOAT32 },
+				           { ggml_view_4d(g, r, D, S, Hk, B, Hk * D * f, D * f, S * Hk * D * f, (nq + nk) * f), SK_FLOAT32 } };
+			else
+				res[i] = { { ggml_view_4d(g, r, D, T, Hq, B, D * f, T * D * f, Hq * T * D * f, 0), SK_FLOAT32 },
+				           { ggml_view_4d(g, r, D, S, Hk, B, D * f, S * D * f, Hk * S * D * f, nq * f), SK_FLOAT32 },
+				           { ggml_view_4d(g, r, D, S, Hk, B, D * f, S * D * f, Hk * S * D * f, (nq + nk) * f), SK_FLOAT32 } };
 			return true;
 		}
 #endif
@@ -5648,7 +5802,10 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		v[i] = { as_dt(ggml_silu_back(g, f32(cont(O(0).t)), f32(cont(O(1).t))), s.dtype), s.dtype };
 		return true;
 	case SKOP_ROPE_GRAD: {   /* dy, x, positions, freq_factors: ROPE_BACK of dy ([D, H, T] in ggml, as the forward ROPE), the same parameters */
-		ggml_tensor *dy = copy(ggml_permute(g, f32(O(0).t), 0, 2, 1, 3));   /* [D, H, T, 1] */
+		/* (widen round 14) on ggml-cuda dy's permute as a view where it is contiguous (dy the fused attention backward's gradient, written in the model's
+		 * layout), and the result given as the permuted view (the model's permute back reads it as it is) */
+		const bool rviews = cuda && !getenv("SKEIN_GGML_NO_ATTN_VIEWS");
+		ggml_tensor *dy = rviews ? cont(ggml_permute(g, f32(O(0).t), 0, 2, 1, 3)) : copy(ggml_permute(g, f32(O(0).t), 0, 2, 1, 3));   /* [D, H, T, 1] */
 		int64_t D = dy->ne[0], rd = attr_i(s, "rotary_dim", 0);
 		ggml_tensor *pos = cont(O(2).t), *ff = s.noperands > 3 ? f32(cont(O(3).t)) : nullptr;
 		if (pos->type != GGML_TYPE_I32) return no("rope_grad: positions of type %s", ggml_type_name(pos->type));
@@ -5656,7 +5813,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		ggml_tensor *r = ggml_rope_ext_back(g, dy, ggml_n_dims(pos) == 1 ? pos : ggml_reshape_1d(g, pos, ggml_nelements(pos)), ff, (int)(rd ? rd : D), il ? 0 : GGML_ROPE_TYPE_NEOX, 0,
 			(float)attr_f(s, "theta", 10000.0), 1.0f, 0.0f, (float)attr_f(s, "attn_factor", 1.0), 0.0f, 0.0f);
 		if (!runs(r)) return no("rope_grad: ggml's ROPE_BACK does not run these shapes here");
-		v[i] = { as_dt(copy(ggml_permute(g, r, 0, 2, 1, 3)), s.dtype), s.dtype };
+		v[i] = { as_dt(rviews ? ggml_permute(g, r, 0, 2, 1, 3) : copy(ggml_permute(g, r, 0, 2, 1, 3)), s.dtype), s.dtype };
 		return true;
 	}
 	case SKOP_CROSS_ENTROPY: case SKOP_CROSS_ENTROPY_GRAD: {   /* the labels one-hot [V, N] (Float32: indices below 2^24, the claim checks it) */
@@ -5768,7 +5925,13 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		const sk_step &ps = p->steps[s.operands[0]];
 		auto swap12 = [](const sk_step &t) { return t.kind == SK_STEP_OP && t.op == SKOP_PERMUTE_DIMS && t.ndim == 4 && t.iv[0] == 0 && t.iv[1] == 2 && t.iv[2] == 1 && t.iv[3] == 3; };
 		bool perm = swap12(ps) && uses[s.operands[0]] == 1;
-		ggml_tensor *X = perm ? v[ps.operands[0]].t : ggml_permute(g, O(0).t, 0, 2, 1, 3);   /* [D, H, T, 1] */
+		ggml_tensor *X = perm ? v[ps.operands[0]].t : nullptr;
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		/* (widen round 14) the permute read by others too (a training step's: its gradient reads it): the [B, T, H, D] it was copied from, not the copy
+		 * permuted back and copied again (two copies of each q and k a layer) */
+		if (!X && cuda && !getenv("SKEIN_GGML_NO_ATTN_VIEWS")) X = heads_split(O(0).t);
+#endif
+		if (!X) X = ggml_permute(g, O(0).t, 0, 2, 1, 3);   /* [D, H, T, 1] */
 		X = f32(cont(X));
 		int64_t D = X->ne[0], rd = attr_i(s, "rotary_dim", 0);
 		ggml_tensor *pos = cont(O(1).t), *ff = s.noperands > 2 ? f32(cont(O(2).t)) : nullptr;
@@ -5926,8 +6089,17 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		} else if (mask && S < T) mf = ggml_cast(g, mask, GGML_TYPE_F32);   /* (causal with fewer keys than queries: the first rows see none) */
 		/* a row that sees no key: NaN, as the reference's softmax of nothing (flash attention gives 0 there): log(the keys it sees) * 0, -inf * 0 */
 		ggml_tensor *nan_rows = mf ? ggml_scale(g, ggml_log(g, ggml_sum_rows(g, ggml_exp(g, mf))), 0.0f) : nullptr;   /* [1, T, H or 1, B or 1]: 0, or NaN */
-		ggml_tensor *o = ggml_flash_attn_ext(g, q, k, vv, fa_mask(mask, q), scale, 0.0f, (float)attr_f(s, "softcap", 0.0));
+		/* (widen round 14) on ggml-cuda q, k and v as they are: its flash attention reads strided operands, so the permute of a model's [B, rows,
+		 * heads, D] to heads first is no copy (SKEIN_GGML_NO_ATTN_VIEWS=1: copies) */
+		const bool no_views = getenv("SKEIN_GGML_NO_ATTN_VIEWS") != nullptr;
+		const bool views = cuda && !no_views && O(0).t->type == GGML_TYPE_F32;
+		auto fa_in = [](ggml_tensor *t) { return t->op == GGML_OP_CONT && t->src[0]->op == GGML_OP_PERMUTE ? t->src[0] : t; };   /* (a copied permute: the permute) */
+		ggml_tensor *o = ggml_flash_attn_ext(g, views ? fa_in(O(0).t) : q, views ? fa_in(O(1).t) : k, views ? fa_in(O(2).t) : vv, fa_mask(mask, q), scale, 0.0f, (float)attr_f(s, "softcap", 0.0));
 		ggml_flash_attn_ext_set_prec(o, GGML_PREC_F32);
+		if (views && !ggml_backend_supports_op(backend_of(pl->dev), o)) {
+			o = ggml_flash_attn_ext(g, q, k, vv, fa_mask(mask, q), scale, 0.0f, (float)attr_f(s, "softcap", 0.0));
+			ggml_flash_attn_ext_set_prec(o, GGML_PREC_F32);
+		}
 		if (!ggml_backend_supports_op(backend_of(pl->dev), o)) {   /* not on this device (ggml-cuda: a head dimension of 512 with Float32 keys, as an SD VAE's
 			                                                         * one-head attention): the scores, their softmax and the product with v, in Float32 */
 			ggml_tensor *kq = ggml_soft_max_ext(g, ggml_mul_mat(g, f32(k), q), mask, scale, 0.0f);   /* [S, T, H, B] */
@@ -5936,7 +6108,9 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			v[i] = { as_dt(r, dt), dt };
 			return true;
 		}
-		/* o: [Dv, H, T, B] -> ours [B, H, T, Dv] */
+		/* o: [Dv, H, T, B] -> ours [B, H, T, Dv]. (widen round 14) On ggml-cuda as the permuted view: a model's permute back to [B, rows, heads, Dv]
+		 * is then no copy, where it was two */
+		if (views && !nan_rows) { v[i] = { as_dt(ggml_permute(g, o, 0, 2, 1, 3), dt), dt }; return true; }
 		o = copy(ggml_permute(g, o, 0, 2, 1, 3));
 		if (nan_rows) o = ggml_add(g, o, nan_rows);
 		v[i] = { as_dt(ggml_reshape_4d(g, o, Dv, T, H, B), dt), dt };
@@ -7207,6 +7381,15 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 		if (custom_params(t).userdata == &scatter_rows_own) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			if (skein_scatter_add_rows(pl->be, (const float *)x->data, (const float *)t->src[1]->data, (const int32_t *)t->src[2]->data, (float *)t->data, x->ne[0], x->ne[1], t->src[2]->ne[0]) != 0) return GGML_STATUS_FAILED;
+			continue;
+#else
+			return GGML_STATUS_FAILED;
+#endif
+		}
+		if (custom_params(t).userdata == &select_gt_own) {
+#ifdef SKEIN_GGML_CUDA_KERNELS
+			if (skein_select_gt(pl->be, (const float *)t->src[0]->data, (const float *)t->src[1]->data, (const float *)t->src[2]->data, (const float *)t->src[3]->data, (float *)t->data, t->ne[0],
+			                    ggml_nelements(t->src[0]) == 1, ggml_nelements(t->src[1]) == 1, ggml_nelements(t->src[2]) == 1, ggml_nelements(t->src[3]) == 1) != 0) return GGML_STATUS_FAILED;
 			continue;
 #else
 			return GGML_STATUS_FAILED;
@@ -9045,8 +9228,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	snprintf(b, sizeof b, "},\"q2s_rows\":\"%lld:%lld\",\"q4k_mma_rows\":\"%lld:%lld\",\"awq_mmq_from\":%lld,\"quant_head\":%s,\"quant_head_sigmas\":%g,\"f16_sums\":%s,\"q4k_mma_sums\":\"%s\",", (long long)pl->q2s_from, (long long)pl->q2s_to, (long long)pl->mma_from, (long long)pl->mma_to,
 		(long long)pl->awq_mmq_from, pl->quant_head ? "true" : "false", (double)pl->quant_head_sigmas, pl->f16_sums ? "true" : "false", pl->q4k_ordered ? "ordered" : "atomic");
 	k += b;
-	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
-		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
+	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"matmul_views\":%d,\"matmul_bf16_weights\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
+		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->matmul_views, pl->matmul_bf16_weights, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
 	k += b;
 	snprintf(b, sizeof b, "\"tanh\":\"%s\",\"slots\":\"%d%d\",\"add_norm\":%s,\"run_graph\":%s,\"map_lookups\":%s,", pl->tanh_own_used ? "own" : "ggml", pl->conv_slots, pl->gdn_slots, pl->add_norm ? "true" : "false", pl->run_graph ? "true" : "false", pl->map_lookups ? "true" : "false");
 	k += b;

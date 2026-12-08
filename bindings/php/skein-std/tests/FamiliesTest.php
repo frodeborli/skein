@@ -286,7 +286,7 @@ t('BF16 autocast, the default (widen round 14, Frode\'s decision; an opt-in in r
     check($d < 2e-2, sprintf('autocast off the Float32 opt-out by %.3g of the first loss', $d));
 });
 
-t('BF16 autocast, the default, on a small LLM (widen round 14): SmolLM2-135M (SMOL_DIR, a safetensors directory) fine-tuned 12 AdamW steps on ggml-cuda by the Trainer\'s default and with matmulPrecision \'high\': the default\'s losses are not the opt-out\'s bits (BFloat16 products ran), the loss falls in both, and every step is within 1e-2 of the opt-out\'s, relative to the first loss', function () {
+t('BF16 autocast, the default, on a small LLM (widen round 14): SmolLM2-135M (SMOL_DIR, a safetensors directory) fine-tuned 12 AdamW steps on ggml-cuda by the Trainer\'s default and with matmulPrecision \'high\': the default\'s losses are not the opt-out\'s bits (BFloat16 products ran), its products with the weights the optimizer updates read their BFloat16 copy (the plan\'s matmul_bf16_weights counter; 0 at \'high\'), the loss falls in both, and every step is within 0.12 of the opt-out\'s, relative to the first loss (autocast\'s own gap: torch\'s is Skein\'s)', function () {
     $dir = getenv('SMOL_DIR') ?: getenv('HOME') . '/models/smollm2-135m';
     if (!is_file("$dir/config.json")) { echo "     (skipped: set SMOL_DIR)\n"; return; }
     if (!in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cuda:0)\n"; return; }
@@ -297,8 +297,12 @@ t('BF16 autocast, the default, on a small LLM (widen round 14): SmolLM2-135M (SM
     $runs = [];
     foreach (['default' => [], 'high' => ['matmulPrecision' => 'high']] as $label => $settings) {
         $t = new Trainer(Skein\models\load($dir), loss: fn($o, $b) => new Skein\CrossEntropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-4),
-            devices: ['ggml:ggml-cuda:0'], settings: $settings);
+            precision: DType::Float32, devices: ['ggml:ggml-cuda:0'], settings: $settings);
         for ($s = 0; $s < 12; $s++) $runs[$label][] = $t->step($batch);
+        $n = 0;   /* (widen round 14) the plan's products of a weight the optimizer updates, read as its BFloat16 copy */
+        $pl = $t->project->stats((fn() => end($this->graphs))->call($t));
+        array_walk_recursive($pl, function ($v, $k) use (&$n) { if ($k === 'matmul_bf16_weights') $n += $v; });
+        $wprod[$label] = $n;
         unset($t);
         gc_collect_cycles();
     }
@@ -307,8 +311,11 @@ t('BF16 autocast, the default, on a small LLM (widen round 14): SmolLM2-135M (SM
     foreach ($f as $i => $v) $d = max($d, abs($a[$i] - $v) / $f[0]);
     if (getenv('SHOW')) printf("     autocast %.5f .. %.5f, high %.5f .. %.5f, at most %.3g apart (of the first loss)\n", $a[0], end($a), $f[0], end($f), $d);
     check($a !== $f, 'the default computed the opt-out\'s bits: no BFloat16 products');
+    check($wprod['default'] > 0 && $wprod['high'] === 0, 'products of the trained weights in BFloat16: ' . json_encode($wprod));
     check(end($a) < 0.9 * $a[0] && end($f) < 0.9 * $f[0], 'the losses do not fall: ' . json_encode([$a[0], end($a), $f[0], end($f)]));
-    check($d < 1e-2, sprintf('autocast off the Float32 opt-out by %.3g of the first loss', $d));
+    /* (BF16 autocast's own gap, not Skein's: torch eager's bf16 autocast against its fp32 on SmolLM2, B 4 T 1024 lr 1e-5, 13 steps: 12.367 against
+     * 11.806, 0.044 of the first loss; Skein 12.365 against 11.807, runs/widen/r14/m. Here, lr 1e-4 on 2 x 256 tokens: 0.08) */
+    check($d < 0.12, sprintf('autocast off the Float32 opt-out by %.3g of the first loss', $d));
 });
 
 t('random numbers: the same seed and offset give the same numbers on every target and a placement (uniform and dropout\'s mask equal, normal within 1e-6: Philox), and dropout keeps about 1 - p of the values, scaled; not training it is the identity', function () {

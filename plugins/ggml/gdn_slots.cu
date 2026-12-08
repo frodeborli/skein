@@ -382,6 +382,25 @@ extern "C" int skein_select(ggml_backend_t be, const float *c, const float *a, c
 	return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }
 
+/* (widen round 14) dst[i] = x[i] - y[i] > 0 ? a[i] : b[i] (where(step(x - y), a, b) in one pass: the difference and its comparison as ggml's sub and
+ * step compute them) */
+static __global__ void skein_select_gt_kernel(const float *x, const float *y, const float *a, const float *b, float *dst, const int64_t n, const bool x1, const bool y1, const bool a1, const bool b1)
+{
+	ggml_cuda_pdl_sync();
+	const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+	if (i >= n) return;
+	const float d = x[x1 ? 0 : i] - y[y1 ? 0 : i];
+	dst[i] = d > 0.0f ? a[a1 ? 0 : i] : b[b1 ? 0 : i];
+}
+
+extern "C" int skein_select_gt(ggml_backend_t be, const float *x, const float *y, const float *a, const float *b, float *dst, int64_t n, int x1, int y1, int a1, int b1)
+{
+	ggml_backend_cuda_context *ctx = (ggml_backend_cuda_context *)be->context;
+	ggml_cuda_set_device(ctx->device);
+	if (n > 0) skein_launch(skein_select_gt_kernel, (unsigned)((n + 255) / 256), 256, 0, ctx->stream(), x, y, a, b, dst, n, x1, y1, a1, b1);
+	return cudaGetLastError() == cudaSuccess ? 0 : 1;
+}
+
 /* (widen round 5) dst = m, then the rows of u added into rows idx[i] of dst (scatter_add along the outer axis: an embedding table's gradient), one
  * thread an element with atomicAdd (sums in no fixed order: deterministic plans keep ggml's GET_ROWS_BACK, whose kernel takes 93 ms for 4096 rows
  * of 576 into a 49152-row table, a thread per column over every index) */
