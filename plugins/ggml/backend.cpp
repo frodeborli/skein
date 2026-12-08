@@ -1151,6 +1151,8 @@ struct Plan {
 	bool gdn_slots = true;                  /* option gdn_slots=off: a slot pool's gated delta states gathered and written back (no gdn_slots.cu) */
 	bool tanh_own_used = false;             /* (ternary round 4) a Tanh of this plan is the plugin's kernel (plan_info "tanh": "own") */
 	bool exact_tanh = true;                 /* (ternary round 4) option exact_tanh=off: ggml-cuda's tanh even where it is an approximation (tanh_exact()) */
+	bool mv16 = true;                       /* (ternary round 7) option mv16=off: a Float16/BFloat16/Float32 weight of few rows times 2 to 16 rows by ggml-cuda's
+	                                         * tile kernel, not the plugin's (mv_f16.cuh) */
 	bool q8k_direct = true;                 /* (ternary round 3) option q8k_direct=off: ggml-cuda's MMQ of a Q4_K/Q5_K weight (more than 8 rows) reads the Q8_1
 	                                         * activation's values dequantised (q8_round), not its source */
 	int64_t q2s_from = 3, q2s_to = 16;      /* (ternary round 2) option q2s_rows=<from>:<to> | none: on ggml-cuda, the activation rows for which a Q2_0
@@ -1347,6 +1349,8 @@ bool skein_q4k_mma_in_range(const void *w, int64_t K, int64_t R0, int64_t R1);
 bool skein_q4k_mma_available(ggml_backend_t be);
 int skein_q4k_mma_mul(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t B, bool det);
 int skein_gemm_f16(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t M);
+int skein_mv16(ggml_backend_t be, const void *w, int wtype, const float *x, float *y, int64_t K, int64_t N, int64_t M);
+bool skein_mv16_takes(ggml_backend_t be, int64_t K, int64_t N, int64_t M);
 size_t skein_awq_bytes(int64_t K, int64_t N);
 size_t skein_q2s_bytes(int64_t K, int64_t N);   /* (ternary.cu) */
 int64_t skein_q2s_groups(int64_t N);
@@ -1421,6 +1425,7 @@ char gather_own;   /* (round 96) srcs x [len, rows] (Float32), idx [k, rows] (In
 char add_norm_own;   /* (round 96) srcs a, b [H, rows] (Float32), the weight [H] or none: [H, rows, 2], the sum a + b and rms_norm(sum) * weight (gdn_slots.cu,
                       * skein_add_rms_norm); eps at op_params + 56 */
 char gemm_f16_own;   /* (round 87) a Float16 weight times many rows as one tensor-core product, summed in Float32 (gemm_f16.cu) */
+char mv16_own;       /* (ternary round 7) a Float16/BFloat16/Float32 weight of few rows times 2 to 16 rows (mv_f16.cuh, gemm_f16.cu) */
 /* (round 91) the own operation of a 4-bit AWQ product (awq.cu, qmv_awq.cuh): srcs x [K, rows] (Float32), the weight's device copy (I8, its layout);
  * userdata &awq_own[det][mv_rows][q8]: the tensor-core kernel's K slices added in order, the rows up to which the mat-vec runs, whether the
  * activation may be rounded to Q8_1 (numerics 'mixed': from the plan's awq_mmq_from rows ggml's MMQ of an exact Q5_0 copy, awq.cu) */
@@ -1924,6 +1929,19 @@ struct Tr {
 			if (in_parts) *in_parts = true;
 			ggml_tensor *args[2] = { xa, wt };
 			return ggml_custom_4d(g, GGML_TYPE_F32, wt->ne[1], xa->ne[1], 1, 1, args, 2, own_op_cpu, 1, &pl->vis_ops.back());
+		}
+#endif
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		/* (ternary round 7) a Float16, BFloat16 or Float32 weight of few rows times 2 to 16 rows: the plugin's kernel (mv_f16.cuh: exact products,
+		 * Float32 sums), whose blocks split K as well, where ggml-cuda's tile kernel would run on fewer blocks than the device has SMs
+		 * (skein_mv16_takes()). Qwen3.5's joined in_proj_a/b (Float32, 96 rows) at 8 rows: 28 us, 48 a step */
+		if (cuda && pl->mv16 && (wt->type == GGML_TYPE_F16 || wt->type == GGML_TYPE_BF16 || wt->type == GGML_TYPE_F32) && wt->ne[2] == 1 && wt->ne[3] == 1 && xa->type == GGML_TYPE_F32
+			&& xa->ne[2] == 1 && xa->ne[3] == 1 && xa->ne[1] >= 2 && xa->ne[1] <= 16 && wt->ne[0] % 8 == 0 && wt->ne[0] <= INT32_MAX && wt->ne[1] <= INT32_MAX
+			&& ggml_is_contiguous(xa) && ggml_is_contiguous(wt) && xa->view_offs % 16 == 0 && wt->view_offs % 16 == 0
+			&& pl->be && skein_mv16_takes(pl->be, wt->ne[0], wt->ne[1], xa->ne[1])) {
+			ggml_tensor *args[2] = { xa, wt };
+			pl->own_ops = true;
+			return ggml_custom_4d(g, GGML_TYPE_F32, wt->ne[1], xa->ne[1], 1, 1, args, 2, own_op_cpu, 1, &mv16_own);
 		}
 #endif
 		if (cuda && (wt->type == GGML_TYPE_F16 || wt->type == GGML_TYPE_BF16) && wt->ne[2] == 1 && wt->ne[3] == 1 && xa->type == GGML_TYPE_F32
@@ -6713,6 +6731,14 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 #endif
 			}
 		}
+		if (custom_params(t).userdata == &mv16_own) {
+#ifdef SKEIN_GGML_CUDA_KERNELS
+			if (skein_mv16(pl->be, w->data, (int)w->type, (const float *)x->data, (float *)t->data, x->ne[0], t->ne[0], t->ne[1]) != 0) return GGML_STATUS_FAILED;
+			continue;
+#else
+			return GGML_STATUS_FAILED;
+#endif
+		}
 		if (custom_params(t).userdata == &gemm_f16_own) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			if (skein_gemm_f16(pl->be, w->data, (const float *)x->data, (float *)t->data, x->ne[0], t->ne[0], t->ne[1]) != 0) return GGML_STATUS_FAILED;
@@ -7961,6 +7987,11 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		std::string v = options[i] + 11;
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
 		pl->exact_tanh = !(v == "off" || v == "false" || v == "0");
+	}
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "mv16=", 5)) {
+		std::string v = options[i] + 5;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		pl->mv16 = !(v == "off" || v == "false" || v == "0");
 	}
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "gdn_slots=", 10)) {
 		std::string v = options[i] + 10;
