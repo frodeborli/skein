@@ -424,14 +424,14 @@ Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim
 
 /* ---- substitution (with_inputs, decompositions) ---- */
 
-static sk_expr *value_node(sk_context *ctx, const sk_value &v)
+static sk_expr *value_node(sk_context *ctx, const sk_operand &v)
 {
 	switch (v.kind) {
-	case SK_VALUE_EXPR: return v.u.expr ? retain(v.u.expr) : nullptr;
-	case SK_VALUE_TENSOR: return tensor_new(ctx, v.u.tensor);
-	case SK_VALUE_INT: return constant_new(ctx, 2, v.u.i, (double)v.u.i, -1);
-	case SK_VALUE_FLOAT: return constant_new(ctx, 3, 0, v.u.f, -1);
-	case SK_VALUE_BOOL: return constant_new(ctx, 1, v.u.b, v.u.b, -1);
+	case SK_OPERAND_EXPR: return v.u.expr ? retain(v.u.expr) : nullptr;
+	case SK_OPERAND_TENSOR: return tensor_new(ctx, v.u.tensor);
+	case SK_OPERAND_INT: return constant_new(ctx, 2, v.u.i, (double)v.u.i, -1);
+	case SK_OPERAND_FLOAT: return constant_new(ctx, 3, 0, v.u.f, -1);
+	case SK_OPERAND_BOOL: return constant_new(ctx, 1, v.u.b, v.u.b, -1);
 	}
 	return nullptr;
 }
@@ -1332,7 +1332,7 @@ static bool check_dims(sk_graph *g, const sk_binding *bindings, size_t n)
 		const DLManagedTensorVersioned *t = nullptr;
 
 		if (!x->dim_names) continue;
-		for (size_t i = 0; i < n; i++) if (bindings[i].name && g->in_names[q] == bindings[i].name && bindings[i].value.kind == SK_VALUE_TENSOR) t = bindings[i].value.u.tensor;
+		for (size_t i = 0; i < n; i++) if (bindings[i].name && g->in_names[q] == bindings[i].name && bindings[i].value.kind == SK_OPERAND_TENSOR) t = bindings[i].value.u.tensor;
 		if (!t) continue;
 		for (int i = 0; i < x->t.ndim && i < t->dl_tensor.ndim; i++) {
 			if (!x->dim_names[i]) continue;
@@ -1871,7 +1871,7 @@ static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings
 		rp.ins.assign(m.map.size(), nullptr);
 		for (size_t i = 0; i < m.map.size() && same; i++) {
 			const sk_binding &z = bindings[m.map[i]];
-			if (!z.name || (z.name != m.name_ptrs[i] && strcmp(z.name, m.eb->names[i].c_str())) || z.value.kind != SK_VALUE_TENSOR || !z.value.u.tensor) same = false;
+			if (!z.name || (z.name != m.name_ptrs[i] && strcmp(z.name, m.eb->names[i].c_str())) || z.value.kind != SK_OPERAND_TENSOR || !z.value.u.tensor) same = false;
 			else rp.ins[i] = z.value.u.tensor;
 		}
 		if (same) {
@@ -1927,7 +1927,7 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 			if (nb && !check_unknown(b, bindings, nb, &g->in_names)) return last_status();
 			return fail(SK_E_VALUE, "Missing input '%s'", b->names[i].c_str());
 		}
-		if (z->value.kind != SK_VALUE_TENSOR || !z->value.u.tensor) return fail(SK_E_TYPE, "Input '%s' must be a tensor", b->names[i].c_str());
+		if (z->value.kind != SK_OPERAND_TENSOR || !z->value.u.tensor) return fail(SK_E_TYPE, "Input '%s' must be a tensor", b->names[i].c_str());
 		if (!check_input(b->prog->steps[b->in_step[i]], b->names[i], z->value.u.tensor)) return last_status();
 		rp.ins[i] = z->value.u.tensor;
 	}
@@ -1991,7 +1991,7 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 				for (int a = 0; a < rp.ins[i]->dl_tensor.ndim; a++) { snprintf(buf, sizeof buf, "%" PRId64 ",", rp.ins[i]->dl_tensor.shape[a]); sc.sig += buf; }
 			}
 			sc.input = [&](const std::string &name) -> const DLManagedTensorVersioned * {
-				for (size_t k = 0; k < nb; k++) if (bindings[k].name && name == bindings[k].name && bindings[k].value.kind == SK_VALUE_TENSOR) return bindings[k].value.u.tensor;
+				for (size_t k = 0; k < nb; k++) if (bindings[k].name && name == bindings[k].name && bindings[k].value.kind == SK_OPERAND_TENSOR) return bindings[k].value.u.tensor;
 				return nullptr;
 			};
 			std::vector<std::string> po = graph_options(g);
@@ -2011,7 +2011,7 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 				for (int a = 0; a < rp.ins[i]->dl_tensor.ndim; a++) { snprintf(buf, sizeof buf, "%" PRId64 ",", rp.ins[i]->dl_tensor.shape[a]); sc.sig += buf; }
 			}
 			sc.input = [&](const std::string &name) -> const DLManagedTensorVersioned * {
-				for (size_t k = 0; k < nb; k++) if (bindings[k].name && name == bindings[k].name && bindings[k].value.kind == SK_VALUE_TENSOR) return bindings[k].value.u.tensor;
+				for (size_t k = 0; k < nb; k++) if (bindings[k].name && name == bindings[k].name && bindings[k].value.kind == SK_OPERAND_TENSOR) return bindings[k].value.u.tensor;
 				return nullptr;
 			};
 		}
@@ -2555,7 +2555,7 @@ bool pipeline_split(sk_graph *g, const sk_binding *inputs, size_t n, Pipeline &p
 	std::vector<DLManagedTensorVersioned *> shapes;
 	for (size_t k = 0; k < n; k++)
 		for (size_t i = 0; i < b->names.size(); i++) {
-			if (!inputs[k].name || b->names[i] != inputs[k].name || inputs[k].value.kind != SK_VALUE_TENSOR) continue;
+			if (!inputs[k].name || b->names[i] != inputs[k].name || inputs[k].value.kind != SK_OPERAND_TENSOR) continue;
 			const sk_step &is = b->prog->steps[b->in_step[i]];
 			ins[i] = inputs[k].value.u.tensor;
 			if (!g->dims.empty()) continue;
@@ -3171,8 +3171,8 @@ SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_
 	for (size_t k = 0; k < n; k++) {
 		for (size_t i = 0; i < b->names.size(); i++) {
 			if (!inputs[k].name || b->names[i] != inputs[k].name) continue;
-			if (inputs[k].value.kind == SK_VALUE_TENSOR) ins[i] = inputs[k].value.u.tensor;
-			else if (inputs[k].value.kind == SK_VALUE_EXPR && inputs[k].value.u.expr && inputs[k].value.u.expr->op == OP_TENSOR) ins[i] = inputs[k].value.u.expr->tensor;   /* (a binding's tensor as an expression: its sizes) */
+			if (inputs[k].value.kind == SK_OPERAND_TENSOR) ins[i] = inputs[k].value.u.tensor;
+			else if (inputs[k].value.kind == SK_OPERAND_EXPR && inputs[k].value.u.expr && inputs[k].value.u.expr->op == OP_TENSOR) ins[i] = inputs[k].value.u.expr->tensor;   /* (a binding's tensor as an expression: its sizes) */
 		}
 	}
 	std::string json;

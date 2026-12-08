@@ -95,7 +95,7 @@ bool compute_one(Run &r, sk_expr *x, std::vector<DLManagedTensorVersioned *> &ou
 		sk_binding b;
 		memset(&b, 0, sizeof b);
 		b.name = names.back().c_str();
-		b.value.kind = SK_VALUE_TENSOR;
+		b.value.kind = SK_OPERAND_TENSOR;
 		b.value.u.tensor = (DLManagedTensorVersioned *)t;
 		bind.push_back(b);
 	}
@@ -167,7 +167,7 @@ sk_status run_eager(Run &r, const sk_binding *inputs, size_t ninputs, const std:
 			const sk_binding *b = nullptr;
 			for (size_t i = 0; i < ninputs; i++) if (inputs[i].name && !strcmp(inputs[i].name, x->name)) b = &inputs[i];
 			if (!b) return fail(SK_E_VALUE, "eager: no value for the input '%s'", x->name);
-			if (b->value.kind != SK_VALUE_TENSOR || !b->value.u.tensor) return fail(SK_E_TYPE, "eager: the input '%s' must be bound to a tensor", x->name);
+			if (b->value.kind != SK_OPERAND_TENSOR || !b->value.u.tensor) return fail(SK_E_TYPE, "eager: the input '%s' must be bound to a tensor", x->name);
 			r.given[x] = b->value.u.tensor;
 			continue;
 		}
@@ -366,7 +366,7 @@ extern "C" SK_API sk_status sk_expr_eager(sk_expr *e, const sk_binding *inputs, 
 	if (e->op == SKOP_INPUT || e->op == OP_TENSOR || e->op == SKOP_CONSTANT) {
 		if (e->op == OP_TENSOR) { *value = e->tensor; return SK_OK; }
 		if (e->op == SKOP_CONSTANT) return fail(SK_E_UNSUPPORTED, "eager: a scalar constant has no tensor");
-		for (size_t i = 0; i < ninputs; i++) if (inputs[i].name && !strcmp(inputs[i].name, e->name) && inputs[i].value.kind == SK_VALUE_TENSOR) { *value = inputs[i].value.u.tensor; return SK_OK; }
+		for (size_t i = 0; i < ninputs; i++) if (inputs[i].name && !strcmp(inputs[i].name, e->name) && inputs[i].value.kind == SK_OPERAND_TENSOR) { *value = inputs[i].value.u.tensor; return SK_OK; }
 		return fail(SK_E_VALUE, "eager: no value for the input '%s'", e->name);
 	}
 	if (e->eager_gen == r.gen && e->eager_value) { *value = e->eager_value; return SK_OK; }
@@ -389,7 +389,7 @@ extern "C" SK_API sk_status sk_expr_eager(sk_expr *e, const sk_binding *inputs, 
 		if (x->op == SKOP_INPUT) {
 			const sk_binding *b = nullptr;
 			for (size_t i = 0; i < ninputs; i++) if (inputs[i].name && !strcmp(inputs[i].name, x->name)) b = &inputs[i];
-			if (!b || b->value.kind != SK_VALUE_TENSOR) return fail(SK_E_VALUE, "eager: no value for the input '%s' (Skein\\eager(): bind it)", x->name);
+			if (!b || b->value.kind != SK_OPERAND_TENSOR) return fail(SK_E_VALUE, "eager: no value for the input '%s' (Skein\\eager(): bind it)", x->name);
 			r.given[x] = b->value.u.tensor;
 			continue;
 		}

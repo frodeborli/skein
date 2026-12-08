@@ -594,16 +594,16 @@ void ps_operand_release(ps_operand *o)
 	o->e = NULL;
 }
 
-sk_value ps_operand_value(const ps_operand *o)
+sk_operand ps_operand_value(const ps_operand *o)
 {
-	sk_value v;
+	sk_operand v;
 
 	memset(&v, 0, sizeof v);
 	switch (o->kind) {
-	case 1: v.kind = SK_VALUE_BOOL; v.u.b = o->i != 0; break;
-	case 2: v.kind = SK_VALUE_INT; v.u.i = o->i; break;
-	case 3: v.kind = SK_VALUE_FLOAT; v.u.f = o->d; break;
-	default: v.kind = SK_VALUE_EXPR; v.u.expr = o->e; break;
+	case 1: v.kind = SK_OPERAND_BOOL; v.u.b = o->i != 0; break;
+	case 2: v.kind = SK_OPERAND_INT; v.u.i = o->i; break;
+	case 3: v.kind = SK_OPERAND_FLOAT; v.u.f = o->d; break;
+	default: v.kind = SK_OPERAND_EXPR; v.u.expr = o->e; break;
 	}
 	return v;
 }

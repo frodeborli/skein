@@ -721,7 +721,7 @@ std::vector<sk_binding> bindings(const sk_graph *pg, const std::map<std::string,
 			sk_binding x;
 			memset(&x, 0, sizeof x);
 			x.name = n.c_str();
-			x.value.kind = SK_VALUE_TENSOR;
+			x.value.kind = SK_OPERAND_TENSOR;
 			x.value.u.tensor = it->second.get();
 			b.push_back(x);
 			continue;
@@ -745,7 +745,7 @@ bool run_part(sk_graph *pg, const std::map<std::string, sk_binding> &caller, con
 			auto it = mine.find(o->name);
 			if (it != mine.end()) { if (r[k] && r[k]->deleter) r[k]->deleter(r[k]); out.push_back(it->second); continue; }
 			auto ic = caller.find(o->name);
-			if (ic != caller.end() && ic->second.value.kind == SK_VALUE_TENSOR) { if (r[k] && r[k]->deleter) r[k]->deleter(r[k]); out.push_back(borrowed(ic->second.value.u.tensor)); continue; }
+			if (ic != caller.end() && ic->second.value.kind == SK_OPERAND_TENSOR) { if (r[k] && r[k]->deleter) r[k]->deleter(r[k]); out.push_back(borrowed(ic->second.value.u.tensor)); continue; }
 		}
 		out.push_back(owned(r[k]));
 	}
@@ -890,14 +890,14 @@ sk_status check_params(const char *what, sk_expr *const *p, size_t n, std::unord
 }
 }
 
-extern "C" SK_API sk_status sk_callback(sk_context *ctx, const sk_callback_def *def, const sk_value *operands, size_t n, sk_expr **out, size_t nout)
+extern "C" SK_API sk_status sk_callback(sk_context *ctx, const sk_callback_def *def, const sk_operand *operands, size_t n, sk_expr **out, size_t nout)
 {
 	if (!ctx || !def || !def->fn || !out || (n && !operands)) return fail(SK_E_INVALID_ARGUMENT, "sk_callback(): NULL argument");
 	if (def->noutputs == 0) return fail(SK_E_VALUE, "callback(): no results");
 	if (nout < def->noutputs) return fail(SK_E_INVALID_ARGUMENT, "callback() has %zu results: no room for them", def->noutputs);
 	std::vector<sk_expr *> ops;
 	for (size_t k = 0; k < n; k++) {
-		if (operands[k].kind != SK_VALUE_EXPR || !operands[k].u.expr) return fail(SK_E_INVALID_ARGUMENT, "callback(): operand %zu must be an expression", k);
+		if (operands[k].kind != SK_OPERAND_EXPR || !operands[k].u.expr) return fail(SK_E_INVALID_ARGUMENT, "callback(): operand %zu must be an expression", k);
 		ops.push_back(operands[k].u.expr);
 	}
 	auto cb = std::make_shared<CbDef>();

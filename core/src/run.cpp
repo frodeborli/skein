@@ -835,7 +835,7 @@ static int64_t call_rows(sk_graph *g, const std::vector<sk_binding> &b)
 	for (size_t i = 0; i < g->ins.size(); i++) {
 		if (bi.in_axis[i] < 0) continue;
 		const sk_binding *x = binding_of(b, g->in_names[i]);
-		if (!x || x->value.kind != SK_VALUE_TENSOR || bi.in_axis[i] >= x->value.u.tensor->dl_tensor.ndim) return -1;
+		if (!x || x->value.kind != SK_OPERAND_TENSOR || bi.in_axis[i] >= x->value.u.tensor->dl_tensor.ndim) return -1;
 		int64_t r = x->value.u.tensor->dl_tensor.shape[bi.in_axis[i]];
 		if (rows >= 0 && r != rows) return -1;
 		rows = r;
@@ -851,7 +851,7 @@ static int64_t call_tokens(sk_graph *g, const std::vector<sk_binding> &b, int64_
 	for (size_t i = 0; i < g->ins.size(); i++) {
 		if (bi.in_axis[i] < 0) continue;
 		const sk_binding *x = binding_of(b, g->in_names[i]);
-		if (!x || x->value.kind != SK_VALUE_TENSOR) continue;
+		if (!x || x->value.kind != SK_OPERAND_TENSOR) continue;
 		const DLTensor &t = x->value.u.tensor->dl_tensor;
 		int64_t n = rows;
 		for (int d = 0; d < t.ndim && d < g->ins[i]->t.ndim; d++) if (d != bi.in_axis[i] && g->ins[i]->t.dims[d] < 0) n *= t.shape[d];
@@ -882,7 +882,7 @@ static bool compatible(sk_graph *g, const sk_job *h, const sk_job *c)
 	for (size_t i = 0; i < g->ins.size(); i++) {
 		const sk_binding *x = job_binding(h, i), *y = job_binding(c, i);
 		if (!x || !y || x->value.kind != y->value.kind) return false;
-		if (x->value.kind != SK_VALUE_TENSOR) {
+		if (x->value.kind != SK_OPERAND_TENSOR) {
 			if (x->value.u.i != y->value.u.i) return false;   /* (the union's bytes: a scalar the rows share) */
 			continue;
 		}
@@ -926,7 +926,7 @@ static sk_graph *composed(sk_graph *g, Batcher *b, const std::vector<uint32_t> &
 			at[1].name = "stop"; at[1].kind = SK_ATTR_DIMS; at[1].u.dims.data = stop.data(); at[1].u.dims.count = stop.size();
 			at[2].name = "step"; at[2].kind = SK_ATTR_INTS; at[2].u.ints.data = step.data(); at[2].u.ints.count = step.size();
 			at[3].name = "omit"; at[3].kind = SK_ATTR_INTS; at[3].u.ints.data = omit.data(); at[3].u.ints.count = omit.size();
-			sk_value v; v.kind = SK_VALUE_EXPR; v.u.expr = o;
+			sk_operand v; v.kind = SK_OPERAND_EXPR; v.u.expr = o;
 			if (sk_apply(ctx, slice_op, &v, 1, at, 4, &r, 1) != SK_OK) { for (sk_expr *x : outs) release(x); return nullptr; }
 			outs.push_back(r);
 			names.push_back("o" + std::to_string(m) + "." + g->out_names[req[k]]);
@@ -942,14 +942,14 @@ static sk_graph *composed(sk_graph *g, Batcher *b, const std::vector<uint32_t> &
 		int a = bi.in_axis[i];
 		if (a < 0) continue;
 		const sk_expr *x = g->ins[i];
-		std::vector<sk_value> parts;
+		std::vector<sk_operand> parts;
 		for (size_t m = 0; m < rows.size() && ok; m++) {
 			std::vector<sk_dim> dims(x->t.ndim);
 			for (int d = 0; d < x->t.ndim; d++) dims[d] = sk_dim{ x->t.dims[d], nullptr, x->dim_names ? x->dim_names[d] : nullptr };
 			sk_expr *in = nullptr;
 			std::string nm = g->in_names[i] + "#" + std::to_string(m);
 			ok = sk_input(ctx, nm.c_str(), (sk_dtype)x->t.dtype, x->t.ndim, dims.data(), &in) == SK_OK;
-			if (ok) { made.push_back(in); sk_value v; v.kind = SK_VALUE_EXPR; v.u.expr = in; parts.push_back(v); }
+			if (ok) { made.push_back(in); sk_operand v; v.kind = SK_OPERAND_EXPR; v.u.expr = in; parts.push_back(v); }
 		}
 		sk_expr *cat = nullptr;
 		if (ok && parts.size() == 1) cat = retain(parts[0].u.expr);
@@ -957,7 +957,7 @@ static sk_graph *composed(sk_graph *g, Batcher *b, const std::vector<uint32_t> &
 			sk_attr at; at.name = "axis"; at.kind = SK_ATTR_INT; at.u.i = a;
 			ok = sk_apply(ctx, concat_op, parts.data(), parts.size(), &at, 1, &cat, 1) == SK_OK;
 		}
-		if (ok) { made.push_back(cat); sk_binding bd; bd.name = g->in_names[i].c_str(); bd.value.kind = SK_VALUE_EXPR; bd.value.u.expr = cat; binds.push_back(bd); }
+		if (ok) { made.push_back(cat); sk_binding bd; bd.name = g->in_names[i].c_str(); bd.value.kind = SK_OPERAND_EXPR; bd.value.u.expr = cat; binds.push_back(bd); }
 	}
 	sk_graph *g2 = nullptr;
 	if (ok) ok = sk_graph_with_inputs(g1, binds.data(), binds.size(), &g2) == SK_OK;
@@ -1404,7 +1404,7 @@ static sk_status piece_submit(sk_job *j, Piece *p, bool queue)
 			if (it == p->vals.end()) return fail(SK_E_INTERNAL, "pipeline: stage %zu reads %s, which no earlier stage handed over", p->stage, nm.c_str());
 			const Rows &r = it->second;
 			bool all = r.off == 0 && r.axis < r.b->t->dl_tensor.ndim && r.n == r.b->t->dl_tensor.shape[r.axis];
-			bd.value.kind = SK_VALUE_TENSOR;
+			bd.value.kind = SK_OPERAND_TENSOR;
 			if (all) bd.value.u.tensor = r.b->t;
 			else { p->views.push_back(row_view(r.b->t, r.axis, r.off, r.n, r.b)); bd.value.u.tensor = p->views.back(); }
 		} else {
@@ -1412,7 +1412,7 @@ static sk_status piece_submit(sk_job *j, Piece *p, bool queue)
 			const sk_binding *x = at == j->bind_at.end() ? nullptr : at->second;
 			if (!x) continue;   /* (missing: the stage's run says so) */
 			bd = *x;
-			if (!whole && x->value.kind == SK_VALUE_TENSOR && bi.in_axis[i] >= 0) { p->views.push_back(row_view(x->value.u.tensor, bi.in_axis[i], p->start, p->rows, nullptr)); bd.value.u.tensor = p->views.back(); }
+			if (!whole && x->value.kind == SK_OPERAND_TENSOR && bi.in_axis[i] >= 0) { p->views.push_back(row_view(x->value.u.tensor, bi.in_axis[i], p->start, p->rows, nullptr)); bd.value.u.tensor = p->views.back(); }
 		}
 		binds.push_back(bd);
 	}
@@ -1542,7 +1542,7 @@ static bool pipe_assemble(sk_job *j)
 		sk_context *ctx = last->ctx;
 		sk_op_id concat_op;
 		if (sk_op_lookup(ctx, "concat", &concat_op) != SK_OK) return false;
-		std::vector<sk_value> vs;
+		std::vector<sk_operand> vs;
 		std::vector<sk_expr *> made;
 		std::vector<std::string> inames;
 		std::vector<sk_binding> binds;
@@ -1561,8 +1561,8 @@ static bool pipe_assemble(sk_job *j)
 			ok = sk_dtype_from_dlpack(d.dtype, &dt) == SK_OK && sk_input(ctx, inames.back().c_str(), dt, d.ndim, dims.data(), &in) == SK_OK;
 			if (!ok) break;
 			made.push_back(in);
-			sk_value v; v.kind = SK_VALUE_EXPR; v.u.expr = in; vs.push_back(v);
-			sk_binding bd; bd.name = inames.back().c_str(); bd.value.kind = SK_VALUE_TENSOR; bd.value.u.tensor = t; binds.push_back(bd);
+			sk_operand v; v.kind = SK_OPERAND_EXPR; v.u.expr = in; vs.push_back(v);
+			sk_binding bd; bd.name = inames.back().c_str(); bd.value.kind = SK_OPERAND_TENSOR; bd.value.u.tensor = t; binds.push_back(bd);
 		}
 		sk_expr *cat = nullptr;
 		sk_attr at; at.name = "axis"; at.kind = SK_ATTR_INT; at.u.i = rs[0].axis;

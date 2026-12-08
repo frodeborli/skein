@@ -266,9 +266,9 @@ typedef struct sk_dim {
 } sk_dim;
 
 /* An operand: an expression, a tensor (becomes a constant; captured by reference) or a weak scalar. */
-typedef enum sk_value_kind { SK_VALUE_EXPR, SK_VALUE_TENSOR, SK_VALUE_INT, SK_VALUE_FLOAT, SK_VALUE_BOOL } sk_value_kind;
-typedef struct sk_value {
-	sk_value_kind kind;
+typedef enum sk_operand_kind { SK_OPERAND_EXPR, SK_OPERAND_TENSOR, SK_OPERAND_INT, SK_OPERAND_FLOAT, SK_OPERAND_BOOL } sk_operand_kind;
+typedef struct sk_operand {
+	sk_operand_kind kind;
 	union {
 		sk_expr *expr;
 		DLManagedTensorVersioned *tensor; /* retained by the expression via its deleter contract (see sk_constant) */
@@ -276,7 +276,7 @@ typedef struct sk_value {
 		double f;
 		bool b;
 	} u;
-} sk_value;
+} sk_operand;
 
 /* cross_entropy()'s ignore_index when no target is ignored (its default) */
 #define SK_NO_IGNORE_INDEX INT64_MIN
@@ -339,10 +339,10 @@ SK_API sk_status sk_op_lookup(sk_context *ctx, const char *name, sk_op_id *out);
 
 /* Apply an operation. Most operations have one output; some (topk) have several: out has room for `nout` and
  * receives exactly the operation's output count (query it with sk_op_describe). Inference runs immediately:
- * dtype/shape errors are reported here, with the call site. Operands of kind SK_VALUE_TENSOR are wrapped as sk_constant()
+ * dtype/shape errors are reported here, with the call site. Operands of kind SK_OPERAND_TENSOR are wrapped as sk_constant()
  * would (and owned on success); scalars are weak (they take the dtype of the other operands). The attributes of each operation
  * are listed by sk_op_describe(); dynamic dimensions are SK_ATTR_DIMS entries with a symbol. */
-SK_API sk_status sk_apply(sk_context *ctx, sk_op_id op, const sk_value *operands, size_t noperands,
+SK_API sk_status sk_apply(sk_context *ctx, sk_op_id op, const sk_operand *operands, size_t noperands,
                           const sk_attr *attrs, size_t nattrs, sk_expr **out, size_t nout);
 
 SK_API void sk_expr_retain(sk_expr *e);
@@ -369,16 +369,16 @@ typedef struct sk_expr_info {
 } sk_expr_info;
 
 SK_API sk_status sk_expr_get_info(const sk_expr *e, sk_expr_info *out);
-SK_API sk_status sk_expr_operand(const sk_expr *e, size_t index, sk_value *out);       /* borrowed; always SK_VALUE_EXPR */
+SK_API sk_status sk_expr_operand(const sk_expr *e, size_t index, sk_operand *out);       /* borrowed; always SK_OPERAND_EXPR */
 SK_API sk_status sk_expr_attr(const sk_expr *e, size_t index, sk_attr *out);           /* borrowed */
 
 /* Substitute placeholders by name (values: expressions, tensors or scalars). Returns a new expression. */
-typedef struct sk_binding { const char *name; sk_value value; } sk_binding;
+typedef struct sk_binding { const char *name; sk_operand value; } sk_binding;
 SK_API sk_status sk_expr_with_inputs(const sk_expr *e, const sk_binding *bindings, size_t n, sk_expr **out);
 /* Dimension `axis` of e as a 0-d Int64 expression (pseudo-op "dim"): a new expression. */
 SK_API sk_status sk_expr_dim(const sk_expr *e, int32_t axis, sk_expr **out);
-/* A scalar as a node of its own (pseudo-op "constant", weak like a scalar operand of sk_apply): v of kind SK_VALUE_INT, _FLOAT or _BOOL. */
-SK_API sk_status sk_expr_scalar(sk_context *ctx, const sk_value *v, sk_expr **out);
+/* A scalar as a node of its own (pseudo-op "constant", weak like a scalar operand of sk_apply): v of kind SK_OPERAND_INT, _FLOAT or _BOOL. */
+SK_API sk_status sk_expr_scalar(sk_context *ctx, const sk_operand *v, sk_expr **out);
 /* The same operation and attributes over other operands (n of them, as many as e has): a new expression, inferred again. A "result" expression
  * stands for its node: the node is rebuilt and the result of the same index returned. A leaf (no operands) is returned itself. */
 SK_API sk_status sk_expr_with_operands(const sk_expr *e, sk_expr *const *operands, size_t n, sk_expr **out);
@@ -405,7 +405,7 @@ typedef struct sk_callback_def {
 	const int32_t *output_ndims;                /* noutputs entries; -1 = same as the first operand */
 	const sk_dim *const *output_dims;
 } sk_callback_def;
-SK_API sk_status sk_callback(sk_context *ctx, const sk_callback_def *def, const sk_value *operands, size_t n,
+SK_API sk_status sk_callback(sk_context *ctx, const sk_callback_def *def, const sk_operand *operands, size_t n,
                              sk_expr **out, size_t nout);   /* its results: RESULT expressions (out[0 .. noutputs)); the graph runs in parts around it (control.cpp); gradients stop at it */
 
 /* ===================================================================================================================
@@ -504,7 +504,7 @@ typedef struct sk_external_def {
 	void *user_data;
 	void (*free_user_data)(void *user_data);
 } sk_external_def;
-SK_API sk_status sk_external(sk_context *ctx, const sk_external_def *def, const sk_value *operands, size_t n, sk_expr **out, size_t nout);
+SK_API sk_status sk_external(sk_context *ctx, const sk_external_def *def, const sk_operand *operands, size_t n, sk_expr **out, size_t nout);
 
 /* ===================================================================================================================
  * Graphs
@@ -708,7 +708,7 @@ typedef struct sk_run_options {
  * that a fiber can wait for a device tensor's value without blocking its thread */
 SK_API sk_status sk_tensor_ready(sk_context *ctx, const DLManagedTensorVersioned *t, sk_waitable *out);
 
-/* Start a computation. Always yields a job; inputs (tensors: bindings of kind SK_VALUE_TENSOR) are borrowed until the job finishes.
+/* Start a computation. Always yields a job; inputs (tensors: bindings of kind SK_OPERAND_TENSOR) are borrowed until the job finishes.
  * An output that is itself an input or a constant is returned as a view of that tensor (valid while the tensor is); an output
  * requested twice is the same memory twice.
  * Synchronous fast path — a latency optimisation, never a guarantee: sk_run may finish the job before returning only

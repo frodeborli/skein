@@ -96,7 +96,7 @@ static void keep_operands(ps_expr *x, sk_expr *e)
 
 		sk_expr_get_info(c, &info);
 		for (size_t i = 0; i < info.noperands; i++) {
-			sk_value v;
+			sk_operand v;
 			zend_object *o;
 
 			sk_expr_operand(c, i, &v);
@@ -139,7 +139,7 @@ static int op_index(const sk_expr *e)
 /* the node an object stands for as an operation: for a result of a node of several (an AttentionKv's, a Scan's, a Callback's ...), that node */
 static sk_expr *op_node(sk_expr *e)
 {
-	sk_value v;
+	sk_operand v;
 
 	if (op_index(e) != PS_OP_Result) return e;
 	sk_expr_operand(e, 0, &v);
@@ -231,7 +231,7 @@ static HashTable *expr_get_debug_info(zend_object *o, int *is_temp)
 	if (info.noperands) {
 		array_init_size(&l, (uint32_t)info.noperands);
 		for (size_t i = 0; i < info.noperands; i++) {
-			sk_value v;
+			sk_operand v;
 			sk_expr_info ci;
 
 			sk_expr_operand(on, i, &v);
@@ -292,7 +292,7 @@ static ZEND_NAMED_FUNCTION(hook_operands)
 	sk_expr_get_info(e, &info);
 	array_init_size(return_value, (uint32_t)info.noperands);
 	for (size_t i = 0; i < info.noperands; i++) {
-		sk_value v;
+		sk_operand v;
 		zval z;
 
 		sk_expr_operand(e, i, &v);
@@ -766,7 +766,7 @@ static void adopt(zval *this_, zend_object *src)
 	if (instanceof_function(src->ce, ps_ce_input) || op_index(s->e) == PS_OP_Input) {
 		/* a hole (an Input, a Parameter) keeps its own object, the identity of the hole: this object becomes an identity node over it
 		 * (contiguous: the value as it is), its own node, as Nothing($x) of a layer that changes nothing */
-		sk_value v = { .kind = SK_VALUE_EXPR, .u.expr = s->e };
+		sk_operand v = { .kind = SK_OPERAND_EXPR, .u.expr = s->e };
 		sk_expr *id = NULL;
 		if (sk_apply(ps_ctx(), PSG(ops)[PS_OP_Contiguous], &v, 1, NULL, 0, &id, 1) != SK_OK) { ps_throw(); return; }
 		x->e = id;
@@ -853,7 +853,7 @@ static void holes_of(sk_expr *e, sk_expr ***out, size_t *n)
 			continue;
 		}
 		for (size_t i = info.noperands; i-- > 0; ) {   /* (last first: the holes in operand order) */
-			sk_value v;
+			sk_operand v;
 			sk_expr_operand(c, i, &v);
 			if (!zend_hash_index_add_empty_element(&seen, PKEY(v.u.expr))) continue;
 			if (sn == scap) st = erealloc(st, (scap *= 2) * sizeof *st);
@@ -886,7 +886,7 @@ static sk_expr *fill_hole(sk_expr *e, sk_expr *h, sk_expr *v)
 	sk_expr_get_info(h, &info);
 	memset(&b, 0, sizeof b);
 	b.name = info.name;
-	b.value.kind = SK_VALUE_EXPR;
+	b.value.kind = SK_OPERAND_EXPR;
 	b.value.u.expr = v;
 	if (sk_expr_with_inputs(e, &b, 1, &r) != SK_OK) { ps_throw(); return NULL; }
 	return r;
@@ -927,7 +927,7 @@ static zend_string *structure_key(sk_expr *e, bool identity)
 		sk_expr_info info;
 		sk_expr_get_info(f->e, &info);
 		if (f->i < info.noperands) {
-			sk_value v;
+			sk_operand v;
 			sk_expr_operand(f->e, f->i++, &v);
 			if (!zend_hash_index_exists(&idx, PKEY(v.u.expr))) {
 				if (sn == scap) st = erealloc(st, (scap *= 2) * sizeof *st);
@@ -939,7 +939,7 @@ static zend_string *structure_key(sk_expr *e, bool identity)
 			smart_str_append_printf(&s, "%s:%d:%d", info.op_name, (int)info.dtype, info.ndim);
 			for (int a = 0; a < info.ndim; a++) smart_str_append_printf(&s, ",%lld", (long long)info.dims[a].value);
 			for (size_t i = 0; i < info.noperands; i++) {
-				sk_value v;
+				sk_operand v;
 				sk_expr_operand(f->e, i, &v);
 				zval *z = zend_hash_index_find(&idx, PKEY(v.u.expr));
 				smart_str_append_printf(&s, "/%ld", z ? (long)Z_LVAL_P(z) : -1L);
@@ -987,7 +987,7 @@ static bool reads_parameter(sk_expr *e)
 		if (ps_is_parameter(sk_expr_binding_data(c))) { r = true; break; }
 		sk_expr_get_info(c, &info);
 		for (size_t i = 0; i < info.noperands; i++) {
-			sk_value v;
+			sk_operand v;
 			sk_expr_operand(c, i, &v);
 			if (!zend_hash_index_add_empty_element(&seen, PKEY(v.u.expr))) continue;
 			if (sn == scap) st = erealloc(st, (scap *= 2) * sizeof *st);
@@ -1141,7 +1141,7 @@ static sk_expr *callback_node(zval *closure, sk_expr **ops, size_t n, int dtype,
 {
 	ps_callback *c = emalloc(sizeof *c);
 	ps_callback_ud *ud = malloc(sizeof *ud);
-	sk_value v[16];
+	sk_operand v[16];
 	sk_callback_def def;
 	sk_dtype dt = (sk_dtype)dtype;
 	int32_t nd = ndim;
@@ -1153,7 +1153,7 @@ static sk_expr *callback_node(zval *closure, sk_expr **ops, size_t n, int dtype,
 	c->last = NULL; c->repeat = 0; c->warned = false;
 	ud->id = ++PSG(callback_serial);
 	zend_hash_index_update_ptr(&PSG(callbacks), ud->id, c);
-	for (size_t i = 0; i < n; i++) { v[i].kind = SK_VALUE_EXPR; v[i].u.expr = ops[i]; }
+	for (size_t i = 0; i < n; i++) { v[i].kind = SK_OPERAND_EXPR; v[i].u.expr = ops[i]; }
 	memset(&def, 0, sizeof def);
 	def.fn = callback_run;
 	def.user_data = ud;
@@ -1243,7 +1243,7 @@ static sk_expr *chain_start(zval *start)
 	if (Z_TYPE_P(start) == IS_OBJECT && Z_OBJCE_P(start) == zend_ce_closure) return callback_of_closure(start, -1, -1, NULL);
 	if (!ps_operand_from_zval(start, 1, &o)) return NULL;
 	if (o.kind != 0) {   /* an int, a float or a bool: a constant */
-		sk_value sv = ps_operand_value(&o);
+		sk_operand sv = ps_operand_value(&o);
 		sk_expr *c;
 		if (sk_expr_scalar(ps_ctx(), &sv, &c) != SK_OK) { ps_throw(); return NULL; }
 		return c;
@@ -1343,7 +1343,7 @@ PHP_METHOD(Skein_Expression, operands)
 		case IS_LONG: case IS_DOUBLE: case IS_TRUE: case IS_FALSE: {
 			ps_operand o;
 			ps_operand_from_zval(v, 0, &o);
-			sk_value sv = ps_operand_value(&o);
+			sk_operand sv = ps_operand_value(&o);
 			if (sk_expr_scalar(ps_ctx(), &sv, &e) != SK_OK) { ps_throw(); RETURN_THROWS(); }
 			break;
 		}
@@ -1536,7 +1536,7 @@ PHP_METHOD(Skein_Expression, withOperands)
 		if (!ps_operand_from_zval(z, 1, &o)) { ok = false; break; }
 		if (o.e) v[k++] = o.e;
 		else {
-			sk_value sv = ps_operand_value(&o);
+			sk_operand sv = ps_operand_value(&o);
 			if (sk_expr_scalar(ps_ctx(), &sv, &v[k]) != SK_OK) { ps_throw(); ok = false; break; }
 			k++;
 		}

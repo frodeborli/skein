@@ -306,7 +306,7 @@ PHP_FUNCTION(bgt_promote)
 
 static void payload_free(void *p) { free(p); payloads_freed++; }
 
-static bool operands_of(HashTable *ops, sk_value *vals, uint32_t *n, uint32_t max, const char *name)
+static bool operands_of(HashTable *ops, sk_operand *vals, uint32_t *n, uint32_t max, const char *name)
 {
 	zval *z;
 
@@ -317,7 +317,7 @@ static bool operands_of(HashTable *ops, sk_value *vals, uint32_t *n, uint32_t ma
 		ZVAL_DEREF(z);
 		if (Z_TYPE_P(z) != IS_OBJECT) { zend_type_error("An operand of '%s' must be a Tensor or an Expression", name); goto fail; }
 		if (!php_skein_expr_from_zval(z, &e)) goto fail;
-		vals[*n].kind = SK_VALUE_EXPR;
+		vals[*n].kind = SK_OPERAND_EXPR;
 		vals[*n].u.expr = e;
 		(*n)++;
 	} ZEND_HASH_FOREACH_END();
@@ -332,7 +332,7 @@ PHP_FUNCTION(bgt_external)
 {
 	HashTable *ops;
 	zend_long nout = 1;
-	sk_value vals[8];
+	sk_operand vals[8];
 	uint32_t n;
 	sk_dtype dts[4] = { SK_FLOAT64, SK_FLOAT64, SK_FLOAT64, SK_FLOAT64 };
 	int32_t nds[4] = { 1, 1, 1, 1 };

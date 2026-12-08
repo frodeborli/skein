@@ -442,8 +442,8 @@ struct Interp {
 		for (size_t k = 0; k < dims.size(); k++) { sd[k].value = dims[k]; sd[k].symbol = nullptr; sd[k].name = nullptr; }
 		const sk_dim *pd = sd.data();
 		d.output_dtypes = &odt; d.output_ndims = &nd; d.output_dims = ndim >= 0 ? &pd : nullptr;
-		std::vector<sk_value> v(ops.size());
-		for (size_t k = 0; k < ops.size(); k++) { v[k].kind = SK_VALUE_EXPR; v[k].u.expr = ops[k].p; }
+		std::vector<sk_operand> v(ops.size());
+		for (size_t k = 0; k < ops.size(); k++) { v[k].kind = SK_OPERAND_EXPR; v[k].u.expr = ops[k].p; }
 		sk_expr *e = nullptr;
 		if (sk_callback(ctx, &d, v.data(), v.size(), &e, 1) != SK_OK) { delete (HostFn *)d.user_data; bld::raise_last(); }
 		return Ref(e);
@@ -2334,8 +2334,8 @@ struct Interp {
 			quant = i.dtype == SK_Q8_0 || i.dtype == SK_Q4_K || i.dtype == SK_Q5_K || i.dtype == SK_Q6_K;
 			bool on = false;
 			for (int k = 0; k < 4; k++) on = on || (ids[k] >= 0 && i.op == ids[k]);
-			sk_value v;
-			if (!on || sk_expr_operand(e, 0, &v) != SK_OK || v.kind != SK_VALUE_EXPR) break;
+			sk_operand v;
+			if (!on || sk_expr_operand(e, 0, &v) != SK_OK || v.kind != SK_OPERAND_EXPR) break;
 			e = v.u.expr;
 		}
 		if (!quant) return x;
@@ -4651,7 +4651,7 @@ struct Interp {
 			if (!seen.insert(e).second) continue;
 			reached.insert(e);
 			sk_expr_info info; sk_expr_get_info(e, &info);
-			for (size_t k = 0; k < info.noperands; k++) { sk_value v; if (sk_expr_operand(e, k, &v) == SK_OK && v.kind == SK_VALUE_EXPR) todo.push_back(v.u.expr); }
+			for (size_t k = 0; k < info.noperands; k++) { sk_operand v; if (sk_expr_operand(e, k, &v) == SK_OK && v.kind == SK_OPERAND_EXPR) todo.push_back(v.u.expr); }
 		}
 		std::vector<sk_expr *> ins;
 		L.unread.clear();
@@ -4699,7 +4699,7 @@ struct Interp {
 			if (L.unread.count(h.first)) continue;   /* (read only by unused values) */
 			held.push_back(host_dl(h.second));
 			sk_binding b; memset(&b, 0, sizeof b);
-			b.name = h.first.c_str(); b.value.kind = SK_VALUE_TENSOR; b.value.u.tensor = held.back();
+			b.name = h.first.c_str(); b.value.kind = SK_OPERAND_TENSOR; b.value.u.tensor = held.back();
 			binds.push_back(b);
 		}
 		/* the states: a run without the input reads the kept value and writes the output into it (in place); with the input (the first run, or
@@ -4719,7 +4719,7 @@ struct Interp {
 			auto it = kept.find(s);
 			if (it == kept.end() || !it->second->t) fail("run", at, "the state '" + s + "' has no value yet: give it as an input in the first run");
 			sk_binding b; memset(&b, 0, sizeof b);
-			b.name = s.c_str(); b.value.kind = SK_VALUE_TENSOR; b.value.u.tensor = it->second->t;
+			b.name = s.c_str(); b.value.kind = SK_OPERAND_TENSOR; b.value.u.tensor = it->second->t;
 			binds.push_back(b);
 			into[k] = it->second->t;
 			any_into = true;

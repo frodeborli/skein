@@ -720,7 +720,7 @@ SK_API sk_status sk_op_lookup(sk_context *ctx, const char *name, sk_op_id *out)
 	return fail(SK_E_INVALID_ARGUMENT, "Unknown operation '%s'", name);
 }
 
-SK_API sk_status sk_apply(sk_context *ctx, sk_op_id op, const sk_value *operands, size_t noperands, const sk_attr *attrs, size_t nattrs, sk_expr **out, size_t nout)
+SK_API sk_status sk_apply(sk_context *ctx, sk_op_id op, const sk_operand *operands, size_t noperands, const sk_attr *attrs, size_t nattrs, sk_expr **out, size_t nout)
 {
 	Args A;
 	sk_status st;
@@ -735,20 +735,20 @@ SK_API sk_status sk_apply(sk_context *ctx, sk_op_id op, const sk_value *operands
 		Operand o;
 
 		switch (operands[i].kind) {
-		case SK_VALUE_EXPR:
+		case SK_OPERAND_EXPR:
 			if (!operands[i].u.expr) return fail(SK_E_INVALID_ARGUMENT, "sk_apply(): operand %zu is NULL", i);
 			o.e = operands[i].u.expr;
 			break;
-		case SK_VALUE_TENSOR: {
+		case SK_OPERAND_TENSOR: {
 			sk_expr *t = tensor_new(ctx, operands[i].u.tensor);
 			if (!t) { st = last_status(); goto fail_tensors; }
 			A.made.push_back(t);
 			o.e = t;
 			break;
 		}
-		case SK_VALUE_INT: o.kind = 2; o.i = operands[i].u.i; o.d = (double)o.i; break;
-		case SK_VALUE_FLOAT: o.kind = 3; o.d = operands[i].u.f; o.i = o.d >= -9.2e18 && o.d <= 9.2e18 ? (int64_t)o.d : 0; break;
-		case SK_VALUE_BOOL: o.kind = 1; o.i = operands[i].u.b; o.d = o.i; break;
+		case SK_OPERAND_INT: o.kind = 2; o.i = operands[i].u.i; o.d = (double)o.i; break;
+		case SK_OPERAND_FLOAT: o.kind = 3; o.d = operands[i].u.f; o.i = o.d >= -9.2e18 && o.d <= 9.2e18 ? (int64_t)o.d : 0; break;
+		case SK_OPERAND_BOOL: o.kind = 1; o.i = operands[i].u.b; o.d = o.i; break;
 		default: return fail(SK_E_INVALID_ARGUMENT, "sk_apply(): operand %zu has an unknown kind", i);
 		}
 		A.ops.push_back(o);
@@ -807,7 +807,7 @@ SK_API sk_status sk_constant_file(sk_context *ctx, DLManagedTensorVersioned *ten
 	return st;
 }
 
-static sk_status make_external(sk_context *ctx, const sk_external_def *def, sk_decompose_fn decompose, const sk_value *operands, size_t n, sk_expr **out, size_t nout)
+static sk_status make_external(sk_context *ctx, const sk_external_def *def, sk_decompose_fn decompose, const sk_operand *operands, size_t n, sk_expr **out, size_t nout)
 {
 	std::vector<sk_expr *> ops;
 	std::shared_ptr<Ext> ext;
@@ -817,8 +817,8 @@ static sk_status make_external(sk_context *ctx, const sk_external_def *def, sk_d
 	if (!ctx || !def || !def->name || (n && !operands) || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_external(): NULL argument");
 	if (nout < def->noutputs) return fail(SK_E_INVALID_ARGUMENT, "sk_external(): no room for the %zu outputs", def->noutputs);
 	for (size_t i = 0; i < n; i++) {
-		if (operands[i].kind == SK_VALUE_EXPR && operands[i].u.expr) ops.push_back(retain(operands[i].u.expr));
-		else if (operands[i].kind == SK_VALUE_TENSOR) {
+		if (operands[i].kind == SK_OPERAND_EXPR && operands[i].u.expr) ops.push_back(retain(operands[i].u.expr));
+		else if (operands[i].kind == SK_OPERAND_TENSOR) {
 			sk_expr *x = tensor_new(ctx, operands[i].u.tensor);
 			if (!x) { for (sk_expr *o : ops) release(o); return last_status(); }
 			ops.push_back(x);
@@ -854,7 +854,7 @@ static sk_status make_external(sk_context *ctx, const sk_external_def *def, sk_d
 	return SK_OK;
 }
 
-SK_API sk_status sk_external(sk_context *ctx, const sk_external_def *def, const sk_value *operands, size_t n, sk_expr **out, size_t nout)
+SK_API sk_status sk_external(sk_context *ctx, const sk_external_def *def, const sk_operand *operands, size_t n, sk_expr **out, size_t nout)
 {
 	return make_external(ctx, def, nullptr, operands, n, out, nout);
 }
@@ -879,13 +879,13 @@ SK_API sk_status sk_expr_dim(const sk_expr *e, int32_t axis, sk_expr **out)
 	return SK_OK;
 }
 
-SK_API sk_status sk_expr_scalar(sk_context *ctx, const sk_value *v, sk_expr **out)
+SK_API sk_status sk_expr_scalar(sk_context *ctx, const sk_operand *v, sk_expr **out)
 {
 	if (!ctx || !v || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_expr_scalar(): NULL argument");
 	switch (v->kind) {
-	case SK_VALUE_INT: *out = constant_new(ctx, 2, v->u.i, (double)v->u.i, -1); break;
-	case SK_VALUE_FLOAT: *out = constant_new(ctx, 3, 0, v->u.f, -1); break;
-	case SK_VALUE_BOOL: *out = constant_new(ctx, 1, v->u.b, v->u.b, -1); break;
+	case SK_OPERAND_INT: *out = constant_new(ctx, 2, v->u.i, (double)v->u.i, -1); break;
+	case SK_OPERAND_FLOAT: *out = constant_new(ctx, 3, 0, v->u.f, -1); break;
+	case SK_OPERAND_BOOL: *out = constant_new(ctx, 1, v->u.b, v->u.b, -1); break;
 	default: return fail(SK_E_TYPE, "sk_expr_scalar(): an int, a float or a bool");
 	}
 	return *out ? SK_OK : last_status();
@@ -926,7 +926,7 @@ SK_API sk_status sk_expr_result(const sk_expr *e, size_t k, sk_expr **out)
 
 }
 
-sk_status sk::external_decomposable(sk_context *ctx, const sk_external_def *def, sk_decompose_fn decompose, const sk_value *operands, size_t n, sk_expr **out, size_t nout)
+sk_status sk::external_decomposable(sk_context *ctx, const sk_external_def *def, sk_decompose_fn decompose, const sk_operand *operands, size_t n, sk_expr **out, size_t nout)
 {
 	return make_external(ctx, def, decompose, operands, n, out, nout);
 }
@@ -1100,10 +1100,10 @@ SK_API sk_status sk_expr_get_info(const sk_expr *e, sk_expr_info *out)
 	return SK_OK;
 }
 
-SK_API sk_status sk_expr_operand(const sk_expr *e, size_t index, sk_value *out)
+SK_API sk_status sk_expr_operand(const sk_expr *e, size_t index, sk_operand *out)
 {
 	if (!e || !out || index >= e->n) return fail(SK_E_INVALID_ARGUMENT, "sk_expr_operand(): no operand %zu", index);
-	out->kind = SK_VALUE_EXPR;
+	out->kind = SK_OPERAND_EXPR;
 	out->u.expr = e->in[index];
 	return SK_OK;
 }

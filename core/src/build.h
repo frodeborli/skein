@@ -74,15 +74,15 @@ struct Opd {
 	Opd(int64_t v) : kind(2), i(v), d((double)v) {}
 	Opd(double v) : kind(3), i(0), d(v) {}
 	Opd(bool v) : kind(1), i(v), d(v) {}
-	sk_value value() const
+	sk_operand value() const
 	{
-		sk_value v;
+		sk_operand v;
 		memset(&v, 0, sizeof v);
 		switch (kind) {
-		case 0: v.kind = SK_VALUE_EXPR; v.u.expr = e.p; break;
-		case 1: v.kind = SK_VALUE_BOOL; v.u.b = i != 0; break;
-		case 2: v.kind = SK_VALUE_INT; v.u.i = i; break;
-		default: v.kind = SK_VALUE_FLOAT; v.u.f = d; break;
+		case 0: v.kind = SK_OPERAND_EXPR; v.u.expr = e.p; break;
+		case 1: v.kind = SK_OPERAND_BOOL; v.u.b = i != 0; break;
+		case 2: v.kind = SK_OPERAND_INT; v.u.i = i; break;
+		default: v.kind = SK_OPERAND_FLOAT; v.u.f = d; break;
 		}
 		return v;
 	}
@@ -138,7 +138,7 @@ struct Builder {
 
 	Ref apply(const char *op, const std::vector<Opd> &ops, const std::vector<sk_attr> &attrs = {})
 	{
-		std::vector<sk_value> v;
+		std::vector<sk_operand> v;
 		sk_expr *out = nullptr;
 
 		for (const Opd &o : ops) v.push_back(o.value());
@@ -149,7 +149,7 @@ struct Builder {
 	/* an operation of several results */
 	std::vector<Ref> apply_n(const char *op, const std::vector<Opd> &ops, const std::vector<sk_attr> &attrs, size_t nout)
 	{
-		std::vector<sk_value> v;
+		std::vector<sk_operand> v;
 		std::vector<sk_expr *> out(nout, nullptr);
 		for (const Opd &o : ops) v.push_back(o.value());
 		if (sk_apply(ctx, id(op), v.data(), v.size(), attrs.data(), attrs.size(), out.data(), nout) != SK_OK) raise_last();

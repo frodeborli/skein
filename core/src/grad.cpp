@@ -335,7 +335,7 @@ void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
 	}
 	case SKOP_TOPK_VALUES: {
 		if (!diff(0)) break;
-		sk_value v; v.kind = SK_VALUE_EXPR; v.u.expr = x->in[0];
+		sk_operand v; v.kind = SK_OPERAND_EXPR; v.u.expr = x->in[0];
 		sk_attr at[3] = { Builder::a_int("k", x->iv[0]), Builder::a_int("axis", x->iv[1]), Builder::a_bool("largest", x->iv[2] != 0) };
 		sk_expr *r[2] = { nullptr, nullptr };
 		if (sk_apply(b.ctx, b.id("topk"), &v, 1, at, 3, r, 2) != SK_OK) raise_last();
@@ -481,10 +481,10 @@ std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &se
 			if (gk.empty()) continue;
 			if (x->op == SKOP_ATTENTION && gk[0].p && x->in[0] != x->in[1] && x->in[0] != x->in[2] && x->in[1] != x->in[2]) {   /* (one value as two of q, k, v: its gradients
 			                                                                                                                   * cannot be told apart in attention_grad's decomposition) */   /* attention_grad: a backend's backward kernel where it has one, else the gradient of the decomposition (its definition) */
-				std::vector<sk_value> v(x->n + 1);
-				for (uint32_t k = 0; k < 3; k++) { v[k].kind = SK_VALUE_EXPR; v[k].u.expr = x->in[k]; }
-				v[3].kind = SK_VALUE_EXPR; v[3].u.expr = gk[0].p;
-				if (x->n > 3) { v[4].kind = SK_VALUE_EXPR; v[4].u.expr = x->in[3]; }
+				std::vector<sk_operand> v(x->n + 1);
+				for (uint32_t k = 0; k < 3; k++) { v[k].kind = SK_OPERAND_EXPR; v[k].u.expr = x->in[k]; }
+				v[3].kind = SK_OPERAND_EXPR; v[3].u.expr = gk[0].p;
+				if (x->n > 3) { v[4].kind = SK_OPERAND_EXPR; v[4].u.expr = x->in[3]; }
 				sk_expr *r[3] = { nullptr, nullptr, nullptr };
 				if (sk_apply(b.ctx, b.id("attention_grad"), v.data(), v.size(), x->ext->attrs.v.data(), x->ext->attrs.v.size(), r, 3) != SK_OK) raise_last();
 				share.assign(x->n, Ref());
@@ -498,9 +498,9 @@ std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &se
 				int gop = x->op == SKOP_RMS_NORM && x->n == 2 && x->in[0] != x->in[1] ? SKOP_RMS_NORM_GRAD : x->op == SKOP_SOFTMAX ? SKOP_SOFTMAX_GRAD : x->op == SKOP_SILU ? SKOP_SILU_GRAD
 					: x->op == SKOP_ROPE ? SKOP_ROPE_GRAD : x->op == SKOP_CROSS_ENTROPY ? SKOP_CROSS_ENTROPY_GRAD : -1;
 				if (gop >= 0 && gk[0].p && named_noutputs(x->op) == 1) {
-					std::vector<sk_value> v(x->n + 1);
-					v[0].kind = SK_VALUE_EXPR; v[0].u.expr = gk[0].p;
-					for (uint32_t k = 0; k < x->n; k++) { v[k + 1].kind = SK_VALUE_EXPR; v[k + 1].u.expr = x->in[k]; }
+					std::vector<sk_operand> v(x->n + 1);
+					v[0].kind = SK_OPERAND_EXPR; v[0].u.expr = gk[0].p;
+					for (uint32_t k = 0; k < x->n; k++) { v[k + 1].kind = SK_OPERAND_EXPR; v[k + 1].u.expr = x->in[k]; }
 					uint32_t ng = named_noutputs(gop);
 					sk_expr *r[2] = { nullptr, nullptr };
 					if (sk_apply(b.ctx, b.id(named_name(gop)), v.data(), v.size(), x->ext->attrs.v.data(), x->ext->attrs.v.size(), r, ng) != SK_OK) raise_last();

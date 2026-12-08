@@ -196,7 +196,7 @@ bool decompose_named(sk_context *ctx, const sk_expr *x, const std::vector<sk_exp
 /* while one lives (one expansion of a graph's named operations: substitute()), rope's decompositions share their tables (ops.cpp) */
 struct RopeMemoScope { RopeMemoScope(); ~RopeMemoScope(); bool outer; };
 /* an external node made by the ONNX importer: with a decomposition (no backend list: a backend claims it) */
-sk_status external_decomposable(sk_context *ctx, const sk_external_def *def, sk_decompose_fn decompose, const sk_value *operands, size_t n, sk_expr **out, size_t nout);
+sk_status external_decomposable(sk_context *ctx, const sk_external_def *def, sk_decompose_fn decompose, const sk_operand *operands, size_t n, sk_expr **out, size_t nout);
 
 /* ---- backends (backend.cpp) ---- */
 

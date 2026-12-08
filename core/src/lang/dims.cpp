@@ -237,7 +237,7 @@ struct Rewriter {
 			na2.push_back(c);
 		}
 		if (!omit) na2.push_back(bld::Builder::a_ints("omit", om));
-		sk_value v; memset(&v, 0, sizeof v); v.kind = SK_VALUE_EXPR; v.u.expr = src;
+		sk_operand v; memset(&v, 0, sizeof v); v.kind = SK_OPERAND_EXPR; v.u.expr = src;
 		sk_expr *o = nullptr;
 		if (sk_apply(ctx, x[NPROBE - 1]->op, &v, 1, na2.data(), na2.size(), &o, 1) != SK_OK) bld::raise_last();
 		Ref r(o);
@@ -404,8 +404,8 @@ struct Rewriter {
 		}
 		size_t nout = 1;
 		if (sk_expr_results(e, &nout) != SK_OK) nout = 1;
-		std::vector<sk_value> vals(e->n);
-		for (uint32_t j = 0; j < e->n; j++) { memset(&vals[j], 0, sizeof vals[j]); vals[j].kind = SK_VALUE_EXPR; vals[j].u.expr = raw[j]; }
+		std::vector<sk_operand> vals(e->n);
+		for (uint32_t j = 0; j < e->n; j++) { memset(&vals[j], 0, sizeof vals[j]); vals[j].kind = SK_OPERAND_EXPR; vals[j].u.expr = raw[j]; }
 		std::vector<sk_expr *> outs(nout ? nout : 1, nullptr);
 		if (sk_apply(ctx, inf.op, vals.data(), vals.size(), na.data(), na.size(), outs.data(), outs.size()) != SK_OK) bld::raise_last();
 		for (size_t k = 1; k < outs.size(); k++) if (outs[k]) sk_expr_release(outs[k]);

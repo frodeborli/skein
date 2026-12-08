@@ -236,7 +236,7 @@ static bool run_inputs_make(HashTable *ht, sk_graph *g, run_inputs *ri)
 		ri->b[i].name = ZSTR_VAL(ri->names[i]);
 		if (Z_TYPE_P(v) == IS_OBJECT && buffers_is_tensor(Z_OBJ_P(v))) {
 			if (!ps_tensor_dlpack(Z_OBJ_P(v), &ri->dl[i])) return false;
-			ri->b[i].value.kind = SK_VALUE_TENSOR;
+			ri->b[i].value.kind = SK_OPERAND_TENSOR;
 			ri->b[i].value.u.tensor = &ri->dl[i].m;
 		} else {
 			const sk_named_expr *ins;
@@ -249,7 +249,7 @@ static bool run_inputs_make(HashTable *ht, sk_graph *g, run_inputs *ri)
 					return false;
 				}
 			}
-			ri->b[i].value.kind = SK_VALUE_INT;   /* not an input: reported as unknown */
+			ri->b[i].value.kind = SK_OPERAND_INT;   /* not an input: reported as unknown */
 		}
 	} ZEND_HASH_FOREACH_END();
 	return true;

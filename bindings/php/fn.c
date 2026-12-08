@@ -13,7 +13,7 @@
 
 sk_expr *ps_apply1(int op, const ps_operand *ops, uint32_t n, const sk_attr *attrs, size_t nattrs)
 {
-	sk_value v[MAX_OPERANDS];
+	sk_operand v[MAX_OPERANDS];
 	sk_expr *out = NULL;
 	sk_context *ctx = ps_ctx();   /* first: it also fills PSG(ops) */
 
@@ -680,7 +680,7 @@ ZEND_FUNCTION(Skein_constant)
 	ZEND_PARSE_PARAMETERS_START(1, 1) Z_PARAM_ZVAL(a) ZEND_PARSE_PARAMETERS_END();
 	if (!ps_operand_from_zval(a, 1, &o)) RETURN_THROWS();
 	if (o.e) { ps_operand_release(&o); zend_argument_type_error(1, "must be an int, a float or a bool"); RETURN_THROWS(); }
-	sk_value v = ps_operand_value(&o);
+	sk_operand v = ps_operand_value(&o);
 	if (sk_expr_scalar(ps_ctx(), &v, &r) != SK_OK) { ps_throw(); RETURN_THROWS(); }
 	RETURN_EXPR(r);
 }
@@ -1017,7 +1017,7 @@ static sk_attr a_float(const char *name, double v) { sk_attr a; memset(&a, 0, si
 static void named(zval *return_value, int op, zval **zs, uint32_t nz, const sk_attr *at, size_t nat, uint32_t nout)
 {
 	ps_operand o[12];
-	sk_value v[12];
+	sk_operand v[12];
 	sk_expr *out[4] = { NULL };
 	uint32_t n = 0;
 	sk_context *ctx = ps_ctx();
@@ -1962,7 +1962,7 @@ ZEND_FUNCTION(Skein_eager)
 			if (!k || Z_TYPE_P(v) != IS_OBJECT || !buffers_is_tensor(Z_OBJ_P(v))) { zend_argument_type_error(2, "must map input names to Buffers\\Tensor values"); eager_clear(); RETURN_THROWS(); }
 			if (!ps_tensor_dlpack(Z_OBJ_P(v), &dl[i])) { eager_clear(); RETURN_THROWS(); }
 			PSG(eager_b)[i].name = ZSTR_VAL(k);
-			PSG(eager_b)[i].value.kind = SK_VALUE_TENSOR;
+			PSG(eager_b)[i].value.kind = SK_OPERAND_TENSOR;
 			PSG(eager_b)[i].value.u.tensor = &dl[i].m;
 			i++;
 		} ZEND_HASH_FOREACH_END();

@@ -149,7 +149,7 @@ zend_object *ps_expr_object_as(sk_expr *e, int op);   /* the same, the op (PS_OP
 typedef struct { sk_expr *e; int kind; zend_long i; double d; } ps_operand;
 bool ps_operand_from_zval(zval *arg, int argno, ps_operand *out);   /* false after throwing (argno > 0) or without (argno 0) */
 void ps_operand_release(ps_operand *o);
-sk_value ps_operand_value(const ps_operand *o);
+sk_operand ps_operand_value(const ps_operand *o);
 sk_expr *ps_tensor_leaf(zend_object *tensor);                     /* new reference, NULL after throwing */
 void ps_snapshots_rshutdown(void);
 void ps_devbufs_rshutdown(void);

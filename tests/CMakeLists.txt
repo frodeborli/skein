@@ -2,6 +2,13 @@
 add_executable(core_smoke core/smoke.c)
 target_link_libraries(core_smoke skein)
 add_test(NAME core_smoke COMMAND core_smoke)
+find_path(SKEIN_OPENSSL_INCLUDE openssl/stack.h)   # (issue #2) skein.h's names next to OpenSSL's sk_ macros, where its headers are installed
+if(SKEIN_OPENSSL_INCLUDE)
+	add_executable(openssl_names core/openssl_names.c)
+	target_include_directories(openssl_names PRIVATE ${SKEIN_OPENSSL_INCLUDE})
+	target_link_libraries(openssl_names skein)
+	add_test(NAME openssl_names COMMAND openssl_names)
+endif()
 add_executable(mapped_share core/mapped_share.cpp)   # (round 84) a file mapped again while it is mapped: one mapping (core/src/mapped.h)
 target_include_directories(mapped_share PRIVATE ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_BINARY_DIR}/core)
 target_link_libraries(mapped_share skein)

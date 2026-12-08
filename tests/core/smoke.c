@@ -43,11 +43,11 @@ int main(void)
 	CHECK(sk_constant(ctx, tensor(3, 2, 1), &w) == SK_OK);
 	CHECK(sk_op_lookup(ctx, "add", &add) == SK_OK && sk_op_lookup(ctx, "matmul", &matmul) == SK_OK && sk_op_lookup(ctx, "sum", &sum) == SK_OK);
 	{
-		sk_value ops[2] = { { SK_VALUE_EXPR, { .expr = x } }, { SK_VALUE_EXPR, { .expr = w } } };
+		sk_operand ops[2] = { { SK_OPERAND_EXPR, { .expr = x } }, { SK_OPERAND_EXPR, { .expr = w } } };
 		CHECK(sk_apply(ctx, matmul, ops, 2, NULL, 0, &y, 1) == SK_OK);
 	}
 	{
-		sk_value ops[2] = { { SK_VALUE_EXPR, { .expr = y } }, { SK_VALUE_INT, { .i = 1 } } };
+		sk_operand ops[2] = { { SK_OPERAND_EXPR, { .expr = y } }, { SK_OPERAND_INT, { .i = 1 } } };
 		sk_expr *y1;
 		CHECK(sk_apply(ctx, add, ops, 2, NULL, 0, &y1, 1) == SK_OK);
 		sk_expr_release(y);
@@ -55,12 +55,12 @@ int main(void)
 	}
 	{
 		sk_attr a[1];
-		sk_value ops[1] = { { SK_VALUE_EXPR, { .expr = y } } };
+		sk_operand ops[1] = { { SK_OPERAND_EXPR, { .expr = y } } };
 		a[0].name = "keepdims"; a[0].kind = SK_ATTR_BOOL; a[0].u.b = false;
 		CHECK(sk_apply(ctx, sum, ops, 1, a, 1, &s, 1) == SK_OK);
 	}
 	{   /* a dtype error is reported when building */
-		sk_value ops[2] = { { SK_VALUE_EXPR, { .expr = x } }, { SK_VALUE_BOOL, { .b = true } } };
+		sk_operand ops[2] = { { SK_OPERAND_EXPR, { .expr = x } }, { SK_OPERAND_BOOL, { .b = true } } };
 		sk_expr *bad;
 		sk_op_id bw;
 		sk_op_lookup(ctx, "bitwise_and", &bw);
@@ -71,7 +71,7 @@ int main(void)
 	CHECK(sk_graph_create(ctx, outs, 2, NULL, 0, &g) == SK_OK);
 	{
 		DLManagedTensorVersioned *xt = tensor(2, 3, 0), *res[2] = { NULL, NULL };
-		sk_binding b = { "x", { SK_VALUE_TENSOR, { .tensor = xt } } };
+		sk_binding b = { "x", { SK_OPERAND_TENSOR, { .tensor = xt } } };
 		/* x = [[0,1,2],[3,4,5]], w = [[1,2],[3,4],[5,6]]: x@w = [[13,16],[40,52]], +1 = [[14,17],[41,53]], sum = 125 */
 		CHECK(sk_run_sync(g, &b, 1, NULL, res, 2) == SK_OK);
 		if (res[0] && res[1]) {

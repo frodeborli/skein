@@ -1110,7 +1110,7 @@ struct Importer {
 	{
 		NodeData *nd = new NodeData;
 		std::vector<Ref> ops;
-		std::vector<sk_value> vals_;
+		std::vector<sk_operand> vals_;
 		std::vector<int64_t> pres;
 		size_t nout = n.outputs.size();
 		std::vector<sk_dtype> dts(nout ? nout : 1, SK_DTYPE_UNKNOWN);
@@ -1130,7 +1130,7 @@ struct Importer {
 				if (!v.none()) ops.push_back(tensor(v));
 			}
 		} catch (...) { delete nd; throw; }
-		for (const Ref &r : ops) { sk_value x; memset(&x, 0, sizeof x); x.kind = SK_VALUE_EXPR; x.u.expr = r.p; vals_.push_back(x); }
+		for (const Ref &r : ops) { sk_operand x; memset(&x, 0, sizeof x); x.kind = SK_OPERAND_EXPR; x.u.expr = r.p; vals_.push_back(x); }
 		for (size_t k = 0; k < nout; k++) {
 			if (k < specs.size() && specs[k].used && !n.outputs[k].empty()) {
 				dts[k] = (sk_dtype)specs[k].dtype;
@@ -1963,9 +1963,9 @@ struct Importer {
 			Ref x = T(in, 0);
 			int64_t k = os >= 10 ? const_int(in, 1, "TopK's k") : ai(a, "k", 1);
 			sk_attr at[3] = { Builder::a_int("k", k), Builder::a_int("axis", ai(a, "axis", -1)), Builder::a_bool("largest", ai(a, "largest", 1) != 0) };
-			sk_value v;
+			sk_operand v;
 			memset(&v, 0, sizeof v);
-			v.kind = SK_VALUE_EXPR; v.u.expr = x.p;
+			v.kind = SK_OPERAND_EXPR; v.u.expr = x.p;
 			sk_expr *r[2] = { nullptr, nullptr };
 			if (sk_apply(b.ctx, b.id("topk"), &v, 1, at, 3, r, 2) != SK_OK) raise_last();
 			out = { Val(Ref(r[0])), Val(b.cast(Ref(r[1]), SK_INT64)) };
