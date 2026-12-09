@@ -112,11 +112,11 @@ Error: Property Skein\Add::$shape is read-only
 Error: Property Skein\Add::$ndim is read-only
 Error: Property Skein\Add::$name is read-only
 Error: Cannot unset property Skein\Add::$op
-Error: An Expression is immutable; use Skein\UpdateSlice to build a modified copy
+Error: An Expression is immutable; use Skein\UpdateSlice to build a modified copy (x[mask] = v: Skein\MaskedScatter, or Skein\Where for a scalar v)
 Error: An Expression is immutable; elements cannot be removed
-Error: An Expression is immutable; use Skein\UpdateSlice to build a modified copy
-TypeError: An Expression is indexed by an int along its first axis, string given
-TypeError: An Expression is indexed by an int along its first axis, float given
+Error: An Expression is immutable; use Skein\UpdateSlice to build a modified copy (x[mask] = v: Skein\MaskedScatter, or Skein\Where for a scalar v)
+TypeError: An Expression is indexed by an int along its first axis, or by a Bool mask (Skein\MaskedSelect), string given
+TypeError: An Expression is indexed by an int along its first axis, or by a Bool mask (Skein\MaskedSelect), float given
 ValueError: Index 5 is out of range for an axis of length 2
 ValueError: Index -1 is out of range for an axis of length 2
 truefalse

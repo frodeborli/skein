@@ -98,7 +98,7 @@ foreach ([fn() => $s % $x, fn() => $x + 'a', fn() => $x + null, fn() => $x + new
 // dtypes without a common one, operators a dtype does not take: TypeError at the line that builds
 foreach ([fn() => new Input('a', DType::Float16) + new Input('b', DType::BFloat16), fn() => new Input('a', DType::UInt64) + new Input('b', DType::Int8),
     fn() => new Input('a', DType::Float32) << 1, fn() => new Input('a', DType::Bool) + 1, fn() => ~new Input('a', DType::Float32),
-    fn() => new Input('a', DType::Complex64) + 1, fn() => -new Input('a', DType::UInt16)] as $f) echo E($f), "\n";
+    fn() => new Input('a', DType::Complex64) % 1, fn() => -new Input('a', DType::UInt16)] as $f) echo E($f), "\n";
 // an Expression of undeclared dtype: built now, checked when computed
 $u = new Input('u');
 echo get_debug_type($u % 2), ' ', C($u % 2, ['u' => T(DType::Int32, [2], [-5, 5])]), "\n";
@@ -122,6 +122,6 @@ TypeError: Unsupported operand dtypes for +: UInt64 and Int8 have no common dtyp
 TypeError: Unsupported operand dtypes for <<: Float32 and int (bitwise operators and shifts need integer operands)
 TypeError: Unsupported operand dtypes for +: Bool and int (Bool combines only with Bool; convert() to an integer dtype)
 TypeError: Unsupported operand dtype for ~: Float32 (integer and Bool tensors only)
-TypeError: Unsupported operand dtype for +: Complex64 has no arithmetic; convert() it to a numeric dtype first
+TypeError: Unsupported operand dtype for %: complex tensors take + - * / and ** (% and the bitwise operators need real or integer operands)
 ValueError: Operand -1 does not fit the dtype UInt16 of the other operand
 Skein\Fmod Int32[-1,1]

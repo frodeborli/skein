@@ -939,6 +939,10 @@ static int complex_operands(uint8_t opcode, const int *dt, int n)
 		zend_type_error("Unsupported operand dtypes for %s: %s and %s (Bool combines only with Bool; convert() to a numeric dtype)", op_symbol(opcode), operand_name(dt[0]), operand_name(dt[1]));
 		return -2;
 	}
+	for (int i = 0; i < 2; i++) if (dt[i] >= 0 && !is_complex_dt(dt[i]) && buffers_dtype_promote(dt[i], dt[i], ZEND_ADD) < 0) {   /* (a storage dtype: packed integers, the 8-, 6- and 4-bit floats) */
+		zend_type_error("Unsupported operand dtypes for %s: %s and %s (%s has no arithmetic; convert() it to a numeric dtype first)", op_symbol(opcode), operand_name(dt[0]), operand_name(dt[1]), operand_name(dt[i]));
+		return -2;
+	}
 	if (dt[0] < 0) return dt[1];   /* (a PHP scalar: BUFFERS_SCALAR_*) */
 	if (dt[1] < 0) return dt[0];
 	sk_dtype r;

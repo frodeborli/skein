@@ -34,7 +34,7 @@ Int32[[9,10],[11,12]]Int32[7,8]
 [3,?][?]Float32[[7.0,8.0],[9.0,10.0],[11.0,12.0]]
 ValueError: Index 3 is out of range for an axis of length 3
 ValueError: Index -1 is out of range for an axis of length 3
-TypeError: An Expression is indexed by an int along its first axis, string given
+TypeError: An Expression is indexed by an int along its first axis, or by a Bool mask (Skein\MaskedSelect), string given
 Error: Cannot index a 0-d Expression
 Error: Cannot index a 0-d Expression
 ValueError: take(): an index out of range

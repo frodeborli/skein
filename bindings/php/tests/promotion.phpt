@@ -1,5 +1,5 @@
 --TEST--
-operators on Expressions promote dtypes exactly as ext-buffers does: every row of ext-buffers' tests/promotion.tsv (the shared conformance table), an Expression in place of each tensor operand, PHP scalars as given; "error": the operator throws
+operators on Expressions promote dtypes exactly as ext-buffers does: every row of ext-buffers' tests/promotion.tsv (the shared conformance table), an Expression in place of each tensor operand, PHP scalars as given; "error": the operator throws. Except (widen round 15): + - * / ** with a complex operand, which ext-buffers refuses and Skein computes as torch does: the complex dtype of the table's promotion of the component dtypes
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip'); ?>
 --FILE--
@@ -23,9 +23,17 @@ $apply = fn(string $op, $a, $b) => match ($op) {
 };
 $rows = file(__DIR__ . '/promotion.tsv', FILE_IGNORE_NEW_LINES);   /* (ext-buffers 77240c5's tests/promotion.tsv: copy it again when the pin moves) */
 array_shift($rows);
-$checked = $wrong = $skipped = 0;
+$table = [];
+foreach ($rows as $row) { [$a, $b, $op, $want] = explode("\t", $row); $table["$a $op $b"] = $want; }
+$component = ['complex32' => 'float16', 'bcomplex32' => 'bfloat16', 'complex64' => 'float32', 'complex128' => 'float64'];
+$checked = $wrong = $skipped = $complex = 0;
 foreach ($rows as $row) {
     [$a, $b, $op, $want] = explode("\t", $row);
+    if (in_array($op, ['+', '-', '*', '/', '**'], true) && (isset($component[$a]) || isset($component[$b]))) {   /* (widen round 15) complex arithmetic */
+        $p = $table[($component[$a] ?? $a) . " $op " . ($component[$b] ?? $b)] ?? 'error';
+        $want = array_search($p, $component, true) ?: 'error';
+        $complex++;
+    }
     if (str_starts_with($a, 'php-') && ($b === '-' || str_starts_with($b, 'php-'))) { $skipped++; continue; }   /* (no tensor: PHP's own arithmetic) */
     try {
         $x = $operand($a, 'a');
@@ -36,9 +44,9 @@ foreach ($rows as $row) {
         $got = 'error';
     }
     $checked++;
-    if ($got !== str_replace('_', '', $want) && $wrong++ < 30) echo "$a $op $b: got $got, table says $want", $got === 'error' ? ' (' . get_class($e) . ': ' . $e->getMessage() . ')' : '', "\n";
+    if ($got !== str_replace('_', '', $want) && $wrong++ < 30) echo "$a $op $b: got $got, want $want", $got === 'error' ? ' (' . get_class($e) . ': ' . $e->getMessage() . ')' : '', "\n";
 }
-echo "checked $checked, wrong $wrong, both PHP scalars $skipped\n";
+echo "checked $checked, wrong $wrong, both PHP scalars $skipped, complex arithmetic $complex\n";
 ?>
 --EXPECT--
-checked 13408, wrong 0, both PHP scalars 102
+checked 13408, wrong 0, both PHP scalars 102, complex arithmetic 1320
