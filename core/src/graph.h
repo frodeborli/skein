@@ -301,7 +301,7 @@ sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorV
 bool graph_has_ctl(sk_graph *g);
 /* tp.cpp (tp round 3): a graph placed tensor-parallel (the placement option "tensor" over its devices) and its run */
 bool tp_wanted(const sk_graph *g);
-sk_status tp_placement(sk_graph *g, char **json_out);
+sk_status tp_placement(sk_graph *g, const sk_binding *inputs, size_t n, char **json_out);
 sk_status tp_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, const sk_run_options *opts, sk_job **out);
 sk_status ctl_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, const sk_run_options *opts, sk_job **out);
 /* run.cpp: a finished job's results that are views of an input: f(input) gives an owning tensor instead (NULL: keep the view) */

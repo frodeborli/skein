@@ -3458,7 +3458,7 @@ SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, 
 {
 	if (!g || !json_out || (n && !inputs) || (ninto && !into)) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_placement(): NULL argument");
 	*json_out = nullptr;
-	if (tp_wanted(g)) return tp_placement(g, json_out);   /* (tp round 3) */
+	if (tp_wanted(g)) return tp_placement(g, inputs, n, json_out);   /* (tp round 3) */
 	RunGraph rg(g);   /* (archs round 9) the plan it shows is the one the graph runs: placed with what its project holds */
 	ReportScope rs;
 	/* a graph on one device (a backend and its option device): the plan of the one-device placement (what the device holds, by kind) */

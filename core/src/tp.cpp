@@ -56,6 +56,12 @@ DLManagedTensorVersioned *host_tensor(DLDataType dt, int ndim, const int64_t *sh
 	h->m.dl_tensor.ndim = ndim; h->m.dl_tensor.shape = h->shape; h->m.dl_tensor.dtype = dt;
 	return &h->m;
 }
+struct View {   /* a view of a captured tensor's rows */
+	DLManagedTensorVersioned m;
+	int64_t shape[MAX_NDIM];
+	sk_expr *src;
+};
+void view_free(DLManagedTensorVersioned *m) { View *v = (View *)m->manager_ctx; release(v->src); delete v; }
 bool compact(const DLTensor &t)
 {
 	if (!t.strides) return true;
@@ -187,8 +193,18 @@ sk_status collective(void *ud, const DLManagedTensorVersioned *const *in, size_t
 
 struct Val {
 	Lay lay;
+	std::vector<Lay> rlay;         /* a node of several results: each result's layout (lay: the first's) */
 	std::vector<sk_expr *> x;      /* per device (owned) */
 	std::vector<sk_expr *> whole;  /* per device, the whole value once asked for (owned) */
+	bool used = false;             /* (a leaf: read by an operation already) */
+};
+
+/* a cache state held split on the group's devices between runs (tp round 3): an input that attention_kv reads and whose new value the caller
+ * writes over it (computeInto with the same tensor: the Generator's caches), each device's heads of it in that device's memory */
+struct Resident {
+	std::string name, out;        /* the input, and the output written over it */
+	int axis = 0;
+	std::vector<int64_t> sizes;   /* per device, along axis */
 };
 
 struct Part {
@@ -198,6 +214,11 @@ struct Part {
 	std::unordered_map<const sk_expr *, Val> v;
 	std::string err;
 	int nreduce = 0, ngather = 0;
+	std::unordered_map<const sk_expr *, std::vector<int64_t>> want;   /* a product's split of its output axis, as attention_kv's heads want it */
+	std::set<std::string> aliased;                                     /* the inputs the call writes an output over (resident candidates) */
+	std::vector<Resident> resident;
+	std::map<std::pair<const sk_expr *, int>, int> res_out;            /* (attention_kv node, result) -> its resident cache */
+	std::unordered_map<const sk_expr *, int> cb_point;                 /* a collective's callback node (and its result) -> its point */
 
 	~Part() { for (auto &e : v) { for (sk_expr *x : e.second.x) if (x) release(x); for (sk_expr *x : e.second.whole) if (x) release(x); } }
 
@@ -254,6 +275,19 @@ struct Part {
 		int64_t shape[MAX_NDIM];
 		for (int a = 0; a < s.ndim; a++) shape[a] = s.shape[a];
 		shape[axis] = size;
+		if (outer == 1) {   /* (contiguous: a view of the tensor's bytes, which the view keeps alive: no copy of the weights) */
+			View *vw = new View();
+			memset(&vw->m, 0, sizeof vw->m);
+			vw->m.version.major = DLPACK_MAJOR_VERSION; vw->m.version.minor = DLPACK_MINOR_VERSION;
+			vw->m.manager_ctx = vw; vw->m.deleter = view_free;
+			vw->src = retain(t);
+			for (int a = 0; a < s.ndim; a++) vw->shape[a] = shape[a];
+			vw->m.dl_tensor = s;
+			vw->m.dl_tensor.shape = vw->shape; vw->m.dl_tensor.strides = nullptr;
+			vw->m.dl_tensor.byte_offset = s.byte_offset + (uint64_t)sk_dtype_bytes(dt, off * inner);
+			vw->m.flags = DLPACK_FLAG_BITMASK_READ_ONLY;
+			return tensor_new(ctx, &vw->m);
+		}
 		size_t row = (size_t)sk_dtype_bytes(dt, s.shape[axis] * inner), blk = (size_t)sk_dtype_bytes(dt, size * inner), at = (size_t)sk_dtype_bytes(dt, off * inner);
 		DLManagedTensorVersioned *m = host_tensor(s.dtype, s.ndim, shape, (size_t)outer * blk);
 		const uint8_t *src = (const uint8_t *)s.data + s.byte_offset;
@@ -321,6 +355,8 @@ struct Part {
 			sk_operand op; op.kind = SK_OPERAND_EXPR; op.u.expr = x[(size_t)d];
 			sk_expr *r = nullptr;
 			if (sk_callback(ctx, &def, &op, 1, &r, 1) != SK_OK) { if (err.empty()) err = last_error()->message; return false; }
+			cb_point[r] = pt;
+			if (r->op == SKOP_RESULT && r->n == 1) cb_point[r->in[0]] = pt;
 			out.push_back(r);
 		}
 		return true;
@@ -348,6 +384,7 @@ struct Part {
 	bool as(const sk_expr *e, const Lay &to, std::vector<sk_expr *> &out)
 	{
 		Val &w = v[e];
+		w.used = true;
 		if (w.lay.same(to)) { for (sk_expr *x : w.x) out.push_back(retain(x)); return true; }
 		if (to.kind == L_PARTIAL) return false;
 		const std::vector<sk_expr *> *wh = whole(e);
@@ -401,6 +438,131 @@ struct Part {
 		}
 	}
 
+	static int64_t attr_int(const sk_expr *e, const char *n) { const sk_attr *a = e->ext ? e->ext->attrs.find(n) : nullptr; return a ? a->u.i : 0; }
+	/* attention_kv's heads over the devices: whole groups of key/value heads (the query heads of a group with them), as evenly as they go; empty
+	 * when some device would have none */
+	std::vector<int64_t> kv_groups(const sk_expr *e)
+	{
+		int64_t h = attr_int(e, "heads"), hk = attr_int(e, "kv_heads");
+		if (h <= 0 || hk <= 0 || h % hk || hk < k) return {};
+		return even(hk, k, 1);
+	}
+	/* before the rules: the products that make attention_kv's q, k and v (through reshapes, permutes, casts, rope, per-head norms and biases) take
+	 * its split, so that every device has whole heads and the query heads of its key/value heads */
+	void prepass(const std::vector<const sk_expr *> &order)
+	{
+		for (const sk_expr *e : order) {
+			if (e->op != SKOP_ATTENTION_KV || !e->ext || e->n < 3) continue;
+			std::vector<int64_t> g = kv_groups(e);
+			if (g.empty()) continue;
+			int64_t h = attr_int(e, "heads"), hk = attr_int(e, "kv_heads");
+			for (int j = 0; j < 3; j++) {
+				const sk_expr *o = e->in[j];
+				int64_t f = o->t.ndim > 0 ? o->t.dims[o->t.ndim - 1] : -1;
+				int64_t per = j == 0 ? h : hk;
+				if (f <= 0 || f % per) continue;
+				std::vector<int64_t> s;
+				for (int d = 0; d < k; d++) s.push_back(g[(size_t)d] * (j == 0 ? h / hk : 1) * (f / per));
+				std::vector<const sk_expr *> st;
+				st.push_back(o);
+				std::set<const sk_expr *> seen;
+				while (!st.empty()) {
+					const sk_expr *x = st.back();
+					st.pop_back();
+					if (!seen.insert(x).second) continue;
+					if (x->op == SKOP_MATMUL && x->n == 2 && x->in[1]->t.ndim == 2 && const_chain(x->in[1])) { want.emplace(x, s); continue; }
+					if (x->op == SKOP_RESHAPE || x->op == SKOP_PERMUTE_DIMS || x->op == SKOP_CAST || x->op == SKOP_CONTIGUOUS || x->op == SKOP_ROPE || x->op == SKOP_RMS_NORM) st.push_back(x->in[0]);
+					else if (x->op == SKOP_ADD) for (uint32_t i = 0; i < x->n; i++) if (!is_leaf(x->in[i])) st.push_back(x->in[i]);
+				}
+			}
+		}
+	}
+	/* attention_kv over a device's heads: q split by whole groups of heads, k and v by their key/value heads, the caches by those heads (held
+	 * split between runs when the call writes them in place: resident), the positions and slots whole, the sinks by query head */
+	bool attention_kv(const sk_expr *e, Val &out)
+	{
+		std::vector<int64_t> g = kv_groups(e);
+		if (g.empty()) return false;
+		int64_t h = attr_int(e, "heads"), hk = attr_int(e, "kv_heads"), G = h / hk;
+		const sk_expr *q = e->in[0];
+		const Val &qv = v[q];
+		int qa = q->t.ndim - 1;
+		if (qv.lay.kind != L_SPLIT || qv.lay.axis != qa || q->t.dims[qa] <= 0 || q->t.dims[qa] % h) return false;
+		int64_t D = q->t.dims[qa] / h;
+		for (int d = 0; d < k; d++) if (qv.lay.sizes[(size_t)d] != g[(size_t)d] * G * D) return false;
+		bool sinks = attr_int(e, "sinks") != 0;
+		uint32_t nops = e->n;
+		std::vector<std::vector<sk_expr *>> ops(nops);
+		bool ok = true;
+		for (sk_expr *x : qv.x) ops[0].push_back(retain(x));
+		Lay kl, vl, cl;
+		for (int j = 1; j < 3 && ok; j++) {
+			const sk_expr *o = e->in[j];
+			int64_t f = o->t.ndim > 0 ? o->t.dims[o->t.ndim - 1] : -1;
+			if (f <= 0 || f % hk) { ok = false; break; }
+			Lay &l = j == 1 ? kl : vl;
+			l.kind = L_SPLIT; l.axis = o->t.ndim - 1;
+			for (int d = 0; d < k; d++) l.sizes.push_back(g[(size_t)d] * (f / hk));
+			ok = as(o, l, ops[(size_t)j]);
+		}
+		cl.kind = L_SPLIT; cl.axis = attr_int(e, "cache_layout") == 1 ? 2 : 1; cl.sizes = g;
+		int res_idx[2] = { -1, -1 };
+		for (int j = 3; j < 5 && ok; j++) {
+			const sk_expr *c = e->in[j];
+			Val &cv = v[c];
+			if (c->op == SKOP_INPUT && c->name && !cv.used && aliased.count(c->name) && c->t.ndim > cl.axis && c->t.dims[cl.axis] == hk) {
+				/* resident: each device's part of the graph reads an input of its own, its heads of the cache */
+				for (sk_expr *x : cv.x) release(x);
+				cv.x.clear();
+				for (int d = 0; d < k && ok; d++) {
+					std::vector<sk_dim> dims((size_t)c->t.ndim);
+					for (int a = 0; a < c->t.ndim; a++) { dims[(size_t)a].value = a == cl.axis ? g[(size_t)d] : c->t.dims[a]; dims[(size_t)a].symbol = nullptr; dims[(size_t)a].name = c->dim_names ? c->dim_names[a] : nullptr; }
+					sk_expr *in = nullptr;
+					if (sk_input(ctx, c->name, (sk_dtype)c->t.dtype, c->t.ndim, dims.data(), &in) != SK_OK) { ok = false; if (err.empty()) err = last_error()->message; break; }
+					cv.x.push_back(in);
+				}
+				cv.lay = cl;
+				cv.used = true;
+				Resident r;
+				r.name = c->name; r.axis = cl.axis; r.sizes = g;
+				res_idx[j - 3] = (int)resident.size();
+				resident.push_back(r);
+			}
+			if (ok) ok = as(c, cl, ops[(size_t)j]);
+		}
+		for (uint32_t j = 5; j < nops && ok; j++) {
+			if (sinks && j == nops - 1) {
+				Lay sl; sl.kind = L_SPLIT; sl.axis = 0;
+				for (int d = 0; d < k; d++) sl.sizes.push_back(g[(size_t)d] * G);
+				ok = as(e->in[j], sl, ops[j]);
+			} else ok = as(e->in[j], Lay(), ops[j]);
+		}
+		for (int d = 0; d < k && ok; d++) {
+			std::vector<sk_attr> at(e->ext->attrs.v.begin(), e->ext->attrs.v.end());
+			for (sk_attr &a : at) {
+				if (!strcmp(a.name, "heads")) a.u.i = g[(size_t)d] * G;
+				else if (!strcmp(a.name, "kv_heads")) a.u.i = g[(size_t)d];
+			}
+			std::vector<sk_expr *> o;
+			for (auto &z : ops) o.push_back(z[(size_t)d]);
+			sk_expr *r = named_node(ctx, SKOP_ATTENTION_KV, o.data(), (uint32_t)o.size(), at.data(), at.size(), e);
+			if (!r) { ok = false; if (err.empty()) err = last_error()->message; break; }
+			out.x.push_back(r);
+		}
+		for (auto &z : ops) for (sk_expr *x : z) release(x);
+		if (!ok) { for (sk_expr *x : out.x) release(x); out.x.clear(); if (err.empty()) err = "attention_kv could not be split"; return false; }
+		Lay yl;
+		yl.kind = L_SPLIT; yl.axis = (int)e->t.ndim - 1;
+		int64_t yf = e->ext->outputs.empty() ? -1 : e->ext->outputs[0].dims[e->ext->outputs[0].ndim - 1];
+		if (yf <= 0 || yf % h) yf = h * D;
+		for (int d = 0; d < k; d++) yl.sizes.push_back(g[(size_t)d] * G * (yf / h));
+		if (!e->ext->outputs.empty()) yl.axis = e->ext->outputs[0].ndim - 1;
+		out.rlay = { yl, cl, cl };
+		out.lay = yl;
+		for (int j = 0; j < 2; j++) if (res_idx[j] >= 0) res_out[{ e, j + 1 }] = res_idx[j];
+		return true;
+	}
+
 	/* the rule of each operation: e's layout and its value on every device */
 	bool visit(const sk_expr *e)
 	{
@@ -435,6 +597,8 @@ struct Part {
 				} else ok = true;
 			} else if (N > 0 && N >= k && (xv.lay.kind != L_SPLIT || xv.lay.axis < xa - 2)) {   /* the column split: x as it is (whole, or split on a batch axis made whole), w on N */
 				Lay sl; sl.kind = L_SPLIT; sl.axis = 1; sl.sizes = even(N, k, unit_of(N, k));
+				auto wt = want.find(e);
+				if (wt != want.end()) { int64_t sum = 0; for (int64_t z : wt->second) sum += z; if (sum == N) sl.sizes = wt->second; }   /* (whole heads, whole key/value groups) */
 				if (split_const(const_cast<sk_expr *>(w), 1, sl.sizes, ws)) {
 					ok = as(x, Lay(), xs);
 					out.lay.kind = L_SPLIT; out.lay.axis = nd - 1; out.lay.sizes = sl.sizes; done = ok;
@@ -467,6 +631,33 @@ struct Part {
 				done = true;
 				if (!ok) return false;
 			}
+		} else if (op == SKOP_RESULT && e->n == 1 && !v[e->in[0]].rlay.empty()) {   /* a result of a node split per result */
+			const Val &nv = v[e->in[0]];
+			std::vector<std::vector<sk_expr *>> ops(1);
+			for (sk_expr *x : nv.x) ops[0].push_back(retain(x));
+			ok = apply(e, ops, out.x);
+			for (sk_expr *x : ops[0]) release(x);
+			if (!ok) return false;
+			out.lay = nv.rlay[(size_t)e->iv[0]];
+			done = true;
+		} else if (op == SKOP_ATTENTION_KV && e->ext) {
+			if (!attention_kv(e, out)) { if (!err.empty()) return false; }
+			else done = true;
+		} else if (op == SKOP_ROPE && e->n >= 2 && nd > 0 && v[e->in[0]].lay.kind == L_SPLIT && v[e->in[0]].lay.axis < nd - 1) {
+			/* per position and feature pair: a split of another axis (the heads) passes; the positions broadcast against x without its last axis */
+			const Val &q = v[e->in[0]];
+			std::vector<std::vector<sk_expr *>> ops(e->n);
+			for (sk_expr *x : q.x) ops[0].push_back(retain(x));
+			const sk_expr *ps = e->in[1];
+			int pa = q.lay.axis - ((nd - 1) - ps->t.ndim);
+			if (pa >= 0 && ps->t.dims[pa] != 1) { Lay pl = q.lay; pl.axis = pa; ok = as(ps, pl, ops[1]); }
+			else ok = as(ps, Lay(), ops[1]);
+			for (uint32_t i = 2; i < e->n && ok; i++) ok = as(e->in[i], Lay(), ops[i]);
+			if (ok) ok = apply(e, ops, out.x);
+			for (auto &z : ops) for (sk_expr *x : z) release(x);
+			if (!ok) return false;
+			out.lay = q.lay;
+			done = true;
 		} else if (elementwise(op) && nd >= 0) {
 			/* the split of the first split operand (result axes: operands aligned to the right); partial through additions of partials only */
 			Lay target;
@@ -499,11 +690,14 @@ struct Part {
 				done = true;
 			}
 			if (!ok) return false;
-		} else if ((op == SKOP_RESHAPE || op == SKOP_PERMUTE_DIMS) && e->n == 1) {
+		} else if ((op == SKOP_RESHAPE && e->n >= 1) || (op == SKOP_PERMUTE_DIMS && e->n == 1)) {   /* (a reshape's further operands: its symbolic sizes, whole) */
 			const Val &q = v[e->in[0]];
-			if (q.lay.kind == L_PARTIAL) {   /* (linear: the parts stay parts) */
+			std::vector<std::vector<sk_expr *>> extra(e->n > 1 ? e->n - 1 : 0);
+			for (uint32_t i = 1; i < e->n && ok; i++) ok = as(e->in[i], Lay(), extra[i - 1]);
+			if (q.lay.kind == L_PARTIAL && ok) {   /* (linear: the parts stay parts) */
 				std::vector<std::vector<sk_expr *>> ops(1);
 				for (sk_expr *x : q.x) ops[0].push_back(retain(x));
+				for (auto &z : extra) ops.push_back(z);
 				ok = apply(e, ops, out.x);
 				for (sk_expr *x : ops[0]) release(x);
 				out.lay.kind = L_PARTIAL; done = true;
@@ -515,27 +709,35 @@ struct Part {
 				ok = apply(e, ops, out.x);
 				for (sk_expr *x : ops[0]) release(x);
 				out.lay = q.lay; out.lay.axis = b; done = true;
-			} else if (q.lay.kind == L_SPLIT) {
-				/* the split axis kept: the same dimensions before it, and a dimension after it whose blocks are whole rows of what follows */
+			} else if (q.lay.kind == L_SPLIT && ok) {
+				/* the split kept on the output axis b whose leading dimensions hold as many elements as the input's before the split axis (the same
+				 * dimensions, or known and of the same product) and whose blocks are whole rows of the dimensions after it */
 				const Type &a = e->in[0]->t;
 				int ax = q.lay.axis;
-				int64_t inner = 1;
-				bool known = true;
+				int64_t inner = 1, outer = 1;
+				bool known = true, oknown = true;
 				for (int c = ax + 1; c < a.ndim; c++) { if (a.dims[c] < 0) known = false; inner *= a.dims[c]; }
+				for (int c = 0; c < ax; c++) { if (a.dims[c] < 0) oknown = false; outer *= a.dims[c]; }
 				int b = -1;
 				std::vector<int64_t> osz;
 				for (int c = 0; known && c < nd && b < 0; c++) {
 					bool pre = c == ax;
 					for (int z = 0; pre && z < ax; z++) pre = a.dims[z] == e->t.dims[z];
+					if (!pre && oknown) {
+						int64_t po = 1;
+						bool pk = true;
+						for (int z = 0; z < c; z++) { if (e->t.dims[z] < 0) pk = false; po *= e->t.dims[z]; }
+						pre = pk && po == outer;
+					}
 					if (!pre || e->t.dims[c] < 0) continue;
 					int64_t oin = 1;
 					bool kn = true;
 					for (int z = c + 1; z < nd; z++) { if (e->t.dims[z] < 0) kn = false; oin *= e->t.dims[z]; }
 					if (!kn || oin <= 0 || e->t.dims[c] * oin != a.dims[ax] * inner) continue;
-					std::vector<int64_t> s;
+					std::vector<int64_t> sz;
 					bool fits = true;
-					for (int d = 0; d < k; d++) { int64_t el = q.lay.sizes[(size_t)d] * inner; if (el % oin) fits = false; s.push_back(el / oin); }
-					if (fits && (size_t)c < e->iv.size() && (e->iv[(size_t)c] >= 0 || e->iv[(size_t)c] == -1)) { b = c; osz = s; }
+					for (int d = 0; d < k; d++) { int64_t el = q.lay.sizes[(size_t)d] * inner; if (el % oin) fits = false; sz.push_back(el / oin); }
+					if (fits && (size_t)c < e->iv.size() && e->iv[(size_t)c] >= 0) { b = c; osz = sz; }
 				}
 				if (b >= 0) {
 					for (int d = 0; d < k && ok; d++) {
@@ -543,13 +745,18 @@ struct Part {
 						for (auto &z : iv) if (z == -1) { ok = false; break; }   /* (an inferred dimension: left to the rule below) */
 						if (!ok) break;
 						iv[(size_t)b] = osz[(size_t)d];
-						sk_expr *r = mk(SKOP_RESHAPE, { q.x[(size_t)d] }, iv.data(), (uint32_t)iv.size());
-						if (!r) ok = false; else out.x.push_back(r);
+						std::vector<Operand> o(1);
+						o[0].e = q.x[(size_t)d];
+						for (auto &z : extra) { Operand w; w.e = z[(size_t)d]; o.push_back(w); }
+						sk_expr *r = build(ctx, SKOP_RESHAPE, o.data(), (uint32_t)o.size(), iv.data(), (uint32_t)iv.size(), 0, -1);
+						if (!r) { ok = false; if (err.empty()) err = last_error()->message; }
+						else out.x.push_back(r);
 					}
 					if (ok) { out.lay.kind = L_SPLIT; out.lay.axis = b; out.lay.sizes = osz; done = true; }
-					else { for (sk_expr *x : out.x) release(x); out.x.clear(); ok = true; }
+					else { for (sk_expr *x : out.x) release(x); out.x.clear(); ok = true; err.clear(); }
 				}
 			}
+			for (auto &z : extra) for (sk_expr *x : z) release(x);
 			if (!ok) return false;
 		} else if ((op == SKOP_RMS_NORM || op == SKOP_LAYER_NORM || op == SKOP_SOFTMAX) && nd > 0) {
 			/* along the last axis (softmax: its axis): a split elsewhere passes, the weights whole */
@@ -574,7 +781,8 @@ struct Part {
 	/* the values the outputs need, operands first (by serial: operands are older) */
 	bool run(const std::vector<sk_expr *> &outs)
 	{
-		std::vector<const sk_expr *> order, stack(outs.begin(), outs.end());
+		std::vector<const sk_expr *> order, stack;
+		for (sk_expr *o : outs) stack.push_back(o);
 		std::set<const sk_expr *> seen;
 		while (!stack.empty()) {
 			const sk_expr *e = stack.back();
@@ -585,6 +793,7 @@ struct Part {
 			for (uint32_t i = 0; i < e->n; i++) stack.push_back(e->in[i]);
 		}
 		std::sort(order.begin(), order.end(), [](const sk_expr *a, const sk_expr *b) { return a->serial < b->serial; });
+		prepass(order);
 		for (const sk_expr *e : order) if (!visit(e)) { if (err.empty()) err = "the partitioner failed"; return false; }
 		return true;
 	}
@@ -593,11 +802,26 @@ struct Part {
 struct TpPlan {
 	std::shared_ptr<Group> grp;
 	std::vector<sk_graph *> shards;   /* held */
+	std::vector<sk_graph *> planned;  /* held: each device's part with its collectives as stand-ins of their shapes, for placement() (the placer
+	                                   * cannot run a host callback: the part runs in pieces around them) */
 	std::vector<std::string> devices;
 	std::mutex run_mu;                /* (one run of the group at a time: the collectives' points are the group's) */
 	int nreduce = 0, ngather = 0;
 	std::vector<uint64_t> weights;    /* per device: the bytes of the captured tensors its part reads */
-	~TpPlan() { for (sk_graph *s : shards) sk_graph_release(s); }
+	struct Held {                     /* a resident cache: each device's heads of it, made from the caller's tensor when it is first bound (or bound anew) */
+		Resident r;
+		const void *key = nullptr;    /* the caller's tensor it was made from: its bytes and shape */
+		std::vector<int64_t> shape;
+		std::vector<DLManagedTensorVersioned *> shard;
+	};
+	std::vector<Held> held;
+	std::string stages;               /* placement()'s stages of the devices' parts, as last placed for given inputs */
+	~TpPlan()
+	{
+		for (sk_graph *s : shards) sk_graph_release(s);
+		for (sk_graph *s : planned) sk_graph_release(s);
+		for (Held &h : held) for (DLManagedTensorVersioned *m : h.shard) if (m && m->deleter) m->deleter(m);
+	}
 };
 
 std::string opt_value(const sk_graph *g, const char *key)
@@ -620,7 +844,60 @@ std::vector<std::string> json_strings(const std::string &s)
 }
 
 
-std::shared_ptr<TpPlan> make_plan(sk_graph *g, const std::vector<uint32_t> &req)
+/* x with its collectives replaced by stand-ins of their shapes (an all-reduce: its operand; an all-gather: copies of the block, concatenated and
+ * cut to the whole length): what placement() plans for a device */
+sk_expr *stand_in(sk_context *ctx, const std::vector<Point> &points, const std::unordered_map<const sk_expr *, int> &cbp, const sk_expr *x, std::unordered_map<const sk_expr *, sk_expr *> &memo)
+{
+	auto it = memo.find(x);
+	if (it != memo.end()) return retain(it->second);
+	sk_expr *r = nullptr;
+	auto cf = cbp.find(x);
+	const sk_expr *cb = cf == cbp.end() ? nullptr : x->op == SKOP_RESULT && x->n == 1 ? x->in[0] : x;
+	if (cb && cb->n == 1) {
+		const Point &p = points[(size_t)cf->second];
+		sk_expr *o = stand_in(ctx, points, cbp, cb->in[0], memo);
+		if (!o) return nullptr;
+		if (p.kind == 0) r = o;
+		else {
+			int64_t blk = o->t.dims[p.axis], total = x->t.dims[p.axis];
+			if (blk <= 0 || total <= 0) r = o;
+			else {
+				std::vector<Operand> ops;
+				for (int64_t n = 0; n * blk < total; n++) { Operand q; q.e = o; ops.push_back(q); }
+				int64_t ax = p.axis;
+				sk_expr *c2 = build(ctx, SKOP_CONCAT, ops.data(), (uint32_t)ops.size(), &ax, 1, 0, -1);
+				release(o);
+				if (!c2) return nullptr;
+				std::vector<int64_t> iv;
+				for (int a = 0; a < p.axis; a++) { iv.push_back(0); iv.push_back(0); iv.push_back(1); iv.push_back(3); }
+				iv.push_back(0); iv.push_back(total); iv.push_back(1); iv.push_back(0);
+				Operand q; q.e = c2;
+				r = build(ctx, SKOP_SLICE, &q, 1, iv.data(), (uint32_t)iv.size(), 0, -1);
+				release(c2);
+			}
+		}
+	} else if (!x->n) r = retain(const_cast<sk_expr *>(x));
+	else if (x->op == SKOP_RESULT && x->n == 1) {
+		sk_expr *nd = stand_in(ctx, points, cbp, x->in[0], memo);
+		if (!nd) return nullptr;
+		if (nd == x->in[0]) r = retain(const_cast<sk_expr *>(x));
+		else if (sk_expr_result(nd, (size_t)x->iv[0], &r) != SK_OK) r = nullptr;
+		release(nd);
+	} else {
+		std::vector<sk_expr *> ops;
+		bool same = true, ok = true;
+		for (uint32_t i = 0; i < x->n && ok; i++) { sk_expr *o = stand_in(ctx, points, cbp, x->in[i], memo); if (!o) ok = false; else { ops.push_back(o); if (o != x->in[i]) same = false; } }
+		if (ok) {
+			if (same) r = retain(const_cast<sk_expr *>(x));
+			else if (sk_expr_with_operands(x, ops.data(), ops.size(), &r) != SK_OK) r = nullptr;
+		}
+		for (sk_expr *o : ops) release(o);
+	}
+	if (r) memo[x] = retain(r);
+	return r;
+}
+
+std::shared_ptr<TpPlan> make_plan(sk_graph *g, const std::vector<uint32_t> &req, std::map<std::string, std::string> alias)
 {
 	auto pl = std::make_shared<TpPlan>();
 	pl->devices = json_strings(opt_value(g, "devices"));
@@ -631,18 +908,45 @@ std::shared_ptr<TpPlan> make_plan(sk_graph *g, const std::vector<uint32_t> &req)
 	std::string to = opt_value(g, "tp_timeout_ms"), lr = opt_value(g, "tp_test_late_rank");
 	if (!to.empty()) pl->grp->timeout_ms = std::max<int64_t>(1, strtoll(to.c_str(), nullptr, 10));
 	if (!lr.empty()) pl->grp->late_rank = (int)strtol(lr.c_str(), nullptr, 10);
-	Part p;
-	p.ctx = g->ctx; p.k = k; p.grp = pl->grp;
 	std::vector<sk_expr *> outs;
 	for (uint32_t i : req) outs.push_back(g->outs[i]);
-	if (!p.run(outs)) { fail(SK_E_VALUE, "The placement 'tensor': %s", p.err.c_str()); return nullptr; }
+	/* (a cache is resident only when the output written over it is its attention_kv's new cache: else partitioned again without it) */
+	std::unique_ptr<Part> pp;
+	std::vector<int> res_of_out;
+	for (int attempt = 0; ; attempt++) {
+		pp.reset(new Part());
+		Part &p = *pp;
+		p.ctx = g->ctx; p.k = k;
+		p.grp = std::make_shared<Group>();
+		p.grp->k = k; p.grp->timeout_ms = pl->grp->timeout_ms; p.grp->late_rank = pl->grp->late_rank;
+		for (auto &a : alias) p.aliased.insert(a.second);
+		if (!p.run(outs)) { fail(SK_E_VALUE, "The placement 'tensor': %s", p.err.c_str()); return nullptr; }
+		res_of_out.assign(req.size(), -1);
+		for (size_t q = 0; q < req.size(); q++) {
+			const sk_expr *o = outs[q];
+			if (o->op != SKOP_RESULT || o->n != 1) continue;
+			auto it = p.res_out.find({ o->in[0], (int)o->iv[0] });
+			if (it == p.res_out.end()) continue;
+			const std::string &on = g->out_names[req[q]];
+			if (alias.count(on) && alias[on] == p.resident[(size_t)it->second].name && p.resident[(size_t)it->second].out.empty()) { res_of_out[q] = it->second; p.resident[(size_t)it->second].out = on; }
+		}
+		std::string bad;
+		for (const Resident &r : p.resident) if (r.out.empty()) bad = r.name;
+		if (bad.empty()) break;
+		for (auto it = alias.begin(); it != alias.end();) it = it->second == bad ? alias.erase(it) : std::next(it);
+		if (attempt > 64) { fail(SK_E_INTERNAL, "The placement 'tensor': the resident caches did not settle"); return nullptr; }
+	}
+	Part &p = *pp;
+	pl->grp = p.grp;   /* (the group the callbacks were made with) */
+	for (const Resident &r : p.resident) { TpPlan::Held h; h.r = r; h.shard.assign((size_t)k, nullptr); pl->held.push_back(h); }
 	for (int d = 0; d < k; d++) {
 		std::vector<std::string> names;
 		std::vector<sk_expr *> os;
 		for (size_t q = 0; q < req.size(); q++) {
+			names.push_back(g->out_names[req[q]]);
+			if (res_of_out[q] >= 0) { os.push_back(retain(p.v[outs[q]].x[(size_t)d])); continue; }   /* (a resident cache: this device's heads) */
 			const std::vector<sk_expr *> *w = p.whole(outs[q]);
 			if (!w) { fail(SK_E_VALUE, "The placement 'tensor': %s", p.err.c_str()); return nullptr; }
-			names.push_back(g->out_names[req[q]]);
 			os.push_back(retain((*w)[(size_t)d]));
 		}
 		{   /* (the captured tensors this device's part reads) */
@@ -679,39 +983,182 @@ std::shared_ptr<TpPlan> make_plan(sk_graph *g, const std::vector<uint32_t> &req)
 		if (s->project && std::count(pl->devices.begin(), pl->devices.end(), dev) > 1) { sk_project_release(s->project); s->project = nullptr; }
 		s->views();
 		pl->shards.push_back(s);
+		{
+			std::unordered_map<const sk_expr *, sk_expr *> memo;
+			std::vector<sk_expr *> po;
+			bool ok = true;
+			for (sk_expr *o : s->outs) { sk_expr *r = stand_in(g->ctx, pl->grp->points, p.cb_point, o, memo); if (!r) { ok = false; break; } po.push_back(r); }
+			for (auto &mm : memo) release(mm.second);
+			sk_graph *ps = ok ? graph_with_outputs(s, s->out_names, po) : nullptr;
+			if (!ps) { for (sk_expr *r : po) release(r); return nullptr; }
+			pl->planned.push_back(ps);
+		}
 	}
 	pl->nreduce = p.nreduce; pl->ngather = p.ngather;   /* (the outputs' collectives included) */
 	return pl;
 }
 
+/* the device a shard graph runs on, as sk_devices() names it ("cpu": host memory) */
+std::string device_name(const std::string &dev)
+{
+	size_t c = dev.find(':');
+	std::string b = c == std::string::npos ? dev : dev.substr(0, c), n = c == std::string::npos ? "" : dev.substr(c + 1);
+	return b == "reference" || n.empty() ? "cpu" : n;
+}
+
+/* each device's heads of the caller's cache w: a copy of its block along the head axis, in that device's memory */
+bool make_shards(sk_context *ctx, TpPlan &pl, TpPlan::Held &h, const DLManagedTensorVersioned *w)
+{
+	for (DLManagedTensorVersioned *&m : h.shard) { if (m && m->deleter) m->deleter(m); m = nullptr; }
+	DLManagedTensorVersioned *hw = nullptr;
+	const DLTensor *src = &w->dl_tensor;
+	if (!device_is_host(src->device)) {
+		if (sk_transfer(ctx, w, "cpu", &hw) != SK_OK) return false;
+		src = &hw->dl_tensor;
+	}
+	struct Free { DLManagedTensorVersioned *m; ~Free() { if (m && m->deleter) m->deleter(m); } } fh{ hw };
+	sk_dtype dt;
+	if (sk_dtype_from_dlpack(src->dtype, &dt) != SK_OK || !compact(*src)) { fail(SK_E_VALUE, "The cache '%s' is not a dense tensor", h.r.name.c_str()); return false; }
+	int ax = h.r.axis, nd = src->ndim;
+	int64_t total = 0;
+	for (int64_t z : h.r.sizes) total += z;
+	if (ax >= nd || src->shape[ax] != total) { fail(SK_E_SHAPE, "The cache '%s' has %lld heads along axis %d, the plan %lld", h.r.name.c_str(), ax < nd ? (long long)src->shape[ax] : -1LL, ax, (long long)total); return false; }
+	int64_t outer = 1, inner = 1;
+	for (int a = 0; a < ax; a++) outer *= src->shape[a];
+	for (int a = ax + 1; a < nd; a++) inner *= src->shape[a];
+	const sk_device_info *devs = nullptr;
+	size_t ndev = 0;
+	sk_devices(ctx, &devs, &ndev);
+	int64_t off = 0;
+	for (size_t d = 0; d < pl.devices.size(); d++) {
+		int64_t sz = h.r.sizes[d];
+		int64_t shape[MAX_NDIM];
+		for (int a = 0; a < nd; a++) shape[a] = src->shape[a];
+		shape[ax] = sz;
+		size_t row = (size_t)sk_dtype_bytes(dt, src->shape[ax] * inner), blk = (size_t)sk_dtype_bytes(dt, sz * inner), at = (size_t)sk_dtype_bytes(dt, off * inner);
+		DLManagedTensorVersioned *m = host_tensor(src->dtype, nd, shape, (size_t)outer * blk);
+		const uint8_t *sp = (const uint8_t *)src->data + src->byte_offset;
+		for (int64_t q = 0; q < outer; q++) memcpy((uint8_t *)m->dl_tensor.data + (size_t)q * blk, sp + (size_t)q * row + at, blk);
+		off += sz;
+		std::string dn = device_name(pl.devices[d]);
+		bool host = dn == "cpu";
+		for (size_t i = 0; i < ndev && !host; i++) if (dn == devs[i].name && devs[i].host_accessible) host = true;
+		if (!host) {
+			DLManagedTensorVersioned *dv = nullptr;
+			sk_status st = sk_transfer(ctx, m, dn.c_str(), &dv);
+			m->deleter(m);
+			if (st != SK_OK) return false;
+			m = dv;
+		}
+		h.shard[d] = m;
+	}
+	return true;
+}
+
 } // namespace
 
-/* placement() of a tensor-parallel graph: its group, what each device holds of the weights, and the collectives of a run */
-sk_status tp_placement(sk_graph *g, char **json_out)
+namespace {
+
+/* the plan of these outputs for a call that writes `alias` (output -> input) over its inputs: made once, kept on the graph */
+std::shared_ptr<TpPlan> plan_of(sk_graph *g, const std::vector<uint32_t> &req, const std::map<std::string, std::string> &alias)
+{
+	std::vector<uint32_t> key = req;
+	for (size_t i = 0; i < req.size(); i++)
+		if (alias.count(g->out_names[req[i]])) { if (key.size() == req.size()) key.push_back(UINT32_MAX); key.push_back((uint32_t)i); }
+	std::lock_guard<std::recursive_mutex> l(g->mu);
+	auto it = g->tp_plans.find(key);
+	if (it != g->tp_plans.end()) return std::static_pointer_cast<TpPlan>(it->second);
+	clear_error();
+	std::shared_ptr<TpPlan> pl = make_plan(g, req, alias);
+	if (!pl) { if (last_status() == SK_OK) fail(SK_E_INTERNAL, "The placement 'tensor'"); return nullptr; }
+	g->tp_plans[key] = pl;
+	return pl;
+}
+
+/* the text of a top-level member of a JSON object (an array or object: brackets matched, strings skipped); "" when absent */
+std::string raw_member(const char *j, const char *key)
+{
+	std::string pat = std::string("\"") + key + "\":";
+	int depth = 0;
+	for (const char *p = j; *p; p++) {
+		if (*p == '"') {
+			if (depth == 1 && !strncmp(p, pat.c_str(), pat.size())) {
+				const char *v = p + pat.size(), *q = v;
+				int dd = 0;
+				for (; *q; q++) {
+					if (*q == '"') { for (q++; *q && *q != '"'; q++) if (*q == '\\' && q[1]) q++; continue; }
+					if (*q == '[' || *q == '{') dd++;
+					else if (*q == ']' || *q == '}') { if (--dd == 0) { q++; break; } }
+					else if (dd == 0 && (*q == ',')) break;
+				}
+				return std::string(v, (size_t)(q - v));
+			}
+			for (p++; *p && *p != '"'; p++) if (*p == '\\' && p[1]) p++;
+			continue;
+		}
+		if (*p == '{' || *p == '[') depth++;
+		else if (*p == '}' || *p == ']') depth--;
+	}
+	return "";
+}
+
+struct ShapeView {   /* a tensor's bytes seen with another (smaller) shape: a shard's shape for planning (only the sizes count) */
+	DLManagedTensorVersioned m;
+	int64_t shape[MAX_NDIM];
+};
+
+} // namespace
+
+/* placement() of a tensor-parallel graph: its group, what each device holds of the weights, the resident caches, the collectives of a run, and
+ * each device's part as placed there (its stages: the weights, states and activations it holds), planned for a call that writes every output
+ * out.<name> over its input <name> (the Generator's states) */
+sk_status tp_placement(sk_graph *g, const sk_binding *inputs, size_t n, char **json_out)
 {
 	std::vector<uint32_t> req;
 	for (uint32_t i = 0; i < g->outs.size(); i++) req.push_back(i);
-	std::shared_ptr<TpPlan> pl;
-	{
-		std::lock_guard<std::recursive_mutex> l(g->mu);
-		auto it = g->tp_plans.find(req);
-		if (it != g->tp_plans.end()) pl = std::static_pointer_cast<TpPlan>(it->second);
-		else {
-			clear_error();
-			if (!(pl = make_plan(g, req))) return last_status() != SK_OK ? last_status() : fail(SK_E_INTERNAL, "The placement 'tensor'");
-			g->tp_plans[req] = pl;
-		}
+	std::map<std::string, std::string> alias;
+	for (uint32_t i = 0; i < g->outs.size(); i++) {
+		const std::string &o = g->out_names[i];
+		if (o.compare(0, 4, "out.")) continue;
+		for (const std::string &in : g->in_names) if (in == o.substr(4)) alias[o] = in;
 	}
+	std::shared_ptr<TpPlan> pl = plan_of(g, req, alias);
+	if (!pl) return last_status();
+	std::string stages;
+	for (size_t d = 0; n && d < pl->shards.size(); d++) {   /* (no inputs: the stages of the last inputs given; their symbolic sizes have no value) */
+		std::vector<sk_binding> bs(inputs, inputs + n);
+		std::vector<std::unique_ptr<ShapeView>> views;
+		for (const TpPlan::Held &h : pl->held)
+			for (sk_binding &b : bs) {
+				if (!b.name || h.r.name != b.name || b.value.kind != SK_OPERAND_TENSOR || !b.value.u.tensor) continue;
+				std::unique_ptr<ShapeView> v(new ShapeView());
+				v->m = *b.value.u.tensor;
+				v->m.manager_ctx = nullptr; v->m.deleter = nullptr;
+				for (int a = 0; a < v->m.dl_tensor.ndim; a++) v->shape[a] = a == h.r.axis ? h.r.sizes[d] : b.value.u.tensor->dl_tensor.shape[a];
+				v->m.dl_tensor.shape = v->shape; v->m.dl_tensor.strides = nullptr;
+				b.value.u.tensor = &v->m;
+				views.push_back(std::move(v));
+			}
+		char *sj = nullptr;
+		if (sk_graph_placement(pl->planned[d], bs.data(), bs.size(), &sj) != SK_OK) return last_status();
+		std::string st = raw_member(sj, "stages");
+		sk_free_string(sj);
+		if (st.size() > 2) stages += (stages.empty() ? "" : ",") + st.substr(1, st.size() - 2);
+	}
+	if (n) pl->stages = stages;
+	else stages = pl->stages;
 	std::string j = "{\"placement\":\"tensor\",\"devices\":[";
 	for (size_t d = 0; d < pl->devices.size(); d++) j += (d ? ",\"" : "\"") + pl->devices[d] + "\"";
 	j += "],\"weights\":[";
 	for (size_t d = 0; d < pl->weights.size(); d++) j += (d ? "," : "") + std::to_string(pl->weights[d]);
+	j += "],\"resident\":[";
+	for (size_t q = 0; q < pl->held.size(); q++) j += (q ? ",\"" : "\"") + pl->held[q].r.name + "\"";
 	j += "],\"all_reduces\":" + std::to_string(pl->nreduce) + ",\"all_gathers\":" + std::to_string(pl->ngather) + ",\"collectives\":[";
 	for (size_t q = 0; q < pl->grp->points.size(); q++) {
 		const Point &pt = pl->grp->points[q];
 		j += (q ? ",{" : "{") + std::string("\"kind\":\"") + (pt.kind ? "all-gather" : "all-reduce") + "\",\"axis\":" + std::to_string(pt.kind ? pt.axis : -1) + ",\"what\":\"" + pt.what + "\"}";
 	}
-	j += "],\"stages\":[]}";
+	j += "],\"stages\":[" + stages + "]}";
 	*json_out = (char *)malloc(j.size() + 1);
 	memcpy(*json_out, j.c_str(), j.size() + 1);
 	return SK_OK;
@@ -725,17 +1172,21 @@ bool tp_wanted(const sk_graph *g)
 
 sk_status tp_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, const sk_run_options *opts, sk_job **out)
 {
-	std::shared_ptr<TpPlan> pl;
-	{   /* (the graph's: they go with it) */
-		std::lock_guard<std::recursive_mutex> l(g->mu);
-		auto it = g->tp_plans.find(req);
-		if (it != g->tp_plans.end()) pl = std::static_pointer_cast<TpPlan>(it->second);
-		else {
-			clear_error();
-			if (!(pl = make_plan(g, req))) return last_status() != SK_OK ? last_status() : fail(SK_E_INTERNAL, "The placement 'tensor'");
-			g->tp_plans[req] = pl;
+	/* the outputs the call writes over an input (computeInto with the same tensor): the caches that may stay split on the devices */
+	std::map<std::string, std::string> alias;
+	if (opts && opts->ninto)
+		for (size_t i = 0; i < req.size() && i < opts->ninto; i++) {
+			const DLManagedTensorVersioned *t = opts->into[i];
+			if (!t) continue;
+			for (size_t b = 0; b < ninputs; b++)
+				if (inputs[b].name && inputs[b].value.kind == SK_OPERAND_TENSOR && inputs[b].value.u.tensor && inputs[b].value.u.tensor->dl_tensor.data == t->dl_tensor.data
+					&& inputs[b].value.u.tensor->dl_tensor.byte_offset == t->dl_tensor.byte_offset) {
+					alias.emplace(g->out_names[req[i]], inputs[b].name);
+					break;
+				}
 		}
-	}
+	std::shared_ptr<TpPlan> pl = plan_of(g, req, alias);
+	if (!pl) return last_status();
 	std::lock_guard<std::mutex> rl(pl->run_mu);
 	Group &grp = *pl->grp;
 	{
@@ -745,9 +1196,30 @@ sk_status tp_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const st
 		grp.why.clear();
 	}
 	int k = grp.k;
-	std::vector<sk_binding> bs(inputs, inputs + ninputs);
 	std::vector<std::string> on;
 	for (const std::string &n : pl->shards[0]->out_names) on.push_back(n);
+	/* each device's bindings and destinations: its heads of the resident caches (made from the caller's tensor when it is new to the plan) */
+	std::vector<std::vector<sk_binding>> bs((size_t)k, std::vector<sk_binding>(inputs, inputs + ninputs));
+	std::vector<std::vector<DLManagedTensorVersioned *>> into((size_t)k, std::vector<DLManagedTensorVersioned *>(on.size(), nullptr));
+	if (opts && opts->ninto) for (size_t i = 0; i < on.size() && i < opts->ninto; i++) into[0][i] = opts->into[i];
+	for (TpPlan::Held &h : pl->held) {
+		const DLManagedTensorVersioned *w = nullptr;
+		size_t bi = 0;
+		for (size_t b = 0; b < ninputs; b++) if (inputs[b].name && h.r.name == inputs[b].name && inputs[b].value.kind == SK_OPERAND_TENSOR) { w = inputs[b].value.u.tensor; bi = b; }
+		if (!w) return fail(SK_E_UNBOUND, "The input '%s' is not bound", h.r.name.c_str());
+		std::vector<int64_t> shape(w->dl_tensor.shape, w->dl_tensor.shape + w->dl_tensor.ndim);
+		const void *kk = (const uint8_t *)w->dl_tensor.data + w->dl_tensor.byte_offset;
+		if (h.key != kk || h.shape != shape || !h.shard[0]) {
+			if (!make_shards(g->ctx, *pl, h, w)) return last_status();
+			h.key = kk; h.shape = shape;
+		}
+		size_t oi = 0;
+		for (; oi < on.size() && on[oi] != h.r.out; oi++) {}
+		for (int d = 0; d < k; d++) {
+			bs[(size_t)d][bi].value.u.tensor = h.shard[(size_t)d];
+			if (oi < on.size()) into[(size_t)d][oi] = h.shard[(size_t)d];   /* (written in place: the caller's tensor is not) */
+		}
+	}
 	std::vector<sk_status> st((size_t)k, SK_OK);
 	std::vector<std::string> msg((size_t)k);
 	auto rank_run = [&](int d, sk_job **jo) -> sk_status {
@@ -755,10 +1227,12 @@ sk_status tp_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const st
 		for (const std::string &n : on) o.push_back(n.c_str());
 		sk_run_options ro = opts ? *opts : sk_run_options{ sizeof(sk_run_options), nullptr, 0, nullptr, 0, -1 };
 		ro.outputs = o.data(); ro.noutputs = o.size();
-		if (d) { ro.into = nullptr; ro.ninto = 0; }
+		bool any = false;
+		for (DLManagedTensorVersioned *t : into[(size_t)d]) if (t) any = true;
+		ro.into = any ? into[(size_t)d].data() : nullptr; ro.ninto = any ? into[(size_t)d].size() : 0;
 		ro.async_min_ns = INT64_MAX;
 		sk_job *j = nullptr;
-		sk_status s = sk_run(pl->shards[(size_t)d], bs.data(), bs.size(), &ro, &j);
+		sk_status s = sk_run(pl->shards[(size_t)d], bs[(size_t)d].data(), bs[(size_t)d].size(), &ro, &j);
 		if (s == SK_OK && !jo) {
 			sk_job_state js;
 			s = sk_job_wait(j, -1, &js);
