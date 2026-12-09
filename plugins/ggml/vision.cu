@@ -1536,10 +1536,24 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 	ggml_cuda_set_device(ctx->device);
 	int rc = 1;
 	switch (op->kind) {
-	case VIS_CONV2D:
-		if (op->packed) { rc = conv2d_mma(ctx, *op, (const float *)t->src[0]->data, t->src[1]->data, op->bias ? (const float *)t->src[2]->data : nullptr, (float *)t->data); break; }
-		rc = conv2d(ctx, *op, (const float *)t->src[0]->data, t->src[1]->data, op->bias ? (const float *)t->src[2]->data : nullptr, (float *)t->data);
+	case VIS_CONV2D: {
+		const float *cx = (const float *)t->src[0]->data, *cb = op->bias ? (const float *)t->src[2]->data : nullptr;
+		/* a Float16 weight's kernels round the activation to Float16: each sample is scaled by a power of two first (scale16.cuh), the result
+		 * scaled back and the bias added after (a bias in the kernel would be scaled with it) */
+		float *sc = nullptr, *xs = nullptr;
+		const int64_t per = op->C * op->H * op->W, HW = op->Ho * op->Wo;
+		if (op->wtype != VIS_W_BF16) {
+			sc = (float *)scratch(ctx->device, 4, (size_t)op->N * 4);
+			xs = (float *)scratch(ctx->device, 5, (size_t)(op->N * per) * 4);
+			if (!sc || !xs) { rc = 1; break; }
+			skein_row_scale32<<<(unsigned)op->N, 1024, 0, ctx->stream()>>>(cx, xs, sc, per);
+			cx = xs;
+		}
+		float *cy = (float *)t->data;
+		rc = op->packed ? conv2d_mma(ctx, *op, cx, t->src[1]->data, sc ? nullptr : cb, cy) : conv2d(ctx, *op, cx, t->src[1]->data, sc ? nullptr : cb, cy);
+		if (!rc && sc) skein_conv_finish<<<blocks(op->N * op->O * HW), 256, 0, ctx->stream()>>>(cy, sc, cb, (int)op->O, HW, op->N * op->O * HW);
 		break;
+	}
 	case VIS_GROUP_NORM:
 		rc = group_norm(ctx, *op, (const float *)t->src[0]->data, op->weight ? (const float *)t->src[1]->data : nullptr, op->bias ? (const float *)t->src[2]->data : nullptr, (float *)t->data);
 		break;

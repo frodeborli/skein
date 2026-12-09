@@ -2245,6 +2245,42 @@ struct Tr {
 		}
 		return join(b3, 3);
 	}
+	/* (archs round 14) A product on a device whose batched kernels stage a Float32 activation as Float16 (ggml-vulkan, ggml-metal: product_class()
+	 * below 'medium'), rows of more than chunk_rows: its rows scaled first so that their root mean square is 2^14 / sqrt(K), the result rows scaled
+	 * back. The largest value of a row is at most sqrt(K) times its root mean square, so at most 2^14 in the staged operand: an activation above
+	 * 65504 is no longer inf, and a row of values near 1e-6 no longer sits among Float16's subnormals. The scale is not a power of two (a power of two
+	 * needs the row's largest value, which ggml has no reduction for), so it adds a rounding of 2^-24 relative, far below the Float16 staging's 2^-11.
+	 * A stopgap until the compiler track's generated Vulkan kernels scale by powers of two in the kernel. A row with an inf or NaN gives NaN (it
+	 * gave inf or NaN before); a row whose values are all below 2^-60 is not lifted */
+	ggml_tensor *scaled_mm(ggml_tensor *w, ggml_tensor *x, const std::function<ggml_tensor *(ggml_tensor *, ggml_tensor *)> &mm)
+	{
+		if (cpu || cuda || prod_prec >= SK_PRECISION_MEDIUM || x->type != GGML_TYPE_F32 || x->ne[1] <= chunk_rows || x->ne[0] < 1 || ggml_is_quantized(w->type)) return mm(w, x);
+		const float c = 0x1p14f / sqrtf((float)x->ne[0]);
+		ggml_tensor *ms = ggml_scale_bias(g, ggml_sum_rows(g, ggml_sqr(g, x)), 1.0f / (float)x->ne[0], 0x1p-120f);   /* [1, rows, ..] */
+		ggml_tensor *rt = ggml_sqrt(g, ms);
+		ggml_tensor *s = ggml_div(g, ggml_scale_bias(g, rt, 0.0f, c), rt);   /* c / rt */
+		ggml_tensor *y = mm(w, ggml_mul(g, x, s));
+		return ggml_mul(g, y, ggml_scale(g, rt, 1.0f / c));
+	}
+	/* (archs round 14) The values of an attention whose kernels stage them as Float16 (the plugin's fused kernels, ggml's flash attention, Float16-staged
+	 * products): scaled per sample so that their root mean square is 2^14 / sqrt(N) (no value above 2^14), *inv the factor that scales the result back
+	 * (the output and, in the gradient, dq and dk are linear in v; dv is not). V above 65504 was inf, and values near 1e-6 were subnormals, losing
+	 * their precision (a relative error of 0.26 of the largest output). Not a power of two, so a rounding of 2^-24 more. The scores need nothing: Float32
+	 * sums of Float16 operands, each within range for a real model. null *inv: not scaled (matmul precision 'highest' runs Float32 products). */
+	ggml_tensor *attention_v_scaled(ggml_tensor *vv, int prec, ggml_tensor **inv)
+	{
+		*inv = nullptr;
+		if (cpu || prec >= SK_PRECISION_HIGHEST || (!cuda && prod_prec >= SK_PRECISION_MEDIUM) || ggml_nelements(vv) == 0) return vv;
+		vv = f32(vv);
+		const int64_t per = vv->ne[0] * vv->ne[1] * vv->ne[2];   /* the elements of a sample */
+		ggml_tensor *sq = ggml_sum_rows(g, ggml_sqr(g, vv));   /* [1, S, Hk, B] */
+		ggml_tensor *ms = ggml_scale_bias(g, ggml_sum_rows(g, ggml_reshape_4d(g, sq, vv->ne[1] * vv->ne[2], 1, 1, vv->ne[3])), 1.0f / (float)per, 0x1p-120f);   /* [1, 1, 1, B] */
+		ggml_tensor *rt = ggml_sqrt(g, ms);
+		const float c = 0x1p14f / sqrtf((float)per);
+		ggml_tensor *sc = ggml_div(g, ggml_scale_bias(g, rt, 0.0f, c), rt);
+		*inv = ggml_scale(g, rt, 1.0f / c);
+		return ggml_mul(g, vv, sc);
+	}
 	ggml_tensor *mul_mat_exact(ggml_tensor *w, ggml_tensor *x)
 	{
 		w = bindable(w); x = bindable(x);
@@ -3996,7 +4032,7 @@ bool Tr::step(uint32_t i)
 				/* (exact where the separate products would be: Float32 weights, several rows, a precision above the device's batched products') */
 				const bool ex = J.type == GGML_TYPE_F32 && xa->ne[1] > 1 && J.prec > prod_prec && (prod_prec == SK_PRECISION_HIGH || (chunk_rows && J.prec >= SK_PRECISION_HIGH));
 				if (ex) J.r = mul_mat_exact(W, xa);
-				else J.r = mul_mat_f32(bindable(W), bindable(xa), nullptr, J.prec);
+				else J.r = scaled_mm(bindable(W), bindable(xa), [&](ggml_tensor *w, ggml_tensor *x) { return mul_mat_f32(w, x, nullptr, J.prec); });
 			}
 			size_t m = 0;
 			while (J.steps[m] != i) m++;
@@ -4029,7 +4065,7 @@ bool Tr::step(uint32_t i)
 			int64_t K = a.dims[a.ndim - 1];
 			ggml_tensor *w = bs.ndim == 1 ? ggml_reshape_2d(g, bt, K, 1) : copy(ggml_transpose(g, bt));
 			ggml_tensor *x2 = K == 0 ? nullptr : ggml_reshape_2d(g, xa, K, ggml_nelements(xa) / K);
-			r = K == 0 || ggml_nelements(w) == 0 || ggml_nelements(x2) == 0 ? filled(ne, 0.0f) : exact ? mul_mat_exact(w, x2) : ggml_mul_mat(g, w, x2);
+			r = K == 0 || ggml_nelements(w) == 0 || ggml_nelements(x2) == 0 ? filled(ne, 0.0f) : exact ? mul_mat_exact(w, x2) : scaled_mm(w, x2, [&](ggml_tensor *w2, ggml_tensor *x3) { return ggml_mul_mat(g, w2, x3); });
 			r = as_dt(shaped(r, ne), dt);
 			break;
 		}
@@ -4360,7 +4396,7 @@ bool Tr::step(uint32_t i)
 			ggml_mul_mat_set_prec(r, GGML_PREC_F32);
 		}
 		bool in_parts = false;
-		if (r->op == GGML_OP_MUL_MAT && r->src[0] == wt && r->src[1] == xa) r = mul_mat_f32(wt, xa, &in_parts, sk_step_precision(p, &s));   /* (the product as it is, in parts where that is cheaper) */
+		if (r->op == GGML_OP_MUL_MAT && r->src[0] == wt && r->src[1] == xa) r = scaled_mm(wt, xa, [&](ggml_tensor *w, ggml_tensor *x) { return mul_mat_f32(w, x, &in_parts, sk_step_precision(p, &s)); });   /* (the product as it is, in parts where that is cheaper) */
 		if (!in_parts && cuda && (wt->type == GGML_TYPE_F16 || wt->type == GGML_TYPE_BF16) && wt->ne[2] == 1 && wt->ne[3] == 1 && ggml_nrows(xa) > 16
 			&& (size_t)ggml_nelements(wt) * 4 > split_bytes) {
 			/* more rows than ggml-cuda's own Float16 kernels take: cuBLAS, which copies the weight to Float32 first (a 248k-row head: 5 GB next to the
@@ -5399,7 +5435,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			const bool exact = f32s && M * N > 1 && prec > prod_prec && (prod_prec == SK_PRECISION_HIGH || (chunk_rows && prec >= SK_PRECISION_HIGH));
 			ggml_tensor *r;
 			if (exact) r = mul_mat_exact(w2, x2);
-			else { r = ggml_mul_mat(g, w2, x2); ggml_mul_mat_set_prec(r, GGML_PREC_F32); }
+			else r = scaled_mm(w2, x2, [&](ggml_tensor *w, ggml_tensor *x) { ggml_tensor *m = ggml_mul_mat(g, w, x); ggml_mul_mat_set_prec(m, GGML_PREC_F32); return m; });   /* (per output position, the im2col's rows) */
 			r = copy(ggml_permute(g, ggml_reshape_4d(g, r, Oc, Wo, Ho, N), 2, 0, 1, 3));   /* [O, Wo, Ho, N] -> [Wo, Ho, O, N] */
 			if (bias) r = ggml_add(g, r, ggml_reshape_4d(g, bias, 1, 1, Oc, 1));
 			v[i] = { as_dt(r, s.dtype), s.dtype };
@@ -5681,7 +5717,8 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		const sk_step &qs = st(0), &ks = st(1), &vs = st(2);
 		const int64_t B = qs.dims[0], Hq = qs.dims[1], T = qs.dims[2], D = qs.dims[3], Hk = ks.dims[1], S = ks.dims[2], Dv = vs.dims[3], G = Hq / Hk;
 		const float scale = (float)attr_f(s, "scale", 1.0 / std::sqrt((double)D));
-		ggml_tensor *q = f32(cont(O(0).t)), *k = f32(cont(O(1).t)), *vv = f32(cont(O(2).t)), *dy = f32(cont(O(3).t));   /* ggml: [D, T, Hq, B] ... */
+		ggml_tensor *q = f32(cont(O(0).t)), *k = f32(cont(O(1).t)), *vv = f32(cont(O(2).t)), *dy = f32(cont(O(3).t)), *vinv = nullptr;   /* ggml: [D, T, Hq, B] ... */
+		vv = attention_v_scaled(vv, sk_step_precision(p, &s), &vinv);   /* (dq and dk are scaled back below) */
 #ifdef SKEIN_GGML_CUDA_KERNELS
 		/* (widen round 7) the plugin's fused backward (vision.cu: FlashAttention-2's, the probabilities never in memory), causal or no mask; the
 		 * decomposition below is its reference (option attention_grad_kernel=off) and what runs elsewhere */
@@ -5692,7 +5729,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			 * of its join) read where it is; with q, k and v so, the gradients written as [B, rows, heads, D] and given as the permute of that (the
 			 * model's permute back is then a view): 19 copies a layer of SmolLM2's step, 19 of its 225 ms. SKEIN_GGML_NO_ATTN_GRAD_VIEWS=1: copies */
 			const bool no_views = getenv("SKEIN_GGML_NO_ATTN_GRAD_VIEWS") != nullptr;
-			ggml_tensor *q2 = no_views ? nullptr : heads_split(O(0).t), *k2 = no_views ? nullptr : heads_split(O(1).t), *v2 = no_views ? nullptr : heads_split(O(2).t), *d2 = no_views ? nullptr : heads_split(O(3).t);
+			ggml_tensor *q2 = no_views ? nullptr : heads_split(O(0).t), *k2 = no_views ? nullptr : heads_split(O(1).t), *v2 = no_views || vinv ? nullptr : heads_split(O(2).t)   /* (a scaled v (archs round 14) is read as scaled: no view of the original) */, *d2 = no_views ? nullptr : heads_split(O(3).t);
 			op.q_rows_first = q2; op.k_rows_first = k2; op.v_rows_first = v2; op.dy_rows_first = d2; op.out_rows_first = q2 && k2 && v2;
 			pl->vis_ops.push_back(op);
 			pl->own_ops = true;
@@ -5700,13 +5737,14 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			const int64_t nq = B * Hq * T * D, nk = B * Hk * S * D;
 			ggml_tensor *r = ggml_custom_4d(g, GGML_TYPE_F32, nq + 2 * nk + 2 * B * Hq * T + B * Hk * 64, 1, 1, 1, args, 4, own_op_cpu, 1, &pl->vis_ops.back());   /* [dq | dk | dv | lse, Dr | pass 0's 64 pieces of |dy|'s largest a key head (vision.cu, AG_SPLIT)] */
 			const size_t f = sizeof(float);
+			auto back = [&](ggml_tensor *t) { return vinv ? ggml_mul(g, t, vinv) : t; };   /* (archs round 14: dq and dk are linear in the scaled v) */
 			if (op.out_rows_first)
-				res[i] = { { ggml_view_4d(g, r, D, T, Hq, B, Hq * D * f, D * f, T * Hq * D * f, 0), SK_FLOAT32 },
-				           { ggml_view_4d(g, r, D, S, Hk, B, Hk * D * f, D * f, S * Hk * D * f, nq * f), SK_FLOAT32 },
+				res[i] = { { back(ggml_view_4d(g, r, D, T, Hq, B, Hq * D * f, D * f, T * Hq * D * f, 0)), SK_FLOAT32 },
+				           { back(ggml_view_4d(g, r, D, S, Hk, B, Hk * D * f, D * f, S * Hk * D * f, nq * f)), SK_FLOAT32 },
 				           { ggml_view_4d(g, r, D, S, Hk, B, Hk * D * f, D * f, S * Hk * D * f, (nq + nk) * f), SK_FLOAT32 } };
 			else
-				res[i] = { { ggml_view_4d(g, r, D, T, Hq, B, D * f, T * D * f, Hq * T * D * f, 0), SK_FLOAT32 },
-				           { ggml_view_4d(g, r, D, S, Hk, B, D * f, S * D * f, Hk * S * D * f, nq * f), SK_FLOAT32 },
+				res[i] = { { back(ggml_view_4d(g, r, D, T, Hq, B, D * f, T * D * f, Hq * T * D * f, 0)), SK_FLOAT32 },
+				           { back(ggml_view_4d(g, r, D, S, Hk, B, D * f, S * D * f, Hk * S * D * f, nq * f)), SK_FLOAT32 },
 				           { ggml_view_4d(g, r, D, S, Hk, B, D * f, S * D * f, Hk * S * D * f, (nq + nk) * f), SK_FLOAT32 } };
 			return true;
 		}
@@ -5734,6 +5772,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			r = ggml_sum_rows(g, copy(ggml_permute(g, r, 1, 0, 2, 3)));   /* [1, n0 S, Hk B] */
 			return ggml_reshape_4d(g, r, n0, S, Hk, B);
 		};
+		if (vinv) { dq = ggml_mul(g, dq, vinv); dk = ggml_mul(g, dk, vinv); }
 		res[i] = { { dq, SK_FLOAT32 }, { heads(dk, D), SK_FLOAT32 }, { heads(dv, Dv), SK_FLOAT32 } };
 		return true;
 	}
@@ -6038,7 +6077,8 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		int64_t B = qs.dims[0], H = qs.dims[1], T = qs.dims[2], Dv = vs.dims[3];
 		int dt = qs.dtype;
 		float scale = (float)attr_f(s, "scale", 1.0 / std::sqrt((double)qs.dims[3]));
-		ggml_tensor *q = f32(cont(O(0).t)), *k = cont(O(1).t), *vv = cont(O(2).t);
+		ggml_tensor *q = f32(cont(O(0).t)), *k = cont(O(1).t), *vv = cont(O(2).t), *vinv = nullptr;
+		vv = attention_v_scaled(vv, sk_step_precision(p, &s), &vinv);
 #ifdef SKEIN_GGML_CUDA_KERNELS
 		/* many queries without a mask (a UNet's or a DiT's attention over an image's positions): the plugin's fused kernel (vision.cu), from a
 		 * block of queries (64) on; fewer, or a mask: ggml's flash attention as before */
@@ -6055,11 +6095,12 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				flag = true;
 				return cont(c->src[0]);
 			};
-			ggml_tensor *q2 = rows_first(O(0).t, op.q_rows_first), *k2 = rows_first(O(1).t, op.k_rows_first), *v2 = rows_first(O(2).t, op.v_rows_first);
+			ggml_tensor *q2 = rows_first(O(0).t, op.q_rows_first), *k2 = rows_first(O(1).t, op.k_rows_first), *v2 = vinv ? nullptr : rows_first(O(2).t, op.v_rows_first);
 			pl->vis_ops.push_back(op);
 			pl->own_ops = true;
 			ggml_tensor *args[3] = { q2 ? q2 : q, k2 ? k2 : f32(k), v2 ? v2 : f32(vv) };
 			ggml_tensor *r = ggml_custom_4d(g, GGML_TYPE_F32, Dv, T, H, B, args, 3, own_op_cpu, 1, &pl->vis_ops.back());
+			if (vinv) r = ggml_mul(g, r, vinv);
 			v[i] = { as_dt(r, dt), dt };
 			return true;
 		}
@@ -6095,7 +6136,8 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		const bool no_views = getenv("SKEIN_GGML_NO_ATTN_VIEWS") != nullptr;
 		const bool views = cuda && !no_views && O(0).t->type == GGML_TYPE_F32;
 		auto fa_in = [](ggml_tensor *t) { return t->op == GGML_OP_CONT && t->src[0]->op == GGML_OP_PERMUTE ? t->src[0] : t; };   /* (a copied permute: the permute) */
-		ggml_tensor *o = ggml_flash_attn_ext(g, views ? fa_in(O(0).t) : q, views ? fa_in(O(1).t) : k, views ? fa_in(O(2).t) : vv, fa_mask(mask, q), scale, 0.0f, (float)attr_f(s, "softcap", 0.0));
+		ggml_tensor *o = ggml_flash_attn_ext(g, views ? fa_in(O(0).t) : q, views ? fa_in(O(1).t) : k, views && !vinv ? fa_in(O(2).t) : vv,   /* (a scaled v (archs round 14) is read as scaled) */
+			 fa_mask(mask, q), scale, 0.0f, (float)attr_f(s, "softcap", 0.0));
 		ggml_flash_attn_ext_set_prec(o, GGML_PREC_F32);
 		if (views && !ggml_backend_supports_op(backend_of(pl->dev), o)) {
 			o = ggml_flash_attn_ext(g, q, k, vv, fa_mask(mask, q), scale, 0.0f, (float)attr_f(s, "softcap", 0.0));
@@ -6105,14 +6147,16 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			                                                         * one-head attention): the scores, their softmax and the product with v, in Float32 */
 			ggml_tensor *kq = ggml_soft_max_ext(g, ggml_mul_mat(g, f32(k), q), mask, scale, 0.0f);   /* [S, T, H, B] */
 			ggml_tensor *r = ggml_mul_mat(g, copy(ggml_transpose(g, f32(vv))), kq);   /* [Dv, T, H, B]: ours [B, H, T, Dv] */
+			if (vinv) r = ggml_mul(g, r, vinv);
 			if (nan_rows) r = ggml_add(g, r, nan_rows);
 			v[i] = { as_dt(r, dt), dt };
 			return true;
 		}
 		/* o: [Dv, H, T, B] -> ours [B, H, T, Dv]. (widen round 14) On ggml-cuda as the permuted view: a model's permute back to [B, rows, heads, Dv]
 		 * is then no copy, where it was two */
-		if (views && !nan_rows) { v[i] = { as_dt(ggml_permute(g, o, 0, 2, 1, 3), dt), dt }; return true; }
+		if (views && !nan_rows && !vinv) { v[i] = { as_dt(ggml_permute(g, o, 0, 2, 1, 3), dt), dt }; return true; }
 		o = copy(ggml_permute(g, o, 0, 2, 1, 3));
+		if (vinv) o = ggml_mul(g, o, vinv);   /* (o is [Dv, T, H, B] after the permute: vinv [1, 1, 1, B] broadcasts) */
 		if (nan_rows) o = ggml_add(g, o, nan_rows);
 		v[i] = { as_dt(ggml_reshape_4d(g, o, Dv, T, H, B), dt), dt };
 		return true;

@@ -10,6 +10,7 @@ require __DIR__ . '/../vision.inc';
 $targets = [];
 foreach (Skein\backends()['ggml'] as $d) if (!str_starts_with($d, 'ggml-rpc')) $targets[$d] = ['ggml', ['device' => $d]];
 vis_conv_check($targets);
+vis_conv_range($targets);
 /* each of the plugin's kernels on every case, whatever the shape: the implicit product on the tensor cores (5x3, 5x5 and 7x7 kernels are
  * not its: those run as the other), the staged columns with cuBLAS's product */
 foreach (Skein\backends()['ggml'] as $d) if (str_starts_with($d, 'ggml-cuda')) foreach (['implicit', 'gemm'] as $kind)
@@ -37,4 +38,5 @@ if (!array_filter(Skein\backends()['ggml'], fn($d) => str_starts_with($d, 'ggml-
 ?>
 --EXPECTREGEX--
 (?s)every conv2d case within the contract
+every conv2d range case within the contract
 (.*own nodes on ggml-cuda:0: 1\b.*|no ggml-cuda device: its own nodes not checked\n?)

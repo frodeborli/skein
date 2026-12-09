@@ -87,6 +87,42 @@ function vis_conv_check(array $targets, array $precisions = ['medium', 'high', '
     echo $bad ? "$bad of $n conv2d cases out of the contract" . vis_seed() . "\n" : "every conv2d case within the contract\n";
 }
 
+/** (round 14) conv2d with activations far outside Float16's range, 1e5 (past 65504) and 1e-6 (among its subnormals): each weight dtype at each precision on each
+ * target is finite and within the same contract as vis_conv_check's (relative to S = the sum of |x w| of each output) */
+function vis_conv_range(array $targets): void
+{
+    mt_srand(29);
+    $bad = 0; $n = 0;
+    $bound = ['medium' => 2 ** -8 + 2 ** -17, 'high' => 2 ** -10, 'highest' => 0.0];
+    $ref = new Skein\Project(backend: 'reference', matmulPrecision: 'highest');
+    foreach ([[[1, 8, 9, 11], [6, 8, 3, 3]], [[2, 16, 12, 12], [32, 16, 3, 3]], [[1, 64, 20, 20], [65, 64, 3, 3]]] as [$xs, $ws])
+    foreach ([DType::Float32, DType::Float16, DType::BFloat16] as $wdt) foreach ([1e5, 1e-6] as $scale) {
+        $x = new Input('x', DType::Float32, $xs);
+        $w = vis_rand($ws, 0.5, $wdt); $b = vis_rand([$ws[0]]);
+        $in = ['x' => vis_rand($xs, $scale)];
+        $abs = fn($v) => new Maximum($v, new Neg($v));
+        $g = new Graph(['y' => new Conv2d($x, $w, $b, 1, 1, 1)]);
+        $gs = new Graph(['s' => new Conv2d($abs($x), $abs(new Cast($w, DType::Float32)), null, 1, 1, 1)]);
+        $want = vis_flat($ref->compute($g, $in)[0]);
+        $S = vis_flat($ref->compute($gs, $in)[0]);
+        $K = $ws[1] * $ws[2] * $ws[3];
+        foreach ($targets as $label => [$be, $opts]) foreach (['medium', 'high', 'highest'] as $prec) {
+            $n++;
+            try { $got = vis_flat((new Skein\Project(backend: $be, options: $opts, matmulPrecision: $prec))->compute($g, $in)[0]); }
+            catch (Throwable $e) { if (str_contains($e->getMessage(), 'at matmul precision')) continue; $bad++; echo "x scale $scale, weight {$wdt->name}, $prec on $label: ", substr($e->getMessage(), 0, 200), "\n"; continue; }
+            $worst = 0.0;
+            foreach ($want as $j => $v) {
+                if (!is_finite($got[$j])) { $worst = INF; break; }
+                $rel = max($bound[$prec], $wdt === DType::Float16 ? 2 ** -10 : ($wdt === DType::BFloat16 ? 2 ** -8 : 0.0)) + 4 * $K * 2 ** -24;
+                /* (the bias, added in Float32, is a part of the result: its rounding 2^-23 |v|; a rescaled activation 2^-22 of S) */
+                $worst = max($worst, abs($got[$j] - $v) / ($rel * $S[$j] + 2 ** -22 * $S[$j] + 2 ** -23 * abs($v) + 1e-30));
+            }
+            if (!($worst <= 1.0)) { $bad++; printf("x scale %g, weight %s, %s on %s: %.3g times the contract's bound\n", $scale, $wdt->name, $prec, $label, $worst); }
+        }
+    }
+    echo $bad ? "$bad of $n conv2d range cases out of the contract" . vis_seed() . "\n" : "every conv2d range case within the contract\n";
+}
+
 /** group_norm cases: name => [x shape, groups, weight?, bias?, eps, the values' offset (a mean far from 0)] */
 function vis_gn_cases(): array
 {

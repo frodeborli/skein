@@ -1,5 +1,5 @@
 --TEST--
-ggml: Float32 products at matmul precision 'highest' on every ggml device (round 40). ggml-cuda's and ggml-vulkan's batched Float32 products round their inputs to 11 bits ('high'); at 'highest' the plugin splits each operand into a high and a low part and adds three products. Checked against the product in Float64: the error is within 2^-21 of sum |a b| (at 'high' it is about 2^-12, and within 2^-9: ggml-vulkan's batched products stage the inputs as Float16, INF above 65504, so its 'high' and 'highest' products of more than 8 rows are computed 8 rows at a time by its Float32 matrix-vector kernels; each device's class is measured, not taken from its name), for values of very different magnitudes, values above 2^100 (split scaled), a batch broadcast weight, an operand that is a view at an odd offset (ggml-vulkan asserted on its alignment: the gradient of inv()), and infinities and NaN, which come out as Float32's products give them
+ggml: Float32 products at matmul precision 'highest' on every ggml device (round 40). ggml-cuda's and ggml-vulkan's batched Float32 products round their inputs to 11 bits ('high'); at 'highest' the plugin splits each operand into a high and a low part and adds three products. Checked against the product in Float64: the error is within 2^-21 of sum |a b| (at 'high' it is about 2^-12, and within 2^-9: ggml-vulkan's batched products stage the inputs as Float16, so its 'high' and 'highest' products of more than 8 rows are computed 8 rows at a time by its Float32 matrix-vector kernels, and its 'medium' ones scale each row first so that an activation above 65504 is no inf; each device's class is measured, not taken from its name), for values of very different magnitudes, values above 2^100 (split scaled), a batch broadcast weight, an operand that is a view at an odd offset (ggml-vulkan asserted on its alignment: the gradient of inv()), and infinities and NaN, which come out as Float32's products give them
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --FILE--
@@ -52,6 +52,18 @@ foreach (Skein\backends()['ggml'] as $d) {
         foreach ($want as $k => $w) { $eh = max($eh, abs($hi[$k] - $w) / $mag[$k]); $el = max($el, abs($lo[$k] - $w) / $mag[$k]); }
         if (!($eh <= 2 ** -21)) { $bad++; printf("%s, %s: 'highest' off by %.3g of sum |a b| ('high': %.3g)\n", $d, $name, $eh, $el); }
         if (!($el <= 2 ** -9)) { $bad++; printf("%s, %s: 'high' off by %.3g of sum |a b|\n", $d, $name, $el); }
+    }
+    /* (round 14) activations past Float16's range (1e5) and among its subnormals (1e-6): at every precision the result is finite and within the
+     * precision's bound, on a device whose batched products stage the inputs as Float16 too (the plugin scales the rows first) */
+    foreach ([1e5, 1e-6] as $scale) foreach (['medium' => 2 ** -8 + 2 ** -17, 'high' => 2 ** -9, 'highest' => 2 ** -21] as $prec => $bnd) {
+        $as = [40, 64]; $bs = [64, 24];
+        $av = array_map(fn($v) => $v * $scale, vals(40 * 64, 0, 13)); $bv = vals(64 * 24, 0, 14);
+        $a = new Input('a', DType::Float32, $as); $b = new Input('b', DType::Float32, $bs);
+        $got = flat($pd->compute(new Graph(['p' => new MatMul($a, $b, Skein\Precision::from($prec))]), ['a' => t($as, $av), 'b' => t($bs, $bv)])[0]);
+        [$want, $mag] = product($av, $as, $bv, $bs);
+        $worst = 0.0;
+        foreach ($want as $k => $w) $worst = is_finite($got[$k]) ? max($worst, abs($got[$k] - $w) / ($mag[$k] * $bnd + 1e-37)) : INF;
+        if (!($worst <= 1.0)) { $bad++; printf("%s, activations of %g at '%s': %s of the bound (inf or NaN: past Float16)\n", $d, $scale, $prec, is_finite($worst) ? sprintf('%.3g times', $worst) : 'not finite, beyond'); }
     }
     /* an operand that is a view at an odd offset (a slice of a row), and infinities and NaN */
     $x = new Input('x', DType::Float32, [5, 7]); $y = new Input('y', DType::Float32, [6, 4]);
