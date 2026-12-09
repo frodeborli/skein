@@ -70,7 +70,7 @@ t('placement memory: the estimate is an upper bound of what the compiled stages 
     }
 });
 
-t('activation checkpointing saves memory on ggml (round 43): a 12-layer llama at 256 tokens, its training step with checkpointLayers on and off: the measured values of the step (ggml\'s layout of them) and the estimate both fall by more than a third with it, the estimate stays an upper bound; the losses agree; the automatic choice takes it where the step fits only with it, and says what it costs', function () {
+t('activation checkpointing saves memory on ggml (round 43): a 12-layer llama at 256 tokens, its training step with checkpointLayers on and off: the measured values of the step (ggml\'s layout of them) fall by more than a third with it and the estimate by more than a quarter, the estimate stays an upper bound; the losses agree; the automatic choice takes it where the step fits only with it, and says what it costs', function () {
     if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml plugin)\n"; return; }
     $dir = sys_get_temp_dir() . '/skein-deep-llama-' . getmypid();
     @mkdir($dir);
@@ -126,7 +126,10 @@ t('activation checkpointing saves memory on ggml (round 43): a 12-layer llama at
     }
     [$off, $on] = $r;
     check(abs($off['loss'] - $on['loss']) < 1e-4, "losses $off[loss] and $on[loss]");
-    foreach (['measured', 'estimated'] as $k) check($on[$k] < $off[$k] * 2 / 3, sprintf('%s: %.1f MB with checkpointing, %.1f MB without', $k, $on[$k] / 2**20, $off[$k] / 2**20));
+    /* (widen round 15) the measured values fall by more than a third (8.4 of 18.3 MB on ggml-cpu), the estimate by more than a quarter: since
+     * widen round 14 it counts a decomposed loop's copying permutes as values, an upper bound that keeps more of the checkpointed body than ggml's
+     * allocator does (18.9 of 25.0 MB, then 17.3 with the permutes ggml reads in place: a weight's transpose read by products, a rope's heads) */
+    foreach (['measured' => 2 / 3, 'estimated' => 3 / 4] as $k => $f) check($on[$k] < $off[$k] * $f, sprintf('%s: %.1f MB with checkpointing, %.1f MB without', $k, $on[$k] / 2**20, $off[$k] / 2**20));
 });
 
 t('placement memory (round 103): a Generator with slots over a project\'s devices plans its pools as its step graph will run, within the project\'s budgets, the activations included (they were planned in a project of their own: no budgets, a GGUF model\'s weights counted dequantised to Float32; a 40 MB budget gave 64 slots and the step graph did not fit)', function () {

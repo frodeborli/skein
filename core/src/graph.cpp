@@ -1508,6 +1508,32 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 		 * products read no transposed operand). Counted as a view and at its own size, the checkpointed BFloat16 loop of
 		 * estimate_checkpoint_recompute held 1.24 times its estimate under prefer 'accuracy' (its gradients decomposed: runs/widen/r10/ck3.out) */
 		std::vector<char> widened(ns, 0), made_cont(ns, 0);
+		/* (widen round 15) a permutation its readers read where it is, never copied (the ggml plugin's): a weight's transpose [1, 0] read only as the
+		 * second operand of products at precision 'high' or above (ggml_mul_mat(W, a) reads W as it is; a model's every linear layer; at 'medium'
+		 * ggml-cuda multiplies a BFloat16 copy: tests/ggml/estimate_decomposed_scan_alignment.phpt held 1.007 times its estimate), and the swap of axes 1 and 2 of 4 read by
+		 * one rope (ROPE of the source in its own layout). Counted as copies (widen round 14), the checkpointed 12-layer llama of PlacementMemoryTest's
+		 * round-43 case was estimated 18.9 MB of activations against 8.4 MB held on ggml-cpu (25.0 against 18.3 without checkpointing); with
+		 * these read in place 17.3 MB. SKEIN_PLACE_NO_READ_IN_PLACE=1: counted as copies */
+		std::vector<char> read_in_place(ns, 0);
+		if (ok && !getenv("SKEIN_PLACE_NO_READ_IN_PLACE")) {
+			std::vector<int> readers(ns, 0), fit(ns, 0);
+			for (uint32_t r = 0; r < ns; r++) {
+				const sk_step &q = st[r];
+				if (q.kind != SK_STEP_OP) continue;
+				for (uint32_t j = 0; j < q.noperands; j++) {
+					uint32_t o = (uint32_t)q.operands[j];
+					const sk_step &os = st[o];
+					if (os.kind != SK_STEP_OP || os.op != SKOP_PERMUTE_DIMS) continue;
+					readers[o]++;
+					bool wt = os.ndim == 2 && os.niv >= 2 && os.iv[0] == 1 && os.iv[1] == 0 && q.op == SKOP_MATMUL && j == 1
+						&& sk_step_precision(policy, &q) >= SK_PRECISION_HIGH;   /* (at 'medium' a GPU's product takes a BFloat16 copy of a Float32 weight: the cast cache) */
+					bool heads = os.ndim == 4 && os.niv >= 4 && os.iv[0] == 0 && os.iv[1] == 2 && os.iv[2] == 1 && os.iv[3] == 3 && q.op == SKOP_ROPE && j == 0;
+					if (wt) fit[o] |= 1; else if (heads) fit[o] |= 2; else fit[o] |= 4;
+				}
+			}
+			for (uint32_t i = 0; i < ns; i++)
+				read_in_place[i] = !is_result[i] && readers[i] > 0 && (fit[i] == 1 || (fit[i] == 2 && readers[i] == 1));
+		}
 		for (uint32_t i = 0; ok && i < ns; i++) {
 			const sk_step &r = st[i];
 			if (r.kind != SK_STEP_OP) continue;
@@ -1541,7 +1567,7 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 					 * operation (ggml's REPEAT): values of their own, alive until their last reader. The memory gate's RNN step on ggml-cuda (its
 					 * scans decomposed: 105 such copies and 49 repeats of 24 to 96 bytes, each 128 there) held 1.015 times the estimate with the
 					 * values aligned. SKEIN_PLACE_VIEWS_FREE=1: counted as views (as before) */
-					if (view && (s.op == SKOP_PERMUTE_DIMS || s.op == SKOP_BROADCAST_TO) && !getenv("SKEIN_PLACE_VIEWS_FREE")) {
+					if (view && (s.op == SKOP_PERMUTE_DIMS || s.op == SKOP_BROADCAST_TO) && !read_in_place[i] && !getenv("SKEIN_PLACE_VIEWS_FREE")) {
 						bool moves = s.op == SKOP_BROADCAST_TO;
 						if (!moves) {
 							const sk_step &o = st[s.operands[0]];
