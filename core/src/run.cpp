@@ -140,6 +140,8 @@ struct Batcher {
 	int gathering = 0;                 /* (round 97) calls holding the idle device while their callers gather others (SK_RUN_GATHER): the calls
 	                                    * that come meanwhile wait in q, and sk_job_gather_end() runs them as one */
 	std::deque<sk_job *> q;            /* the calls waiting, first come first */
+	bool after_prompt = false;         /* (ternary round 12) the last pass was a prompt's (more tokens than rows): the next takes the decode rows first */
+	uint64_t decode_first = 0;         /* (stats) passes of decode rows run before a prompt's call that came earlier */
 	std::map<std::string, sk_graph *> graphs;   /* per composition (outputs, rows per call): the graph that runs the calls as one (held) */
 	int64_t max_rows = 8;              /* rows per run (policy max_batch) */
 	int64_t max_tokens = 0;            /* tokens per run (policy max_batch_tokens; 0: no cap) */
@@ -1039,17 +1041,47 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 			b->max_rows = b->cap();
 		}
 	}
-	for (sk_job *c : b->q) {   /* first come, first served: the batch ends at the first call that does not fit */
-		if (!ms.empty() && (total + c->rows > b->max_rows || (b->max_tokens > 0 && tokens + c->tokens > b->max_tokens))) { full = true; break; }
+	/* (ternary round 12, issue #7) a graph on one device: decode steps and prompts' pieces take turns. After a prompt's pass the head is the
+	 * oldest decode call (a token a row) if one waits, and a pass takes every call compatible with its head, past those that are not: a step's
+	 * rows are not split by a prompt's call that came between them, and a decode step waits for one prompt piece at most, not for every piece
+	 * queued (16 sequences decoding while prompts came: tokens 1.6 to 2.7 s apart at p99). Calls of different sequences are independent (a
+	 * sequence has one call at a time), so their order is free. Elsewhere (a pipeline's stages): first come, first served, the batch ending at
+	 * the first call that does not fit */
+	auto decode_call = [](const sk_job *c) { return c->tokens <= std::max<int64_t>(1, c->rows); };
+	const bool turns = b->alone();
+	size_t head = 0;
+	if (turns && b->after_prompt)
+		for (size_t i = 0; i < b->q.size(); i++) if (decode_call(b->q[i])) { head = i; break; }
+	std::vector<size_t> taken;
+	bool skipped = head > 0;
+	/* (a prompt's pass while sequences decode, the last pass theirs or their calls waiting: its piece alone, not the pieces of other prompts
+	 * with it (a pass of max_batch_tokens: several seconds a decode step would wait); with none decoding, prompts' pieces of a size run together.
+	 * Decoding callers of the last pass are not back yet when the next starts: their results are taken after it ends) */
+	bool decoding = false;
+	if (turns) {
+		decoding = !b->after_prompt && b->passes > 0;
+		for (size_t i = 0; i < b->q.size() && !decoding; i++) decoding = decode_call(b->q[i]);
+	}
+	for (size_t i = head; i < b->q.size(); i++) {
+		sk_job *c = b->q[i];
+		if (turns && decoding && !ms.empty() && !decode_call(ms[0])) { skipped = true; break; }
+		if (!ms.empty() && (total + c->rows > b->max_rows || (b->max_tokens > 0 && tokens + c->tokens > b->max_tokens))) {
+			if (turns && !decode_call(ms[0]) && decode_call(c)) { skipped = true; continue; }   /* (a prompt's head: other prompts' calls of its size only) */
+			full = true; break;
+		}
 		if (!ms.empty() && c->compat_with != ms[0]->serial) {   /* (once per head: every poll of a waiting call comes here, and the calls of a step
 			                                                     * arrive one at a time; compatible() compares every input. Round 84: at 32 calls a step
 			                                                     * that was a third of the host's time) */
 			c->compat_ok = compatible(g, ms[0], c);
 			c->compat_with = ms[0]->serial;
 		}
-		if (!ms.empty() && !c->compat_ok) { full = true; break; }
-		ms.push_back(c); rows.push_back(c->rows); total += c->rows; tokens += c->tokens;
+		if (!ms.empty() && !c->compat_ok) {
+			if (turns) { skipped = true; continue; }
+			full = true; break;
+		}
+		ms.push_back(c); taken.push_back(i); rows.push_back(c->rows); total += c->rows; tokens += c->tokens;
 	}
+	if (skipped && !decode_call(ms[0])) full = true;   /* (a prompt's pass with other calls waiting: no gathering for it) */
 	if (!full && total < b->max_rows && !(b->max_tokens > 0 && tokens >= b->max_tokens)
 		&& b->should_wait(tokens, b->max_rows - total, b->max_tokens > 0 ? b->max_tokens - tokens : 0)) {   /* (round 103: the gather rule) */
 		if (!b->wait_from) {
@@ -1062,11 +1094,13 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 	}
 	if (b->wait_from) { b->wait_ns += now_ns() - b->wait_from; b->wait_from = 0; if (b->owed == 0 || ms.size() > 1) b->gathers++; }
 	static const bool trace = getenv("SKEIN_BATCH_TRACE") != nullptr;   /* (stderr: each pass a queue starts, its rows, what it left waiting) */
-	if (trace) { int64_t left = 0; for (size_t i = ms.size(); i < b->q.size(); i++) left += b->q[i]->rows; std::shared_ptr<Batcher> u = b->prev.lock(); fprintf(stderr, "batch %p at %.3f ms: %lld rows (cap %lld), %lld left, %lld on their way; the stage before %p%s\n", (void *)b, now_ns() / 1e6, (long long)total, (long long)b->max_rows, (long long)left, (long long)b->owed, (void *)u.get(), u && b->up_pending() ? " has rows" : ""); }
+	if (trace) { int64_t left = -total; for (sk_job *c : b->q) left += c->rows; std::shared_ptr<Batcher> u = b->prev.lock(); fprintf(stderr, "batch %p at %.3f ms: %lld rows (cap %lld), %lld left, %lld on their way; the stage before %p%s\n", (void *)b, now_ns() / 1e6, (long long)total, (long long)b->max_rows, (long long)left, (long long)b->owed, (void *)u.get(), u && b->up_pending() ? " has rows" : ""); }
 	/* (round 103) or a full pass with rows due before it would end: they come to a remainder's pass of their own (a stage of 16 rows a pass in a
 	 * pipeline of 17-row groups never left rows in its queue, never grew, and ran a 1-row pass a step) */
 	b->beyond = full || (total >= b->max_rows && b->due_within(b->est(tokens)));
-	b->q.erase(b->q.begin(), b->q.begin() + (long)ms.size());
+	if (head > 0) b->decode_first++;
+	b->after_prompt = turns && !decode_call(ms[0]);
+	for (size_t k = taken.size(); k-- > 0;) b->q.erase(b->q.begin() + (long)taken[k]);
 	/* (archs round 6) rows padded up to the next power of two (at most the cap): a decode step's compositions of 1..8 calls compile (a node: 650 ms
 	 * each) one plan per power of two, not one per count. Calls of one row and one token each (a decode step); the padding is copies of the first
 	 * call, its outputs made and dropped, so that a pass of 3 calls and a padding row is the pass of 4 (a copy writes the slot the first writes, the same values: rows do not depend on each other). SKEIN_BATCH_BUCKET=0: none */
@@ -1251,9 +1285,9 @@ std::string batch_detail(sk_graph *g, std::vector<sk_graph *> *composed)
 	s += buf;
 	first = true;
 	for (auto &e : b->pass_ns) { snprintf(buf, sizeof buf, "%s\"%lld\":%.4f", first ? "" : ",", (long long)e.first, e.second.ns / 1e6); s += buf; first = false; }
-	snprintf(buf, sizeof buf, "},\"rows_a_pass\":%lld,\"rows_a_pass_source\":\"%s\",\"turnaround_ms\":%.4f", (long long)b->cap(),
+	snprintf(buf, sizeof buf, "},\"rows_a_pass\":%lld,\"rows_a_pass_source\":\"%s\",\"turnaround_ms\":%.4f,\"decode_first\":%llu", (long long)b->cap(),
 		b->policy_rows > 0 ? (b->pass_rows_cap > 0 && b->pass_rows_cap < b->policy_rows ? "pass_rows" : "max_batch") : b->pass_rows_cap > 0 && b->pass_rows_cap < b->cap_auto ? "pass_rows" : b->saturated ? "measured" : "measured, growing",
-		b->turn_ns / 1e6);
+		b->turn_ns / 1e6, (unsigned long long)b->decode_first);
 	return s + buf;
 }
 
@@ -1773,7 +1807,11 @@ static sk_status run_start(sk_job *j)
 	std::shared_ptr<Batcher> hold = j->lease_hold;
 	int64_t min_ns = j->min_ns;
 	sk_status st;
-	if (hold) { std::lock_guard<std::recursive_mutex> bl(hold->mu); hold->passes++; hold->rows_run += (uint64_t)j->lease_rows; }
+	if (hold) {   /* (a call run straight away, the device idle: a pass as launch()'s; ternary round 12: a prompt's, the decode rows go next) */
+		std::lock_guard<std::recursive_mutex> bl(hold->mu);
+		hold->passes++; hold->rows_run += (uint64_t)j->lease_rows;
+		hold->after_prompt = hold->alone() && j->lease_tokens > std::max<int64_t>(1, j->lease_rows);
+	}
 	if (hold || j->bat) { j->t_start = now_ns(); if (!j->pass_rows) { j->pass_rows = j->lease_rows; j->pass_tokens = j->lease_tokens; } }
 	{
 		const sk_backend &b = j->rp.c->be->b;
