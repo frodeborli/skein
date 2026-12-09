@@ -25,7 +25,7 @@ constexpr int skein_gdn_cpw = 1;
 template <int S_v, typename ST>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
 skein_gdn_slots_kernel(const float *q, const float *k, const float *v, const float *g, const float *beta, ST *pool, const int32_t *slots,
-                       float *dst, int64_t H, int64_t n_tokens, float scale, int64_t Hk, bool tiled)
+                       float *dst, int64_t H, int64_t n_tokens, float scale, int64_t Hk, bool tiled, int64_t vt, int64_t vb)
 {
 	ggml_cuda_pdl_sync();
 	const uint32_t h_idx = blockIdx.x;
@@ -42,7 +42,7 @@ skein_gdn_slots_kernel(const float *q, const float *k, const float *v, const flo
 #pragma unroll
 	for (int r = 0; r < rows_per_lane; r++) s_shard[r] = gdn_ld(&state[r * lanes + lane]);
 	for (int t = 0; t < n_tokens; t++) {
-		const int64_t qo = ((int64_t)sequence * n_tokens * H + (int64_t)t * H + h_idx) * S_v;   /* (v: [S_v, H, T, B], contiguous) */
+		const int64_t qo = (int64_t)sequence * vb + (int64_t)t * vt + (int64_t)h_idx * S_v;   /* (v: [S_v, H, T, B], its tokens vt and rows vb elements apart) */
 		/* (round 92) q, k: [S_v, Hk, T, B], value head h reads key head h / (H / Hk) (the heads were repeated into [S_v, H, T, B] before, two copies a layer);
 		 * (ternary round 3) tiled: key head h mod Hk */
 		const int64_t ko = ((int64_t)sequence * n_tokens * Hk + (int64_t)t * Hk + (tiled ? h_idx % (uint32_t)Hk : h_idx / (uint32_t)(H / Hk))) * S_v;
@@ -78,10 +78,11 @@ skein_gdn_slots_kernel(const float *q, const float *k, const float *v, const flo
 
 extern "C" {
 
-/* q, k [S_v, Hk, T, B] (Hk divides H; value head h reads key head h / (H / Hk), or h mod Hk when tiled), v [S_v, H, T, B]; dst [S_v, H, T, B] = the rule's output; the states of the B rows at pool[slots[b]] ([S_v, S_v, H] each, ggml's order) advanced in place; on be's
+/* q, k [S_v, Hk, T, B] (Hk divides H; value head h reads key head h / (H / Hk), or h mod Hk when tiled), v [S_v, H, T, B] (its heads contiguous, its
+ * tokens vt and rows vb elements apart: ternary round 10, a view of the convolution's rows); dst [S_v, H, T, B] = the rule's output; the states of the B rows at pool[slots[b]] ([S_v, S_v, H] each, ggml's order) advanced in place; on be's
  * stream, not waited for. 0 on success */
 int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const float *v, const float *g, const float *beta, void *pool, bool f16,
-                    const int32_t *slots, float *dst, int64_t S_v, int64_t H, int64_t T, int64_t B, int64_t Hk, bool tiled)
+                    const int32_t *slots, float *dst, int64_t S_v, int64_t H, int64_t T, int64_t B, int64_t Hk, bool tiled, int64_t vt, int64_t vb)
 {
 	ggml_backend_cuda_context *ctx = (ggml_backend_cuda_context *)be->context;
 	ggml_cuda_set_device(ctx->device);
@@ -89,8 +90,8 @@ int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const flo
 	const int warp_size = ggml_cuda_info().devices[ctx->device].warp_size, num_warps = 4;
 	dim3 grid((unsigned)H, (unsigned)B, (unsigned)((S_v + skein_gdn_cpw * num_warps - 1) / (skein_gdn_cpw * num_warps))), block((unsigned)(warp_size <= S_v ? warp_size : S_v), num_warps, 1);
 	const float scale = 1.0f / sqrtf((float)S_v);
-#define GDN_CASE(SV) case SV: if (f16) skein_launch(skein_gdn_slots_kernel<SV, half>, grid, block, 0, st, q, k, v, g, beta, (half *)pool, slots, dst, H, T, scale, Hk, tiled); \
-	                       else skein_launch(skein_gdn_slots_kernel<SV, float>, grid, block, 0, st, q, k, v, g, beta, (float *)pool, slots, dst, H, T, scale, Hk, tiled); break;
+#define GDN_CASE(SV) case SV: if (f16) skein_launch(skein_gdn_slots_kernel<SV, half>, grid, block, 0, st, q, k, v, g, beta, (half *)pool, slots, dst, H, T, scale, Hk, tiled, vt, vb); \
+	                       else skein_launch(skein_gdn_slots_kernel<SV, float>, grid, block, 0, st, q, k, v, g, beta, (float *)pool, slots, dst, H, T, scale, Hk, tiled, vt, vb); break;
 	switch (S_v) {
 	GDN_CASE(16) GDN_CASE(32) GDN_CASE(64) GDN_CASE(128)
 	default: return 2;
@@ -108,7 +109,7 @@ int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const flo
 static __device__ __forceinline__ float conv_slots_f(float a) { return a; }
 static __device__ __forceinline__ float conv_slots_f(half a) { return __half2float(a); }
 template <typename T, int K, bool silu>
-__global__ void skein_conv_slots_kernel(const T *x, T *pool, const int32_t *slots, const float *w, float *dst, int64_t C)
+__global__ void skein_conv_slots_kernel(const T *x, T *pool, const int32_t *slots, const float *w, float *dst, int64_t C, int64_t xs)
 {
 	ggml_cuda_pdl_sync();
 	const int64_t c = (int64_t)blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
@@ -118,7 +119,7 @@ __global__ void skein_conv_slots_kernel(const T *x, T *pool, const int32_t *slot
 	T win[K];
 #pragma unroll
 	for (int j = 0; j < K - 1; j++) win[j] = s[j];
-	win[K - 1] = x[row * C + c];
+	win[K - 1] = x[row * xs + c];
 	float sumf = 0.0f;
 #pragma unroll
 	for (int j = 0; j < K; j++) sumf += conv_slots_f(win[j]) * wc[j];
@@ -127,14 +128,15 @@ __global__ void skein_conv_slots_kernel(const T *x, T *pool, const int32_t *slot
 	for (int j = 0; j < K - 1; j++) s[j] = win[j + 1];
 }
 
-/* dst [C, 1, B] (Float32), through silu or not; x [C, 1, B] and pool [K - 1, C, S] Float16 (f16) or Float32; w [K, C]; on be's stream, not waited for. 0 on success */
-extern "C" int skein_conv_slots(ggml_backend_t be, const void *x, void *pool, const int32_t *slots, const float *w, float *dst, int f16, int silu, int64_t C, int64_t K, int64_t B)
+/* dst [C, 1, B] (Float32), through silu or not; x [C, 1, B] (its rows xs elements apart: ternary round 10, a view of a joined product's rows) and
+ * pool [K - 1, C, S] Float16 (f16) or Float32; w [K, C]; on be's stream, not waited for. 0 on success */
+extern "C" int skein_conv_slots(ggml_backend_t be, const void *x, void *pool, const int32_t *slots, const float *w, float *dst, int f16, int silu, int64_t C, int64_t K, int64_t B, int64_t xs)
 {
 	ggml_backend_cuda_context *ctx = (ggml_backend_cuda_context *)be->context;
 	ggml_cuda_set_device(ctx->device);
 	cudaStream_t st = ctx->stream();
 	const dim3 grid((unsigned)((C + 127) / 128), (unsigned)B);
-#define SKEIN_CONV_SLOTS_T(T, k, sl) skein_launch(skein_conv_slots_kernel<T, k, sl>, grid, 128, 0, st, (const T *)x, (T *)pool, slots, w, dst, C)
+#define SKEIN_CONV_SLOTS_T(T, k, sl) skein_launch(skein_conv_slots_kernel<T, k, sl>, grid, 128, 0, st, (const T *)x, (T *)pool, slots, w, dst, C, xs)
 #define SKEIN_CONV_SLOTS(k) case k: \
 		if (f16) { if (silu) SKEIN_CONV_SLOTS_T(half, k, true); else SKEIN_CONV_SLOTS_T(half, k, false); } \
 		else { if (silu) SKEIN_CONV_SLOTS_T(float, k, true); else SKEIN_CONV_SLOTS_T(float, k, false); } break;

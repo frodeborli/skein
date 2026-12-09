@@ -1383,8 +1383,8 @@ int skein_select(ggml_backend_t be, const float *c, const float *a, const float 
 int skein_scatter_add_rows(ggml_backend_t be, const float *m, const float *u, const int32_t *idx, float *dst, int64_t R, int64_t M, int64_t N);
 int skein_attn_decode(ggml_backend_t be, const float *q, const void *k, const void *v, const int32_t *sp, float *out, int B, int T, int H, int Hk, int D,
                       int64_t MAX, int64_t s_slot, int64_t s_pos, int64_t s_head, bool f16, float scale, int window);
-int skein_conv_slots(ggml_backend_t be, const void *x, void *pool, const int32_t *slots, const float *w, float *dst, int f16, int silu, int64_t C, int64_t K, int64_t B);
-int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const float *v, const float *g, const float *beta, void *pool, bool f16, const int32_t *slots, float *dst, int64_t S_v, int64_t H, int64_t T, int64_t B, int64_t Hk, bool tiled);
+int skein_conv_slots(ggml_backend_t be, const void *x, void *pool, const int32_t *slots, const float *w, float *dst, int f16, int silu, int64_t C, int64_t K, int64_t B, int64_t xs);
+int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const float *v, const float *g, const float *beta, void *pool, bool f16, const int32_t *slots, float *dst, int64_t S_v, int64_t H, int64_t T, int64_t B, int64_t Hk, bool tiled, int64_t vt, int64_t vb);
 }
 #endif
 /* a node of the graph that the plugin runs itself (a ggml_custom_4d placeholder: ggml-cuda has no custom operations): run() computes the graph up to
@@ -1846,6 +1846,26 @@ struct Tr {
 		 * the conversions there and back */
 		if (t->type == GGML_TYPE_F32 && (gt_ == GGML_TYPE_BF16 || gt_ == GGML_TYPE_F16) && p->fused_kernels > 0) as_f32.emplace(r, t);
 		return r;
+	}
+	/* (ternary round 10) t as a 2-dimensional view [n, rows]: its first dimensions contiguous (n elements), the others one sequence of rows a
+	 * stride apart (a joined product's rows of one of its products), at most n_max elements a row (0: as many as contiguous); nullptr where it is not that */
+	ggml_tensor *as_rows(ggml_tensor *t, int64_t n_max = 0)
+	{
+		const size_t es = ggml_type_size(t->type);
+		if (ggml_blck_size(t->type) != 1 || t->nb[0] != es) return nullptr;
+		int d = 1;
+		int64_t n = t->ne[0];
+		while (d < 4 && (t->ne[d] == 1 || (t->nb[d] == (size_t)n * es && (!n_max || n * t->ne[d] <= n_max)))) n *= t->ne[d++];
+		if (n_max && n != n_max) return nullptr;
+		int64_t rows = 1;
+		size_t stride = 0;
+		for (int e = d; e < 4; e++) {
+			if (t->ne[e] == 1) continue;
+			if (rows == 1) stride = t->nb[e];
+			else if (t->nb[e] != stride * (size_t)rows) return nullptr;
+			rows *= t->ne[e];
+		}
+		return ggml_view_2d(g, t, n, rows, rows > 1 ? stride : (size_t)n * es, 0);
 	}
 	ggml_tensor *cont(ggml_tensor *t)
 	{
@@ -2542,9 +2562,12 @@ struct Tr {
 	/* fn(x) in the dtype dt: on x as it is when it has that type (ggml computes in Float32 and rounds once, as the cast of the Float32 result does) */
 	template <typename F> ggml_tensor *un(int dt, ggml_tensor *x, F fn)
 	{
+		/* (ternary round 10) ggml-cuda's unary kernels read any strides (elements adjacent): a view (a slice of a joined product's rows, the
+		 * attention's gate) read as it is, not copied first. Elsewhere contiguous sources */
+		auto src = [&](ggml_tensor *t) { return cuda && t->nb[0] == ggml_type_size(t->type) && ggml_blck_size(t->type) == 1 ? t : cont(t); };
 		if (x->type == GGML_TYPE_F16 && gtype(dt) == GGML_TYPE_F16)
-			if (ggml_tensor *r = runs(fn(cont(x)))) return r;
-		return as_dt(fn(cont(f32(x))), dt);   /* (ggml-cuda's unary kernels read contiguous sources) */
+			if (ggml_tensor *r = runs(fn(src(x)))) return r;
+		return as_dt(fn(src(f32(x))), dt);
 	}
 	ggml_tensor *binop(int op, ggml_tensor *a, ggml_tensor *b, const int64_t ne[4], int dt = SK_FLOAT32)
 	{
@@ -3306,7 +3329,11 @@ bool Tr::step(uint32_t i)
 			dt = O(0).dt;
 			break;
 		}
-		ggml_tensor *src = cont(O(0).t);
+		/* (ternary round 10) a view of the source as it is (its elements adjacent), not of a contiguous copy of it: the slices of a joined product's
+		 * rows (the attention's q and its gate, of the 27B's 8-row step) were a copy node of the whole first. A negative step: of the copy */
+		bool neg = false;
+		for (uint32_t a = 0; a < s.niv / 4; a++) neg |= s.iv[4 * a + 2] < 0 && !(s.iv[4 * a + 3] & 0xffff00);
+		ggml_tensor *src = !neg && O(0).t->nb[0] == ggml_type_size(O(0).t->type) && ggml_blck_size(O(0).t->type) == 1 ? O(0).t : cont(O(0).t);
 		std::vector<bool> taken(s.niv / 4, false);
 		for (uint32_t a = 0; a < s.niv / 4; a++) {   /* a negative step: the rows start, start + step, ... of that axis by get_rows (then whole there) */
 			int64_t start = s.iv[4 * a], step = s.iv[4 * a + 2], flags = s.iv[4 * a + 3], dim = x.dims[a];
@@ -3537,6 +3564,14 @@ bool Tr::step(uint32_t i)
 				 * activation kept for the whole graph (a row) */
 				ggml_tensor *x = a->src[1];
 				ggml_set_output(x->view_src ? x->view_src : x);
+			}
+			/* (ternary round 10) rows apart in memory read as they are (ggml-cuda's and ggml-cpu's GLU take each operand's row stride): the
+			 * joined products' gate and up of several rows (views of their rows of the one product) were copied first, a copy node each (two a
+			 * layer of the 27B's 8-row step, 4.2 us between its product and the GLU). Each operand seen as [n, rows] where it is that */
+			if (a->type == gtype(dt) && b->type == gtype(dt) && (cuda || cpu) && (!ggml_is_contiguous(a) || !ggml_is_contiguous(b))) {
+				ggml_tensor *a2 = as_rows(a), *b2 = as_rows(b);
+				if (a2 && b2 && a2->ne[0] != b2->ne[0]) { const int64_t n = std::min(a2->ne[0], b2->ne[0]); a2 = as_rows(a, n); b2 = as_rows(b, n); }
+				if (a2 && b2 && a2->ne[0] == b2->ne[0] && a2->ne[1] == b2->ne[1] && (r = runs(glu(a2, b2)))) { r = ggml_reshape_4d(g, r, a->ne[0], a->ne[1], a->ne[2], a->ne[3]); break; }
 			}
 			if (a->type == gtype(dt) && b->type == gtype(dt)) r = runs(glu(cont(a), cont(b)));
 			if (!r) r = as_dt(glu(f32(cont(a)), f32(cont(b))), dt);
@@ -4958,6 +4993,10 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			int64_t K = K1 + 1;
 			if (pool_t && ixs && pool_t->type == x0->type && ggml_is_contiguous(pool_t) && !pool_t->view_src && wf->ne[0] == K && (K == 3 || K == 4 || K == 5 || K == 6 || K == 7 || K == 8 || K == 9 || K == 15)) {   /* (the sum in the order of ggml's, whose kernel takes 3, 4, 5, 9, 15: a kernel of fewer taps is those with zero taps in front, the same sum) */
 				ggml_tensor *ix = ixs->type == GGML_TYPE_I32 ? cont(ixs) : ggml_cast(g, ixs, GGML_TYPE_I32);
+				/* (ternary round 10) x as it is where its rows are apart in memory (a joined product's rows: the kernel takes their stride), not
+				 * copied first (a copy node of 3.4 us a layer of the 27B's 8-row step) */
+				ggml_tensor *xr = O(0).t;
+				if (xr->type == x0->type && xr->ne[0] == C && xr->ne[1] == 1 && xr->nb[0] == ggml_type_size(xr->type) && (xr->ne[3] == 1 || xr->nb[3] == xr->ne[2] * xr->nb[2])) x0 = xr;
 				ggml_tensor *args[4] = { x0, pool_t, ix, wf };
 				ggml_tensor *o = ggml_custom_4d(g, GGML_TYPE_F32, C, T, B, 1, args, 4, own_op_cpu, 1, &conv_slots_own[attr_i(s, "silu", 0) ? 1 : 0]);
 				pl->own_ops = true;
@@ -5803,7 +5842,10 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		                                      * 5e-7 / sum(x^2) relative (within the operation's contract) */
 			return ggml_l2_norm(g, x, 1e-3f);
 		};
-		ggml_tensor *q = f32(cont(O(0).t)), *k = f32(cont(O(1).t));   /* [dk, Hk, T, B] */
+		/* (ternary round 10) ggml-cuda's L2_NORM reads rows apart in memory: q and k (views of the convolution's rows) normalised as they are, not
+		 * copied first (two copy nodes a layer of the 27B's 8-row step) */
+		auto rows_in = [&](ggml_tensor *x) { return l2 && cuda && x->type == GGML_TYPE_F32 && x->nb[0] == 4 ? x : f32(cont(x)); };
+		ggml_tensor *q = rows_in(O(0).t), *k = rows_in(O(1).t);   /* [dk, Hk, T, B] */
 		if (l2) { q = norm(q); k = norm(k); }
 		double fix = scale * std::sqrt((double)dv);   /* ggml scales the output by 1 / sqrt(dv) */
 		if (std::fabs(fix - 1.0) > 1e-12) q = ggml_scale(g, q, (float)fix);
@@ -5822,7 +5864,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			};
 			const int32_t tq = tiled(s.operands[0]), tk = tiled(s.operands[1]);
 			if (tq >= 0 && tk >= 0 && p->steps[tq].dims[2] == p->steps[tk].dims[2] && v[tq].t && v[tk].t) {
-				q_t = f32(cont(v[tq].t)); k_t = f32(cont(v[tk].t));
+				q_t = rows_in(v[tq].t); k_t = rows_in(v[tk].t);   /* (ternary round 10: as they are, as q and k above) */
 				if (l2) { q_t = norm(q_t); k_t = norm(k_t); }
 				if (std::fabs(scale * std::sqrt((double)dv) - 1.0) > 1e-12) q_t = ggml_scale(g, q_t, (float)(scale * std::sqrt((double)dv)));
 			}
@@ -5908,6 +5950,10 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			if (pool_t && ixs && (pool_t->type == GGML_TYPE_F32 || pool_t->type == GGML_TYPE_F16) && ggml_is_contiguous(pool_t) && !pool_t->view_src) {
 				ggml_tensor *ix = ixs->type == GGML_TYPE_I32 ? cont(ixs) : ggml_cast(g, ixs, GGML_TYPE_I32);
 				/* (ternary round 3) key heads tiled by the graph: the untiled ones, each value head reading key head h mod Hk */
+				/* (ternary round 10) v as it is where its heads are contiguous (the kernel takes its tokens' and rows' strides): a view of the
+				 * convolution's rows was copied first, a copy node a layer of the 27B's 8-row step */
+				ggml_tensor *vr = O(2).t;
+				if (vr->type == GGML_TYPE_F32 && vr->nb[0] == 4 && vr->nb[1] == (size_t)dv * 4 && vr->nb[2] % 4 == 0 && vr->nb[3] % 4 == 0) vv = vr;
 				ggml_tensor *args[7] = { cont(q_t ? q_t : q_hk), cont(k_t ? k_t : k_hk), vv, cont(gg), cont(bb), pool_t, ix };
 				ggml_tensor *o = ggml_custom_4d(g, GGML_TYPE_F32, dv, Hv, T, B, args, 7, own_op_cpu, 1, q_t ? &gdn_slots_own_tiled : &gdn_slots_own);
 				pl->own_ops = true;
@@ -6852,7 +6898,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 		if (const void *ud = custom_params(t).userdata; ud == &conv_slots_own[0] || ud == &conv_slots_own[1]) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			if (skein_conv_slots(pl->be, t->src[0]->data, t->src[1]->data, (const int32_t *)t->src[2]->data, (const float *)t->src[3]->data, (float *)t->data,
-			                     t->src[0]->type == GGML_TYPE_F16, ud == &conv_slots_own[1], t->ne[0], t->src[3]->ne[0], t->ne[2]) != 0) return GGML_STATUS_FAILED;
+			                     t->src[0]->type == GGML_TYPE_F16, ud == &conv_slots_own[1], t->ne[0], t->src[3]->ne[0], t->ne[2], (int64_t)(t->src[0]->nb[2] / ggml_type_size(t->src[0]->type))) != 0) return GGML_STATUS_FAILED;
 			continue;
 #else
 			return GGML_STATUS_FAILED;
@@ -6862,7 +6908,8 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			const ggml_tensor *pool = t->src[5];
 			if (skein_gdn_slots(pl->be, (const float *)t->src[0]->data, (const float *)t->src[1]->data, (const float *)t->src[2]->data, (const float *)t->src[3]->data,
-			                    (const float *)t->src[4]->data, pool->data, pool->type == GGML_TYPE_F16, (const int32_t *)t->src[6]->data, (float *)t->data, t->ne[0], t->ne[1], t->ne[2], t->ne[3], t->src[0]->ne[1], custom_params(t).userdata == &gdn_slots_own_tiled) != 0)
+			                    (const float *)t->src[4]->data, pool->data, pool->type == GGML_TYPE_F16, (const int32_t *)t->src[6]->data, (float *)t->data, t->ne[0], t->ne[1], t->ne[2], t->ne[3], t->src[0]->ne[1], custom_params(t).userdata == &gdn_slots_own_tiled,
+			                    (int64_t)(t->src[2]->nb[2] / 4), (int64_t)(t->src[2]->nb[3] / 4)) != 0)
 				return GGML_STATUS_FAILED;
 			(void)pool;
 			continue;
@@ -7600,15 +7647,27 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	if (pl->bad_index && gs == GGML_STATUS_SUCCESS) { nb.resize((size_t)ggml_nelements(pl->bad_index)); xf.get_held(pl->bad_index, SK_FLOAT32, nb.data(), 1, false); }
 	if (!defer) xf.finish();   /* the run's wait, with the device's lock free (none for a deferred run: no guard to read back) */
 	g_mu.lock();
-	static bool once = false;
-	if (tm && !once && ggml_graph_n_nodes(pl->gf) > 300) {
-		once = true;
+	static std::set<const Plan *> traced;   /* (each large plan once: ternary round 10, a batched pass's plan after the prefill's) */
+	static const int trace_nodes = getenv("SKEIN_GGML_TRACE_NODES") ? atoi(getenv("SKEIN_GGML_TRACE_NODES")) : 300;   /* (the plans traced: of more nodes than that) */
+	if (tm && ggml_graph_n_nodes(pl->gf) > trace_nodes && traced.insert(pl).second) {
+		fprintf(stderr, "node plan %p: %d nodes\n", (void *)pl, ggml_graph_n_nodes(pl->gf));
 		std::map<std::string, int> h;
 		for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) { ggml_tensor *t = ggml_graph_node(pl->gf, k); h[std::string(ggml_op_desc(t)) + " " + ggml_type_name(t->type)]++; }
 		for (auto &e : h) fprintf(stderr, "node %5d %s\n", e.second, e.first.c_str());
 		std::map<std::string, int> cp;   /* the copies: from what, of what type to what */
 		for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) { ggml_tensor *t = ggml_graph_node(pl->gf, k); if (t->op != GGML_OP_CPY && t->op != GGML_OP_CONT) continue; ggml_tensor *s0 = t->src[0]; while (s0 && (s0->op == GGML_OP_RESHAPE || s0->op == GGML_OP_VIEW || s0->op == GGML_OP_PERMUTE)) s0 = s0->src[0]; cp[std::string(ggml_op_desc(t)) + " " + ggml_type_name(t->src[0]->type) + "->" + ggml_type_name(t->type) + " of " + (s0 ? ggml_op_desc(s0) : "?")]++; }
 		for (auto &e : cp) fprintf(stderr, "copy %5d %s\n", e.second, e.first.c_str());
+		std::map<const ggml_tensor *, std::string> users;   /* (ternary round 10) each copy of a view: its shape, strides and who reads the copy */
+		for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) { ggml_tensor *t = ggml_graph_node(pl->gf, k); for (int j = 0; j < GGML_MAX_SRC; j++) if (t->src[j]) { const ggml_tensor *u = t->src[j]; while (u->op == GGML_OP_RESHAPE || u->op == GGML_OP_VIEW) u = u->src[0]; users[u] += std::string(" ") + ggml_op_desc(t); } }
+		std::map<std::string, int> cv;
+		for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) {
+			ggml_tensor *t = ggml_graph_node(pl->gf, k);
+			if ((t->op != GGML_OP_CPY && t->op != GGML_OP_CONT) || !t->src[0]->view_src) continue;
+			const ggml_tensor *a = t->src[0];
+			char b[512]; snprintf(b, sizeof b, "%s ne %lld,%lld,%lld,%lld nb %zu,%zu,%zu,%zu of %s -> %s", ggml_op_desc(t), (long long)a->ne[0], (long long)a->ne[1], (long long)a->ne[2], (long long)a->ne[3], a->nb[0], a->nb[1], a->nb[2], a->nb[3], ggml_op_desc(a->view_src), users[t].c_str());
+			cv[b]++;
+		}
+		for (auto &e : cv) fprintf(stderr, "copyview %5d %s\n", e.second, e.first.c_str());
 	}
 	if (tm) for (OutSpec &o : pl->outs) if (o.t->type == GGML_TYPE_I32 && ggml_nelements(o.t) == 1) { int32_t v = 0; ggml_backend_tensor_get(o.t, &v, 0, 4); fprintf(stderr, "ggml output (step %d): %d\n", o.step, v); }
 	if (tm) fprintf(stderr, "ggml compute %.3f ms (%d nodes; %lld parts launched by ggml, %.3f ms of the host's time in them)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), ggml_graph_n_nodes(pl->gf),
@@ -8452,17 +8511,18 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	Plan *pl = (Plan *)plan;
 	DevLock dl(pl->dev);
 	std::lock_guard<std::recursive_mutex> lk(g_mu);
-	int nodes = pl->gf ? ggml_graph_n_nodes(pl->gf) : 0, own = 0, parts = 0, concats = 0;
+	int nodes = pl->gf ? ggml_graph_n_nodes(pl->gf) : 0, own = 0, parts = 0, concats = 0, view_copies = 0;
 	bool in = false;   /* (parts as compute_own_ops gives them to ggml: those with a node that computes) */
 	for (int k = 0; k < nodes; k++) {
 		const ggml_tensor *t = ggml_graph_node(pl->gf, k);
 		bool o = own_op(t);
 		concats += t->op == GGML_OP_CONCAT;
+		view_copies += (t->op == GGML_OP_CONT || t->op == GGML_OP_CPY) && t->src[0]->view_src && t->src[0]->view_src->op != GGML_OP_NONE && t->src[0]->type == t->type;   /* (ternary round 10: copies that only lay a view of a computed tensor out; not an input's or a weight's) */
 		own += o;
 		if (!o && !no_op(t) && !in) parts++;
 		if (o) in = false; else if (!no_op(t)) in = true;
 	}
-	snprintf(buf, n, "{\"nodes\":%d,\"concat_nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"gen_kernels\":%d}", nodes, concats, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
+	snprintf(buf, n, "{\"nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"gen_kernels\":%d}", nodes, concats, view_copies, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
 		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->gen_kernels);
 	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
 	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */
