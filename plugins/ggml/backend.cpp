@@ -7626,7 +7626,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		pl->io_ns += std::chrono::duration_cast<std::chrono::nanoseconds>((tr1 - tr0) + (te - tr2)).count();
 		pl->all_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(te - tr0).count();
 		pl->nruns++;
-		if (pl->pf && !pl->pf_started) { pl->pf_started = true; read_ahead_async(pl->pf, pl->pf_maps); }   /* (archs round 12) after the first run: its own reads of the disk go first */
+		if (pl->pf && !pl->pf_started && !getenv("SKEIN_GGML_NO_READ_AHEAD")) { pl->pf_started = true; read_ahead_async(pl->pf, pl->pf_maps); }   /* (archs round 12) after the first run: its own reads of the disk go first */
 	}
 	if (tm) last_end = std::chrono::steady_clock::now();
 	if (tm) {
