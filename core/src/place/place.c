@@ -1328,6 +1328,7 @@ static bool resident_cut(const dpc *x, const pl_place_in *in, blk *out, uint32_t
 	if (!in->resident || x->M < 2) return false;
 	for (uint32_t d = 0; d < x->nd; d++) if (in->devs[d]->kind == PL_CPU) { cpu = (int)d; break; }
 	iv = emalloc(x->M * sizeof(int));
+	bool *own = ecalloc(x->M, 1);
 	for (uint32_t k = 0; k + 1 < x->M; k++) {   /* per interval between two cut candidates: the device of its weights (-1: none) */
 		int dev = -1;
 		for (uint32_t q = x->cand[k]; q < x->cand[k + 1] && q < c->n && dev < 0; q++) {
@@ -1338,16 +1339,29 @@ static bool resident_cut(const dpc *x, const pl_place_in *in, blk *out, uint32_t
 				else if (p->steps[o].kind == SK_STEP_PARAM) pi = p->steps[o].index;
 				if (pi < 0) continue;
 				for (uint32_t d = 0; d < x->nd && dev < 0; d++) if (in->resident[(size_t)d * p->nparams + pi]) dev = (int)d;
-				if (dev < 0) { if (cpu < 0) goto done; dev = cpu; }
+				/* (tp round 2) a weight held nowhere decides nothing without a CPU target: it goes with its neighbours (a small tensor the other
+				 * graph does not read: the decode step's own constants). It failed the cut, and a Generator over three L4s placed its decode step
+				 * apart from its prefill's split: 16 interleaved stages holding layers twice, and its next prompt length did not fit */
+				if (dev < 0 && cpu >= 0) dev = cpu;
 			}
 		}
 		iv[k] = dev;
+		own[k] = dev >= 0;
 	}
 	{
 		int last = -1;
 		for (uint32_t k = 0; k + 1 < x->M; k++) { if (iv[k] < 0) iv[k] = last; else last = iv[k]; }
 		for (uint32_t k = x->M - 1; k-- > 0;) { if (iv[k] < 0) iv[k] = last; else last = iv[k]; }
 		if (last < 0) goto done;   /* (no weights at all) */
+	}
+	/* (tp round 2) an interval without weights of its own that its neighbours' device may not run (the token lookup the host does in place,
+	 * before the first layer) goes where it may run: the host's gathers (x->nd) first, else the first device that runs it. The cut failed
+	 * there before, on every model whose first block is such a lookup, and its second shape was placed apart from the first */
+	for (uint32_t k = 0; k + 1 < x->M; k++) {
+		if (own[k] || block_allowed(x, iv[k], k, k + 1)) continue;
+		int alt = block_allowed(x, (int)x->nd, k, k + 1) ? (int)x->nd : -1;
+		for (uint32_t d = 0; d < x->nd && alt < 0; d++) if (block_allowed(x, (int)d, k, k + 1)) alt = (int)d;
+		if (alt >= 0) iv[k] = alt;
 	}
 	for (uint32_t k = 0; k + 1 < x->M; k++) {
 		if (n && out[n - 1].dev == iv[k]) { out[n - 1].last = k + 1; continue; }
@@ -1356,13 +1370,15 @@ static bool resident_cut(const dpc *x, const pl_place_in *in, blk *out, uint32_t
 	}
 	for (uint32_t k = 0; k < n; k++) {
 		int d = out[k].dev;
-		if (!block_allowed(x, d, out[k].first, out[k].last)) goto done;
-		if (x->maxops[d] && x->cand[out[k].last] - x->cand[out[k].first] > x->maxops[d]) goto done;
+		const char *dn = d < (int)x->nd ? in->devs[d]->name : "the host";
+		if (!block_allowed(x, d, out[k].first, out[k].last)) { if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: no resident cut: block %u on %s not allowed\n", k, dn); goto done; }
+		if (d < (int)x->nd && x->maxops[d] && x->cand[out[k].last] - x->cand[out[k].first] > x->maxops[d]) { if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: no resident cut: block %u on %s has more operations than it may\n", k, dn); goto done; }
 	}
 	*nout = n;
 	ok = true;
 done:
 	efree(iv);
+	efree(own);
 	return ok;
 }
 
