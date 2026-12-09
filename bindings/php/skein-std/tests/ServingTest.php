@@ -1,0 +1,47 @@
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
+use Buffers\DType;
+
+/* ternary round 12 (issue #7): a slot pool's default max_batch_tokens is measured once its first prompt piece has run (the backend's plans: their
+ * values' memory, the weights held), within what the project allows on the device (Project::setBudget()). The estimate before it overstated the
+ * weights of a quantised model and understated a token's values: Qwen3.8-27B AWQ at 16 slots got 64 tokens a run, its prompts in pieces of 64.
+ * Here the tiny model under a 4 MB budget on ggml-cpu: the estimate (its own per-token rule, the budget for the device's memory) is above what
+ * the measured values allow; after the first prompt the measured one is the cap and the chunk, and the tokens are those without a budget */
+t('generator: the default max_batch_tokens measured after the first prompt piece, within the project\'s budget (ggml-cpu)', function () {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
+    $run = function (string $budget) {
+        $p = new Skein\Project(['ggml-cpu:0'], backend: 'ggml');
+        $p->setBudget('ggml-cpu:0', $budget);
+        $m = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', project: $p, slots: 2);
+        $g = new Skein\models\Generator($m, 256, ['backend' => 'ggml', 'device' => 'ggml-cpu:0']);
+        $before = $g->maxBatchTokens;
+        $tokens = iterator_to_array($g->generate(range(5, 104), 3), false);
+        return [$before, $g->maxBatchTokens, $g->chunk, $tokens];
+    };
+    [$b1, $a1, , $t1] = $run('1G');
+    [$b4, $a4, $c4, $t4] = $run('4M');
+    check($b1 === 8192 && $b4 < 8192, "the estimate within the budget: $b1 at 1 GB, $b4 at 4 MB");
+    check($a4 >= 64 && $a4 < $b4, "measured after the first prompt: $a4 tokens a run (the estimate $b4)");
+    check($c4 === min(256, $a4), "the prompt's chunk follows it: $c4");
+    check($a1 === 512, "with room: the chunk asked, 512 ($a1; a pass of several prompts' chunks takes memory the plan's values do not count)");
+    check($t4 === $t1, 'the same tokens');
+});
+
+/* ternary round 12 (issue #7): a prompt runs in pieces of a bounded set of sizes (a chunk, multiples of 64, the rest under 64), each a plan
+ * compiled once: a server's prompts of almost every length made a plan each (the 27B: 168 plans for 200 requests at 16 sequences). Here 32
+ * lengths (64 k + 5 and 64 k + 17, k 1..16, up to 1041 tokens; the chunk 512): their pieces are of 10 sizes; and a prompt's tokens are the
+ * same as when its pieces are the whole prompt at once (a slot pool with a chunk past its length) */
+t('generator: prompts of 32 lengths run in pieces of 10 sizes, a plan each (ggml-cpu)', function () {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
+    $m = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', project: new Skein\Project(['ggml-cpu:0'], backend: 'ggml'), slots: 1);
+    $g = new Skein\models\Generator($m, 1100, ['backend' => 'ggml', 'device' => 'ggml-cpu:0']);
+    iterator_to_array($g->generate([7, 8, 9], 2), false);   // (the decode step's plan)
+    $before = count($g->stats()['plans']);
+    $first = [];
+    foreach ([5, 17] as $r) for ($k = 1; $k <= 16; $k++) $first[64 * $k + $r] = iterator_to_array($g->generate(array_map(fn($i) => 5 + ($i * 7) % 90, range(1, 64 * $k + $r)), 1), false)[0];
+    $made = count($g->stats()['plans']) - $before;
+    check($made <= 10, "32 prompt lengths, $made plans made (at most 10 sizes of pieces)");
+    $whole = new Skein\models\Generator($m, 1100, ['backend' => 'ggml', 'device' => 'ggml-cpu:0', 'prefillChunk' => 1100]);
+    $same = 0;
+    foreach ([69, 645, 1041] as $n) $same += $whole->generate(array_map(fn($i) => 5 + ($i * 7) % 90, range(1, $n)), 1)->current() === $first[$n];
+    check($same === 3, "the first tokens of 69, 645 and 1041 tokens are those of the prompt in one run ($same of 3)");
+});

@@ -74,8 +74,15 @@ final class Generator
     private int $settle = 0;
     private bool $embedInGraph;
     private ?Graph $embedGraph = null;
-    /** the prompt goes through decoder() this many tokens at a time (the remainder in one run, or, $bucketed, in runs of powers of two) */
+    /** the prompt goes through decoder() this many tokens at a time (the remainder in runs of piece()'s sizes) */
     private int $chunk = 512;
+    /**
+     * (ternary round 12, issue #7) a prompt's remainder after its whole chunks runs as a multiple of this many tokens and the rest (fewer than
+     * PIECE): a run's length is one of at most chunk / PIECE + PIECE - 1 sizes, each compiled once, not one plan per prompt length (a server sees
+     * a new length almost every request: 200 requests of 50 to 2000 tokens at 16 sequences made 168 plans of the 27B by their exact lengths, 64
+     * so; runs/ternary/round12.md). One run more at most (powers of two: up to ten runs a prompt, each a decode step's turn while others decode)
+     */
+    private const PIECE = 64;
     private int $cacheLen;   /* the positions the caches hold: maxLen, on ggml from 256 on rounded up to a multiple of 256 */
     /** the backend compiles per shape (pjrt): T only from a few sizes (the chunk, powers of two, 1) */
     private bool $bucketed = false;
@@ -514,12 +521,48 @@ final class Generator
     /** slot pools: the tokens of a coalesced run at most (max_batch_tokens: the model's setting, else what the device's memory holds; 0: no cap), and the most of a prompt per run */
     private int $maxBatchTokens = 0;
 
-    /** the memory of the generator's device (0: unknown) */
+    /** (ternary round 12) the default max_batch_tokens is an estimate until a prompt piece has run (measureBatchTokens()) */
+    private bool $measureTokens = false;
+
+    /**
+     * (ternary round 12, issue #7) The default max_batch_tokens of slot pools on one device, measured once the first prompt piece ($n tokens) has
+     * run: what the backend reports of its plans (ggml: graph_bytes and temp_bytes, the memory of a plan's values and its operations' temporaries;
+     * held_bytes, the weights it holds), the
+     * tokens whose values fit next to the weights and the pools in nine tenths of the device's memory. The estimate before it counts the
+     * weights as their tensors' bytes and 4 (8 hidden + 4 intermediate) bytes of values a token: Qwen3.8-27B AWQ at 16 slots of 2080 tokens,
+     * 21.0 GB of weights (16.7 GB on the device) and 0.42 MB a token (0.28 measured): no room, 64 tokens a run, prompts in pieces of 64
+     * (a 512-token prompt's first token 1.2 s against 0.85 s at 512 a run). At most the chunk asked (prefillChunk).
+     */
+    private function measureBatchTokens(int $n): void
+    {
+        $this->measureTokens = false;
+        $values = $held = 0;
+        foreach ($this->project->stats($this->graph)['plans'] ?? [] as $pl) {
+            $bi = $pl['backend_info'] ?? [];
+            if (!isset($bi['graph_bytes'], $bi['held_bytes'])) continue;
+            $values = max($values, (int)$bi['graph_bytes'] + (int)($bi['temp_bytes'] ?? 0) + (int)($bi['scratch_bytes'] ?? 0));   // (the largest: the piece's; the decode steps' are smaller. With its operations' temporaries)
+            $held = max($held, (int)$bi['held_bytes']);
+        }
+        $mem = $this->deviceMemory($this->slotArgs[0]);
+        if ($values <= 0 || $held <= 0 || $mem <= 0) return;   // (a backend that does not say: the estimate stays)
+        // (at most a prompt's chunk: a pass of several prompts' chunks gains little once the device is busy with one, and takes memory the plan's
+        // values do not count (ggml's temporaries of its products): measured 5325 tokens for the 27B at 16 slots, the first pass of eight prompts'
+        // chunks wanted 994 MB more than the device had)
+        $tokens = (int)max(min(64, $this->chunkAsked), min($this->chunkAsked, 8192, intdiv(max(0, (int)($mem * 0.9) - $held - $this->slots * $this->slotBytes()), max(1, intdiv($values, $n)))));
+        if ($tokens === ($this->defaults['max_batch_tokens'] ?? null)) return;
+        $this->defaults['max_batch_tokens'] = $tokens;
+        $this->seen = -1;   // (sync() applies it at the next call: the prompt's next pieces and the runs' cap)
+    }
+
+    /** the memory of the generator's device (0: unknown), at most what the project allows its recipes there (Project::setBudget()) */
     private function deviceMemory(string $backend): int
     {
         $mem = 0;
         foreach (\Skein\devices() as $d) {
             if ($this->device && ($d['backend'] . ':' . $d['name'] === $backend . ':' . $this->device->name || $d['name'] === $this->device->name)) $mem = max($mem, (int)$d['memory_bytes']);
+        }
+        if ($mem > 0 && $this->device) foreach ($this->project->memory()['devices'] ?? [] as $d) {
+            if (($d['target'] ?? '') === $backend . ':' . $this->device->name && ($d['allowed'] ?? 0) > 0) $mem = min($mem, (int)$d['allowed']);
         }
         return $mem;
     }
@@ -581,6 +624,7 @@ final class Generator
         // pools (the generator's default; a pipeline: per stage, what that stage's device holds); a prompt goes in chunks of at most that many tokens, so a
         // run of several prompts is bounded too
         unset($this->defaults['max_batch_tokens'], $this->defaults['stages']);
+        $this->measureTokens = false;
         if ($this->source->setting('maxBatchTokens') === null && !isset($opts['max_batch_tokens'])) {
             if ($tokensFor !== null) {
                 foreach ($tokensFor as $i => $t) $this->defaults['stages'][$i]['max_batch_tokens'] = $t;
@@ -591,6 +635,7 @@ final class Generator
                     $w = 0;
                     foreach ($this->model->weights->names() as $n) $w += $this->model->weights->byteLength($n);
                     $tokens = (int)max(64, min(8192, intdiv(max(0, (int)($mem * 0.9) - $w - $slots * $this->slotBytes()), $perToken)));
+                    $this->measureTokens = true;   // (an estimate until the first prompt piece has run: measureBatchTokens())
                 }
                 $this->defaults['max_batch_tokens'] = $tokens;
             }
@@ -718,16 +763,20 @@ final class Generator
             }
             // (round 101) the prompt's last chunk gives the first token (its last row's logits): no run of the last token alone, a step's work less
             // before the first token. The chunks as the whole prompt's from its start; a backend compiling per shape (bucketed): the last token alone
+            // (ternary round 12) each piece's size chosen when it runs (piece(): while others decode, by the measured pass times): the last is
+            // the one that reaches the prompt's end
             $nt = count($prompt);
-            $tail = $maxNew > 0 ? array_splice($prompt, $this->bucketed ? $nt - 1 : $nt - (($nt - 1) % $this->chunk + 1)) : [];
-            for ($i = 0; $i < count($prompt);) {   // the prompt a chunk at a time (no answer wanted)
-                $t = min($this->chunk, count($prompt) - $i);
-                if ($this->bucketed) $t = 1 << (int)floor(log($t, 2));
+            $end = $maxNew > 0 && $this->bucketed ? $nt - 1 : $nt;   // (bucketed: the last token alone)
+            for ($i = 0; $i < $end;) {   // the prompt a piece at a time (no answer wanted)
+                $t = $this->piece($end - $i);
+                if ($maxNew > 0 && !$this->bucketed && $i + $t >= $nt) break;
                 $this->runInSlot($seq, array_slice($prompt, $i, $t), 'none');
                 $i += $t;
             }
-            if (!$tail) return;
-            $feed = $this->nextInSlot($seq, $tail, $sampler);   // the token the next step reads (host memory)
+            if ($maxNew <= 0) return;
+            $feed = $this->nextInSlot($seq, array_slice($prompt, $i), $sampler);   // the token the next step reads (host memory)
+            $this->decoding++;
+            $decoding = true;
             yield $feed;
             if (in_array($feed, $stop, true)) return;
             for ($i = 1; $i < $maxNew;) {
@@ -764,6 +813,7 @@ final class Generator
             }
         } finally {
             $this->active--;
+            if ($decoding ?? false) $this->decoding--;
             // (round 104) the batcher stops expecting this sequence's caller back at once: unsaid, the others waited for it until its guard
             // (10 to 60 ms) each time a sequence ended
             if (isset($seq) && ($seq->batched ?? false)) $this->project->leave($this->graph);
@@ -899,8 +949,7 @@ final class Generator
                 $seq = (object)['position' => 0, 'slotT' => self::scalar($slots[$k]), 'posT' => self::scalar(0), 'nextT' => self::scalar(0), 'topV' => null, 'topI' => null, 'logitsT' => null, 'into' => []];
                 $feed[$k] = array_pop($p);
                 for ($i = 0; $i < count($p);) {
-                    $t = min($this->chunk, count($p) - $i);
-                    if ($this->bucketed) $t = 1 << (int)floor(log($t, 2));
+                    $t = $this->piece(count($p) - $i);
                     $this->runInSlot($seq, array_slice($p, $i, $t), 'none');
                     $i += $t;
                 }
@@ -1053,6 +1102,7 @@ final class Generator
             $seq->calls[$want]->run();
         } else {
             $this->project->computeInto($this->graph, $into, $inputs);
+            if ($this->measureTokens && $n > 1) $this->measureBatchTokens($n);
         }
         $seq->batched = true;   // (its caller is expected back with its next call: leave() when it ends)
         $seq->position += $n;
@@ -1297,16 +1347,73 @@ final class Generator
     }
 
     /**
-     * Feeds tokens without wanting an answer: through decoder() a chunk at a time, the rest in one run (or, with a backend that compiles per shape, in
-     * runs of powers of two). A chunk that does not fit in the device's memory is halved, and the smaller chunk kept.
+     * The tokens of the next run of a prompt with $left tokens to go: a whole chunk, else the most of them in multiples of PIECE, else all of them
+     * (bucketed, a backend compiling per shape: the largest power of two). While other sequences of the pools decode, at most turnPiece()'s.
+     */
+    private function piece(int $left): int
+    {
+        $t = min($this->chunk, $left);
+        if ($this->bucketed) {
+            $p = 1;
+            while ($p * 2 <= $t) $p *= 2;
+            return $p;
+        }
+        if ($this->decoding > 0 && $t > self::PIECE) $t = min($t, $this->turnPiece());
+        return $t === $this->chunk || $t < self::PIECE ? $t : $t - $t % self::PIECE;
+    }
+
+    /** (ternary round 12) the sequences of the pools past their prompt (decoding), and the batcher's pass times by tokens as last read */
+    private int $decoding = 0;
+    private array $passMs = [];
+    private int $passAt = 0;
+
+    /**
+     * (ternary round 12, issue #7) The most tokens of a prompt's piece while sequences decode: a decode step and a prompt's pass take turns on the
+     * device (libskein's batcher), so a decoding sequence's tokens are a step and a piece apart, and a smaller piece is a shorter wait. But a pass
+     * has a large fixed cost (the 27B AWQ: 64 tokens 107 ms, 128 143, 256 191, 512 354; a decode step 24 to 60 ms): pieces of 64 took its prompts'
+     * rate to 60% and the first tokens' p95 to three times. So: the smallest of PIECE, 2 PIECE, 4 PIECE ... up to the chunk whose measured rate
+     * (tokens per ms of its passes, the batcher's pass times by tokens) is nine tenths of the chunk's at least; a size not measured yet is taken
+     * once, from the largest down, and so measured; the chunk until it is measured itself
+     */
+    private function turnPiece(): int
+    {
+        $now = hrtime(true);
+        if ($now - $this->passAt > 250_000_000) {   // (read at most four times a second: the stats are a document of every plan)
+            $this->passMs = [];
+            foreach ($this->project->stats($this->graph)['batching']['pass_ms'] ?? [] as $k => $ms) $this->passMs[(int)$k] = (float)$ms;
+            $this->passAt = $now;
+        }
+        $top = self::PIECE;
+        while ($top * 2 <= $this->chunk) $top *= 2;   // (the pieces' sizes are the batcher's buckets of pass times: powers of two from 64)
+        if (($this->passMs[$top] ?? 0) <= 0) return $this->chunk;
+        $want = 0.9 * $top / $this->passMs[$top];
+        $take = $top;
+        for ($s = $top / 2; $s >= self::PIECE; $s /= 2) {
+            $ms = $this->passMs[$s] ?? 0;
+            if ($ms <= 0) return $s;   // (not measured: taken once)
+            if ($s / $ms < $want) break;
+            $take = $s;
+        }
+        return $take;
+    }
+
+    /** the tokens of the last run of a prompt of $n tokens (piece() from its start) */
+    private function lastPiece(int $n): int
+    {
+        for ($t = $this->piece($n); $n > $t; $t = $this->piece($n)) $n -= $t;
+        return $t;
+    }
+
+    /**
+     * Feeds tokens without wanting an answer: through decoder() a chunk at a time, the rest in runs of piece()'s sizes (a multiple of PIECE, then the
+     * rest; a backend that compiles per shape: powers of two). A chunk that does not fit in the device's memory is halved, and the smaller chunk kept.
      */
     public function feed(array $tokens): void
     {
         $i = 0;
         $n = count($tokens);
         while ($i < $n) {
-            $t = min($this->chunk, $n - $i);
-            if ($this->bucketed) $t = 1 << (int)floor(log($t, 2));
+            $t = $this->piece($n - $i);
             try {
                 $this->run(array_slice($tokens, $i, $t));
             } catch (\RuntimeException | \Skein\DoesNotFitException $e) {
@@ -1357,7 +1464,7 @@ final class Generator
         if ($maxNew < 1) { $this->feed($prompt); return; }
         // (round 101) the prompt's last chunk gives the first token: no run of the last token alone (the chunks as the whole prompt's from its start)
         $n = count($prompt);
-        $tail = array_splice($prompt, $this->bucketed ? $n - 1 : $n - (($n - 1) % $this->chunk + 1));
+        $tail = array_splice($prompt, $this->bucketed ? $n - 1 : $n - $this->lastPiece($n));
         $this->feed($prompt);
         try {
             $next = $this->nextFrom($tail, $sampler);
