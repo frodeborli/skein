@@ -24,6 +24,20 @@ $cases = json_decode(file_get_contents($o['cases'] ?? __DIR__ . '/cases.json'), 
 $home = getenv('HOME');
 $resolve = fn(string $p) => str_starts_with($p, '~/') ? "$home/" . substr($p, 2) : (str_starts_with($p, '/') ? $p : "$root/$p");
 
+/**
+ * A decode's step times (ms; the first the prompt's): step_ms the median of the steps after WARMUP warm-up steps (the decode plan made, its graph
+ * captured: not the step's time), warmup_ms what those took over it, steps_ms the steps as measured
+ */
+const WARMUP = 3;
+function steady(array $times): array
+{
+    $w = min(WARMUP, max(0, count($times) - 2));
+    $s = array_slice($times, 1 + $w);
+    sort($s);
+    $med = $s ? (count($s) % 2 ? $s[intdiv(count($s), 2)] : ($s[count($s) / 2 - 1] + $s[count($s) / 2]) / 2) : 0.0;
+    return ['step_ms' => round($med, 2), 'warmup_ms' => round(array_sum(array_slice($times, 1, $w)) - $w * $med, 1), 'steps_ms' => array_map(fn($t) => round($t, 3), array_slice($times, 1))];
+}
+
 if (isset($o['worker'])) {   // one run of one case: one JSON line on stdout
     require "$root/bindings/php/skein-std/vendor/autoload.php";
     $c = $cases['cases'][(int)$o['worker']];
@@ -40,7 +54,7 @@ if (isset($o['worker'])) {   // one run of one case: one JSON line on stdout
         $tokens = $times = [];
         $last = microtime(true);
         foreach ($gen->generate($cases['prompt_ids'], $steps) as $t) { $tokens[] = $t; $times[] = (microtime(true) - $last) * 1000; $last = microtime(true); }
-        $out += ['tokens' => $tokens, 'first_ms' => round($times[0], 1), 'step_ms' => round(array_sum(array_slice($times, 1)) / max(1, count($times) - 1), 2)];
+        $out += ['tokens' => $tokens, 'first_ms' => round($times[0], 1)] + steady($times);
         if ($mode !== 'class') $out['named'] = $model->recipe()->explain()['named'];
         if ($mode === 'prof') {
             $plans = $model->project()->stats($gen->graph())['plans'] ?? [];
@@ -93,14 +107,15 @@ foreach (isset($o['ledger']) ? [] : $cases['cases'] as $i => $c) {
 }
 
 // the ledger
-$md = "# Corpus run\n\n| case | device | class | recipe | verdict |\n|---|---|---|---|---|\n";
+$md = "# Corpus run\n\nA step: the median decode step after " . WARMUP . " warm-up steps; warm-up: what those took over it (the decode plan made and captured).\n\n| case | device | class | recipe | verdict | class warm-up | recipe warm-up |\n|---|---|---|---|---|---|---|\n";
 $profiled = count(array_filter($results, fn($r) => !empty($r['prof']['op_times'])));
 $hot = [];   // "<skein op> > <ggml op> <type>" => [ns per decode step, cases, recipes]
 foreach ($results as $r) {
     $c = $r['class'] ?? []; $p = $r['recipe'] ?? [];
     $verdict = isset($p['error']) ? 'FAILS: ' . $p['error'] : (isset($c['error']) ? "no class: {$c['error']}" : (($c['tokens'] ?? null) === ($p['tokens'] ?? 0) ? 'tokens agree' : 'TOKENS DIFFER ' . json_encode(array_slice($c['tokens'] ?? [], 0, 6)) . ' / ' . json_encode(array_slice($p['tokens'] ?? [], 0, 6))));
     $ms = fn($x) => isset($x['step_ms']) ? $x['step_ms'] . ' ms' : '-';
-    $md .= sprintf("| %s | %s | %s | %s | %s |\n", $r['case'], $r['device'], $ms($c), $ms($p), $verdict);
+    $wu = fn($x) => isset($x['warmup_ms']) ? $x['warmup_ms'] . ' ms' : '-';
+    $md .= sprintf("| %s | %s | %s | %s | %s | %s | %s |\n", $r['case'], $r['device'], $ms($c), $ms($p), $verdict, $wu($c), $wu($p));
     $f = $r['prof'] ?? [];
     if (!empty($f['op_times']) && ($f['op_runs'] ?? 0) > 0) {
         // (the recipe's named standard-library calls, as the Skein operations they are: attentionSlots is attention_kv)

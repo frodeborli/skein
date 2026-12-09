@@ -155,9 +155,13 @@ t('archs round 11: the corpus tool (tools/benchmarks/corpus/corpus.php) runs a r
         ['name' => 'llama-scaled', 'recipe' => 'models/llm/llama.skein', 'model' => "$d/scaled", 'devices' => ['ggml-cpu:0']],
     ]]));
     try {
-        $out = shell_exec('CORPUS_NO_LOCK=1 BUILD=' . escapeshellarg($b) . ' php -n -d extension=intl -d extension=mbstring ' . escapeshellarg("$root/tools/benchmarks/corpus/corpus.php") . ' --cases ' . escapeshellarg("$d/cases.json") . ' --steps 4 --out ' . escapeshellarg("$d/out") . ' 2>/dev/null');
+        $out = shell_exec('CORPUS_NO_LOCK=1 BUILD=' . escapeshellarg($b) . ' php -n -d extension=intl -d extension=mbstring ' . escapeshellarg("$root/tools/benchmarks/corpus/corpus.php") . ' --cases ' . escapeshellarg("$d/cases.json") . ' --steps 6 --out ' . escapeshellarg("$d/out") . ' 2>/dev/null');
         check(preg_match('/\| llama-tiny \| ggml-cpu:0 \| [\d.]+ ms \| [\d.]+ ms \| tokens agree \|/', (string)$out) === 1, "agree row: $out");
         check(preg_match('/\| llama-scaled \| ggml-cpu:0 \| .* FAILS: .*rotary scaling/', (string)$out) === 1, "FAILS row: $out");
         check(str_contains((string)$out, '| matmul > MUL_MAT f32 | yes |') && str_contains((string)$out, '| no |'), "the profile rows: $out");
+        // (compiler round 2) a step is the median after the warm-up steps, the warm-up apart: it was the mean of every step, the decode plan's compile in it
+        $j = json_decode((string)file_get_contents("$d/out/corpus.json"), true)[0]['recipe'] ?? [];
+        $st = $j['steps_ms'] ?? [];
+        check(count($st) === 5 && abs($j['step_ms'] - ($st[3] + $st[4]) / 2) < 0.01 && abs($j['warmup_ms'] - ($st[0] + $st[1] + $st[2] - 3 * $j['step_ms'])) < 0.1, 'the median after 3 warm-up steps, the warm-up apart: ' . json_encode($j));
     } finally { shell_exec('rm -rf ' . escapeshellarg($d)); }
 });
