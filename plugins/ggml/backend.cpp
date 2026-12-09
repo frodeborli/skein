@@ -7301,13 +7301,14 @@ void writes_after_reads(ggml_cgraph *gf, std::vector<Plan::StatePair> *pairs)
 void group_own_ops(ggml_cgraph *gf)
 {
 	const int n = ggml_graph_n_nodes(gf);
-	std::map<const ggml_tensor *, int> at;
+	std::unordered_map<const ggml_tensor *, int> at;
+	at.reserve((size_t)n);
 	for (int k = 0; k < n; k++) at[ggml_graph_node(gf, k)] = k;
 	std::vector<char> done((size_t)n, 0);
 	std::vector<ggml_tensor *> order;
 	order.reserve((size_t)n);
-	std::vector<int> own;
-	for (int k = 0; k < n; k++) if (own_op(ggml_graph_node(gf, k))) own.push_back(k);
+	std::vector<int> own, own_of((size_t)n, -1);
+	for (int k = 0; k < n; k++) if (own_op(ggml_graph_node(gf, k))) { own_of[(size_t)k] = (int)own.size(); own.push_back(k); }
 	/* whether node k can be emitted now, pulling the not yet emitted views it reads (into pull, sources first) */
 	std::function<bool(int, std::vector<int> &)> ready = [&](int k, std::vector<int> &pull) {
 		ggml_tensor *t = ggml_graph_node(gf, k);
@@ -7319,17 +7320,44 @@ void group_own_ops(ggml_cgraph *gf)
 		if (std::find(pull.begin(), pull.end(), k) == pull.end()) pull.push_back(k);
 		return true;
 	};
-	auto emit = [&](int k) { done[(size_t)k] = 1; order.push_back(ggml_graph_node(gf, k)); };
-	size_t next_own = 0;
+	/* (ternary round 12, issue #7) ready() asked of every own node after every node emitted was 190 ms of the 27B's compile (two calls a plan: a
+	 * new prompt length's plan took 0.47 s). Each own node now counts the nodes it waits for (those it reads that compute, through the views it
+	 * reads); one is asked when its count is 0. Nodes are emitted in an order where a node's sources come first, so a view already emitted has
+	 * its sources emitted: the same nodes ready() waits for, and the same order as before */
+	std::vector<int> waits(own.size(), 0);
+	std::vector<std::vector<int>> waiting((size_t)n);   /* per node, the own nodes (their index in own) that wait for it */
+	for (size_t q = 0; q < own.size(); q++) {
+		std::vector<int> todo = { own[q] };
+		std::unordered_set<int> seen;
+		while (!todo.empty()) {
+			const ggml_tensor *t = ggml_graph_node(gf, todo.back());
+			todo.pop_back();
+			for (int j = 0; j < GGML_MAX_SRC; j++) {
+				auto it = t->src[j] ? at.find(t->src[j]) : at.end();
+				if (it == at.end() || !seen.insert(it->second).second) continue;
+				if (no_op(t->src[j])) todo.push_back(it->second);
+				else { waits[q]++; waiting[(size_t)it->second].push_back((int)q); }
+			}
+		}
+	}
+	std::set<int> can;   /* the own nodes (index in own) that wait for nothing and are not emitted yet */
+	for (size_t q = 0; q < own.size(); q++) if (!waits[q]) can.insert((int)q);
+	auto emit = [&](int k) {
+		done[(size_t)k] = 1;
+		order.push_back(ggml_graph_node(gf, k));
+		if (own_of[(size_t)k] >= 0) can.erase(own_of[(size_t)k]);
+		for (int q : waiting[(size_t)k]) if (!--waits[(size_t)q]) can.insert(q);
+	};
 	for (int k = 0; k < n; k++) {
 		if (done[(size_t)k]) continue;
 		emit(k);
-		for (size_t q = next_own; q < own.size(); q++) {   /* the own nodes this made ready, in their order */
-			if (done[(size_t)own[q]]) continue;
+		for (int cur = -1;;) {   /* the own nodes this made ready, in their order */
+			auto it = can.upper_bound(cur);
+			if (it == can.end()) break;
+			cur = *it;
 			std::vector<int> pull;
-			if (ready(own[q], pull)) for (int j : pull) if (!done[(size_t)j]) emit(j);
+			if (ready(own[(size_t)cur], pull)) for (int j : pull) if (!done[(size_t)j]) emit(j);
 		}
-		while (next_own < own.size() && done[(size_t)own[next_own]]) next_own++;
 	}
 	for (int k = 0; k < n; k++) gf->nodes[k] = order[(size_t)k];
 }
@@ -8808,18 +8836,40 @@ bool order_for_memory(Plan *pl)
 			for (ggml_tensor *o : ops) st.push_back({ o, false });   /* (the last pushed, the shortest chain, is made first) */
 		}
 	}
+	/* (ternary round 12, issue #7) the order chosen for a graph of the same operations (another length of a prompt's run, another row count) is
+	 * taken again without measuring the others: four measures and three rebuilds were 0.8 s of the 1.0 s a new prompt length of the 27B took
+	 * to compile. Keyed by the device, the nodes' operations and types in their order as built, and the size class of the largest value (its
+	 * elements' power of two: a prompt's runs of 64 to 127 tokens share one, a decode step of one token has its own) */
+	uint64_t shape = 1469598103934665603ull ^ (uint64_t)pl->dev;
+	int64_t largest = 1;
+	for (ggml_tensor *t : was) { shape = (shape ^ ((uint64_t)t->op << 8 | (uint64_t)t->type)) * 1099511628211ull; largest = std::max<int64_t>(largest, ggml_nelements(t)); }
+	int size_class = 0;
+	while ((int64_t(1) << size_class) < largest) size_class++;
+	shape = (shape ^ (uint64_t)size_class) * 1099511628211ull;
+	static std::mutex picks_mu;
+	static std::unordered_map<uint64_t, int> picks;   /* the order taken: -1 as built, else its index */
+	int known = -2;
+	{ std::lock_guard<std::mutex> lk(picks_mu); auto it = picks.find(shape); if (it != picks.end()) known = it->second; }
 	size_t best = 0;
-	bool ok = measure_values(pl->alloc->ga, gf, nullptr, nullptr, &best);
-	int pick = -1;
+	bool ok = known <= -1 ? measure_values(pl->alloc->ga, gf, nullptr, nullptr, &best) : false;
+	int pick = -1, built = -1;   /* (built: the order the graph is in now) */
 	for (size_t k = 0; k < orders.size(); k++) {
 		size_t b = 0;
-		if (orders[k].size() != was.size()) continue;
+		if (orders[k].size() != was.size() || (known != -2 && known != (int)k)) continue;
 		rebuild(orders[k]);
+		built = (int)k;
 		bool m = gf->n_nodes == (int)was.size() && measure_values(pl->alloc->ga, gf, nullptr, nullptr, &b);
 		if (getenv("SKEIN_GGML_MEMDUMP")) fprintf(stderr, "[memdump] order %zu: %s %.1f MiB (as built: %.1f MiB)\n", k, m ? "measured" : "failed", b / 1048576.0, best / 1048576.0);
 		if (m && (!ok || b < best)) { best = b; ok = true; pick = (int)k; }
 	}
-	if (pick != (int)orders.size() - 1) {
+	if (known >= 0 && !ok) {   /* (the order taken before did not measure here: the graph as built) */
+		ggml_graph_clear(gf); for (ggml_tensor *t : was) ggml_build_forward_expand(gf, t);
+		ok = measure_values(pl->alloc->ga, gf, nullptr, nullptr, &best);
+		pick = built = -1;
+		known = -2;
+	}
+	if (ok && known == -2) { std::lock_guard<std::mutex> lk(picks_mu); picks[shape] = pick; }
+	if (pick != built) {
 		if (pick < 0) { ggml_graph_clear(gf); for (ggml_tensor *t : was) ggml_build_forward_expand(gf, t); }   /* (was: optimized and grouped already) */
 		else rebuild(orders[pick]);
 	}
