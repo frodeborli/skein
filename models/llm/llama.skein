@@ -18,7 +18,7 @@ _rope_kind(cfg) => _sc(cfg, "rope_type", _sc(cfg, "type", "default"));
 // the rotary scaling as rope's frequency divisors f32[d / 2] (transformers' llama3 and yarn parameters, linear: the factor; llama.cpp's freq_factors)
 _rope_factors(cfg, d, theta) {
     let kind = _rope_kind(cfg);
-    let i = f64(range(intdiv(d, 2)));
+    let i = f32(range(intdiv(d, 2)));
     let inv = 1.0 / theta ** (i * 2.0 / d);
     let factor = _sc(cfg, "factor", 1.0) + 0.0;
     if (kind == "llama3") {

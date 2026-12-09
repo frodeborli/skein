@@ -1652,6 +1652,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 				if (have_mono && pick == 0 && cost_m < 0.9 * cur) { pick = 1; cur = cost_m; }
 				if (have_free && pick != 2 && cost_f < 0.9 * cur) { pick = 2; cur = cost_f; }
 				if (have_res && pick != 3 && cost_r <= cur) { pick = 3; cur = cost_r; }   /* (archs round 9) the split the held weights already have, when it costs no more */
+				if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: costs: one device %.6f s, monotone %.6f s (%u blocks), interleaved %.6f s (%u blocks), picked %s\n", single ? best_single : INFINITY, have_mono ? cost_m : INFINITY, nb_m, have_free ? cost_f : INFINITY, nb_f, pick == 0 ? "one device" : pick == 1 ? "monotone" : pick == 2 ? "interleaved" : "resident");
 				if (getenv("SKEIN_PLACE_DEBUG") && have_res) fprintf(stderr, "placement: the resident cut (%u blocks) costs %.6f s, the best other plan %.6f s%s\n", nbr, cost_r, single ? best_single : have_mono ? cost_m : cost_f, pick == 3 ? ": taken" : "");
 				if (pick == 0) { memcpy(blks, bs, nbs * sizeof(blk)); nb = nbs; }
 				else if (pick == 1) { memcpy(blks, blks_m, nb_m * sizeof(blk)); nb = nb_m; }

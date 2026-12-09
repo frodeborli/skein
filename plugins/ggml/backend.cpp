@@ -1095,6 +1095,7 @@ struct Plan {
 	int quant_heads = 0;                    /* argmaxes of a product read through a 4-bit copy of its weight (Tr::quant_head()): backend_info's quant_heads */
 	int joined = 0;                         /* products joined into others' (Tr::join_products()): backend_info's joined_products */
 	int indexed = 0;                        /* (archs round 10) products of chosen experts read where the weights are (ggml_mul_mat_id): backend_info's indexed_products */
+	std::vector<std::pair<const uint8_t *, size_t>> pf_maps; bool pf_started = false;   /* the ranges to read ahead, and whether the thread has started: it starts when the first run is done */
 	std::shared_ptr<Prefetch> pf;           /* (archs round 12) the read-ahead's state: prefetch 1 is under way until pf->done */
 	double prefetch_ms = 0;                 /* (archs round 10) the time the read_ahead() of those weights took at compile: backend_info's weights_prefetch_ms */
 	int prefetch = 0;                       /* (archs round 10) weights read in place from a mapped file: 1 read ahead at compile, 2 not (more than the process may take): backend_info's weights_prefetch */
@@ -7625,6 +7626,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		pl->io_ns += std::chrono::duration_cast<std::chrono::nanoseconds>((tr1 - tr0) + (te - tr2)).count();
 		pl->all_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(te - tr0).count();
 		pl->nruns++;
+		if (pl->pf && !pl->pf_started) { pl->pf_started = true; read_ahead_async(pl->pf, pl->pf_maps); }   /* (archs round 12) after the first run: its own reads of the disk go first */
 	}
 	if (tm) last_end = std::chrono::steady_clock::now();
 	if (tm) {
@@ -8162,7 +8164,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 			uint64_t left = host->struct_size >= offsetof(sk_host_api, host_memory_left) + sizeof host->host_memory_left && host->host_memory_left ? host->host_memory_left() : UINT64_MAX;
 			if (left == UINT64_MAX || mapped->bytes <= left) {
 				mapped->pf = pl->pf = std::make_shared<Prefetch>();
-				read_ahead_async(mapped->pf, mapped->maps);
+				pl->pf_maps = mapped->maps;
 				pl->prefetch = 1;
 			}
 			else pl->prefetch = 2;
@@ -8341,7 +8343,7 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 		if (!o && !no_op(t) && !in) parts++;
 		if (o) in = false; else if (!no_op(t)) in = true;
 	}
-	snprintf(buf, n, "{\"nodes\":%d,\"concat_nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"gen_kernels\":%d}", nodes, concats, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, pl->indexed, pl->prefetch == 1 ? (pl->pf && !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
+	snprintf(buf, n, "{\"nodes\":%d,\"concat_nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"gen_kernels\":%d}", nodes, concats, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
 		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->gen_kernels);
 	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
 	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */
