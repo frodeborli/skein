@@ -1079,6 +1079,7 @@ Round 99 (2026-11-30), deterministic plans, a free-memory note, and a load-indep
   - a coalesced run's indices (a concatenation of the calls' inputs) were not seen as a lookup's, and the 1 GB embedding table went to the first GPU: ggml-cuda maps it, libskein's front looks it up on the host.
 
   Tests: PlacementMemoryTest (tp round 2), lookup_concat_indices.phpt.
+- **Arrangement of a model over several cards** (tp round 2): each card is given its part of the model ("N of it on A; the rest (N) on B"), and the cards after the first keep their budgets. The part on the first card was taken for the whole model ("all of it (5.56 GB) on ggml-cuda:0" for Llama-3.1-8B over three L4s), and the other cards got caps of 1 byte. Test: project_arrange_split.phpt.
 - **Lookup-table rule** (rounds 67–68): a table the graph only looks rows up in stays in host memory, and each run sends only the rows it reads. Block-quantised GGUF tables are included. Tied embeddings stay on the device. In round 67's memory gate:
   - The 27B held 2425.0 MB less (the table's size), with identical tokens.
   - An untied Qwen3-0.6B held 296.8 MB less, with identical tokens.

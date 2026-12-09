@@ -1374,8 +1374,11 @@ static void arrange(sk_project *p)
 		                                                    * caps of 1 byte, the "nothing left to place" of the devices after the one that took it all) */
 		auto caps_json = [&](const std::map<std::string, uint64_t> &c) { std::string s; for (auto &x : c) if (x.second) s += (s.empty() ? "{\"" : ",\"") + esc(x.first) + "\":" + std::to_string(x.second); return s.empty() ? s : s + "}"; };
 		for (auto &t : m->ts) if (t.host) { uint64_t c = p->cap(t.phys); if (c != UINT64_MAX) a.caps[t.phys] = c; }
+		bool given = false;   /* (tp round 2) a part of it given to a device before this one */
 		for (auto &t : m->ts) {
 			if (t.host) continue;
+			uint64_t rest = 0;   /* (tp round 2) what its estimate puts on the fast devices not arranged yet: what is left to give after this one. A model
+			                      * over three L4s was given "all of it (5.56 GB) on ggml-cuda:0", the part there, and the other two caps of 1 byte */
 			uint64_t &l = left[t.phys], &paid = ws_paid[t.phys], &wmax = work_max[t.phys], ws_here = 0, work_here = 0;
 			BackendRec *tbe = backend_find(t.name.substr(0, t.name.find(':')).c_str());
 			bool shares = tbe && has_shared(tbe);
@@ -1386,6 +1389,9 @@ static void arrange(sk_project *p)
 			if (m->mem && m->mem->prog) {
 				std::map<std::string, uint64_t> c = a.caps, planned, wsm, wkm;
 				c[t.phys] = cap_of[t.phys] == UINT64_MAX ? 0 : cap_of[t.phys];
+				/* (tp round 2) the fast devices not arranged yet at what is left of their budgets: left out, they were uncapped (a whole L4), the
+				 * estimate put the rest of Llama-3.1-8B on the last of three, and the second was said not to be used */
+				for (auto &x : m->ts) if (!x.host && !c.count(x.phys) && left.count(x.phys) && left[x.phys] != UINT64_MAX) c[x.phys] = std::max<uint64_t>(left[x.phys], 1);
 				double ts_ = 0;
 				const Prog &pg = m->ran ? *m->ran : *m->mem->prog;
 				if (placement_estimate(pg, m->mem->scalars, m->mem->opts, caps_json(c), &ts_, nullptr, &planned, &wsm, &wkm) == SK_OK) {
@@ -1399,16 +1405,18 @@ static void arrange(sk_project *p)
 						continue;
 					}
 					need = b - std::min(b, (paid ? std::min(paid, ws_here) : 0) + (shares ? std::min(wmax, work_here) : 0));
+					for (auto &x : m->ts) if (!x.host && x.phys != t.phys && !a.caps.count(x.phys) && planned.count(x.phys)) rest += planned[x.phys];
 				}
 				clear_error();
 			}
 			if (l == UINT64_MAX || need <= l) {
 				a.caps[t.phys] = l == UINT64_MAX ? 0 : l + credit();
-				why += (why.empty() ? "" : "; ") + std::string("all of it (") + gb(need) + ") on " + label[t.phys];
+				why += (why.empty() ? "" : "; ") + (rest ? gb(need) + " of it on " : given ? "the rest (" + gb(need) + ") on " : std::string("all of it (") + gb(need) + ") on ") + label[t.phys];
 				if (l != UINT64_MAX) l -= need;
 				if (!paid) paid = ws_here;
 				if (shares && work_here > wmax) wmax = work_here;
-				need = 0;
+				need = rest;
+				given = true;
 				holders_of[t.phys].push_back(m->k.first);
 				continue;
 			}
