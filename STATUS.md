@@ -379,6 +379,13 @@ Round 91 (2026-11-22), Skein's own quantised product for 1 to 16 rows (docs/desi
 - Weights shared between plans are charged by tensor (ternary round 9): a plan reading part of another plan's weight buffer is charged
   the bytes it reads there (memory(), placement(), the leases), and its reside() leaves a buffer it reads less than half of while
   another plan reads it. The buffer itself lives while any plan reads any of its tensors. `tests/ggml/shared_weight_charge.phpt`.
+- Views of a product's rows read where they are (ternary round 10): the GLU, unary operations, slices, L2_NORM, the slot convolution and the
+  gated delta rule take strided views instead of a CONT copy first. The 27B AWQ 8-row decode pass had 466 CONT nodes (448 laying out views:
+  cudaMemcpy2D nodes in its CUDA graph, 0.72 ms of the 0.85 ms between its kernels); now 18 (4,827 -> 4,715 nodes). Decode A/B (runs/
+  ternary/round10.md): AWQ B = 8 302.2/302.1 -> 310.7/309.1, B = 16 478.8/478.8 -> 492.4/489.9 (vLLM 304.7, 297.3); bonsai-2 B = 8
+  383.1/383.8 -> 380.5/389.0, B = 16 578.1/581.3 -> 583.8/590.2; B = 1 unchanged. ggml's own fusions (MUL_MAT, MUL_MAT, GLU) now apply where
+  the copies kept them apart: with GGML_CUDA_DISABLE_FUSION=1 the batched tokens are bit-identical to round 9's. The device loop and
+  generateBatch() run their steps as prepared calls too. backend_info view_copies; `tests/ggml/view_copies.phpt`.
 - One CUDA graph a run for a plan with own nodes (option run_graph, default on; SKEIN_GGML_RUN_GRAPHS=0 off process-wide): ggml-cuda's
   own graphs are off for that plan's parts only (a flag of ggml's per part, set before each), other plans keep ggml's graphs. Decode
   tok/s, two runs each, on against off: AWQ 38.5/72.3/136.3/242.4/365.9 against 37.9/70.5/131.8/232.4/352.1 at B = 1/2/4/8/16;
