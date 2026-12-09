@@ -20,6 +20,7 @@
 #include "graph.h"
 #include <condition_variable>
 #include <thread>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 
@@ -86,7 +87,8 @@ struct Point {
 struct Group {
 	int k = 0;
 	int64_t timeout_ms = 60000;
-	int late_rank = -1;   /* (option tp_test_late_rank: a test makes that device arrive after the timeout) */
+	int late_rank = -1;   /* (option tp_test_late_rank: a test keeps that device from the group's first run: it never arrives) */
+	int64_t id = 0;       /* device collectives: the group's id in the ggml plugin (0: host callbacks) */
 	std::mutex mu;
 	std::condition_variable cv;
 	uint64_t gen = 0;     /* the run in progress */
@@ -154,7 +156,6 @@ sk_status collective(void *ud, const DLManagedTensorVersioned *const *in, size_t
 	CbData &c = *(CbData *)ud;
 	Group &g = *c.g;
 	if (nin != 1 || nout != 1) return fail(SK_E_INTERNAL, "tensor-parallel collective: %zu values in, %zu out", nin, nout);
-	if (c.rank == g.late_rank) std::this_thread::sleep_for(std::chrono::milliseconds(3 * g.timeout_ms));
 	std::unique_lock<std::mutex> l(g.mu);
 	if (g.failed) return fail(SK_E_BACKEND, "tensor-parallel run failed: %s", g.why.c_str());
 	Point &p = g.points[(size_t)c.point];
@@ -332,7 +333,7 @@ struct Part {
 	}
 
 	/* a host collective over the devices' values of x: all-reduce (kind 0) or all-gather along axis (1) */
-	bool coll(int kind, int axis, const std::vector<sk_expr *> &x, const sk_expr *orig, std::vector<sk_expr *> &out)
+	bool coll(int kind, int axis, const std::vector<int64_t> &sizes, const std::vector<sk_expr *> &x, const sk_expr *orig, std::vector<sk_expr *> &out)
 	{
 		int pt = (int)grp->points.size();
 		Point p;
@@ -342,6 +343,62 @@ struct Part {
 		else snprintf(w, sizeof w, "all-gather %d along axis %d", ++ngather, axis);
 		p.what = w;
 		grp->points.push_back(p);
+		if (grp->id) {   /* device collectives: the ggml plugin's node "skein.tp_collective", in Float32 (its sums, its blocks), on every device of the group */
+			for (int d = 0; d < k; d++) {
+				sk_expr *xin = x[(size_t)d]->t.dtype == SK_FLOAT32 ? retain(x[(size_t)d]) : mk(SKOP_CAST, { x[(size_t)d] }, nullptr, 0, 0, SK_FLOAT32);
+				if (!xin) return false;
+				std::vector<sk_attr> at(8);
+				memset(at.data(), 0, at.size() * sizeof(sk_attr));
+				const char *nm[] = { "group", "rank", "size", "kind", "axis", "timeout_ms", "point" };
+				int64_t vals[] = { grp->id, d, k, kind, axis, grp->timeout_ms, pt };
+				for (int q = 0; q < 7; q++) { at[(size_t)q].name = nm[q]; at[(size_t)q].kind = SK_ATTR_INT; at[(size_t)q].u.i = vals[q]; }
+				at[7].name = "sizes"; at[7].kind = SK_ATTR_INTS; at[7].u.ints.data = sizes.data(); at[7].u.ints.count = sizes.size();
+				sk_dtype odt = SK_FLOAT32;
+				int32_t ond = orig->t.ndim;
+				std::vector<int64_t> dims(orig->t.dims, orig->t.dims + std::max(ond, 0));
+				const int64_t *dp = dims.data();
+				sk_external_def def{};
+				def.struct_size = sizeof def;
+				def.name = "skein.tp_collective";
+				def.attrs = at.data(); def.nattrs = kind == 1 ? 8 : 7;
+				def.noutputs = 1; def.output_dtypes = &odt; def.output_ndims = &ond; def.output_dims = &dp;
+				sk_operand op; op.kind = SK_OPERAND_EXPR; op.u.expr = xin;
+				sk_expr *r = nullptr;
+				sk_status st = sk_external(ctx, &def, &op, 1, &r, 1);
+				release(xin);
+				if (st != SK_OK) { if (err.empty()) err = last_error()->message; return false; }
+				cb_point[r] = pt;
+				if (r->op == SKOP_RESULT && r->n == 1) cb_point[r->in[0]] = pt;
+				{   /* (an external node's result has the sizes it declares, unknown ones unknown for good: its operand's sizes given it again by a
+					 * reshape, as symbolic dimensions are, so that a graph made for a shape knows them) */
+					bool unknown = false;
+					for (int a = 0; a < ond; a++) if (dims[(size_t)a] < 0) unknown = true;
+					if (unknown) {
+						std::vector<Operand> o(1);
+						o[0].e = r;
+						std::vector<int64_t> iv;
+						std::vector<sk_expr *> held;
+						bool ok2 = true;
+						for (int a = 0; a < ond && ok2; a++) {
+							if (dims[(size_t)a] >= 0) { iv.push_back(dims[(size_t)a]); continue; }
+							sk_expr *de = nullptr;
+							if (sk_expr_dim(x[(size_t)d], a, &de) != SK_OK) { ok2 = false; break; }
+							held.push_back(de);
+							Operand q; q.e = de; o.push_back(q);
+							iv.push_back(-DYN - (int64_t)(o.size() - 1));
+						}
+						sk_expr *rr = ok2 ? build(ctx, SKOP_RESHAPE, o.data(), (uint32_t)o.size(), iv.data(), (uint32_t)iv.size(), 0, -1) : nullptr;
+						for (sk_expr *h : held) release(h);
+						if (!rr) { if (err.empty()) err = last_error()->message; release(r); return false; }
+						release(r);
+						r = rr;
+					}
+				}
+				if (kind == 1 && orig->t.dtype != SK_FLOAT32) { sk_expr *c = mk(SKOP_CAST, { r }, nullptr, 0, 0, orig->t.dtype); release(r); if (!c) return false; r = c; }
+				out.push_back(r);
+			}
+			return true;
+		}
 		for (int d = 0; d < k; d++) {
 			CbData *cd = new CbData{ grp, pt, d };
 			sk_callback_def def{};
@@ -371,11 +428,11 @@ struct Part {
 		std::vector<sk_expr *> src = w.x, out;
 		std::vector<sk_expr *> casted;
 		if (w.lay.kind == L_PARTIAL) {
-			if (!coll(0, 0, src, e, out)) return nullptr;
+			if (!coll(0, 0, {}, src, e, out)) return nullptr;
 			if (!out.empty() && out[0]->t.dtype != e->t.dtype && e->t.dtype >= 0)   /* (the Float32 sum of a narrower product's partials, rounded once) */
 				for (auto &x : out) { sk_expr *c = mk(SKOP_CAST, { x }, nullptr, 0, 0, e->t.dtype); release(x); x = c; if (!c) return nullptr; }
 		} else {
-			if (!coll(1, w.lay.axis, src, e, out)) return nullptr;
+			if (!coll(1, w.lay.axis, w.lay.sizes, src, e, out)) return nullptr;
 		}
 		w.whole = out;
 		return &w.whole;
@@ -658,7 +715,8 @@ struct Part {
 			if (!ok) return false;
 			out.lay = q.lay;
 			done = true;
-		} else if (elementwise(op) && nd >= 0) {
+		} else if (elementwise(op) && nd >= 0 && (e->t.dtype == SK_FLOAT32 || e->t.dtype == SK_BFLOAT16 || e->t.dtype == SK_FLOAT16 || e->t.dtype == SK_FLOAT64)) {
+			/* (integer and boolean results stay whole: an argmax made of comparisons reads the gathered logits, and no collective carries integers) */
 			/* the split of the first split operand (result axes: operands aligned to the right); partial through additions of partials only */
 			Lay target;
 			bool any_partial = false, all_partial = true;
@@ -816,8 +874,14 @@ struct TpPlan {
 	};
 	std::vector<Held> held;
 	std::string stages;               /* placement()'s stages of the devices' parts, as last placed for given inputs */
+	sk_context *ctx = nullptr;
 	~TpPlan()
 	{
+		if (grp && grp->id && ctx) {   /* (the plugin's memory of the group: its staging, flags and counters) */
+			void *f = nullptr;
+			if (sk_plugin_symbol(ctx, "ggml", "skein_ggml_tp_release", &f) == SK_OK && f) ((void (*)(int64_t))f)(grp->id);
+			clear_error();
+		}
 		for (sk_graph *s : shards) sk_graph_release(s);
 		for (sk_graph *s : planned) sk_graph_release(s);
 		for (Held &h : held) for (DLManagedTensorVersioned *m : h.shard) if (m && m->deleter) m->deleter(m);
@@ -900,6 +964,7 @@ sk_expr *stand_in(sk_context *ctx, const std::vector<Point> &points, const std::
 std::shared_ptr<TpPlan> make_plan(sk_graph *g, const std::vector<uint32_t> &req, std::map<std::string, std::string> alias)
 {
 	auto pl = std::make_shared<TpPlan>();
+	pl->ctx = g->ctx;
 	pl->devices = json_strings(opt_value(g, "devices"));
 	int k = (int)pl->devices.size();
 	if (k < 2) { fail(SK_E_VALUE, "The placement 'tensor' needs the devices of its group (two or more; one may be listed several times)"); return nullptr; }
@@ -908,6 +973,17 @@ std::shared_ptr<TpPlan> make_plan(sk_graph *g, const std::vector<uint32_t> &req,
 	std::string to = opt_value(g, "tp_timeout_ms"), lr = opt_value(g, "tp_test_late_rank");
 	if (!to.empty()) pl->grp->timeout_ms = std::max<int64_t>(1, strtoll(to.c_str(), nullptr, 10));
 	if (!lr.empty()) pl->grp->late_rank = (int)strtol(lr.c_str(), nullptr, 10);
+	{   /* device collectives (the ggml plugin's, through pinned host memory: tp round 3): every device a ggml device, none listed twice (two parts on one
+		 * device take turns there: one would wait at a collective for the other, which cannot start), unless tp_collectives says 'host' */
+		std::string mode = opt_value(g, "tp_collectives");
+		bool dev = mode != "\"host\"" && mode != "host";
+		for (int d = 0; d < k && dev; d++) {
+			if (pl->devices[(size_t)d].compare(0, 14, "ggml:ggml-cuda") && pl->devices[(size_t)d].compare(0, 13, "ggml:ggml-cpu")) dev = false;
+			if (std::count(pl->devices.begin(), pl->devices.end(), pl->devices[(size_t)d]) > 1) dev = false;
+		}
+		static std::atomic<int64_t> next_id{ 1 };
+		if (dev) pl->grp->id = next_id++;
+	}
 	std::vector<sk_expr *> outs;
 	for (uint32_t i : req) outs.push_back(g->outs[i]);
 	/* (a cache is resident only when the output written over it is its attention_kv's new cache: else partitioned again without it) */
@@ -918,7 +994,7 @@ std::shared_ptr<TpPlan> make_plan(sk_graph *g, const std::vector<uint32_t> &req,
 		Part &p = *pp;
 		p.ctx = g->ctx; p.k = k;
 		p.grp = std::make_shared<Group>();
-		p.grp->k = k; p.grp->timeout_ms = pl->grp->timeout_ms; p.grp->late_rank = pl->grp->late_rank;
+		p.grp->k = k; p.grp->timeout_ms = pl->grp->timeout_ms; p.grp->late_rank = pl->grp->late_rank; p.grp->id = pl->grp->id;
 		for (auto &a : alias) p.aliased.insert(a.second);
 		if (!p.run(outs)) { fail(SK_E_VALUE, "The placement 'tensor': %s", p.err.c_str()); return nullptr; }
 		res_of_out.assign(req.size(), -1);
@@ -970,7 +1046,7 @@ std::shared_ptr<TpPlan> make_plan(sk_graph *g, const std::vector<uint32_t> &req,
 		std::vector<std::string> keep;
 		for (const std::string &o : s->options) {
 			std::string kk = o.substr(0, o.find('='));
-			if (kk == "devices" || kk == "placement" || kk == "device" || kk == "tp_timeout_ms" || kk == "tp_test_late_rank") continue;
+			if (kk == "devices" || kk == "placement" || kk == "device" || kk == "tp_timeout_ms" || kk == "tp_test_late_rank" || kk == "tp_collectives") continue;
 			keep.push_back(o);
 		}
 		if (c != std::string::npos) keep.push_back("device=\"" + dev.substr(c + 1) + "\"");
@@ -1189,9 +1265,11 @@ sk_status tp_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const st
 	if (!pl) return last_status();
 	std::lock_guard<std::mutex> rl(pl->run_mu);
 	Group &grp = *pl->grp;
+	uint64_t run_no = 0;
 	{
 		std::lock_guard<std::mutex> l(grp.mu);
 		grp.gen++;
+		run_no = grp.gen;
 		grp.failed = false;
 		grp.why.clear();
 	}
@@ -1231,6 +1309,8 @@ sk_status tp_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const st
 		for (DLManagedTensorVersioned *t : into[(size_t)d]) if (t) any = true;
 		ro.into = any ? into[(size_t)d].data() : nullptr; ro.ninto = any ? into[(size_t)d].size() : 0;
 		ro.async_min_ns = INT64_MAX;
+		ro.flags = 0;   /* (no deferred run, no gathering of calls: every part runs now and is waited for; a device collective's error is read after the run) */
+		if (d == grp.late_rank && run_no == 1) return SK_OK;   /* (the test of a device that never arrives: in the group's first run it does not run at all) */
 		sk_job *j = nullptr;
 		sk_status s = sk_run(pl->shards[(size_t)d], bs[(size_t)d].data(), bs[(size_t)d].size(), &ro, &j);
 		if (s == SK_OK && !jo) {
@@ -1250,9 +1330,25 @@ sk_status tp_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const st
 	for (int d = 1; d < k; d++) th.emplace_back([&, d] { st[(size_t)d] = rank_run(d, nullptr); });
 	st[0] = rank_run(0, out);
 	for (auto &t : th) t.join();
+	if (st[0] == SK_OK && *out) {   /* (rank 0's job, waited for too: a run that failed in it fails the group, which is reset) */
+		sk_job_state js;
+		sk_status ws = sk_job_wait(*out, -1, &js);   /* (a failed job: its error's status, the state FAILED) */
+		if (js == SK_JOB_FAILED || ws != SK_OK) {
+			sk_error e;
+			sk_job_error(*out, &e);
+			st[0] = e.status != SK_OK ? e.status : SK_E_BACKEND;
+			msg[0] = e.message ? e.message : "";
+			std::lock_guard<std::mutex> l(grp.mu);
+			grp.fail_all("device 0 (" + pl->devices[0] + ") failed: " + msg[0]);
+		}
+	}
 	for (int d = 0; d < k; d++)
 		if (st[(size_t)d] != SK_OK) {
 			if (*out) { sk_job_release(*out); *out = nullptr; }
+			if (grp.id) {   /* (the devices' counters and flags back to the start: every part has ended, each wait being bounded) */
+				void *f = nullptr;
+				if (sk_plugin_symbol(g->ctx, "ggml", "skein_ggml_tp_reset", &f) == SK_OK && f) ((void (*)(int64_t))f)(grp.id);
+			}
 			std::string why;
 			{ std::lock_guard<std::mutex> l(grp.mu); why = grp.why; }
 			return fail(st[(size_t)d], "tensor-parallel run over %d devices failed: %s", k, why.empty() ? msg[(size_t)d].c_str() : why.c_str());

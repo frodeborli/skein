@@ -3,14 +3,14 @@ use Buffers\{Buffer, DType};
 use Skein\Project;
 use function Skein\models\load;
 
-/** a Llama of $kv key/value heads ($heads query heads of 8 features), 2 layers, deterministic weights, written as safetensors: the directory */
-function tp_llama(int $heads, int $kv): string
+/** a Llama of $kv key/value heads ($heads query heads of $d features), 2 layers, deterministic weights, written as safetensors: the directory */
+function tp_llama(int $heads, int $kv, int $d = 8): string
 {
-    $dir = sys_get_temp_dir() . "/skein-tp-llama-$heads-$kv-" . getmypid();
+    $dir = sys_get_temp_dir() . "/skein-tp-llama-$heads-$kv-$d-" . getmypid();
     if (is_dir($dir)) return $dir;
     mkdir($dir);
     $cfg = json_decode(file_get_contents(__DIR__ . '/data/llama-tiny/config.json'), true);
-    $d = 8; $hid = 128; $ff = 256; $vocab = 256;
+    $hid = 128; $ff = 256; $vocab = 256;
     $cfg = ['head_dim' => $d, 'hidden_size' => $hid, 'intermediate_size' => $ff, 'num_attention_heads' => $heads, 'num_key_value_heads' => $kv, 'vocab_size' => $vocab, 'num_hidden_layers' => 2] + $cfg;
     file_put_contents("$dir/config.json", json_encode($cfg));
     $seed = 0;
@@ -84,4 +84,42 @@ t('tensor parallelism (tp round 3): a Generator over ggml-cpu x 3 with the place
         foreach ([range(1, 20), range(40, 47)] as $prompt) { $o = []; foreach ($g->generate($prompt, 10) as $t) $o[] = $t; $got[] = $o; }
         check($got === $want, "slots $slots: " . json_encode([$got, $want]));
     }
+});
+
+t('tensor parallelism (tp round 3): device collectives (the ggml plugin\'s, through pinned host memory) over ggml-cuda:0 and ggml-cpu:0, the GPU\'s kernel against the CPU\'s host code of the same protocol: an MLP\'s all-reduce and an all-gather give the reference\'s values, run after run; a device that never arrives (either one) fails the run within its timeout, naming it, and nothing waits for ever; the same group, reset, runs right after its failure', function () {
+    $ggml = Skein\backends()['ggml'] ?? [];
+    if (!in_array('ggml-cpu:0', $ggml, true) || !in_array('ggml-cuda:0', $ggml, true)) { echo "     (skipped: it needs ggml-cuda:0 and ggml-cpu:0)\n"; return; }
+    $devs = ['ggml:ggml-cuda:0', 'ggml:ggml-cpu:0'];
+    $H = 256; $F = 704; $R = 3;
+    $w = fn($r, $c, $s) => Buffer::fromString(pack('g*', ...array_map(fn($i) => sin($i * 0.013 + $s) / 16, range(0, $r * $c - 1))))->view(DType::Float32, [$r, $c]);
+    $x = new Skein\Input('x', DType::Float32, [$R, $H]);
+    $lin = fn($a, $W) => new Skein\MatMul($a, new Skein\Permute($W, [1, 0]));
+    $y = $lin(new Skein\Silu($lin($x, $w($F, $H, 1))) * $lin($x, $w($F, $H, 2)), $w($H, $F, 3)) + $x;
+    $G = new Skein\Graph(['y' => $y, 'g' => $lin($x, $w($F, $H, 4))]);
+    $in = ['x' => Buffer::fromString(pack('g*', ...array_map(fn($i) => cos($i * 0.07), range(0, $R * $H - 1))))->view(DType::Float32, [$R, $H])];
+    $ref = array_map(fn($t) => $t->toArray(), (new Project(backend: 'reference'))->compute($G, $in));
+    $diff = function (array $a, array $b) { $m = 0; foreach ($a as $r => $row) foreach ($row as $c => $v) $m = max($m, abs($v - $b[$r][$c])); return $m; };
+    $p = new Project(backend: 'auto', options: ['devices' => $devs, 'placement' => 'tensor']);
+    for ($rep = 0; $rep < 3; $rep++) {
+        $got = $p->compute($G, $in);
+        check($diff($got[0]->toArray(), $ref[0]) < 1e-4 && $diff($got[1]->toArray(), $ref[1]) < 1e-4, "run $rep: " . $diff($got[0]->toArray(), $ref[0]) . ', ' . $diff($got[1]->toArray(), $ref[1]));
+    }
+    $kinds = array_column($p->placement($G, $in)['collectives'], 'kind');
+    check($kinds === ['all-reduce', 'all-gather'], 'collectives: ' . json_encode($kinds));
+    foreach ([1, 0] as $late) {
+        $q = new Project(backend: 'auto', options: ['devices' => $devs, 'placement' => 'tensor', 'tp_timeout_ms' => 300, 'tp_test_late_rank' => $late]);
+        $G1 = new Skein\Graph(['y' => $y]);
+        $t0 = microtime(true);
+        $msg = 'ran';
+        try { $q->compute($G1, $in); } catch (Throwable $e) { $msg = $e->getMessage(); }
+        check(microtime(true) - $t0 < 10 && preg_match("/waited 300 ms at collective \\d+ .*for device $late, which never arrived/", $msg), sprintf('late %d after %.2f s: %s', $late, microtime(true) - $t0, $msg));
+    }
+    // (the hook makes the group's first run late only: the same group, reset, runs the second)
+    $q = new Project(backend: 'auto', options: ['devices' => $devs, 'placement' => 'tensor', 'tp_timeout_ms' => 300, 'tp_test_late_rank' => 1]);
+    $G3 = new Skein\Graph(['y' => $y]);
+    $failed = false;
+    try { $q->compute($G3, $in); } catch (Throwable $e) { $failed = true; }
+    check($failed, 'the first run did not fail');
+    try { $after = $q->compute($G3, $in)[0]->toArray(); } catch (Throwable $e) { check(false, 'the same group after its failure: ' . $e->getMessage()); }
+    check($diff($after, $ref[0]) < 1e-4, 'the same group after its failure: ' . $diff($after, $ref[0]));
 });

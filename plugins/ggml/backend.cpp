@@ -60,6 +60,7 @@
 #include <unordered_map>
 #include <functional>
 #include <deque>
+#include "tp_coll.h"   /* (tp round 3) tensor parallelism's device collectives */
 #include <atomic>
 #include <mutex>
 #include <condition_variable>
@@ -1183,6 +1184,7 @@ struct Plan {
 	bool own_ops = false;                   /* the graph has nodes the plugin runs itself (own_op) */
 	int gen_fused = 0;                      /* (compiler round 2) of them, those fusion formed from a graph's operations (the rest: a lowered loop's) */
 	int gen_kernels = 0;                    /* (compiler round 1) generated kernels in the graph (own nodes: libskein's "skein.kernel" steps, gen_kernels.cu) */
+	std::deque<TpColl> tp_colls;            /* (tp round 3) the collectives of a tensor-parallel group (skein.tp_collective): each node's userdata */
 	std::unordered_map<const ggml_tensor *, uint32_t> made;   /* the graph's tensors: the place of the step that made them in the order the program was written (sk_step.made) */
 	bool host_mem = false;                  /* the device computes in host memory (ggml-cpu): it reads a host input where it is */
 	bool quant_head = true;                 /* (round 98) Tr::quant_head(); option quant_head=off: the argmax of a product with a large dense weight reads the dense weight whole */
@@ -1411,6 +1413,7 @@ int skein_select_gt(ggml_backend_t be, const float *x, const float *y, const flo
 int skein_scatter_add_rows(ggml_backend_t be, const float *m, const float *u, const int32_t *idx, float *dst, int64_t R, int64_t M, int64_t N);
 int skein_attn_decode(ggml_backend_t be, const float *q, const void *k, const void *v, const int32_t *sp, float *out, int B, int T, int H, int Hk, int D,
                       int64_t MAX, int64_t s_slot, int64_t s_pos, int64_t s_head, bool f16, float scale, int window);
+int skein_tp_collective(ggml_backend_t be, const TpColl *c, const TpShape *sh, const float *x, float *out);
 int skein_conv_slots(ggml_backend_t be, const void *x, void *pool, const int32_t *slots, const float *w, float *dst, int f16, int silu, int64_t C, int64_t K, int64_t B, int64_t xs);
 int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const float *v, const float *g, const float *beta, void *pool, bool f16, const int32_t *slots, float *dst, int64_t S_v, int64_t H, int64_t T, int64_t B, int64_t Hk, bool tiled, int64_t vt, int64_t vb);
 }
@@ -1539,6 +1542,7 @@ struct Tr {
 	ggml_context *lin;             /* the program's inputs (Plan::lctx) */
 	std::vector<Val> v;
 	std::vector<std::vector<Val>> res;   /* steps with several results */
+	ggml_tensor *tp_last = nullptr;   /* (tp round 3) the last collective made: the next reads it too, so that ggml keeps their order on every device */
 	std::vector<uint32_t> uses;   /* per step: its readers (steps and outputs of the program) */
 	char why[300] = "";
 	std::vector<std::string> lazy;   /* per step not made: why (it fails the program only where a value of it is needed) */
@@ -1703,6 +1707,7 @@ struct Tr {
 		return false;
 	}
 
+	bool tp_collective(uint32_t i, const sk_step &s);
 	bool no(const char *fmt, ...) __attribute__((format(printf, 2, 3)))
 	{
 		if (!why[0]) { va_list ap; va_start(ap, fmt); vsnprintf(why, sizeof why, fmt, ap); va_end(ap); }
@@ -3393,6 +3398,7 @@ bool Tr::step(uint32_t i)
 			}
 			return no("%s of a weight of dtype %d", s.op_name, p->steps[o].dtype);
 		}
+	if (s.op == SKOP_EXTERNAL && s.name && !strcmp(s.name, "skein.tp_collective")) return tp_collective(i, s);
 	if (SKOP_IS_NAMED(s.op)) return named(i, s);
 	if (s.op == SKOP_EXTERNAL && s.name && !strcmp(s.name, "skein.kernel")) return gen_kernel(i, s);
 	if (s.op == SKOP_RESULT) {
@@ -4840,6 +4846,10 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 	if ((s.op == SKOP_ATTENTION || s.op == SKOP_ATTENTION_KV || s.op == SKOP_ATTENTION_GRAD) && p->steps[s.operands[0]].dtype == SK_FLOAT32
 		&& sk_step_precision(p, &s) == SK_PRECISION_HIGHEST)   /* (ggml's flash attention stages K and V as Float16: 'high' at most; the decomposition's products are Float32 on ggml-cpu) */
 		NOC("%s of Float32 values at matmul precision 'highest': ggml's flash attention has Float16 keys and values", s.op_name);
+	if (s.op == SKOP_EXTERNAL) {   /* (tp round 3) a collective of a tensor-parallel group: ggml-cuda (the plugin's kernel) and ggml-cpu */
+		if (s.name && !strcmp(s.name, "skein.tp_collective")) return true;
+		NOC("the external node %s", s.name ? s.name : "?");
+	}
 	switch (s.op) {
 	case SKOP_RMS_NORM:
 		if (!is_floatish(p->steps[s.operands[0]].dtype)) NOC("rms_norm of an integer");
@@ -5280,6 +5290,61 @@ bool Tr::gen_kernel(uint32_t i, const sk_step &s)
 		off += rows * k->row_elems[q];
 	}
 	res[i] = r;
+	return true;
+}
+
+/* (tp round 3) a collective's payload, from its node: the operand (src[0], Float32, contiguous) and the result */
+static TpShape tp_shape(const TpColl &c, const ggml_tensor *x)
+{
+	TpShape sh;
+	sh.n = ggml_nelements(x);
+	if (c.kind == 1) {
+		for (int a = 0; a < c.gaxis; a++) sh.inner *= x->ne[a];
+		for (int a = c.gaxis + 1; a < 4; a++) sh.outer *= x->ne[a];
+		for (int q = 0; q < c.k; q++) { sh.off[q] = sh.total; sh.total += c.sizes[q]; }
+	}
+	return sh;
+}
+/* ggml-cpu runs a collective as a custom operation of one task: the protocol on the host (tp_coll.cpp); a failure is the group's error, which the run reads */
+static void tp_coll_cpu(ggml_tensor *dst, int ith, int, void *ud)
+{
+	if (ith) return;
+	const TpColl &c = *(const TpColl *)ud;
+	tp_cpu_collective(c, tp_shape(c, dst->src[0]), (const float *)dst->src[0]->data, (float *)dst->data);
+}
+
+bool Tr::tp_collective(uint32_t i, const sk_step &s)
+{
+	const sk_step &xs = p->steps[s.operands[0]];
+	if (xs.dtype != SK_FLOAT32) return no("a collective of dtype %d (Float32 only)", xs.dtype);
+	if (!cuda && !cpu && pl->dev >= 0 && !check) return no("a tensor-parallel collective on %s, which is neither ggml-cuda nor ggml-cpu", devs[pl->dev].name.c_str());   /* (a check of what the backend runs may name another device than the run: the run's device decides) */
+#ifndef SKEIN_GGML_CUDA_KERNELS
+	if (cuda) return no("a tensor-parallel collective on ggml-cuda: the plugin was built without its CUDA kernels");
+#endif
+	TpColl c;
+	c.id = attr_i(s, "group", 0); c.rank = (int)attr_i(s, "rank", 0); c.k = (int)attr_i(s, "size", 0); c.kind = (int)attr_i(s, "kind", 0);
+	c.point = (int)attr_i(s, "point", 0); c.timeout_ms = attr_i(s, "timeout_ms", 60000);
+	if (c.k < 1 || c.k > TP_MAX || c.rank < 0 || c.rank >= c.k) return no("a collective of %d devices (at most %d)", c.k, TP_MAX);
+	ggml_tensor *x = cont(v[s.operands[0]].t);
+	int64_t ne[4] = { x->ne[0], x->ne[1], x->ne[2], x->ne[3] };
+	if (c.kind == 1) {
+		const int nd = xs.ndim, ax = (int)attr_i(s, "axis", 0);
+		if (nd < 1 || nd > 4 || ax < 0 || ax >= nd) return no("an all-gather along axis %d of %d", ax, nd);
+		c.gaxis = nd - 1 - ax;
+		const sk_attr *sz = attr(s, "sizes");
+		if (!sz || sz->kind != SK_ATTR_INTS || (int)sz->u.ints.count != c.k) return no("an all-gather without its devices' sizes");
+		int64_t tot = 0;
+		for (int q = 0; q < c.k; q++) { c.sizes[q] = sz->u.ints.data[q]; tot += c.sizes[q]; }
+		ne[c.gaxis] = tot;
+	}
+	pl->tp_colls.push_back(c);
+	ggml_tensor *args[2] = { x, tp_last };
+	const int nargs = tp_last ? 2 : 1;
+	ggml_tensor *r;
+	if (cuda) { r = ggml_custom_4d(g, GGML_TYPE_F32, ne[0], ne[1], ne[2], ne[3], args, nargs, own_op_cpu, 1, &pl->tp_colls.back()); pl->own_ops = true; }
+	else r = ggml_custom_4d(g, GGML_TYPE_F32, ne[0], ne[1], ne[2], ne[3], args, nargs, tp_coll_cpu, 1, &pl->tp_colls.back());
+	tp_last = r;
+	res[i] = { Val{ r, SK_FLOAT32 } };
 	return true;
 }
 
@@ -7564,6 +7629,19 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 		i0 = k + 1;
 		if (k == n) break;
 		ggml_tensor *t = ggml_graph_node(gf, k), *x = t->src[0], *w = t->src[1];
+		{   /* (tp round 3) a collective of a tensor-parallel group */
+			const TpColl *tc = nullptr;
+			for (const TpColl &c : pl->tp_colls) if ((const void *)&c == custom_params(t).userdata) tc = &c;
+			if (tc) {
+#ifdef SKEIN_GGML_CUDA_KERNELS
+				TpShape sh = tp_shape(*tc, x);
+				if (skein_tp_collective(pl->be, tc, &sh, (const float *)x->data, (float *)t->data) != 0) return GGML_STATUS_FAILED;
+				continue;
+#else
+				return GGML_STATUS_FAILED;
+#endif
+			}
+		}
 		if (gen_kernel_op(custom_params(t).userdata)) {   /* (compiler round 1) a generated kernel */
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			const GenKernel *gk = (const GenKernel *)custom_params(t).userdata;
@@ -8563,6 +8641,10 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	                (long long)pl->part_n, pl->part_ns / 1e6);
 	pl->part_n = pl->part_ns = 0;
 	sk_status st = gs == GGML_STATUS_SUCCESS ? SK_OK : fail(SK_E_BACKEND, "ggml: the graph failed (%d)", (int)gs);
+	if (!pl->tp_colls.empty()) {   /* (tp round 3) a collective that stopped: a device of the group never arrived (the run's results are not valid) */
+		char m[300];
+		if (tp_group_error(pl->tp_colls.front().id, m, sizeof m)) st = fail(SK_E_DEVICE, "tensor-parallel run failed: %s", m);
+	}
 	if (st == SK_OK && pl->bad_index) {   /* indices out of range (clamped for the kernels): an error, the results not given */
 		for (size_t k = 0; k < nb.size(); k++) if (nb[k] != 0) {
 			size_t use = pl->bad_index_what[k].use;
