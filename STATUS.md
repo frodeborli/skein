@@ -88,6 +88,20 @@ Not supported: Go-language chat templates, vision towers other than Qwen3.5's, v
   (`cases.json`: recipe x checkpoint x device) as class, recipe and profiled recipe and writes the ledger (`runs/archs/corpus/corpus.md`): verdicts, step times,
   and the decode share of what is not a named operation.
 
+### Read-ahead, rotary scaling and a mixture placement (archs rounds 12 and 13, 2026-12-09)
+
+- Mapped weights that ggml-cpu reads in place are read ahead on a thread of its own (32 MB chunks, MADV_POPULATE_READ) that starts when the plan's first run is done:
+  gpt-oss-20b's first token with the file out of the page cache is 11.4 s (the synchronous prefault 34.5 s), steady decode 97 ms. `SKEIN_GGML_NO_READ_AHEAD=1` leaves it off.
+  A warm file still pays the thread's page-table work in the first ~20 steps (105-117 ms a step).
+- `rope()` frequency factors: std `ropeScaled(x, positions, freqFactors, theta, rotaryDim, attnFactor)`; `models/llm/llama.skein` covers llama3, linear and yarn
+  rotary scaling (Llama 3.x: the greedy contract is kept for llama31-8b as a recipe and as the class), and refuses longrope.
+- Placement of a mixture of a GPU and the host (gpt-oss-20b, a 6G cap on the 3090): the time estimate counts a quantised weight's take/cast/permute chain once, at its
+  blocks' bytes (numerics llama.cpp); the first probe of a target measures a row times a weight matrix as models hold it (33 GB/s on the CPU, 823 GB/s on the 3090) and
+  uses it for matrix products instead of an addition's rate; the monotone search also runs with the devices in the other order and takes it when 10% faster. The plan
+  is the host first (the first layers, experts and all) and the GPU the rest with the head: 42-54 ms a step (the layer split with the head on the host: 135-151 ms;
+  llama.cpp 58 ms; CPU alone 97 ms). With a 2G cap: 82 ms. `SKEIN_PLACE_DEBUG=2` prints the blocks of the candidate plans, `=3` the costly operations of the estimate;
+  `SKEIN_GGML_OP_TIMES=2` prints a plan's costliest nodes when it is freed.
+
 ### Image input: Qwen3.5/3.6/3.8 (widen round 1, 2026-12-05)
 
 `Skein\models\QwenVision` (the Qwen3-VL/Qwen3.5 vision tower, from a model directory or llama.cpp's mmproj GGUF, which is also Ollama's
