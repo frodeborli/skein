@@ -255,6 +255,7 @@ struct sk_graph {
 	int ctl = -1;                              /* control.cpp: whether it holds a while_loop or cond (-1: not known yet) */
 	std::atomic<int> ctl_host{0};              /* 0: not known yet; 1: its backend does not claim them, it runs in parts (ctl_run); 2: claimed */
 	std::map<std::vector<uint32_t>, std::shared_ptr<sk::CtlPlan>> ctl_plans;   /* per set of outputs: its parts */
+	std::map<std::vector<uint32_t>, std::shared_ptr<void>> tp_plans;   /* tp.cpp: per set of outputs, its tensor-parallel plan (the shard graphs) */
 	/* projects (project.cpp) */
 	sk_project *project = nullptr;             /* held: sk_project_attach() (copied to derived graphs); NULL: the default project */
 	std::string proj_name;                     /* its name there ("": the metadata's "model", else "graph") */
@@ -298,6 +299,10 @@ sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const s
 sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorVersioned **outs, bool *wrote);   /* dst/outs per program output; *wrote: the backend wrote into dst */
 /* control.cpp: a graph with a while_loop or cond that its backend does not claim, run in parts (synchronously) */
 bool graph_has_ctl(sk_graph *g);
+/* tp.cpp (tp round 3): a graph placed tensor-parallel (the placement option "tensor" over its devices) and its run */
+bool tp_wanted(const sk_graph *g);
+sk_status tp_placement(sk_graph *g, char **json_out);
+sk_status tp_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, const sk_run_options *opts, sk_job **out);
 sk_status ctl_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, const sk_run_options *opts, sk_job **out);
 /* run.cpp: a finished job's results that are views of an input: f(input) gives an owning tensor instead (NULL: keep the view) */
 void ctl_own_results(sk_job *j, const std::function<DLManagedTensorVersioned *(const DLManagedTensorVersioned *)> &f);

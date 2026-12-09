@@ -1805,7 +1805,7 @@ bool check_setting(const std::string &k, const std::string &v, std::string &cano
 	if (k == "matmul_precision") return one_of({ "medium", "high", "highest" }, "the matmul precision");
 	if (k == "numerics") return one_of({ "exact", "llama.cpp", "mixed", "auto" }, "numerics");
 	if (k == "batching") return one_of({ "dynamic", "off" }, "batching");
-	if (k == "placement") return one_of({ "auto", "pipeline", "single", "replicate" }, "the placement");
+	if (k == "placement") return one_of({ "auto", "pipeline", "single", "replicate", "tensor" }, "the placement");
 	if (k == "plan") {   /* (round 99) a recorded plan (sk_graph_plan_json), replayed when deterministic */
 		skj *d = skj_parse(v.c_str());
 		bool ok = d && d->kind == SKJ_OBJ && skj_get(d, "plans") && skj_get(d, "fingerprint");

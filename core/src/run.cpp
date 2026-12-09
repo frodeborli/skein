@@ -1973,6 +1973,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 		for (const std::string &o : g->options) if (!o.compare(0, 13, "async_min_ns=")) min_ns = strtoll(o.c_str() + 13, nullptr, 10);
 	std::vector<DLManagedTensorVersioned *> into;
 	if (opts && opts->ninto) into.assign(opts->into, opts->into + opts->ninto);
+	if (tp_wanted(g)) return tp_run(g, inputs, ninputs, req, opts, out);   /* (tp round 3) one graph over a group of devices, its products split */
 	if (graph_has_ctl(g)) {   /* a while_loop or cond: compiled where the backend claims it, else the graph runs in parts (control.cpp) */
 		if (g->ctl_host.load() == 0) {
 			RunPrep rp;
