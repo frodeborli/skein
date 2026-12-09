@@ -1675,10 +1675,13 @@ void probe_target(void *ctx, pl_target *t)
 		if (gpu && link) { learned_store(k + "link_mbps", link); learned_store(k + "hop_ns", hop ? hop : 1); }
 	} else if (gpu && link > 1) { t->link_gbps = link / 1e3; t->probe_hop_s = hop > 1 ? hop / 1e9 : 0; }
 	else if (gpu && !link) probe_link(ctx, t);
-	if (!mv && !t->simulated) {   /* (archs round 13) a product of a matrix by a vector reads the matrix once: the rate of the products of a decode step, apart from an addition's */
+	static std::map<std::string, uint64_t> mv_seen;   /* (once a process, failures too: a profile that is not kept (SKEIN_PROFILE=none) measured it again for every project; the reference backend runs a 4096-square product in seconds) */
+	if (!mv) { auto it = mv_seen.find(k); if (it != mv_seen.end()) mv = it->second; }
+	if (!mv && !t->simulated && bw > 0 && !mv_seen.count(k)) {   /* (archs round 13) a product of a matrix by a vector reads the matrix once: the rate of the products of a decode step, apart from an addition's */
 		const int64_t nv = gpu ? 8192 : 4096;
 		double s = probe_rowproduct(t, nv, 5);
 		if (s > 0) { mv = (uint64_t)(4.0 * (double)nv * (double)nv / s); learned_store(k + "rowmv", mv); }
+		mv_seen[k] = mv;
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: measured %s: a matrix times a vector reads %.1f GB/s\n", t->name, mv / 1e9);
 	}
 	t->probe_mv = (double)mv;
