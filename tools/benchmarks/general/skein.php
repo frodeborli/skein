@@ -25,10 +25,8 @@ $project = null;
 if ($pd = getenv('SKEIN_PROJECT')) { $project = new Skein\Project($pd); $opts = []; }   // a project's devices string ('cuda:0=6500M, cuda:1=6500M'): its budgets, the first device
 if ($ds = getenv('SKEIN_DEVICES')) $opts = ['backend' => 'auto', 'devices' => explode(',', $ds), 'measure' => false];   // the Generator placed over these targets (in the project's budgets)
 if ($po = getenv('PLAN_OPTS')) $opts = json_decode($po, true, 4, JSON_THROW_ON_ERROR) + $opts;
-$dtype = DType::Float32;
-if (!is_dir($file)) {   // (a GGUF of dense Float16 or BFloat16 weights, general.file_type 1 or 32: held as they are, as llama.cpp holds them; load()'s Float32 would double them)
-    $dtype = match ((new Skein\gguf\GgufFile($file))->metadata['general.file_type'] ?? 0) { 1 => DType::Float16, 32 => DType::BFloat16, default => DType::Float32 };
-} else {
+$dtype = null;   // (a GGUF: load()'s default, the file's own dtype: dense Float16 or BFloat16 weights held as they are, as llama.cpp holds them)
+if (is_dir($file)) {
     $c = json_decode(file_get_contents("$file/config.json"), true, 64, JSON_THROW_ON_ERROR);
     $dtype = isset($c['quantization_config']) ? DType::Float16 : (($c['torch_dtype'] ?? $c['dtype'] ?? '') === 'bfloat16' ? DType::BFloat16 : DType::Float16);
 }

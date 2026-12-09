@@ -825,7 +825,7 @@ $p->reside($graph, 'host');   // by hand: weights off the device ('drop': re-rea
 require 'vendor/autoload.php';                                       // skein-std (composer)
 
 $gguf  = '/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf';                // or a Hugging Face model directory (config.json + safetensors)
-$model = Skein\models\load($gguf);                                   // dtype Float32 by default; numerics: 'exact' (default) | 'llama.cpp'
+$model = Skein\models\load($gguf);                                   // weights in the file's dtype by default (a directory: Float32); numerics: 'auto' (default) | 'exact' | 'llama.cpp'
 $tok   = Skein\tokenizers\load($gguf);
 $gen   = new Skein\models\Generator($model, maxLen: 512, options: ['backend' => 'ggml', 'device' => 'ggml-vulkan:0']);
 foreach ($gen->generate($tok->encode('The capital of Norway is', addSpecial: true), 16) as $id) {

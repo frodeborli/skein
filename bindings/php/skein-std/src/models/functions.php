@@ -20,10 +20,12 @@ function qwen3_5(Weights $weights, array $config, DType $dtype = DType::Float32)
  * The model of a model directory (config.json and safetensors), or of a GGUF file (llama, qwen2, qwen3, qwen3moe, gpt-oss, gemma3, qwen35, qwen35moe: Skein\gguf\Weights): dispatches on "model_type". The
  * language model only: a Qwen3.5 checkpoint's vision tower is QwenVision's (images in the prompt: QwenVision::prompt()); other towers are ignored.
  *
- * @param DType $dtype the dtype the dense weights are held in (a checkpoint's other dtypes converted once) and of the key/value caches; the activations are
+* @param ?DType $dtype the dtype the dense weights are held in (a checkpoint's other dtypes converted once) and of the key/value caches; null (the default): a
+ *        GGUF file's own (general.file_type: Float16 for F16, BFloat16 for BF16, Float32 for the rest: its block formats are held as they are either way), a model
+ *        directory's Float32 (tp round 2: a BF16 GGUF was held in Float32, twice its size, 28.6 GB asked of a 6 GB budget for Llama-3.1-8B); the activations are
  *        Float32 whatever it is (round 83, llama.cpp's definition of an F16 model: the products read the narrow weights as they are). The key/value caches of a GGUF model and of a BFloat16 model directory of the Llama
  *        class are Float16 when a bound of the keys and values from its weights is within Float16's range (round 101: kv_cache_dtype(); archs round 14: GGUF), else BFloat16
- *        (an architecture without a bound too); a Float16 or BFloat16 $dtype given for a GGUF model is its caches' dtype; explain() says why. A model being trained (weights: Skein\train\Parameters) computes in $dtype
+ *        (an architecture without a bound too); a Float16 or BFloat16 $dtype given by the caller (not the file's own) is a GGUF model's caches' dtype; explain() says why. A model being trained (weights: Skein\train\Parameters) computes in $dtype
  * @param string $numerics a GGUF model's products: "auto" (the default: per device: llama.cpp's under prefer 'speed' where the device has integer products of quantised activations, else exact),
  *        "exact" (the activation as it is) or "llama.cpp" (quantised to Q8_1 as llama.cpp's integer products do: CausalLM::__construct). Safetensors
  *        models: "exact", "mixed" or "auto": their 4-bit (compressed-tensors) products take a Q8_1 activation under 'mixed', which ggml-cuda and
@@ -35,25 +37,28 @@ function qwen3_5(Weights $weights, array $config, DType $dtype = DType::Float32)
  *        the checkpoint's tensors under the names the recipe reads (a directory's: the Hugging Face names; a GGUF file's: the same, or its own when the recipe is for an
  *        architecture Skein has no mapping for). Null: the directory's model.skein when it has one, else the class of its model_type
  */
-function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'auto', ?Weights $weights = null, ?\Skein\Project $project = null, ?string $name = null,
+function load(string $dir, ?DType $dtype = null, string $numerics = 'auto', ?Weights $weights = null, ?\Skein\Project $project = null, ?string $name = null,
     string $rank = 'normal', int|string|null $slots = null, ?string $devices = null, array $settings = [], ?string $recipe = null): CausalLM
 {
     $rt = ['numerics' => $numerics, 'project' => $project, 'name' => $name, 'rank' => $rank, 'slots' => $slots, 'devices' => $devices, 'settings' => $settings];
+    $given = $dtype;
+    $gguf = is_file($dir) && str_ends_with(strtolower($dir), '.gguf');
+    if ($recipe === null && is_dir($dir) && is_file("$dir/model.skein")) $recipe = "$dir/model.skein";
+    if ($gguf && $recipe === null) $weights = new \Skein\gguf\Weights($dir);   /* (a recipe opens the file itself: an architecture without a mapping must not fail here) */
+    $dtype ??= $gguf && $recipe === null ? match ((int)($weights->file->metadata['general.file_type'] ?? 0)) { 1 => DType::Float16, 32 => DType::BFloat16, default => DType::Float32 } : DType::Float32;
     /* (round 83) the dense weights held in $dtype, the activations in Float32 (llama.cpp's F16 model): a product reads the narrow weight as it is,
      * no cast of an activation around every operation. A model being trained (its weights Skein\train\Parameters) computes in $dtype, as before */
     $compute = $weights instanceof \Skein\train\Parameters ? $dtype : DType::Float32;
     $rt += ['weightDtype' => $dtype];
-    if ($recipe === null && is_dir($dir) && is_file("$dir/model.skein")) $recipe = "$dir/model.skein";
     if ($recipe !== null) return recipe_model($dir, $recipe, $dtype, $compute, $numerics, $weights, $rt);
-    if (is_file($dir) && str_ends_with(strtolower($dir), '.gguf')) {   /* a GGUF file: its tensors under the Hugging Face names, its metadata as the configuration */
-        $weights = new \Skein\gguf\Weights($dir);
+    if ($gguf) {   /* a GGUF file: its tensors under the Hugging Face names, its metadata as the configuration */
         if (in_array($weights->arch, ['bert', 'nomic-bert'], true)) throw new \RuntimeException("$dir is an embedding encoder ({$weights->arch}): Skein\\models\\encoder() loads those");
         /* (archs round 14) the caches: Float16 where a bound of the keys and values from the weights proves them within its range (Llama::kvBound(): every family's
          * attention layers, learned once per file: kv_bound()), else BFloat16, which has Float32's range; a Float16 or BFloat16 $dtype is the caller's and wins.
          * Only what kvBound() cannot bound (a layout it does not know) is BFloat16 without a proof */
         $note = null;
-        $cache = function (bool $offsetDefault = false, bool $vUnit = false) use ($dtype, $weights, $dir, &$note): DType {
-            if ($dtype === DType::Float16 || $dtype === DType::BFloat16) return $dtype;
+        $cache = function (bool $offsetDefault = false, bool $vUnit = false) use ($given, $weights, $dir, &$note): DType {
+            if ($given === DType::Float16 || $given === DType::BFloat16) return $given;
             $b = kv_bound($dir, $weights, $weights->config(), 'model.', $offsetDefault, $vUnit);
             if ($b !== null && is_finite($b) && $b < 65504.0) { $note = sprintf('caches in Float16: its keys and values are at most %.4g in magnitude (a bound from its weights), within Float16\'s range', $b); return DType::Float16; }
             $note = $b === null ? 'caches in BFloat16: no bound of its keys and values is known for this layout (Float16 is not proven to hold them)'

@@ -22,3 +22,23 @@ t('gguf: the tiny Llama exported (F32, query and key permuted to llama.cpp\'s ro
         @unlink($f);
     }
 });
+
+t('gguf (tp round 2): load() holds a dense GGUF\'s weights in the file\'s dtype unless asked otherwise: F16 as Float16, BF16 as BFloat16, F32 and block formats as before. It held every dense file in Float32: Llama-3.1-8B BF16 took twice its size, 28.6 GB asked of a 6 GB budget', function () {
+    $dir = __DIR__ . '/data/llama-tiny';
+    $exp = json_decode(file_get_contents("$dir/expected.json"), true);
+    foreach (['f16' => \Buffers\DType::Float16, 'bf16' => \Buffers\DType::BFloat16, 'f32' => \Buffers\DType::Float32, 'q8_0' => \Buffers\DType::Float32] as $type => $want) {
+        $f = sys_get_temp_dir() . "/skein-tiny-$type-" . getmypid() . '.gguf';
+        Skein\gguf\export(new Skein\safetensors\Weights($dir), $dir, $f, $type);
+        try {
+            $m = Skein\models\load($f, project: P());
+            check($m->weightDtype === $want, "$type: held in {$m->weightDtype->name}, not {$want->name}");
+            check(Skein\models\load($f, \Buffers\DType::Float32, project: P())->weightDtype === \Buffers\DType::Float32, "$type: Float32 when asked for");
+            $gen = new Skein\models\Generator($m, 16, ['backend' => 'reference']);
+            $greedy = [];
+            foreach (array_slice($exp['tokens'], 0, 6) as $tk) $greedy[] = $gen->step($tk);
+            check(count($greedy) === 6 && min($greedy) >= 0, "$type: generates " . json_encode($greedy));
+        } finally {
+            @unlink($f);
+        }
+    }
+});
