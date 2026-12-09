@@ -2,6 +2,8 @@
 placement (archs round 13): the monotone search also tries the devices in the other order. A fast card with a cap that holds the layers at the end of a chain but not those at its start, listed before the host: the plan that starts on the host (the host the small first layers, the card the big last ones) is taken when it is more than 10% cheaper; at under 10% the listed order is kept. (Before: a three-block plan card > host > card, or whatever the free search ended with)
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip'); ?>
+--INI--
+memory_limit=1G
 --ENV--
 SKEIN_PROFILE=none
 --FILE--
