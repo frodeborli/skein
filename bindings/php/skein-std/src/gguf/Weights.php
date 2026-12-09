@@ -135,7 +135,7 @@ final class Weights extends \Skein\safetensors\Weights
 
     /** the embedding encoders (Skein\models\Encoder) read their tensors under the GGUF names */
     private const ENCODERS = ['bert', 'nomic-bert'];
-    private const ARCHS = ['llama', 'qwen2', 'qwen3', 'gemma2', 'gemma3', 'gemma4', 'lfm3', 'nemotron_h', 'nemotron_h_moe', 'phi3', 'qwen3moe', 'qwen35', 'qwen35moe', 'bert', 'nomic-bert', 'qwen25vl', 'qwen3vl', 'qwen3vlmoe', 'granitemoe', 'gpt-oss', 'clip'];
+    private const ARCHS = ['llama', 'qwen2', 'qwen3', 'gemma', 'gemma2', 'gemma3', 'gemma4', 'lfm3', 'nemotron_h', 'nemotron_h_moe', 'phi3', 'qwen3moe', 'qwen35', 'qwen35moe', 'bert', 'nomic-bert', 'qwen25vl', 'qwen3vl', 'qwen3vlmoe', 'granitemoe', 'gpt-oss', 'clip'];
     private const ALIAS = ['gpt-oss' => 'gpt_oss', 'nemotron_h_moe' => 'nemotron_h', 'qwen25vl' => 'qwen2', 'qwen3vl' => 'qwen3', 'qwen3vlmoe' => 'qwen3moe'];
     /** per architecture, where its names differ (Gemma: a norm before and after the attention and the MLP) */
     private const GEMMA_LAYER = ['ffn_norm' => 'pre_feedforward_layernorm', 'post_attention_norm' => 'post_attention_layernorm', 'post_ffw_norm' => 'post_feedforward_layernorm'];
@@ -235,6 +235,8 @@ final class Weights extends \Skein\safetensors\Weights
         ] : []) + ($f === 'gemma3' ? [   /* llama.cpp's Gemma 3: local layers at base 10,000, every sixth layer global; the norms hold w + 1 */
             'rope_local_base_freq' => 10000.0, 'sliding_window' => (int)($m["$a.attention.sliding_window"] ?? 512), 'sliding_window_pattern' => 6, 'norm_offset' => false,
             'query_pre_attn_scalar' => (int)($m["$a.attention.key_length"] ?? intdiv($hidden, $heads)),
+        ] : []) + ($f === 'gemma' ? [   /* Gemma 1 (archs round 14): Gemma 2's layers without the sandwich norms, the sliding windows and the soft-capping: one norm before each of the attention and the MLP, the head width from the file (256) */
+            'norm_offset' => false, 'query_pre_attn_scalar' => (int)($m["$a.attention.key_length"] ?? intdiv($hidden, $heads)),
         ] : []) + ($f === 'gemma2' ? [   /* Gemma 2: the same layers without the query/key norms; every other layer (the even ones) a sliding window; both scores and logits soft-capped.
             * llama.cpp: the 27B (46 layers) scales the scores by 1 / sqrt(hidden / heads), the others by 1 / sqrt(head_dim) */
             'rope_local_base_freq' => (float)($m["$a.rope.freq_base"] ?? 10000.0), 'sliding_window' => (int)($m["$a.attention.sliding_window"] ?? 4096), 'sliding_window_pattern' => 2, 'norm_offset' => false,

@@ -52,7 +52,7 @@ function load(string $dir, DType $dtype = DType::Float32, string $numerics = 'au
             'nemotron_h' => new NemotronH($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
             'lfm3' => new Lfm3($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
             'gemma4' => new Gemma4($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
-            'gemma2', 'gemma3' => new Gemma3($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
+            'gemma', 'gemma2', 'gemma3' => new Gemma3($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
             'gpt_oss' => new GptOss($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
             'qwen3moe' => new Qwen3Moe($weights, $weights->config(), $compute, ...['cacheDtype' => DType::Float16] + $rt),
             'qwen35', 'qwen35moe' => new Qwen3_5($weights, $weights->config(), $compute, 'model.', ...['cacheDtype' => DType::Float16] + $rt),

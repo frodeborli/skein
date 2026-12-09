@@ -11,6 +11,7 @@ use Skein\{Arange, Argmax, AttentionKv, Cast, Gelu, Graph, Input, MatMul, Permut
  * Face names (model.layers.N.{input_layernorm, self_attn.{q,k,v,o}_proj, self_attn.{q,k}_norm, post_attention_layernorm,
  * pre_feedforward_layernorm, mlp.{gate,up,down}_proj, post_feedforward_layernorm}). Gemma's norms scale by (1 + w); a GGUF file holds w + 1
  * already (config norm_offset false).
+ * Gemma 1 (`gemma`, the same class): Gemma 2's layers with one norm before each of the attention and the MLP, no sliding windows, no soft-capping.
  * Gemma 2 (`gemma2`, the same class): no query/key norms, the sliding window on every other layer (the even ones; 4096), the scores soft-capped
  * (attn_logit_softcapping, attention's `softcap`) and the final logits (final_logit_softcapping).
  * A local layer's token at p sees the keys p - `sliding_window` + 1 .. p (attention_kv's window; 512 for Gemma 3), a global one all.
@@ -52,7 +53,8 @@ class Gemma3 extends CausalLM
         $d = (int)$this->cfg('head_dim');
         $hid = $this->hiddenSize();
         $pattern = (int)$this->cfg('sliding_window_pattern', 6);
-        $qkNorm = $this->cfg('model_type') !== 'gemma2';
+        $g1 = $this->cfg('model_type') === 'gemma';   // (archs round 14) Gemma 1: one norm before the attention and one before the MLP, nothing after
+        $qkNorm = !$g1 && $this->cfg('model_type') !== 'gemma2';
         $attnCap = (float)$this->cfg('attn_logit_softcapping', 0.0);
         $finalCap = (float)$this->cfg('final_logit_softcapping', 0.0);
         $norm = fn($x, string $w) => new RmsNorm($x, $this->w($w), $eps, $off);   // in Float32, scaled, then the model's dtype
@@ -85,7 +87,7 @@ class Gemma3 extends CausalLM
         $out = [];
         for ($l = 0; $l < (int)$this->cfg('num_hidden_layers'); $l++) {
             $p = "layers.$l.";
-            $global = ($l + 1) % $pattern === 0;
+            $global = $g1 || ($l + 1) % $pattern === 0;
             $theta = $thetas[$global ? 'global' : 'local'];
             $scaling = $global && $globalFactors ? ['freq_factors' => $globalFactors] : [];   // (round 100) the global layers' rope_scaling (Gemma 3 4B and up: linear 8); the local ones none
             $n = $this->label($norm($x, $p . 'input_layernorm.weight'), $l, 'attn_norm');
@@ -101,10 +103,11 @@ class Gemma3 extends CausalLM
             $a = new AttentionKv($q, $this->toCache($k), $this->toCache($v), $state["k.$l"], $state["v.$l"], $position, $h, $hk,
                 (float)$this->cfg('query_pre_attn_scalar', $d) ** -0.5, $global ? 0 : $window, $this->cacheLayout, $slotsIn, softcap: $attnCap);
             [$out["out.k.$l"], $out["out.v.$l"]] = [$a->kCache, $a->vCache];
-            $x = $x + $this->label($norm($this->linear($this->label($a, $l, 'attention'), $p . 'self_attn.o_proj'), $p . 'post_attention_layernorm.weight'), $l, 'attn');
-            $n = $this->label($norm($x, $p . 'pre_feedforward_layernorm.weight'), $l, 'mlp_norm');
+            $o = $this->linear($this->label($a, $l, 'attention'), $p . 'self_attn.o_proj');
+            $x = $x + $this->label($g1 ? $o : $norm($o, $p . 'post_attention_layernorm.weight'), $l, 'attn');
+            $n = $this->label($norm($x, $p . ($g1 ? 'post_attention_layernorm.weight' : 'pre_feedforward_layernorm.weight')), $l, 'mlp_norm');
             $m = $this->linear(new Gelu($this->linear($n, $p . 'mlp.gate_proj'), true) * $this->linear($n, $p . 'mlp.up_proj'), $p . 'mlp.down_proj');
-            $x = $this->label($x + $this->label($norm($m, $p . 'post_feedforward_layernorm.weight'), $l, 'mlp'), $l, 'out');
+            $x = $this->label($x + $this->label($g1 ? $m : $norm($m, $p . 'post_feedforward_layernorm.weight'), $l, 'mlp'), $l, 'out');
         }
         $x = new Take($x, new Reshape($t - 1, [1]), 1);   // the last token (of each row)
         $t = $b;
