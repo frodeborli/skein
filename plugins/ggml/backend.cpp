@@ -1077,6 +1077,7 @@ struct Weight { ggml_tensor *t; };
 
 struct Plan;
 void plan_gone(Plan *pl);   /* (the weight memory it reads forgets it) */
+void graph_plan_gone(Plan *pl);   /* (ternary round 11: its run graphs leave the device's count) */
 
 #ifdef SKEIN_GGML_CUDA_KERNELS
 extern "C" void skein_graph_free(void *exec);   /* (run_graph.cu) */
@@ -1126,7 +1127,14 @@ struct Plan {
 	bool run_graph = true;                  /* (round 91) option run_graph=off: a plan with own nodes on ggml-cuda is not captured whole (without
 	                                         * SKEIN_GGML_RUN_GRAPHS=1, which captures every plan); on: its run is one CUDA graph, ggml's own graphs off for its parts */
 	bool ggml_graphs_off = false;           /* (round 91) ggml-cuda's own graphs are off for this plan's parts (its whole run is captured) */
+	bool ggml_short = false;                /* (ternary round 11) ggml-cuda's own graphs off for this run: the device has not the memory to make one (graph_room()) */
 	int64_t rg_captures = 0, rg_replays = 0;
+	int64_t graph_lets = 0;                 /* (ternary round 11) its run graphs let go for another plan's (graph_make_room()) */
+	int64_t rg_fails = 0, graph_skips = 0;  /* (ternary round 11) instantiations of the run's graph that failed; runs made without a CUDA graph for want of memory */
+	uint64_t rg_stamp = 0;                  /* (ternary round 11) when its run graph last ran (graph_make_room(): the least recently run are let go first) */
+	uint64_t graph_budget = 0;              /* (ternary round 11) option graph_budget=<bytes>: the run graphs a device holds at most (0: GRAPH_BUDGET) */
+	int64_t graph_test = 0;                 /* (ternary round 11) option graph_test=<n>, a test hook, never a default: n > 0, the device memory free for a CUDA graph is
+	                                         * seen as at most n bytes; -1: every instantiation of the run's graph fails as out of memory */
 	int64_t io_ns = 0, all_ns = 0, nruns = 0;
 	int64_t delay_us = 0;                   /* (round 103) option pass_delay_us="<device>=<us>;...": a test hook, a slower device (each run of a plan on that device
 	                                         * computes this much longer; -1: every run fails, a device that breaks; -2: every compile runs out of memory); never a default */
@@ -1264,6 +1272,7 @@ struct Plan {
 	{
 		plan_gone(this);
 #ifdef SKEIN_GGML_CUDA_KERNELS
+		graph_plan_gone(this);
 		skein_graph_free(rg_exec[0]); skein_graph_free(rg_exec[1]);
 		for (auto &m : hmaps) skein_host_unmap(m.first, m.second);
 #endif
@@ -1382,6 +1391,8 @@ int skein_backend_device(ggml_backend_t be);
 void skein_ggml_graph_off(ggml_backend_t be, const void *key, bool off);
 int skein_capture_begin(ggml_backend_t be);
 int skein_capture_end(ggml_backend_t be, bool ok, void **exec);
+extern bool skein_graph_fail_next;
+extern size_t *skein_graph_bytes_seen;
 int skein_graph_launch(ggml_backend_t be, void *exec);
 void skein_graph_free(void *exec);
 int skein_argmax(ggml_backend_t be, const float *x, float *out, int64_t n, int64_t rows);
@@ -7392,6 +7403,47 @@ ggml_status compute_part(Plan *pl, ggml_cgraph *part)
 	return GGML_STATUS_SUCCESS;
 }
 
+/* (ternary round 11, issue #6) the device memory a CUDA graph of the plan's run takes to make (cudaGraphInstantiate and its upload). Measured on the
+ * 3090 (SKEIN_GGML_TRACE's "ggml run graph" line, Qwen3.8-27B AWQ decode steps): 8 MiB for 4,221 nodes, 12 MiB for 4,715 (2.0 to 2.7 KB a node, in
+ * the driver's 2 MiB pieces); counted as 3 KiB a node and 2 MiB more. The run graphs a device holds stay within GRAPH_BUDGET (graph_make_room()),
+ * inside the memory the placement keeps on a CUDA device for its backend's own use (place/profile.c's workspace, 544 MiB); and none is made without
+ * that much free on the device (graph_room()), ggml's own graphs of a plan's parts the same */
+constexpr uint64_t GRAPH_NODE_BYTES = 3072, GRAPH_BASE_BYTES = 2u << 20, GRAPH_BUDGET = 256u << 20;
+uint64_t graph_bytes(const Plan *pl) { return pl->gf ? GRAPH_BASE_BYTES + GRAPH_NODE_BYTES * (uint64_t)ggml_graph_n_nodes(pl->gf) : 0; }
+uint64_t graph_held(const Plan *pl) { return (uint64_t)((pl->rg_exec[0] != nullptr) + (pl->rg_exec[1] != nullptr)) * graph_bytes(pl); }
+/* whether the device has the free memory to make a graph of the plan's run now */
+bool graph_room(Plan *pl)
+{
+	size_t fr = 0, tot = 0;
+	ggml_backend_dev_memory(devs[pl->dev].dev, &fr, &tot);
+	if (pl->graph_test > 0) fr = std::min<size_t>(fr, (size_t)pl->graph_test);
+	return fr >= graph_bytes(pl);
+}
+std::mutex graph_mu;
+std::set<Plan *> graph_plans;   /* the plans that hold or held a run graph (graph_mu) */
+std::atomic<uint64_t> graph_clock{0};
+void graph_plan_gone(Plan *pl) { std::lock_guard<std::mutex> lk(graph_mu); graph_plans.erase(pl); }
+/* room within the device's graph budget for one more graph of pl: the graphs of the plans on its device that ran least recently are let go (made
+ * again when they run again) until it fits; false when it cannot (pl's own are the budget). The device's lock is held: no plan of the device runs */
+bool graph_make_room(Plan *pl)
+{
+	std::lock_guard<std::mutex> lk(graph_mu);
+	const uint64_t budget = pl->graph_budget ? pl->graph_budget : GRAPH_BUDGET, need = pl->rg_exec[0] && pl->rg_exec[1] ? 0 : graph_bytes(pl);   /* (both made: one is replaced) */
+	for (;;) {
+		uint64_t held = 0;
+		Plan *old = nullptr;
+		for (Plan *o : graph_plans) {
+			if (o->dev != pl->dev) continue;
+			held += graph_held(o);
+			if (o != pl && graph_held(o) && (!old || o->rg_stamp < old->rg_stamp)) old = o;
+		}
+		if (held + need <= budget) { graph_plans.insert(pl); return true; }
+		if (!old) return false;
+		for (int q = 0; q < 2; q++) { skein_graph_free(old->rg_exec[q]); old->rg_exec[q] = nullptr; old->rg_key[q] = 0; }
+		old->graph_lets++;
+	}
+}
+
 ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: inside a capture of the whole run, not waited for) */
 {
 	ggml_cgraph *gf = pl->gf;
@@ -7405,7 +7457,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 		if (work) {
 			ggml_cgraph part = graph_view(gf, i0, k);
 #ifdef SKEIN_GGML_CUDA_KERNELS
-			if (!g_run_graphs && pl->run_graph && !g_no_run_graphs && devs[pl->dev].cuda) skein_ggml_graph_off(pl->be, part.nodes[0], pl->ggml_graphs_off);
+			if (!g_run_graphs && devs[pl->dev].cuda && ((pl->run_graph && !g_no_run_graphs) || pl->ggml_short || pl->rg_fails)) skein_ggml_graph_off(pl->be, part.nodes[0], pl->ggml_graphs_off || pl->ggml_short);
 #endif
 			auto p0 = std::chrono::steady_clock::now();
 			ggml_status st = compute_part(pl, &part);
@@ -8340,21 +8392,46 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 		                                       * without SKEIN_GGML_RUN_GRAPHS, a plan with own nodes (each cuts ggml's graph into one more part, a launch each), ggml's own
 		                                       * graphs off for its parts only */
 		if (pl->rg_ok < 0) pl->rg_ok = pl->op_prof ? 0 : run_capturable(pl);   /* (op_prof: node by node, nothing to capture) */
-		pl->ggml_graphs_off = pl->rg_ok != 0;   /* (op_prof: ggml's own graphs stay on, as its parts are single nodes now) */
+		pl->ggml_graphs_off = pl->rg_ok != 0 || pl->rg_fails > 0;   /* (op_prof: ggml's own graphs stay on, as its parts are single nodes now; ternary round 11: after a graph that failed, ggml's own would fail the same way) */
 		if (pl->rg_ok) {
 			const uint64_t key = run_key(pl->gf);
 			const int hit = pl->rg_exec[0] && pl->rg_key[0] == key ? 0 : pl->rg_exec[1] && pl->rg_key[1] == key ? 1 : -1;
 			if (hit >= 0) {
 				done = skein_graph_launch(pl->be, pl->rg_exec[hit]) == 0;
+				pl->rg_stamp = ++graph_clock;
 				pl->rg_last = hit;
 				if (done) pl->rg_replays++;
+			} else if ((pl->rg_seen[0] == key || pl->rg_seen[1] == key) && (!graph_make_room(pl) || !graph_room(pl))) {
+				pl->graph_skips++;   /* (ternary round 11) not the memory to make its graph now: computed directly, captured at a later run when there is */
 			} else if ((pl->rg_seen[0] == key || pl->rg_seen[1] == key) && skein_capture_begin(pl->be) == 0) {
 				const int q = !pl->rg_exec[0] ? 0 : !pl->rg_exec[1] ? 1 : 1 - pl->rg_last;
 				ggml_status cs = compute(true);
-				if (skein_capture_end(pl->be, cs == GGML_STATUS_SUCCESS, &pl->rg_exec[q]) == 0 && skein_graph_launch(pl->be, pl->rg_exec[q]) == 0) { pl->rg_key[q] = key; pl->rg_last = q; pl->rg_captures++; done = true; }
-				else { pl->rg_ok = 0; pl->rg_key[0] = pl->rg_key[1] = 0; pl->ggml_graphs_off = false; }   /* (computed directly below, from now on, with ggml's graphs) */
+				size_t took = 0;
+				skein_graph_fail_next = pl->graph_test == -1;
+				skein_graph_bytes_seen = tm ? &took : nullptr;
+				const int ce = skein_capture_end(pl->be, cs == GGML_STATUS_SUCCESS, &pl->rg_exec[q]);
+				skein_graph_bytes_seen = nullptr;
+				if (tm && ce == 0) fprintf(stderr, "ggml run graph: %d nodes, %.2f MiB of device memory to make it (%.0f bytes a node)\n", ggml_graph_n_nodes(pl->gf), took / 1048576.0, (double)took / std::max(1, ggml_graph_n_nodes(pl->gf)));
+				if (ce == 0 && skein_graph_launch(pl->be, pl->rg_exec[q]) == 0) { pl->rg_key[q] = key; pl->rg_last = q; pl->rg_captures++; pl->rg_stamp = ++graph_clock; done = true; }
+				else if (ce == 2) {   /* (ternary round 11, issue #6) the device's memory ran out making it: the run computed directly, with no CUDA graph (ggml's
+					                   * own would run out the same way, and ggml aborts the process then); captured again when there is room, three times at most */
+					pl->rg_key[q] = 0;
+					pl->ggml_graphs_off = true;
+					if (++pl->rg_fails >= 3) { pl->rg_ok = 0; pl->rg_key[0] = pl->rg_key[1] = 0; }
+				}
+				else { pl->rg_ok = 0; pl->rg_key[0] = pl->rg_key[1] = 0; pl->ggml_graphs_off = pl->rg_fails > 0; }   /* (computed directly below, from now on, with ggml's graphs) */
 			} else { pl->rg_seen[1] = pl->rg_seen[0]; pl->rg_seen[0] = key; }
 		}
+	}
+#endif
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	/* (ternary round 11, issue #6) ggml-cuda makes a CUDA graph of its own for a part it has not seen (or whose graph changed), and aborts the process
+	 * when the device's memory runs out making it: its graphs off for this run where the device has not the memory for one */
+	if (!done && devs[pl->dev].cuda && !g_run_graphs && !pl->ggml_graphs_off) {
+		const bool was = pl->ggml_short;
+		pl->ggml_short = !graph_room(pl);
+		if (pl->ggml_short) pl->graph_skips++;
+		if (!pl->own_ops && (pl->ggml_short || was) && ggml_graph_n_nodes(pl->gf) > 0) skein_ggml_graph_off(pl->be, ggml_graph_node(pl->gf, 0), pl->ggml_short);
 	}
 #endif
 	if (!done) gs = compute(false);
@@ -8879,6 +8956,8 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		else if (v == "atomic") pl->q4k_ordered = false;
 		else return fail(SK_E_VALUE, "ggml: q4k_mma_sums is ordered or atomic, not '%s'", v.c_str());
 	}
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "graph_test=", 11)) pl->graph_test = strtoll(options[i] + 11, nullptr, 10);
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "graph_budget=", 13)) pl->graph_budget = strtoull(options[i] + 13, nullptr, 10);
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "run_graph=", 10)) {
 		std::string v = options[i] + 10;
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
@@ -9269,8 +9348,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 		if (!o && !no_op(t) && !in) parts++;
 		if (o) in = false; else if (!no_op(t)) in = true;
 	}
-	snprintf(buf, n, "{\"nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"gen_kernels\":%d}", nodes, concats, view_copies, own, parts, pl->compute_bytes, vis_scratch(pl), plan_need(pl) - pl->compute_bytes - vis_scratch(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
-		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->gen_kernels);
+	snprintf(buf, n, "{\"nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"held_bytes\":%" PRIu64 ",\"run_graph_exec_bytes\":%" PRIu64 ",\"run_graph_held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_graph_fails\":%lld,\"run_graph_skips\":%lld,\"run_graph_lets\":%lld,\"run_ggml_graphs_off\":%s,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"gen_kernels\":%d}", nodes, concats, view_copies, own, parts, pl->compute_bytes, vis_scratch(pl), plan_need(pl) - pl->compute_bytes - vis_scratch(pl), devs[pl->dev].cuda ? graph_bytes(pl) : (uint64_t)0, graph_held(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
+		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->rg_fails, (long long)pl->graph_skips, (long long)pl->graph_lets, pl->ggml_graphs_off || pl->ggml_short ? "true" : "false", (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->gen_kernels);
 	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
 	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */
 	std::string k = "\"kernels\":{\"mmq_from\":{";

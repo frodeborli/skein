@@ -40,8 +40,13 @@ extern "C" int skein_capture_begin(ggml_backend_t be)
 	return cudaStreamBeginCapture(ctx->stream(), cudaStreamCaptureModeRelaxed) == cudaSuccess ? 0 : (cudaGetLastError(), 1);
 }
 
+/* (ternary round 11) a test hook: the next instantiation fails as out of memory; and where set, the device memory the last instantiation took (with
+ * its upload) is written there (measured: SKEIN_GGML_TRACE) */
+extern "C" { bool skein_graph_fail_next = false; size_t *skein_graph_bytes_seen = nullptr; }
+
 /* the capture ended; ok: what was captured is good (else it is dropped). *exec: the executable graph, updated in place when it has the same
- * topology, else made anew (the old one destroyed). 0 on success; nonzero: no graph (*exec NULL), the run's work was not done */
+ * topology, else made anew (the old one destroyed). 0 on success; nonzero: no graph (*exec NULL), the run's work was not done (2: the device's memory ran out
+ * making it) */
 extern "C" int skein_capture_end(ggml_backend_t be, bool ok, void **exec)
 {
 	ggml_backend_cuda_context *ctx = (ggml_backend_cuda_context *)be->context;
@@ -57,10 +62,18 @@ extern "C" int skein_capture_end(ggml_backend_t be, bool ok, void **exec)
 		cudaGraphExecUpdateResultInfo info;
 		if (cudaGraphExecUpdate(x, graph, &info) != cudaSuccess) { cudaGetLastError(); cudaGraphExecDestroy(x); x = nullptr; }
 	}
-	if (!x && cudaGraphInstantiate(&x, graph, 0) != cudaSuccess) { cudaGetLastError(); x = nullptr; }
+	int r = 0;
+	if (!x) {
+		size_t f0 = 0, f1 = 0, tot = 0;
+		if (skein_graph_bytes_seen) cudaMemGetInfo(&f0, &tot);
+		cudaError_t ie = skein_graph_fail_next ? cudaErrorMemoryAllocation : cudaGraphInstantiate(&x, graph, 0);
+		skein_graph_fail_next = false;
+		if (ie != cudaSuccess) { cudaGetLastError(); x = nullptr; r = ie == cudaErrorMemoryAllocation ? 2 : 1; }
+		else if (skein_graph_bytes_seen) { cudaGraphUpload(x, ctx->stream()); cudaStreamSynchronize(ctx->stream()); cudaMemGetInfo(&f1, &tot); *skein_graph_bytes_seen = f0 > f1 ? f0 - f1 : 0; }
+	}
 	cudaGraphDestroy(graph);
 	*exec = x;
-	return x ? 0 : 1;
+	return x ? 0 : r ? r : 1;
 }
 
 extern "C" int skein_graph_launch(ggml_backend_t be, void *exec)
