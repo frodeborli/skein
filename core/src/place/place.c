@@ -1676,7 +1676,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 					double cr2 = INFINITY;
 
 					xr.rev = true;
-					if (search(&xr, true, &lim, br2, &nr2, &cr2) && (!have_mono || cr2 < cost_m)) { memcpy(blks_m, br2, nr2 * sizeof(blk)); nb_m = nr2; cost_m = cr2; have_mono = true; }
+					if (search(&xr, true, &lim, br2, &nr2, &cr2) && (!have_mono || cr2 < 0.9 * cost_m)) { memcpy(blks_m, br2, nr2 * sizeof(blk)); nb_m = nr2; cost_m = cr2; have_mono = true; }
 				}
 				have_free = nd > 1 && search(&x, false, &lim, blks_f, &nb_f, &cost_f);
 			}
