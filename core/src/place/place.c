@@ -484,30 +484,6 @@ static uint64_t folded_bytes(const pctx *c, int32_t i)
 	return step_bytes(c, &p->steps[i], true);
 }
 
-/* (archs round 12) the share of a step's bytes that a backend really reads when the step is part of a quantised weight's chain (take of rows, cast to a
- * float type, reshape, permute) that its products read as the blocks (the numerics where folded_bytes() keeps them so): the quantised bits over the
- * float type's, else 1. A Float32 result of the cast is never made there, so counting it at its Float32 size made the experts of a mixture on a CPU
- * seven times too costly for the cost model (gpt-oss-20b: 4.25 bits against 32), and the placement that keeps them on the CPU look slower than it is */
-static double quant_read_share(const pctx *c, int32_t i)
-{
-	const sk_program *p = c->in->p;
-	int32_t k = i;
-	int qdt = -1;
-	if (!(p->numerics == SK_NUMERICS_LLAMACPP || p->numerics == SK_NUMERICS_MIXED || (p->numerics == SK_NUMERICS_AUTO && p->prefer == 1))) return 1.0;
-	for (int depth = 0; depth < 16 && k >= 0 && p->steps[k].kind == SK_STEP_OP && p->steps[k].noperands >= 1; depth++) {
-		const sk_step *s = &p->steps[k];
-		const sk_step *o = &p->steps[s->operands[0]];
-		if (s->op == SKOP_CAST && SK_DTYPE_IS_QUANT(o->dtype)) qdt = o->dtype;
-		else if (s->op != SKOP_CAST && s->op != SKOP_RESHAPE && s->op != SKOP_PERMUTE_DIMS && s->op != SKOP_TAKE) return 1.0;
-		k = s->operands[0];
-	}
-	if (qdt < 0 || k < 0 || p->steps[k].kind != SK_STEP_PARAM) return 1.0;
-	{
-		uint32_t qb = pl_dt_bits(qdt), fb = pl_dt_bits(p->steps[i].dtype);
-		return qb && fb && qb < fb ? (double)qb / (double)fb : 1.0;
-	}
-}
-
 /* (widen round 6) the param a folded step i is, as the products that read it hold it: permutes and reshapes of a param, with at most one widening of
  * a Float16 or BFloat16 param to Float32, read only by products (directly or through such steps). A backend's products read the weight as it is
  * held (ggml: the narrow weight, or a transposed copy for the run); counted as the param, once. -1: another constant. Counted at the size of
@@ -1481,8 +1457,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 				}
 				for (uint32_t q = 0; q < c.n; q++) {
 					const sk_step *s = &p->steps[c.op_step[q]];
-					const double own_share = quant_read_share(cc, c.op_step[q]);   /* (a step of a quantised weight's chain: its rows' blocks are what is read) */
-					uint64_t touch = (uint64_t)((double)cc->bytes_typ[q] * own_share);
+					uint64_t touch = cc->bytes_typ[q];
 					double flops = 0;
 					int cls = 0;
 
@@ -1490,7 +1465,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 						const sk_step *o = &p->steps[s->operands[j]];
 
 						if (s->op == SKOP_TAKE && j == 0) continue;   /* only the selected rows are read */
-						touch += o->kind == SK_STEP_PARAM ? cc->param_bytes[o->index] : (o->kind == SK_STEP_INPUT || (o->kind == SK_STEP_OP && (cc->step_pos[s->operands[j]] >= 0 || (in->off && in->off[s->operands[j]])))) ? (uint64_t)((double)step_bytes(cc, o, false) * (o->kind == SK_STEP_OP ? quant_read_share(cc, s->operands[j]) : 1.0)) : 0;
+						touch += o->kind == SK_STEP_PARAM ? cc->param_bytes[o->index] : (o->kind == SK_STEP_INPUT || (o->kind == SK_STEP_OP && (cc->step_pos[s->operands[j]] >= 0 || (in->off && in->off[s->operands[j]])))) ? step_bytes(cc, o, false) : 0;
 					}
 					if ((s->op == SKOP_MATMUL || s->op == SKOP_CONV2D) && s->noperands >= 2) {   /* (conv2d: a product of K = C / groups x KH x KW per result) */
 						const sk_step *a0 = &p->steps[s->operands[0]], *w1 = &p->steps[s->operands[1]];
