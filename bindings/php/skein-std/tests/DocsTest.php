@@ -84,6 +84,7 @@ function docs_fixtures(): array
             ['use Skein\{CrossEntropy' => "use Buffers\\DType;\nuse Skein\\train\\{AdamW, Trainer};\nuse Skein\\{CrossEntropy"], null],
         'use Skein\{Input, Parameter, Relu};' => ['', ['use Skein\{Input, Parameter, Relu};' => "use Buffers\\DType;\nuse Skein\\train\\{AdamW, Trainer};\nuse Skein\\{Input, Parameter, Relu};"], null],
         'use Skein\train\{AdamW, Schedule, Trainer};' => ['$texts = [[1, 5, 9, 12, 7, 3, 2], [4, 4, 8, 1, 6, 2, 9]];', ["'path/to/model'" => $tiny], null],
+        'use Skein\{Nonzero, Unique, MaskedSelect, MaskedScatter, Input, Graph, Greater};' => ['', [], null],   /* (widen round 15: self-contained) */
         'use Skein\{WhileLoop, Cond, Less, Sum, Cast, Sqrt};' => ['', ['use Skein\{WhileLoop' => "use Buffers\\DType;\nuse Skein\\{WhileLoop"], null],
         '$w = new Skein\safetensors\Weights($dir);' => ["\$dir = $tiny; \$tokens = Buffers\\Tensor::fromArray([1, 5, 9, 12, 7, 3, 2, 8], Buffers\\DType::Int64);", ['$w = new' => "use Buffers\\DType;\n\$w = new"], null],
         "\$vk = new Skein\\Project('ggml:ggml-vulkan:0');                    // one device: every recipe pinned to it" => [$graph, [], null],

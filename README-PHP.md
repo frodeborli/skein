@@ -473,7 +473,7 @@ use Skein\{Nonzero, Unique, MaskedSelect, MaskedScatter, Input, Graph, Greater};
 use Buffers\{Tensor, DType};
 $x = Tensor::fromArray([[0, 1.5, 0], [2, 0, 3]], DType::Float32);
 (new Nonzero($x))->compute();                    // [[0, 1], [1, 0], [1, 2]]: counted now, exact
-$e = $x * 2.0;                                   // an Expression (indexing a Buffers\Tensor is ext-buffers', by ints)
+$e = new Skein\Mul($x, 2.0);                     // an Expression ($x * 2.0 of a Buffers\Tensor is ext-buffers' eager product)
 $e[new Greater($x, 1.0)];                        // x[mask], a MaskedSelect: [3, 4, 6]
 $u = new Unique(Tensor::fromArray([3, 1, 3], DType::Float32));   // ->values [1, 3], ->inverse [1, 0, 1], ->counts [1, 2]
 $in = new Input('x', DType::Float32, [6]);
