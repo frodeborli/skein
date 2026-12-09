@@ -1319,9 +1319,9 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 	std::set<int32_t> read_before;   /* (the program's params the stage read before: those it reads no more are not its weights) */
 	for (sk_expr *pe : cur->params)
 		for (uint32_t q = 0; q < p->nsteps; q++) if (p->steps[q].kind == SK_STEP_PARAM && g->step_expr[q] == pe) { read_before.insert(p->steps[q].index); break; }
-	cur = bound_folded(ctx, cur, true);
-	/* the stage's program: the bound's, with where its inputs, params and scalars come from */
-	const Prog *bp = cur->prog.get();
+	if (Bound *fb = bound_folded(ctx, cur, true); fb != cur) { cur = fb; cp_prog = at_size(cur); }
+	/* the stage's program: the bound's (at its inputs' sizes), with where its inputs, params and scalars come from */
+	const Prog *bp = cp_prog;
 	SubProg n;
 	n.p = bp->p;
 	for (size_t k = 0; k < cur->names.size(); k++) {
