@@ -8380,7 +8380,19 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	if (len > 1 && len + k.size() + 1 < n) { buf[len - 1] = ','; memcpy(buf + len, k.c_str(), k.size() + 1); }
 }
 
-void g_free(void *, void *plan) { DevLock dl(((Plan *)plan)->dev); std::lock_guard<std::recursive_mutex> lk(g_mu); delete (Plan *)plan; }
+/* (archs round 12) SKEIN_GGML_OP_TIMES: a plan's costliest nodes by Skein operation, to stderr as it is freed (the stages of a placement hold their plan_info back) */
+static void op_times_report(Plan *pl)
+{
+	if (!pl->op_prof || pl->op_times.empty() || pl->nruns == 0) return;
+	std::vector<std::pair<int64_t, std::string>> v;
+	int64_t total = 0;
+	for (auto &e : pl->op_times) { total += e.second.second; v.push_back({ e.second.second, e.first + " x" + std::to_string(e.second.first / pl->nruns) }); }
+	std::sort(v.rbegin(), v.rend());
+	fprintf(stderr, "ggml op times: plan on %s, %lld runs, %.2f ms a run in its nodes\n", pl->dev >= 0 ? devs[pl->dev].name.c_str() : "?", (long long)pl->nruns, total / 1e6 / pl->nruns);
+	for (size_t i = 0; i < v.size() && i < 12; i++) fprintf(stderr, "ggml op times:   %-44s %8.3f ms a run\n", v[i].second.c_str(), v[i].first / 1e6 / pl->nruns);
+}
+
+void g_free(void *, void *plan) { DevLock dl(((Plan *)plan)->dev); std::lock_guard<std::recursive_mutex> lk(g_mu); op_times_report((Plan *)plan); delete (Plan *)plan; }
 
 sk_status g_run(void *, void *plan, const DLManagedTensorVersioned *const *, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs)
 {
