@@ -84,3 +84,34 @@ t('generator: a host lookup table in a fiber: the sequence waits and others run 
     check($got['a'] === $aloneA && $got['b'] === $aloneB, "the tokens are each one's alone");
     check(str_contains($order, 'b') && strpos($order, 'b') < strrpos($order, 'a'), "B started after A's 3rd token, and its tokens came before A was done ($order)");
 });
+
+/* ternary round 10: the device loop (one sequence alone) and generateBatch() run each step as a prepared call (Project::prepare(), Skein\Call),
+ * made once per pair of token tensors (the host token, the two device tokens) and run again with the position written in place: a generation's
+ * prepared calls do not grow with its length, and the tokens are the step-by-step loop's. (Before, every queued step was a computeInto(): no
+ * prepared call at all in the device loop.) */
+t('generator: the device loop and generateBatch() reuse their prepared calls (qwen3_5-tiny, ggml-cuda)', function () {
+    $devs = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($x) => str_starts_with($x, 'ggml-cuda')));
+    if (!$devs) { echo "     (skipped: no ggml-cuda device)\n"; return; }
+    $m = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', DType::Float32, slots: 3);
+    $g = new Skein\models\Generator($m, 64, ['backend' => 'ggml', 'device' => $devs[0]]);
+    $pa = [1, 2, 3, 4, 5];
+    putenv('SKEIN_NO_PIPELINE=1');
+    $step = iterator_to_array($g->generate($pa, 24), false);
+    putenv('SKEIN_NO_PIPELINE');
+    foreach ([8, 24] as $n) {
+        [$p0, $d0] = [$g->prepared, $g->deviceSteps];
+        $got = iterator_to_array($g->generate($pa, $n), false);
+        check($got === array_slice($step, 0, $n), "$n tokens: the device loop's are the step-by-step loop's");
+        check($g->deviceSteps - $d0 >= $n - 2, "$n tokens: the device loop ran (" . ($g->deviceSteps - $d0) . ' steps queued)');
+        check($g->prepared - $p0 >= 3 && $g->prepared - $p0 <= 4, "$n tokens: 3 prepared calls for the queued steps (and one for the first token), not one a step (" . ($g->prepared - $p0) . ')');
+    }
+    $prompts = [[1, 5, 9, 3], [2, 7, 4], [6, 11, 9]];   // (no prompt of 2 tokens: its first token alone is a prepared call of runInSlot())
+    $want = [];
+    foreach ($prompts as $k => $p) $want[$k] = iterator_to_array($g->generate($p, 10), false);
+    $p0 = $g->prepared;
+    $got = [];
+    foreach ($g->generateBatch($prompts, 10) as $toks) foreach ($toks as $k => $t) $got[$k][] = $t;
+    ksort($got);
+    check($got === $want, 'generateBatch(): the tokens of generate() (' . json_encode($got) . ')');
+    check($g->prepared - $p0 === 3, 'generateBatch(): 3 prepared calls for one composition of 10 steps (' . ($g->prepared - $p0) . ')');
+});

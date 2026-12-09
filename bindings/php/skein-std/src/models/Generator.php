@@ -31,13 +31,14 @@ use Skein\{Cast, Contiguous, Full, Graph, Reshape};
  * @property-read int $accepted the drafts those rounds accepted
  * @property-read int $slots slot pools: the number of slots (0: none)
  * @property-read int $admitted slot pools: the sequences that took a slot
+ * @property-read int $prepared (ternary round 10) slot pools: the decode steps' prepared calls made (Project::prepare()); a sequence's steps reuse them
  * @property-read int $deviceSteps (round 96) slot pools: the decode steps queued on the device by a sequence generating alone (the device-resident loop)
  * @property-read int $maxBatchTokens slot pools: the tokens of a coalesced run at most (0: no cap)
  */
 final class Generator
 {
     /** the counters above, read-only outside the class (the properties are private: written only here) */
-    private const READABLE = ['position', 'chunk', 'rounds', 'accepted', 'slots', 'admitted', 'maxBatchTokens', 'deviceSteps'];
+    private const READABLE = ['position', 'chunk', 'rounds', 'accepted', 'slots', 'admitted', 'maxBatchTokens', 'deviceSteps', 'prepared'];
 
     public function __get(string $name): int
     {
@@ -404,6 +405,7 @@ final class Generator
     /** (round 96) the sequences generating in slots now: alone, one runs its steps queued on the device (generateInSlot()) */
     private int $active = 0;
     private int $deviceSteps = 0;
+    private int $prepared = 0;
 
     /** the step graph it runs (Graph::memory(), Graph::reside(): its weights are the model's, shared with its other graphs) */
     public function graph(): Graph
@@ -733,11 +735,17 @@ final class Generator
                     // (round 96) alone: the token stays on the device and feeds the next step, queued while this one computes; the host reads each
                     // token one step behind (a stop token costs the step queued after it). When another sequence arrives, back to the steps below
                     // at the next token (they coalesce with its steps); here again when it is alone
-                    $tk = [$this->deviceToken(), $this->deviceToken()];
-                    $this->queueInSlot($seq, Buffer::fromString(pack('q', $feed))->view(DType::Int64, [1, 1]), $tk[0], $sampler);
+                    // (ternary round 10) the sequence's two device tokens, their [1, 1] views and a host token are made once: each step's
+                    // prepared call (queueInSlot()) is the one of its pair of tensors
+                    $seq->tk ??= [$this->deviceToken(), $this->deviceToken()];
+                    $seq->tkIn ??= [$seq->tk[0]->buffer->view(DType::Int64, [1, 1]), $seq->tk[1]->buffer->view(DType::Int64, [1, 1])];
+                    if (!isset($seq->tokH)) { $seq->tokHFlat = self::scalar(0); $seq->tokH = $seq->tokHFlat->buffer->view(DType::Int64, [1, 1]); }
+                    $tk = $seq->tk;
+                    $seq->tokHFlat[0] = $feed;
+                    $this->queueInSlot($seq, $seq->tokH, $tk[0], $sampler);
                     for ($a = 0;; $a = 1 - $a) {
                         $more = $i + 1 < $maxNew && $this->active === 1;
-                        if ($more) $this->queueInSlot($seq, $tk[$a]->buffer->view(DType::Int64, [1, 1]), $tk[1 - $a], $sampler);
+                        if ($more) $this->queueInSlot($seq, $seq->tkIn[$a], $tk[1 - $a], $sampler);
                         \Skein\ready($tk[$a]);   // (in a fiber with a waiter: the fiber waits, the thread runs the others)
                         $next = (int)$tk[$a]->to(\Buffers\CpuDevice::get())[0];
                         yield $next;
@@ -827,13 +835,22 @@ final class Generator
             throw new \OverflowException("The context of {$this->maxLen} tokens is full: reset() the Generator, or make it with a larger maxLen (its second argument)");
         }
         $seq->posT[0] = $seq->position;
-        $into = [];
-        foreach ($this->state as $k => $t) $into["out.$k"] = $t;
-        if ($sampler === null) $into['next'] = $next;
-        else $into['logits'] = $seq->logitsDev ??= (new Buffer(4 * $this->model->vocabSize()))->view(DType::Float32, [1, $this->model->vocabSize()])->to($this->device);
+        // (ternary round 10) a prepared call per pair of token tensors (the host token, the two device tokens: generateInSlot() keeps them), made
+        // once and run with the position written in place (a computeInto() handed over the 27B's 131 inputs and 129 destinations each step)
+        if (($seq->qcallsOf ?? null) !== $this->graph) { $seq->qcalls = []; $seq->qcallsOf = $this->graph; }
+        $key = spl_object_id($tok) . ($sampler === null ? '>' . spl_object_id($next) : '>logits');
+        $call = $seq->qcalls[$key] ?? null;
         $was = \Skein\defer_runs(true);
         try {
-            $this->project->computeInto($this->graph, $into, ['positions' => $seq->posT, 'slots' => $seq->slotT, 'tokens' => $tok] + $this->state);
+            if ($call === null) {
+                $into = [];
+                foreach ($this->state as $k => $t) $into["out.$k"] = $t;
+                if ($sampler === null) $into['next'] = $next;
+                else $into['logits'] = $seq->logitsDev ??= (new Buffer(4 * $this->model->vocabSize()))->view(DType::Float32, [1, $this->model->vocabSize()])->to($this->device);
+                $call = $seq->qcalls[$key] = $this->project->prepare($this->graph, $into, ['positions' => $seq->posT, 'slots' => $seq->slotT, 'tokens' => $tok] + $this->state);
+                $this->prepared++;
+            }
+            $call->run();
             if ($sampler !== null) $this->sampleOnDevice($seq, $sampler, $next, $seq->position);
         } finally {
             \Skein\defer_runs($was);
@@ -901,7 +918,9 @@ final class Generator
                 if ($pipe) $tk = [$tk[0]->to($this->device), $tk[1]->to($this->device)];
                 $into = [];
                 foreach ($this->state as $name => $t) $into["out.$name"] = $t;
-                $queue = function (Tensor $tokens, Tensor $next) use (&$pos, $live, $posT, $slotT, $into, $pipe) {
+                $tkIn = [$tk[0]->buffer->view(DType::Int64, [$r, 1]), $tk[1]->buffer->view(DType::Int64, [$r, 1])];
+                $calls = [];   // (ternary round 10) the composition's prepared calls, one per pair of token tensors: the position written in place
+                $queue = function (Tensor $tokens, Tensor $next) use (&$pos, &$calls, $live, $posT, $slotT, $into, $pipe) {
                     $this->sync();
                     foreach ($live as $j => $k) {
                         if ($pos[$k] + 1 > $this->maxLen) throw new \OverflowException("The context of {$this->maxLen} tokens is full: make the Generator with a larger maxLen (its second argument)");
@@ -909,7 +928,9 @@ final class Generator
                     }
                     $was = \Skein\defer_runs($pipe);
                     try {
-                        $this->project->computeInto($this->graph, $into + ['next' => $next], ['positions' => $posT, 'slots' => $slotT, 'tokens' => $tokens] + $this->state);
+                        $key = spl_object_id($tokens) . '>' . spl_object_id($next);
+                        if (!isset($calls[$key])) { $calls[$key] = $this->project->prepare($this->graph, $into + ['next' => $next], ['positions' => $posT, 'slots' => $slotT, 'tokens' => $tokens] + $this->state); $this->prepared++; }
+                        $calls[$key]->run();
                     } finally {
                         \Skein\defer_runs($was);
                     }
@@ -918,7 +939,7 @@ final class Generator
                 $queue($ints(array_map(fn($k) => $feed[$k], $live))->buffer->view(DType::Int64, [$r, 1]), $tk[0]);
                 for ($a = 0;; $a = 1 - $a) {
                     $more = $pipe && $given + 1 < $maxNew;
-                    if ($more) $queue($tk[$a]->buffer->view(DType::Int64, [$r, 1]), $tk[1 - $a]);
+                    if ($more) $queue($tkIn[$a], $tk[1 - $a]);
                     if ($pipe) \Skein\ready($tk[$a]);
                     $got = ($pipe ? $tk[$a]->to(\Buffers\CpuDevice::get()) : $tk[$a])->jsonSerialize();
                     $out = [];
@@ -1028,7 +1049,8 @@ final class Generator
             // (ternary round 9) a decode step: the sequence's prepared call (Project::prepare()), its inputs and destinations handed over once, the
             // token and position written in place (a computeInto() handed over the 27B's 131 inputs and 129 destinations each step)
             if (($seq->callsOf ?? null) !== $this->graph) { $seq->calls = []; $seq->callsOf = $this->graph; }
-            ($seq->calls[$want] ??= $this->project->prepare($this->graph, $into, $inputs))->run();
+            if (!isset($seq->calls[$want])) { $seq->calls[$want] = $this->project->prepare($this->graph, $into, $inputs); $this->prepared++; }
+            $seq->calls[$want]->run();
         } else {
             $this->project->computeInto($this->graph, $into, $inputs);
         }
