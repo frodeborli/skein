@@ -43,6 +43,7 @@ t("gguf: Gemma 2's soft-capped attention scores and final logits (architecture g
     $np = count($o['prompt']);
     $model = Skein\models\load($f, Buffers\DType::Float32, project: new Skein\Project(matmulPrecision: 'highest'));
     check($model instanceof Skein\models\Gemma3 && $model->config['attn_logit_softcapping'] == 50.0 && $model->config['final_logit_softcapping'] == 30.0, 'the builder is Gemma3 with the caps of the file');
+    check($model->cacheDtype === Buffers\DType::Float16 && str_contains((string)$model->cacheNote, 'caches in Float16: its keys and values are at most'), 'gemma-2b: Float16 caches proven by kvBound: ' . $model->cacheDtype->name . ' ' . $model->cacheNote);
     $opts = ['backend' => 'reference'];
     foreach (Skein\backends()['ggml'] ?? [] as $d) { $opts = ['backend' => 'ggml', 'device' => $d]; break; }
     $run = function (Skein\models\CausalLM $m) use ($o, $np, $n, $opts) {

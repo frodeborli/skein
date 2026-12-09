@@ -38,6 +38,25 @@ final class Tune
         return "$d/tune.json";
     }
 
+    /**
+     * (archs round 14) a checkpoint's key/value bound (Llama::kvBound), learned once per file: "kv_bounds": {"<key>": bound}. $key names the checkpoint (path, size, mtime,
+     * configuration); a cached bound costs a read of the cache, not the dequantising of every layer's key and value projections (24 s for an 8B GGUF).
+     * No cache ($SKEIN_TUNE=none): computed each time
+     */
+    public static function kvBound(string $key, callable $compute): ?float
+    {
+        $file = self::defaultFile();
+        if ($file !== null) {
+            $d = self::read($file);
+            if (isset($d['kv_bounds'][$key])) return (float)$d['kv_bounds'][$key];
+        }
+        $b = $compute();
+        if ($b !== null && $file !== null && is_finite($b)) {
+            try { self::update($file, function (array $d) use ($key, $b) { $d['kv_bounds'][$key] = $b; return $d; }); } catch (\Throwable) { /* (a cache that cannot be written: the bound is still right) */ }
+        }
+        return $b;
+    }
+
     public static function read(string $file): array
     {
         $d = is_file($file) ? json_decode((string)file_get_contents($file), true) : null;

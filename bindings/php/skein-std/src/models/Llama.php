@@ -40,32 +40,41 @@ class Llama extends CausalLM
      * element is at most max|g| * |its projection row| * sqrt(hidden) (Cauchy-Schwarz) plus its bias; a key normed per head (Qwen3's k_norm) at
      * most max|k_norm| * sqrt(head_dim); the rotary embedding turns pairs of key elements, so a key element at most sqrt(2) of its pair's bound,
      * times |rope_attn_factor| (LongRoPE's magnitude scale; the rotary scalings this builder takes, default, linear and llama3, change angles only).
-     * Every term of the builder's keys and values up to the cache write is covered: the projections' biases (Qwen2) are added as max|b|; a layout
+     * Every term of the builder's keys and values up to the cache write is covered: the projections' biases (Qwen2, gpt-oss) are added as max|b|; a layout
      * with a term this does not model (a fused qkv_proj, a missing k_proj or v_proj: quantised or packed weights) gives null, never a guess.
-     * load() keeps a BFloat16 checkpoint's caches in Float16 when this is within Float16's range (the decode attention's Float16 pools)
+     * (archs round 14) The same bound covers the hybrid and offset-norm families: a layer with no self-attention (a linear-attention, convolution or Mamba
+     * layer: neither k_proj nor v_proj nor a fused projection) has no cache and is skipped; a layer whose keys and values are another layer's (Gemma 4) too;
+     * a norm with an offset (Gemma, Qwen3.5: the weight is 1 + w, config norm_offset, $offsetDefault when absent) has gain |1 + w|; $vUnit: the values are
+     * RMS-normalised without a weight (Gemma 4), at most sqrt(head_dim). load() keeps a model's caches in Float16 when this is within Float16's range
+     * (the decode attention's Float16 pools), else in its own dtype (BFloat16), see kv_cache_dtype()
      */
-    public static function kvBound(\Skein\safetensors\Weights $w, array $c, string $prefix = 'model.'): ?float
+    public static function kvBound(\Skein\safetensors\Weights $w, array $c, string $prefix = 'model.', bool $offsetDefault = false, bool $vUnit = false): ?float
     {
         $L = (int)($c['num_hidden_layers'] ?? 0);
         $hidden = (int)($c['hidden_size'] ?? 0);
         if ($L <= 0 || $hidden <= 0) return null;
         $hd = (int)($c['head_dim'] ?? intdiv($hidden, (int)($c['num_attention_heads'] ?? 1)));
+        $off = (bool)($c['norm_offset'] ?? $offsetDefault);
         $out = [];
         for ($l = 0; $l < $L; $l++) {
             $p = "{$prefix}layers.$l.";
-            foreach (['input_layernorm.weight', 'self_attn.k_proj.weight', 'self_attn.v_proj.weight'] as $n) if (!$w->has($p . $n)) return null;
+            $hasK = $w->has($p . 'self_attn.k_proj.weight'); $hasV = $w->has($p . 'self_attn.v_proj.weight');
+            if (!$hasK && !$hasV && !$w->has($p . 'self_attn.qkv_proj.weight') && (!$w->has($p . 'self_attn.q_proj.weight') || $vUnit)) continue;   // (no self-attention here; Gemma 4: queries only, its keys and values are another layer's)
+            if (!$hasK || !$w->has($p . 'input_layernorm.weight') || (!$hasV && !$vUnit)) return null;
             $f = fn(string $n) => new Cast($w->converted($p . $n, DType::Float32), DType::Float32);
-            $g = new \Skein\Max(new \Skein\Abs($f('input_layernorm.weight')), [0]);
+            $gain = fn(string $n) => new \Skein\Max(new \Skein\Abs($off ? $f($n) + 1.0 : $f($n)), [0]);
+            $g = $gain('input_layernorm.weight');
             $row = fn(string $n) => new \Skein\Max(new \Skein\Sqrt(new \Skein\Sum($f($n) * $f($n), [1])), [0]);
             $bias = fn(string $n) => $w->has($p . $n) ? new \Skein\Max(new \Skein\Abs($f($n)), [0]) : 0.0;
-            $k = $w->has($p . 'self_attn.k_norm.weight') ? new \Skein\Max(new \Skein\Abs($f('self_attn.k_norm.weight')), [0]) * sqrt($hd)
+            $k = $w->has($p . 'self_attn.k_norm.weight') ? $gain('self_attn.k_norm.weight') * sqrt($hd)
                 : $g * $row('self_attn.k_proj.weight') * sqrt($hidden) + $bias('self_attn.k_proj.bias');
             $out["k$l"] = $k * (M_SQRT2 * abs(rope_attn_factor($c)));
-            $out["v$l"] = $g * $row('self_attn.v_proj.weight') * sqrt($hidden) + $bias('self_attn.v_proj.bias');
+            if (!$vUnit) $out["v$l"] = $g * $row('self_attn.v_proj.weight') * sqrt($hidden) + $bias('self_attn.v_proj.bias');
         }
+        if (!$out) return null;
         $cpu = array_values(array_filter(\Skein\backends()['ggml'] ?? [], fn($d) => str_starts_with($d, 'ggml-cpu')))[0] ?? null;   // (the host's threads: the weights are in host memory)
         $r = ($cpu ? new \Skein\Project(backend: 'ggml', options: ['device' => $cpu], prefer: 'accuracy') : new \Skein\Project(backend: 'reference'))->compute(new Graph($out), []);
-        return max(array_map(fn($t) => (float)$t->value, $r));
+        return max(array_merge($vUnit ? [sqrt($hd)] : [], array_map(fn($t) => (float)$t->value, $r)));
     }
 
     private function layers(): int

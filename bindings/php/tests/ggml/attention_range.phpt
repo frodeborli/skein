@@ -1,5 +1,5 @@
 --TEST--
-ggml (archs round 14): attention and its gradient with values (v) far outside Float16's range, 1e5 (past 65504) and 1e-6 (among its subnormals), at matmul precisions 'medium' and 'high' on every ggml device whose kernels stage them as Float16 (ggml-cuda's flash attention and the plugin's own kernels, ggml-vulkan's products): finite, and within 5e-3 of the largest value of the reference's result. The plugin scales v per sample and the result back. Causal and not, with grouped key heads
+ggml (archs round 14): attention and its gradient with values (v) far outside Float16's range, 1e5 (past 65504) and 1e-6 (among its subnormals), at matmul precisions 'medium' and 'high' on every ggml device whose kernels stage them as Float16 (ggml-cuda's flash attention and the plugin's own kernels, ggml-vulkan's products): finite, and within 5e-3 of the reference's result in norm. The plugin scales v per sample and the result back. Causal and not, with grouped key heads
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --INI--
@@ -29,10 +29,12 @@ foreach ([true, false] as $causal) foreach ([1e5, 1e-6] as $sv) foreach ([false,
             $worst = 0.0;
             foreach ($out as $name => $t) {
                 $got = vis_flat($t);
-                $mx = max(array_map('abs', $want[$name]));
-                foreach ($got as $j => $v) $worst = is_finite($v) ? max($worst, abs($v - $want[$name][$j]) / $mx) : INF;
+                /* norm-wise: ||got - want|| / (||want|| + a floor of the result's size), never an element's error over a near-zero element */
+                $dd = 0.0; $nn = 0.0;
+                foreach ($got as $j => $v) { if (!is_finite($v)) { $dd = INF; break; } $dd += ($v - $want[$name][$j]) ** 2; $nn += $want[$name][$j] ** 2; }
+                $worst = max($worst, sqrt($dd) / (sqrt($nn) + 1e-30));
             }
-            if (!($worst <= 5e-3)) { $bad++; printf("%s %s causal=%d v*%g grad=%d: %s\n", $d, $prec, $causal, $sv, $grad, is_finite($worst) ? sprintf('%.3g of the largest value', $worst) : 'inf or NaN'); }
+            if (!($worst <= 5e-3)) { $bad++; printf("%s %s causal=%d v*%g grad=%d: %s\n", $d, $prec, $causal, $sv, $grad, is_finite($worst) ? sprintf('%.3g of the reference\'s norm', $worst) : 'inf or NaN'); }
         }
     }
 }

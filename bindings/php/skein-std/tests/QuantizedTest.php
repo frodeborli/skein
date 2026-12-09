@@ -168,6 +168,13 @@ t('round 101: a BFloat16 checkpoint keeps its key/value caches in Float16 when a
     foreach (glob("$src/tokenizer*") as $f) copy($f, "$dir/" . basename($f));
     $big = load($dir, DType::BFloat16);
     check($big->cacheDtype === DType::BFloat16 && str_contains((string)$big->cacheNote, 'past Float16'), 'scaled: ' . $big->cacheDtype->name . ' ' . $big->cacheNote);
+    // (archs round 14) the range the bound could not prove is held: the BFloat16 caches of that model give finite logits where Float16 ones overflow
+    if (isset(Skein\backends()['ggml'])) {
+        $gb = new Skein\models\Generator($big, 64, ['backend' => 'ggml', 'device' => Skein\backends()['ggml'][0]]);
+        $gb->feed([5, 17, 3]);
+        $gb->step(42, true);
+        check(array_reduce(flat($gb->logits()), fn($ok, $v) => $ok && is_finite($v), true), 'the BFloat16 caches of a model whose bound is past Float16\'s range: logits are finite');
+    }
     array_map('unlink', glob("$dir/*")); rmdir($dir);
     // a bias alone past Float16's range (Qwen2's k_proj and v_proj have one): the bound adds max|b|, so the caches stay BFloat16
     $out = [];
@@ -289,4 +296,38 @@ t('ternary round 5: the zero points of a reordered 4-bit layer are repacked from
         array_map('unlink', glob("$cache/*") ?: []); @rmdir($cache);
         array_map('unlink', glob("$dir/*.safetensors") ?: []); @rmdir($dir);
     }
+});
+
+t('archs round 14: kvBound covers hybrid layers (a layer without self-attention is skipped; a layer with a key projection but no value projection, or a fused one, gives null) and offset norms (config norm_offset, else the family\'s default: the gain is |1 + w|), and the bound of a file is learned once (Tune::kvBound: the second load computes nothing)', function () {
+    $src = __DIR__ . '/data/llama-tiny';
+    $w = new Weights($src);
+    $c = Skein\models\internal\config($src);
+    $b0 = Skein\models\Llama::kvBound($w, $c);
+    check($b0 !== null && $b0 > 0, "the bound $b0");
+    $bo = Skein\models\Llama::kvBound($w, $c, 'model.', true);
+    check($bo !== null && abs($bo - $b0) > 1e-6, "an offset norm's bound differs: $bo, $b0");
+    check(Skein\models\Llama::kvBound($w, ['norm_offset' => false] + $c, 'model.', true) === $b0, 'config norm_offset false wins over the family default');
+    $dir = sys_get_temp_dir() . '/kvhyb' . getmypid();
+    @mkdir($dir);
+    $without = function (string $drop) use ($w, $dir, $src) {
+        $out = [];
+        foreach ($w->names() as $n) if (!preg_match($drop, $n)) $out[$n] = $w->get($n);
+        save($out, "$dir/model.safetensors");
+        return new Weights($dir);
+    };
+    $hy = Skein\models\Llama::kvBound($without('/^model\.layers\.0\.self_attn\./'), $c);   // layer 0: no self-attention at all (a linear-attention layer)
+    check($hy !== null && $hy <= $b0 + 1e-9, "a layer without self-attention is skipped: $hy of $b0");
+    check(Skein\models\Llama::kvBound($without('/^model\.layers\.0\.self_attn\.v_proj/'), $c) === null, 'a key projection without a value projection: no bound');
+    check(Skein\models\Llama::kvBound($without('/^model\.layers\.0\.self_attn\.[kv]_proj/'), $c) === null, 'queries without keys and values: no bound (a packed layout, not a guess)');
+    check(Skein\models\Llama::kvBound($without('/^model\.layers\.0\.self_attn\.[kv]_proj/'), $c, 'model.', false, true) !== null, 'Gemma 4 (values unit-normed): such a layer reads another layer\'s cache: skipped');
+    array_map('unlink', glob("$dir/*")); rmdir($dir);
+    $f = sys_get_temp_dir() . '/kvtune' . getmypid() . '.json';
+    $old = getenv('SKEIN_TUNE'); putenv("SKEIN_TUNE=$f");
+    $calls = 0;
+    $a = Skein\models\Tune::kvBound('k1', function () use (&$calls) { $calls++; return 12.5; });
+    $b = Skein\models\Tune::kvBound('k1', function () use (&$calls) { $calls++; return 99.0; });
+    check($a === 12.5 && $b === 12.5 && $calls === 1, "learned once: $a, $b, $calls computations");
+    check(Skein\models\Tune::kvBound('k2', fn() => null) === null && !isset(Skein\models\Tune::read($f)['kv_bounds']['k2']), 'an unknown layout is not cached');
+    $old === false ? putenv('SKEIN_TUNE') : putenv("SKEIN_TUNE=$old");
+    @unlink($f); @unlink("$f.lock");
 });
