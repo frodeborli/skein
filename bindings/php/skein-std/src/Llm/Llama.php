@@ -5,8 +5,8 @@ namespace Skein\Llm;
 /**
  * The dense decoder-only transformer of the Llama family (archs round 11): RMSNorm, grouped query attention with rotary embeddings (the halves
  * rotated: a Hugging Face checkpoint's layout, and the GGUF files of architectures whose weights llama.cpp does not permute: qwen2, qwen3), a
- * SwiGLU MLP. Llama 2, Mistral, SmolLM2, Qwen2 (biases of the q, k, v projections), Qwen3 (RMSNorm of each head's query and key). Not here: rotary
- * scaling (llama3, yarn, linear: Llama 3.1 and 3.2 need the class), sliding windows, mixtures of experts.
+ * SwiGLU MLP. Llama 2, Mistral, SmolLM2, Qwen2 (biases of the q, k, v projections), Qwen3 (RMSNorm of each head's query and key). Rotary scaling: llama3,
+ * linear and yarn (ropeScaled). Not here: sliding windows, mixtures of experts.
  *
  * The step of continuous batching as qwen3_5.skein's: decoder(cfg) takes b rows of t tokens at positions[r] .. in slots[r] of the pools k.<l> and
  * v.<l> (one pair per layer, [pool, cap, kv heads, head dim]); states() makes the pools. w: the checkpoint's tensors by their Hugging Face names;

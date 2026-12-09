@@ -71,7 +71,7 @@ if ($mode === 'batch') {
     echo json_encode(['contender' => 'skein', 'prefill' => $n, 'prompt_tok_s' => round($n / $warm, 1), 'ttft_s' => round($warm, 4), 'first_run_s' => round($runs[0], 3), 'second_run_s' => round($runs[1], 4), 'warm_runs' => max(1, $nr - 2)]), "\n";
 } elseif ($mode === 'greedy') {
     $new = (int)($argv[4] ?? 128);
-    $model = Skein\models\load($file, $dtype);
+    $model = Skein\models\load($file, $dtype, recipe: getenv("SKEIN_RECIPE") ?: null);
     $gen = new Skein\models\Generator($model, max(array_map('count', $P['greedy'])) + $new + 8, $opts);
     foreach ($P['greedy'] as $k => $p) {
         $gen->reset(); $out = [];

@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// archs round 12: the standard library's ropeScaled: rope with a divisor per frequency (Llama 3's, linear and YaRN rotary scalings) and the
+// cosines and sines times attnFactor, whole and partial rotary dimension (a definition; lowered: rope with freq_factors and attn_factor)
+//! input x = rng.standard_normal((2, 2, 3, 8)).astype(np.float32)
+//! input pos = np.array([[[0, 1, 2]], [[7, 8, 9]]], dtype=np.int64)
+//! input ff = np.array([1.0, 2.0, 4.0, 8.0], dtype=np.float32)
+//! input ff2 = np.array([1.0, 3.0], dtype=np.float32)
+//! expect whole = rope_scaled(x, pos, ff, 10000.0, 8, 1.0)
+//! expect part = rope_scaled(x, pos, ff2, 1e6, 4, 1.25)
+//! tol 1e-5 1e-6
+skein 1;
+(x, pos, ff, ff2) => { whole: ropeScaled(x, pos, ff), part: ropeScaled(x, pos, ff2, theta: 1e6, rotaryDim: 4, attnFactor: 1.25) }

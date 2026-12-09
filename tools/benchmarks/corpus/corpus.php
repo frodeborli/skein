@@ -104,7 +104,7 @@ foreach ($results as $r) {
     $f = $r['prof'] ?? [];
     if (!empty($f['op_times']) && ($f['op_runs'] ?? 0) > 0) {
         // (the recipe's named standard-library calls, as the Skein operations they are: attentionSlots is attention_kv)
-        $named = array_map(fn($n) => ['attentionSlots' => 'attention_kv'][$n] ?? strtolower(preg_replace('/(?<!^)[A-Z]/', '_$0', $n)), array_keys($p['named'] ?? []));
+        $named = array_map(fn($n) => ['attentionSlots' => 'attention_kv', 'ropeScaled' => 'rope'][$n] ?? strtolower(preg_replace('/(?<!^)[A-Z]/', '_$0', $n)), array_keys($p['named'] ?? []));
         foreach ($f['op_times'] as [$name, $n, $ns]) {
             $skein = strtok($name, ' ');
             $e = &$hot[$name];

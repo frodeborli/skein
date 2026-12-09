@@ -1083,11 +1083,19 @@ extern "C" void skein_graph_free(void *exec);   /* (run_graph.cu) */
 extern "C" int skein_host_map(const void *p, size_t n);
 extern "C" void skein_host_unmap(const void *p, size_t n);
 #endif
+/* (archs round 12) the read-ahead of mapped weights, on a thread of its own (read_ahead_async()): the thread holds only this, never the weights, so it
+ * ends when `stop` is set (the WBuf that has the mapping is gone, or its pages were given back) or at the end of the ranges */
+struct Prefetch {
+	std::atomic<bool> stop{false}, done{false};
+	std::atomic<int64_t> us{0};
+};
+
 struct Plan {
 	int dev = -1;
 	int quant_heads = 0;                    /* argmaxes of a product read through a 4-bit copy of its weight (Tr::quant_head()): backend_info's quant_heads */
 	int joined = 0;                         /* products joined into others' (Tr::join_products()): backend_info's joined_products */
 	int indexed = 0;                        /* (archs round 10) products of chosen experts read where the weights are (ggml_mul_mat_id): backend_info's indexed_products */
+	std::shared_ptr<Prefetch> pf;           /* (archs round 12) the read-ahead's state: prefetch 1 is under way until pf->done */
 	double prefetch_ms = 0;                 /* (archs round 10) the time the read_ahead() of those weights took at compile: backend_info's weights_prefetch_ms */
 	int prefetch = 0;                       /* (archs round 10) weights read in place from a mapped file: 1 read ahead at compile, 2 not (more than the process may take): backend_info's weights_prefetch */
 	int threads = 0;                        /* ggml-cpu: the threads of a run (option threads=N; default: half the hardware threads) */
@@ -1257,6 +1265,7 @@ struct Plan {
 /* the weight memory of a plan, shared with the plans that use its weights (a model's step with and without logits, its prefill, ...: the
  * weights once on the device): freed with the last of them */
 struct WBuf {
+	std::shared_ptr<Prefetch> pf;         /* (archs round 12) its read-ahead thread's state: stopped with the WBuf */
 	ggml_backend_buffer_t b = nullptr;
 	uint64_t id = 0;                      /* never reused in the process (sk_plan_memory.weight_ids) */
 	size_t bytes = 0;                     /* the device memory it takes */
@@ -1287,11 +1296,12 @@ struct WBuf {
 	bool in_place = false;
 	std::vector<std::pair<const uint8_t *, size_t>> maps;   /* in_place: the weights' bytes */
 	std::vector<ggml_backend_buffer_t> mbufs;             /* in_place: the CPU buffers over them (the tensors of every plan that reads them point here) */
-	~WBuf() { if (b) ggml_backend_buffer_free(b); for (ggml_backend_buffer_t m : mbufs) ggml_backend_buffer_free(m); if (ctx_kept) ggml_free(ctx_kept); if (!spill.empty()) unlink(spill.c_str()); }
+	~WBuf() { if (pf) pf->stop = true; if (b) ggml_backend_buffer_free(b); for (ggml_backend_buffer_t m : mbufs) ggml_backend_buffer_free(m); if (ctx_kept) ggml_free(ctx_kept); if (!spill.empty()) unlink(spill.c_str()); }
 };
 /* whether the weight tensor i of a buffer is its captured tensor as it is, in host memory (SK_RESIDE_DROP reads it again; at compile only) */
 bool rereadable(const struct Plan *o, int32_t pi);
 void read_ahead(const uint8_t *at, size_t n);
+void read_ahead_async(std::shared_ptr<struct Prefetch> pf, std::vector<std::pair<const uint8_t *, size_t>> maps);
 /* (archs round 10) the activation type of ggml-cpu's product with a weight of type t (its type traits' vec_dot_type; GGML_TYPE_COUNT: none),
  * read from ggml-cpu itself (ggml_get_type_traits_cpu, found at run time), so a block type ggml adds needs no change here; without them
  * (ggml-cpu not loaded) Q8_0 for the five types known to */
@@ -8151,9 +8161,9 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 			 * 61,819 major faults, decode steps 0.11 to 1.09 s as the router picked experts not read yet (warm 108-128 ms, llama.cpp 91 ms) */
 			uint64_t left = host->struct_size >= offsetof(sk_host_api, host_memory_left) + sizeof host->host_memory_left && host->host_memory_left ? host->host_memory_left() : UINT64_MAX;
 			if (left == UINT64_MAX || mapped->bytes <= left) {
-				auto t0 = std::chrono::steady_clock::now();
-				for (auto &m : mapped->maps) read_ahead(m.first, m.second);
-				pl->prefetch = 1; pl->prefetch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+				mapped->pf = pl->pf = std::make_shared<Prefetch>();
+				read_ahead_async(mapped->pf, mapped->maps);
+				pl->prefetch = 1;
 			}
 			else pl->prefetch = 2;
 		}
@@ -8331,7 +8341,7 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 		if (!o && !no_op(t) && !in) parts++;
 		if (o) in = false; else if (!no_op(t)) in = true;
 	}
-	snprintf(buf, n, "{\"nodes\":%d,\"concat_nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"gen_kernels\":%d}", nodes, concats, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, pl->indexed, pl->prefetch == 1 ? "read ahead" : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->prefetch_ms, pl->quant_heads, (long long)pl->pass_rows,
+	snprintf(buf, n, "{\"nodes\":%d,\"concat_nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"gen_kernels\":%d}", nodes, concats, own, parts, pl->compute_bytes, plan_need(pl) - pl->compute_bytes, pl->joined, pl->indexed, pl->prefetch == 1 ? (pl->pf && !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
 		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->gen_kernels);
 	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
 	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */
@@ -8694,6 +8704,21 @@ void read_ahead(const uint8_t *at, size_t n)
 #endif
 }
 
+/* (archs round 12) read_ahead() of the ranges on a thread of its own, in chunks of 32 MB (a stop is seen between them), so that neither the compile
+ * nor the first run waits for the disk: a cold 12 GB model took 23 s longer to its first token when compile read it all. A step that reaches a page
+ * first reads it as before. madvise() only advises: a range unmapped meanwhile is an error it ignores, never a read of memory that is not there */
+void read_ahead_async(std::shared_ptr<Prefetch> pf, std::vector<std::pair<const uint8_t *, size_t>> maps)
+{
+	std::thread([pf, maps = std::move(maps)] {
+		auto t0 = std::chrono::steady_clock::now();
+		constexpr size_t chunk = 32u << 20;
+		for (auto &m : maps)
+			for (size_t off = 0; off < m.second && !pf->stop; off += chunk) read_ahead(m.first + off, std::min(chunk, m.second - off));
+		pf->us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+		pf->done = true;
+	}).detach();
+}
+
 /* the whole pages of [at, at + n) given back to the system: a mapped file's clean pages are read from it again on use. Paged out, not discarded
  * (MADV_DONTNEED would make anonymous memory zeros): memory that is not a file's is swapped or stays, never lost */
 void page_out(const uint8_t *at, size_t n)
@@ -8720,6 +8745,7 @@ bool wbuf_evict(WBuf *h, int where, const char *spill_dir)
 	}
 	if (h->in_place) {   /* (archs round 9) the mapping's pages given back; the tensors keep pointing at them */
 		if (h->where || where == SK_RESIDE_HOST) return true;
+		if (h->pf) h->pf->stop = true;
 		for (auto &r : h->maps) page_out(r.first, r.second);
 		h->where = SK_RESIDE_DROP;
 		return true;

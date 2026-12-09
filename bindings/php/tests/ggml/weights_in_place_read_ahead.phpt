@@ -1,5 +1,5 @@
 --TEST--
-ggml: (archs round 10) weights ggml-cpu reads in place from a mapped file are read into memory when the plan is made (MADV_POPULATE_READ), when they fit
+ggml: (archs round 10) weights ggml-cpu reads in place from a mapped file are read into memory by a thread of their own from when the plan is made (MADV_POPULATE_READ, chunked: neither compile nor the first run waits for the disk), when they fit
 what the process may still take: a later run that reads weights no run read before (a mixture's other experts) finds them in memory. Each
 page came in by a major fault on its first use: gpt-oss-20b on ggml-cpu, 61,819 of them, decode steps from 0.11 to 1.09 s as the router
 picked experts not read yet. With no room for them (SKEIN_TEST_HOST_LEFT) they are not read ahead, and backend_info says which
@@ -32,7 +32,7 @@ foreach (['room' => null, 'no room' => '1000000'] as $label => $left) {
     $p = new Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0']);
     $p->compute($g, ['x' => $x, 'ids' => Buffer::fromString(pack('q*', 0, 0))->view(DType::Int64, [2])]);   // (made, and run on expert 0)
     if ($left) putenv('SKEIN_TEST_HOST_LEFT');
-    usleep(500000);
+    for ($i = 0; $i < 200 && ($p->stats($g)['plans'][0]['backend_info']['weights_prefetch'] ?? '') === 'reading ahead'; $i++) usleep(50000);   // (the read-ahead runs on a thread of its own)
     $m0 = getrusage()['ru_majflt'];
     for ($e = 1; $e < $E; $e += 2) $p->compute($g, ['x' => $x, 'ids' => Buffer::fromString(pack('q*', $e, $e + 1 < $E ? $e + 1 : 0))->view(DType::Int64, [2])]);
     $faults = getrusage()['ru_majflt'] - $m0;

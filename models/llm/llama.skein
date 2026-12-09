@@ -1,19 +1,54 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // The dense decoder-only transformer of the Llama family (archs round 11): RMSNorm, grouped query attention with rotary embeddings (the halves
 // rotated: a Hugging Face checkpoint's layout, and the GGUF files of architectures whose weights llama.cpp does not permute: qwen2, qwen3), a
-// SwiGLU MLP. Llama 2, Mistral, SmolLM2, Qwen2 (biases of the q, k, v projections), Qwen3 (RMSNorm of each head's query and key). Not here: rotary
-// scaling (llama3, yarn, linear: Llama 3.1 and 3.2 need the class), sliding windows, mixtures of experts.
+// SwiGLU MLP. Llama 2, Mistral, SmolLM2, Qwen2 (biases of the q, k, v projections), Qwen3 (RMSNorm of each head's query and key). Rotary scaling: llama3,
+// linear and yarn (ropeScaled). Not here: sliding windows, mixtures of experts.
 //
 // The step of continuous batching as qwen3_5.skein's: decoder(cfg) takes b rows of t tokens at positions[r] .. in slots[r] of the pools k.<l> and
 // v.<l> (one pair per layer, [pool, cap, kv heads, head dim]); states() makes the pools. w: the checkpoint's tensors by their Hugging Face names;
 // the host gives vectors in Float32 and matrices in the dtype it holds them in. Computes in Float32.
 skein 1;
 
+// the rotary scaling setting `key` of a config (rope_scaling, or rope_parameters in Hugging Face's newer configs), else `otherwise`
+_sc(cfg, key, otherwise) => has(cfg, "rope_scaling") && has(cfg.rope_scaling, key) ? cfg.rope_scaling[key]
+    : has(cfg, "rope_parameters") && has(cfg.rope_parameters, key) ? cfg.rope_parameters[key] : otherwise;
+
+_rope_kind(cfg) => _sc(cfg, "rope_type", _sc(cfg, "type", "default"));
+
+// the rotary scaling as rope's frequency divisors f32[d / 2] (transformers' llama3 and yarn parameters, linear: the factor; llama.cpp's freq_factors)
+_rope_factors(cfg, d, theta) {
+    let kind = _rope_kind(cfg);
+    let i = f64(range(intdiv(d, 2)));
+    let inv = 1.0 / theta ** (i * 2.0 / d);
+    let factor = _sc(cfg, "factor", 1.0) + 0.0;
+    if (kind == "llama3") {
+        let lo = _sc(cfg, "low_freq_factor", 1.0) + 0.0;
+        let hi = _sc(cfg, "high_freq_factor", 4.0) + 0.0;
+        let old = _sc(cfg, "original_max_position_embeddings", 8192) + 0.0;
+        let wl = 2.0 * pi / inv;
+        let sm = (old / wl - lo) / (hi - lo);
+        f32(inv / (wl < old / hi ? inv : wl > old / lo ? inv / factor : (1.0 - sm) * inv / factor + sm * inv))
+    } else if (kind == "yarn") {
+        let old = _sc(cfg, "original_max_position_embeddings", 4096) + 0.0;
+        let corr = (rot) => d * log(old / (rot * 2.0 * pi)) / (2.0 * log(theta));
+        let low = maximum(0.0, floor(corr(_sc(cfg, "beta_fast", 32.0) + 0.0)));
+        let high = minimum(d - 1.0, ceil(corr(_sc(cfg, "beta_slow", 1.0) + 0.0)));
+        let u = (i - low) / maximum(0.001, high - low);
+        let r = 1.0 - (u < 0.0 ? 0.0 : u > 1.0 ? 1.0 : u);
+        f32(1.0 / ((1.0 - r) / factor + r))
+    } else { f32(i * 0.0 + factor) }
+}
+
+// the magnitude scale of the rotated values: the config's rope_attn_factor (GGUF), times YaRN's attention_factor (default 1 + 0.1 ln(factor))
+_rope_attn(cfg) {
+    let base = has(cfg, "rope_attn_factor") ? cfg.rope_attn_factor + 0.0 : 1.0;
+    _rope_kind(cfg) == "yarn" && _sc(cfg, "factor", 1.0) != 1.0 ? base * (_sc(cfg, "attention_factor", 1.0 + 0.1 * log(_sc(cfg, "factor", 1.0) + 0.0)) + 0.0) : base
+}
+
 _dims(cfg) {
     let rope = (key, otherwise) => has(cfg, "rope_parameters") && has(cfg.rope_parameters, key) ? cfg.rope_parameters[key] : has(cfg, key) ? cfg[key] : otherwise;
-    assert(!has(cfg, "rope_scaling") || has(cfg.rope_scaling, "rope_type") && cfg.rope_scaling.rope_type == "default" || has(cfg.rope_scaling, "type") && cfg.rope_scaling.type == "default",
-        "llama.skein: rotary scaling is not implemented here (rope_scaling)");
-    assert(!has(cfg, "rope_parameters") || !has(cfg.rope_parameters, "rope_type") || cfg.rope_parameters.rope_type == "default", "llama.skein: rotary scaling is not implemented here (rope_parameters)");
+    assert(_rope_kind(cfg) == "default" || _rope_kind(cfg) == "llama3" || _rope_kind(cfg) == "linear" || _rope_kind(cfg) == "yarn",
+        "llama.skein: this rotary scaling is not implemented here (llama3, linear and yarn are)");
     assert(!has(cfg, "rope_interleaved") || !cfg.rope_interleaved, "llama.skein: the rotary embedding of adjacent pairs (a GGUF llama file) is not implemented here");
     // (Qwen2 configs carry a sliding_window with use_sliding_window false; Mistral's v0.1 has one and no flag)
     assert(!has(cfg, "sliding_window") || cfg.sliding_window == 0 || has(cfg, "use_sliding_window") && !cfg.use_sliding_window, "llama.skein: sliding windows are not implemented here");
@@ -52,6 +87,10 @@ decoder(cfg) => (tokens: i64[b, t], positions: i64[b], slots: i64[b], w, state) 
     let embed = w[`${p}embed_tokens.weight`];
     let x = f32(foreach (tokens as row) => take(embed, row, axis: 0));   // [b, t, hidden]
     let pos = reshape(reshape(positions, [b, 1]) + range(t), [b, 1, t]);
+    // (a default rotary embedding is rope; a scaled one ropeScaled with its frequency divisors)
+    let scaled = _rope_kind(cfg) != "default" || _rope_attn(cfg) != 1.0;
+    let ff = scaled ? _rope_factors(cfg, m.d, m.theta) : zeros([1], f32);
+    let rot = (y) => if (scaled) { ropeScaled(y, pos, ff, theta: m.theta, attnFactor: _rope_attn(cfg)) } else { rope(y, pos, theta: m.theta) };
     let st = state;
     let pending = zeros([b, t, cfg.hidden_size], f32);
     foreach sequential (0 to m.layers - 1 as l) {
@@ -61,8 +100,8 @@ decoder(cfg) => (tokens: i64[b, t], positions: i64[b], slots: i64[b], w, state) 
         let headNorm = (y, name) => has(w, `${p}layers.${l}.self_attn.${name}.weight`) ? norm(y, lw(l, `self_attn.${name}.weight`)) : y;
         let q = permute(headNorm(heads("q_proj", m.h), "q_norm"), [0, 2, 1, 3]);
         let k = permute(headNorm(heads("k_proj", m.kvh), "k_norm"), [0, 2, 1, 3]);
-        let qr = permute(rope(q, pos, theta: m.theta), [0, 2, 1, 3]);
-        let kr = permute(rope(k, pos, theta: m.theta), [0, 2, 1, 3]);
+        let qr = permute(rot(q), [0, 2, 1, 3]);
+        let kr = permute(rot(k), [0, 2, 1, 3]);
         let a = attentionSlots(qr, kr, heads("v_proj", m.kvh), st[`k.${l}`], st[`v.${l}`], positions, slots);
         st[`k.${l}`] = a.k;
         st[`v.${l}`] = a.v;

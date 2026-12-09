@@ -99,7 +99,7 @@ SK);
     } finally { rm_dir($d); }
 });
 
-t('archs round 11: models/llm/llama.skein, the dense decoder as a recipe alone, gives the Llama class\'s greedy tokens on the tiny Llama (a model.skein next to the weights); rotary scaling is refused with a message, not run wrong', function () {
+t('archs round 11: models/llm/llama.skein, the dense decoder as a recipe alone, gives the Llama class\'s greedy tokens on the tiny Llama (a model.skein next to the weights); an unsupported rotary scaling is refused with a message, not run wrong', function () {
     $greedy = fn(Skein\models\CausalLM $m) => iterator_to_array((new Skein\models\Generator($m, 16, ['backend' => 'reference']))->generate([5, 17, 3], 6), false);
     $want = $greedy(load(__DIR__ . '/data/llama-tiny', project: P(), slots: 1));
     $d = sys_get_temp_dir() . '/rl' . getmypid(); @mkdir($d);
@@ -110,12 +110,27 @@ t('archs round 11: models/llm/llama.skein, the dense decoder as a recipe alone, 
         check($m instanceof Skein\models\RecipeLM, get_class($m));
         check($greedy($m) === $want, json_encode($greedy($m)) . ' against the class ' . json_encode($want));
         $c = json_decode(file_get_contents("$d/config.json"), true);
-        $c['rope_scaling'] = ['rope_type' => 'llama3', 'factor' => 8.0, 'low_freq_factor' => 1.0, 'high_freq_factor' => 4.0, 'original_max_position_embeddings' => 8192];
+        $c['rope_scaling'] = ['rope_type' => 'longrope', 'factor' => 8.0];
         file_put_contents("$d/config.json", json_encode($c));
         try { $greedy(load($d, project: P())); check(false, 'no error'); } catch (Throwable $e) { check(str_contains($e->getMessage(), 'rotary scaling'), $e->getMessage()); }
-        unset($c['rope_scaling']); $c['rope_parameters']['rope_type'] = 'llama3';   // (newer configs: the scaling in rope_parameters)
+        unset($c['rope_scaling']); $c['rope_parameters']['rope_type'] = 'longrope';   // (newer configs: the scaling in rope_parameters)
         file_put_contents("$d/config.json", json_encode($c));
         try { $greedy(load($d, project: P())); check(false, 'no error'); } catch (Throwable $e) { check(str_contains($e->getMessage(), 'rotary scaling'), $e->getMessage()); }
+        // llama3, linear and yarn scalings: the recipe's ropeScaled with its own factors gives the class's tokens (rope with freq_factors and attn_factor)
+        foreach ([['rope_type' => 'llama3', 'factor' => 8.0, 'low_freq_factor' => 1.0, 'high_freq_factor' => 4.0, 'original_max_position_embeddings' => 32],
+                  ['rope_type' => 'linear', 'factor' => 4.0],
+                  ['rope_type' => 'yarn', 'factor' => 4.0, 'original_max_position_embeddings' => 64, 'beta_fast' => 32.0, 'beta_slow' => 1.0]] as $rs) {
+            $c2 = $c; $c2['rope_parameters'] = ['rope_theta' => 10000.0] + $rs; $c2['max_position_embeddings'] = 256;
+            file_put_contents("$d/config.json", json_encode($c2));
+            $prompt = range(3, 14);
+            $run = fn($m) => iterator_to_array((new Skein\models\Generator($m, 48, ['backend' => 'reference']))->generate($prompt, 8), false);
+            $dd = sys_get_temp_dir() . '/rls' . getmypid(); @mkdir($dd);
+            foreach (['config.json', 'model.safetensors'] as $f) copy("$d/$f", "$dd/$f");
+            try { $cls = $run(load($dd, project: P(), slots: 1)); } finally { rm_dir($dd); }
+            $got = $run(load($d, project: P()));
+            check($got === $cls, $rs['rope_type'] . ': recipe ' . json_encode($got) . ' against the class ' . json_encode($cls));
+        }
+        file_put_contents("$d/config.json", json_encode($c));
         // (Qwen2's configs carry sliding_window with use_sliding_window false: no window; a sliding_window without that flag is Mistral's: refused)
         $c['rope_parameters']['rope_type'] = 'default'; $c['sliding_window'] = 128; $c['use_sliding_window'] = false;
         file_put_contents("$d/config.json", json_encode($c));
@@ -133,7 +148,7 @@ t('archs round 11: the corpus tool (tools/benchmarks/corpus/corpus.php) runs a r
     $d = sys_get_temp_dir() . '/rc' . getmypid(); @mkdir($d);
     mkdir("$d/scaled");
     foreach (['config.json', 'model.safetensors'] as $f) copy(__DIR__ . "/data/llama-tiny/$f", "$d/scaled/$f");
-    $c = json_decode(file_get_contents("$d/scaled/config.json"), true); $c['rope_parameters']['rope_type'] = 'llama3';
+    $c = json_decode(file_get_contents("$d/scaled/config.json"), true); $c['rope_parameters']['rope_type'] = 'longrope';
     file_put_contents("$d/scaled/config.json", json_encode($c));
     file_put_contents("$d/cases.json", json_encode(['prompt_ids' => [5, 17, 3], 'cases' => [
         ['name' => 'llama-tiny', 'recipe' => 'models/llm/llama.skein', 'model' => __DIR__ . '/data/llama-tiny', 'devices' => ['ggml-cpu:0']],

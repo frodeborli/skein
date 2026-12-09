@@ -4560,6 +4560,15 @@ struct Interp {
 			if (dd < 0 || rd <= 0 || rd > dd || rd % 2 || p->ten.shape.size() > x->ten.shape.size() - 1) return false;
 			out = prim(at, { *x, *p }, [&](std::vector<Opd> &o) { return B->apply("rope", { o[0], o[1] }, { Builder::a_float("theta", d), Builder::a_int("rotary_dim", rd == dd ? 0 : rd) }); }, false);
 			out.ten.dt = x->ten.dt;
+		} else if (f == "ropeScaled") {   /* (archs round 12) rope with freq_factors [rotary_dim / 2] (Float32) and attn_factor */
+			const Value *p = get("positions"), *ff = get("freqFactors");
+			double rdv = 0, af = 1.0;
+			if (!anyf(x) || !p || p->t != Value::Tensor || p->ten.weak || !is_int(p->ten.dt) || !p->ten.batch.empty() || p->ten.mask || !num(get("theta"), d) || !num(get("rotaryDim"), rdv) || !num(get("attnFactor"), af)) return false;
+			int64_t dd = x->ten.shape.empty() ? -1 : x->ten.shape.back(), rd = (int64_t)rdv;
+			if (dd < 0 || rd <= 0 || rd > dd || rd % 2 || p->ten.shape.size() > x->ten.shape.size() - 1) return false;
+			if (!ff || ff->t != Value::Tensor || ff->ten.weak || ff->ten.mask || !ff->ten.batch.empty() || ff->ten.dt != SK_FLOAT32 || ff->ten.shape.size() != 1 || ff->ten.shape[0] != rd / 2) return false;
+			out = prim(at, { *x, *p, *ff }, [&](std::vector<Opd> &o) { return B->apply("rope", { o[0], o[1], o[2] }, { Builder::a_float("theta", d), Builder::a_int("rotary_dim", rd == dd ? 0 : rd), Builder::a_float("attn_factor", af) }); }, false);
+			out.ten.dt = x->ten.dt;
 		} else if (f == "attentionSlots") {   /* (round 94) attention_kv over pools with its slots operand (cache_layout 1): q, k, v merged to [b, t, heads * d] */
 			const Value *q = get("q"), *k = get("k"), *v = get("v"), *kp = get("kPool"), *vp = get("vPool"), *p = get("positions"), *sl = get("slots");
 			if (!anyf(q) || !anyf(k) || !anyf(v) || !anyf(kp) || !anyf(vp)) return false;

@@ -125,6 +125,18 @@ rope(x: [..., t, d], positions: [..., t], theta = 10000.0, rotaryDim = d) {
     (x.dtype)(rotated ? h * cos(angles) + take(h, partner, axis: length(x.shape) - 1) * f32(j < half ? -1.0 : 1.0) * sin(angles) : h)
 }
 
+// rope with a divisor per frequency (archs round 12; Llama 3's, LongRoPE's, linear and YaRN rotary scalings: freqFactors [rotaryDim / 2], Float32, the
+// frequency i divided by freqFactors[i], as llama.cpp's freq_factors) and the cosines and sines times attnFactor (YaRN's and LongRoPE's magnitude scale)
+ropeScaled(x: [..., t, d], positions: [..., t], freqFactors: [h], theta = 10000.0, rotaryDim = d, attnFactor = 1.0) {
+    let half = intdiv(rotaryDim, 2);
+    let j = range(d);
+    let rotated = j < rotaryDim;
+    let angles = f32(positions).unsqueeze(length(positions.shape)) * f32(1.0 / theta ** (f64(j % half * 2) / rotaryDim)) / take(f32(freqFactors), j % half, axis: 0);
+    let h = x * f32(1);
+    let partner = rotated ? (j + half) % rotaryDim : j;
+    (x.dtype)(rotated ? (h * cos(angles) + take(h, partner, axis: length(x.shape) - 1) * f32(j < half ? -1.0 : 1.0) * sin(angles)) * f32(attnFactor) : h)
+}
+
 // scaled dot-product attention of q [hq, t, d] over k [hk, s, d], v [hk, s, dv] (hq a multiple of hk: grouped query heads), scores scaled
 // by 1 / sqrt(d); causal: query i (the last t of the s positions) sees the keys j <= i + s - t
 attention(q: [hq, t, d], k: [hk, s, d], v: [hk, s, dv], causal = false) {

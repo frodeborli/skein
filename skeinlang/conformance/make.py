@@ -117,6 +117,17 @@ def rope_partial(x, pos, theta, rd):
     return np.concatenate([xr * np.cos(a) + rot * np.sin(a), x64[..., rd:]], axis=-1).astype(x.dtype)
 
 
+def rope_scaled(x, pos, ff, theta, rd, attn):
+    """archs round 12: rope_partial with the frequency i divided by ff[i] and the cosines and sines times attn"""
+    h = rd // 2
+    inv = 1.0 / theta ** (np.arange(h, dtype=np.float64) * 2 / rd) / ff.astype(np.float64)
+    a = pos.astype(np.float64)[..., None] * np.concatenate([inv, inv])
+    x64 = x.astype(np.float64)
+    xr = x64[..., :rd]
+    rot = np.concatenate([-xr[..., h:], xr[..., :h]], axis=-1)
+    return np.concatenate([(xr * np.cos(a) + rot * np.sin(a)) * attn, x64[..., rd:]], axis=-1).astype(x.dtype)
+
+
 def causal_conv1d(x, state, w, act):
     """x [b, t, c] after the state [b, c, k - 1]; weight [c, k]: y[i] = sum_j window[i + j] w[j] (silu when act); the last k - 1 inputs"""
     b, t, c = x.shape; k = w.shape[1]
