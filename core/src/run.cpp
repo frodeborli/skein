@@ -141,6 +141,8 @@ struct Batcher {
 	                                    * that come meanwhile wait in q, and sk_job_gather_end() runs them as one */
 	std::deque<sk_job *> q;            /* the calls waiting, first come first */
 	bool after_prompt = false;         /* (ternary round 12) the last pass was a prompt's (more tokens than rows): the next takes the decode rows first */
+	int64_t fit_tokens = 0;            /* (ternary round 12) the tokens of a coalesced pass the device's memory refused; passes compose fewer (0: none refused) */
+	uint64_t refused_splits = 0;       /* (stats) coalesced passes refused for memory and run as smaller ones */
 	uint64_t decode_first = 0;         /* (stats) passes of decode rows run before a prompt's call that came earlier */
 	std::map<std::string, sk_graph *> graphs;   /* per composition (outputs, rows per call): the graph that runs the calls as one (held) */
 	int64_t max_rows = 8;              /* rows per run (policy max_batch) */
@@ -1065,7 +1067,7 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 	for (size_t i = head; i < b->q.size(); i++) {
 		sk_job *c = b->q[i];
 		if (turns && decoding && !ms.empty() && !decode_call(ms[0])) { skipped = true; break; }
-		if (!ms.empty() && (total + c->rows > b->max_rows || (b->max_tokens > 0 && tokens + c->tokens > b->max_tokens))) {
+		if (!ms.empty() && (total + c->rows > b->max_rows || (b->max_tokens > 0 && tokens + c->tokens > b->max_tokens) || (b->fit_tokens > 0 && tokens + c->tokens >= b->fit_tokens))) {
 			if (turns && !decode_call(ms[0]) && decode_call(c)) { skipped = true; continue; }   /* (a prompt's head: other prompts' calls of its size only) */
 			full = true; break;
 		}
@@ -1157,6 +1159,17 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 	sk_status st = sk_run(g2, binds.data(), binds.size(), &o, &p);
 	tl_pass_rows = tl_pass_tokens = 0;
 	tl_bat = nullptr; tl_members = nullptr;
+	if ((st == SK_E_OUT_OF_MEMORY || st == SK_E_DOES_NOT_FIT) && ms.size() > 1) {   /* (in a project the plan's refusal is SK_E_DOES_NOT_FIT: project_compile_failed()) */
+		/* (ternary round 12, issue #7) a coalesced pass the device has not the memory for (its plan refused before it ran): its calls go back to
+		 * the front of the queue, and passes of this queue compose fewer tokens from now on (half of it, each refusal halving again). A pass of
+		 * eight prompts' chunks of the 27B (5325 tokens) failed every call with it: each caller's request ended with the error */
+		b->busy = false;
+		b->fit_tokens = std::max<int64_t>(1, tokens / 2 + 1);
+		b->refused_splits++;
+		b->q.insert(b->q.begin(), ms.begin(), ms.end());
+		for (sk_job *q : b->q) chan_signal(q);
+		return;
+	}
 	if (st != SK_OK) {
 		b->busy = false;
 		std::string msg = last_error()->message;
@@ -1285,9 +1298,9 @@ std::string batch_detail(sk_graph *g, std::vector<sk_graph *> *composed)
 	s += buf;
 	first = true;
 	for (auto &e : b->pass_ns) { snprintf(buf, sizeof buf, "%s\"%lld\":%.4f", first ? "" : ",", (long long)e.first, e.second.ns / 1e6); s += buf; first = false; }
-	snprintf(buf, sizeof buf, "},\"rows_a_pass\":%lld,\"rows_a_pass_source\":\"%s\",\"turnaround_ms\":%.4f,\"decode_first\":%llu", (long long)b->cap(),
+	snprintf(buf, sizeof buf, "},\"rows_a_pass\":%lld,\"rows_a_pass_source\":\"%s\",\"turnaround_ms\":%.4f,\"decode_first\":%llu,\"refused_splits\":%llu,\"fit_tokens\":%lld", (long long)b->cap(),
 		b->policy_rows > 0 ? (b->pass_rows_cap > 0 && b->pass_rows_cap < b->policy_rows ? "pass_rows" : "max_batch") : b->pass_rows_cap > 0 && b->pass_rows_cap < b->cap_auto ? "pass_rows" : b->saturated ? "measured" : "measured, growing",
-		b->turn_ns / 1e6, (unsigned long long)b->decode_first);
+		b->turn_ns / 1e6, (unsigned long long)b->decode_first, (unsigned long long)b->refused_splits, (long long)b->fit_tokens);
 	return s + buf;
 }
 
