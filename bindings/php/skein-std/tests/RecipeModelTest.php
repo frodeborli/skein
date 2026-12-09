@@ -116,6 +116,13 @@ t('archs round 11: models/llm/llama.skein, the dense decoder as a recipe alone, 
         unset($c['rope_scaling']); $c['rope_parameters']['rope_type'] = 'llama3';   // (newer configs: the scaling in rope_parameters)
         file_put_contents("$d/config.json", json_encode($c));
         try { $greedy(load($d, project: P())); check(false, 'no error'); } catch (Throwable $e) { check(str_contains($e->getMessage(), 'rotary scaling'), $e->getMessage()); }
+        // (Qwen2's configs carry sliding_window with use_sliding_window false: no window; a sliding_window without that flag is Mistral's: refused)
+        $c['rope_parameters']['rope_type'] = 'default'; $c['sliding_window'] = 128; $c['use_sliding_window'] = false;
+        file_put_contents("$d/config.json", json_encode($c));
+        check($greedy(load($d, project: P())) === $want, 'sliding_window with use_sliding_window false');
+        unset($c['use_sliding_window']);
+        file_put_contents("$d/config.json", json_encode($c));
+        try { $greedy(load($d, project: P())); check(false, 'no error'); } catch (Throwable $e) { check(str_contains($e->getMessage(), 'sliding windows'), $e->getMessage()); }
     } finally { rm_dir($d); }
 });
 

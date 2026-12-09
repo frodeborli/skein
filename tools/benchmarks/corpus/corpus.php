@@ -11,12 +11,15 @@
  * own arithmetic: where a fast path is missing) with the number of cases and recipes they occur in.
  *
  *   php tools/benchmarks/corpus/corpus.php [--cases FILE] [--steps N] [--only NAME[,NAME]] [--out DIR]
+ *   php tools/benchmarks/corpus/corpus.php --ledger DIR/corpus.json[,DIR2/corpus.json]   only the ledger of earlier runs (later files replace a case and device of the earlier)
  *
  * Every run loads a model: under gpu.lock, the 40G cap and a time limit as the rules say (this script starts them itself: it takes the lock for one run at a
  * time, or run it under `flock gpu.lock` with CORPUS_LOCK_HELD=1 for the whole corpus; CORPUS_NO_LOCK=1 for the tiny models of its test). The worker mode (--worker) is the driver's.
  */
 $root = dirname(__DIR__, 3);
-$o = getopt('', ['cases:', 'steps:', 'only:', 'out:', 'worker:', 'device:', 'mode:']);
+/** ggml operations that are a kernel of their own for what a recipe writes as several steps (a fused or composite operation): not a primitive chain */
+const KERNELS = ['MUL_MAT', 'MUL_MAT_ID', 'FLASH_ATTN_EXT', 'RMS_NORM', 'ROPE', 'SWIGLU', 'GEGLU', 'GLU', 'SOFT_MAX', 'GATED_DELTA_NET', 'SSM_CONV', 'SSM_SCAN', 'ARGMAX', 'SET_ROWS', 'L2_NORM', 'TOP_K'];
+$o = getopt('', ['cases:', 'steps:', 'only:', 'out:', 'worker:', 'device:', 'mode:', 'ledger:']);
 $cases = json_decode(file_get_contents($o['cases'] ?? __DIR__ . '/cases.json'), true, 512, JSON_THROW_ON_ERROR);
 $home = getenv('HOME');
 $resolve = fn(string $p) => str_starts_with($p, '~/') ? "$home/" . substr($p, 2) : (str_starts_with($p, '/') ? $p : "$root/$p");
@@ -71,7 +74,11 @@ $run = function (int $i, string $device, string $mode) use ($o, $steps, $lock, $
     return ['error' => 'no result: ' . substr(trim($text), -300)];
 };
 $results = [];
-foreach ($cases['cases'] as $i => $c) {
+if (isset($o['ledger'])) {
+    foreach (explode(',', $o['ledger']) as $f) foreach (json_decode(file_get_contents($f), true) as $r) $results[$r['case'] . ' ' . $r['device']] = $r;
+    $results = array_values($results);
+}
+foreach (isset($o['ledger']) ? [] : $cases['cases'] as $i => $c) {
     if ($only && !in_array($c['name'], $only, true)) continue;
     foreach ($c['devices'] ?? ['ggml-cpu:0', 'ggml-cuda:0'] as $dev) {
         $r = ['case' => $c['name'], 'recipe_file' => $c['recipe'], 'device' => $dev];
@@ -81,12 +88,13 @@ foreach ($cases['cases'] as $i => $c) {
             if ($mode === 'recipe' && isset($r[$mode]['error'])) break;   // (the recipe fails here: no profile of it)
         }
         $results[] = $r;
-        file_put_contents("$outDir/corpus.json", json_encode($results, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+        isset($o["ledger"]) || file_put_contents("$outDir/corpus.json", json_encode($results, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
     }
 }
 
 // the ledger
 $md = "# Corpus run\n\n| case | device | class | recipe | verdict |\n|---|---|---|---|---|\n";
+$profiled = count(array_filter($results, fn($r) => !empty($r['prof']['op_times'])));
 $hot = [];   // "<skein op> > <ggml op> <type>" => [ns per decode step, cases, recipes]
 foreach ($results as $r) {
     $c = $r['class'] ?? []; $p = $r['recipe'] ?? [];
@@ -95,12 +103,13 @@ foreach ($results as $r) {
     $md .= sprintf("| %s | %s | %s | %s | %s |\n", $r['case'], $r['device'], $ms($c), $ms($p), $verdict);
     $f = $r['prof'] ?? [];
     if (!empty($f['op_times']) && ($f['op_runs'] ?? 0) > 0) {
-        $named = array_map(fn($n) => strtolower(preg_replace('/(?<!^)[A-Z]/', '_$0', $n)), array_keys($p['named'] ?? []));
+        // (the recipe's named standard-library calls, as the Skein operations they are: attentionSlots is attention_kv)
+        $named = array_map(fn($n) => ['attentionSlots' => 'attention_kv'][$n] ?? strtolower(preg_replace('/(?<!^)[A-Z]/', '_$0', $n)), array_keys($p['named'] ?? []));
         foreach ($f['op_times'] as [$name, $n, $ns]) {
             $skein = strtok($name, ' ');
             $e = &$hot[$name];
-            $e ??= ['ns' => 0.0, 'nodes' => 0, 'cases' => [], 'recipes' => [], 'named' => in_array($skein, $named, true) || $skein === 'matmul'];
-            $e['ns'] += $ns / $f['op_total_ns'] / count($results);   // (the share of a decode step, averaged over the rows)
+            $e ??= ['ns' => 0.0, 'nodes' => 0, 'cases' => [], 'recipes' => [], 'named' => in_array($skein, $named, true) || $skein === 'matmul' || in_array(explode(' ', substr(strstr($name, '> '), 2))[0], KERNELS, true)];
+            $e['ns'] += $ns / $f['op_total_ns'] / max(1, $profiled);   // (the share of a decode step, averaged over the rows)
             $e['nodes'] += intdiv($n, $f['op_runs']);
             $e['cases'][$r['case'] . ' ' . $r['device']] = 1; $e['recipes'][$r['recipe_file']] = 1;
             unset($e);
@@ -109,7 +118,7 @@ foreach ($results as $r) {
 }
 uasort($hot, fn($a, $b) => [$a['named'], $b['ns']] <=> [$b['named'], $a['ns']]);
 $md .= "\n## Where the decode time goes without a named operation or a fast path\n\n"
-    . "Mean share of the decode step (of the nodes the profile lists: the 14 costliest per plan) by \"<skein op> > <ggml op> <type>\"; named = the recipe's standard-library call or a matmul. A recipe's own arithmetic that ggml runs as several nodes ranks here: a candidate for a named operation or a fused kernel (general pattern, never keyed on a recipe).\n\n"
+    . "Mean share of the decode step (of the nodes the profile lists: the 14 costliest per plan) by \"<skein op> > <ggml op> <type>\"; named = the recipe's standard-library call, a matmul, or a ggml kernel of its own (a composite: SWIGLU, FLASH_ATTN_EXT ...). The time of a node is its launch and its wait: on a GPU a small node costs about what a large one does, so the share follows the node count; on the CPU it is the node's own. A recipe's own arithmetic that ggml runs as several nodes ranks here: a candidate for a named operation or a fused kernel (general pattern, never keyed on a recipe).\n\n"
     . "| share | nodes/step | cases | recipes | skein op > ggml op | named |\n|---|---|---|---|---|---|\n";
 foreach (array_slice($hot, 0, 40, true) as $k => $e) $md .= sprintf("| %.1f%% | %d | %d | %d | %s | %s |\n", 100 * $e['ns'], $e['nodes'], count($e['cases']), count($e['recipes']), $k, $e['named'] ? 'yes' : 'no');
 file_put_contents("$outDir/corpus.md", $md);
