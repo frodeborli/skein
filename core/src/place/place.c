@@ -1197,6 +1197,20 @@ static bool param_on_host(const DLManagedTensorVersioned *t)
 static int32_t lookup_input(const sk_program *p, int32_t i)
 {
 	while (p->steps[i].kind == SK_STEP_OP && p->steps[i].op == SKOP_RESHAPE && p->steps[i].noperands >= 1) i = p->steps[i].operands[0];
+	/* (tp round 2) a concatenation along the first axis of such inputs: a coalesced run's indices, one input per call (run.cpp). Their rows
+	 * looked up part after part are the concatenation's; before, a coalesced prompt chunk of a Generator over three L4s took its 1 GB
+	 * embedding table onto the first GPU, past the project's budget there */
+	if (p->steps[i].kind == SK_STEP_OP && p->steps[i].op == SKOP_CONCAT && p->steps[i].noperands >= 1 && p->steps[i].niv >= 1 && p->steps[i].ndim >= 1) {
+		int64_t ax = p->steps[i].iv[0];
+		if (ax < 0) ax += p->steps[i].ndim;
+		if (ax != 0) return -1;
+		for (uint32_t j = 0; j < p->steps[i].noperands; j++) {   /* (inputs or their reshapes: one level) */
+			int32_t q = p->steps[i].operands[j];
+			while (p->steps[q].kind == SK_STEP_OP && p->steps[q].op == SKOP_RESHAPE && p->steps[q].noperands >= 1) q = p->steps[q].operands[0];
+			if (p->steps[q].kind != SK_STEP_INPUT) return -1;
+		}
+		return i;
+	}
 	return p->steps[i].kind == SK_STEP_INPUT ? i : -1;
 }
 

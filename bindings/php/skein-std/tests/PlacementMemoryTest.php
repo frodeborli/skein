@@ -142,8 +142,25 @@ t('placement memory (round 103): a Generator with slots over a project\'s device
         $g = new Skein\models\Generator(load($f, DType::Float32, project: $proj, slots: 'auto'), 64, ['backend' => 'auto', 'devices' => ['ggml:ggml-cpu:0']]);
         $out = [];
         foreach ($g->generate([1, 2, 3], 4) as $t) $out[] = $t;
-        check($g->slots >= 1 && $g->slots < 64 && count($out) === 4, "slots {$g->slots}, tokens " . json_encode($out));
+        // (tp round 2) the step graph as placed, pools and activations included, within the budget (it was `slots < 64`: the probe then charged a
+        // whole cache's activations and gave 5 slots; planned for one token, the 64 slots of 16 KB fit beside a run of 51 tokens a row)
+        $st = $proj->placement($g->graph(), (fn() => $this->slotPlanInputs($this->slots))->call($g))['stages'];
+        $planned = array_sum(array_map(fn($s) => $s['weights'] + $s['state'] + $s['activations'], $st));
+        check($g->slots >= 1 && count($out) === 4 && $planned <= 40000000, sprintf('slots %d, tokens %s, %.1f MB planned', $g->slots, json_encode($out), $planned / 1e6));
     } finally { @unlink($f); }
+});
+
+t('placement memory (tp round 2): a Generator with slot pools placed over a project\'s devices sizes its pools and its runs from a one-token step, and bounds a run\'s tokens by what the devices hold. The step was planned at the cache\'s length (each stage charged a whole-cache prompt\'s activations: Llama-3.1-8B over three 6 GB L4s fitted no slots), and a run\'s rows were bounded at slots x the prompt chunk whatever max_batch_tokens said. Here llama-tiny, 2 slots, a 4 MB budget: a one-token step and a run of some tens of tokens fit, a 256-token prompt\'s activations do not', function () {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: it needs the ggml plugin's CPU device)\n"; return; }
+    $dir = __DIR__ . '/data/llama-tiny';
+    $ref = new Skein\models\Generator(load($dir, DType::Float32), 256, ['backend' => 'ggml', 'device' => 'ggml-cpu:0']);
+    $want = [];
+    foreach ($ref->generate(range(1, 40), 6) as $t) $want[] = $t;
+    $g = new Skein\models\Generator(load($dir, DType::Float32, project: new Skein\Project('ggml:ggml-cpu:0=4000000'), slots: 2), 256, ['backend' => 'auto', 'devices' => ['ggml:ggml-cpu:0']]);
+    $out = [];
+    foreach ($g->generate(range(1, 40), 6) as $t) $out[] = $t;
+    check($out === $want, 'tokens ' . json_encode([$out, $want]));
+    check($g->slots === 2 && $g->maxBatchTokens > 0 && $g->chunk * $g->slots <= $g->maxBatchTokens, "slots {$g->slots}, chunk {$g->chunk}, max_batch_tokens {$g->maxBatchTokens}");
 });
 
 t('placement (round 103): a Generator with slots over several devices times the placement\'s plan and each device alone once and takes the fastest, cached in the tuning file: with a second device made slow (the ggml plugin\'s pass_delay_us, a simulated remote device), the other one is taken, and a second Generator reads the choice back', function () {

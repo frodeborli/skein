@@ -1073,7 +1073,12 @@ Round 99 (2026-11-30), deterministic plans, a free-memory note, and a load-indep
 - **Several devices**: graphs are split over several devices and projects share memory budgets ([docs/design/project.md](docs/design/project.md)).
 - **Budgets before allocation** (tp round 1): a plan's weights are checked against the project's budget on their device before the ggml plugin allocates them (they were checked when the run took its lease, after the compile had taken the memory: on lw1's shared L4s a model under a 6 GB budget asked for 28.6 GB). Test: tests/ggml/budget_before_alloc.phpt.
 - **Resident cut with a host lookup in front** (tp round 2): a model's second graph takes the split its first graph's weights already have, also when the program starts with a lookup only the host runs and there is no CPU target. Before, that cut failed, the decode step was placed anew around held weights (16 interleaved stages over three L4s), and the next prompt did not fit ("available 0.0 KB, 399.6 MB, 341.7 MB"). Test: place_resident_lookup_front.phpt.
-- **Open (tp round 1, lw1)**: with slots it does not fit 3 x 6.5 GB for Llama-3.1-8B BF16 (each stage given the prefill chunk's whole 1.53 GB activation estimate). runs/tp/round1.md.
+- **Slot pools over several devices** (tp round 2): a Generator with slots placed over a project's devices fits Llama-3.1-8B BF16 into 3 x 6 GB L4s (B = 4: 56.5 tok/s). Three causes, fixed:
+  - its pools were sized from a step planned at the cache's length (each stage charged a whole-cache prompt's 1.53 GB), now a one-token step;
+  - a run's tokens came from the one-token plan's tightest device (64 tokens) and the rule of thumb per token, and the step graph was bounded at slots x the prompt chunk whatever that said: now the devices' room together, the planner's activations per token, and the row bound slots x chunk <= max_batch_tokens;
+  - a coalesced run's indices (a concatenation of the calls' inputs) were not seen as a lookup's, and the 1 GB embedding table went to the first GPU: ggml-cuda maps it, libskein's front looks it up on the host.
+
+  Tests: PlacementMemoryTest (tp round 2), lookup_concat_indices.phpt.
 - **Lookup-table rule** (rounds 67–68): a table the graph only looks rows up in stays in host memory, and each run sends only the rows it reads. Block-quantised GGUF tables are included. Tied embeddings stay on the device. In round 67's memory gate:
   - The 27B held 2425.0 MB less (the table's size), with identical tokens.
   - An untied Qwen3-0.6B held 296.8 MB less, with identical tokens.

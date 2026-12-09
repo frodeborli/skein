@@ -2462,7 +2462,14 @@ struct Tr {
 		std::vector<bool> out(p->nsteps, false);
 		for (uint32_t k = 0; k < p->noutputs; k++) out[p->outputs[k]] = true;
 		auto from_input = [&](int32_t q) {   /* (the indices an input's, as libskein's rule for a table kept in host memory has them: placement.cpp) */
+			auto input = [&](int32_t x) { while (p->steps[x].kind == SK_STEP_OP && p->steps[x].op == SKOP_RESHAPE) x = p->steps[x].operands[0]; return p->steps[x].kind == SK_STEP_INPUT; };
 			while (p->steps[q].kind == SK_STEP_OP && p->steps[q].op == SKOP_RESHAPE) q = p->steps[q].operands[0];
+			/* (tp round 2) or a concatenation of inputs: a coalesced run's indices, one input per call (libskein's dynamic batching). Not seen as
+			 * one, a coalesced prompt chunk of a Generator over three L4s uploaded its 1 GB embedding table to the first, past the project's budget */
+			if (p->steps[q].kind == SK_STEP_OP && p->steps[q].op == SKOP_CONCAT && p->steps[q].noperands) {
+				for (uint32_t j = 0; j < p->steps[q].noperands; j++) if (!input(p->steps[q].operands[j])) return false;
+				return true;
+			}
 			return p->steps[q].kind == SK_STEP_INPUT;
 		};
 		auto a_take = [&](int32_t r, uint32_t j) { const sk_step &t = p->steps[r]; return t.kind == SK_STEP_OP && t.op == SKOP_TAKE && j == 0 && t.niv >= 1 && t.iv[0] == 0 && from_input(t.operands[1]); };

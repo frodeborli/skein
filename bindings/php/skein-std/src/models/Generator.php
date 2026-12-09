@@ -572,6 +572,8 @@ final class Generator
     private array $slotArgs = [];
     /** the prompt tokens per run asked for (option prefillChunk) */
     private int $chunkAsked = 512;
+    /** the step graph's bound of a row's tokens (its dimension seq): the prompt's chunk at most */
+    private int $seqBound = 512;
 
     private function initSlots(int|string $setting, string $backend, array $opts): void
     {
@@ -587,22 +589,43 @@ final class Generator
             // model's quantised weights were counted dequantised to Float32, 100 GB for a 27B Q4_K_M: a remote device with room for that took every
             // layer, and the local GPU's stage was planned with no room for activations)
             $tmp = new \Skein\Project($this->project->settings()['devices']['value'] ?? [], backend: $backend, options: $opts);
-            $one = $this->model->decoder($this->cacheLen, $this->embedInGraph, $this->sampleK, 1);
-            $tmp->add($one, ...['numerics' => $this->model->numerics] + $this->model->graphSettings());
-            $plan = $tmp->placement($one, $this->slotPlanInputs(1));
-            $avail = [];
+            // (tp round 2) bounded to that one token: unbounded, its sequence was planned at the cache's length, and every stage was charged a
+            // whole-cache prompt's activations (1.53 GB each for Llama-3.1-8B over three L4s: no slots fitted 3 x 6 GB)
+            $probe = function (int $seq) use ($tmp) {
+                $one = $this->model->decoder($this->cacheLen, $this->embedInGraph, $this->sampleK, 1)->withDimensions(['batch' => 1, 'seq' => $seq]);
+                $tmp->add($one, ...['numerics' => $this->model->numerics] + $this->model->graphSettings());
+                return $tmp->placement($one, $this->slotPlanInputs(1));
+            };
+            $actsOf = function (array $plan) {   // (each device's activations: the largest of its stages')
+                $a = [];
+                foreach ($plan['stages'] as $st) if (empty($st['host_in_place'])) $a[$st['target']] = max($a[$st['target']] ?? 0, (int)$st['activations']);
+                return array_sum($a);
+            };
+            $plan = $probe(1);
+            // (tp round 2) the room of the devices together, then shared evenly: this one-token plan packs the weights up to each device's limit (a
+            // device was left no room at all, and a run was capped at 64 tokens), and the step graph is placed again with its own activations
+            $dev = []; $nst = 0;
             foreach ($plan['stages'] as $st) {
                 if (!empty($st['host_in_place'])) continue;   // (a gather on the host: part of the pipeline stage after it)
-                $room = (int)($st['available'] * 0.9) - (int)$st['weights'] - (int)$st['activations'];   // (round 103: its activations are planned there too)
-                $avail[] = [$room, max(1, (int)$st['state'])];
+                $nst++;
+                $d = &$dev[$st['target']];
+                $d ??= ['available' => (int)$st['available'], 'weights' => 0, 'activations' => 0, 'state' => 0];
+                $d['weights'] += (int)$st['weights'];
+                $d['activations'] = max($d['activations'], (int)$st['activations']);   // (round 103: its activations are planned there too)
+                $d['state'] += (int)$st['state'];
+                unset($d);
             }
-            if ($setting === 'auto') {
-                $setting = 64;
-                foreach ($avail as [$room, $per]) $setting = min($setting, intdiv(max(0, $room), $per));
-            }
+            $room = 0; $per = 0;
+            foreach ($dev as $d) { $room += (int)($d['available'] * 0.9) - $d['weights'] - $d['activations']; $per += $d['state']; }
+            $per = max(1, $per);
+            if ($setting === 'auto') $setting = (int)min(64, intdiv(max(0, $room), $per));
             $slots = (int)$setting;
-            $tokensFor = [];
-            foreach ($avail as $i => [$room, $per]) $tokensFor[$i] = (int)max(64, min(8192, intdiv(max(0, $room - $slots * $per), $perToken)));
+            // (tp round 2) a token's activations on the devices together, as the planner counts them (a 64-token step against the one-token one), at
+            // least the rule of thumb: the rule alone (4 KB a token for a tiny Llama, the planner 23 KB) let a run hold more tokens than fitted
+            $n = max(2, min(64, $this->cacheLen));
+            $slope = intdiv(max(0, $actsOf($probe($n)) - $actsOf($plan)), $n - 1);
+            $tokens = (int)max(64, min(8192, intdiv(max(0, $room - $slots * $per), max($perToken, $slope))));
+            $tokensFor = array_fill(0, $nst, $tokens);
         } else {
             $slots = $setting;
             if ($slots === 'auto') {   // as many as fit: the device's memory less the weights and a tenth, at most 64
@@ -644,7 +667,14 @@ final class Generator
         }
         // (round 103) its sizes bounded as its runs have them: at most a row per slot, and a prompt's chunk at most (the placement plans memory for
         // the bounds; unbounded, it took 64 x 64 tokens a run, 2 GB of activations for Qwen3.8-27B)
-        $this->graph = $this->made(static fn(CausalLM $m, self $g) => $m->decoder($g->cacheLen, $g->embedInGraph, $g->sampleK, $g->slots)->withDimensions(['batch' => $g->slots, 'seq' => max(1, min($g->chunkAsked, $g->cacheLen))]), $backend, $opts); $this->frontless = null;
+        // (tp round 2) a pipeline: a row's tokens bounded so that a run of every slot stays within max_batch_tokens, and a prompt's chunk with them. Each
+        // stage holds a run's activations of its own; bounded at slots x the chunk (2048 tokens) they took 3 x 1 GB of three 6 GB L4s
+        $this->seqBound = max(1, min($this->chunkAsked, $this->cacheLen));
+        if ($tokensFor !== null) {
+            $mbt = (int)($this->source->setting('maxBatchTokens') ?? $opts['max_batch_tokens'] ?? $this->defaults['max_batch_tokens'] ?? 0);
+            if ($mbt > 0) $this->seqBound = max(1, min($this->seqBound, intdiv($mbt, $slots)));
+        }
+        $this->graph = $this->made(static fn(CausalLM $m, self $g) => $m->decoder($g->cacheLen, $g->embedInGraph, $g->sampleK, $g->slots)->withDimensions(['batch' => $g->slots, 'seq' => $g->seqBound]), $backend, $opts); $this->frontless = null;
         $spec = [];
         foreach ($this->model->stateSpec($this->cacheLen) as $name => [$dt, $shape]) {
             $shape[0] = $slots;
@@ -684,7 +714,7 @@ final class Generator
     private function syncChunk(): void
     {
         $this->maxBatchTokens = (int)($this->project->settings($this->graph)['max_batch_tokens']['value'] ?? 0);
-        $this->chunk = max(1, min($this->chunkAsked, $this->maxLen, $this->maxBatchTokens > 0 ? $this->maxBatchTokens : PHP_INT_MAX));
+        $this->chunk = max(1, min($this->chunkAsked, $this->seqBound, $this->maxLen, $this->maxBatchTokens > 0 ? $this->maxBatchTokens : PHP_INT_MAX));
     }
 
     /**
