@@ -20,7 +20,7 @@ constexpr int64_t TP_CB = 1 << 17;        /* floats of a block's round (512 KB) 
 constexpr int TP_MAX = 16;                /* devices of a group */
 
 struct TpErr {
-	volatile int32_t code;                /* 0: none; 1: a rank waited past its timeout */
+	volatile int32_t code;                /* 0: none; 1: a rank waited past its timeout; 2: a rank failed on its own (missing) */
 	volatile int32_t waiting, missing, point;
 	volatile int64_t round, ms;
 };
@@ -61,6 +61,7 @@ bool tp_group_error(int64_t id, char *msg, size_t n);   /* true (msg set) when t
 extern "C" {
 void skein_ggml_tp_reset(int64_t id);     /* the counters and flags of every rank back to the start, the error cleared (no run of the group in flight) */
 void skein_ggml_tp_release(int64_t id);   /* the group's memory freed */
+void skein_ggml_tp_fail(int64_t id, int k, int rank);   /* a device failed on its own: the others stop */
 #ifdef SKEIN_GGML_CUDA_KERNELS
 void *skein_tp_pinned_alloc(size_t bytes);
 void skein_tp_pinned_free(void *p);

@@ -88,6 +88,7 @@ struct Group {
 	int k = 0;
 	int64_t timeout_ms = 60000;
 	int late_rank = -1;   /* (option tp_test_late_rank: a test keeps that device from the group's first run: it never arrives) */
+	int fail_rank = -1;   /* (option tp_test_fail_rank: in the group's first run that device fails on its own, before it runs) */
 	int64_t id = 0;       /* device collectives: the group's id in the ggml plugin (0: host callbacks) */
 	std::mutex mu;
 	std::condition_variable cv;
@@ -973,6 +974,7 @@ std::shared_ptr<TpPlan> make_plan(sk_graph *g, const std::vector<uint32_t> &req,
 	std::string to = opt_value(g, "tp_timeout_ms"), lr = opt_value(g, "tp_test_late_rank");
 	if (!to.empty()) pl->grp->timeout_ms = std::max<int64_t>(1, strtoll(to.c_str(), nullptr, 10));
 	if (!lr.empty()) pl->grp->late_rank = (int)strtol(lr.c_str(), nullptr, 10);
+	if (std::string fr = opt_value(g, "tp_test_fail_rank"); !fr.empty()) pl->grp->fail_rank = (int)strtol(fr.c_str(), nullptr, 10);
 	{   /* device collectives (the ggml plugin's, through pinned host memory: tp round 3): every device a ggml device, none listed twice (two parts on one
 		 * device take turns there: one would wait at a collective for the other, which cannot start), unless tp_collectives says 'host' */
 		std::string mode = opt_value(g, "tp_collectives");
@@ -994,7 +996,7 @@ std::shared_ptr<TpPlan> make_plan(sk_graph *g, const std::vector<uint32_t> &req,
 		Part &p = *pp;
 		p.ctx = g->ctx; p.k = k;
 		p.grp = std::make_shared<Group>();
-		p.grp->k = k; p.grp->timeout_ms = pl->grp->timeout_ms; p.grp->late_rank = pl->grp->late_rank; p.grp->id = pl->grp->id;
+		p.grp->k = k; p.grp->timeout_ms = pl->grp->timeout_ms; p.grp->late_rank = pl->grp->late_rank; p.grp->fail_rank = pl->grp->fail_rank; p.grp->id = pl->grp->id;
 		for (auto &a : alias) p.aliased.insert(a.second);
 		if (!p.run(outs)) { fail(SK_E_VALUE, "The placement 'tensor': %s", p.err.c_str()); return nullptr; }
 		res_of_out.assign(req.size(), -1);
@@ -1046,7 +1048,7 @@ std::shared_ptr<TpPlan> make_plan(sk_graph *g, const std::vector<uint32_t> &req,
 		std::vector<std::string> keep;
 		for (const std::string &o : s->options) {
 			std::string kk = o.substr(0, o.find('='));
-			if (kk == "devices" || kk == "placement" || kk == "device" || kk == "tp_timeout_ms" || kk == "tp_test_late_rank" || kk == "tp_collectives") continue;
+			if (kk == "devices" || kk == "placement" || kk == "device" || kk == "tp_timeout_ms" || kk == "tp_test_late_rank" || kk == "tp_test_fail_rank" || kk == "tp_collectives") continue;
 			keep.push_back(o);
 		}
 		if (c != std::string::npos) keep.push_back("device=\"" + dev.substr(c + 1) + "\"");
@@ -1312,7 +1314,8 @@ sk_status tp_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const st
 		ro.flags = 0;   /* (no deferred run, no gathering of calls: every part runs now and is waited for; a device collective's error is read after the run) */
 		if (d == grp.late_rank && run_no == 1) return SK_OK;   /* (the test of a device that never arrives: in the group's first run it does not run at all) */
 		sk_job *j = nullptr;
-		sk_status s = sk_run(pl->shards[(size_t)d], bs[(size_t)d].data(), bs[(size_t)d].size(), &ro, &j);
+		sk_status s = d == grp.fail_rank && run_no == 1 ? fail(SK_E_DEVICE, "test failure (option tp_test_fail_rank)")
+		                                                : sk_run(pl->shards[(size_t)d], bs[(size_t)d].data(), bs[(size_t)d].size(), &ro, &j);
 		if (s == SK_OK && !jo) {
 			sk_job_state js;
 			s = sk_job_wait(j, -1, &js);
@@ -1321,6 +1324,10 @@ sk_status tp_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const st
 		} else if (s == SK_OK) *jo = j;
 		if (s != SK_OK) {
 			if (msg[(size_t)d].empty()) msg[(size_t)d] = last_error()->message;
+			if (grp.id) {   /* (the others stop waiting for this device: the group's error in the plugin) */
+				void *f = nullptr;
+				if (sk_plugin_symbol(g->ctx, "ggml", "skein_ggml_tp_fail", &f) == SK_OK && f) ((void (*)(int64_t, int, int))f)(grp.id, k, d);
+			}
 			std::lock_guard<std::mutex> l(grp.mu);
 			grp.fail_all("device " + std::to_string(d) + " (" + pl->devices[(size_t)d] + ") failed: " + msg[(size_t)d]);
 		}
@@ -1329,8 +1336,7 @@ sk_status tp_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const st
 	std::vector<std::thread> th;
 	for (int d = 1; d < k; d++) th.emplace_back([&, d] { st[(size_t)d] = rank_run(d, nullptr); });
 	st[0] = rank_run(0, out);
-	for (auto &t : th) t.join();
-	if (st[0] == SK_OK && *out) {   /* (rank 0's job, waited for too: a run that failed in it fails the group, which is reset) */
+	if (st[0] == SK_OK && *out) {   /* (rank 0's job, waited for (and its host work pumped) while the others run: a run that failed in it fails the group, which is reset) */
 		sk_job_state js;
 		sk_status ws = sk_job_wait(*out, -1, &js);   /* (a failed job: its error's status, the state FAILED) */
 		if (js == SK_JOB_FAILED || ws != SK_OK) {
@@ -1338,10 +1344,12 @@ sk_status tp_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const st
 			sk_job_error(*out, &e);
 			st[0] = e.status != SK_OK ? e.status : SK_E_BACKEND;
 			msg[0] = e.message ? e.message : "";
+			if (grp.id) { void *f = nullptr; if (sk_plugin_symbol(g->ctx, "ggml", "skein_ggml_tp_fail", &f) == SK_OK && f) ((void (*)(int64_t, int, int))f)(grp.id, k, 0); }
 			std::lock_guard<std::mutex> l(grp.mu);
 			grp.fail_all("device 0 (" + pl->devices[0] + ") failed: " + msg[0]);
 		}
 	}
+	for (auto &t : th) t.join();
 	for (int d = 0; d < k; d++)
 		if (st[(size_t)d] != SK_OK) {
 			if (*out) { sk_job_release(*out); *out = nullptr; }
@@ -1349,9 +1357,9 @@ sk_status tp_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const st
 				void *f = nullptr;
 				if (sk_plugin_symbol(g->ctx, "ggml", "skein_ggml_tp_reset", &f) == SK_OK && f) ((void (*)(int64_t))f)(grp.id);
 			}
-			std::string why;
-			{ std::lock_guard<std::mutex> l(grp.mu); why = grp.why; }
-			return fail(st[(size_t)d], "tensor-parallel run over %d devices failed: %s", k, why.empty() ? msg[(size_t)d].c_str() : why.c_str());
+			std::string why;   /* (every device's own error: the first to fail is not always the first reported) */
+			for (int q = 0; q < k; q++) if (st[(size_t)q] != SK_OK) why += (why.empty() ? "" : "; ") + std::string("device ") + std::to_string(q) + " (" + pl->devices[(size_t)q] + "): " + msg[(size_t)q];
+			return fail(st[(size_t)d], "tensor-parallel run over %d devices failed: %s", k, why.c_str());
 		}
 	return SK_OK;
 }

@@ -86,7 +86,7 @@ t('tensor parallelism (tp round 3): a Generator over ggml-cpu x 3 with the place
     }
 });
 
-t('tensor parallelism (tp round 3): device collectives (the ggml plugin\'s, through pinned host memory) over ggml-cuda:0 and ggml-cpu:0, the GPU\'s kernel against the CPU\'s host code of the same protocol: an MLP\'s all-reduce and an all-gather give the reference\'s values, run after run; a device that never arrives (either one) fails the run within its timeout, naming it, and nothing waits for ever; the same group, reset, runs right after its failure', function () {
+t('tensor parallelism (tp round 3): device collectives (the ggml plugin\'s, through pinned host memory) over ggml-cuda:0 and ggml-cpu:0, the GPU\'s kernel against the CPU\'s host code of the same protocol: an MLP\'s all-reduce and an all-gather give the reference\'s values, run after run; a device that never arrives (either one) fails the run within its timeout, naming it, and nothing waits for ever; a device that fails on its own stops the others at once; the same group, reset, runs right after its failure', function () {
     $ggml = Skein\backends()['ggml'] ?? [];
     if (!in_array('ggml-cpu:0', $ggml, true) || !in_array('ggml-cuda:0', $ggml, true)) { echo "     (skipped: it needs ggml-cuda:0 and ggml-cpu:0)\n"; return; }
     $devs = ['ggml:ggml-cuda:0', 'ggml:ggml-cpu:0'];
@@ -113,6 +113,17 @@ t('tensor parallelism (tp round 3): device collectives (the ggml plugin\'s, thro
         $msg = 'ran';
         try { $q->compute($G1, $in); } catch (Throwable $e) { $msg = $e->getMessage(); }
         check(microtime(true) - $t0 < 10 && preg_match("/waited 300 ms at collective \\d+ .*for device $late, which never arrived/", $msg), sprintf('late %d after %.2f s: %s', $late, microtime(true) - $t0, $msg));
+    }
+    // (a device that fails on its own stops the others at once, not after their timeout; both devices' errors are told)
+    foreach ([1, 0] as $bad) {
+        $q = new Project(backend: 'auto', options: ['devices' => $devs, 'placement' => 'tensor', 'tp_timeout_ms' => 60000, 'tp_test_fail_rank' => $bad]);
+        $G2 = new Skein\Graph(['y' => $y]);
+        $t0 = microtime(true);
+        $msg = 'ran';
+        try { $q->compute($G2, $in); } catch (Throwable $e) { $msg = $e->getMessage(); }
+        check(microtime(true) - $t0 < 10 && str_contains($msg, "device $bad (") && str_contains($msg, 'tp_test_fail_rank'), sprintf('fail %d after %.2f s: %s', $bad, microtime(true) - $t0, $msg));
+        try { $after = $q->compute($G2, $in)[0]->toArray(); } catch (Throwable $e) { check(false, "fail $bad, the next run: " . $e->getMessage()); }
+        check($diff($after, $ref[0]) < 1e-4, "fail $bad, the next run: " . $diff($after, $ref[0]));
     }
     // (the hook makes the group's first run late only: the same group, reset, runs the second)
     $q = new Project(backend: 'auto', options: ['devices' => $devs, 'placement' => 'tensor', 'tp_timeout_ms' => 300, 'tp_test_late_rank' => 1]);

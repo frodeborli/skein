@@ -51,6 +51,7 @@ bool tp_group_error(int64_t id, char *msg, size_t n)
 	const TpErr *e = it->second->err;
 	std::atomic_thread_fence(std::memory_order_acquire);
 	if (!e->code) return false;
+	if (e->code == 2) { snprintf(msg, n, "device %d failed (its own error ends its run), so the group stopped", e->missing); return true; }
 	snprintf(msg, n, "device %d waited %lld ms at collective %d (round %lld) for device %d, which never arrived (option tp_timeout_ms)", e->waiting, (long long)e->ms, e->point,
 	         (long long)e->round, e->missing);
 	return true;
@@ -68,6 +69,20 @@ extern "C" __attribute__((visibility("default"))) void skein_ggml_tp_reset(int64
 #ifdef SKEIN_GGML_CUDA_KERNELS
 	skein_tp_dev_reset(id);
 #endif
+}
+
+/* a device of the group failed on its own: the group's error, so that the others stop waiting for it (the group made here when no device has
+ * reached a collective yet: a device that fails before its first run would otherwise leave the others waiting out their timeout) */
+extern "C" __attribute__((visibility("default"))) void skein_ggml_tp_fail(int64_t id, int k, int rank)
+{
+	TpGroup *g = tp_group(id, k);
+	if (!g) return;
+	std::lock_guard<std::mutex> l(g_tp_mu);
+	TpErr *e = g->err;
+	if (e->code) return;
+	e->waiting = -1; e->missing = rank; e->point = -1; e->round = 0; e->ms = 0;
+	std::atomic_thread_fence(std::memory_order_seq_cst);
+	e->code = 2;
 }
 
 extern "C" __attribute__((visibility("default"))) void skein_ggml_tp_release(int64_t id)
