@@ -406,6 +406,13 @@ Round 91 (2026-11-22), Skein's own quantised product for 1 to 16 rows (docs/desi
   383.1/383.8 -> 380.5/389.0, B = 16 578.1/581.3 -> 583.8/590.2; B = 1 unchanged. ggml's own fusions (MUL_MAT, MUL_MAT, GLU) now apply where
   the copies kept them apart: with GGML_CUDA_DISABLE_FUSION=1 the batched tokens are bit-identical to round 9's. The device loop and
   generateBatch() run their steps as prepared calls too. backend_info view_copies; `tests/ggml/view_copies.phpt`.
+- A CUDA graph the device has not the memory to make never ends the process (ternary round 11, issue #6): an out-of-memory instantiate or
+  upload of a run's graph is caught (the run is computed without a graph; after 3 failures the plan stops capturing), and before a capture
+  the plugin keeps the device's graphs inside a budget (option graph_budget, 256 MiB, inside the CUDA workspace the placement keeps),
+  letting go of the least recently run plans' graphs, or runs without one. ggml-cuda's own per-part graphs are turned off for a plan when the
+  device is short, before ggml's own abort could be reached. About 2-2.7 KB of device memory a node (8 MiB at 4,221 nodes). plan_info
+  run_graph_exec_bytes, _held_bytes, _fails, _skips, _lets, run_ggml_graphs_off; option graph_test= forces a failure. Decode unchanged
+  (runs/ternary/round11.md). `tests/ggml/graph_memory.phpt`.
 - One CUDA graph a run for a plan with own nodes (option run_graph, default on; SKEIN_GGML_RUN_GRAPHS=0 off process-wide): ggml-cuda's
   own graphs are off for that plan's parts only (a flag of ggml's per part, set before each), other plans keep ggml's graphs. Decode
   tok/s, two runs each, on against off: AWQ 38.5/72.3/136.3/242.4/365.9 against 37.9/70.5/131.8/232.4/352.1 at B = 1/2/4/8/16;
