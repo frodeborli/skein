@@ -67,7 +67,7 @@ typedef struct pl_target {
 	double probe_hop_s;
 	/* measured on first use when the profile has no entry for it (probe; remembered in the cache directory): memory bandwidth B/s, Float32 and
 	 * Float16 product op/s, the cost of one run in seconds (0: not measured) */
-	double probe_bw, probe_tput[2], probe_ovh;
+	double probe_bw, probe_mv, probe_tput[2], probe_ovh;
 	bool probed;
 	bool failed;                /* left out after a failure at run time */
 	bool simulated;

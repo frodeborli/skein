@@ -484,6 +484,30 @@ static uint64_t folded_bytes(const pctx *c, int32_t i)
 	return step_bytes(c, &p->steps[i], true);
 }
 
+/* (archs round 12) the share of a step's bytes that a backend really reads when the step is part of a quantised weight's chain (take of rows, cast to a
+ * float type, reshape, permute) that its products read as the blocks (the numerics where folded_bytes() keeps them so): the quantised bits over the
+ * float type's, else 1. A Float32 result of the cast is never made there, so counting it at its Float32 size made the experts of a mixture on a CPU
+ * seven times too costly for the cost model (gpt-oss-20b: 4.25 bits against 32), and the placement that keeps them on the CPU look slower than it is */
+static double quant_read_share(const pctx *c, int32_t i)
+{
+	const sk_program *p = c->in->p;
+	int32_t k = i;
+	int qdt = -1;
+	if (!(p->numerics == SK_NUMERICS_LLAMACPP || p->numerics == SK_NUMERICS_MIXED || (p->numerics == SK_NUMERICS_AUTO && p->prefer == 1))) return 1.0;
+	for (int depth = 0; depth < 16 && k >= 0 && p->steps[k].kind == SK_STEP_OP && p->steps[k].noperands >= 1; depth++) {
+		const sk_step *s = &p->steps[k];
+		const sk_step *o = &p->steps[s->operands[0]];
+		if (s->op == SKOP_CAST && SK_DTYPE_IS_QUANT(o->dtype)) qdt = o->dtype;
+		else if (s->op != SKOP_CAST && s->op != SKOP_RESHAPE && s->op != SKOP_PERMUTE_DIMS && s->op != SKOP_TAKE) return 1.0;
+		k = s->operands[0];
+	}
+	if (qdt < 0 || k < 0 || p->steps[k].kind != SK_STEP_PARAM) return 1.0;
+	{
+		uint32_t qb = pl_dt_bits(qdt), fb = pl_dt_bits(p->steps[i].dtype);
+		return qb && fb && qb < fb ? (double)qb / (double)fb : 1.0;
+	}
+}
+
 /* (widen round 6) the param a folded step i is, as the products that read it hold it: permutes and reshapes of a param, with at most one widening of
  * a Float16 or BFloat16 param to Float32, read only by products (directly or through such steps). A backend's products read the weight as it is
  * held (ggml: the narrow weight, or a transposed copy for the run); counted as the param, once. -1: another constant. Counted at the size of
@@ -822,6 +846,7 @@ typedef struct {
 	const pl_prof *pr;                 /* nd profiles */
 	uint32_t maxops[33];               /* per device: the most operations a block may have (0: any) */
 	double pen;                        /* what a block costs besides its time: a gain has to be worth it */
+	bool rev;                          /* (archs round 13) the monotone order is the devices' reverse: the last listed device runs the first block */
 } dpc;
 
 static double hop_time(const dpc *x, int a, int b, uint64_t bytes)
@@ -889,7 +914,7 @@ static bool run_dp(const dpc *x, bool monotone, const uint64_t *usable, const do
 					double fp = f[(size_t)i * D + q];
 
 					if ((q == d && !(d < (int)x->nd && x->maxops[d])) || fp == INFINITY) continue;   /* (one device twice in a row: only when its blocks are bounded) */
-					if (monotone && q < (int)x->nd && d < (int)x->nd && q > d) continue;
+					if (monotone && q < (int)x->nd && d < (int)x->nd && (x->rev ? q < d : q > d)) continue;
 					cost = fp + bc + x->pen + hop_time(x, q, d, x->c->cross_typ[x->cand[i]]);
 					if (cost < f[(size_t)j * D + d]) { f[(size_t)j * D + d] = cost; pi[(size_t)j * D + d] = (int32_t)i; pd[(size_t)j * D + d] = q; }
 				}
@@ -1457,7 +1482,8 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 				}
 				for (uint32_t q = 0; q < c.n; q++) {
 					const sk_step *s = &p->steps[c.op_step[q]];
-					uint64_t touch = cc->bytes_typ[q];
+					const double own_share = quant_read_share(cc, c.op_step[q]);   /* (a step of a quantised weight's chain: its rows' blocks are what is read) */
+					uint64_t touch = (uint64_t)((double)cc->bytes_typ[q] * own_share);
 					double flops = 0;
 					int cls = 0;
 
@@ -1465,7 +1491,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 						const sk_step *o = &p->steps[s->operands[j]];
 
 						if (s->op == SKOP_TAKE && j == 0) continue;   /* only the selected rows are read */
-						touch += o->kind == SK_STEP_PARAM ? cc->param_bytes[o->index] : (o->kind == SK_STEP_INPUT || (o->kind == SK_STEP_OP && (cc->step_pos[s->operands[j]] >= 0 || (in->off && in->off[s->operands[j]])))) ? step_bytes(cc, o, false) : 0;
+						touch += o->kind == SK_STEP_PARAM ? cc->param_bytes[o->index] : (o->kind == SK_STEP_INPUT || (o->kind == SK_STEP_OP && (cc->step_pos[s->operands[j]] >= 0 || (in->off && in->off[s->operands[j]])))) ? (uint64_t)((double)step_bytes(cc, o, false) * (o->kind == SK_STEP_OP ? quant_read_share(cc, s->operands[j]) : 1.0)) : 0;
 					}
 					if ((s->op == SKOP_MATMUL || s->op == SKOP_CONV2D) && s->noperands >= 2) {   /* (conv2d: a product of K = C / groups x KH x KW per result) */
 						const sk_step *a0 = &p->steps[s->operands[0]], *w1 = &p->steps[s->operands[1]];
@@ -1475,12 +1501,19 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 						flops = 2.0 * (double)oe * (double)k;
 						cls = s->dtype == SK_FLOAT16 || s->dtype == SK_BFLOAT16 ? 1 : (s->dtype == SK_INT8 || s->dtype == SK_UINT8) ? 2 : 0;
 					}
+					/* (archs round 13) a step of a quantised weight's chain that the products read as blocks (cast to a float type, permute, reshape of
+					 * the rows taken) is never run: the product reads the blocks, once. Counted as steps that move the rows, a mixture's expert products
+					 * cost three times their reads and the plan that keeps them on the host looked 20 times slower than it is */
+					const bool folded_chain = own_share < 1.0 && (s->op == SKOP_CAST || s->op == SKOP_PERMUTE_DIMS || s->op == SKOP_RESHAPE);
 					for (uint32_t d = 0; d <= nd; d++) {
 						const pl_prof *pf = d < nd ? &pr[d] : &pr_host;
 						double bw = pf->opbw[s->op] > 0 ? pf->opbw[s->op] : pf->bw;
+						if (folded_chain) { if (wi == 0) bad[d * W + q + 1] = bad[d * W + q] + ((allow[q] >> d) & 1u ? 0u : 1u); continue; }
 						double tc = flops > 0 && pf->tput[cls] > 0 ? flops / pf->tput[cls] : 0, tm = bw > 0 ? (double)touch / bw : 0;
 
 						tp[d * W + q + 1] += weight * ((tc > tm ? tc : tm) + pf->op_lat);
+						if (d < nd && wi == 0 && getenv("SKEIN_PLACE_DEBUG") && getenv("SKEIN_PLACE_DEBUG")[0] == '3' && q >= 57 && q < 86 && (tc > tm ? tc : tm) > 5e-4)
+							fprintf(stderr, "placement: op %u (%s) dev %u: touch %.1f MB, out %.1f MB, flops %.2g, tc %.3f ms, tm %.3f ms (bw %.1f GB/s)\n", q, pl_op_name(s->op), d, touch / 1e6, cc->bytes_typ[q] / 1e6, flops, tc * 1e3, tm * 1e3, bw / 1e9);
 						if (in->decomp_ops && d < nd) {   /* the target runs the step's decomposition: its operations and what they move */
 							size_t k = (size_t)c.op_step[q] * nd + d;
 							tp[d * W + q + 1] += weight * ((double)in->decomp_ops[k] * pf->op_lat + (bw > 0 ? (double)in->decomp_bytes[k] / bw : 0));
@@ -1636,6 +1669,15 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 			if (!single && in->mode == PL_PLACE_SINGLE) { efree(u1); c.in_place_on = true; fit_error(&c, devs, nd, is_output, host_take, allow, err, errlen, &out->fit_detail); goto done_dp; }
 			if (in->mode != PL_PLACE_SINGLE) {
 				have_mono = search(&x, true, &lim, blks_m, &nb_m, &cost_m);
+				if (nd > 1) {   /* (archs round 13) the devices in the other order too: the cheapest of two chains of two blocks is as often the one that starts on the host (gpt-oss-20b: the half of the layers whose experts do not fit the GPU first, the other half and the head on the GPU) */
+					dpc xr = x;
+					blk br2[256];
+					uint32_t nr2 = 0;
+					double cr2 = INFINITY;
+
+					xr.rev = true;
+					if (search(&xr, true, &lim, br2, &nr2, &cr2) && (!have_mono || cr2 < cost_m)) { memcpy(blks_m, br2, nr2 * sizeof(blk)); nb_m = nr2; cost_m = cr2; have_mono = true; }
+				}
 				have_free = nd > 1 && search(&x, false, &lim, blks_f, &nb_f, &cost_f);
 			}
 			blk br[256];
@@ -1652,7 +1694,17 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 				if (have_mono && pick == 0 && cost_m < 0.9 * cur) { pick = 1; cur = cost_m; }
 				if (have_free && pick != 2 && cost_f < 0.9 * cur) { pick = 2; cur = cost_f; }
 				if (have_res && pick != 3 && cost_r <= cur) { pick = 3; cur = cost_r; }   /* (archs round 9) the split the held weights already have, when it costs no more */
-				if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: costs: one device %.6f s, monotone %.6f s (%u blocks), interleaved %.6f s (%u blocks), picked %s\n", single ? best_single : INFINITY, have_mono ? cost_m : INFINITY, nb_m, have_free ? cost_f : INFINITY, nb_f, pick == 0 ? "one device" : pick == 1 ? "monotone" : pick == 2 ? "interleaved" : "resident");
+				if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: costs (E_typ %llu, %u ops): one device %.6f s, monotone %.6f s (%u blocks), interleaved %.6f s (%u blocks), picked %s\n", (unsigned long long)c.E_typ, c.n, single ? best_single : INFINITY, have_mono ? cost_m : INFINITY, nb_m, have_free ? cost_f : INFINITY, nb_f, pick == 0 ? "one device" : pick == 1 ? "monotone" : pick == 2 ? "interleaved" : "resident");
+				if (getenv("SKEIN_PLACE_DEBUG") && getenv("SKEIN_PLACE_DEBUG")[0] == '2') {   /* the blocks of the candidates */
+					for (int w = 0; w < 2; w++) {
+						const blk *bb = w ? blks_f : blks_m;
+						uint32_t nn = w ? nb_f : nb_m;
+						if (!(w ? have_free : have_mono)) continue;
+						fprintf(stderr, "placement: %s plan:", w ? "interleaved" : "monotone");
+						for (uint32_t k = 0; k < nn && k < 12; k++) fprintf(stderr, " [dev %d ops %u-%u %.2f GB %.1f ms]", bb[k].dev, cand[bb[k].first], cand[bb[k].last], bb[k].dev < (int)nd ? blk_mem(&x, bb[k].dev, bb[k].first, bb[k].last) / 1e9 : 0.0, block_time(&x, bb[k].dev, bb[k].first, bb[k].last) * 1e3);
+						fprintf(stderr, "%s\n", nn > 12 ? " ..." : "");
+					}
+				}
 				if (getenv("SKEIN_PLACE_DEBUG") && have_res) fprintf(stderr, "placement: the resident cut (%u blocks) costs %.6f s, the best other plan %.6f s%s\n", nbr, cost_r, single ? best_single : have_mono ? cost_m : cost_f, pick == 3 ? ": taken" : "");
 				if (pick == 0) { memcpy(blks, bs, nbs * sizeof(blk)); nb = nbs; }
 				else if (pick == 1) { memcpy(blks, blks_m, nb_m * sizeof(blk)); nb = nb_m; }

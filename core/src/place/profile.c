@@ -98,6 +98,7 @@ void pl_profile_for(pl_target *d, const skj *doc, pl_prof *p, void (*probe)(void
 	defaults(d, p);
 	if (d->probe_hop_s > 0) p->hop_lat = d->probe_hop_s;
 	if (d->probe_bw > 0) p->bw = d->probe_bw;
+	if (d->probe_mv > 0) p->opbw[SKOP_MATMUL] = d->probe_mv;   /* (archs round 13) a product reads its matrix at the rate a matrix times a vector does */
 	if (d->probe_tput[0] > 0) p->tput[0] = d->probe_tput[0];
 	if (d->probe_tput[1] > 0) p->tput[1] = p->tput[2] = d->probe_tput[1];
 	if (d->probe_ovh > 0) p->run_ovh = d->probe_ovh;

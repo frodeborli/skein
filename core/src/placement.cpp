@@ -1483,8 +1483,8 @@ sk_status build_stages(PPlan *pl)
 			if (getenv("SKEIN_PLACE_DEBUG") && st->be->b.plan_memory(st->be->b.state, st->plan, &need) == SK_OK)
 				fprintf(stderr, "placement: stage %u on %s compiled: %u steps, the backend needs %.2f GB, estimated weights %.2f + state %.2f + activations %.2f GB (live %.2f, exec %.2f, largest %.2f, param-sized %.2f, decompositions %.2f, %u operations)\n", si, st->t->name,
 					st->sub.p.nsteps, need / 1e9, ps.weights / 1e9, ps.state / 1e9, ps.acts / 1e9, ps.live / 1e9, ps.exec / 1e9, ps.largest / 1e9, ps.named / 1e9, ps.decomp / 1e9, ps.nops);
-			if (st->be->b.plan_memory(st->be->b.state, st->plan, &need) == SK_OK && ps.usable && need > ps.usable)
-				phint(SK_HINT_WARNING, "Stage %u on %s needs %" PRIu64 " bytes by the backend's own estimate, more than the %" PRIu64 " the placement allows it", si, st->t->name, need, ps.usable);
+			if (st->be->b.plan_memory(st->be->b.state, st->plan, &need) == SK_OK && ps.usable && need > ps.usable + ps.reused)   /* (archs round 13: the weights held for another graph are in the backend's figure, and not in what the placement allows it) */
+				phint(SK_HINT_WARNING, "Stage %u on %s needs %" PRIu64 " bytes by the backend's own estimate, more than the %" PRIu64 " the placement allows it", si, st->t->name, need, ps.usable + ps.reused);
 		}
 		stages.push_back(std::move(st));
 	}
@@ -1597,6 +1597,57 @@ static double probe_op(pl_target *t, int op, sk_dtype dt, int64_t n, bool square
 	return best;
 }
 
+/* (archs round 13) the time of a row times a weight matrix as a model holds it ([out, in], used transposed: a permute that is a view), Float32, on target t,
+ * in seconds: a decode step's products read their weights at this rate, not at the rate of an addition. 0 when it cannot run there */
+static double probe_rowproduct(pl_target *t, int64_t n, int reps)
+{
+	BackendRec *be = (BackendRec *)t->user;
+	int64_t dx[2] = { 1, n }, dw[2] = { n, n }, dy[2] = { 1, n };
+	int64_t perm[2] = { 1, 0 };
+	int32_t o2[1] = { 1 }, o3[2] = { 0, 2 }, outs[1] = { 3 };
+	sk_step st[4];
+	sk_program prog{};
+	if (!be) return 0;
+	memset(st, 0, sizeof st);
+	for (int k = 0; k < 4; k++) { st[k].dtype = SK_FLOAT32; st[k].ndim = 2; }
+	st[0].dims = dx; st[1].dims = dw; st[2].dims = dw; st[3].dims = dy;
+	for (int k = 0; k < 2; k++) { st[k].kind = SK_STEP_INPUT; st[k].op = SKOP_INPUT; st[k].op_name = "input"; st[k].index = k; }
+	st[2].kind = SK_STEP_OP; st[2].op = SKOP_PERMUTE_DIMS; st[2].op_name = "permute_dims"; st[2].operands = o2; st[2].noperands = 1; st[2].iv = perm; st[2].niv = 2;
+	st[3].kind = SK_STEP_OP; st[3].op = SKOP_MATMUL; st[3].op_name = "matmul"; st[3].operands = o3; st[3].noperands = 2;
+	prog.nsteps = 4; prog.steps = st; prog.ninputs = 2; prog.noutputs = 1; prog.outputs = outs;
+	prog.matmul_precision = SK_MATMUL_PRECISION_DEFAULT; prog.prefer = SK_PREFER_DEFAULT;
+	std::string dopt = std::string("device=\"") + t->device + "\"";
+	const char *ov[1] = { dopt.c_str() };
+	void *plan = nullptr;
+	char why[200];
+	if (be->b.supports && !be->b.supports(be->b.state, &prog, why, sizeof why)) return 0;
+	if (be->b.compile(be->b.state, &prog, ov, 1, &plan) != SK_OK || !plan) { clear_error(); return 0; }
+	std::vector<float> hx((size_t)n, 1.0f), hw((size_t)n * (size_t)n, 1.0f);
+	DLManagedTensorVersioned x{}, w{};
+	x.dl_tensor.data = hx.data(); x.dl_tensor.device = { kDLCPU, 0 }; x.dl_tensor.ndim = 2; x.dl_tensor.shape = dx;
+	w.dl_tensor.data = hw.data(); w.dl_tensor.device = { kDLCPU, 0 }; w.dl_tensor.ndim = 2; w.dl_tensor.shape = dw;
+	sk_dtype_to_dlpack(SK_FLOAT32, &x.dl_tensor.dtype); sk_dtype_to_dlpack(SK_FLOAT32, &w.dl_tensor.dtype);
+	DLManagedTensorVersioned *a = nullptr, *b = nullptr;
+	double best = 0;
+	if (sk_transfer(nullptr, &x, t->device, &a) == SK_OK && sk_transfer(nullptr, &w, t->device, &b) == SK_OK) {
+		const DLManagedTensorVersioned *ins[2] = { a, b };
+		for (int r = 0; r <= reps; r++) {
+			DLManagedTensorVersioned *out[1] = { nullptr };
+			auto t0 = std::chrono::steady_clock::now();
+			sk_status rs = be->b.run(be->b.state, plan, nullptr, ins, nullptr, out);
+			double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+			if (out[0] && out[0]->deleter) out[0]->deleter(out[0]);
+			if (rs != SK_OK) { best = 0; break; }
+			if (r > 0 && (best == 0 || s < best)) best = s;
+		}
+	}
+	clear_error();
+	if (a && a->deleter) a->deleter(a);
+	if (b && b->deleter) b->deleter(b);
+	be->b.free_plan(be->b.state, plan);
+	return best;
+}
+
 /* a target's speeds, the first time a placement uses it without a profile entry: memory bandwidth (an addition of two large vectors),
  * Float32 and Float16 products, the cost of one run (an addition of one element), and for a GPU the host link (probe_link). Remembered in the
  * cache directory per target, physical device and memory size; bin/skein-profile measures more (per-operation bandwidths, latencies) */
@@ -1606,7 +1657,7 @@ void probe_target(void *ctx, pl_target *t)
 	t->probed = true;
 	snprintf(key, sizeof key, "speed|%s|%s|%" PRIu64 "|", t->name, t->phys, t->mem_total >> 20);
 	std::string k = key;
-	uint64_t bw = learned_load(k + "bw"), f32 = learned_load(k + "f32"), f16 = learned_load(k + "f16"), ovh = learned_load(k + "run_ns"), link = learned_load(k + "link_mbps"), hop = learned_load(k + "hop_ns");
+	uint64_t bw = learned_load(k + "bw"), f32 = learned_load(k + "f32"), f16 = learned_load(k + "f16"), ovh = learned_load(k + "run_ns"), link = learned_load(k + "link_mbps"), hop = learned_load(k + "hop_ns"), mv = learned_load(k + "rowmv");
 	bool gpu = !t->unified && !t->host && t->kind != PL_CPU;
 	if (!bw) {
 		const int64_t nb = gpu ? (int64_t)16 << 20 : (int64_t)4 << 20, nm = gpu ? 2048 : 512;
@@ -1624,6 +1675,13 @@ void probe_target(void *ctx, pl_target *t)
 		if (gpu && link) { learned_store(k + "link_mbps", link); learned_store(k + "hop_ns", hop ? hop : 1); }
 	} else if (gpu && link > 1) { t->link_gbps = link / 1e3; t->probe_hop_s = hop > 1 ? hop / 1e9 : 0; }
 	else if (gpu && !link) probe_link(ctx, t);
+	if (!mv && !t->simulated) {   /* (archs round 13) a product of a matrix by a vector reads the matrix once: the rate of the products of a decode step, apart from an addition's */
+		const int64_t nv = gpu ? 8192 : 4096;
+		double s = probe_rowproduct(t, nv, 5);
+		if (s > 0) { mv = (uint64_t)(4.0 * (double)nv * (double)nv / s); learned_store(k + "rowmv", mv); }
+		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: measured %s: a matrix times a vector reads %.1f GB/s\n", t->name, mv / 1e9);
+	}
+	t->probe_mv = (double)mv;
 	t->probe_bw = (double)bw;
 	t->probe_tput[0] = f32 > 1 ? (double)f32 : 0;
 	t->probe_tput[1] = f16 > 1 ? (double)f16 : 0;
