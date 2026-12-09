@@ -1471,9 +1471,9 @@ char q2s_own;
 struct GenKernel {
 	std::string ptx, entry;
 	int threads = 0;
-	int64_t rows = 0;
 	int64_t shared = 0;
-	std::vector<int64_t> out_elems;
+	std::vector<int64_t> row_elems;   /* (compiler round 2) per result its elements a row: the rows are the run's (a node's elements / their sum) */
+	int64_t row_total = 0;
 	double compile_ms = 0;
 	bool cached = false;
 	void *fn = nullptr;   /* (loaded on its device when a plan is made: gen_kernels.cu) */
@@ -1483,6 +1483,9 @@ std::mutex g_gen_mu;
 std::map<std::string, std::unique_ptr<GenKernel>> g_gen;
 std::set<const void *> g_gen_set;
 bool gen_kernel_op(const void *ud) { std::lock_guard<std::mutex> lk(g_gen_mu); return g_gen_set.count(ud) > 0; }
+/* (compiler round 2) the rows generated kernel s runs at a run's sizes: res_n per result, op_n per operand their elements (-1: not known). 0:
+ * not known yet; -1: the sizes are not those the kernel was made for (why) */
+int64_t gen_rows(const sk_step &s, const std::vector<int64_t> &res_n, const std::vector<int64_t> &op_n, std::string &why);
 #ifdef SKEIN_GGML_CUDA_KERNELS
 extern "C" int skein_gen_load(int device, const char *ptx, const char *entry, void **fn, char *err, size_t n);
 extern "C" int skein_gen_device(int device, int *shared_max, char *arch, size_t n);
@@ -4790,17 +4793,37 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 	const sk_step &s = p->steps[i];
 #define NOC(...) do { if (why && n) snprintf(why, n, __VA_ARGS__); return false; } while (0)
 	if (s.op == SKOP_EXTERNAL && s.name && !strcmp(s.name, "skein.kernel")) {   /* (compiler round 1) a generated kernel: where it can be launched */
+		/* (compiler round 2) on the device the program is for; a program that names none may be planned on another than the first preferred
+		 * (gpt-oss through Generator: claimed for ggml-cuda, planned on ggml-cpu): its kernels run as their decompositions */
 		int d = p->device ? dev_by_name(p->device) : -1;
-		if (d < 0) { std::vector<int> pd = preferred_devs(); d = pd.empty() ? -1 : pd[0]; }
-		if (d < 0 || !devs[d].cuda) NOC("a generated kernel runs as its decomposition on %s (generated kernels run on ggml-cuda so far)", d < 0 ? "this device" : devs[d].name.c_str());
+		if (d < 0) NOC("a generated kernel runs as its decomposition where the program names no device");
+		if (!devs[d].cuda) NOC("a generated kernel runs as its decomposition on %s (generated kernels run on ggml-cuda so far)", devs[d].name.c_str());
 		if (!own_kernels) NOC("a generated kernel: the plugin was built without its CUDA kernels");
+		if (s.noperands > GGML_MAX_SRC) NOC("a generated kernel of %u operands runs as its decomposition (an own node takes %d)", s.noperands, GGML_MAX_SRC);
 		const sk_attr *od = attr(s, "out_dtypes");
 		if (!od || od->kind != SK_ATTR_INTS) NOC("a generated kernel without its results' dtypes");
+		for (size_t k = 0; k < od->u.ints.count; k++) {   /* (Tr::gen_kernel: the results views of one node, of one element size) */
+			ggml_type a0 = gtype(od->u.ints.data[0] == SK_BOOL ? SK_FLOAT32 : held((int)od->u.ints.data[0])), ak = gtype(od->u.ints.data[k] == SK_BOOL ? SK_FLOAT32 : held((int)od->u.ints.data[k]));
+			if (ggml_blck_size(ak) != 1 || ggml_type_size(ak) != ggml_type_size(a0)) NOC("a generated kernel whose results are held in ggml types of two element sizes");
+		}
 		std::vector<int32_t> hv;
-		for (uint32_t j = 0; j < s.noperands; j++) hv.push_back(held_of_step(p->steps[s.operands[j]]));
+		for (uint32_t j = 0; j < s.noperands; j++) {   /* (an operand held in blocks (a widened block-quantised weight): Tr::gen_kernel reads none) */
+			const sk_step &o = p->steps[s.operands[j]];
+			if (o.kind == SK_STEP_OP && o.op == SKOP_CAST && o.noperands && SK_DTYPE_IS_QUANT(p->steps[o.operands[0]].dtype)) NOC("a generated kernel's operand %u is a block-quantised value widened (held in its blocks)", j);
+			hv.push_back(held_of_step(o));
+		}
 		for (size_t k = 0; k < od->u.ints.count; k++) hv.push_back(od->u.ints.data[k] == SK_BOOL ? SK_FLOAT32 : held((int)od->u.ints.data[k]));
 		std::string w;
 		if (!gen_kernel_get(s, d, hv, w)) NOC("a generated kernel: %s", w.c_str());
+		/* (compiler round 2) the sizes of the program as it runs, where known: those the kernel was made for */
+		auto nel = [](const sk_step &x) -> int64_t { if (x.ndim < 0) return -1; int64_t n = 1; for (int a = 0; a < x.ndim; a++) { if (x.dims[a] < 0) return -1; n *= x.dims[a]; } return n; };
+		std::vector<int64_t> rn(od->u.ints.count, -1), on;
+		for (uint32_t j = 0; j < s.noperands; j++) on.push_back(nel(p->steps[s.operands[j]]));
+		for (uint32_t j = i + 1; j < p->nsteps; j++) {
+			const sk_step &rs = p->steps[j];
+			if (rs.kind == SK_STEP_OP && rs.op == SKOP_RESULT && rs.noperands && rs.operands[0] == (int32_t)i && rs.niv && (size_t)rs.iv[0] < rn.size()) rn[(size_t)rs.iv[0]] = nel(rs);
+		}
+		if (gen_rows(s, rn, on, w) < 0) NOC("%s", w.c_str());
 		return true;
 	}
 	auto dim = [&](int32_t slot, int a) { const sk_step &x = p->steps[slot]; return a < x.ndim ? x.dims[a] : -1; };
@@ -5117,7 +5140,7 @@ std::shared_ptr<std::vector<uint8_t>> param_host_keep(const sk_program *p, int32
 GenKernel *gen_kernel_get(const sk_step &s, int d, const std::vector<int32_t> &held, std::string &why)
 {
 #ifdef SKEIN_GGML_CUDA_KERNELS
-	const sk_attr *src = attr(s, "source"), *entry = attr(s, "entry"), *oe = attr(s, "out_elems");
+	const sk_attr *src = attr(s, "source"), *entry = attr(s, "entry"), *oe = attr(s, "row_elems");
 	if (!src || src->kind != SK_ATTR_STRING || !entry || entry->kind != SK_ATTR_STRING || !oe || oe->kind != SK_ATTR_INTS) { why = "a generated kernel without its source"; return nullptr; }
 	const std::string &nm = devs[d].name;
 	int cdev = nm.rfind("ggml-cuda:", 0) == 0 ? atoi(nm.c_str() + 10) : -1, shmax = 0;
@@ -5146,12 +5169,12 @@ GenKernel *gen_kernel_get(const sk_step &s, int d, const std::vector<int32_t> &h
 	sk_kernel_code_free(&c);
 	k->entry = entry->u.s;
 	k->threads = (int)attr_i(s, "threads", 0);
-	k->rows = attr_i(s, "rows", 0);
 	k->shared = attr_i(s, "shared", 0);
-	k->out_elems.assign(oe->u.ints.data, oe->u.ints.data + oe->u.ints.count);
+	k->row_elems.assign(oe->u.ints.data, oe->u.ints.data + oe->u.ints.count);
+	for (int64_t e : k->row_elems) k->row_total += e;
 	k->cuda_dev = cdev;
 	char err[600] = "";
-	if (k->threads <= 0 || k->rows <= 0 || k->rows > INT32_MAX) { why = "a generated kernel's launch shape is out of range"; failed[key] = why; return nullptr; }
+	if (k->threads <= 0 || k->row_total <= 0) { why = "a generated kernel's launch shape is out of range"; failed[key] = why; return nullptr; }
 	if (skein_gen_load(cdev, k->ptx.c_str(), k->entry.c_str(), &k->fn, err, sizeof err)) { why = err; failed[key] = why; return nullptr; }
 	GenKernel *r = k.get();
 	g_gen_set.insert(r);
@@ -5162,6 +5185,28 @@ GenKernel *gen_kernel_get(const sk_step &s, int d, const std::vector<int32_t> &h
 	why = "the plugin was built without its CUDA kernels";
 	return nullptr;
 #endif
+}
+
+int64_t gen_rows(const sk_step &s, const std::vector<int64_t> &res_n, const std::vector<int64_t> &op_n, std::string &why)
+{
+	const sk_attr *re = attr(s, "row_elems"), *im = attr(s, "in_mult"), *is = attr(s, "in_static");
+	if (!re || re->kind != SK_ATTR_INTS || !re->u.ints.count || !im || !is || im->u.ints.count != is->u.ints.count) { why = "a generated kernel without its sizes"; return -1; }
+	int64_t n = attr_i(s, "rows", 0);
+	if (n < 0) {   /* the rows known only when it runs: from the first result */
+		if (res_n.empty() || res_n[0] < 0) return 0;
+		if (re->u.ints.data[0] <= 0 || res_n[0] % re->u.ints.data[0]) { why = "a generated kernel's result of other sizes"; return -1; }
+		n = res_n[0] / re->u.ints.data[0];
+	}
+	for (size_t q = 0; q < res_n.size() && q < re->u.ints.count; q++)
+		if (res_n[q] >= 0 && res_n[q] != n * re->u.ints.data[q]) { why = "a generated kernel's result " + std::to_string(q) + " of " + std::to_string(res_n[q]) + " elements, not " + std::to_string(n) + " rows of " + std::to_string(re->u.ints.data[q]); return -1; }
+	for (size_t j = 0; j < op_n.size() && j < im->u.ints.count; j++) {
+		int64_t m = im->u.ints.data[j], st = is->u.ints.data[j];
+		if (m < 0 || op_n[j] < 0) continue;
+		int64_t want = m ? n * m * st : st;
+		if (op_n[j] != want) { why = "a generated kernel's operand " + std::to_string(j) + " of " + std::to_string(op_n[j]) + " elements, not " + std::to_string(want) + " (made for other sizes)"; return -1; }
+	}
+	if (n * (int64_t)std::max<int64_t>(1, re->u.ints.data[0]) >= ((int64_t)1 << 31) || n > INT32_MAX) { why = "a generated kernel of 2^31 elements or more"; return -1; }
+	return n;
 }
 
 /* (compiler round 1) a generated kernel as an own node (compute_own_ops launches it); its results views of the node's value */
@@ -5184,11 +5229,13 @@ bool Tr::gen_kernel(uint32_t i, const sk_step &s)
 	}
 	ggml_type ot = GGML_TYPE_COUNT;
 	std::vector<int> odt;
+	std::vector<ggml_type> rt;   /* (each result's ggml type: of one element size, each result a view of the node read as its own type) */
 	for (size_t k = 0; k < od->u.ints.count; k++) {
 		int dt = (int)od->u.ints.data[k], h = dt == SK_BOOL ? SK_FLOAT32 : held(dt);
 		ggml_type gt = gtype(h);
-		if (ot != GGML_TYPE_COUNT && gt != ot) return no("a generated kernel whose results are held in two ggml types");
-		ot = gt;
+		if (ggml_blck_size(gt) != 1 || (ot != GGML_TYPE_COUNT && ggml_type_size(gt) != ggml_type_size(ot))) return no("a generated kernel whose results are held in ggml types of two element sizes");
+		if (ot == GGML_TYPE_COUNT) ot = gt;
+		rt.push_back(gt);
 		odt.push_back(dt == SK_BOOL ? SK_BOOL : h);
 		hv.push_back(h);
 	}
@@ -5196,22 +5243,32 @@ bool Tr::gen_kernel(uint32_t i, const sk_step &s)
 	std::string w;
 	GenKernel *k = gen_kernel_get(s, pl->dev, hv, w);
 	if (!k) return no("a generated kernel: %s", w.c_str());
-	int64_t total = 0;
-	for (int64_t e : k->out_elems) total += e;
-	ggml_tensor *node = ggml_custom_4d(g, ot, total, 1, 1, 1, args.data(), (int)args.size(), own_op_cpu, 1, k);
+	/* (compiler round 2) the rows: the run's (the results' sizes), checked against the operands' */
+	std::vector<int64_t> rn(k->row_elems.size(), -1), on;
+	for (ggml_tensor *t : args) on.push_back(ggml_nelements(t));
+	for (uint32_t j = i + 1; j < p->nsteps; j++) {
+		const sk_step &rs = p->steps[j];
+		int64_t ne[4];
+		if (rs.kind == SK_STEP_OP && rs.op == SKOP_RESULT && rs.operands[0] == (int32_t)i && (size_t)rs.iv[0] < rn.size() && ne_of(rs, ne)) rn[(size_t)rs.iv[0]] = ne[0] * ne[1] * ne[2] * ne[3];
+	}
+	int64_t rows = gen_rows(s, rn, on, w);
+	if (rows == 0 && check) rows = 1;   /* (supports(): a program of sizes not known yet; the plan of a run knows them) */
+	if (rows <= 0) return no("%s", rows ? w.c_str() : "a generated kernel whose rows are not known");
+	ggml_tensor *node = ggml_custom_4d(g, ot, rows * k->row_total, 1, 1, 1, args.data(), (int)args.size(), own_op_cpu, 1, k);
 	pl->own_ops = true;
 	pl->gen_kernels++;
 	std::vector<Val> r;
 	int64_t off = 0;
-	for (size_t q = 0; q < k->out_elems.size(); q++) {
-		ggml_tensor *vw = ggml_view_1d(g, node, k->out_elems[q], (size_t)off * ggml_type_size(ot));
+	for (size_t q = 0; q < k->row_elems.size(); q++) {
+		ggml_tensor *vw = ggml_view_1d(g, node, rows * k->row_elems[q], (size_t)off * ggml_type_size(ot));
+		vw->type = rt[q];   /* (the same element size: its strides hold) */
 		for (uint32_t j = i + 1; j < p->nsteps; j++) {
 			const sk_step &rs = p->steps[j];
 			int64_t ne[4];
 			if (rs.kind == SK_STEP_OP && rs.op == SKOP_RESULT && rs.operands[0] == (int32_t)i && rs.iv[0] == (int64_t)q && ne_of(rs, ne)) { vw = ggml_reshape_4d(g, vw, ne[0], ne[1], ne[2], ne[3]); break; }
 		}
 		r.push_back({ vw, odt[q] });
-		off += k->out_elems[q];
+		off += rows * k->row_elems[q];
 	}
 	res[i] = r;
 	return true;
@@ -7504,9 +7561,9 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 			void *ptrs[GGML_MAX_SRC + 32];
 			int np = 0;
 			for (int j = 0; j < GGML_MAX_SRC && t->src[j]; j++) ptrs[np++] = t->src[j]->data;
-			int64_t off = 0;
-			for (int64_t e : gk->out_elems) { ptrs[np++] = (char *)t->data + (size_t)off * ggml_type_size(t->type); off += e; }
-			if (skein_gen_launch(pl->be, gk->fn, (unsigned)gk->rows, (unsigned)gk->threads, ptrs, np) != 0) return GGML_STATUS_FAILED;
+			int64_t off = 0, rows = ggml_nelements(t) / gk->row_total;   /* (the node holds rows * row_total elements: gen_kernel) */
+			for (int64_t e : gk->row_elems) { ptrs[np++] = (char *)t->data + (size_t)off * ggml_type_size(t->type); off += rows * e; }
+			if (skein_gen_launch(pl->be, gk->fn, (unsigned)rows, (unsigned)gk->threads, ptrs, np) != 0) return GGML_STATUS_FAILED;
 			continue;
 #else
 			return GGML_STATUS_FAILED;
@@ -8673,7 +8730,12 @@ int device_for(const sk_program *p, char *why, size_t whylen, bool *ok = nullptr
 {
 	int first = -1;
 	if (ok) *ok = false;
-	for (int d : preferred_devs()) {
+	std::vector<int> order = preferred_devs();
+	if (int pd = p->device ? dev_by_name(p->device) : -1; pd >= 0) {   /* (compiler round 2) the device the program is for first: its reason is the one told */
+		order.erase(std::remove(order.begin(), order.end(), pd), order.end());
+		order.insert(order.begin(), pd);
+	}
+	for (int d : order) {
 		Plan pl;
 		pl.dev = d;
 		char w[400] = "";

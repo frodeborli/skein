@@ -132,6 +132,7 @@ template <typename T, size_t N> struct SmallVec {
 struct sk_expr {
 	std::atomic<uint32_t> rc{1};
 	uint64_t serial = 0;             /* creation order: operands always have smaller serials */
+	uint64_t made = 0;               /* the place a step of it has among a plan's steps: its serial, but a node a rewrite rebuilt keeps the place its original had (else a rewritten graph runs in another order than the model's, and a checkpointed step holds twice its memory) */
 	int op = SKOP_CONSTANT;
 	sk::Type t;
 	uint32_t n = 0;

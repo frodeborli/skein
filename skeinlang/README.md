@@ -226,6 +226,21 @@ compiler forms and one written by hand in SkeinLang.
   ggml-cuda's stream as one of its own nodes, between ggml's parts (and inside a run's CUDA graph when the run is captured).
 - **Tests**: the conformance cases `gk01` .. `gk12` (`//! kernels <n>`: the kernels the lowering forms); `skl test --lower <target>
   --kernels` lowers with kernels, `--generated` also requires every kernel formed to run as generated code on the target.
+- **Fusion of a model's graph** (round 2, `SKEIN_FUSE=1`; off by default): `kgen::fuse` groups the element-wise operations, casts,
+  views and row reductions (sum, max, the standard library's norms, softmax and activations and their gradients) of any graph into
+  generated kernels, when it is placed for a backend (`for_backend`) and when a stage is decomposed (`decompose_stage`). General rules,
+  never a model's: a group is formed in the graph's order, without cycles, only where it saves a kernel (two operations that each cost
+  one); not the weight side of a product, not a GLU that ggml-cuda computes inside its product, not a widened block-quantised weight, not
+  a row of more than 2^14 elements (one group of threads for a row the backend spreads over the device); a group the generator declines
+  is split in two and tried again. The rows may be known only when it runs (the decode's tokens, T * k of a reshape): the node carries
+  each result's elements per row and the plugin checks the run's sizes against them, refusing (the decomposition runs) where an
+  operand turned out broadcast. A node the backend does not claim (more operands than a ggml node takes, results of two element sizes)
+  runs as its decomposition. Measured (runs/compiler/round2.md): correct, but slower than ggml's own kernels at decode and in training
+  (each generated kernel cuts ggml's graph into one more part and ggml-cuda fuses its own neighbours), so it stays off.
+- **Shared subexpressions** (round 2, on by default; `SKEIN_NO_CSE=1` off): when a graph is bound, equal primitive operations of equal
+  operands are one node (hash-consing in creation order: a recipe's per-layer `cast(positions)` is one cast). Only values: not the
+  graph's inputs, constants, callbacks, external nodes, named operations (random bits, slot pools, loops), scatters and slice updates (a
+  backend may write those in place), labelled nodes, nor a result the graph names (equal results under two names stay two).
 
 ## The standard library (`std.skein`)
 

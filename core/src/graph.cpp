@@ -6,8 +6,10 @@
 extern char **environ;   /* (POSIX: declared by no header on macOS) */
 #endif
 #include "graph.h"
+#include "kernel.h"
 #include <algorithm>
 #include <set>
+#include <unordered_set>
 #include <functional>
 #include <cstddef>
 #include <cinttypes>
@@ -262,6 +264,74 @@ static void constant_buckets(const Prog &prog, const std::vector<sk_scalar> &sca
 
 /* ---- building a program ---- */
 
+static sk_expr *rebuild(sk_context *ctx, const sk_expr *x, std::vector<sk_expr *> &ops);
+
+/* (compiler round 2) common subexpressions: a primitive operation of the same operands, attributes and type as one made before it is that one
+ * (a model's layers each cast the same positions or slot indices: once a step). Leaves stay apart (a constant's value is the run's), named
+ * operations and external nodes too (their attributes), and labelled nodes (taps). False: nothing shared, res untouched; else res the roots */
+static bool cse(const std::vector<sk_expr *> &roots, std::vector<sk_expr *> &res)
+{
+	Dfs d;
+	for (sk_expr *r : roots) d.visit(r);
+	d.by_creation();
+	std::unordered_map<const sk_expr *, sk_expr *> memo;   /* node -> its node after sharing (held when it differs) */
+	std::unordered_map<std::string, sk_expr *> seen;
+	bool any = false;
+	auto keyable = [](const sk_expr *x) {
+		if (x->label || SKOP_IS_NAMED(x->op)) return false;
+		switch (x->op) {
+		/* (only values: not the graph's leaves, not a host step, not an update of a value a backend may write in place (a pool's rows, a scatter
+		 * into a destination); named operations (random bits, slot pools, loops) not at all; Philox of one seed and offset is one draw by its
+		 * contract, an Rng's draws differ in their offsets) */
+		case SKOP_EXTERNAL: case SKOP_RESULT: case SKOP_INPUT: case SKOP_CONSTANT: case SKOP_CALLBACK:
+		case SKOP_SCATTER_ADD: case SKOP_SCATTER_MAX: case SKOP_SCATTER_MIN: case SKOP_UPDATE_SLICE: return false;
+		case SKOP_FULL: case SKOP_ARANGE: return true;
+		default: return x->op < SKOP_FIRST_NAMED && x->n > 0;
+		}
+	};
+	std::unordered_set<const sk_expr *> root(roots.begin(), roots.end());   /* (a result the graph names keeps its node: equal results stay two) */
+	for (sk_expr *x : d.order) {
+		std::vector<sk_expr *> ops(x->n);
+		bool changed = false;
+		for (uint32_t k = 0; k < x->n; k++) { auto it = memo.find(x->in[k]); ops[k] = it != memo.end() ? it->second : x->in[k]; if (ops[k] != x->in[k]) changed = true; }
+		sk_expr *y = x;
+		if (keyable(x)) {
+			std::string key((const char *)&x->op, sizeof x->op);
+			int32_t hdr[4] = { x->t.dtype, x->t.ndim, x->t.weak, (int32_t)x->n };
+			key.append((const char *)hdr, sizeof hdr);
+			if (x->t.ndim > 0) key.append((const char *)x->t.dims, sizeof(int64_t) * (size_t)x->t.ndim);
+			key.append((const char *)&x->fv, sizeof x->fv);
+			for (int64_t v : x->iv) key.append((const char *)&v, sizeof v);
+			key.push_back('|');
+			for (sk_expr *o : ops) key.append((const char *)&o, sizeof o);
+			auto it = root.count(x) ? seen.end() : seen.find(key);
+			if (it != seen.end()) { y = retain(it->second); any = true; }
+			else {
+				if (changed && !(y = rebuild(x->ctx, x, ops))) { for (auto &kv : memo) release(kv.second); clear_error(); return false; }
+				seen[key] = y;
+			}
+		} else if (changed && !(y = rebuild(x->ctx, x, ops))) { for (auto &kv : memo) release(kv.second); clear_error(); return false; }
+		if (y != x) memo[x] = y;   /* (a reference memo holds) */
+	}
+	if (!any) { for (auto &kv : memo) release(kv.second); return false; }
+	for (sk_expr *r : roots) { auto it = memo.find(r); res.push_back(retain(it != memo.end() ? it->second : r)); }
+	for (auto &kv : memo) release(kv.second);
+	return true;
+}
+
+Bound *bound_graph(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges)
+{
+	if (!getenv("SKEIN_NO_CSE")) {   /* (compiler round 2) shared subexpressions once */
+		std::vector<sk_expr *> res;
+		if (cse(roots, res)) {
+			Bound *b = bound_build(res, ranges);
+			for (sk_expr *r : res) release(r);
+			return b;
+		}
+	}
+	return bound_build(roots, ranges);
+}
+
 Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges)
 {
 	Dfs d;
@@ -279,7 +349,7 @@ Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim
 	{
 		std::vector<uint32_t> ix(d.order.size());
 		for (uint32_t i = 0; i < ix.size(); i++) ix[i] = i;
-		std::stable_sort(ix.begin(), ix.end(), [&](uint32_t a, uint32_t b) { return d.order[a]->serial < d.order[b]->serial; });
+		std::stable_sort(ix.begin(), ix.end(), [&](uint32_t a, uint32_t b) { return d.order[a]->made < d.order[b]->made; });
 		for (uint32_t r = 0; r < ix.size(); r++) made[ix[r]] = r;
 	}
 	expr_slot.resize(d.order.size());
@@ -455,6 +525,19 @@ static sk_expr *rebuild(sk_context *ctx, const sk_expr *x, std::vector<sk_expr *
 	std::vector<Operand> o(ops.size());
 	for (size_t j = 0; j < ops.size(); j++) o[j].e = ops[j];
 	return build(ctx, x->op, o.data(), (uint32_t)o.size(), x->iv.data(), (uint32_t)x->iv.size(), x->fv, x->op == SKOP_CAST || x->op == SKOP_BITCAST ? x->t.dtype : -1);
+}
+
+/* a node rebuilt by fusion takes the place of the one it replaces among the steps (but never before its operands': a kernel's result, new, is made late). Only fusion's rewrite keeps places: the other rewrites' nodes (a checkpointed loop's recompute) are made in the order they are built */
+static sk_expr *rebuild_placed(sk_context *ctx, const sk_expr *x, std::vector<sk_expr *> &ops)
+{
+	uint64_t before = expr_serial_now();
+	sk_expr *r = rebuild(ctx, x, ops);
+	if (r && r->serial > before) {
+		uint64_t m = x->made;
+		for (sk_expr *o : ops) m = std::max(m, o->made);
+		r->made = m;
+	}
+	return r;
 }
 
 bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const std::vector<sk_expr *> &roots, std::vector<sk_expr *> &results,
@@ -1362,6 +1445,84 @@ static bool check_dims(sk_graph *g, const sk_binding *bindings, size_t n)
 	return true;
 }
 
+/* (compiler round 2) fusion into generated kernels: on with SKEIN_FUSE=1 */
+bool fusion_wanted() { static int on = getenv("SKEIN_FUSE") && atoi(getenv("SKEIN_FUSE")) > 0; return on; }
+
+/* b with its fusion groups formed into generated kernels (kernel.cpp, kgen::fuse); null when none was formed (or after an error) */
+Bound *bound_fused(sk_context *ctx, Bound *b, const std::map<const sk_expr *, std::vector<int64_t>> *sizes)
+{
+	std::map<const sk_expr *, sk_expr *> repl;
+	std::vector<std::string> notes;
+	kgen::fuse(ctx, b->roots, repl, notes, sizes);
+	if (getenv("SKEIN_FUSE_DEBUG")) for (const std::string &n : notes) fprintf(stderr, "fusion: %s\n", n.c_str());
+	if (repl.empty()) { clear_error(); return nullptr; }
+	/* a kernel runs where its operands are made, and each of its results where the value it stands for was (rebuild_placed() keeps these places) */
+	for (auto &kv : repl) {
+		sk_expr *y = kv.second, *k = y->op == SKOP_RESULT ? y->in[0] : nullptr;
+		if (!k) continue;
+		uint64_t m = 0;
+		for (uint32_t i = 0; i < k->n; i++) m = std::max(m, k->in[i]->made);
+		k->made = m;
+		y->made = std::max(kv.first->made, m);
+	}
+	/* the graph with each group's values read from its kernel: in an order that follows the kernels' operands (made from the graph's nodes before
+	 * any was replaced: they are rewritten too, or a kernel would read the old graph and the plan compute both) */
+	std::vector<sk_expr *> res;
+	bool ok = true;
+	{
+		std::unordered_map<const sk_expr *, sk_expr *> memo;   /* node -> its node in the result (held) */
+		std::unordered_map<const sk_expr *, int> state;        /* 1 on the stack, 2 done */
+		auto kids = [&](const sk_expr *x, std::vector<sk_expr *> &k) {
+			auto it = repl.find(x);
+			if (it != repl.end()) k.assign(1, it->second); else k.assign(x->in, x->in + x->n);
+		};
+		struct Fr { const sk_expr *x; std::vector<sk_expr *> k; size_t i; };
+		for (sk_expr *r : b->roots) {
+			if (state[r] == 2 || !ok) continue;
+			std::vector<Fr> st;
+			st.push_back({ r, {}, 0 }); kids(r, st.back().k); state[r] = 1;
+			while (!st.empty() && ok) {
+				Fr &f = st.back();
+				if (f.i < f.k.size()) {
+					sk_expr *c = f.k[f.i++];
+					int &cs = state[c];
+					if (cs == 1) { ok = false; break; }   /* (a cycle: not expected) */
+					if (cs == 0) { cs = 1; st.push_back({ c, {}, 0 }); kids(c, st.back().k); }
+					continue;
+				}
+				const sk_expr *x = f.x;
+				sk_expr *y;
+				if (repl.count(x)) y = retain(memo.at(repl.at(x)));
+				else {
+					std::vector<sk_expr *> ops(x->n);
+					bool changed = false;
+					for (uint32_t k = 0; k < x->n; k++) { ops[k] = memo.at(x->in[k]); if (ops[k] != x->in[k]) changed = true; }
+					y = changed ? rebuild_placed(ctx, x, ops) : retain(const_cast<sk_expr *>(x));
+					if (!y) { ok = false; break; }
+				}
+				memo[x] = y; state[x] = 2;
+				st.pop_back();
+			}
+		}
+		if (ok) for (sk_expr *r : b->roots) res.push_back(retain(memo.at(r)));
+		for (auto &kv : memo) release(kv.second);
+	}
+	for (auto &kv : repl) release(kv.second);
+	if (!ok) { for (sk_expr *r : res) release(r); clear_error(); return nullptr; }
+	Bound *nb = bound_build(res, b->prog->ranges);
+	for (sk_expr *r : res) release(r);
+	if (!nb) clear_error();
+	return nb;
+}
+
+/* the generated kernels among b's steps */
+int fused_kernels_in(const Bound *b)
+{
+	int n = 0;
+	for (const sk_step &s : b->prog->steps) if (s.kind == SK_STEP_OP && s.op == SKOP_EXTERNAL && s.name && !strcmp(s.name, kgen::KERNEL_NAME)) n++;
+	return n;
+}
+
 /* the same outputs with these nodes replaced by their decompositions */
 Bound *bound_expand(sk_context *ctx, Bound *b, const std::set<const sk_expr *> &nodes)
 {
@@ -1627,9 +1788,9 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 			}
 			live -= freed[k];
 		}
-		if (!depth) *peak += 2 * largest;   /* (the margin of a backend's temporaries, twice the largest value: once, not again for a named operation inside;
+		if (!depth) *peak += 2 * largest + (align > 1 ? align : 0);   /* (compiler round 2: and the buffer the backend lays its values in is itself rounded up to the device's alignment: the unfused scan of estimate_decomposed_scan_alignment held 128 bytes more than the walk once shared subexpressions took values out of it) */   /* (the margin of a backend's temporaries, twice the largest value: once, not again for a named operation inside;
 		                                     * round 58: three times, with place.c's stage margin on top, estimated a recurrent network's run at twice what it held) */
-		if (peak_emulated) *peak_emulated = std::max(*peak, emul + (depth ? 0 : 2 * largest));
+		if (peak_emulated) *peak_emulated = std::max(*peak, emul + (depth ? 0 : 2 * largest + (align > 1 ? align : 0)));
 	}
 	for (sk_expr *e : outs) if (e) release(e);
 	for (sk_expr *e : ph) release(e);
@@ -1705,6 +1866,8 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 		if (!slot && !(slot.reset(bound_expand(ctx, cur, q8_1_readbacks(cur))), slot)) return nullptr;
 		cur = slot.get();
 	}
+	/* the steps be does not claim decomposed, again on the result until it claims every one left */
+	auto settle = [&](Bound *cur) -> Bound * {
 	for (int round = 0; round < 16 && cur->has_named; round++) {
 		std::set<const sk_expr *> nodes;
 		std::vector<std::string> why_all;
@@ -1752,8 +1915,25 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 			if (!slot) return nullptr;
 			slot->decomposed = cur->decomposed;
 			slot->decomposed.insert(slot->decomposed.end(), why_all.begin(), why_all.end());
+			slot->fused = cur->fused;
 		}
 		cur = slot.get();
+	}
+	return cur;
+	};
+	if (!(cur = settle(cur))) return nullptr;
+	/* (compiler round 2) the element-wise and row-wise operations left fused into generated kernels, where be launches them (those it does not
+	 * claim decomposed again: the operations they were) */
+	if (fusion_wanted() && !cur->fused) {
+		std::unique_ptr<Bound> &slot = cur->expanded["\x02fused" + be->name + (sc ? sc->sig : std::string())];
+		std::map<const sk_expr *, std::vector<int64_t>> hint;   /* (at the run's sizes: kernels made for them) */
+		if (!slot && sc) { std::vector<int64_t> sdims; std::vector<std::vector<int64_t>> sivs; std::vector<sk_step> ssteps; sized_steps(cur, *sc, sdims, sivs, ssteps, hint); }
+		if (!slot && (slot.reset(bound_fused(ctx, cur, sc ? &hint : nullptr)), slot)) slot->fused = true;
+		if (slot) {
+			Bound *f = settle(slot.get());
+			if (!f) return nullptr;
+			if (fused_kernels_in(f)) cur = f;
+		}
 	}
 	/* a claimed scan: its body as this backend runs it (its named operations decomposed where the backend does not claim them) */
 	for (uint32_t i = 0; i < cur->prog->steps.size(); i++) {
@@ -2212,7 +2392,7 @@ sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const s
 		for (uint32_t i : req) roots.push_back(g->outs[i]);
 		for (const DimBound &d : g->dims) ranges.push_back({ d.name.c_str(), d.min, d.typical, d.max });
 		auto tb = std::chrono::steady_clock::now();
-		slot.reset(bound_build(roots, ranges));
+		slot.reset(bound_graph(roots, ranges));
 		if (!slot) { g->cache.erase(req); return last_status(); }
 		if (getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] libskein: program of %u steps %.2f s\n", slot->prog->p.nsteps, std::chrono::duration<double>(std::chrono::steady_clock::now() - tb).count());
 	}
@@ -2628,7 +2808,7 @@ bool pipeline_split(sk_graph *g, const sk_binding *inputs, size_t n, Pipeline &p
 	if (!slot) {
 		std::vector<sk_dim_range> ranges;
 		for (const DimBound &d : g->dims) ranges.push_back({ d.name.c_str(), d.min, d.typical, d.max });
-		slot.reset(bound_build(g->outs, ranges));
+		slot.reset(bound_graph(g->outs, ranges));
 		if (!slot) { g->cache.erase(req); return false; }
 	}
 	Bound *b = slot.get();
@@ -3277,7 +3457,7 @@ SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, 
 	if (!slot) {
 		std::vector<sk_dim_range> ranges;
 		for (const DimBound &d : g->dims) ranges.push_back({ d.name.c_str(), d.min, d.typical, d.max });
-		slot.reset(bound_build(g->outs, ranges));
+		slot.reset(bound_graph(g->outs, ranges));
 		if (!slot) { g->cache.erase(req); return last_status(); }
 	}
 	Bound *b = bound_folded(g->ctx, slot.get());   /* (ternary round 5: placed as it runs, its parts of only weights and constants folded into weights) */

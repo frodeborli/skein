@@ -21,6 +21,7 @@ sk_expr *expr_new(sk_context *ctx, int op, const Type &t, sk_expr **operands, ui
 	sk_expr *x = new sk_expr;
 
 	x->serial = ++made;
+	x->made = x->serial;
 	x->ctx = ctx;
 	x->op = op;
 	x->t = t;

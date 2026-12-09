@@ -1324,8 +1324,8 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 		if (s.kind == SK_STEP_OP && s.op == SKOP_CAST && backend_claims(st->be, sp, i, why, sizeof why))
 			st->named.push_back(std::string("cast to ") + sk_dtype_name((sk_dtype)s.dtype) + ": fused" + (why[0] ? std::string(" (") + why + ")" : std::string()));
 	}
-	if (unclaimed.empty()) return SK_OK;
-	if (!g) return pfail(SK_E_INTERNAL, "placement: stage %u on %s needs decompositions, but its program has no expressions", si, st->t->name);
+	if (unclaimed.empty() && !fusion_wanted()) return SK_OK;   /* (compiler round 2: fusion makes the stage's expressions too) */
+	if (!g) { if (unclaimed.empty()) return SK_OK; return pfail(SK_E_INTERNAL, "placement: stage %u on %s needs decompositions, but its program has no expressions", si, st->t->name); }
 	sk_context *ctx = nullptr;
 	for (sk_expr *e : g->step_expr) if (e) { ctx = e->ctx; break; }
 	/* the stage's expressions: its outputs, with the values it takes from outside as named placeholders */
@@ -1384,6 +1384,7 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 		return sp.get();
 	};
 	const Prog *cp_prog = at_size(cur);
+	auto settle = [&]() -> sk_status {
 	for (int round = 0; round < 16; round++) {   /* what the decompositions brought: claimed, or decomposed in turn */
 		std::set<const sk_expr *> more;
 		/* (widen round 8) the claims under the stage's policy: a bound made here has none (prefer unset, fused kernels off), so an unrolled loop's
@@ -1391,6 +1392,7 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 		for (sk_program *cpp : { &cur->prog->p, const_cast<sk_program *>(&cp_prog->p) }) {
 			sk_program &cp = *cpp;
 			cp.prefer = p->prefer; cp.matmul_precision = p->matmul_precision; cp.deterministic = p->deterministic; cp.fused_kernels = p->fused_kernels; cp.numerics = p->numerics;
+			cp.device = interned(st->t->device);   /* (compiler round 2: a generated kernel is claimed for the stage's device, not the plugin's first) */
 		}
 		for (uint32_t i = 0; i < cp_prog->p.nsteps; i++) {
 			const sk_step &s = cp_prog->steps[i];
@@ -1411,9 +1413,35 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 		if (more.empty()) break;
 		std::unique_ptr<Bound> &slot = cur->expanded[st->be->name];
 		if (!slot && !(slot.reset(bound_expand(ctx, cur, more)), slot)) return last_status();
+		slot->fused = cur->fused;
 		cur = slot.get();
 		cp_prog = at_size(cur);
 	}
+	return SK_OK;
+	};
+	if (sk_status r = settle()) return r;
+	/* (compiler round 2) the element-wise and row-wise operations left fused into generated kernels where the stage's backend launches them (those
+	 * it does not claim decomposed again: the operations they were) */
+	int fused = 0;
+	if (fusion_wanted() && !cur->fused) {
+		std::unique_ptr<Bound> &slot = cur->expanded["\x02fused"];
+		std::map<const sk_expr *, std::vector<int64_t>> sizes;   /* (the stage's nodes at its inputs' sizes: kernels made for them) */
+		for (uint32_t i = 0; i < cp_prog->p.nsteps && i < cur->prog->step_expr.size(); i++) {
+			const sk_step &q = cp_prog->steps[i];
+			if (cur->prog->step_expr[i] && q.ndim > 0 && q.dims) sizes[cur->prog->step_expr[i]] = std::vector<int64_t>(q.dims, q.dims + q.ndim);
+		}
+		if (!slot && (slot.reset(bound_fused(ctx, cur, &sizes)), slot)) slot->fused = true;
+		if (slot) {
+			Bound *c0 = cur;
+			const Prog *p0 = cp_prog;
+			cur = slot.get();
+			cp_prog = at_size(cur);
+			if (sk_status r = settle()) return r;
+			if (!(fused = fused_kernels_in(cur))) { cur = c0; cp_prog = p0; }
+			else st->named.push_back("generated kernels: " + std::to_string(fused) + " fused");
+		}
+	}
+	if (unclaimed.empty() && !fused) return SK_OK;
 	/* (ternary round 8) the parts of weights only that the decompositions made, folded into weights of their own, as on one device (an
 	 * rms_norm's 1 + w ran at every step of a stage that decomposed it): one captured tensor per value, counted with the stage's weights below.
 	 * Not the tables made from nothing (an attention's causal mask: per shape, not a weight) */

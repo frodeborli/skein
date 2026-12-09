@@ -84,6 +84,7 @@ struct Bound {
 	std::string policy_key;                   /* the resolved policy `compiled` (and spec) were made for: another (a changed default context) makes new ones */
 	std::string caps;                         /* a placed graph: the project's budgets `compiled` was placed within (project_caps()) */
 	bool has_named = false;                    /* named operations or decomposable external nodes */
+	bool fused = false;                        /* (compiler round 2) made by fusion, or a decomposition of such a bound: not fused again */
 	bool has_q8_1 = false;                     /* activation quantisations: a cast to Q8_1 read back by casts (the policy's numerics may remove them) */
 	std::atomic<uint64_t> avg_ns{0};
 	std::atomic<uint32_t> nruns{0};
@@ -128,8 +129,14 @@ Bound *folded_of(Bound *b);   /* b folded, when bound_folded() made it; else b *
 
 /* the program of these roots; NULL after fail() */
 Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges);
+/* (compiler round 2) a graph as its caller built it, bound with equal values shared (bound_build of the graph with common subexpressions once;
+ * SKEIN_NO_CSE=1: not). Only for the caller's graph: an expansion (a checkpointed loop unrolled computes its layers again on purpose) is not */
+Bound *bound_graph(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges);
 Bound *bound_decomposed(sk_context *ctx, Bound *b);   /* every named operation (and decomposable external node) replaced by primitives (NULL after the error) */
-Bound *bound_expand(sk_context *ctx, Bound *b, const std::set<const sk_expr *> &nodes);   /* those nodes replaced by their decompositions (one level) */
+Bound *bound_expand(sk_context *ctx, Bound *b, const std::set<const sk_expr *> &nodes);
+bool fusion_wanted();                                    /* (compiler round 2) */
+Bound *bound_fused(sk_context *ctx, Bound *b, const std::map<const sk_expr *, std::vector<int64_t>> *sizes = nullptr);   /* b's fusion groups formed into generated kernels (kernel.cpp; sizes: its nodes' at a run's); null: none */
+int fused_kernels_in(const Bound *b);                    /* the generated kernels among b's steps */   /* those nodes replaced by their decompositions (one level) */
 std::shared_ptr<Prog> prog_specialised(const Bound *b, const std::function<int64_t(const sk_step &, int)> &input_dim, const std::function<bool(const sk_step &, std::vector<int64_t> &)> &input_val);   /* (archs round 10) b's program at its inputs' sizes */
 /* replaces inputs (bindings) and/or the nodes in `expand` by their decompositions (one level: a decomposition may contain named operations)
  * in the trees of roots; results get new references. known_inputs: the input names that bindings may name (NULL: the inputs of the trees). */

@@ -111,12 +111,18 @@ using Idx = std::vector<std::string>;
 struct Gen {
 	sk_context *ctx = nullptr;
 	uint64_t start = 0;
-	int64_t N = 0;
+	int64_t N = 0;                                   /* the rows; -1: known when it runs (a dimension of the graph's that is symbolic) */
+	const std::set<const sk_expr *> *regset = nullptr;   /* (round 2, fusion) the nodes of the part, when it is not the nodes made since `start` */
+	std::vector<int> oax;                            /* per output: its row axis (the axes before it of size 1) */
 	std::string why;
 	std::vector<sk_expr *> held;                     /* references this object holds */
 	std::vector<sk_expr *> outs;                     /* the outputs, named operations decomposed (held) */
 	std::set<const sk_expr *> region;                /* the nodes the kernel computes (not the scans' bodies) */
 	std::map<const sk_expr *, int> ax;               /* per node of the part and of the bodies: its row axis (-1 none) */
+	std::map<const sk_expr *, int64_t> mult;         /* per node with a row axis: that axis holds rows * mult elements (a reshape joined the rows
+	                                                  * with the axes after them: mult > 1, its index row * mult + ...; such a node is never computed
+	                                                  * once per row: no reduction or scan) */
+	std::map<const sk_expr *, std::pair<int, int64_t>> lax;   /* the operands read along the rows: their row axis and multiplier (-1: two) */
 	std::map<const sk_expr *, ScanX> scans;
 	std::set<const sk_expr *> mat;                   /* the values computed once per row (reductions, scans' results) */
 	std::map<const sk_expr *, std::string> mat_name;
@@ -127,6 +133,7 @@ struct Gen {
 	std::vector<Leaf> leaves;
 	std::map<std::pair<const sk_expr *, int>, int> leaf_ix;
 	int T = 32;
+	int64_t max_row_work = 0;                        /* (round 2) the most elements a row's loop goes over */
 	int64_t shared_bytes = 0;
 	int nreductions = 0, nscans = 0;
 	bool uses_erf = false;
@@ -139,7 +146,7 @@ struct Gen {
 	~Gen() { for (sk_expr *e : held) release(e); }
 	bool no(const std::string &w) { if (why.empty()) why = w; return false; }
 
-	bool in_part(const sk_expr *x) const { return x->serial > start && !leaf_op(x); }
+	bool in_part(const sk_expr *x) const { return !leaf_op(x) && (x->serial > start || (regset && regset->count(x))); }
 
 	/* ---- the part: named operations decomposed, the nodes collected, checked ---- */
 	bool expand_named(std::vector<sk_expr *> &roots, bool owned_inputs, const std::set<const sk_expr *> *stop)
@@ -170,9 +177,13 @@ struct Gen {
 	{
 		if (x->op == SKOP_SCAN) return true;
 		if (x->t.ndim < 0) return no(std::string(op_names[x->op]) + " of unknown rank");
-		for (int a = 0; a < x->t.ndim; a++) if (x->t.dims[a] < 0) return no(std::string(op_names[x->op]) + " of a dimension known only when it runs");
-		if (numel(x->t) >= ((int64_t)1 << 31)) return no(std::string(op_names[x->op]) + " of 2^31 elements or more");
-		if (numel(x->t) == 0) return no(std::string(op_names[x->op]) + " of no elements (nothing to compute)");   /* (s65: index arithmetic over a dimension of 0) */
+		/* (round 2) a dimension known only when it runs: on the rows only (the axes found below; index arithmetic never needs its size) */
+		int nsym = 0;
+		for (int a = 0; a < x->t.ndim; a++) if (x->t.dims[a] < 0) nsym++;
+		if (nsym > 1) return no(std::string(op_names[x->op]) + " of two dimensions known only when it runs");
+		if (!nsym && numel(x->t) >= ((int64_t)1 << 31)) return no(std::string(op_names[x->op]) + " of 2^31 elements or more");
+		if (!nsym && numel(x->t) == 0) return no(std::string(op_names[x->op]) + " of no elements (nothing to compute)");   /* (s65: index arithmetic over a dimension of 0) */
+		if (nsym && N >= 0) return no(std::string(op_names[x->op]) + " of a dimension known only when it runs (the rows are not)");
 		if (ctype(x->t.dtype) < 0 && !(x->op == SKOP_CONSTANT && x->t.dtype < 0))
 			return no(std::string(op_names[x->op]) + " of " + dtname(x->t.dtype) + " (the generator knows Float32, Float16, BFloat16, Int32, Int64 and Bool)");
 		switch (x->op) {
@@ -214,20 +225,32 @@ struct Gen {
 	}
 
 	/* ---- the row axis of each value: from the outputs (axis 0) back to the operands ---- */
-	bool set_ax(const sk_expr *x, int a, const std::function<bool(const sk_expr *)> &inside)
+	/* x's row axis is a, holding rows * c elements (c > 1: the rows joined with the axes after them by a reshape) */
+	bool set_ax(const sk_expr *x, int a, const std::function<bool(const sk_expr *)> &inside, int64_t c = 1)
 	{
-		if (a < 0 || !inside(x)) return true;
-		if (a >= x->t.ndim || x->t.dims[a] != N) return no(std::string("the rows of ") + op_names[x->op] + " are not on one axis");
+		if (a < 0) return true;
+		if (!inside(x)) {   /* an operand: where its rows are (a run's sizes are checked against them: the launch) */
+			auto it = lax.find(x);
+			if (it == lax.end()) lax[x] = { a, c };
+			else if (it->second != std::make_pair(a, c)) it->second = { -1, 0 };
+			return true;
+		}
+		if (a >= x->t.ndim) return no(std::string("the rows of ") + op_names[x->op] + " are not on one axis");
+		int64_t d = x->t.dims[a];
+		if (N >= 0 ? d != N * c : d >= 0) return no(std::string("the rows of ") + op_names[x->op] + " are not on one axis");
 		auto it = ax.find(x);
-		if (it == ax.end() || it->second < 0) { ax[x] = a; return true; }
-		if (it->second != a) return no(std::string("the rows of ") + op_names[x->op] + " are on two axes");
+		if (it == ax.end() || it->second < 0) { ax[x] = a; mult[x] = c; return true; }
+		if (it->second != a || mult[x] != c) return no(std::string("the rows of ") + op_names[x->op] + " are on two axes");
 		return true;
 	}
-	/* the axis of operand x of y (rank ry) where y's axis r is, as an elementwise operand broadcast to y's shape */
+	/* the axis of operand x of y (rank ry) where y's axis r is, as an elementwise operand broadcast to y's shape (a dimension known only when it
+	 * runs is taken as not broadcast: the launch checks the run's sizes) */
 	int bc_ax(const sk_expr *y, const sk_expr *x, int r)
 	{
 		int a = r - (y->t.ndim - x->t.ndim);
-		return a >= 0 && x->t.dims[a] == y->t.dims[r] && y->t.dims[r] > 1 ? a : -1;
+		if (a < 0) return -1;
+		if (y->t.dims[r] < 0) return x->t.dims[a] != 1 ? a : -1;
+		return x->t.dims[a] == y->t.dims[r] && y->t.dims[r] > 1 ? a : -1;
 	}
 	bool propagate(const std::vector<const sk_expr *> &order, const std::function<bool(const sk_expr *)> &inside)
 	{
@@ -235,6 +258,7 @@ struct Gen {
 			const sk_expr *y = order[i];
 			auto it = ax.find(y);
 			int r = it == ax.end() ? -1 : it->second;
+			const int64_t c = r >= 0 && mult.count(y) ? mult[y] : 1;
 			if (y->op == SKOP_SCAN) {
 				ScanX &s = scans[y];
 				int ia = s.ax;
@@ -255,6 +279,7 @@ struct Gen {
 			if (r < 0) continue;
 			switch (y->op) {
 			case SKOP_RESULT: {
+				if (c != 1) return no("a scan's result whose rows a reshape joined");
 				const sk_expr *sc = y->in[0];
 				ScanX &s = scans[sc];
 				int k = (int)y->iv[0], ia = k < (int)s.nc ? r : r - 1;
@@ -269,20 +294,29 @@ struct Gen {
 				if (!propagate(bo, in_body)) return false;
 				break;
 			}
-			case SKOP_PERMUTE_DIMS: if (!set_ax(y->in[0], (int)y->iv[r], inside)) return false; break;
+			case SKOP_PERMUTE_DIMS: if (!set_ax(y->in[0], (int)y->iv[r], inside, c)) return false; break;
 			case SKOP_SLICE: case SKOP_FLIP: case SKOP_PAD:
-				if (y->in[0]->t.dims[r] != y->t.dims[r]) return no(std::string(op_names[y->op]) + " along the rows");
+				if (y->in[0]->t.dims[r] != y->t.dims[r] || c != 1) return no(std::string(op_names[y->op]) + " along the rows");
 				if (!set_ax(y->in[0], r, inside)) return false;
 				break;
 			case SKOP_RESHAPE: {
+				/* x's axis that starts where y's row axis does (the same number of elements before it): it holds the rows times the elements
+				 * after them in y over those after it in x (the rows joined with the axes after them when that is more than y's c) */
 				const sk_expr *x = y->in[0];
-				int64_t before = 1;
-				for (int a = 0; a < r; a++) before *= y->t.dims[a];
+				int64_t before = 1, after = 1;
+				for (int a = 0; a < r; a++) { if (y->t.dims[a] < 0) return no("a reshape of a dimension known only when it runs before the rows"); before *= y->t.dims[a]; }
+				for (int a = r + 1; a < y->t.ndim; a++) after *= y->t.dims[a];
 				int64_t p = 1;
 				int found = -1;
-				for (int a = 0; a < x->t.ndim; a++) { if (p == before && x->t.dims[a] == N) { found = a; break; } p *= x->t.dims[a]; }
-				if (found < 0) return no("a reshape that splits or joins the rows");
-				if (!set_ax(x, found, inside)) return false;
+				for (int a = 0; a < x->t.ndim && p <= before; a++) {
+					if (p == before && x->t.dims[a] != 1) { found = a; break; }
+					if (x->t.dims[a] < 0) break;
+					p *= x->t.dims[a];
+				}
+				int64_t xafter = 1;
+				if (found >= 0) for (int a = found + 1; a < x->t.ndim; a++) { if (x->t.dims[a] < 0) { found = -1; break; } xafter *= x->t.dims[a]; }
+				if (found < 0 || xafter == 0 || (c * after) % xafter) return no("a reshape that splits the rows");
+				if (!set_ax(x, found, inside, c * after / xafter)) return false;
 				break;
 			}
 			case SKOP_SUM: case SKOP_MAX: case SKOP_PROD: {
@@ -294,23 +328,24 @@ struct Gen {
 				if (keep) a = red[(size_t)r] ? -1 : r;
 				else { int c = 0; for (int q = 0; q < x->t.ndim; q++) { if (red[(size_t)q]) continue; if (c == r) { a = q; break; } c++; } }
 				if (a < 0) return no("a reduction over the rows");
+				if (c != 1) return no("a reduction of rows a reshape joined");
 				if (!set_ax(x, a, inside)) return false;
 				break;
 			}
 			case SKOP_CONCAT:
 				if ((int)y->iv[0] == r) return no("a concatenation along the rows");
-				for (uint32_t k = 0; k < y->n; k++) if (!set_ax(y->in[k], r, inside)) return false;
+				for (uint32_t k = 0; k < y->n; k++) if (!set_ax(y->in[k], r, inside, c)) return false;
 				break;
 			case SKOP_TAKE: {
 				int a = (int)y->iv[0];
 				const sk_expr *x = y->in[0], *ix = y->in[1];
-				if (r < a) { if (!set_ax(x, r, inside)) return false; }
-				else if (r < a + ix->t.ndim) { if (!set_ax(ix, r - a, inside)) return false; }
-				else if (!set_ax(x, r - ix->t.ndim + 1, inside)) return false;
+				if (r < a) { if (!set_ax(x, r, inside, c)) return false; }
+				else if (r < a + ix->t.ndim) { if (!set_ax(ix, r - a, inside, c)) return false; }
+				else if (!set_ax(x, r - ix->t.ndim + 1, inside, c)) return false;
 				break;
 			}
 			default:
-				for (uint32_t k = 0; k < y->n; k++) if (!set_ax(y->in[k], bc_ax(y, y->in[k], r), inside)) return false;
+				for (uint32_t k = 0; k < y->n; k++) if (!set_ax(y->in[k], bc_ax(y, y->in[k], r), inside, c)) return false;
 			}
 		}
 		return true;
@@ -338,10 +373,14 @@ struct Gen {
 	std::string lin(const Idx &I, const Type &t, int skip = -1)
 	{
 		std::vector<int64_t> s((size_t)t.ndim);
-		int64_t m = 1;
-		for (int a = t.ndim - 1; a >= 0; a--) { s[(size_t)a] = m; if (a != skip) m *= t.dims[a]; }
+		int64_t m = 1;   /* (-1 past a dimension known only when it runs: no axis before it may be indexed) */
+		for (int a = t.ndim - 1; a >= 0; a--) { s[(size_t)a] = m; if (a != skip && m >= 0) m = t.dims[a] < 0 ? -1 : m * t.dims[a]; }
 		std::string r = "0";
-		for (int a = 0; a < t.ndim; a++) if (a != skip && t.dims[a] > 1) r = add(r, mul(I[(size_t)a], s[(size_t)a]));
+		for (int a = 0; a < t.ndim; a++) {
+			if (a == skip || t.dims[a] == 1) continue;
+			if (s[(size_t)a] < 0) { if (I[(size_t)a] != "0") no("an index past a dimension known only when it runs"); continue; }
+			r = add(r, mul(I[(size_t)a], s[(size_t)a]));
+		}
 		return ix(r);
 	}
 	/* the index of linear position e (an int expression) over t's axes but skip (set to `at`) */
@@ -349,23 +388,26 @@ struct Gen {
 	{
 		Idx I((size_t)t.ndim, "0");
 		int64_t m = 1;
-		const int first = first_axis(t, skip);   /* (the outermost: no modulo) */
+		const int first = first_axis(t, skip);   /* (the outermost: no modulo; its size may be known only when it runs) */
 		for (int a = t.ndim - 1; a >= 0; a--) {
 			if (a == skip) { I[(size_t)a] = at; continue; }
 			if (t.dims[a] == 1) continue;
+			if (m < 0 || (a != first && t.dims[a] < 0)) { no("a position over a dimension known only when it runs"); return I; }
 			std::string q = m == 1 ? e : "(" + e + ") / " + std::to_string(m);
 			I[(size_t)a] = ix(a == first ? q : "(" + q + ") % " + std::to_string(t.dims[a]));
-			m *= t.dims[a];
+			m = t.dims[a] < 0 ? -1 : m * t.dims[a];
 		}
 		return I;
 	}
-	static int first_axis(const Type &t, int skip) { for (int a = 0; a < t.ndim; a++) if (a != skip && t.dims[a] > 1) return a; return -1; }
+	/* the elements of t but its axis a (-1: all of them); -1 when one of those is known only when it runs */
+	static int64_t per_row(const Type &t, int a) { int64_t n = 1; for (int q = 0; q < t.ndim; q++) { if (q == a) continue; if (t.dims[q] < 0) return -1; n *= t.dims[q]; } return n; }
+	static int first_axis(const Type &t, int skip) { for (int a = 0; a < t.ndim; a++) if (a != skip && t.dims[a] != 1) return a; return -1; }
 	/* the index of operand x for y's index I, x broadcast to y's shape (right-aligned) */
 	Idx bc(const Idx &I, const sk_expr *y, const sk_expr *x)
 	{
 		Idx J((size_t)std::max(x->t.ndim, 0), "0");
 		int off = y->t.ndim - x->t.ndim;
-		for (int a = 0; a < x->t.ndim; a++) if (x->t.dims[a] > 1 && a + off >= 0) J[(size_t)a] = I[(size_t)(a + off)];
+		for (int a = 0; a < x->t.ndim; a++) if (x->t.dims[a] != 1 && a + off >= 0) J[(size_t)a] = I[(size_t)(a + off)];
 		return J;
 	}
 	static std::string rnd(int dt, const std::string &e)
@@ -598,6 +640,7 @@ struct Gen {
 		const sk_expr *x = m->in[0];
 		int dt = m->t.dtype;
 		int a = ax.count(m) ? ax[m] : -1, xa = -1;
+		if (a >= 0 && mult.count(m) && mult[m] != 1) return no("a reduction of rows a reshape joined");
 		bool keep = m->iv.size() > 0 && m->iv[0], all = m->iv.size() > 1 && m->iv[1] == 1;
 		std::vector<bool> red((size_t)x->t.ndim, all);
 		for (size_t j = 2; j < m->iv.size(); j++) red[(size_t)m->iv[j]] = true;
@@ -609,8 +652,9 @@ struct Gen {
 		Type kt;   /* the reduced axes */
 		kt.ndim = 0;
 		std::vector<int> kax;
-		for (int q = 0; q < x->t.ndim; q++) if (red[(size_t)q]) { K *= x->t.dims[q]; kt.dims[kt.ndim++] = x->t.dims[q]; kax.push_back(q); }
-		int64_t M = numel(m->t) / (a >= 0 ? N : 1);
+		for (int q = 0; q < x->t.ndim; q++) if (red[(size_t)q]) { if (x->t.dims[q] < 0) return no("a reduction over a dimension known only when it runs"); K *= x->t.dims[q]; kt.dims[kt.ndim++] = x->t.dims[q]; kax.push_back(q); }
+		int64_t M = per_row(m->t, a);
+		if (M < 0) return no("a reduction whose results per row are known only when it runs");
 		std::string name = "m" + std::to_string(nreductions++);
 		mat_count[m] = M;
 		const char *ct = ctname(dt);
@@ -640,9 +684,20 @@ struct Gen {
 			line("acc = " + combine(m->op, dt, "acc", v) + ";");
 			pop(); ind--;
 			line("}");
-			line("sh_" + name + "[lane] = acc;");
-			line("GroupMemoryBarrierWithGroupSync();");
-			line("for (int s = " + std::to_string(T / 2) + "; s > 0; s >>= 1) { if (lane < s) sh_" + name + "[lane] = " + combine(m->op, dt, "sh_" + name + "[lane]", "sh_" + name + "[lane + s]") + "; GroupMemoryBarrierWithGroupSync(); }");
+			if (ctype(dt) == C_F || ctype(dt) == C_I32) {
+				/* (round 2) within each warp of 32 by exchanging registers (a butterfly: every lane ends with the warp's result), then the warps'
+				 * results by the first warp: two barriers, where the tree over the group took one per level */
+				const std::string sh = "sh_" + name, bf = "for (int s = 16; s > 0; s >>= 1) acc = " + combine(m->op, dt, "acc", "WaveReadLaneAt(acc, (lane & 31) ^ s)") + ";";
+				line(bf);
+				line("if ((lane & 31) == 0) " + sh + "[lane >> 5] = acc;");
+				line("GroupMemoryBarrierWithGroupSync();");
+				line("if (lane < 32) { acc = lane < " + std::to_string(T / 32) + " ? " + sh + "[lane] : " + identity(m->op, dt) + "; " + bf + " if (lane == 0) " + sh + "[0] = acc; }");
+				line("GroupMemoryBarrierWithGroupSync();");
+			} else {
+				line("sh_" + name + "[lane] = acc;");
+				line("GroupMemoryBarrierWithGroupSync();");
+				line("for (int s = " + std::to_string(T / 2) + "; s > 0; s >>= 1) { if (lane < s) sh_" + name + "[lane] = " + combine(m->op, dt, "sh_" + name + "[lane]", "sh_" + name + "[lane + s]") + "; GroupMemoryBarrierWithGroupSync(); }");
+			}
 			line(name + " = " + (sum16 ? rnd(dt, "sh_" + name + "[0]") : "sh_" + name + "[0]") + ";");
 			pop(); ind--;
 			line("}");
@@ -675,7 +730,7 @@ struct Gen {
 		ScanX &s = scans[sn];
 		const std::string id = "s" + std::to_string(s.id);
 		const int64_t L = s.length;
-		auto per_row = [&](const Type &t, int a) { return numel(t) / (a >= 0 && a < t.ndim ? t.dims[a] : 1); };
+		if (L < 0) return no("a scan of a length known only when it runs");
 		for (uint32_t k = 0; k < s.nc; k++) if (per_row(s.params[k]->t, s.ax) != 1) return no("a scan whose state per row is more than one number");
 		for (uint32_t k = 0; k < s.ny; k++) if (per_row(s.roots[s.nc + k]->t, s.ax) != 1) return no("a scan that yields more than one number per row and step");
 		/* every value of the body: no reduction, no scan */
@@ -756,9 +811,13 @@ struct Gen {
 		for (sk_expr *o : outs) retain(o);
 		if (!expand_named(outs, true, nullptr)) return false;
 		for (sk_expr *o : outs) held.push_back(o);
-		for (sk_expr *o : outs) {
+		if (oax.empty()) oax.assign(outs.size(), 0);
+		for (size_t j = 0; j < outs.size(); j++) {
+			const sk_expr *o = outs[j];
 			if (!in_part(o)) return no("an output computed before the loop");
-			if (o->t.ndim < 1 || o->t.dims[0] != N) return no("an output that is not one value per row");
+			int a = oax[j];
+			if (o->t.ndim < 1 || a < 0 || a >= o->t.ndim || (N >= 0 ? o->t.dims[a] != N : o->t.dims[a] >= 0)) return no("an output that is not one value per row");
+			for (int q = 0; q < a; q++) if (o->t.dims[q] != 1) return no("an output with axes before its rows");
 		}
 		auto inside = [&](const sk_expr *x) { return in_part(x); };
 		std::vector<const sk_expr *> order = collect(outs, inside);
@@ -787,15 +846,16 @@ struct Gen {
 		}
 		for (const sk_expr *x : order) for (uint32_t k = 0; k < x->n; k++) if (!inside(x->in[k])) top_leaves.insert(x->in[k]);
 		/* the row axes */
-		if (N > 1) {
-			for (sk_expr *o : outs) if (!set_ax(o, 0, inside)) return false;
+		if (N != 1) {
+			for (size_t j = 0; j < outs.size(); j++) if (!set_ax(outs[j], oax[j], inside)) return false;
 			if (!propagate(order, inside)) return false;
 		}
-		for (auto &kv : scans) if (N > 1 && kv.second.ax < 0) return no("a scan whose rows are not found");
+		for (auto &kv : scans) if (N != 1 && kv.second.ax < 0) return no("a scan whose rows are not found");
 		/* the threads of a group: about four elements of the widest loop each, a power of two from 32 to 256 (autotune: a later round) */
 		int64_t W = 1;
-		for (sk_expr *o : outs) W = std::max(W, numel(o->t) / N);
-		for (const sk_expr *x : order) if (x->op == SKOP_SUM || x->op == SKOP_MAX || x->op == SKOP_PROD) W = std::max(W, numel(x->in[0]->t) / std::max<int64_t>(1, numel(x->t)));
+		for (size_t j = 0; j < outs.size(); j++) W = std::max(W, row_elems(j));
+		for (const sk_expr *x : order) if (x->op == SKOP_SUM || x->op == SKOP_MAX || x->op == SKOP_PROD) W = std::max(W, per_row(x->in[0]->t, -1) / std::max<int64_t>(1, per_row(x->t, -1)));   /* (-1 / -1: a reduction over static axes of symbolic values: about right) */
+		max_row_work = W;
 		T = 32;
 		while (T < 256 && (int64_t)T * 4 < W) T *= 2;
 		/* the code: the reductions and scans in order, then the outputs */
@@ -806,10 +866,11 @@ struct Gen {
 		}
 		for (size_t j = 0; j < outs.size(); j++) {
 			const sk_expr *o = outs[j];
-			int64_t C = numel(o->t) / N;
+			int64_t C = row_elems(j);
+			if (C < 0) return no("an output whose elements per row are known only when it runs");
 			line("for (int e = lane; e < " + std::to_string(C) + "; e += " + std::to_string(T) + ") {");
 			ind++; push();
-			Idx I = delin("e", o->t, 0, "row");
+			Idx I = delin("e", o->t, oax[j], "row");
 			line("ST_" + std::to_string(j) + "(row * " + std::to_string(C) + " + e, " + val(o, I, o->t.dtype) + ");");
 			pop(); ind--;
 			line("}");
@@ -819,6 +880,9 @@ struct Gen {
 		if (leaves.size() + outs.size() > 32) return no("more than 32 operands and results");
 		return true;
 	}
+
+	/* the elements of output j a row (all of them when there is one row) */
+	int64_t row_elems(size_t j) const { return N == 1 ? per_row(outs[j]->t, -1) : per_row(outs[j]->t, oax[j]); }
 
 	std::string source(const std::string &label)
 	{
@@ -883,21 +947,20 @@ std::string hex(uint64_t v) { char b[20]; snprintf(b, sizeof b, "%016" PRIx64, v
 
 } // namespace
 
-bool form_rows(sk_context *ctx, uint64_t start, std::vector<sk_expr *> &outs, int64_t rows, const std::string &origin, std::string &note)
+namespace {
+/* the node of a formed kernel (g), its results replacing outs */
+/* real: (fusion at a run's sizes) the graph's nodes the part's stand-ins of known sizes stand for: the node's operands */
+bool node_of(sk_context *ctx, Gen &g, std::vector<sk_expr *> &outs, const char *lb, std::string &note, const std::map<const sk_expr *, sk_expr *> *real = nullptr)
 {
-	Gen g;
-	g.ctx = ctx; g.start = start; g.N = rows;
-	if (rows < 1) { note = "no rows"; return false; }
-	if (!g.form(outs)) { note = g.why; return false; }
-	char lb[300];
-	snprintf(lb, sizeof lb, "%" PRId64 " rows, %d threads a row, from %s: %d reductions, %d scans, %zu operands", rows, g.T, origin.c_str(), g.nreductions, g.nscans, g.leaves.size());
+	auto real_of = [&](const sk_expr *x) -> sk_expr * { if (real) { auto it = real->find(x); if (it != real->end()) return it->second; } return const_cast<sk_expr *>(x); };
+	const int64_t rows = g.N;
 	std::string src = g.source(lb);
 	std::string key = hex(fnv(src));
 	/* the node: operands (weak scalars as constants of the dtype the kernel reads them in), results of the outputs' types */
 	std::vector<sk_expr *> ops;
 	Dec *dec = new Dec();
 	for (const Gen::Leaf &l : g.leaves) {
-		sk_expr *x = const_cast<sk_expr *>(l.node);
+		sk_expr *x = real_of(l.node);
 		if (x->t.dtype < 0) x = typed_constant(ctx, x, l.dtype);
 		else retain(x);
 		ops.push_back(x);
@@ -917,7 +980,7 @@ bool form_rows(sk_context *ctx, uint64_t start, std::vector<sk_expr *> &outs, in
 				if (!have.count(x) && x->op != SKOP_SCAN) {
 					int dt = x->t.dtype >= 0 ? x->t.dtype : default_dtype(x->t.weak);
 					if (ctype(dt) < 0 && x->t.dtype >= 0) { delete dec; for (sk_expr *o : ops) release(o); note = std::string("an operand of ") + dtname(x->t.dtype); return false; }
-					sk_expr *y = x->t.dtype < 0 ? typed_constant(ctx, x, dt) : retain(const_cast<sk_expr *>(x));
+					sk_expr *y = x->t.dtype < 0 ? typed_constant(ctx, x, dt) : retain(real_of(x));
 					ops.push_back(y);
 					dec->from.push_back(retain(const_cast<sk_expr *>(x)));
 					have.insert(x);
@@ -937,9 +1000,22 @@ bool form_rows(sk_context *ctx, uint64_t start, std::vector<sk_expr *> &outs, in
 		src.insert(semi, extra);
 		key = hex(fnv(src));
 	}
-	std::vector<int64_t> oel, odts;
-	for (sk_expr *o : outs) { oel.push_back(numel(o->t)); odts.push_back(o->t.dtype); }
-	std::vector<sk_attr> at(8);
+	/* (round 2) sizes for the launch: per result its elements a row; per operand the number of rows its elements are a multiple of (in_mult, 0:
+	 * not read along the rows) and that multiple (in_static): a run whose sizes differ is not launched (its sizes known only when it runs) */
+	std::vector<int64_t> oel, odts, imult, istat;
+	for (size_t j = 0; j < outs.size(); j++) { oel.push_back(g.row_elems(j)); odts.push_back(outs[j]->t.dtype); }
+	for (size_t i = 0; i < ops.size(); i++) {
+		const sk_expr *x = dec->from[i];
+		int sym = -1;
+		for (int a = 0; a < x->t.ndim; a++) if (x->t.dims[a] < 0) sym = a;
+		if (sym < 0) { imult.push_back(0); istat.push_back(x->t.ndim < 0 ? 1 : numel(x->t)); continue; }
+		auto it = g.lax.find(x);
+		if (i >= g.leaves.size()) { imult.push_back(-1); istat.push_back(0); continue; }   /* (not read: not checked) */
+		if (it == g.lax.end() || it->second.first != sym) { delete dec; for (sk_expr *o : ops) release(o); note = "an operand of a size known only when it runs, not along the rows"; return false; }
+		imult.push_back(it->second.second);
+		istat.push_back(Gen::per_row(x->t, sym));
+	}
+	std::vector<sk_attr> at(10);
 	memset(at.data(), 0, sizeof(sk_attr) * at.size());
 	at[0].name = "source"; at[0].kind = SK_ATTR_STRING; at[0].u.s = src.c_str();
 	at[1].name = "entry"; at[1].kind = SK_ATTR_STRING; at[1].u.s = "skein_kernel";
@@ -947,8 +1023,10 @@ bool form_rows(sk_context *ctx, uint64_t start, std::vector<sk_expr *> &outs, in
 	at[3].name = "rows"; at[3].kind = SK_ATTR_INT; at[3].u.i = rows;
 	at[4].name = "shared"; at[4].kind = SK_ATTR_INT; at[4].u.i = g.shared_bytes;
 	at[5].name = "label"; at[5].kind = SK_ATTR_STRING; at[5].u.s = lb;
-	at[6].name = "out_elems"; at[6].kind = SK_ATTR_INTS; at[6].u.ints.data = oel.data(); at[6].u.ints.count = oel.size();
+	at[6].name = "row_elems"; at[6].kind = SK_ATTR_INTS; at[6].u.ints.data = oel.data(); at[6].u.ints.count = oel.size();
 	at[7].name = "out_dtypes"; at[7].kind = SK_ATTR_INTS; at[7].u.ints.data = odts.data(); at[7].u.ints.count = odts.size();
+	at[8].name = "in_mult"; at[8].kind = SK_ATTR_INTS; at[8].u.ints.data = imult.data(); at[8].u.ints.count = imult.size();
+	at[9].name = "in_static"; at[9].kind = SK_ATTR_INTS; at[9].u.ints.data = istat.data(); at[9].u.ints.count = istat.size();
 	std::vector<sk_dtype> odt;
 	std::vector<int32_t> ond;
 	std::vector<std::vector<int64_t>> odims;
@@ -977,6 +1055,314 @@ bool form_rows(sk_context *ctx, uint64_t start, std::vector<sk_expr *> &outs, in
 	note = std::string("kernel ") + key.substr(0, 8) + ": " + lb;
 	if (getenv("SKEIN_KERNEL_DEBUG")) fprintf(stderr, "---- generated kernel %s\n%s", key.c_str(), src.c_str());
 	return true;
+}
+} // namespace
+
+bool form_rows(sk_context *ctx, uint64_t start, std::vector<sk_expr *> &outs, int64_t rows, const std::string &origin, std::string &note)
+{
+	Gen g;
+	g.ctx = ctx; g.start = start; g.N = rows;
+	if (rows < 1) { note = "no rows"; return false; }
+	if (!g.form(outs)) { note = g.why; return false; }
+	char lb[300];
+	snprintf(lb, sizeof lb, "%" PRId64 " rows, %d threads a row, from %s: %d reductions, %d scans, %zu operands", rows, g.T, origin.c_str(), g.nreductions, g.nscans, g.leaves.size());
+	return node_of(ctx, g, outs, lb, note);
+}
+
+
+/* ---- (round 2) fusion: the element-wise and row-wise operations of a graph in groups, each group one generated kernel ---- */
+namespace {
+/* an operation a kernel can compute, by itself (a group's member): the generator's primitives, and the named operations whose decompositions are
+ * made of them (the products, attention, sorting and the rest keep their kernels: cuBLAS, ggml's, the plugin's) */
+bool fusable_op(const sk_expr *x)
+{
+	switch (x->op) {
+	case SKOP_RESHAPE: case SKOP_PERMUTE_DIMS: case SKOP_BROADCAST_TO: case SKOP_FLIP: case SKOP_CONTIGUOUS: case SKOP_CONCAT: case SKOP_TAKE: case SKOP_PAD: case SKOP_SLICE:
+	case SKOP_NEG: case SKOP_EXP: case SKOP_LOG: case SKOP_SQRT: case SKOP_SIN: case SKOP_COS: case SKOP_TANH: case SKOP_SIGMOID: case SKOP_RECIPROCAL: case SKOP_ERF:
+	case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_LESS: case SKOP_EQUAL: case SKOP_WHERE: case SKOP_CAST:
+	case SKOP_SUM: case SKOP_MAX:
+	case SKOP_RMS_NORM: case SKOP_LAYER_NORM: case SKOP_SOFTMAX: case SKOP_SILU: case SKOP_GELU: case SKOP_SOFTPLUS: case SKOP_CLAMP:
+	case SKOP_RMS_NORM_GRAD: case SKOP_SOFTMAX_GRAD: case SKOP_SILU_GRAD:
+		break;
+	default: return false;
+	}
+	if (ctype(x->t.dtype) < 0) return false;
+	for (uint32_t k = 0; k < x->n; k++) if (x->in[k]->t.dtype >= 0 && ctype(x->in[k]->t.dtype) < 0) return false;   /* (a block-quantised operand: its own kernel) */
+	for (uint32_t k = 0; k < x->n; k++) {   /* (a block-quantised value widened: a backend may hold the widened value in its blocks (ggml reads a weight so)) */
+		const sk_expr *o = x->in[k];
+		while (o->op == SKOP_RESHAPE || o->op == SKOP_PERMUTE_DIMS || o->op == SKOP_BROADCAST_TO || o->op == SKOP_SLICE) o = o->in[0];
+		if (o->op == SKOP_CAST && o->in[0]->t.dtype >= 0 && ctype(o->in[0]->t.dtype) < 0) return false;
+	}
+	return true;
+}
+/* an operation that costs a kernel of its own when it is not fused (a view, a broadcast read in place, does not) */
+bool costs_kernel(const sk_expr *x) { return x->op != SKOP_RESHAPE && x->op != SKOP_BROADCAST_TO && x->op != SKOP_PERMUTE_DIMS && x->op != SKOP_SLICE; }
+
+struct Bits {
+	std::vector<uint64_t> w;
+	void set(size_t i) { if (w.size() <= i / 64) w.resize(i / 64 + 1, 0); w[i / 64] |= 1ull << (i % 64); }
+	void merge(const Bits &o) { if (w.size() < o.w.size()) w.resize(o.w.size(), 0); for (size_t i = 0; i < o.w.size(); i++) w[i] |= o.w[i]; }
+	bool meets(const Bits &o) const { for (size_t i = 0; i < w.size() && i < o.w.size(); i++) if (w[i] & o.w[i]) return true; return false; }
+};
+} // namespace
+
+void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const sk_expr *, sk_expr *> &replace, std::vector<std::string> &notes,
+	const std::map<const sk_expr *, std::vector<int64_t>> *sizes)
+{
+	/* the nodes, operands first */
+	std::vector<const sk_expr *> order;
+	{
+		std::set<const sk_expr *> seen;
+		std::vector<const sk_expr *> st(roots.begin(), roots.end());
+		while (!st.empty()) {
+			const sk_expr *x = st.back();
+			st.pop_back();
+			if (!seen.insert(x).second) continue;
+			order.push_back(x);
+			if (x->op == SKOP_SCAN || x->op == SKOP_WHILE_LOOP || x->op == SKOP_COND) {}   /* (their bodies are not this graph's nodes) */
+			for (uint32_t k = 0; k < x->n; k++) st.push_back(x->in[k]);
+		}
+		std::sort(order.begin(), order.end(), [](const sk_expr *a, const sk_expr *b) { return a->serial < b->serial; });
+	}
+	std::unordered_map<const sk_expr *, size_t> pos;
+	for (size_t i = 0; i < order.size(); i++) pos[order[i]] = i;
+	/* a product's weight as its backend reads it (a tensor, through views, casts and a take of chosen rows: an indexed product, ggml's MUL_MAT_ID)
+	 * stays as it is: fused, the product would get a computed copy */
+	std::set<const sk_expr *> keep;
+	{
+		std::function<bool(const sk_expr *)> weightside = [&](const sk_expr *x) -> bool {
+			if (x->op == OP_TENSOR) return true;
+			switch (x->op) {
+			case SKOP_RESHAPE: case SKOP_PERMUTE_DIMS: case SKOP_CAST: case SKOP_CONTIGUOUS: case SKOP_BROADCAST_TO: case SKOP_SLICE: case SKOP_TAKE: return weightside(x->in[0]);
+			default: return false;
+			}
+		};
+		/* a GLU (silu or gelu of one product times another product of the same activation): ggml-cuda computes it inside the products' kernel */
+		for (const sk_expr *x : order) {
+			if (x->op != SKOP_MUL) continue;
+			for (int j = 0; j < 2; j++) {
+				const sk_expr *a = x->in[j], *b = x->in[1 - j];
+				if ((a->op == SKOP_SILU || a->op == SKOP_GELU) && a->in[0]->op == SKOP_MATMUL && b->op == SKOP_MATMUL && a->in[0]->in[0] == b->in[0]) { keep.insert(x); keep.insert(a); }
+			}
+		}
+		for (const sk_expr *x : order) {
+			if (x->op != SKOP_MATMUL) continue;
+			for (uint32_t k = 0; k < x->n; k++) {
+				if (!weightside(x->in[k])) continue;
+				for (const sk_expr *y = x->in[k]; y->op != OP_TENSOR; y = y->in[0]) keep.insert(y);
+			}
+		}
+	}
+	/* groups: each fusable node starts one; a node joins its operands' groups unless that makes a cycle (a path from a group back into it through a
+	 * node outside it). reach[v]: the groups (first ids) with a path to v; mask: the first ids of a group's merged ids */
+	std::vector<int> gid(order.size(), -1), parent;
+	std::vector<Bits> reach(order.size()), ids;
+	std::function<int(int)> find = [&](int g) { while (parent[(size_t)g] != g) g = parent[(size_t)g] = parent[(size_t)parent[(size_t)g]]; return g; };
+	std::vector<std::vector<size_t>> members;
+	for (size_t i = 0; i < order.size(); i++) {
+		const sk_expr *x = order[i];
+		Bits rin;   /* what reaches x through its operands */
+		for (uint32_t k = 0; k < x->n; k++) rin.merge(reach[pos[x->in[k]]]);
+		if (!leaf_op(x) && fusable_op(x) && !keep.count(x)) {
+			int g = (int)parent.size();
+			parent.push_back(g);
+			ids.emplace_back(); ids.back().set((size_t)g);
+			members.emplace_back();
+			/* the operands' groups, joined one by one while no path leaves the union and comes back */
+			for (uint32_t k = 0; k < x->n; k++) {
+				const sk_expr *u = x->in[k];
+				int ug = gid[pos[u]] >= 0 ? find(gid[pos[u]]) : -1;
+				if (ug < 0 || ug == find(g)) continue;
+				Bits S = ids[(size_t)find(g)];
+				S.merge(ids[(size_t)ug]);
+				bool cyc = false;
+				/* x's other operands outside the union must not be reached from it */
+				for (uint32_t j = 0; j < x->n && !cyc; j++) {
+					const sk_expr *w = x->in[j];
+					int wg = gid[pos[w]] >= 0 ? find(gid[pos[w]]) : -1;
+					if (wg == ug || wg == find(g)) continue;
+					if (reach[pos[w]].meets(S)) cyc = true;
+				}
+				/* the members' operands outside the union likewise */
+				for (int gg : { ug, find(g) }) for (size_t m : members[(size_t)gg]) for (uint32_t j = 0; j < order[m]->n && !cyc; j++) {
+					const sk_expr *w = order[m]->in[j];
+					int wg = gid[pos[w]] >= 0 ? find(gid[pos[w]]) : -1;
+					if (wg == ug || wg == find(g)) continue;
+					if (reach[pos[w]].meets(S)) cyc = true;
+				}
+				if (cyc) continue;
+				int a = find(g);
+				parent[(size_t)a] = ug;
+				ids[(size_t)ug].merge(ids[(size_t)a]);
+				members[(size_t)ug].insert(members[(size_t)ug].end(), members[(size_t)a].begin(), members[(size_t)a].end());
+				members[(size_t)a].clear();
+			}
+			int r = find(g);
+			gid[i] = r;
+			members[(size_t)r].push_back(i);
+			rin.set((size_t)g);
+		}
+		reach[i] = rin;
+	}
+	/* the reach sets name first ids; a group's members' reach holds its own first ids too (that is not a cycle: the checks above skip members) */
+	/* each group: its outputs (members read from outside it, or roots), formed into one kernel */
+	std::set<const sk_expr *> rootset(roots.begin(), roots.end());
+	std::unordered_map<const sk_expr *, std::vector<const sk_expr *>> users;
+	for (const sk_expr *x : order) for (uint32_t k = 0; k < x->n; k++) users[x->in[k]].push_back(x);
+	/* a group: formed, else split in two along the order its nodes were made (each half still has no cycle: a path from the later half back into
+	 * the earlier one would run against that order), each half tried in turn */
+	/* x's type at the run's sizes (sizes: per node its dimensions in the program specialised to them) */
+	auto sized = [&](const sk_expr *x) {
+		Type t = x->t;
+		if (!sizes) return t;
+		auto it = sizes->find(x);
+		if (it != sizes->end() && (int)it->second.size() == t.ndim) for (int a = 0; a < t.ndim; a++) if (t.dims[a] < 0 && it->second[(size_t)a] >= 0) t.dims[a] = it->second[(size_t)a];
+		return t;
+	};
+	auto symbolic = [](const Type &t) { for (int a = 0; a < t.ndim; a++) if (t.dims[a] < 0) return true; return false; };
+	std::function<void(std::vector<size_t>, int)> try_group = [&](std::vector<size_t> mem, int depth) {
+		std::set<const sk_expr *> reg0;
+		int cost = 0;
+		for (size_t m : mem) { reg0.insert(order[m]); if (costs_kernel(order[m])) cost++; }
+		if (cost < 2) return;
+		std::vector<const sk_expr *> outs0;
+		for (size_t m : mem) {
+			const sk_expr *x = order[m];
+			bool out = rootset.count(x) > 0;
+			for (const sk_expr *u : users[x]) if (!reg0.count(u)) out = true;
+			if (out) outs0.push_back(x);
+		}
+		std::sort(outs0.begin(), outs0.end(), [](const sk_expr *a, const sk_expr *b) { return a->serial < b->serial; });
+		/* a kernel's results are one node, alive until the last reader of any of them: a result read soon shares its life with one read far later
+		 * (a layer's output kept for the backward pass, and the value the next operation reads at once): a checkpointed training step of
+		 * SmolLM2-135M at 4096 tokens held 7.5 GB fused, 3.8 GB not. The group is formed if its memory over time (bytes x positions in the order
+		 * the nodes were made) is no more than the same nodes' unfused: its results held from the kernel's place to the last reader of any,
+		 * against each result to its own last reader and the internal values the kernel no longer makes to their last reader in the group;
+		 * else split, as one that does not form. (The aim is the peak of the liveness walk; this is its local measure) */
+		std::string w0;
+		{
+			auto bytes = [&](const sk_expr *x) -> double {
+				Type t = sized(x);
+				double n = 1;
+				for (int a = 0; a < t.ndim; a++) n *= t.dims[a] > 0 ? (double)t.dims[a] : 1.0;
+				return n * (double)((desc(t.dtype).bits + 7) / 8);
+			};
+			size_t place = 0, hi = 0;   /* (the kernel runs after its last member; its results live until the last reader of any) */
+			std::unordered_map<const sk_expr *, size_t> lastuse;
+			for (size_t m : mem) place = std::max(place, m);
+			for (size_t m : mem) {
+				const sk_expr *x = order[m];
+				size_t last = rootset.count(x) ? order.size() : 0, inner = 0;
+				for (const sk_expr *u : users[x]) { if (reg0.count(u)) inner = std::max(inner, pos[u]); else last = std::max(last, pos[u]); }
+				lastuse[x] = last ? last : inner;
+				hi = std::max(hi, last);
+			}
+			double fused = 0, unfused = 0;
+			for (size_t m : mem) {
+				const sk_expr *x = order[m];
+				bool out = false;
+				for (const sk_expr *o : outs0) if (o == x) out = true;
+				double b = bytes(x);
+				if (out) { fused += b * (double)(hi - place); unfused += b * (double)(lastuse[x] - m); }
+				else unfused += b * (double)(lastuse[x] - m);
+			}
+			/* the operands outside the group: read at the members' places unfused, all at the kernel's place fused (a sum of the gradients of
+			 * eight layers keeps all eight until the last is made); only where no other reader of the operand is as late */
+			std::unordered_map<const sk_expr *, size_t> opl;
+			for (size_t m : mem) for (uint32_t j = 0; j < order[m]->n; j++) {
+				const sk_expr *o = order[m]->in[j];
+				if (reg0.count(o)) continue;
+				size_t &l = opl[o];
+				l = std::max(l, m);
+			}
+			for (auto &kv : opl) {
+				const sk_expr *o = kv.first;
+				bool later = rootset.count(o) > 0;
+				for (const sk_expr *u : users[o]) if (!reg0.count(u) && pos[u] >= place) later = true;
+				if (!later && place > kv.second) fused += bytes(o) * (double)(place - kv.second);
+			}
+			if (fused > unfused) w0 = "its memory over time would exceed the unfused nodes: results read far apart (one node holds them until the last reader), or operands held until the kernel";
+		}
+		/* at a run's sizes: the group made again over stand-ins of its operands whose sizes the graph knows only when it runs, every node of
+		 * the sizes the run gives it (the kernel is made for them; its operands are the graph's nodes: real) */
+		std::map<const sk_expr *, sk_expr *> clone, real;
+		std::vector<sk_expr *> made;
+		if (sizes) {
+			std::vector<const sk_expr *> ms;
+			for (size_t m : mem) ms.push_back(order[m]);
+			std::sort(ms.begin(), ms.end(), [](const sk_expr *a, const sk_expr *b) { return a->serial < b->serial; });
+			for (const sk_expr *x : ms) {
+				std::vector<sk_expr *> ops;
+				for (uint32_t k = 0; k < x->n; k++) {
+					const sk_expr *u = x->in[k];
+					auto c = clone.find(u);
+					if (c != clone.end()) { ops.push_back(retain(c->second)); continue; }
+					if (!symbolic(u->t)) { ops.push_back(retain(const_cast<sk_expr *>(u))); continue; }   /* (an operand of known sizes: itself) */
+					sk_expr *in = expr_new(ctx, SKOP_INPUT, sized(u), nullptr, 0, nullptr, 0, 0);   /* (else a stand-in of the run's) */
+					in->name = strdup("#fused");
+					clone[u] = in; real[in] = const_cast<sk_expr *>(u); made.push_back(in);
+					ops.push_back(retain(in));
+				}
+				sk_expr *y = expr_new(ctx, x->op, sized(x), ops.data(), (uint32_t)ops.size(), x->iv.data(), (uint32_t)x->iv.size(), x->fv);
+				y->ext = x->ext;
+				clone[x] = y; made.push_back(y);
+			}
+		}
+		std::set<const sk_expr *> reg;
+		for (const sk_expr *x : reg0) reg.insert(sizes ? clone[x] : x);
+		std::vector<sk_expr *> outs;
+		for (const sk_expr *x : outs0) outs.push_back(retain(sizes ? clone[x] : const_cast<sk_expr *>(x)));
+		/* the rows: each output's dimension known only when it runs, else its outermost dimension above 1 */
+		std::vector<int> oax;
+		int64_t N = 0;
+		std::string w = w0;
+		for (sk_expr *o : outs) {
+			/* (the innermost axis is a row's own: a [1, 1, H] value is one row of H, not H rows of one) */
+			int a = -1;
+			for (int q = 0; q < o->t.ndim; q++) if (o->t.dims[q] < 0) { a = q; break; }
+			if (a < 0) for (int q = 0; q + 1 < o->t.ndim; q++) if (o->t.dims[q] != 1) { a = q; break; }
+			int64_t n = a < 0 ? 1 : o->t.dims[a];
+			if (a < 0) a = 0;
+			if (o->t.ndim < 1) { w = "an output of no dimensions"; break; }
+			if (N == 0) N = n;
+			else if (N != n) { w = "outputs of different rows"; break; }
+			oax.push_back(a);
+		}
+		std::vector<sk_expr *> res(outs);
+		for (sk_expr *o : res) retain(o);
+		bool ok = false;
+		if (w.empty()) {
+			Gen g;
+			g.ctx = ctx; g.start = expr_serial_now(); g.N = N; g.regset = &reg; g.oax = oax;
+			if (!g.form(res)) w = g.why;
+			else if (N == 1 && g.max_row_work > ((int64_t)1 << 14)) w = "one row of " + std::to_string(g.max_row_work) + " elements (one group of threads: the backend's kernels spread such a row over the device)";
+			else {
+				char lb[300];   /* (not the number of rows: one source for every number) */
+				snprintf(lb, sizeof lb, "%d threads a row, fused from %zu operations (%d kernels): %d reductions, %zu operands", g.T, reg.size(), cost, g.nreductions, g.leaves.size());
+				ok = node_of(ctx, g, res, lb, w, sizes ? &real : nullptr);
+			}
+		}
+		for (sk_expr *m : made) release(m);   /* (what the kernel's decomposition needs, it holds) */
+		if (ok) {
+			for (size_t j = 0; j < outs.size(); j++) replace[outs0[j]] = res[j];   /* (res: the kernel's results, references taken over) */
+			notes.push_back(w);
+		} else {
+			for (sk_expr *r : res) release(r);
+			if (mem.size() >= 4 && depth < 8) {
+				std::sort(mem.begin(), mem.end());   /* (positions in `order`: the order the nodes were made) */
+				size_t h = mem.size() / 2;
+				for (sk_expr *o : outs) release(o);
+				try_group(std::vector<size_t>(mem.begin(), mem.begin() + h), depth + 1);
+				try_group(std::vector<size_t>(mem.begin() + h, mem.end()), depth + 1);
+				return;
+			}
+			std::string ops;
+			for (const sk_expr *x : reg) if (ops.size() < 200) ops += std::string(ops.empty() ? "" : " ") + op_names[x->op];
+			notes.push_back("not a kernel (" + ops + "): " + w);
+		}
+		for (sk_expr *o : outs) release(o);
+	};
+	for (size_t gi = 0; gi < members.size(); gi++) if (!members[gi].empty() && find((int)gi) == (int)gi) try_group(members[gi], 0);
 }
 
 } // namespace kgen
