@@ -1800,7 +1800,9 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 					double cr2 = INFINITY;
 
 					xr.rev = true;
-					if (search(&xr, true, &lim, br2, &nr2, &cr2) && (!have_mono || cr2 < 0.9 * cost_m)) { memcpy(blks_m, br2, nr2 * sizeof(blk)); nb_m = nr2; cost_m = cr2; have_mono = true; }
+					bool found = search(&xr, true, &lim, br2, &nr2, &cr2);
+					if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: the devices in the other order: %s %.6f s (%u blocks); listed order %s %.6f s\n", found ? "costs" : "none", found ? cr2 : INFINITY, nr2, have_mono ? "costs" : "none", have_mono ? cost_m : INFINITY);
+					if (found && (!have_mono || cr2 < 0.9 * cost_m)) { memcpy(blks_m, br2, nr2 * sizeof(blk)); nb_m = nr2; cost_m = cr2; have_mono = true; }
 				}
 				have_free = nd > 1 && search(&x, false, &lim, blks_f, &nb_f, &cost_f);
 			}
