@@ -416,8 +416,11 @@ typedef struct sk_backend {
 	 * not known (a step it cannot run as it is: libskein's own rules count it). At the program's shapes and the backend's default options.
 	 * *graph_bytes (may be NULL): what the backend's allocator lays out the values of a plan of the whole program in on the device (its own
 	 * figure, not a re-derivation), 0 if not known; a stage of the whole program is estimated at least that plus its scratch.
+	 * *own_bytes (may be NULL; widen round 15): what such a plan holds besides its weights, the program's values and inputs: tensors of its own
+	 * (small constants it makes), alive while every step runs; counted in *graph_bytes too.
 	 * SK_E_UNSUPPORTED: none known */
-	sk_status (*step_workspace)(void *state, const sk_program *program, const char *device, uint64_t *bytes, uint64_t *scratch, uint64_t *graph_bytes);
+	sk_status (*step_workspace)(void *state, const sk_program *program, const char *device, uint64_t *bytes, uint64_t *scratch, uint64_t *graph_bytes,
+		uint64_t *own_bytes);
 } sk_backend;
 
 typedef struct sk_plan_memory {

@@ -764,7 +764,7 @@ static void fit_error(const pctx *c, const pdev *devs, uint32_t nd, const bool *
 			if (c->in->decomp_peak && nd && c->in->decomp_peak[(size_t)c->op_step[q] * nd] > xm) xm = c->in->decomp_peak[(size_t)c->op_step[q] * nd];
 			if (c->in->step_scratch && nd && c->in->step_scratch[(size_t)c->op_step[q] * nd] > ms) ms = c->in->step_scratch[(size_t)c->op_step[q] * nd];
 		}
-		mx = sacc_acts(&a, c, c->n) + xm + ms;
+		mx = sacc_acts(&a, c, c->n) + xm + ms + (c->in->own_bytes && nd ? c->in->own_bytes[0] : 0);   /* (widen round 15: the backend's own tensors) */
 		if (c->in->graph_bytes && nd && c->in->graph_bytes[0]) {   /* (widen round 12: the allocator's own figure, in place of the walk's) */
 			const uint64_t rules = mx - xm - ms;
 			mx = rules > c->in->graph_bytes[0] + ms ? rules : c->in->graph_bytes[0] + ms;
@@ -970,6 +970,7 @@ static uint64_t blk_mem(const dpc *x, int d, size_t i, size_t j)
  * figure (e8a2e88), and a card capped from that never got the part (skein-std SplitTest's capped training step ran on the CPU) */
 static uint64_t part_ws(const dpc *x, const pl_place_in *in, uint32_t d, size_t i, size_t j, uint64_t walk, uint64_t ms)
 {
+	if (in->own_bytes) walk += in->own_bytes[d];   /* (widen round 15) the backend's own tensors, alive while the block runs (in the figure already) */
 	if (!in->graph_bytes || !in->graph_bytes[d] || getenv("SKEIN_PLACE_NO_PART_BOUND")) return walk;
 	const uint64_t rules = x->macts[i * x->M + j], fig = in->graph_bytes[d] + ms, w = fig > rules ? fig - rules : 0;
 	return w < walk ? w : walk;
@@ -1875,6 +1876,7 @@ done_dp:
 				xm += ms;
 				st[s].acts += xm;
 				st[s].decomp = xm;
+				if (in->own_bytes) st[s].acts += in->own_bytes[blks[s].dev];   /* (widen round 15) the backend's own tensors (its small constants): among the rules' activations */
 				/* (widen round 12) the whole program on one device: at least what its backend's allocator lays it out in (ggml's gallocr, whose free
 				 * blocks fragment: Float16 experts gathered on ggml-cpu took 160 MB where its values' walk peaks at 128) */
 				uint64_t fig = in->graph_bytes && in->graph_bytes[blks[s].dev] ? in->graph_bytes[blks[s].dev] + ms : 0;

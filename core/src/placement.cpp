@@ -419,7 +419,7 @@ struct PPlan {
 	bool keep_apart = true;                    /* option keep_apart: weights, tables and state may live on another device than the main work */
 	bool lookups_on_device = false;            /* option lookup_tables: "device" (round 67; default "host": tables only looked up in stay in host memory) */
 	std::vector<uint32_t> dc_ops;              /* the planner's costs of decompositions (decomp_costs) */
-	std::vector<uint64_t> dc_bytes, dc_peak, dc_scratch, dc_graph;   /* (dc_graph: per device, step_workspace()'s graph_bytes) */
+	std::vector<uint64_t> dc_bytes, dc_peak, dc_scratch, dc_graph, dc_own;   /* (dc_graph, dc_own: per device, step_workspace()'s graph_bytes and own_bytes) */
 	std::vector<uint8_t> resident;            /* (archs round 9) targets x params: held on the target for another graph of the project (project_resident()) */
 	std::vector<uint8_t> dequant;             /* (archs round 10) targets x params: a block-quantised captured tensor the target holds dequantised (weight_as_is()) */
 	std::vector<pl_stage_extra> stage_extra;   /* (widen round 13) plan_placement()'s fit check: blocks the backend lays out in more than the estimate */
@@ -879,7 +879,7 @@ static const Prog *prog_of(const sk_program *p)
 
 /* per step and target: what running the decomposition of a named operation there costs (the planner's time and memory) */
 static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dmax, const std::vector<int64_t> &dtyp, std::vector<uint32_t> &ops, std::vector<uint64_t> &bytes, std::vector<uint64_t> &peak,
-	std::vector<uint64_t> &scratch, std::vector<uint64_t> &graph)
+	std::vector<uint64_t> &scratch, std::vector<uint64_t> &graph, std::vector<uint64_t> &own)
 {
 	const sk_program *p = pl->prog;
 	const Prog *g = prog_of(p);
@@ -905,16 +905,18 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 	std::vector<uint64_t> stepws((size_t)p->nsteps * nd, UINT64_MAX), one(p->nsteps), sc(p->nsteps);
 	scratch.assign((size_t)p->nsteps * nd, 0);
 	graph.assign(nd, 0);
+	own.assign(nd, 0);
 	std::vector<char> have_ws(nd, 0);
 	if (!getenv("SKEIN_PLACE_NO_STEP_WORKSPACE"))
 		for (size_t d = 0; d < nd; d++) {
 			BackendRec *be = (BackendRec *)ac.devs[d]->user;
 			if (!be || be->b.struct_size < offsetof(sk_backend, step_workspace) + sizeof be->b.step_workspace || !be->b.step_workspace) continue;
 			std::fill(sc.begin(), sc.end(), 0);
-			uint64_t gb = 0;
-			if (be->b.step_workspace(be->b.state, be->b.flags & SK_BACKEND_STATIC_SHAPES ? &sp : p, ac.devs[d]->device, one.data(), sc.data(), &gb) != SK_OK) continue;
+			uint64_t gb = 0, ob = 0;
+			if (be->b.step_workspace(be->b.state, be->b.flags & SK_BACKEND_STATIC_SHAPES ? &sp : p, ac.devs[d]->device, one.data(), sc.data(), &gb, &ob) != SK_OK) continue;
 			have_ws[d] = 1;
 			graph[d] = gb;
+			own[d] = getenv("SKEIN_PLACE_NO_OWN_TENSORS") ? 0 : ob;
 			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: %s: the whole program's values laid out in %" PRIu64 " bytes\n", ac.devs[d]->name, gb);
 			for (uint32_t i = 0; i < p->nsteps; i++) { stepws[(size_t)i * nd + d] = one[i]; scratch[(size_t)i * nd + d] = sc[i]; }
 			if (getenv("SKEIN_PLACE_DEBUG"))
@@ -1243,8 +1245,8 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		}
 		if (any) in.resident = (const bool *)pl->resident.data();
 	}
-	decomp_costs(pl, ac, dmax, dtyp, pl->dc_ops, pl->dc_bytes, pl->dc_peak, pl->dc_scratch, pl->dc_graph);
-	in.decomp_ops = pl->dc_ops.data(); in.decomp_bytes = pl->dc_bytes.data(); in.decomp_peak = pl->dc_peak.data(); in.step_scratch = pl->dc_scratch.data(); in.graph_bytes = pl->dc_graph.data();
+	decomp_costs(pl, ac, dmax, dtyp, pl->dc_ops, pl->dc_bytes, pl->dc_peak, pl->dc_scratch, pl->dc_graph, pl->dc_own);
+	in.decomp_ops = pl->dc_ops.data(); in.decomp_bytes = pl->dc_bytes.data(); in.decomp_peak = pl->dc_peak.data(); in.step_scratch = pl->dc_scratch.data(); in.graph_bytes = pl->dc_graph.data(); in.own_bytes = pl->dc_own.data();
 	char err[1500];
 	memset(&out, 0, sizeof out);
 	pl->stage_extra.clear();
@@ -1650,7 +1652,7 @@ static bool stage_fit(PPlan *pl, const AllowCtx &ac, const pl_plan_out &out, con
 			}
 		std::vector<uint64_t> one(sub.p.nsteps), sc(sub.p.nsteps, 0);
 		uint64_t gb = 0, ms = 0;
-		if (be->b.step_workspace(be->b.state, &sub.p, ps.dev->device, one.data(), sc.data(), &gb) != SK_OK || !gb) continue;
+		if (be->b.step_workspace(be->b.state, &sub.p, ps.dev->device, one.data(), sc.data(), &gb, nullptr) != SK_OK || !gb) continue;
 		for (uint64_t v : sc) if (v > ms) ms = v;
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s: its program laid out in %" PRIu64 " bytes (+ %" PRIu64 " scratch), estimated %" PRIu64 "\n", si, ps.dev->name, gb, ms, ps.acts);
 		pl_stage_extra *e = nullptr;

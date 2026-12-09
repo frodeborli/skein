@@ -123,6 +123,10 @@ typedef struct {
 	const uint32_t *decomp_ops; const uint64_t *decomp_bytes, *decomp_peak;
 	const uint64_t *step_scratch;      /* (widen round 12) per step and device: scratch memory the backend's own kernels keep for it (one buffer a device, kept:
 	                                    * a stage needs the largest of its steps' on top of decomp_peak's largest); NULL: none */
+	const uint64_t *own_bytes;         /* (widen round 15) per device: the tensors a backend's plan of the whole program makes of its own (small
+	                                    * constants), alive while it runs: counted in graph_bytes, and added to the rules' activations (the memory gate's MLP
+	                                    * training step on ggml-cuda held 1.04 times its estimate, 384 bytes of them over a walk at the allocator's
+	                                    * figure); NULL: none known */
 	const uint64_t *graph_bytes;       /* (widen round 12) per device: what its backend's allocator lays the whole program's values out in (0: not known); a
 	                                    * stage of the whole program needs at least that and its scratch */
 	/* (widen round 13) optional: blocks whose own program a backend's allocator has laid out (placement.cpp's fit check, after a plan): a target's

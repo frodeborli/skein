@@ -1142,6 +1142,7 @@ struct Plan {
 	std::deque<AdOp> ad_ops;
 	std::deque<VisOp> vis_ops;              /* the own conv2d, group_norm and upsampling nodes (vision.cu): each node's userdata */
 	uint64_t *step_graph = nullptr;   /* (widen round 12, g_step_workspace(): ggml's allocator's figure for the whole graph's values) */
+	uint64_t *step_own = nullptr;     /* (widen round 15, g_step_workspace(): the plan's own tensors, its small constants) */
 	std::vector<uint64_t> *step_ws = nullptr, *step_scratch = nullptr;   /* (widen round 12, g_step_workspace(): a check translation) per step, what it makes
 	                                                                     * beyond its results, and its own kernels' scratch */
 	int conv_implicit = 0, conv_staged = 0;  /* (round 99) the own convolutions by kernel: the implicit one, the staged columns and a product (g_plan_info) */
@@ -6945,6 +6946,13 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 		*pl->step_scratch = ws_scratch;
 		bool all_made = true;
 		for (uint32_t i = 0; i < p->nsteps; i++) if (p->steps[i].kind == SK_STEP_OP && !tr.lazy[i].empty()) { ws[i] = UINT64_MAX; all_made = false; }
+		if (pl->step_own) {   /* (widen round 15) the plan's own inputs (small ones it makes: ictx), as plan_need() counts them. Not wctx: what it
+			                   * holds there besides the program's parameters is their converted forms, which the placement counts as such */
+			uint64_t own = 0;
+			for (ggml_tensor *t = pl->ictx ? ggml_get_first_tensor(pl->ictx) : nullptr; t; t = ggml_get_next_tensor(pl->ictx, t))
+				if (!t->view_src) own += GGML_PAD(ggml_backend_buft_get_alloc_size(bt, t), ggml_backend_buft_get_alignment(bt));
+			*pl->step_own = own;
+		}
 		if (pl->step_graph && all_made) {   /* the allocator's own figure: ggml_gallocr_reserve_n_size() of this graph, the weights and inputs marked
 			                                 * as having memory of their own (as a plan's are). The walk above models liveness, not where gallocr's
 			                                 * free blocks fall: Float16 experts gathered on ggml-cpu took 160 MB where the walk peaked at 128 */
@@ -9564,7 +9572,7 @@ sk_status g_plan_memory(void *, void *plan, uint64_t *bytes) { *bytes = plan_nee
 
 /* (widen round 12) step_workspace(): what each step's translation makes on the device besides its results (a check translation of the program, as
  * supports() makes: tensors without memory), and its own kernels' scratch (vision.cu). A step it cannot make: UINT64_MAX */
-sk_status g_step_workspace(void *, const sk_program *p, const char *device, uint64_t *bytes, uint64_t *scratch, uint64_t *graph_bytes)
+sk_status g_step_workspace(void *, const sk_program *p, const char *device, uint64_t *bytes, uint64_t *scratch, uint64_t *graph_bytes, uint64_t *own_bytes)
 {
 	const int d = device ? dev_by_name(device) : -1;
 	if (d < 0 || !devs[d].dev) return SK_E_UNSUPPORTED;
@@ -9574,11 +9582,13 @@ sk_status g_step_workspace(void *, const sk_program *p, const char *device, uint
 		pl.dev = d;
 		pl.step_ws = &ws;
 		pl.step_scratch = &sc;
-		uint64_t gb = 0;
+		uint64_t gb = 0, own = 0;
 		pl.step_graph = &gb;
+		pl.step_own = &own;
 		char w[400] = "";
 		translate(&pl, p, true, w, sizeof w);   /* (false where an output is not made: the steps that were made are measured) */
 		if (graph_bytes) *graph_bytes = gb;
+		if (own_bytes) *own_bytes = own;
 	}
 	if (ws.size() != p->nsteps) return SK_E_UNSUPPORTED;   /* (the translation stopped before its steps) */
 	memcpy(bytes, ws.data(), ws.size() * sizeof(uint64_t));
