@@ -643,7 +643,7 @@ static bool call_export(ps_call *c, sk_graph *rt)
 	zval *v;
 	ZEND_HASH_FOREACH_VAL(c->bindings, v) {
 		ZVAL_DEREF(v);
-		if (c->ri.b[i++].value.kind == SK_VALUE_TENSOR && !call_add_buffer(c, Z_OBJ_P(v))) return false;
+		if (c->ri.b[i++].value.kind == SK_OPERAND_TENSOR && !call_add_buffer(c, Z_OBJ_P(v))) return false;
 	} ZEND_HASH_FOREACH_END();
 	for (i = 0; i < c->nreq; i++) {
 		if (!ps_tensor_dlpack(c->dst[i], &c->dl[i]) || !call_add_buffer(c, c->dst[i])) return false;
