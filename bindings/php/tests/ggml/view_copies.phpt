@@ -1,5 +1,5 @@
 --TEST--
-ggml-cuda, ternary round 10: views of a product's rows are read where they are, not copied first. A batched decode step of the 27B (8 rows) had 448 copy nodes (cudaMemcpy2D in its CUDA graph, 1.3 to 2.1 us each: 0.72 ms of the 0.85 ms between its kernels), each laying out a view of a joined product's or the convolution's rows for its reader: the GLU (its operands as [n, rows] views), unary operations (ggml-cuda's read any strides), a slice of a view (a view of the view, not of a copy), the slot convolution and the gated delta rule (the plugin's kernels take the rows' stride; L2_NORM reads strided rows). Each case gives the bits of the same graph with the views made contiguous first (Contiguous), and has no copy of a view left (backend_info view_copies)
+ggml-cuda, ternary round 10: views of a product's rows are read where they are, not copied first. A batched decode step of the 27B (8 rows) had 448 copy nodes (cudaMemcpy2D in its CUDA graph, 1.3 to 2.1 us each: 0.72 ms of the 0.85 ms between its kernels), each laying out a view of a joined product's or the convolution's rows for its reader: the GLU (its operands as [n, rows] views), unary operations (ggml-cuda's read any strides), a slice of a view (a view of the view, not of a copy), the slot convolution and the gated delta rule (the plugin's kernels take the rows' stride; L2_NORM reads strided rows). Each case gives the values of the same graph with the views made contiguous first (Contiguous), to rounding (fusion groups the two graphs differently: an rms_norm in a generated kernel sums its row in another order than ggml's, 2e-7 relative), and has no copy of a view left (backend_info view_copies)
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded');
 if (!in_array('ggml-cuda:0', Skein\backends()['ggml'], true)) die('skip needs ggml-cuda'); ?>
@@ -57,12 +57,18 @@ foreach ($cases as $what => [$in, $make, $pool]) {
         $got[$mode] = array_map($bytes, $p->compute($g, $args));
         $info[$mode] = $p->stats($g)['plans'][0]['backend_info']['view_copies'];
     }
-    printf("%s: %s, copies of views %d (made contiguous first: %d)\n", $what, $got['views'] === $got['contiguous'] ? 'the same bits' : 'OTHER BITS', $info['views'], $info['contiguous']);
+    $same = array_keys($got['views']) === array_keys($got['contiguous']);
+    foreach ($got['views'] as $k => $v) {   /* (float outputs; the same to rounding: a generated kernel's sums are in another order than ggml's) */
+        $a = unpack('g*', $v); $b = unpack('g*', $got['contiguous'][$k] ?? '');
+        $same = $same && count($a) === count($b);
+        foreach ($a as $i => $x) if (isset($b[$i]) && abs($x - $b[$i]) > 1e-5 * max(1.0, abs($b[$i]))) $same = false;
+    }
+    printf("%s: %s, copies of views %d (made contiguous first: %d)\n", $what, $same ? 'the same values' : 'OTHER VALUES', $info['views'], $info['contiguous']);
 }
 ?>
 --EXPECTF--
-glu of a product's two halves: the same bits, copies of views 0 (made contiguous first: %d)
-sigmoid of a slice, rms_norm of a slice of a slice: the same bits, copies of views 0 (made contiguous first: %d)
-slot convolution of a view: the same bits, copies of views 0 (made contiguous first: %d)
-gated delta rule of views: the same bits, copies of views 0 (made contiguous first: %d)
-gated delta rule of views, key heads tiled: the same bits, copies of views 0 (made contiguous first: %d)
+glu of a product's two halves: the same values, copies of views 0 (made contiguous first: %d)
+sigmoid of a slice, rms_norm of a slice of a slice: the same values, copies of views 0 (made contiguous first: %d)
+slot convolution of a view: the same values, copies of views 0 (made contiguous first: %d)
+gated delta rule of views: the same values, copies of views 0 (made contiguous first: %d)
+gated delta rule of views, key heads tiled: the same values, copies of views 0 (made contiguous first: %d)

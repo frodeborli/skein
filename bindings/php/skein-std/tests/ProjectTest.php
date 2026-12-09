@@ -900,13 +900,13 @@ t('project: eviction writes weights with nowhere else to go to the spill directo
             $alone = project_tokens(new Skein\models\Generator(load(__DIR__ . '/data/qwen3_5-tiny', project: P()), 32, $opts), [5, 17, 3], 6);
             // (on unified memory the device's memory is host memory: a budget for 'cpu' would be the device's too; with a spill directory
             // what is not dropped goes there, keeping it in host memory frees nothing)
-            $p = str_contains($dev, 'metal') ? new Project(spill: $dir, prefer: 'accuracy') : new Project(['cpu' => ['budget' => '1K', 'role' => 'overflow']], spill: $dir, prefer: 'accuracy');
+            $p = str_contains($dev, 'metal') ? new Project(spill: $dir, prefer: 'accuracy') : new Project(['cpu' => ['budget' => '1', 'role' => 'overflow']], spill: $dir, prefer: 'accuracy');
             $a = project_tiny($p, 'qwen3_5-tiny', 'background', $opts);
             $b = project_tiny($p, 'llama-tiny', 'normal', $opts);
             project_tokens($a, [5, 17, 3], 6); project_tokens($b, [5, 17, 3], 6);
             $ha = project_held($p, 'qwen3_5-tiny', "ggml:$dev"); $hb = project_held($p, 'llama-tiny', "ggml:$dev");
             $p->setBudget($dev, (string)($ha + $hb - (min($ha, $hb) >> 2)));   // (one at a time, not both: see the test of eviction on every ggml device)
-            project_tokens($b, [5, 17, 3], 6);   // qwen3_5-tiny goes: its transformed weights cannot stay in 1 KB of host memory
+            project_tokens($b, [5, 17, 3], 6);   // qwen3_5-tiny goes: its transformed weights cannot stay in 1 byte of host memory
             check(str_contains($p->explain(), 'written to the spill directory'), "$dev: nothing spilled:\n" . $p->explain());
             check(project_tokens($a, [5, 17, 3], 6) === $alone, "$dev: other tokens after the spill directory");
             check(glob("$dir/skein-spill-*") === [], "$dev: spill files left: " . json_encode(glob("$dir/*")));

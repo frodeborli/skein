@@ -1,7 +1,9 @@
 --TEST--
-ggml: a residual add read by an RMS norm as one kernel on ggml-cuda (round 96, a graph rule: any Float32 add of two values of one shape that an rms_norm reads first): the norm and the sum (read again later) are the same bits as the add and the norm apart (the plan option add_norm: off), rows of fewer and of more than 1024 values, with and without a weight (plain, offset 1 + w), and as the reference backend within the norm's contract
+ggml: a residual add read by an RMS norm as one kernel on ggml-cuda (round 96; the plugin's rule, with fusion into generated kernels off: SKEIN_FUSE=0, as fusion forms the same group itself, a graph rule: any Float32 add of two values of one shape that an rms_norm reads first): the norm and the sum (read again later) are the same bits as the add and the norm apart (the plan option add_norm: off), rows of fewer and of more than 1024 values, with and without a weight (plain, offset 1 + w), and as the reference backend within the norm's contract
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin'); ?>
+--ENV--
+SKEIN_FUSE=0
 --FILE--
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType, CpuDevice};

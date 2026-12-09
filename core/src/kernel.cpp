@@ -1087,6 +1087,9 @@ bool fusable_op(const sk_expr *x)
 	default: return false;
 	}
 	if (ctype(x->t.dtype) < 0) return false;
+	/* (integer values stay the backend's: its proof that they are within range (ggml computes integers in Float32, 2^24) reads the operations
+	 * that make them, which a kernel's result hides; index arithmetic is cheap) */
+	if (ctype(x->t.dtype) == C_I32 || ctype(x->t.dtype) == C_I64) return false;
 	for (uint32_t k = 0; k < x->n; k++) if (x->in[k]->t.dtype >= 0 && ctype(x->in[k]->t.dtype) < 0) return false;   /* (a block-quantised operand: its own kernel) */
 	for (uint32_t k = 0; k < x->n; k++) {   /* (a block-quantised value widened: a backend may hold the widened value in its blocks (ggml reads a weight so)) */
 		const sk_expr *o = x->in[k];

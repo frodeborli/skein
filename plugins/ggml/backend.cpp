@@ -1181,6 +1181,7 @@ struct Plan {
 	                                         * the default from the 3090's (docs/design/marlin-q4k.md, round 34): at 1 and 2 rows ggml's MMVQ is as fast
 	                                         * and the step keeps ggml-cuda's fused gate+up+GLU and one graph; above 32 rows MMQ's int8 mma wins */
 	bool own_ops = false;                   /* the graph has nodes the plugin runs itself (own_op) */
+	int gen_fused = 0;                      /* (compiler round 2) of them, those fusion formed from a graph's operations (the rest: a lowered loop's) */
 	int gen_kernels = 0;                    /* (compiler round 1) generated kernels in the graph (own nodes: libskein's "skein.kernel" steps, gen_kernels.cu) */
 	std::unordered_map<const ggml_tensor *, uint32_t> made;   /* the graph's tensors: the place of the step that made them in the order the program was written (sk_step.made) */
 	bool host_mem = false;                  /* the device computes in host memory (ggml-cpu): it reads a host input where it is */
@@ -4799,7 +4800,7 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		if (d < 0) NOC("a generated kernel runs as its decomposition where the program names no device");
 		if (!devs[d].cuda) NOC("a generated kernel runs as its decomposition on %s (generated kernels run on ggml-cuda so far)", devs[d].name.c_str());
 		if (!own_kernels) NOC("a generated kernel: the plugin was built without its CUDA kernels");
-		if (s.noperands > GGML_MAX_SRC) NOC("a generated kernel of %u operands runs as its decomposition (an own node takes %d)", s.noperands, GGML_MAX_SRC);
+		if (s.noperands >= GGML_MAX_SRC) NOC("a generated kernel of %u operands runs as its decomposition (an own node takes %d)", s.noperands, GGML_MAX_SRC - 1);   /* (ggml_custom_4d: n_args < GGML_MAX_SRC) */
 		const sk_attr *od = attr(s, "out_dtypes");
 		if (!od || od->kind != SK_ATTR_INTS) NOC("a generated kernel without its results' dtypes");
 		for (size_t k = 0; k < od->u.ints.count; k++) {   /* (Tr::gen_kernel: the results views of one node, of one element size) */
@@ -5213,7 +5214,7 @@ int64_t gen_rows(const sk_step &s, const std::vector<int64_t> &res_n, const std:
 bool Tr::gen_kernel(uint32_t i, const sk_step &s)
 {
 	if (!cuda || !own_kernels) return no("a generated kernel off ggml-cuda");
-	if (s.noperands > GGML_MAX_SRC) return no("a generated kernel of %u operands (an own node takes %d)", s.noperands, GGML_MAX_SRC);
+	if (s.noperands >= GGML_MAX_SRC) return no("a generated kernel of %u operands (an own node takes %d)", s.noperands, GGML_MAX_SRC - 1);
 	const sk_attr *od = attr(s, "out_dtypes");
 	if (!od || od->kind != SK_ATTR_INTS) return no("a generated kernel without its results' dtypes");
 	std::vector<ggml_tensor *> args;
@@ -5257,6 +5258,7 @@ bool Tr::gen_kernel(uint32_t i, const sk_step &s)
 	ggml_tensor *node = ggml_custom_4d(g, ot, rows * k->row_total, 1, 1, 1, args.data(), (int)args.size(), own_op_cpu, 1, k);
 	pl->own_ops = true;
 	pl->gen_kernels++;
+	if (const sk_attr *lb = attr(s, "label"); lb && lb->kind == SK_ATTR_STRING && lb->u.s && strstr(lb->u.s, "fused from")) pl->gen_fused++;
 	std::vector<Val> r;
 	int64_t off = 0;
 	for (size_t q = 0; q < k->row_elems.size(); q++) {
@@ -9511,8 +9513,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 		if (!o && !no_op(t) && !in) parts++;
 		if (o) in = false; else if (!no_op(t)) in = true;
 	}
-	snprintf(buf, n, "{\"nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"temp_bytes\":%" PRIu64 ",\"held_bytes\":%" PRIu64 ",\"run_graph_exec_bytes\":%" PRIu64 ",\"run_graph_held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_graph_fails\":%lld,\"run_graph_skips\":%lld,\"run_graph_lets\":%lld,\"run_ggml_graphs_off\":%s,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"gen_kernels\":%d}", nodes, concats, view_copies, own, parts, pl->compute_bytes, vis_scratch(pl), pl->temp_bytes, plan_need(pl) - pl->compute_bytes - vis_scratch(pl), devs[pl->dev].cuda ? graph_bytes(pl) : (uint64_t)0, graph_held(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
-		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->rg_fails, (long long)pl->graph_skips, (long long)pl->graph_lets, pl->ggml_graphs_off || pl->ggml_short ? "true" : "false", (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->gen_kernels);
+	snprintf(buf, n, "{\"nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"temp_bytes\":%" PRIu64 ",\"held_bytes\":%" PRIu64 ",\"run_graph_exec_bytes\":%" PRIu64 ",\"run_graph_held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_graph_fails\":%lld,\"run_graph_skips\":%lld,\"run_graph_lets\":%lld,\"run_ggml_graphs_off\":%s,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"gen_kernels\":%d,\"gen_fused\":%d}", nodes, concats, view_copies, own, parts, pl->compute_bytes, vis_scratch(pl), pl->temp_bytes, plan_need(pl) - pl->compute_bytes - vis_scratch(pl), devs[pl->dev].cuda ? graph_bytes(pl) : (uint64_t)0, graph_held(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
+		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->rg_fails, (long long)pl->graph_skips, (long long)pl->graph_lets, pl->ggml_graphs_off || pl->ggml_short ? "true" : "false", (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->gen_kernels, pl->gen_fused);
 	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
 	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */
 	std::string k = "\"kernels\":{\"mmq_from\":{";

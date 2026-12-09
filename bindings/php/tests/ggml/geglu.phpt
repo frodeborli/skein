@@ -30,7 +30,7 @@ foreach ($cases as $name => [$xs, $D, $build]) {
     foreach (['' => [], ' linear_kernel=off' => ['linear_kernel' => 'off'], ' f16_sums=on' => ['f16_sums' => 'on']] as $label => $opts) {   /* (f16_sums: Float16 sums, 2e-2) */
         $p = new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0'] + $opts);
         $got = vis_flat($p->compute($g, $in)[0]);
-        if ($label === '') $own[] = $p->stats($g)['plans'][0]['backend_info']['own_nodes'] ?? 0;
+        if ($label === '') { $bi = $p->stats($g)['plans'][0]['backend_info']; $own[] = ($bi['own_nodes'] ?? 0) - ($bi['gen_kernels'] ?? 0); }   /* (the plugin's own kernels: not generated ones, compiler round 2) */
         $n++;
         $d = 0.0;
         foreach ($want as $j => $v) $d = max($d, abs($v - $got[$j]));

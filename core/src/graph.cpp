@@ -1445,8 +1445,9 @@ static bool check_dims(sk_graph *g, const sk_binding *bindings, size_t n)
 	return true;
 }
 
-/* (compiler round 2) fusion into generated kernels: on with SKEIN_FUSE=1 */
-bool fusion_wanted() { static int on = getenv("SKEIN_FUSE") && atoi(getenv("SKEIN_FUSE")) > 0; return on; }
+/* fusion into generated kernels: on (compiler round 2: always used, its gaps closed rather than avoided); SKEIN_FUSE=0 turns it off, a switch for
+ * tracing a difference. Read each time (a test turns it off and on) */
+bool fusion_wanted() { const char *e = getenv("SKEIN_FUSE"); return !e || !*e || atoi(e) > 0; }
 
 /* b with its fusion groups formed into generated kernels (kernel.cpp, kgen::fuse); null when none was formed (or after an error) */
 Bound *bound_fused(sk_context *ctx, Bound *b, const std::map<const sk_expr *, std::vector<int64_t>> *sizes)
@@ -1634,6 +1635,23 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 		std::unique_ptr<Bound> b(bound_build(outs, {}));
 		Bound *d = !b ? nullptr : x->op == SKOP_SCAN ? b.get() : decomposed_chain(ctx, b.get());   /* (a loop: its iterations as they are, the named operations in them whole, as the backend that runs the loop would claim them) */
 		if (!d) ok = false;
+		/* (compiler round 2) the decomposition as the stage runs it: its element-wise and row-wise operations fused into generated kernels, where
+		 * the backend claims every kernel formed (a kernel's results are one node, held until the last reader of any of them, each kernel's own
+		 * node: 56 kernels of an LSTM and a GRU over 5 steps held 6.5 KB more on ggml-cuda than the unfused walk counted). SKEIN_FUSE=0: unfused */
+		std::unique_ptr<Bound> fz;
+		if (ok && be && policy && fusion_wanted() && !d->fused) {
+			fz.reset(bound_fused(ctx, d, nullptr));
+			if (fz) {
+				fz->prog->p.prefer = policy->prefer; fz->prog->p.matmul_precision = policy->matmul_precision; fz->prog->p.deterministic = policy->deterministic;
+				fz->prog->p.fused_kernels = policy->fused_kernels; fz->prog->p.numerics = policy->numerics; fz->prog->p.device = policy->device;
+				bool all = true;
+				for (uint32_t i = 0; i < fz->prog->p.nsteps && all; i++) {
+					const sk_step &q = fz->prog->steps[i];
+					if (q.kind == SK_STEP_OP && q.op == SKOP_EXTERNAL && q.name && !strcmp(q.name, kgen::KERNEL_NAME)) all = backend_claims(be, &fz->prog->p, i, nullptr, 0);
+				}
+				if (all && fused_kernels_in(fz.get())) d = fz.get(); else fz.reset();
+			}
+		}
 		uint32_t ns = ok ? d->prog->p.nsteps : 0;
 		const sk_step *st = ok ? d->prog->steps.data() : nullptr;
 		std::vector<uint32_t> at(ns), pos(ns), last(ns, 0);   /* at: the steps in the order they were made (what a backend that schedules runs) */
@@ -1660,6 +1678,20 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 		for (uint32_t k = 0; k < ns; k++) pos[at[k]] = k;
 		for (uint32_t i = 0; i < ns; i++) for (uint32_t j = 0; j < st[i].noperands; j++) last[st[i].operands[j]] = std::max(last[st[i].operands[j]], pos[i]);
 		for (uint32_t k = 0; ok && k < d->prog->p.noutputs; k++) last[d->prog->p.outputs[k]] = ns - 1;   /* (its results too: a stacking copy makes them while its rows are alive) */
+		std::vector<uint64_t> kbytes(ns, 0);   /* (a generated kernel: its results' bytes, one node alive until its results' last reader) */
+		std::vector<char> kernel(ns, 0);
+		for (uint32_t i = 0; ok && i < ns; i++) {
+			const sk_step &q = st[i];
+			if (q.kind == SK_STEP_OP && q.op == SKOP_EXTERNAL && q.name && !strcmp(q.name, kgen::KERNEL_NAME)) kernel[i] = 1;
+		}
+		for (uint32_t k = ns; ok && k-- > 0;) {   /* (in reverse: a result's last reader is known when its kernel is reached) */
+			const sk_step &q = st[at[k]];
+			if (q.kind != SK_STEP_OP || q.op != SKOP_RESULT || q.noperands < 1 || !kernel[q.operands[0]] || q.dtype < 0 || q.ndim < 0) continue;
+			uint64_t n = 1;
+			for (int a = 0; a < q.ndim; a++) n *= q.dims[a] > 0 ? (uint64_t)q.dims[a] : 1;
+			kbytes[q.operands[0]] += (n * desc(q.dtype).bits + 7) / 8;
+			last[q.operands[0]] = std::max(last[q.operands[0]], last[at[k]]);
+		}
 		std::vector<uint64_t> freed(ns + 1, 0), sz(ns, 0);   /* sz: the bytes a step's value takes (0: a view, an input) */
 		std::vector<bool> is_result(ns, false);
 		for (uint32_t k = 0; ok && k < d->prog->p.noutputs; k++) is_result[d->prog->p.outputs[k]] = true;
@@ -1710,7 +1742,14 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 			uint32_t i = at[k];
 			const sk_step &s = st[i];
 			uint64_t n = 1;
-			if (s.kind == SK_STEP_OP && s.op != SKOP_CONSTANT && s.op != SKOP_RESULT) {
+			if (kernel[i]) {   /* (compiler round 2) a generated kernel: its results are one node of their bytes together, written by the kernel, not in place */
+				(*ops)++;
+				n = kbytes[i];
+				*bytes += n;
+				if (align > 1) n = (n + align - 1) / align * align;
+				largest = std::max(largest, n);
+				live += n; freed[std::max(last[i], k)] += n; sz[i] = n;
+			} else if (s.kind == SK_STEP_OP && s.op != SKOP_CONSTANT && s.op != SKOP_RESULT) {
 				(*ops)++;
 				if (s.dtype >= 0 && s.ndim >= 0) {
 					for (int a = 0; a < s.ndim; a++) n *= s.dims[a] > 0 ? (uint64_t)s.dims[a] : 1;

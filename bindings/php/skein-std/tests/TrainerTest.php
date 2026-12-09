@@ -263,3 +263,36 @@ t('Trainer on one device (widen round 6): placement() gives the plan of the one-
         check(str_contains(implode("\n", $p['explain']), 'Training precision'), "$where: explain " . json_encode($p['explain']));
     }
 });
+
+t('Trainer (compiler round 2): BFloat16 fine-tuning on ggml-cuda with fusion into generated kernels (the default) learns as without it (SKEIN_FUSE=0): SmolLM2-135M, AdamW, 100 steps of 4 rows of 64 tokens of a fixed text in three orders (seeds); per window of 20 steps the fused runs\' mean loss lies in the band of the unfused runs (min..max, widened by a quarter of its width): the end-to-end criterion (round 2: in it at every window of 300 steps)', function () {
+    $dir = getenv('SMOLLM2_DIR') ?: getenv('HOME') . '/models/smollm2-135m';
+    $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => str_starts_with($d, 'ggml-cuda')));
+    if (!$gpu || !is_dir($dir)) { echo "     (skipped: needs ggml-cuda and SmolLM2-135M)\n"; return; }
+    $ids = Skein\tokenizers\load($dir)->encode(file_get_contents(dirname(__DIR__, 4) . '/skeinlang/LANGUAGE.md'));
+    $rows = [];
+    for ($i = 0; $i + 65 <= count($ids) && count($rows) < 32; $i += 65) $rows[] = array_slice($ids, $i, 65);
+    $curve = function (string $fuse, int $seed) use ($dir, $rows, $gpu) {
+        $was = getenv('SKEIN_FUSE');
+        putenv("SKEIN_FUSE=$fuse");
+        try {
+            mt_srand($seed);
+            $t = new Trainer(load($dir), loss: fn($o, $b) => new CrossEntropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-4), precision: DType::BFloat16,
+                devices: ["ggml:$gpu[0]"], checkpointLayers: false, project: new Skein\Project());
+            $order = []; $loss = [];
+            for ($s = 0; $s < 100; $s++) {
+                if (count($order) < 4) { $p = range(0, count($rows) - 1); shuffle($p); $order = array_merge($order, $p); }
+                $loss[] = $t->step(next_token_batch(array_map(fn($k) => $rows[$k], array_splice($order, 0, 4))));
+            }
+            return array_map(fn($c) => array_sum($c) / count($c), array_chunk($loss, 20));
+        } finally { putenv($was === false ? 'SKEIN_FUSE' : "SKEIN_FUSE=$was"); }
+    };
+    $plain = $fused = [];
+    foreach ([1, 2, 3] as $seed) { $plain[] = $curve('0', $seed); $fused[] = $curve('1', $seed); }
+    $bad = [];
+    foreach ($plain[0] as $w => $_) {
+        $u = array_column($plain, $w); $f = array_sum(array_column($fused, $w)) / 3;
+        $lo = min($u); $hi = max($u); $m = 0.25 * ($hi - $lo) + 1e-3;
+        if ($f < $lo - $m || $f > $hi + $m) $bad[] = sprintf('steps %d-%d: fused %.4f, unfused %.4f..%.4f', 20 * $w + 1, 20 * $w + 20, $f, $lo, $hi);
+    }
+    check(!$bad && $fused[0][4] < 0.5 * $fused[0][0], implode('; ', $bad) . sprintf(' (fused first window %.3f, last %.3f)', $fused[0][0], $fused[0][4]));
+});

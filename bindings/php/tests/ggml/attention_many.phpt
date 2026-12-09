@@ -50,7 +50,7 @@ foreach ($cases as $name => [$B, $H, $Hk, $T, $S, $D, $sc]) {
         $p = new Skein\Project(backend: 'ggml', options: $opts + $more, matmulPrecision: in_array($D, [40, 64, 80, 96, 128], true) ? null : 'high');
         try { $got = vis_flat($p->compute($g, $in)[0]); }
         catch (Throwable $e) { $bad++; echo "$name on $label: ", get_class($e), ': ', substr($e->getMessage(), 0, 300), "\n"; continue; }
-        if (!$more) $own += $p->stats($g)['plans'][0]['backend_info']['own_nodes'] ?? 0;
+        if (!$more) { $bi = $p->stats($g)['plans'][0]['backend_info']; $own += ($bi['own_nodes'] ?? 0) - ($bi['gen_kernels'] ?? 0); }   /* (the plugin's own kernels: not generated ones, compiler round 2) */
         $scale = max(array_map('abs', $want));
         $d = 0.0;
         foreach ($want as $j => $v) $d = max($d, is_nan($got[$j]) ? INF : abs($v - $got[$j]));

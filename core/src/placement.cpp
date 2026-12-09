@@ -1040,8 +1040,8 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 						tm[j].dims[a] = dmax[(size_t)s.operands[j] * SK_MAX_NDIM + a];
 					}
 				}
-				decomposition_stats(g->step_expr[i], ti, &o, &b, &pk2, be, p, 0, nullptr, al);
-				decomposition_stats(g->step_expr[i], tm, &o2, &b2, &pk, be, p, 0, &pke, al);
+				decomposition_stats(g->step_expr[i], ti, &o, &b, &pk2, be, ask, 0, nullptr, al);
+				decomposition_stats(g->step_expr[i], tm, &o2, &b2, &pk, be, ask, 0, &pke, al);
 				have = true;
 			}
 			ops[(size_t)i * nd + d] = o > 1 ? o - 1 : 0;

@@ -640,7 +640,15 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		return { in >= 0 && in != f ? b.cast(h, in) : h };
 	}
 	case SKOP_SOFTMAX: return { softmax(b, o[0], attr_i(at, "axis")) };
-	case SKOP_SILU: return { b.mul(o[0], b.sigmoid(o[0])) };
+	/* (compiler round 2) the activations compute in Float32 (Float64 for Float64) as the other named operations do, the result rounded to x's dtype
+	 * once: a backend's kernel computes them so (ggml, torch's autocast); rounding each step of the decomposition to BFloat16 was pure loss
+	 * where a generated kernel computes the decomposition */
+	case SKOP_SILU: {
+		int in = dtype(o[0]), c = in == SK_FLOAT16 || in == SK_BFLOAT16 ? SK_FLOAT32 : in;   /* (a half-precision x: Float32) */
+		Ref x = in == c ? o[0] : b.cast(o[0], c);
+		Ref y = b.mul(x, b.sigmoid(x));
+		return { in != c ? b.cast(y, in) : y };
+	}
 	case SKOP_CLAMP: {   /* NaN stays (both comparisons false); an integer x: the limits rounded inwards, in its dtype */
 		Ref y = o[0];
 		int dt = dtype(y);
@@ -654,14 +662,18 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		return { y.p == o[0].p ? b.add(y, dt >= 0 && is_int(dt) ? Opd((int64_t)0) : Opd(0.0)) : y };
 	}
 	case SKOP_GELU: {
-		const Ref &x = o[0];
+		int in = dtype(o[0]), c = in == SK_FLOAT16 || in == SK_BFLOAT16 ? SK_FLOAT32 : in;   /* (a half-precision x: Float32) */
+		Ref x = in == c ? o[0] : b.cast(o[0], c), y;
 		if (attr_i(at, "approximate"))
-			return { b.mul(b.mul(0.5, x), b.add(1.0, b.un("tanh", Ref(b.mul(0.7978845608028654, b.add(x, b.mul(b.mul(b.mul(0.044715, x), x), x))))))) };
-		return { b.mul(b.mul(0.5, x), b.add(1.0, b.un("erf", Ref(b.mul(x, 0.7071067811865476))))) };
+			y = b.mul(b.mul(0.5, x), b.add(1.0, b.un("tanh", Ref(b.mul(0.7978845608028654, b.add(x, b.mul(b.mul(b.mul(0.044715, x), x), x)))))));
+		else y = b.mul(b.mul(0.5, x), b.add(1.0, b.un("erf", Ref(b.mul(x, 0.7071067811865476)))));
+		return { in != c ? b.cast(y, in) : y };
 	}
 	case SKOP_SOFTPLUS: {
-		const Ref &x = o[0];
-		return { b.add(b.maximum(x, 0.0), b.un("log", Ref(b.add(1.0, b.ex(b.neg(b.maximum(x, b.neg(x)))))))) };
+		int in = dtype(o[0]), c = in == SK_FLOAT16 || in == SK_BFLOAT16 ? SK_FLOAT32 : in;   /* (a half-precision x: Float32) */
+		Ref x = in == c ? o[0] : b.cast(o[0], c);
+		Ref y = b.add(b.maximum(x, 0.0), b.un("log", Ref(b.add(1.0, b.ex(b.neg(b.maximum(x, b.neg(x))))))));
+		return { in != c ? b.cast(y, in) : y };
 	}
 	case SKOP_ROPE: {   /* the tables of positions p and theta: inv_i = 1 / theta^(2i / rd) (double, rounded to Float32) / factor_i, angles p inv (Float32), the
 	                     * frequencies twice (halves) or each twice (pairs), cos and sin times attn_factor; then rope_tables */

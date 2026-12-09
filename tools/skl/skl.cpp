@@ -206,6 +206,7 @@ void kernel_counts(const char *json, int &formed, int &ran, int &on_host)
 	for (const char *p = json; p && (p = strstr(p, ": kernel ")); p++) formed++;
 	int code = 0;   /* (a placed graph: its stages' generated kernels that ran as code, "...): generated code"; one plan: its gen_kernels) */
 	for (const char *p = json; p && (p = strstr(p, "gen_kernels")); p++) { const char *c = strchr(p, ':'); if (c) ran += atoi(c + 1); }
+	for (const char *p = json; p && (p = strstr(p, "gen_fused")); p++) { const char *c = strchr(p, ':'); if (c) ran -= atoi(c + 1); }   /* (compiler round 2: fusion's, of a model's graph, not the lowering's) */
 	for (const char *p = json; p && (p = strstr(p, "): generated code")); p++) code++;
 	ran = std::max(ran, code);
 }
