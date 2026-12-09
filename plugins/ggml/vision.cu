@@ -14,6 +14,7 @@
 // has it (pass 3). The sums: Float32 within a thread's 64 values, double across threads and blocks, the blocks' partial sums added in their
 // order (the same sums on every run).
 #include "vision.h"
+#include "scale16.cuh"
 #include "common.cuh"
 #include "ggml-backend-impl.h"
 #include <algorithm>
@@ -54,12 +55,14 @@ void scratch_need(const VisOp &o, size_t need[SCRATCH_SLOTS])
 		const int64_t rows = std::max<int64_t>(1, std::min<int64_t>(o.N, (int64_t)(STAGE_BYTES / 2) / std::max<int64_t>(1, std::max(o.C, o.O))));
 		need[0] = (size_t)(o.C * rows) * 2;
 		if (o.sums16) need[3] = (size_t)(o.O * rows) * 2;
+		need[4] = (size_t)rows * 4;   /* (the rows' scales: stage_f16) */
 		break;
 	}
 	case VIS_GEGLU: {
 		const int64_t rows = std::max<int64_t>(1, std::min<int64_t>(o.N, (int64_t)(STAGE_BYTES / 4) / std::max<int64_t>(1, std::max(o.C, o.O))));
 		need[0] = (size_t)(o.C * rows) * 2;
 		need[3] = (size_t)(o.O * rows) * 4;
+		need[4] = (size_t)rows * 4;   /* (the rows' scales: stage_f16) */
 		break;
 	}
 	case VIS_GROUP_NORM: {
@@ -291,6 +294,17 @@ __global__ void vis_from16(const __half *h, float *y, int64_t n)
 	if (i < n) y[i] = __half2float(h[i]);
 }
 
+/* Rb rows of x [Rb][K] staged for the product's 16-bit weight: BFloat16 as it is (Float32's range); Float16 scaled per row by a power of two
+ * (scale16.cuh), the Float32 result of each row to be multiplied by sc[row] afterwards: returns whether it is (not with Float16 sums, a looser
+ * contract: its partial sums would leave Float16's range scaled up, see NOTES.md) */
+static bool stage_f16(const VisOp &o, cudaStream_t st, const float *x, uint16_t *a, float *sc, int64_t Rb, int64_t K)
+{
+	if (o.wtype == VIS_W_BF16) vis_to16<true><<<blocks(Rb * K), 256, 0, st>>>(x, a, Rb * K);
+	else if (o.sums16) vis_to16<false><<<blocks(Rb * K), 256, 0, st>>>(x, a, Rb * K);
+	else { skein_row_scale16<<<(unsigned)Rb, 256, 0, st>>>(x, (__half *)a, sc, K); return true; }
+	return false;
+}
+
 /* the product of a band of rows into c (Float32, or Float16 with Float16 sums) */
 static bool vis_gemm_rows(cublasHandle_t h, const VisOp &o, const void *w, const uint16_t *a, int64_t Rb, void *c)
 {
@@ -314,13 +328,14 @@ int linear(ggml_backend_cuda_context *ctx, const VisOp &o, const float *x, const
 	if (!scratch_parts(ctx->device, need, at)) return 1;
 	uint16_t *a = (uint16_t *)at[0];
 	__half *h16 = (__half *)at[3];
+	float *sc = (float *)at[4];   /* (the rows' scales: stage_f16) */
 	cublasHandle_t h = blas(ctx->device);
-	if (!a || (o.sums16 && !h16) || !h || cublasSetStream(h, st) != CUBLAS_STATUS_SUCCESS) return 1;
+	if (!a || !sc || (o.sums16 && !h16) || !h || cublasSetStream(h, st) != CUBLAS_STATUS_SUCCESS) return 1;
 	for (int64_t r0 = 0; r0 < R; r0 += rows) {
-		const int64_t Rb = std::min(rows, R - r0), cnt = Rb * K;
-		if (o.wtype == VIS_W_BF16) vis_to16<true><<<blocks(cnt), 256, 0, st>>>(x + r0 * K, a, cnt);
-		else vis_to16<false><<<blocks(cnt), 256, 0, st>>>(x + r0 * K, a, cnt);
+		const int64_t Rb = std::min(rows, R - r0);
+		const bool scaled = stage_f16(o, st, x + r0 * K, a, sc, Rb, K);
 		if (!vis_gemm_rows(h, o, w, a, Rb, o.sums16 ? (void *)h16 : (void *)(y + r0 * o.O))) return 1;
+		if (scaled) skein_row_unscale<<<blocks(Rb * o.O), 256, 0, st>>>(y + r0 * o.O, sc, o.O, Rb * o.O);
 		if (o.sums16) vis_from16<<<blocks(Rb * o.O), 256, 0, st>>>(h16, y + r0 * o.O, Rb * o.O);
 	}
 	return 0;
@@ -349,13 +364,14 @@ int geglu(ggml_backend_cuda_context *ctx, const VisOp &o, const float *x, const 
 	if (!scratch_parts(ctx->device, need, at)) return 1;
 	uint16_t *a = (uint16_t *)at[0];
 	float *h = (float *)at[3];
+	float *sc = (float *)at[4];
 	cublasHandle_t bh = blas(ctx->device);
-	if (!a || !h || !bh || cublasSetStream(bh, st) != CUBLAS_STATUS_SUCCESS) return 1;
+	if (!a || !h || !sc || !bh || cublasSetStream(bh, st) != CUBLAS_STATUS_SUCCESS) return 1;
 	for (int64_t r0 = 0; r0 < R; r0 += rows) {
-		const int64_t Rb = std::min(rows, R - r0), cnt = Rb * K;
-		if (o.wtype == VIS_W_BF16) vis_to16<true><<<blocks(cnt), 256, 0, st>>>(x + r0 * K, a, cnt);
-		else vis_to16<false><<<blocks(cnt), 256, 0, st>>>(x + r0 * K, a, cnt);
+		const int64_t Rb = std::min(rows, R - r0);
+		const bool scaled = stage_f16(o, st, x + r0 * K, a, sc, Rb, K);
 		if (!vis_gemm_rows(bh, o, w, a, Rb, h)) return 1;
+		if (scaled) skein_row_unscale<<<blocks(Rb * o.O), 256, 0, st>>>(h, sc, o.O, Rb * o.O);   /* (before the bias: it is not scaled) */
 		if (o.sums16) vis_geglu<__half><<<blocks(Rb * D), 256, 0, st>>>((const __half *)h, bias, y + r0 * D, (int)D, Rb * D);
 		else vis_geglu<float><<<blocks(Rb * D), 256, 0, st>>>(h, bias, y + r0 * D, (int)D, Rb * D);
 	}

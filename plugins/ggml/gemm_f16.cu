@@ -8,12 +8,7 @@
 #include <algorithm>
 #include <map>
 #include <mutex>
-
-static __global__ void skein_f32_to_f16(const float *x, half *y, int64_t n)
-{
-	const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-	if (i < n) y[i] = __float2half(x[i]);
-}
+#include "scale16.cuh"
 
 /* y [N, M] (Float32) = w [K, N] (Float16, K contiguous) times x [K, M] (Float32), on the backend's stream, not waited for. 0 on success */
 extern "C" int skein_gemm_f16(ggml_backend_t be, const void *w, const float *x, float *y, int64_t K, int64_t N, int64_t M)
@@ -32,11 +27,11 @@ extern "C" int skein_gemm_f16(ggml_backend_t be, const void *w, const float *x, 
 	{
 		std::lock_guard<std::mutex> lk(mu);
 		auto &e = stage[ctx->device];
-		if (e.second < (size_t)n * 2) {
+		if (e.second < (size_t)n * 2 + 16 + (size_t)M * 4) {   /* (the rounded rows, then each row's scale) */
 			/* (round 88) the old buffer is kept, not freed: a CUDA graph of a whole run (run_graph.cu) may have it in its kernels' arguments */
 			static std::vector<void *> retired;
 			if (e.first) retired.push_back(e.first);
-			const size_t grown = std::max<size_t>((size_t)n * 2, 2 * e.second);
+			const size_t grown = std::max<size_t>((size_t)n * 2 + 16 + (size_t)M * 4, 2 * e.second);
 			e = { nullptr, 0 };
 			if (cudaMalloc(&e.first, grown) != cudaSuccess) { cudaGetLastError(); return 1; }
 			e.second = grown;
@@ -46,11 +41,13 @@ extern "C" int skein_gemm_f16(ggml_backend_t be, const void *w, const float *x, 
 		if (!hd && cublasCreate(&hd) != CUBLAS_STATUS_SUCCESS) { hd = nullptr; return 1; }
 		h = hd;
 	}
-	skein_f32_to_f16<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(x, xh, n);
+	float *sc = (float *)((char *)xh + (((size_t)n * 2 + 15) & ~(size_t)15));   /* (after the rounded rows, 16-byte aligned) */
+	skein_row_scale16<<<(unsigned)M, 256, 0, st>>>(x, xh, sc, K);
 	if (cublasSetStream(h, st) != CUBLAS_STATUS_SUCCESS) return 1;
 	const float one = 1.0f, zero = 0.0f;
 	if (cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int)N, (int)M, (int)K, &one, w, CUDA_R_16F, (int)K, xh, CUDA_R_16F, (int)K, &zero, y, CUDA_R_32F,
 	                 (int)N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) return 1;
+	skein_row_unscale<<<(unsigned)((N * M + 255) / 256), 256, 0, st>>>(y, sc, N, N * M);
 	return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }
 
