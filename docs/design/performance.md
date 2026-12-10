@@ -1,0 +1,124 @@
+# Performance by design: the compiler's plan
+
+Status: plan (2026-12-10). Nothing here beyond "What exists" is built yet. It records the direction agreed for the compiler track, so each
+round's brief can point at one document.
+
+## The principle
+
+Skein should be fast by default because of its design (what the language tells the compiler, what the compiler generates, how the runtime
+schedules, places and plans memory), not because of narrow effort spent on one model on one card. Speed has four sources, and benchmarks
+label them:
+
+| source | counts as |
+|---|---|
+| building on ggml's kernels | Skein's own speed: borrowing a good library is honest, and a limit (we cannot fuse into its products) |
+| SkeinLang compiling: generated kernels | Skein's own speed |
+| architecture: graph building, scheduling, memory planning, placement | Skein's own speed |
+| a hand-made kernel or megakernel for a model and a device | "cheating": allowed, and useful as the compiler's ceiling |
+
+A hand-made kernel is the measured target the compiler must reach for that pattern; when a generated kernel matches it, the hand-made one
+can go. Benchmarks against vLLM compare defaults first (Skein with no options against vLLM with no options); a tuned vLLM is a second row.
+Fastest is the default; deterministic sums stay opt-in.
+
+## What exists
+
+- Graph → fusion groups → kernel-level SkeinLang → Slang → PTX; the `skein.kernel` external node with its decomposition (every backend that
+  does not claim it runs the decomposition); kernels cached by source, dtypes, device, architecture and Slang version. CUDA only.
+- Fusion of any graph at placement (on by default; `SKEIN_FUSE=0` for tracing only): element-wise operations, casts, views, row reductions,
+  the standard library's norms, softmax and activations and their gradients. Not: products, integer arithmetic, lookups of stored tables.
+- CSE on bound graphs. Generated kernels take the row count at run time, so one kernel serves every prompt length.
+- The gap ledger (runs/compiler/gaps.md): generated against `SKEIN_FUSE=0`. Training step 2.26x, small-model decode 1.5x, gpt-oss decode
+  1.19x, gpt-oss prefill 0.74x.
+
+## Measuring
+
+- The gap ledger gets two columns: generated against ggml (as now) and generated against our hand-made kernel for the same pattern (the
+  ceiling) where one exists.
+- A mode without our hand-made plugin kernels (ggml's stay): the honest design baseline. Candidates: the ternary Q2_0 and AWQ kernels,
+  attn_decode.cu, the fused add-norm kernels.
+- Compile time is gated like memory: a new prompt length's plan must stay cheap (today 50-150 ms). A compiler change that makes it cost
+  a second is a failure, not a surprise.
+- Success criteria for the compiler:
+  - **generality**: one compiler change improves several unrelated architectures, with no model-specific rule; a change must improve the
+    ledger as a whole, not one row;
+  - **portability**: the same generated kernel passes the numerics gates on CUDA, Vulkan and Metal and is competitive on each, with
+    per-device choices made by measurement;
+  - **composability**: generated kernels and borrowed kernels run inside automatically placed graphs over several devices with no help from
+    the application.
+
+## The order
+
+General performance first; search-based tuning (below) only once the compiler can express fast code.
+
+1. **A cost model, and autotune cached per device.** Fusion may decline a group where measurement shows ggml's own kernels faster. The
+   compiler stays always on: declining a fusion is a decision of the compiler, not a switch. Measured once per device and kernel family,
+   cached like other learned values; never a per-model or per-device rule.
+2. **Generated attention.** Plain attention in SkeinLang, compiled to the tiled streaming-softmax form, so every variant (windows, sinks,
+   grouped heads, soft-capping) gets it.
+3. **Generated quantised products, with epilogue fusion.** Block-quantised formats (Q4_K and the K-quants, Q2_0 ternary, AWQ) as types the
+   compiler knows, unpacked inside the product. This is what lets the norm, activation or residual add after a product live in its
+   epilogue. Clean-room work.
+4. **Generated decode megakernels.** Small-batch decode is bound by launches and memory traffic; a compiler that sees the step graph can make
+   it one persistent kernel. SkeinApp's qwen3.8 megakernels are the ceiling.
+5. **Numeric types chosen by proving ranges.** The KV-cache rule (kvBound: a bound on keys and values from the weights, Float16 only where
+   proved) generalised: interval analysis over the graph from weights, norms and the operations' guarantees, choosing the cheapest safe type
+   (Float16, BFloat16, FP8, integers) per intermediate. Can start early.
+6. **Vulkan (SPIR-V), Metal and CPU generation** from the same intermediate form; tiling, subgroups and layout chosen per device by
+   measurement, not per vendor by hand.
+7. **Training**: gradients fused across layers, the planner choosing what to recompute from the memory estimate, fused optimiser steps.
+8. **Multi-device splits in the compiler** (below).
+
+Items 1 and 5 can run alongside the others; 2-4 build on each other.
+
+## Language: what lets the compiler go fast
+
+The language states what may be done, not how; the device stays the compiler's business ("no device burden").
+
+- Parallel and sequential loops are different constructs (`foreach`, `foreach sequential`): parallelism is declared, not guessed.
+- A precision contract per operation (what may regroup, what rounds once): the compiler may reorder anything within it.
+- Explicit references and in-place updates (`&`): aliasing is known, not inferred.
+- Sizes known only when running, symbolic but bounded (rows <= N), so one kernel serves every size.
+- Ragged batches as a type (also needed by the mixed decode-and-prompt serving pass).
+- No user-written schedules (Halide style). Schedules are learned by measurement and cached per device; at most an optional hint.
+
+## Multi-device: longitudinal and latitudinal splits
+
+- **Longitudinal** (along the program: pipeline stages, hand-overs between devices): placement does it today, by measured cost and memory.
+- **Latitudinal** (each operation split over devices, partial results combined: tensor parallel): built on the tp track (layouts whole,
+  split, partial; collectives; attention by heads and key/value groups), correct on CPUs and the 3090 + CPU, stalled with several GPUs in
+  one process.
+
+The plan:
+
+1. Fix the multi-GPU stall.
+2. Placement chooses between the two directions by cost per region of the graph (compute per device, communication over the measured
+   links, memory fit), instead of an explicit `placement: 'tensor'`.
+3. Layouts propagated through the graph from the operations' structure (which axis a product sums over), so the efficient pattern (an MLP's
+   first product split by columns, the second by rows: one combine instead of two; attention by heads) is derived for any model.
+4. Fusion around the combines (combine + residual add + norm in one kernel) and overlap of computation with communication.
+5. Uneven shares for uneven devices; prefill and decode choose their own activation strategy over one shared weight split.
+
+Measured on lw1 (3x L4, PCIe): one decode row's all-reduce over three GPUs is about 21 us, so about 1.3 ms a token for two combines in
+32 layers against about 21 ms of weight reads a device: latitudinal splitting pays even without NVLink. Ceiling to beat: llama.cpp's
+tensor split, 30.0 tok/s, against Skein's 16.6 (pipeline).
+
+Precedent: Alpa, GSPMD, FlexFlow/Unity search or propagate such splits for uniform devices and data-centre links, for training throughput.
+The difference here: mixed devices (GPUs of different speed, the CPU, other machines), the memory estimate as a hard constraint, decode
+latency as a goal, and costs measured on the machine.
+
+## Later: search before deployment
+
+Once the compiler expresses fast code, a deployment can spend a budget (say two hours) searching compile variants by measurement:
+
+- **Tiers, successive halving**: cost-model estimate (no compile) → fast compile and a short timing → a longer timing → the expensive final
+  compile of the best few **and their neighbours** (a cut moved by one layer, a split of 70/30 tried as 65/35 and 75/25, two fusion groups
+  merged or one split, one tensor's type changed within its proved range, a serving piece size one step either way).
+- **Structural decisions in the search** (placement, splits, fusion groups, types); **local polish in the final stage** (tiles, threads,
+  unrolling, layout within a kernel). Anything that can change the ranking (epilogue fusion) must be visible to the fast stage in cheap form.
+- **Rules**: every candidate passes the numerics gates before it is timed; the compiler's default is always a candidate and the winner must
+  beat it by more than the noise; the memory estimate refuses a candidate before it runs; anytime (the best so far is kept); the real
+  workload is measured (a serving mix of prompt lengths and concurrency, not one shape); results are kept per machine, build and driver.
+- **The result is an artifact**: plan, compiled kernels, placement; a deployed model loads it and starts without compiling.
+- Kernel-level results depend only on the device and the kernel's shape: they carry over between models, and could be shared opt-in per GPU
+  model and driver.
+- What it cannot do: find speed the compiler cannot express. A tuned result far below a hand-made ceiling says what the compiler lacks.
