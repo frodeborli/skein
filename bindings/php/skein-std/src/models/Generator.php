@@ -634,7 +634,9 @@ final class Generator
                 if (($mem = $this->deviceMemory($backend)) > 0) {
                     $w = 0;
                     foreach ($this->model->weights->names() as $n) $w += $this->model->weights->byteLength($n);
-                    $tokens = (int)max(64, min(8192, intdiv(max(0, (int)($mem * 0.9) - $w - $slots * $this->slotBytes()), $perToken)));
+                    // (as measureBatchTokens() bounds it, at most the chunk asked: the measure then changes the setting, and so the graph, only
+                    // where the estimate was wrong; a chunk of 4 took the first piece's run on a graph of its own)
+                    $tokens = (int)max(min(64, $this->chunkAsked), min($this->chunkAsked, 8192, intdiv(max(0, (int)($mem * 0.9) - $w - $slots * $this->slotBytes()), $perToken)));
                     $this->measureTokens = true;   // (an estimate until the first prompt piece has run: measureBatchTokens())
                 }
                 $this->defaults['max_batch_tokens'] = $tokens;
@@ -1102,7 +1104,7 @@ final class Generator
             $seq->calls[$want]->run();
         } else {
             $this->project->computeInto($this->graph, $into, $inputs);
-            if ($this->measureTokens && $n > 1) $this->measureBatchTokens($n);
+            if ($this->measureTokens && $n >= min(self::PIECE, $this->chunkAsked)) $this->measureBatchTokens($n);   // (a piece of PIECE tokens at least: the temporaries' fixed part (ggml: 128 MiB) over a prompt of 3 tokens made 43 MB a token, 64 tokens a run under a 2 GB budget, and a graph of its own)
         }
         $seq->batched = true;   // (its caller is expected back with its next call: leave() when it ends)
         $seq->position += $n;
