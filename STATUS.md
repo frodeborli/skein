@@ -413,6 +413,17 @@ Round 91 (2026-11-22), Skein's own quantised product for 1 to 16 rows (docs/desi
   device is short, before ggml's own abort could be reached. About 2-2.7 KB of device memory a node (8 MiB at 4,221 nodes). plan_info
   run_graph_exec_bytes, _held_bytes, _fails, _skips, _lets, run_ggml_graphs_off; option graph_test= forces a failure. Decode unchanged
   (runs/ternary/round11.md). `tests/ggml/graph_memory.phpt`.
+- Serving under load (ternary round 12, issue #7): a new prompt length compiles in 50-150 ms (was about 1 s: a memory-order pick cache,
+  group_own_ops() linear). The batcher on one device lets decode steps and prompt pieces take turns (a step waits for one piece, not every
+  piece queued; its rows are no longer split). A prompt runs in pieces of a bounded set (the chunk, a multiple of 64, the rest under 64:
+  64 plans in 200 requests instead of 168 by exact lengths), and while others decode in the smallest of 64, 128, 256 ... whose measured rate
+  is nine tenths of the chunk's. The default max_batch_tokens is measured after the first prompt piece, within the project's budget, at most
+  the chunk (16 slots of the 27B AWQ got 64). On ggml-cuda a plan's operations' temporaries are bounded (ggml's pool, the plugin's scratch;
+  checked on the 27B up to 5900 tokens) and the plan refused at compile when the device has not that memory; a coalesced pass so
+  refused runs as smaller ones (it failed every call in it). The 27B AWQ against vLLM 0.26, 200 requests of 50-2000 tokens (runs/ternary/
+  round12.md): TTFT p95 2.1/4.2/13.6 s at C = 4/8/16 against 3.2/8.1/16.3, ITL p99 463/556/866 ms against 815-841, throughput 84-90% of
+  vLLM's, ITL p50 156/293 ms at C = 8/16 against 26 (next: mixed passes). Tests: tests/ggml/batch_prompt_turns.phpt,
+  batch_memory_split.phpt, skein-std ServingTest.php.
 - One CUDA graph a run for a plan with own nodes (option run_graph, default on; SKEIN_GGML_RUN_GRAPHS=0 off process-wide): ggml-cuda's
   own graphs are off for that plan's parts only (a flag of ggml's per part, set before each), other plans keep ggml's graphs. Decode
   tok/s, two runs each, on against off: AWQ 38.5/72.3/136.3/242.4/365.9 against 37.9/70.5/131.8/232.4/352.1 at B = 1/2/4/8/16;
