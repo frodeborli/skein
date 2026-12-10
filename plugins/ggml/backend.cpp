@@ -8928,15 +8928,24 @@ bool order_for_memory(Plan *pl)
 		if (getenv("SKEIN_GGML_MEMDUMP")) fprintf(stderr, "[memdump] order %zu: %s %.1f MiB (as built: %.1f MiB)\n", k, m ? "measured" : "failed", b / 1048576.0, best / 1048576.0);
 		if (m && (!ok || b < best)) { best = b; ok = true; pick = (int)k; }
 	}
+	/* (compiler round 2: the plan does not depend on process history) the graph as built, again: its nodes in their order, and the empty views
+	 * the backend's graph_optimize asked for (optimize_graph() made them as nodes of no operation: expanded again from `was` they are leaves
+	 * and gone). A first compile that picked the order as built restored it so, a later one, taking the remembered pick, kept the graph as it
+	 * was: two nodes more a layer, another plan_info and fingerprint for the same graph (tests/ggml/plan_same_twice.phpt) */
+	auto as_built = [&]() {
+		std::vector<ggml_tensor *> base;
+		for (ggml_tensor *t : was) if (!pl->keep_views.count(t)) base.push_back(t);
+		rebuild(base);
+	};
 	if (known >= 0 && !ok) {   /* (the order taken before did not measure here: the graph as built) */
-		ggml_graph_clear(gf); for (ggml_tensor *t : was) ggml_build_forward_expand(gf, t);
+		as_built();
 		ok = measure_values(pl->alloc->ga, gf, nullptr, nullptr, &best);
 		pick = built = -1;
 		known = -2;
 	}
 	if (ok && known == -2) { std::lock_guard<std::mutex> lk(picks_mu); picks[shape] = pick; }
 	if (pick != built) {
-		if (pick < 0) { ggml_graph_clear(gf); for (ggml_tensor *t : was) ggml_build_forward_expand(gf, t); }   /* (was: optimized and grouped already) */
+		if (pick < 0) as_built();
 		else rebuild(orders[pick]);
 	}
 	recount_uses(pl, gf);
