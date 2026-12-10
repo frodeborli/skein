@@ -1155,6 +1155,13 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 				for (const sk_expr *y = x->in[k]; y->op != OP_TENSOR; y = y->in[0]) keep.insert(y);
 			}
 		}
+		/* a lookup of a stored table's rows (an embedding): the backend's gather, from where the table is (a table the graph only looks rows up in
+		 * stays in host memory: round 67); fused, the kernel would read the whole table on the device */
+		for (const sk_expr *x : order) {
+			if (x->op != SKOP_TAKE || !weightside(x->in[0])) continue;
+			keep.insert(x);
+			for (const sk_expr *y = x->in[0]; y->op != OP_TENSOR; y = y->in[0]) keep.insert(y);
+		}
 	}
 	/* groups: each fusable node starts one; a node joins its operands' groups unless that makes a cycle (a path from a group back into it through a
 	 * node outside it). reach[v]: the groups (first ids) with a path to v; mask: the first ids of a group's merged ids */

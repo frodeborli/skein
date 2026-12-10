@@ -229,7 +229,7 @@ t('project (round 103): a run that runs out of memory on a device again each tim
         $gb = new Skein\models\Generator($a, 64, ['backend' => 'ggml', 'device' => $gpu[0], 'pass_delay_us' => "$gpu[0]=-2"]);
         foreach ($gb->generate([1, 2], 2) as $_) {}
     } catch (\Throwable $e) { $thrown = $e; }
-    preg_match('/moved off a device (\d+) times/', $proj->explain(), $mm);
+    preg_match('/moved off a device (\d+) times?/', $proj->explain(), $mm);   // ("1 time": compiler round 2's fusion made it once)
     check(($thrown instanceof \Skein\DoesNotFitException || $thrown instanceof \RuntimeException) && str_contains($thrown->getMessage(), 'pass_delay_us=-2'), 'the error: ' . ($thrown ? get_class($thrown) . ': ' . $thrown->getMessage() : 'none'));
     check(microtime(true) - $t < 10 && (int)($mm[1] ?? 99) <= 4, sprintf('%.1f s, weights moved off %s times', microtime(true) - $t, $mm[1] ?? '?'));
 });
