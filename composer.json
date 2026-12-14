@@ -64,6 +64,15 @@
                 "description": "Leave the Metal backend out"
             },
             {
+                "name": "disable-skein-slang",
+                "description": "Do not bundle Slang (36 MB, a pinned release downloaded at build time; generated kernels need it). Default: bundled where the CUDA kernels are built"
+            },
+            {
+                "name": "with-skein-slang-dir",
+                "description": "Bundle Slang from this unpacked release (include/slang.h, lib/libslang-compiler.so) instead of downloading it (no network)",
+                "needs-value": true
+            },
+            {
                 "name": "with-skein-cuda-architectures",
                 "description": "CMake's CUDA architectures, e.g. \"86;89\" (default: the GPUs of the build machine)",
                 "needs-value": true
