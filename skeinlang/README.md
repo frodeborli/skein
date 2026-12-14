@@ -218,10 +218,16 @@ compiler forms and one written by hand in SkeinLang.
   read; a reduction is computed once per row into shared memory (a tree over the group, or a thread per result element), a scan by one
   thread per row (its carries in registers, its stacked values in shared memory). No contraction into fused multiply-adds (NVRTC's
   `--fmad=false`): expressions are evaluated as written; sums regroup (as any backend's), within the operations' contracts.
-- **Slang** is optional: CMake's `SKEIN_SLANG_DIR` (a release: `include/slang.h`, `lib/libslang-compiler.so`); the library is opened when
-  first needed (`SKEIN_SLANG_LIB`, else `SKEIN_SLANG_DIR/lib`). Without it the nodes are formed and every backend runs their
-  decomposition (`explain` says why). Compiled kernels are kept in `SKEIN_CACHE_DIR/kernels`, keyed by the source, the dtypes the backend
-  holds the values in, the device, its architecture and Slang's version.
+- **Slang is bundled** (from 2026-12-14): a pinned release (2026.23.1, `core/slang.cmake`: version, URL and sha256 per platform) is fetched
+  when CMake configures and installed beside libskein as `<libdir>/slang/libslang-compiler.so` (36 MB) with Slang's licences; for the PHP
+  extension, `<extension_dir>/skein/slang/`. It is on wherever the ggml plugin builds its CUDA kernels; `-DSKEIN_SLANG=OFF`
+  (`--disable-skein-slang`) leaves it out, `-DSKEIN_SLANG_DIR=<an unpacked release>` (`--with-skein-slang-dir`) builds without network
+  (docs/install.md). The library is opened when first needed: `SKEIN_SLANG_LIB` if set (an override: a path that does not load is
+  reported, not replaced by the bundled copy), else `<the directory libskein is in>/slang/libslang-compiler.so`, else the loader's path.
+  A build tree has the same layout (`<build>/core/slang/`, links to the downloaded release). Where Slang is not found, does not load, or
+  was left out, the nodes are still formed and every backend runs their decomposition (`explain` says that generated kernels are off and
+  why). Compiling for CUDA also needs NVRTC at run time (the CUDA toolkit's `libnvrtc`). Compiled kernels are kept in
+  `SKEIN_CACHE_DIR/kernels`, keyed by the source, the dtypes the backend holds the values in, the device, its architecture and Slang's version.
 - **On ggml-cuda** the plugin claims the node, compiles it (`sk_kernel_compile`), loads the PTX with the driver API and launches it on
   ggml-cuda's stream as one of its own nodes, between ggml's parts (and inside a run's CUDA graph when the run is captured).
 - **Tests**: the conformance cases `gk01` .. `gk12` (`//! kernels <n>`: the kernels the lowering forms); `skl test --lower <target>

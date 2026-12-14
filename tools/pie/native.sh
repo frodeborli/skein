@@ -11,12 +11,16 @@
 #   SKEIN_PLUGIN_DIR       where the installed plugin will be      SKEIN_JOBS          parallel jobs (default: the processors)
 #   SKEIN_CUDA, SKEIN_VULKAN, SKEIN_METAL: auto (default) | yes | no. auto builds a GPU backend when its toolkit is there; yes fails with what
 #     to install when it is not; no leaves it out. auto fails only when a GPU is there and no GPU backend could be built for it.
+#   SKEIN_SLANG            auto (default: Slang is bundled where the CUDA kernels are built) | yes | no. Slang (36 MB, pinned release, downloaded and checked
+#                          by CMake: core/slang.cmake) goes to $OUT/lib/slang/, where libskein finds it beside itself
+#   SKEIN_SLANG_DIR        a Slang release unpacked already (no download: a build machine without network)
 #   SKEIN_CUDA_ARCHITECTURES  CMake's CUDA architectures (default: the GPUs of this machine, else 75;80;86;89;90, and 120 with CUDA 12.8+)
 #   SKEIN_GGML_SOURCE      a llama.cpp tree at the pinned commit (no download)
 set -e
 GGML_COMMIT=29b52d398b294509746ec0a3f28948a3107c0213   # llama.cpp b12600 (ggml 1.0.0): plugins/ggml/NOTES.md
 GGML_SHA256=baf317f31a6881ef02850691d1287cdfb04edd989261d8384deca7dd2b36956f   # GitHub's archive of it
 : "${ROOT:?}" "${OUT:?}" "${SKEIN_PLUGIN_DIR:?}"
+SLANG=${SKEIN_SLANG:-auto}
 CUDA=${SKEIN_CUDA:-auto}; VULKAN=${SKEIN_VULKAN:-auto}; METAL=${SKEIN_METAL:-auto}
 os=$(uname -s)
 jobs=${SKEIN_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}
@@ -121,10 +125,13 @@ say "building libskein and its ggml plugin"
 cmake -S "$ROOT" -B "$OUT/skein" -DCMAKE_BUILD_TYPE=Release -DSKEIN_PLUGIN_GGML=ON -DSKEIN_PLUGIN_PJRT=OFF -DSKEIN_PLUGIN_IREE=OFF \
 	-DSKEIN_PLUGIN_ONNXRUNTIME=OFF -DSKEIN_BUILD_TESTS=OFF -DGGML_LIB_DIR="$lib" -DGGML_INCLUDE_DIR="$src/ggml/include" \
 	-DSKEIN_PLUGIN_DIR="$SKEIN_PLUGIN_DIR" -DSKEIN_GGML_RPATH="$origin/.." -DSKEIN_GGML_CUDA_KERNELS=$( [ "$CUDA" = yes ] && echo ON || echo OFF) \
+	-DSKEIN_SLANG=$(echo "$SLANG" | tr a-z A-Z | sed 's/^YES$/ON/;s/^NO$/OFF/') ${SKEIN_SLANG_DIR:+"-DSKEIN_SLANG_DIR=$SKEIN_SLANG_DIR"} \
 	${arch:+"-DCMAKE_CUDA_ARCHITECTURES=$arch"} ${nvcc:+"-DCMAKE_CUDA_COMPILER=$nvcc"} \
 	>"$OUT/skein-configure.log" 2>&1 || { tail -40 "$OUT/skein-configure.log"; die "configuring libskein failed (log: $OUT/skein-configure.log)"; }
 cmake --build "$OUT/skein" -j "$jobs" --target skein skein-backend-ggml >"$OUT/skein-build.log" 2>&1 ||
 	{ tail -40 "$OUT/skein-build.log"; die "building libskein failed (log: $OUT/skein-build.log)"; }
 for f in "$OUT"/skein/core/libskein*; do cp -P "$f" "$lib/"; done
 cp "$OUT"/skein/plugins/ggml/libskein-backend-ggml* "$lib/plugins/"
+rm -rf "$lib/slang"
+[ -d "$OUT/skein/core/slang" ] && cp -RL "$OUT/skein/core/slang" "$lib/slang"   # (the build tree's links, as files)
 say "built $lib: $(cd "$lib" && ls | tr '\n' ' ')"

@@ -470,7 +470,7 @@ typedef struct sk_kernel_code {
 	bool cached;                          /* read from the on-disk cache (SKEIN_CACHE_DIR/kernels) */
 } sk_kernel_code;
 /* the kernel `source` (the step's attribute) compiled for the target. SK_E_UNSUPPORTED: libskein was built without Slang, or Slang's library is not
- * found at run time (SKEIN_SLANG_LIB), or the target is not one Slang compiles for here; the error message says which */
+ * found at run time (bundled beside libskein; SKEIN_SLANG_LIB overrides), or the target is not one Slang compiles for here; the error message says which */
 SK_API sk_status sk_kernel_compile(const char *source, const char *entry, const sk_kernel_target *target, sk_kernel_code *out);
 SK_API void sk_kernel_code_free(sk_kernel_code *code);
 /* whether kernels can be compiled for the target here (Slang found and it has the target): SK_OK, else why (the thread's error) */

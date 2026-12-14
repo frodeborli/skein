@@ -18,6 +18,10 @@ PHP_ARG_ENABLE([skein-vulkan], [whether to build the Vulkan backend],
   [AS_HELP_STRING([--enable-skein-vulkan], [From source: Vulkan (ggml-vulkan) is required; --disable-skein-vulkan leaves it out (default: when the Vulkan headers and glslc are found)])], [auto], [no])
 PHP_ARG_ENABLE([skein-metal], [whether to build the Metal backend],
   [AS_HELP_STRING([--enable-skein-metal], [From source: Metal (ggml-metal) is required; --disable-skein-metal leaves it out (default: on macOS)])], [auto], [no])
+PHP_ARG_ENABLE([skein-slang], [whether to bundle Slang (generated kernels)],
+  [AS_HELP_STRING([--enable-skein-slang], [From source: bundle Slang (a pinned release, 36 MB, downloaded; generated kernels need it); --disable-skein-slang leaves it out (default: bundled where the CUDA kernels are built)])], [auto], [no])
+PHP_ARG_WITH([skein-slang-dir], [for a Slang release],
+  [AS_HELP_STRING([--with-skein-slang-dir=DIR], [From source: Slang from this unpacked release (include/slang.h, lib/libslang-compiler.so) instead of the download (a build machine without network)])], [no], [no])
 PHP_ARG_WITH([skein-cuda-architectures], [for the CUDA architectures],
   [AS_HELP_STRING([--with-skein-cuda-architectures=LIST], [From source: CMake's CUDA architectures, e.g. "86;89" (default: the GPUs of this machine)])], [no], [no])
 PHP_ARG_WITH([skein-ggml-source], [for a local llama.cpp tree],
@@ -46,9 +50,10 @@ if test "$PHP_SKEIN" != "no"; then
     AC_MSG_NOTICE([building libskein, ggml and the ggml plugin (tools/pie/native.sh; logs in $SKEIN_NATIVE)])
     skein_arch=; test "$PHP_SKEIN_CUDA_ARCHITECTURES" != "no" && skein_arch=$PHP_SKEIN_CUDA_ARCHITECTURES
     skein_src=; test "$PHP_SKEIN_GGML_SOURCE" != "no" && skein_src=$PHP_SKEIN_GGML_SOURCE
+    skein_slang_dir=; test "$PHP_SKEIN_SLANG_DIR" != "no" && skein_slang_dir=`cd "$PHP_SKEIN_SLANG_DIR" && pwd`
     ROOT="$SKEIN_ROOT" OUT="$SKEIN_NATIVE" SKEIN_PLUGIN_DIR="$SKEIN_EXTDIR/skein/plugins" \
       SKEIN_CUDA="$PHP_SKEIN_CUDA" SKEIN_VULKAN="$PHP_SKEIN_VULKAN" SKEIN_METAL="$PHP_SKEIN_METAL" \
-      SKEIN_CUDA_ARCHITECTURES="$skein_arch" SKEIN_GGML_SOURCE="$skein_src" \
+      SKEIN_CUDA_ARCHITECTURES="$skein_arch" SKEIN_GGML_SOURCE="$skein_src" SKEIN_SLANG="$PHP_SKEIN_SLANG" SKEIN_SLANG_DIR="$skein_slang_dir" \
       sh "$SKEIN_ROOT/tools/pie/native.sh" || AC_MSG_ERROR([building libskein failed (the lines above say why)])
     PHP_ADD_INCLUDE($SKEIN_ROOT/core/include)
     PHP_ADD_LIBRARY_WITH_PATH(skein, $SKEIN_NATIVE/lib, SKEIN_SHARED_LIBADD)

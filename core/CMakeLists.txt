@@ -12,17 +12,18 @@ target_include_directories(skein PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 target_compile_definitions(skein PRIVATE SKEIN_BUILDING SKEIN_PLUGIN_DIR="${SKEIN_PLUGIN_DIR}")
 set_target_properties(skein PROPERTIES CXX_VISIBILITY_PRESET hidden C_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON VERSION ${PROJECT_VERSION} SOVERSION 0)
 target_link_libraries(skein PRIVATE dl pthread)
-# Generated kernels (compiler round 1): Slang, optional. SKEIN_SLANG_DIR: a Slang release (include/slang.h, lib/libslang-compiler.so); without it
-# the lowering still forms the kernel nodes (kernels=true), sk_kernel_compile() fails saying why, no backend claims them and every backend runs
-# their decomposition: today's graph (explain() says so). The library is opened when first needed
-# (SKEIN_SLANG_LIB, else SKEIN_SLANG_DIR/lib, else the loader's path), so a build with Slang runs where Slang is missing.
-set(SKEIN_SLANG_DIR "" CACHE PATH "a Slang release (https://github.com/shader-slang/slang/releases) for generated kernels; empty: none")
-if(SKEIN_SLANG_DIR AND EXISTS ${SKEIN_SLANG_DIR}/include/slang.h)
-  target_include_directories(skein PRIVATE ${SKEIN_SLANG_DIR}/include)
-  target_compile_definitions(skein PRIVATE SKEIN_HAVE_SLANG SKEIN_SLANG_LIBDIR="${SKEIN_SLANG_DIR}/lib")
-  message(STATUS "Slang: ${SKEIN_SLANG_DIR} (generated kernels)")
-elseif(SKEIN_SLANG_DIR)
-  message(WARNING "SKEIN_SLANG_DIR=${SKEIN_SLANG_DIR} has no include/slang.h: generated kernels are off")
+# Generated kernels (compiler rounds 1-2): Slang, bundled (slang.cmake). Without it the lowering still forms the kernel nodes (kernels=true),
+# sk_kernel_compile() fails saying why, no backend claims them and every backend runs their decomposition: today's graph (explain() says so).
+# The library is opened when first needed (slang_open() in kernel.cpp: SKEIN_SLANG_LIB, else <libskein's directory>/slang/, else the loader's path),
+# so a build with Slang runs where Slang is missing.
+include(${CMAKE_CURRENT_SOURCE_DIR}/slang.cmake)
+set(SKEIN_SLANG_ENABLED ${skein_slang_want} PARENT_SCOPE)   # (tests/: the tests of generated kernels)
+if(skein_slang_want)
+  target_include_directories(skein PRIVATE ${skein_slang_root}/include)
+  target_compile_definitions(skein PRIVATE SKEIN_HAVE_SLANG)
+  install(FILES ${skein_slang_lib} RENAME libslang-compiler.so DESTINATION ${CMAKE_INSTALL_LIBDIR}/slang)
+  install(FILES ${skein_slang_root}/LICENSE DESTINATION ${CMAKE_INSTALL_LIBDIR}/slang)
+  install(DIRECTORY ${skein_slang_root}/LICENSES ${skein_slang_root}/third-party-notices DESTINATION ${CMAKE_INSTALL_LIBDIR}/slang)
 endif()
 install(TARGETS skein LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(FILES include/skein.h include/skein_plugin.h include/dlpack.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/skein)

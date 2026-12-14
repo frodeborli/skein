@@ -51,6 +51,21 @@ longer. The libraries go to `<extension_dir>/skein/`, beside `skein.so`. Options
 | `--disable-skein-cuda`, `--disable-skein-vulkan`, `--disable-skein-metal` | leave it out |
 | `--with-skein-cuda-architectures=LIST` | CMake's CUDA architectures (default: the GPUs of the machine) |
 | `--with-skein-ggml-source=DIR` | ggml from a local llama.cpp tree at the pinned commit (no download) |
+| `--disable-skein-slang` | do not bundle Slang (below) |
+| `--with-skein-slang-dir=DIR` | Slang from a release you unpacked yourself (no download) |
+
+**Slang (generated kernels).** With CUDA, the extension bundles [Slang](https://github.com/shader-slang/slang), the compiler that turns the
+kernels Skein generates (fused element-wise and row-wise operations) into code for the GPU. The build downloads a pinned release (2026.23.1, 30 MB,
+checked by its sha256: `core/slang.cmake`) and installs its compiler library, `libslang-compiler.so` (36 MB), with Slang's licences
+(Apache-2.0 with the LLVM exception, and its third-party notices) in `<extension_dir>/skein/slang/`, where libskein looks first.
+Nothing is downloaded when the extension runs. Compiling for the GPU also needs NVRTC at run time: `libnvrtc`, part of the CUDA toolkit
+that the build needs anyway. Slang is bundled where the CUDA kernels are built (`--disable-skein-cuda` leaves it out with them);
+`--disable-skein-slang` leaves it out otherwise. Without it, or where it does not load, the graph runs as it did before generated kernels
+(ggml's own operations) and `Skein\Project::default()->explain()` says that generated kernels are off and why. A build machine without
+network: download `slang-2026.23.1-linux-x86_64-glibc-2.27.tar.gz` (Linux on arm64: `...-linux-aarch64-glibc-2.28.tar.gz`) from the
+[release](https://github.com/shader-slang/slang/releases/tag/v2026.23.1) elsewhere, unpack it, and install with
+`--with-skein-slang-dir=<the unpacked directory>`. `SKEIN_SLANG_LIB=/path/libslang-compiler.so` makes a run use another Slang (a version
+newer than the one built against may not load; the error says so). Slang's licence is in `slang/LICENSE`; Skein itself is MIT OR Apache-2.0.
 
 By default each backend is built when its toolkit is found. The build stops with an error, rather than silently building for the CPU only,
 when the machine has an NVIDIA GPU but neither the CUDA toolkit nor the Vulkan SDK. `pie install -v` shows the build's output, and the logs

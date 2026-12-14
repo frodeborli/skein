@@ -2446,6 +2446,15 @@ SK_API sk_status sk_project_explain(sk_project *p, const sk_graph *recipe, char 
 		s += "; held now " + gb(o.weights + o.state + o.working) + " (weights " + gb(o.weights) + ", state " + gb(o.state) + ", working memory " + gb(o.working) + ")";
 		if (cap != UINT64_MAX) s += ", free " + gb(cap > o.weights + o.state + o.working ? cap - (o.weights + o.state + o.working) : 0);
 		s += "\n";
+		if (dn.second.rfind("ggml-cuda", 0) == 0) {   /* (bundled Slang) the graph's fused and generated kernels need Slang: on, or off and why */
+			if (sk_kernel_available("cuda") == SK_OK) s += "  Generated kernels: on (Slang compiles them for this device)\n";
+			else {
+				std::string m = sk_last_error()->message ? sk_last_error()->message : "";
+				if (m.compare(0, 19, "generated kernels: ") == 0) m.erase(0, 19);
+				s += "  Generated kernels: off, the fused operations run as ggml's own: " + m + "\n";
+			}
+			clear_error();
+		}
 		{   /* (round 99) a budget or the plan past what the device had free: said, the placement not changed by it */
 			uint64_t fr = free_found(phys), plan = o.weights + o.state + o.working;
 			if (fr && cap != UINT64_MAX && cap > fr)

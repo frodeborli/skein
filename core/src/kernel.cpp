@@ -1435,26 +1435,43 @@ struct Slang {
 	std::string version;
 };
 Slang &slang_lib() { static Slang *s = new Slang(); return *s; }   /* (never unloaded: Slang's global session lives as long as the process) */
-/* the global session, made once: SKEIN_SLANG_LIB, else the library beside the headers libskein was built with, else the loader's path */
+/* the directory libskein's own library file is in (resolved), where the bundled Slang is: <it>/slang/libslang-compiler.so (CMake's install and the
+ * build tree, tools/pie/native.sh's <extension_dir>/skein/ all have this layout) */
+std::string self_dir()
+{
+	Dl_info di;
+	if (!dladdr((void *)&self_dir, &di) || !di.dli_fname) return "";
+	char buf[4096];
+	std::string p = realpath(di.dli_fname, buf) ? buf : di.dli_fname;
+	size_t k = p.rfind('/');
+	return k == std::string::npos ? "." : p.substr(0, k);
+}
+/* the global session, made once. The library: SKEIN_SLANG_LIB if set (an override: when it does not load, that is the answer, not a fallback to
+ * the bundled one), else the copy bundled beside libskein, else the loader's path */
 bool slang_open(Slang &s)
 {
 	if (s.tried) return s.gs != nullptr;
 	s.tried = true;
 	std::vector<std::string> cands;
-	if (const char *e = getenv("SKEIN_SLANG_LIB")) cands.push_back(e);
-#ifdef SKEIN_SLANG_LIBDIR
-	cands.push_back(std::string(SKEIN_SLANG_LIBDIR) + "/libslang-compiler.so");
-	cands.push_back(std::string(SKEIN_SLANG_LIBDIR) + "/libslang.so");
-#endif
-	cands.push_back("libslang-compiler.so");
-	cands.push_back("libslang.so");
+	const char *e = getenv("SKEIN_SLANG_LIB");
+	if (e && *e) cands.push_back(e);
+	else {
+		std::string d = self_dir();
+		if (!d.empty()) cands.push_back(d + "/slang/libslang-compiler.so");
+		cands.push_back("libslang-compiler.so");
+		cands.push_back("libslang.so");
+	}
 	std::string tried;
 	for (const std::string &c : cands) {
 		s.dl = dlopen(c.c_str(), RTLD_NOW | RTLD_LOCAL);
 		if (s.dl) break;
-		tried += (tried.empty() ? "" : ", ") + c;
+		const char *de = dlerror();
+		tried += (tried.empty() ? "" : "; ") + (de ? std::string(de) : c);
 	}
-	if (!s.dl) { s.err = "Slang's library is not found (" + tried + "): SKEIN_SLANG_LIB names it"; return false; }
+	if (!s.dl) {
+		s.err = std::string(e && *e ? "the library SKEIN_SLANG_LIB names does not load (" : "Slang's library does not load (bundled beside libskein, else the loader's path: ") + tried + ")";
+		return false;
+	}
 	auto create = (SlangResult(*)(SlangInt, slang::IGlobalSession **))dlsym(s.dl, "slang_createGlobalSession");
 	if (!create || create(SLANG_API_VERSION, &s.gs) < 0 || !s.gs) { s.err = "Slang's global session could not be made"; s.gs = nullptr; return false; }
 	s.version = s.gs->getBuildTagString() ? s.gs->getBuildTagString() : "?";
@@ -1485,7 +1502,7 @@ SK_API sk_status sk_kernel_available(const char *target)
 	return SK_OK;
 #else
 	(void)target;
-	return fail(SK_E_UNSUPPORTED, "generated kernels: libskein was built without Slang (SKEIN_SLANG_DIR)");
+	return fail(SK_E_UNSUPPORTED, "generated kernels: libskein was built without Slang (-DSKEIN_SLANG=OFF, or no CUDA kernels in the build: docs/install.md)");
 #endif
 }
 
@@ -1603,6 +1620,6 @@ SK_API sk_status sk_kernel_compile(const char *source, const char *entry, const 
 	ses->release();
 	return st;
 #else
-	return fail(SK_E_UNSUPPORTED, "generated kernels: libskein was built without Slang (SKEIN_SLANG_DIR)");
+	return fail(SK_E_UNSUPPORTED, "generated kernels: libskein was built without Slang (-DSKEIN_SLANG=OFF, or no CUDA kernels in the build: docs/install.md)");
 #endif
 }
