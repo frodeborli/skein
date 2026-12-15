@@ -1944,12 +1944,14 @@ static int lower_to_free(PPlan *pl, pl_target *t)
 }
 
 /* (memory round) temporary memory MEASURED: what each compiled stage's backend holds besides the weights (its graph's values as its allocator laid them out, its
- * kernels' scratch, its small inputs: sk_plan_memory.working: what its allocator reports, the same in every process, not what the device's pools grew by). It is kept per target, stage and size bucket, and a plan made again at that size counts it in place of the
- * guess; this plan's own figures are the measured ones from here on (the guess stays in acts_guess, for the report). Done after the compile and again after the first run:
- * a backend lays a graph out again for the destinations of the first run's results (ggml: 1793 MiB at the compile, 868 MiB after the first run of a training step) */
+ * kernels' scratch, its small inputs: sk_plan_memory.working: what its allocator reports, the same in every process, not what the device's pools grew by). It is kept
+ * per target, stage and size bucket, and a plan made again at that size counts it in place of the guess; this plan's own figures are the measured ones from here on (the
+ * guess stays in acts_guess, for the report). Done after the compile and again after the first run: a backend lays a graph out again for the destinations of the first
+ * run's results (ggml: 1793 MiB at the compile, 868 MiB after the first run of a training step) */
 static void measure_stages(PPlan *pl, bool after_run)
 {
 	std::lock_guard<std::recursive_mutex> g(pl->mu);
+	if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: measuring %u stages (%zu compiled)%s\n", pl->out.n, pl->stages.size(), after_run ? " after the first run" : "");
 	for (uint32_t i = 0; i < pl->out.n && i < pl->stages.size(); i++) {
 		Stage *sg = pl->stages[i].get();
 		pl_stage &ps = pl->out.st[i];

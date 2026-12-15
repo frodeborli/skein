@@ -3,7 +3,7 @@ placement (widen round 8): the estimate's margin for weight-sized values (five t
 counts values of the element count of the training state the graph gives back, and of a weight's only in as many dimensions (other than 1).
 Before, any value of a weight's element count: a LoRA step's logits [B, T, vocab] when B T is the hidden size (the frozen embedding's count),
 and Llama 3.2 1B's step (B 4, T 512) was estimated at 13.5 GB of activations against about 7 GB held. This small one was estimated at 3.2
-times what the plugin held; now within twice, and not below it
+times what the plugin held; now within twice, and not below it (since the memory round the guess is replaced by the backend's own figure once the stage has run)
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [])) die('skip needs ggml-cuda:0'); ?>
 --ENV--
@@ -28,7 +28,7 @@ $p = new Project(backend: 'auto', options: ['devices' => ['ggml:ggml-cuda:0']]);
 $p->compute($g, $v);
 $pl = $p->placement($g, $v);
 $est = 0; foreach ($pl['stages'] as $st) $est += $st['activations'];
-$held = 0; foreach ($pl['ran'] as $r) $held += $r['backend_bytes'];
+$held = 0; foreach ($pl['ran'] as $r) $held += $r['backend_bytes'] - $r['weights_uploaded'] - $r['weights_shared'];   // (what the backend holds besides the weights: after the run, the activations are what it measured)
 $logitsBytes = 4 * $H * $V;
 if (getenv("SHOW")) printf("activations estimated %.1f MB, held %.1f MB, logits %.1f MB\n", $est / 1e6, $held / 1e6, $logitsBytes / 1e6);
 echo $est <= 2 * $held ? "within twice what is held\n" : sprintf("estimated %.1f MB, %.1f times the %.1f MB held\n", $est / 1e6, $est / $held, $held / 1e6);

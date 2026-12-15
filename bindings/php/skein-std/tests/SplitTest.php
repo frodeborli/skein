@@ -173,7 +173,8 @@ t('split: a training step whose fast GPU cannot also hold the Adam state (memory
     $one = new Skein\Project(prefer: 'accuracy', backend: 'auto', options: ['devices' => [$T['a']]]);
     $one->compute($g, $t1);
     $s1 = $one->placement($g, $t1)['stages'][0];
-    $caps = [$T['a'] => (int)($s1['workspace'] + $s1['activations'] + 64 * 2**20), $T['b'] => 256 * 2**20, $T['c'] => '16G'];
+    $caps = [$T['a'] => (int)($s1['workspace'] + $s1['activations'] + max(0, $s1['temporary_guess'] - $s1['temporary']) + 64 * 2**20),   /* (memory round: a cap is checked against the guess of a graph that has not run: the guess, not the measure the first plan now has) */
+        $T['b'] => 256 * 2**20, $T['c'] => '16G'];
     $run = function (bool $apart) use ($g, $caps, $vals, $wsn) {
         $gp = new Skein\Project(prefer: 'accuracy', backend: 'auto', options: ['devices' => $caps, 'keep_apart' => $apart]);
         $v = $vals; $ts = [];

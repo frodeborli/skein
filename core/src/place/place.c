@@ -423,6 +423,7 @@ static void pctx_free(pctx *c)
 
 typedef struct {
 	uint64_t weights, state, maxstep;
+	uint64_t pool;                     /* (memory round) of pstate: the slot pools only (a decode step writes a token into one) */
 	uint64_t pstate;                   /* (memory round) of state: what stays between runs, from the program's shapes and dtypes: slot pools (set_rows into an input) and the inputs
 	                                    * the run writes new values into (computeInto(): a training step's weights and moments). The rest of state (a batch, the results returned) is temporary */
 	uint64_t reused;                   /* (archs round 9) weights held on the device already (pctx.res_now): no new memory, not in weights */
@@ -646,7 +647,7 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
 	if (c->bytes_max[q] > a->named && param_sized(c, s)) a->named = c->bytes_max[q];
 	/* (widen round 11) a result written into an input's memory on its device is computed there: the ggml plugin binds it before it lays out the
 	 * graph (an optimizer's copies of the weights and moments made nothing), so it is no value of the graph's either */
-	if (is_output[slot] && pool_write(c, s, c->bytes_max[q])) a->pstate += c->bytes_max[q];   /* (the pool, counted once as the input: it stays) */
+	if (is_output[slot] && pool_write(c, s, c->bytes_max[q])) { a->pstate += c->bytes_max[q]; a->pool += c->bytes_max[q]; }   /* (the pool, counted once as the input: it stays) */
 	if ((is_output[slot] && !pool_write(c, s, c->bytes_max[q])) || c->to_off[slot]) { a->state += in_place_write(c, slot) ? 0 : c->bytes_max[q]; a->outs += in_place_write(c, slot) && !c->in_place_held ? 0 : c->bytes_max[q]; }
 	if (is_output[slot] && c->in->in_place && c->in->in_place[slot]) a->pstate += c->bytes_max[q];   /* (written into an input's memory, on this device or in a GPU's memory a host stage reads: stays) */
 	if (c->host_stage && c->in->out_away && is_output[slot] && c->in->out_away[slot]) a->state += c->bytes_max[q];
@@ -680,19 +681,15 @@ static uint64_t sacc_acts(const sacc *a, const pctx *c, uint32_t end_cut)
 }
 /* (memory round) the temporary memory of a block before any run of it has been measured: the rules' activations (the values alive across the
  * layers and the largest operation's working memory), but at least a fifth of what the block holds between runs when its per-step work is small and it
- * updates state that stays (a decode step: one token written into a slot pool; the rules only see its few small values, and the kernels' own scratch
+ * writes into a slot pool (a decode step: one token; the rules only see its few small values, and the kernels' own scratch
  * and the allocator's slack are not small) */
 #define SK_PLACE_GUESS_SMALL_STEP 0.2
 static uint64_t sacc_guess(const sacc *a, const pctx *c, uint32_t end_cut)
 {
-	const uint64_t rules = sacc_acts(a, c, end_cut), floor_ = a->pstate ? (uint64_t)(SK_PLACE_GUESS_SMALL_STEP * (double)(a->weights + a->pstate)) : 0;
+	const uint64_t rules = sacc_acts(a, c, end_cut), floor_ = a->pool ? (uint64_t)(SK_PLACE_GUESS_SMALL_STEP * (double)(a->weights + a->pstate)) : 0;
 	return rules > floor_ ? rules : floor_;
 }
-static uint64_t sacc_total(const sacc *a, const pctx *c, uint32_t end_cut)
-{
-	if (c->in->temp_free) return a->weights + a->pstate;   /* (only what stays between runs: the estimate of temporary memory does not refuse) */
-	return a->weights + a->state + sacc_guess(a, c, end_cut);
-}
+static uint64_t sacc_total(const sacc *a, const pctx *c, uint32_t end_cut) { return a->weights + a->state + sacc_guess(a, c, end_cut); }
 
 /* ---- devices ---- */
 
@@ -877,6 +874,8 @@ typedef struct {
 	uint32_t *cand;                    /* positions */
 	uint64_t *mem;                     /* M x M: memory of the block between two candidates, UINT64_MAX: nothing holds it */
 	uint64_t *xmem;                    /* nd x M x M: what the decompositions of the block need beyond that on device d (NULL: nothing) */
+	bool relaxed[32];                  /* (memory round) per device: only what the block holds between runs counts there, not its temporary memory (pl_place_in.temp_free, on a device without a cap) */
+	uint64_t *mnp;                     /* M x M: of mem, the block's state that is not persistent (inputs and results that only a run holds) */
 	uint64_t *macts;                   /* (widen round 13) M x M: of mem, the block's activations by the rules (sacc_acts(): no weights, no state) */
 	uint64_t *mem_ip;                  /* (widen round 10) M x M: mem on a device that holds the destinations of in->in_place (ip_dev) */
 	const bool *ip_dev;
@@ -975,10 +974,20 @@ static bool block_allowed(const dpc *x, int d, uint32_t i, uint32_t j)
 /* the memory of the block between candidates i and j on device d (d = nd: the host's gathers in place) */
 static uint64_t blk_mem(const dpc *x, int d, size_t i, size_t j)
 {
-	if (d >= 0 && d < (int)x->nd && x->mem_dev[d]) return x->mem_dev[d][i * x->M + j];   /* (archs round 9) a device with weights held already */
-	if (x->mem_ip && d < (int)x->nd && x->ip_dev[d]) return x->mem_ip[i * x->M + j];
-	if (x->mem_host && d < (int)x->nd && x->host_dev[d]) return x->mem_host[i * x->M + j];
-	return x->mem[i * x->M + j];
+	uint64_t v;
+
+	if (d >= 0 && d < (int)x->nd && x->mem_dev[d]) v = x->mem_dev[d][i * x->M + j];   /* (archs round 9) a device with weights held already */
+	else if (x->mem_ip && d < (int)x->nd && x->ip_dev[d]) v = x->mem_ip[i * x->M + j];
+	else if (x->mem_host && d < (int)x->nd && x->host_dev[d]) v = x->mem_host[i * x->M + j];
+	else v = x->mem[i * x->M + j];
+	if (v != UINT64_MAX && d >= 0 && d < (int)x->nd && x->relaxed[d]) { const uint64_t g = x->macts[i * x->M + j] + x->mnp[i * x->M + j]; v -= g < v ? g : v; }   /* (memory round) without temporary memory: its activations by the guess, and the state only a run holds */
+	return v;
+}
+
+/* what the decompositions of the block need beyond its memory on device d (not on a device the guess of temporary memory does not count on) */
+static uint64_t blk_x(const dpc *x, int d, size_t i, size_t j)
+{
+	return x->xmem && !(d >= 0 && d < (int)x->nd && x->relaxed[d]) ? x->xmem[((size_t)d * x->M + i) * x->M + j] : 0;
 }
 
 /* (widen round 13) a block's workspace on device d beyond its rules (walk: the largest decomposition's values and scratch), before the fit check has
@@ -1018,7 +1027,7 @@ static bool run_dp(const dpc *x, bool monotone, const uint64_t *usable, const do
 
 				if (!block_allowed(x, d, i, j)) continue;
 				if (d < (int)x->nd && x->maxops[d] && x->cand[j] - x->cand[i] > x->maxops[d]) continue;
-				if (d < (int)x->nd && blk_mem(x, d, i, j) + (x->xmem ? x->xmem[((size_t)d * M + i) * M + j] : 0) > usable[d]) continue;
+				if (d < (int)x->nd && blk_mem(x, d, i, j) + blk_x(x, d, i, j) > usable[d]) continue;
 				bc = block_time(x, d, i, j) * (weight && d < (int)x->nd ? weight[d] : 1.0);
 				if (i == 0) {
 					if (bc < f[(size_t)j * D + d]) { f[(size_t)j * D + d] = bc; pi[(size_t)j * D + d] = -1; pd[(size_t)j * D + d] = -1; }
@@ -1070,7 +1079,7 @@ static bool chain_fits(const dpc *x, const limits *lim, const blk *out, uint32_t
 
 	for (uint32_t k = 0; k < nout; k++) {
 		if (out[k].dev >= (int)lim->nd) continue;
-		uint64_t xm = x->xmem ? x->xmem[((size_t)out[k].dev * x->M + out[k].first) * x->M + out[k].last] : 0;
+		uint64_t xm = blk_x(x, out[k].dev, out[k].first, out[k].last);
 		used[out[k].dev] += blk_mem(x, out[k].dev, out[k].first, out[k].last) + xm;
 		gused[lim->group[out[k].dev]] += blk_mem(x, out[k].dev, out[k].first, out[k].last) + xm;
 	}
@@ -1433,7 +1442,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 	const skj *profdoc = NULL;
 	bool ok = false;
 	uint32_t *allow = NULL, *cand = NULL;
-	uint64_t *mem = NULL, *mem_ip = NULL, *mem_host = NULL, *macts = NULL, *mem_dev[32] = { NULL };
+	uint64_t *mem = NULL, *mem_ip = NULL, *mem_host = NULL, *macts = NULL, *mnp = NULL, *mem_dev[32] = { NULL };
 	uint32_t *bad = NULL;
 	double *tp = NULL, *xt = NULL;
 	blk blks[256], blks_m[256], blks_f[256];
@@ -1727,6 +1736,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 		efree(isc);
 		mem = emalloc((size_t)M * M * sizeof(uint64_t));
 		macts = ecalloc((size_t)M * M, sizeof(uint64_t));
+		mnp = ecalloc((size_t)M * M, sizeof(uint64_t));
 		if (in->in_place && in->in_place_dev) mem_ip = emalloc((size_t)M * M * sizeof(uint64_t));
 		if (in->host_dev && (in->input_away || in->out_away)) mem_host = emalloc((size_t)M * M * sizeof(uint64_t));
 		sacc_init(&a, p);
@@ -1742,7 +1752,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 				for (uint32_t k = 0; k < M; k++) t[(size_t)i * M + k] = UINT64_MAX;
 				for (uint32_t q = cand[i]; q < c.n && j < M; q++) {
 					sacc_add(&a, &c, q, is_output, host_take);
-					while (j < M && cand[j] == q + 1) { t[(size_t)i * M + j] = sacc_total(&a, &c, q + 1); if (ip == 0) macts[(size_t)i * M + j] = sacc_guess(&a, &c, q + 1); j++; }
+					while (j < M && cand[j] == q + 1) { t[(size_t)i * M + j] = sacc_total(&a, &c, q + 1); if (ip == 0) { macts[(size_t)i * M + j] = sacc_guess(&a, &c, q + 1); mnp[(size_t)i * M + j] = a.state - a.pstate; } j++; }
 					if (a.weights + (in->temp_free ? a.pstate : a.state + a.maxstep) > (maxcap ? maxcap : UINT64_MAX) && !host_take[c.op_step[q]]) break;   /* no device holds more */
 				}
 			}
@@ -1784,10 +1794,10 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 
 			memset(&x, 0, sizeof x);
 			memcpy(x.mem_dev, mem_dev, sizeof x.mem_dev);
-			x.c = &c; x.is_output = is_output; x.host_take = host_take; x.nd = nd; x.M = M; x.cand = cand; x.mem = mem; x.macts = macts; x.mem_ip = mem_ip; x.ip_dev = in->in_place_dev; x.mem_host = mem_host; x.host_dev = in->host_dev; x.bad = bad; x.tp = tp; x.pr = pr;
-			for (uint32_t d = 0; d < nd; d++) x.maxops[d] = in->devs[d]->max_stage_ops;
+			x.c = &c; x.is_output = is_output; x.host_take = host_take; x.nd = nd; x.M = M; x.cand = cand; x.mem = mem; x.macts = macts; x.mnp = mnp; x.mem_ip = mem_ip; x.ip_dev = in->in_place_dev; x.mem_host = mem_host; x.host_dev = in->host_dev; x.bad = bad; x.tp = tp; x.pr = pr;
+			for (uint32_t d = 0; d < nd; d++) { x.maxops[d] = in->devs[d]->max_stage_ops; x.relaxed[d] = in->temp_free && d < 32 && !(in->caps && in->caps[d]); }
 			x.xmem = NULL;
-			if (in->decomp_peak && !in->temp_free) {   /* per device and block: the largest intermediate of a decomposition that device runs in it (and the largest scratch) */
+			if (in->decomp_peak) {   /* per device and block: the largest intermediate of a decomposition that device runs in it (and the largest scratch) */
 				x.xmem = ecalloc((size_t)nd * M * M + 1, sizeof(uint64_t));
 				for (uint32_t d = 0; d < nd; d++) for (uint32_t i = 0; i < M; i++) {
 					uint64_t mx = 0, ms = 0;
@@ -1807,7 +1817,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 				if (ex->dev >= nd) continue;
 				for (uint32_t k = 0; k < M && i == M; k++) if (cand[k] < c.n && (uint32_t)c.op_step[cand[k]] == ex->first) i = k;
 				for (uint32_t k = i + 1; k < M && j == M; k++) if ((uint32_t)c.op_step[cand[k] - 1] == ex->last) j = k;
-				if (j == M || in->temp_free) continue;
+				if (j == M) continue;
 				if (ex->measured) {   /* (memory round) what a run of this block needed: its temporary memory in place of the guess, in every table of its memory */
 					uint64_t *tabs[4] = { mem, mem_ip, mem_host, mem_dev[ex->dev] };
 					for (int k = 0; k < 4; k++) {
@@ -1816,7 +1826,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 						const uint64_t g = macts[(size_t)i * M + j];
 						t[(size_t)i * M + j] = t[(size_t)i * M + j] - (g < t[(size_t)i * M + j] ? g : t[(size_t)i * M + j]) + ex->bytes;
 					}
-					macts[(size_t)i * M + j] = ex->bytes;
+					macts[(size_t)i * M + j] = 0;   /* (what a plan that does not count temporary memory leaves out: nothing of a measure) */
 					continue;
 				}
 				if (!x.xmem) x.xmem = ecalloc((size_t)nd * M * M + 1, sizeof(uint64_t));
@@ -2007,6 +2017,7 @@ done:
 	if (cand) efree(cand);
 	if (mem) efree(mem);
 	if (macts) efree(macts);
+	if (mnp) efree(mnp);
 	if (mem_ip) efree(mem_ip);
 	for (uint32_t d = 0; d < 32; d++) if (mem_dev[d]) efree(mem_dev[d]);
 	if (mem_host) efree(mem_host);

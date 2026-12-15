@@ -823,7 +823,8 @@ t('project: a text-to-image pipeline (step 11 groundwork; the families\' text en
     // (the backend's own memory on the card, its workspace, is paid once, by the UNet: round 53; and ggml's working memory is one buffer the
     // plans of a device share, the UNet's the largest: round 54. The others need their weights and state)
     foreach (['text', 'vae'] as $n) foreach ($p->placement($gs[$n], $ins[$n])['stages'] as $st) if ($st['target'] === "ggml:$gpu") $held[$n] -= $st['workspace'] + $st['activations'];
-    $budget = $held['unet'] + intdiv(max($held['text'], $held['vae']), 2);
+    // (memory round: the UNet's estimate is what its backend measured, which counts its small inputs the placement counts in its state as well: 1 MB of the budget the old guess did not have)
+    $budget = $held['unet'] + intdiv(max($held['text'], $held['vae']), 2) - (2 << 20);
     unset($gs, $p);
     $p = new Project([$gpu => ['budget' => (string)$budget], 'ggml:ggml-cpu:0'], prefer: 'accuracy');
     [$gs, [$xs, $image], $ins] = $inProject($p);
