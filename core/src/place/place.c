@@ -678,7 +678,21 @@ static uint64_t sacc_acts(const sacc *a, const pctx *c, uint32_t end_cut)
 	uint64_t live = a->peak > c->cross_max[end_cut] + a->outs ? a->peak : c->cross_max[end_cut] + a->outs;
 	return (a->exec > live ? a->exec : live) + a->fused + SK_PLACE_MARGIN_LARGEST * a->maxstep + SK_PLACE_MARGIN_PARAM_SIZED * a->named;
 }
-static uint64_t sacc_total(const sacc *a, const pctx *c, uint32_t end_cut) { return a->weights + a->state + sacc_acts(a, c, end_cut); }
+/* (memory round) the temporary memory of a block before any run of it has been measured: the rules' activations (the values alive across the
+ * layers and the largest operation's working memory), but at least a fifth of what the block holds between runs when its per-step work is small and it
+ * updates state that stays (a decode step: one token written into a slot pool; the rules only see its few small values, and the kernels' own scratch
+ * and the allocator's slack are not small) */
+#define SK_PLACE_GUESS_SMALL_STEP 0.2
+static uint64_t sacc_guess(const sacc *a, const pctx *c, uint32_t end_cut)
+{
+	const uint64_t rules = sacc_acts(a, c, end_cut), floor_ = a->pstate ? (uint64_t)(SK_PLACE_GUESS_SMALL_STEP * (double)(a->weights + a->pstate)) : 0;
+	return rules > floor_ ? rules : floor_;
+}
+static uint64_t sacc_total(const sacc *a, const pctx *c, uint32_t end_cut)
+{
+	if (c->in->temp_free) return a->weights + a->pstate;   /* (only what stays between runs: the estimate of temporary memory does not refuse) */
+	return a->weights + a->state + sacc_guess(a, c, end_cut);
+}
 
 /* ---- devices ---- */
 
@@ -1728,8 +1742,8 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 				for (uint32_t k = 0; k < M; k++) t[(size_t)i * M + k] = UINT64_MAX;
 				for (uint32_t q = cand[i]; q < c.n && j < M; q++) {
 					sacc_add(&a, &c, q, is_output, host_take);
-					while (j < M && cand[j] == q + 1) { t[(size_t)i * M + j] = sacc_total(&a, &c, q + 1); if (ip == 0) macts[(size_t)i * M + j] = sacc_acts(&a, &c, q + 1); j++; }
-					if (a.weights + a.state + a.maxstep > (maxcap ? maxcap : UINT64_MAX) && !host_take[c.op_step[q]]) break;   /* no device holds more */
+					while (j < M && cand[j] == q + 1) { t[(size_t)i * M + j] = sacc_total(&a, &c, q + 1); if (ip == 0) macts[(size_t)i * M + j] = sacc_guess(&a, &c, q + 1); j++; }
+					if (a.weights + (in->temp_free ? a.pstate : a.state + a.maxstep) > (maxcap ? maxcap : UINT64_MAX) && !host_take[c.op_step[q]]) break;   /* no device holds more */
 				}
 			}
 		}
@@ -1752,7 +1766,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 				for (uint32_t q = cand[i]; q < c.n && j < M; q++) {
 					sacc_add(&a, &c, q, is_output, host_take);
 					while (j < M && cand[j] == q + 1) { mem_dev[d][(size_t)i * M + j] = sacc_total(&a, &c, q + 1); j++; }
-					if (a.weights + a.state + a.maxstep > (maxcap ? maxcap : UINT64_MAX) && !host_take[c.op_step[q]]) break;
+					if (a.weights + (in->temp_free ? a.pstate : a.state + a.maxstep) > (maxcap ? maxcap : UINT64_MAX) && !host_take[c.op_step[q]]) break;
 				}
 			}
 			c.res_now = NULL; c.dq_now = NULL;
@@ -1773,7 +1787,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 			x.c = &c; x.is_output = is_output; x.host_take = host_take; x.nd = nd; x.M = M; x.cand = cand; x.mem = mem; x.macts = macts; x.mem_ip = mem_ip; x.ip_dev = in->in_place_dev; x.mem_host = mem_host; x.host_dev = in->host_dev; x.bad = bad; x.tp = tp; x.pr = pr;
 			for (uint32_t d = 0; d < nd; d++) x.maxops[d] = in->devs[d]->max_stage_ops;
 			x.xmem = NULL;
-			if (in->decomp_peak) {   /* per device and block: the largest intermediate of a decomposition that device runs in it (and the largest scratch) */
+			if (in->decomp_peak && !in->temp_free) {   /* per device and block: the largest intermediate of a decomposition that device runs in it (and the largest scratch) */
 				x.xmem = ecalloc((size_t)nd * M * M + 1, sizeof(uint64_t));
 				for (uint32_t d = 0; d < nd; d++) for (uint32_t i = 0; i < M; i++) {
 					uint64_t mx = 0, ms = 0;
@@ -1793,7 +1807,18 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 				if (ex->dev >= nd) continue;
 				for (uint32_t k = 0; k < M && i == M; k++) if (cand[k] < c.n && (uint32_t)c.op_step[cand[k]] == ex->first) i = k;
 				for (uint32_t k = i + 1; k < M && j == M; k++) if ((uint32_t)c.op_step[cand[k] - 1] == ex->last) j = k;
-				if (j == M) continue;
+				if (j == M || in->temp_free) continue;
+				if (ex->measured) {   /* (memory round) what a run of this block needed: its temporary memory in place of the guess, in every table of its memory */
+					uint64_t *tabs[4] = { mem, mem_ip, mem_host, mem_dev[ex->dev] };
+					for (int k = 0; k < 4; k++) {
+						uint64_t *t = tabs[k];
+						if (!t || t[(size_t)i * M + j] == UINT64_MAX) continue;
+						const uint64_t g = macts[(size_t)i * M + j];
+						t[(size_t)i * M + j] = t[(size_t)i * M + j] - (g < t[(size_t)i * M + j] ? g : t[(size_t)i * M + j]) + ex->bytes;
+					}
+					macts[(size_t)i * M + j] = ex->bytes;
+					continue;
+				}
 				if (!x.xmem) x.xmem = ecalloc((size_t)nd * M * M + 1, sizeof(uint64_t));
 				const uint64_t rules = blk_mem(&x, (int)ex->dev, i, j);
 				x.xmem[((size_t)ex->dev * M + i) * M + j] = ex->bytes > rules ? ex->bytes - rules : 0;
@@ -1908,7 +1933,7 @@ done_dp:
 			st[s].first = first; st[s].last = last; st[s].host_take = host;
 			st[s].usable = host ? 0 : usable[blks[s].dev];
 			st[s].workspace = host ? 0 : devs[blks[s].dev].workspace;
-			st[s].weights = a.weights + a.reused; st[s].reused = a.reused; st[s].state = a.state; st[s].pstate = a.pstate; st[s].acts = sacc_acts(&a, &c, last);
+			st[s].weights = a.weights + a.reused; st[s].reused = a.reused; st[s].state = a.state; st[s].pstate = a.pstate; st[s].acts = sacc_guess(&a, &c, last);
 			st[s].live = a.peak > c.cross_max[last] + a.outs ? a.peak : c.cross_max[last] + a.outs; st[s].largest = a.maxstep; st[s].nops = a.nops; st[s].decomp = 0; st[s].exec = a.exec; st[s].named = a.named;
 			if (!host && in->decomp_peak) {   /* what its decompositions need while they run (the largest: one runs at a time) */
 				uint64_t xm = 0, ms = 0;
@@ -1926,7 +1951,7 @@ done_dp:
 				 * (placement.cpp's stage_fit(), its scratch included), by the same rule; until it has one, the whole program's figure bounds the walk
 				 * (as part_ws() in the DP) */
 				for (uint32_t e = 0; e < in->nstage_extra; e++)
-					if (in->stage_extra[e].dev == (uint32_t)blks[s].dev && in->stage_extra[e].first == (uint32_t)c.op_step[first] && in->stage_extra[e].last == (uint32_t)c.op_step[last - 1])
+					if (in->stage_extra[e].dev == (uint32_t)blks[s].dev && in->stage_extra[e].first == (uint32_t)c.op_step[first] && in->stage_extra[e].last == (uint32_t)c.op_step[last - 1] && !in->stage_extra[e].measured)
 						fig = in->stage_extra[e].bytes, own = true;
 				if (fig) {   /* (its figure covers every value the lowering makes: it takes the place of the walk's, xm, not added to it) */
 					const uint64_t rules = st[s].acts - xm;
@@ -1936,6 +1961,9 @@ done_dp:
 					st[s].decomp = w;
 				}
 			}
+			st[s].acts_guess = st[s].acts;   /* (memory round) the guess, before a run's measure takes its place */
+			if (!host) for (uint32_t e = 0; e < in->nstage_extra; e++)
+				if (in->stage_extra[e].measured && in->stage_extra[e].dev == (uint32_t)blks[s].dev && in->stage_extra[e].first == (uint32_t)c.op_step[first] && in->stage_extra[e].last == (uint32_t)c.op_step[last - 1]) { st[s].acts = in->stage_extra[e].bytes; st[s].measured = true; }
 			st[s].cross_out = last < c.n ? c.cross_typ[last] : 0;
 			st[s].time = tp[(size_t)blks[s].dev * W + last] - tp[(size_t)blks[s].dev * W + first] + (host ? 0 : pf->run_ovh);
 			if (s > 0) st[s].time += hop_time(&(dpc){ .nd = nd, .pr = pr }, blks[s - 1].dev, blks[s].dev, c.cross_typ[first]);

@@ -318,6 +318,8 @@ void lease_end(Lease &lease, const sk_graph *g);
 void lease_unwait(sk_graph *g, std::shared_ptr<void> &token);
 extern void (*lease_wake)(void *job);
 void project_forget(sk_graph *g);          /* (sk_graph_release) */
+uint64_t project_seen_free(const sk_graph *g, const char *phys);   /* (memory round) the most plans of g's project may use on a physical device, seen when one ran out of memory there (0: not seen) */
+void project_note_free(const sk_graph *g, const char *phys, uint64_t bytes);
 void project_forget_recipe(sk_graph *g);   /* (sk_graph_release: a recipe's projects and graphs) */
 sk_status project_compile_failed(sk_graph *g, sk_status st);   /* a plan that did not fit its device when compiled: in a project, the holders */
 bool project_make_room(sk_graph *g);       /* a compile ran out of device memory: an idle model's weights moved off a device (false: none) */

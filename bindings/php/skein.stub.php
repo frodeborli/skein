@@ -469,7 +469,12 @@ final class Project implements \JsonSerializable
      * training step's new weights), before any run has shown it. A plan that does not fit throws Skein\DoesNotFitException.
      * Each stage's memory is also split into what stays between runs and what only a run holds: 'stable' (its captured weights plus 'stable_state':
      * the slot pools and the inputs a run writes new values into, such as a training step's weights and moments; exact from shapes and dtypes) and
-     * 'temporary' (the rest of its state and its activations, an upper bound). A stage's 'ran' entry has what its backend holds as weights
+     * 'temporary' (the rest of its state and its activations). Temporary memory is a guess until the stage has run ('temporary_source' 'guess';
+     * 'temporary_guess' always has the guess: the values alive across the layers and the largest operation's working memory, at least a fifth of the
+     * stable memory for a step of little work that updates persistent state) and what its backend measured after ('measured': its graph memory, kernel scratch and
+     * small inputs as its allocator reports them, kept per device and size and used by every later plan; not what the device's pools grow by). A guess does not refuse a run: when no plan fits it the plan
+     * counts only the stable memory ('relaxed' true) and the backend's recovery from running out of memory applies; only a stage whose stable memory
+     * does not fit is refused. A stage's 'ran' entry has what its backend holds as weights
      * ('weights_uploaded' on the device, 'weights_shared' with the device's other plans).
      */
     public function placement(Graph|Expression $recipe, array $inputs = [], ?array $into = null): array {}

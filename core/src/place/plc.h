@@ -102,7 +102,8 @@ void pl_profile_for(pl_target *t, const skj *doc, pl_prof *p, void (*probe)(void
 enum { PL_PLACE_AUTO, PL_PLACE_PIPELINE, PL_PLACE_SINGLE, PL_PLACE_REPLICATE };
 enum { PL_HOME_NONE = -1, PL_HOME_HOST = -2, PL_HOME_OTHER = -3 };
 
-struct pl_stage_extra { uint32_t dev, first, last; uint64_t bytes; };   /* (widen round 13) pl_place_in.stage_extra: a block and its allocator's figure */
+struct pl_stage_extra { uint32_t dev, first, last; uint64_t bytes; bool measured; };   /* (widen round 13) pl_place_in.stage_extra: a block and its allocator's figure; (memory round) measured: bytes is what a run of that block
+                                                                                 * needed above what it holds between runs, used as its temporary memory in place of any estimate */
 
 typedef struct {
 	const sk_program *p;
@@ -135,6 +136,9 @@ typedef struct {
 	 * workspace for that block, as graph_bytes does for the whole program: max(the rules, the figure) */
 	const struct pl_stage_extra *stage_extra;
 	uint32_t nstage_extra;
+	/* (memory round) the plan counts only what stays between runs (weights and persistent state), not temporary memory: the estimate of temporary memory is
+	 * a guess and does not refuse a run (the backend's recovery from running out of memory does); set when no plan fits with it */
+	bool temp_free;
 	/* can target d run step i (a program of that one step)? NULL: every target runs everything */
 	bool (*allow)(void *ctx, uint32_t step, uint32_t d);
 	void *allow_ctx;
@@ -174,6 +178,8 @@ typedef struct {
 	uint32_t first, last, nsteps;
 	uint32_t last_step;                /* (widen round 13) the program step of its last operation (first is that of its first) */
 	uint64_t weights, state, acts, cross_out;
+	uint64_t acts_guess;               /* (memory round) acts as the planner guessed it; acts is what a run measured when measured */
+	bool measured;
 	uint64_t pstate;                   /* (memory round) of state: what stays between runs (slot pools, inputs the run writes new values into); weights + pstate is the stage's stable memory, the rest temporary */
 	uint64_t reused;                   /* (archs round 9) of weights: those held on the device already (pl_place_in.resident), no new memory */
 	uint64_t usable, workspace;

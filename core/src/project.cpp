@@ -289,6 +289,7 @@ struct sk_project {
 	std::string spill;                         /* the spill directory ("": none) */
 	std::deque<Event> events;
 	std::map<std::string, double> rate;        /* "<phys>|host" / "<phys>|spill": measured restore rate, bytes/s */
+	std::map<std::string, uint64_t> seen_free;   /* (memory round) per physical device: the free memory seen when a plan of one of the project's graphs ran out of it, nothing of that plan held: the most any of its plans may use there. Cleared when a graph of the project is released (what it held is free) */
 	std::map<std::string, uint64_t> spilled;   /* "<name>|<rank>|<phys>": bytes of a model's weights written to the spill directory, until they come back */
 	struct Away { uint64_t bytes = 0; std::string phys; BackendRec *be = nullptr; };
 	std::map<const void *, Away> st_away;      /* step 7: state tensors moved to host memory (their next lease brings them back) */
@@ -1180,11 +1181,30 @@ void lease_unwait(sk_graph *g, std::shared_ptr<void> &token)
 	if (n) wake_all(p);   /* (it left the queue before its turn: one that waited behind it may go) */
 }
 
+uint64_t project_seen_free(const sk_graph *g, const char *phys)
+{
+	if (!g) return 0;
+	sk_project *p = project_of(g);
+	std::lock_guard<std::mutex> l(p->mu);
+	auto it = p->seen_free.find(phys);
+	return it == p->seen_free.end() ? 0 : it->second;
+}
+
+void project_note_free(const sk_graph *g, const char *phys, uint64_t bytes)
+{
+	if (!g || !bytes) return;
+	sk_project *p = project_of(g);
+	std::lock_guard<std::mutex> l(p->mu);
+	uint64_t &v = p->seen_free[phys];
+	if (!v || bytes < v) v = bytes;
+}
+
 void project_forget(sk_graph *g)
 {
 	if (g->project) {
 		{
 			std::lock_guard<std::mutex> l(g->project->mu);
+			g->project->seen_free.clear();
 			g->project->holders.erase(g);
 			g->project->placed.erase(g);
 			g->project->members.erase(g);
@@ -1194,7 +1214,7 @@ void project_forget(sk_graph *g)
 		}
 		wake_all(g->project);   /* (what it held is free) */
 	}
-	if (g->in_default) { sk_project *d = default_project(); std::lock_guard<std::mutex> l(d->mu); d->holders.erase(g); }
+	if (g->in_default) { sk_project *d = default_project(); std::lock_guard<std::mutex> l(d->mu); d->holders.erase(g); d->seen_free.clear(); }
 	if (!g->project) { sk_project *d = default_project(); std::lock_guard<std::mutex> l(d->mu); d->placed.erase(g); }
 }
 

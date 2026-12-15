@@ -423,6 +423,11 @@ struct PPlan {
 	std::vector<uint8_t> resident;            /* (archs round 9) targets x params: held on the target for another graph of the project (project_resident()) */
 	std::vector<uint8_t> dequant;             /* (archs round 10) targets x params: a block-quantised captured tensor the target holds dequantised (weight_as_is()) */
 	std::vector<pl_stage_extra> stage_extra;   /* (widen round 13) plan_placement()'s fit check: blocks the backend lays out in more than the estimate */
+	/* (memory round) temporary memory: what a compiled stage needed above what it holds between runs (the backend's own figure), per "<target>|<first step>|<last step>|<size bucket>":
+	 * the plan uses it in place of the guess whenever it is made again. relaxed: the guess of temporary memory did not fit, and the plan counts only what stays between
+	 * runs (a real shortage is the backend's, and recovered from by planning again with what the device has free) */
+	std::map<std::string, uint64_t> measured;
+	bool relaxed = false;
 	/* replicas */
 	std::vector<std::unique_ptr<PPlan>> reps;
 	std::unique_ptr<std::atomic<int>[]> busy;
@@ -1068,6 +1073,7 @@ static bool gpu_memory(const PPlan *pl, const DLDevice &d)
 }
 
 static bool stage_fit(PPlan *pl, const AllowCtx &ac, const pl_plan_out &out, const std::vector<int64_t> &dtyp);
+static uint64_t extent_bucket(uint64_t e) { uint64_t b = 1; while (b < e) b <<= 1; return b; }   /* (memory round) the size bucket measured temporary memory is kept for */
 
 sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, pl_plan_out &out, AllowCtx &ac, pl_place_in &in, std::vector<uint64_t> &caps, int mode,
 	std::vector<int64_t> &dmax, std::vector<int64_t> &dtyp)
@@ -1247,11 +1253,32 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 	}
 	decomp_costs(pl, ac, dmax, dtyp, pl->dc_ops, pl->dc_bytes, pl->dc_peak, pl->dc_scratch, pl->dc_graph, pl->dc_own);
 	in.decomp_ops = pl->dc_ops.data(); in.decomp_bytes = pl->dc_bytes.data(); in.decomp_peak = pl->dc_peak.data(); in.step_scratch = pl->dc_scratch.data(); in.graph_bytes = pl->dc_graph.data(); in.own_bytes = pl->dc_own.data();
-	char err[1500];
+	char err[1500], err0[1500] = "";
+	char *detail0 = nullptr;
 	memset(&out, 0, sizeof out);
 	pl->stage_extra.clear();
+	pl->relaxed = false;
+	for (const auto &m : pl->measured) {   /* (memory round) stages a run measured, at this size: their temporary memory is what was measured */
+		const std::string k = m.first;
+		size_t a = k.find('|'), b = k.find('|', a + 1), c2 = k.find('|', b + 1);
+		if (a == std::string::npos || b == std::string::npos || c2 == std::string::npos || (uint64_t)std::stoull(k.substr(c2 + 1)) != extent_bucket(in.extent)) continue;
+		for (uint32_t d = 0; d < ac.devs.size(); d++)
+			if (k.substr(0, a) == ac.devs[d]->name) pl->stage_extra.push_back({ d, (uint32_t)std::stoul(k.substr(a + 1, b - a - 1)), (uint32_t)std::stoul(k.substr(b + 1, c2 - b - 1)), m.second, true });
+	}
+	if (!pl->stage_extra.empty()) { in.stage_extra = pl->stage_extra.data(); in.nstage_extra = (uint32_t)pl->stage_extra.size(); }
 	for (int round = 0;; round++) {
 		if (!pl_place(&in, &out, err, sizeof err)) {
+			if (out.fit_detail && !in.temp_free) {   /* (memory round) the guess of temporary memory does not refuse a run: planned again by what stays between runs, and tried */
+				memcpy(err0, err, sizeof err0);   /* (and when that does not fit either, the refusal is worded by the full figures: this one) */
+				detail0 = out.fit_detail; out.fit_detail = nullptr;
+				pl_place_free(&out);
+				memset(&out, 0, sizeof out);
+				in.temp_free = true; pl->relaxed = true;
+				if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: no plan fits the estimate of temporary memory; planned by what stays between runs (the run is tried)\n");
+				round--;
+				continue;
+			}
+			if (detail0) { free(out.fit_detail); out.fit_detail = detail0; detail0 = nullptr; memcpy(err, err0, sizeof err); }
 			sk_status st = out.fit_detail ? SK_E_DOES_NOT_FIT : SK_E_VALUE;
 			fail_detail(st, err, out.fit_detail);
 			pl_place_free(&out);
@@ -1265,6 +1292,7 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		pl_place_free(&out);
 		memset(&out, 0, sizeof out);
 	}
+	free(detail0);
 	bool have_left = false, trimmed = false;   /* (one reading per plan, whatever the number of host stages) */
 	uint64_t left = UINT64_MAX;
 	if (host_limit) for (size_t d = 0; d < ac.devs.size(); d++) {   /* (widen round 11) the host stages against what the process still has */
@@ -1289,6 +1317,7 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 
 /* a stage whose backend does not claim some of its named operations: the stage's expressions (its inputs as placeholders "#<step>"), those operations
  * replaced by their decompositions (again on the result until the backend claims every named step left), and the stage's program made from that */
+static bool has_kinds(const BackendRec *be) { return be->b.struct_size >= offsetof(sk_backend, plan_memory_kinds) + sizeof be->b.plan_memory_kinds && be->b.plan_memory_kinds; }
 uint64_t dl_bytes(const DLManagedTensorVersioned *t);
 static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 {
@@ -1633,7 +1662,7 @@ sk_status build_stages(PPlan *pl)
 			if (getenv("SKEIN_PLACE_DEBUG") && st->be->b.plan_memory(st->be->b.state, st->plan, &need) == SK_OK)
 				fprintf(stderr, "placement: stage %u on %s compiled: %u steps, the backend needs %.2f GB, estimated weights %.2f + state %.2f + activations %.2f GB (live %.2f, exec %.2f, largest %.2f, param-sized %.2f, decompositions %.2f, %u operations)\n", si, st->t->name,
 					st->sub.p.nsteps, need / 1e9, ps.weights / 1e9, ps.state / 1e9, ps.acts / 1e9, ps.live / 1e9, ps.exec / 1e9, ps.largest / 1e9, ps.named / 1e9, ps.decomp / 1e9, ps.nops);
-			if (st->be->b.plan_memory(st->be->b.state, st->plan, &need) == SK_OK && ps.usable && need > ps.usable + ps.reused)   /* (archs round 13: the weights held for another graph are in the backend's figure, and not in what the placement allows it) */
+			if (!pl->relaxed && st->be->b.plan_memory(st->be->b.state, st->plan, &need) == SK_OK && ps.usable && need > ps.usable + ps.reused)   /* (archs round 13: the weights held for another graph are in the backend's figure, and not in what the placement allows it) */
 				phint(SK_HINT_WARNING, "Stage %u on %s needs %" PRIu64 " bytes by the backend's own estimate, more than the %" PRIu64 " the placement allows it", si, st->t->name, need, ps.usable + ps.reused);
 		}
 		stages.push_back(std::move(st));
@@ -1666,6 +1695,9 @@ static bool stage_fit(PPlan *pl, const AllowCtx &ac, const pl_plan_out &out, con
 		uint32_t d = 0;
 		while (d < ac.devs.size() && ac.devs[d] != ps.dev) d++;
 		if (d == ac.devs.size() || !be || be->b.struct_size < offsetof(sk_backend, step_workspace) + sizeof be->b.step_workspace || !be->b.step_workspace) continue;
+		bool known = false;   /* (memory round) a stage a run measured keeps its measure */
+		for (const pl_stage_extra &x : pl->stage_extra) if (x.measured && x.dev == d && x.first == ps.first && x.last == ps.last_step) known = true;
+		if (known) continue;
 		SubProg sub;
 		stage_program(pl, sets[si], outs[si], sub, ps.dev->device);
 		sub.p.numerics = keeps_q8_1(p->numerics, p->prefer, be, ps.dev->device) ? (p->numerics == SK_NUMERICS_AUTO ? SK_NUMERICS_MIXED : p->numerics) : SK_NUMERICS_EXACT;
@@ -1684,9 +1716,9 @@ static bool stage_fit(PPlan *pl, const AllowCtx &ac, const pl_plan_out &out, con
 		for (uint64_t v : sc) if (v > ms) ms = v;
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s: its program laid out in %" PRIu64 " bytes (+ %" PRIu64 " scratch), estimated %" PRIu64 "\n", si, ps.dev->name, gb, ms, ps.acts);
 		pl_stage_extra *e = nullptr;
-		for (pl_stage_extra &x : pl->stage_extra) if (x.dev == d && x.first == ps.first && x.last == ps.last_step) e = &x;
+		for (pl_stage_extra &x : pl->stage_extra) if (!x.measured && x.dev == d && x.first == ps.first && x.last == ps.last_step) e = &x;
 		if (e && e->bytes == gb + ms) continue;   /* (this plan already has it) */
-		if (!e) { pl->stage_extra.push_back({ d, ps.first, ps.last_step, 0 }); e = &pl->stage_extra.back(); }
+		if (!e) { pl->stage_extra.push_back({ d, ps.first, ps.last_step, 0, false }); e = &pl->stage_extra.back(); }
 		e->bytes = gb + ms;
 		raised = true;
 	}
@@ -1906,8 +1938,31 @@ static int lower_to_free(PPlan *pl, pl_target *t)
 	int lowered = 0;
 	for (auto &x : pl->targets)
 		if (!x->host && !x->unified && !strcmp(x->phys, t->phys) && (!x->mem_seen || fr < x->mem_seen)) { x->mem_seen = fr; lowered++; }
+	if (tl_run_graph) project_note_free(tl_run_graph, t->phys, fr);   /* (the project's other graphs have the same card to share: they plan with it too) */
 	if (lowered && getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: out of memory on %s: it has %.2f GB free, the plan may use no more there\n", t->name, fr / 1e9);
 	return lowered;
+}
+
+/* (memory round) temporary memory MEASURED: what each compiled stage's backend holds besides the weights (its graph's values as its allocator laid them out, its
+ * kernels' scratch, its small inputs: sk_plan_memory.working: what its allocator reports, the same in every process, not what the device's pools grew by). It is kept per target, stage and size bucket, and a plan made again at that size counts it in place of the
+ * guess; this plan's own figures are the measured ones from here on (the guess stays in acts_guess, for the report). Done after the compile and again after the first run:
+ * a backend lays a graph out again for the destinations of the first run's results (ggml: 1793 MiB at the compile, 868 MiB after the first run of a training step) */
+static void measure_stages(PPlan *pl, bool after_run)
+{
+	std::lock_guard<std::recursive_mutex> g(pl->mu);
+	for (uint32_t i = 0; i < pl->out.n && i < pl->stages.size(); i++) {
+		Stage *sg = pl->stages[i].get();
+		pl_stage &ps = pl->out.st[i];
+		sk_plan_memory k;
+		memset(&k, 0, sizeof k);
+		k.struct_size = sizeof k;
+		if (ps.host_take || !sg->plan || (ps.measured && !after_run) || !has_kinds(sg->be) || sg->be->b.plan_memory_kinds(sg->be->b.state, sg->plan, &k) != SK_OK) continue;
+		pl->measured[std::string(ps.dev->name) + "|" + std::to_string(ps.first) + "|" + std::to_string(ps.last_step) + "|" + std::to_string(extent_bucket(pl->planned_extent))] = k.working;
+		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s measured%s: working %.1f MB (guess %.1f MB)\n", i, ps.dev->name, after_run ? " after its first run" : " at its compile", k.working / 1048576.0, ps.acts / 1048576.0);
+		if (!ps.measured) ps.acts_guess = ps.acts;
+		ps.measured = true;
+		ps.acts = k.working;
+	}
 }
 
 /* the placement, its stages compiled. What a compiled stage needs on its device (the backend's plan_memory, or what a compile that ran out of
@@ -1924,6 +1979,7 @@ sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 	sk_status st;
 	bool replan = pl->placed;
 	uint64_t was = pl->planned_extent;
+	if (tl_run_graph) for (auto &x : pl->targets) if (!x->host && !x->unified) x->mem_seen = project_seen_free(tl_run_graph, x->phys);   /* (memory round) per project and device, as the project last saw it */
 	/* (archs round 9) out of memory on a device after every attempt: the program does not fit the devices as they are now, a refusal with the
 	 * backend's numbers (DoesNotFitException), not a run-time error. gpt-oss-120b's second graph failed so on the full 3090 */
 	auto give_up = [&](sk_status s) -> sk_status {
@@ -2002,6 +2058,7 @@ sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		}
 		clear_error();
 	}
+	measure_stages(pl, false);   /* (memory round) what the compiled stages hold now: again after the first run, when the backend has laid them out for it */
 	if (!pl->warned && pl->out.cpu_ops && !pl->project_caps) {   /* (a project's caps: its explain() says why a model runs on the CPU) */
 		bool gpu = false;
 		for (pl_target *t : ac.devs) if (t->kind != PL_CPU) gpu = true;
@@ -2456,7 +2513,7 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 		clear_error();
 		st = one->be->b.run(one->be->b.state, one->plan, params, inputs, scalars, outputs);
 		if (st == SK_OK) {
-			pl->runs++;
+			if (!pl->runs++) measure_stages(pl, true);
 			pl->run_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
 			return SK_OK;
 		}
@@ -2530,7 +2587,7 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 			shared[slot].pop_back();
 		}
 	}
-	pl->runs++;
+	if (!pl->runs++) measure_stages(pl, true);
 	pl->run_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
 	if (getenv("SKEIN_PLACE_DEBUG"))
 		fprintf(stderr, "placement run: %zu stages, %.2f ms; %" PRIu64 " hand-overs through the host, %.1f KB, %.3f ms\n", stages.size(),
@@ -2838,6 +2895,9 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 			i ? "," : "", t->backend, t->simulated ? t->name : t->device, t->name, out.st[i].first, out.st[i].nsteps, out.st[i].weights, out.st[i].state, out.st[i].acts, out.st[i].cross_out, out.st[i].workspace,
 			out.st[i].usable == UINT64_MAX ? (uint64_t)0 : out.st[i].usable, out.st[i].time, out.st[i].host_take ? "true" : "false", out.st[i].live, out.st[i].exec, out.st[i].largest, out.st[i].named, out.st[i].decomp, out.st[i].nops);
 		smart_str_append_printf(&s, ",\"stable\":%" PRIu64 ",\"stable_state\":%" PRIu64 ",\"temporary\":%" PRIu64, out.st[i].weights + out.st[i].pstate, out.st[i].pstate, out.st[i].state - out.st[i].pstate + out.st[i].acts);   /* (memory round) what the stage holds between runs, and what only a run holds */
+		/* (memory round) 'temporary' is the guess until the stage is compiled, then what its backend measured ('temporary_guess' is the guess the plan was made with); relaxed: no plan fit the guess, the run was tried */
+		smart_str_append_printf(&s, ",\"temporary_source\":\"%s\",\"temporary_guess\":%" PRIu64 ",\"relaxed\":%s", out.st[i].measured ? "measured" : "guess",
+			out.st[i].state - out.st[i].pstate + out.st[i].acts_guess, pl->relaxed ? "true" : "false");
 		if (out.st[i].reused) smart_str_append_printf(&s, ",\"weights_held\":%" PRIu64, out.st[i].reused);   /* (archs round 9) of its weights: held there for the project's other graphs already */
 		/* (the compile time of the stage as the graph runs it: when the plan it runs is this one, after its first run) */
 		if (i < pl->stages.size() && pl->stages.size() == out.n && pl->stages[i]->compile_ms >= 0) smart_str_append_printf(&s, ",\"compile_ms\":%.17g", pl->stages[i]->compile_ms);
