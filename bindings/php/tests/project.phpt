@@ -42,7 +42,7 @@ echo json_encode([$d['default'], $d['devices']]), "\n";
 --EXPECT--
 ["reference:cpu"] state 65536 plan
 [["first","background",1,0]]
-'second' does not fit on cpu in this project: it needs 64 KB there (weights 0 KB, working memory 0 KB, state 64 KB), and the project allows 80 KB there, of which 64 KB is held by 'first' (background, idle: weights 0 KB, state 64 KB, working memory 0 KB), and none of it can be moved off: what is held is state (a sequence's KV cache, optimizer moments), weights that 'second' shares, or weights with nowhere to go (host memory full and no spill directory). To make room: give the project more of cpu (Project::setBudget()), let go of a model you no longer use (unset it so its graphs are released), give the project a spill directory, or run 'second' on another device.
+'second' does not fit on cpu in this project: it keeps 64 KB there (weights 0 KB, state 64 KB; working memory, 0 KB, is temporary and not counted), and the project allows 80 KB there, of which 64 KB is held by 'first' (background, idle: weights 0 KB, state 64 KB, working memory 0 KB), and none of it can be moved off: what is held is state (a sequence's KV cache, optimizer moments), weights that 'second' shares, or weights with nowhere to go (host memory full and no spill directory). To make room: give the project more of cpu (Project::setBudget()), let go of a model you no longer use (unset it so its graphs are released), give the project a spill directory, or run 'second' on another device.
 ["second",81920,"first",65536]
 first ran again
 [3,1,"cpu",65536]
