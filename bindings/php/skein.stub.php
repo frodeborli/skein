@@ -467,6 +467,10 @@ final class Project implements \JsonSerializable
      * new Project(). $inputs give the sizes of unknown dimensions when there are no bounds. $into (output name => Tensor, as computeInto()'s): the
      * plan of a run that writes those outputs into those tensors, a destination that is an input's tensor counted as that input's memory (a
      * training step's new weights), before any run has shown it. A plan that does not fit throws Skein\DoesNotFitException.
+     * Each stage's memory is also split into what stays between runs and what only a run holds: 'stable' (its captured weights plus 'stable_state':
+     * the slot pools and the inputs a run writes new values into, such as a training step's weights and moments; exact from shapes and dtypes) and
+     * 'temporary' (the rest of its state and its activations, an upper bound). A stage's 'ran' entry has what its backend holds as weights
+     * ('weights_uploaded' on the device, 'weights_shared' with the device's other plans).
      */
     public function placement(Graph|Expression $recipe, array $inputs = [], ?array $into = null): array {}
     /**

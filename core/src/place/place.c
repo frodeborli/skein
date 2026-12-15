@@ -423,6 +423,8 @@ static void pctx_free(pctx *c)
 
 typedef struct {
 	uint64_t weights, state, maxstep;
+	uint64_t pstate;                   /* (memory round) of state: what stays between runs, from the program's shapes and dtypes: slot pools (set_rows into an input) and the inputs
+	                                    * the run writes new values into (computeInto(): a training step's weights and moments). The rest of state (a batch, the results returned) is temporary */
 	uint64_t reused;                   /* (archs round 9) weights held on the device already (pctx.res_now): no new memory, not in weights */
 	uint64_t peak;                     /* the most activation bytes alive at once inside the stage (a training step keeps the forward's values for the backward),
 	                                    * the results it has made so far included */
@@ -449,7 +451,7 @@ static void sacc_reset(sacc *a, const sk_program *p)
 {
 	memset(a->param_in, 0, p->nparams + p->nsteps + 1);
 	memset(a->input_in, 0, p->ninputs + 1);
-	a->weights = a->reused = a->state = a->maxstep = a->acts = a->peak = a->outs = a->exec = a->named = a->fused = 0;
+	a->weights = a->reused = a->state = a->pstate = a->maxstep = a->acts = a->peak = a->outs = a->exec = a->named = a->fused = 0;
 	a->nops = 0;
 }
 
@@ -644,11 +646,14 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
 	if (c->bytes_max[q] > a->named && param_sized(c, s)) a->named = c->bytes_max[q];
 	/* (widen round 11) a result written into an input's memory on its device is computed there: the ggml plugin binds it before it lays out the
 	 * graph (an optimizer's copies of the weights and moments made nothing), so it is no value of the graph's either */
+	if (is_output[slot] && pool_write(c, s, c->bytes_max[q])) a->pstate += c->bytes_max[q];   /* (the pool, counted once as the input: it stays) */
 	if ((is_output[slot] && !pool_write(c, s, c->bytes_max[q])) || c->to_off[slot]) { a->state += in_place_write(c, slot) ? 0 : c->bytes_max[q]; a->outs += in_place_write(c, slot) && !c->in_place_held ? 0 : c->bytes_max[q]; }
+	if (is_output[slot] && c->in->in_place && c->in->in_place[slot]) a->pstate += c->bytes_max[q];   /* (written into an input's memory, on this device or in a GPU's memory a host stage reads: stays) */
 	if (c->host_stage && c->in->out_away && is_output[slot] && c->in->out_away[slot]) a->state += c->bytes_max[q];
 	if (c->out_res) {
 		uint64_t ip = c->in_place_on && c->in_place_res ? c->in_place_res[slot] : 0;
 		a->state += c->out_res[slot] - ip;
+		if (c->in_place_res) a->pstate += c->in_place_res[slot];   /* (written into an input's memory: that input stays) */
 		if (c->host_stage && c->away_res) a->state += c->away_res[slot];
 		a->outs += c->out_res[slot] - (c->in_place_held ? 0 : ip);
 	}
@@ -1903,7 +1908,7 @@ done_dp:
 			st[s].first = first; st[s].last = last; st[s].host_take = host;
 			st[s].usable = host ? 0 : usable[blks[s].dev];
 			st[s].workspace = host ? 0 : devs[blks[s].dev].workspace;
-			st[s].weights = a.weights + a.reused; st[s].reused = a.reused; st[s].state = a.state; st[s].acts = sacc_acts(&a, &c, last);
+			st[s].weights = a.weights + a.reused; st[s].reused = a.reused; st[s].state = a.state; st[s].pstate = a.pstate; st[s].acts = sacc_acts(&a, &c, last);
 			st[s].live = a.peak > c.cross_max[last] + a.outs ? a.peak : c.cross_max[last] + a.outs; st[s].largest = a.maxstep; st[s].nops = a.nops; st[s].decomp = 0; st[s].exec = a.exec; st[s].named = a.named;
 			if (!host && in->decomp_peak) {   /* what its decompositions need while they run (the largest: one runs at a time) */
 				uint64_t xm = 0, ms = 0;
@@ -2144,12 +2149,12 @@ static void apart_mem(const pctx *c, const apart *a, const uint32_t *cstart, con
 		}
 		for (uint32_t q = cstart[i]; q < cstart[i + 1]; q++) {
 			uint32_t w = clist[q];
-			if (p->steps[w].op == SKOP_RESULT) { uint64_t r = step_bytes(c, &p->steps[w], true); two[k].state += r + (host && c->in->out_away && c->in->out_away[w] ? r : 0); outs[k] += r; two[k].cross_out += step_bytes(c, &p->steps[w], false); continue; }   /* (its results: returned, or read elsewhere) */
+			if (p->steps[w].op == SKOP_RESULT) { uint64_t r = step_bytes(c, &p->steps[w], true); two[k].state += r + (host && c->in->out_away && c->in->out_away[w] ? r : 0); if (c->in->in_place && c->in->in_place[w]) two[k].pstate += r; outs[k] += r; two[k].cross_out += step_bytes(c, &p->steps[w], false); continue; }   /* (its results: returned, or read elsewhere) */
 			if (!a->off[w] || (a->early[w] ? 0 : 1) != k) leaves = true;
 			else if (w > last) last = w;
 		}
 		for (uint32_t q = 0; q < p->noutputs; q++) if (p->outputs[q] == (int32_t)i) leaves = true;
-		if (leaves) { two[k].state += bm; outs[k] += bm; two[k].cross_out += step_bytes(c, s, false); }
+		if (leaves) { if (c->in->in_place && c->in->in_place[i]) two[k].pstate += bm; two[k].state += bm; outs[k] += bm; two[k].cross_out += step_bytes(c, s, false); }
 		else if (last > i) { live[k] += bm; drop[last] += bm; }   /* (its own value: alive to its last use, a step of the same stage) */
 		if (two[k].live < live[k]) two[k].live = live[k];
 		live[k] -= drop[i];
@@ -2402,7 +2407,7 @@ bool pl_place(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen)
 			for (int k = 0; k < 2; k++) {
 				pl_stage *x = k == 0 ? (npre ? &st[0] : NULL) : (npost ? &st[n - 1] : NULL);
 				if (!x) continue;
-				x->weights = two[k].weights; x->state = two[k].state; x->acts = two[k].acts; x->cross_out = two[k].cross_out; x->live = two[k].live; x->largest = two[k].largest; x->named = two[k].named; x->nops = two[k].nops;
+				x->weights = two[k].weights; x->state = two[k].state; x->pstate = two[k].pstate; x->acts = two[k].acts; x->cross_out = two[k].cross_out; x->live = two[k].live; x->largest = two[k].largest; x->named = two[k].named; x->nops = two[k].nops;
 			}
 		}
 		for (uint32_t i = 0; i < N; i++) {   /* the bytes between the store device and the rest */
@@ -2509,7 +2514,7 @@ static void fmt_time(char *o, size_t n, double s)
 void pl_place_report(const pl_place_in *in, const pl_plan_out *o, smart_str *s)
 {
 	const sk_program *p = in->p;
-	char b1[32], b2[32], b3[32], b4[32], tt[32];
+	char b1[32], b2[32], b3[32], b4[32], b5[32], b6[32], tt[32];
 	uint64_t used[32] = {0};
 	pl_target *dv[32];
 	uint32_t nd = 0;
@@ -2538,8 +2543,9 @@ void pl_place_report(const pl_place_in *in, const pl_plan_out *o, smart_str *s)
 			cnt[bo] = 0;
 		}
 		fmt_bytes(b1, sizeof b1, st->weights); fmt_bytes(b2, sizeof b2, st->state); fmt_bytes(b3, sizeof b3, st->acts); fmt_bytes(b4, sizeof b4, st->cross_out);
+		fmt_bytes(b5, sizeof b5, st->weights + st->pstate); fmt_bytes(b6, sizeof b6, st->state - st->pstate + st->acts);
 		fmt_time(tt, sizeof tt, st->time);
-		snprintf(line, sizeof line, "  stage %u: %s%s: %u operations (%s), weights %s, state %s, activations %s, about %s%s%s\n", i, st->host_take ? "host, in place (only the selected rows move)" : st->dev->name, st->host_take ? "" : "", total, ops, b1, b2, b3, tt, i + 1 < o->n ? ", passes on " : "", i + 1 < o->n ? b4 : "");
+		snprintf(line, sizeof line, "  stage %u: %s%s: %u operations (%s), weights %s, state %s, activations %s (stable %s, temporary %s), about %s%s%s\n", i, st->host_take ? "host, in place (only the selected rows move)" : st->dev->name, st->host_take ? "" : "", total, ops, b1, b2, b3, b5, b6, tt, i + 1 < o->n ? ", passes on " : "", i + 1 < o->n ? b4 : "");
 		smart_str_appends(s, line);
 		if (st->host_take) continue;
 		for (k = 0; k < nd; k++) if (dv[k] == st->dev) break;

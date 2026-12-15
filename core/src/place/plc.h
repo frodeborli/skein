@@ -174,6 +174,7 @@ typedef struct {
 	uint32_t first, last, nsteps;
 	uint32_t last_step;                /* (widen round 13) the program step of its last operation (first is that of its first) */
 	uint64_t weights, state, acts, cross_out;
+	uint64_t pstate;                   /* (memory round) of state: what stays between runs (slot pools, inputs the run writes new values into); weights + pstate is the stage's stable memory, the rest temporary */
 	uint64_t reused;                   /* (archs round 9) of weights: those held on the device already (pl_place_in.resident), no new memory */
 	uint64_t usable, workspace;
 	double time;

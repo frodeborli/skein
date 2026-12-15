@@ -2837,6 +2837,7 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 		smart_str_append_printf(&s, "%s{\"backend\":\"%s\",\"device\":\"%s\",\"target\":\"%s\",\"first_step\":%u,\"operations\":%u,\"weights\":%" PRIu64 ",\"state\":%" PRIu64 ",\"activations\":%" PRIu64 ",\"passed_on\":%" PRIu64 ",\"workspace\":%" PRIu64 ",\"available\":%" PRIu64 ",\"seconds\":%.17g,\"host_in_place\":%s,\"acts_live\":%" PRIu64 ",\"acts_exec\":%" PRIu64 ",\"acts_largest\":%" PRIu64 ",\"acts_largest_param_sized\":%" PRIu64 ",\"acts_decomp\":%" PRIu64 ",\"operations_counted\":%u",
 			i ? "," : "", t->backend, t->simulated ? t->name : t->device, t->name, out.st[i].first, out.st[i].nsteps, out.st[i].weights, out.st[i].state, out.st[i].acts, out.st[i].cross_out, out.st[i].workspace,
 			out.st[i].usable == UINT64_MAX ? (uint64_t)0 : out.st[i].usable, out.st[i].time, out.st[i].host_take ? "true" : "false", out.st[i].live, out.st[i].exec, out.st[i].largest, out.st[i].named, out.st[i].decomp, out.st[i].nops);
+		smart_str_append_printf(&s, ",\"stable\":%" PRIu64 ",\"stable_state\":%" PRIu64 ",\"temporary\":%" PRIu64, out.st[i].weights + out.st[i].pstate, out.st[i].pstate, out.st[i].state - out.st[i].pstate + out.st[i].acts);   /* (memory round) what the stage holds between runs, and what only a run holds */
 		if (out.st[i].reused) smart_str_append_printf(&s, ",\"weights_held\":%" PRIu64, out.st[i].reused);   /* (archs round 9) of its weights: held there for the project's other graphs already */
 		/* (the compile time of the stage as the graph runs it: when the plan it runs is this one, after its first run) */
 		if (i < pl->stages.size() && pl->stages.size() == out.n && pl->stages[i]->compile_ms >= 0) smart_str_append_printf(&s, ",\"compile_ms\":%.17g", pl->stages[i]->compile_ms);
@@ -2873,8 +2874,19 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 		if (st->plan && st->be->b.plan_memory && st->be->b.plan_memory(st->be->b.state, st->plan, &need) != SK_OK) need = 0;
 		if (!st->plan || st->be->b.struct_size < offsetof(sk_backend, plan_memory_shared) + sizeof st->be->b.plan_memory_shared || !st->be->b.plan_memory_shared
 			|| st->be->b.plan_memory_shared(st->be->b.state, st->plan, &shared) != SK_OK) shared = 0;
-		smart_str_append_printf(&s, "%s{\"target\":\"%s\",\"runs\":%" PRIu64 ",\"ms_per_run\":%.17g,\"backend_bytes\":%" PRIu64 ",\"backend_shared_bytes\":%" PRIu64 ",\"weights\":%" PRIu64 ",\"own_tensors\":%zu,\"named\":[", i ? "," : "", st->t->name, r, r ? (double)st->ns.load() / r / 1e6 : 0.0, need, shared,
-			pl->stages.size() == pl->out.n ? pl->out.st[i].weights : (uint64_t)0, st->sub.own_params.size());   /* (ternary round 8: its weights as estimated, its own tensors counted) */
+		uint64_t wup = 0, wsh = 0;   /* (memory round) what the backend's plan wrote to the device as weights, and the weights it shares with the device's other plans: the stable estimate's weights are held so */
+		if (st->plan && st->be->b.struct_size >= offsetof(sk_backend, plan_info) + sizeof st->be->b.plan_info && st->be->b.plan_info) {
+			char buf[4096] = "";
+			st->be->b.plan_info(st->be->b.state, st->plan, buf, sizeof buf);
+			if (skj *d = buf[0] ? skj_parse(buf) : nullptr) {
+				const skj *u = skj_get(d, "weights_uploaded"), *h = skj_get(d, "weights_shared");
+				if (u && u->kind == SKJ_NUM) wup = (uint64_t)u->num;
+				if (h && h->kind == SKJ_NUM) wsh = (uint64_t)h->num;
+				skj_free(d);
+			}
+		}
+		smart_str_append_printf(&s, "%s{\"target\":\"%s\",\"runs\":%" PRIu64 ",\"ms_per_run\":%.17g,\"backend_bytes\":%" PRIu64 ",\"backend_shared_bytes\":%" PRIu64 ",\"weights\":%" PRIu64 ",\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"own_tensors\":%zu,\"named\":[", i ? "," : "", st->t->name, r, r ? (double)st->ns.load() / r / 1e6 : 0.0, need, shared,
+			pl->stages.size() == pl->out.n ? pl->out.st[i].weights : (uint64_t)0, wup, wsh, st->sub.own_params.size());   /* (ternary round 8: its weights as estimated, its own tensors counted) */
 		for (size_t k = 0; k < st->named.size(); k++) {
 			smart_str_appends(&s, k ? ",\"" : "\"");
 			for (const char *c = st->named[k].c_str(); *c; c++) { if (*c == '"' || *c == '\\') smart_str_appendc(&s, '\\'); smart_str_appendc(&s, (unsigned char)*c < 0x20 ? ' ' : *c); }
