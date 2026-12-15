@@ -4,10 +4,10 @@
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, MatMul, Full, Project};
 
+/* the card's free memory (nvidia-smi: Skein\devices() says what was free when the plugin started) */
 function oom_free(): int
 {
-    foreach (Skein\devices() as $d) if ($d['name'] === 'ggml-cuda:0') return $d['free_memory'];
-    return 0;
+    return (int)trim((string)@shell_exec('nvidia-smi --id=0 --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null')) * (1 << 20);
 }
 
 /* results held on the device (the returned list) until at most $left bytes are free */
@@ -35,6 +35,6 @@ function oom_graph(int $M): array
 function oom_skip(): string
 {
     if (!extension_loaded('skein') || getenv('SKEIN_PHPT_PARALLEL')) return 'skip run one at a time';
-    foreach (Skein\devices() as $d) if ($d['name'] === 'ggml-cuda:0') return '';
-    return 'skip needs ggml-cuda:0';
+    if (!in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) return 'skip needs ggml-cuda:0';
+    return oom_free() ? '' : 'skip needs nvidia-smi';
 }

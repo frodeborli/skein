@@ -8783,11 +8783,15 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 
 /* ---- the backend ---- */
 
+std::atomic<bool> free_stale{false};   /* (memory round) set by oom(), cleared when the next compile begins */
+
 sk_status g_devices(void *, const sk_backend_device **out, size_t *count)
 {
-	for (size_t i = 0; i < dev_list.size() && i < devs.size(); i++) {   /* (memory round) the free memory as it is now: a placement that failed to allocate learns what the device really has */
-		size_t fr = 0, tot = 0;
-		if (devs[i].dev && !devs[i].unified) { ggml_backend_dev_memory(devs[i].dev, &fr, &tot); dev_list[i].free_memory = fr; }
+	if (free_stale) {   /* (memory round) a compile ran out of memory and the next has not begun: the free memory as it is now, which the placement plans again with (reading it costs a driver call: not every time) */
+		for (size_t i = 0; i < dev_list.size() && i < devs.size(); i++) {
+			size_t fr = 0, tot = 0;
+			if (devs[i].dev && !devs[i].unified) { ggml_backend_dev_memory(devs[i].dev, &fr, &tot); dev_list[i].free_memory = fr; }
+		}
 	}
 	*out = dev_list.data();
 	*count = dev_list.size();
@@ -9094,6 +9098,7 @@ std::map<int, uint64_t> temp_high;   /* (ternary round 12) per device: the large
 
 sk_status g_compile(void *, const sk_program *p, const char *const *options, size_t n, void **plan_out)
 {
+	free_stale = false;
 	char why[400] = "";
 	int dev = option_device(options, n);
 	if (dev == -2) return SK_E_DEVICE;
@@ -10292,6 +10297,7 @@ sk_status oom(const Plan *pl, const char *what)
 	snprintf(detail, sizeof detail, "{\"needs\":%llu}", (unsigned long long)need);
 	if (getenv("SKEIN_GGML_TRACE")) fprintf(stderr, "ggml plugin: %s\n", msg);
 	host->fail_detail(SK_E_OUT_OF_MEMORY, msg, detail);
+	free_stale = true;
 	return SK_E_OUT_OF_MEMORY;
 }
 
