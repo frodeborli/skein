@@ -2541,6 +2541,11 @@ sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorV
 	}
 	if (st != SK_OK) {
 		if (last_status() == SK_OK) fail(st, "Backend '%s' failed to run the graph", c->be->name.c_str());
+		if (st == SK_E_OUT_OF_MEMORY && !builtin) {   /* (memory round) the device ran out of memory in the run (a result, the graph's values grown): a refusal, as at compile */
+			std::string m = last_error()->message;
+			fail(SK_E_DOES_NOT_FIT, "The program does not fit the devices as they are now: %s", m.c_str());
+			return failed(SK_E_DOES_NOT_FIT);
+		}
 		return failed(st);
 	}
 	{

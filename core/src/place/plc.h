@@ -76,6 +76,7 @@ typedef struct pl_target {
 	                             * graph at once (ggml's memory planner), so the placement runs it as several stages on the device */
 	uint32_t value_alignment;   /* (widen round 12) each value's memory rounded up to this many bytes on the device (sk_backend_device; 0 not known) */
 	bool emulated_f32;          /* its Float32 products above 'medium' are emulated (SK_DEVICE_EMULATED_F32_PRODUCTS): their temporaries are estimated */
+	uint64_t mem_seen;          /* (memory round) the device's free memory when an allocation of this plan failed, nothing of the plan held: the most this plan may use there (0: not seen) */
 	uint64_t plan_extra;        /* what the compiled stages of this placement need on this device beyond the plan's estimate (the backend's plan_memory, or
 	                             * what a compile that ran out of memory said it needs): reserved when planning again (0: none) */
 	void *user;                 /* libskein's backend record (NULL when simulated) */

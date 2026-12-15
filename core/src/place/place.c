@@ -692,6 +692,7 @@ static uint64_t device_usable_ws(const pl_target *d, uint64_t cap, uint64_t rese
 	uint64_t have = d->mem_total ? (uint64_t)((double)d->mem_total * 0.96) : UINT64_MAX;
 
 	if (cap && cap < have) have = cap;
+	if (d->mem_seen && d->mem_seen < have) have = d->mem_seen;
 	if (have == UINT64_MAX) return have;
 	return have > reserve ? have - reserve : 0;
 }
@@ -1452,7 +1453,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 		pl_profile_for(in->devs[i], profdoc, &pr[nd], in->probe, in->ctx);
 		{ uint64_t ws = (pr[nd].workspace > 0 ? (uint64_t)pr[nd].workspace : 0) + in->devs[i]->plan_extra;   /* the profile's or the default, and what the compiled stages needed beyond the estimate */
 		devs[nd].usable = device_usable_ws(in->devs[i], in->caps ? in->caps[i] : 0, ws);
-		if (in->resident && devs[nd].usable != UINT64_MAX) {   /* (archs round 9) weights held there for another graph of the project: they cost this plan
+		if (in->resident && devs[nd].usable != UINT64_MAX && !in->devs[i]->mem_seen) {   /* (archs round 9) weights held there for another graph of the project: they cost this plan
 			                                                     * nothing, and they take their part of the device's memory (or of its cap) whether this plan reads them or not */
 			uint64_t held = 0;
 			if (!forms) { forms = emalloc((in->p->nparams + 1) * sizeof(uint64_t)); held_forms(&c, forms); }

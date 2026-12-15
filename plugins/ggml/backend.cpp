@@ -8785,6 +8785,10 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 
 sk_status g_devices(void *, const sk_backend_device **out, size_t *count)
 {
+	for (size_t i = 0; i < dev_list.size() && i < devs.size(); i++) {   /* (memory round) the free memory as it is now: a placement that failed to allocate learns what the device really has */
+		size_t fr = 0, tot = 0;
+		if (devs[i].dev && !devs[i].unified) { ggml_backend_dev_memory(devs[i].dev, &fr, &tot); dev_list[i].free_memory = fr; }
+	}
 	*out = dev_list.data();
 	*count = dev_list.size();
 	return SK_OK;
@@ -10366,7 +10370,12 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 		setenv("GGML_NO_BACKTRACE", "1", 0);
 		ggml_set_abort_callback([](const char *message) { if (tl_translating) throw GgmlRefused(message); fprintf(stderr, "ggml: %s\n", message); fflush(stderr); });
 	}
-	ggml_log_set([](ggml_log_level level, const char *text, void *) { if (level >= GGML_LOG_LEVEL_WARN) fputs(text, stderr); }, nullptr);   /* ggml's chatter off */   /* products with quantised weights in floating point: the activation is not quantised */
+	ggml_log_set([](ggml_log_level level, const char *text, void *) {
+		if (level < GGML_LOG_LEVEL_WARN) return;
+		/* (memory round) a failed allocation is reported by the plugin (DoesNotFitException) or recovered from (the program placed again): ggml's own lines about it are for SKEIN_GGML_TRACE */
+		if ((strstr(text, "cudaMalloc failed") || strstr(text, "failed to allocate")) && !getenv("SKEIN_GGML_TRACE")) return;
+		fputs(text, stderr);
+	}, nullptr);   /* ggml's chatter off */   /* products with quantised weights in floating point: the activation is not quantised */
 	/* SKEIN_GGML_RPC=host:port[,host:port...]: the devices of those ggml-rpc servers (ggml-rpc-server) as devices "ggml-rpc:N", when ggml was
 	 * built with GGML_RPC. A remote device is taken to multiply in floating point (its activation not quantised) with Metal's limits, the
 	 * conservative choice: ggml-rpc does not say what the server runs, nor ask it whether it supports an operation */

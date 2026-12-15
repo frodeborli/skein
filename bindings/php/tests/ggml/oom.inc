@@ -1,0 +1,40 @@
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
+/* (memory round) the out-of-memory tests: the device filled with results this process holds until little is free, as another process would
+ * hold it. They fill the whole card, so they run one at a time (their SKIPIF names SKEIN_PHPT_PARALLEL). */
+use Buffers\{Buffer, DType};
+use Skein\{Graph, Input, MatMul, Full, Project};
+
+function oom_free(): int
+{
+    foreach (Skein\devices() as $d) if ($d['name'] === 'ggml-cuda:0') return $d['free_memory'];
+    return 0;
+}
+
+/* results held on the device (the returned list) until at most $left bytes are free */
+function oom_hog(int $left): array
+{
+    $p = new Project(['ggml:ggml-cuda:0']);
+    $held = [];
+    for ($i = 0; ($room = oom_free() - $left) > 0 && $i < 600; $i++) {
+        $shape = $room > (3 << 30) ? [2 ** 14, 2 ** 14] : ($room > (192 << 20) ? [2 ** 12, 2 ** 13] : [2 ** 10, 2 ** 8]);   // 1 GB steps, then 128 MB, then 1 MB
+        try { $held[] = $p->compute(new Graph(['y' => new Full($shape, 1.0 + $i, DType::Float32)]))[0]; }
+        catch (Skein\DoesNotFitException) { break; }   // (the card is full enough)
+    }
+    return $held;
+}
+
+/* the product of exp(x) [$M, 4096] and a 4096 square weight of 0.25: the plan needs about 2 * $M * 16 KB of values, its weights 64 MB */
+function oom_graph(int $M): array
+{
+    $K = 4096;
+    $W = Buffer::fromString(str_repeat(pack('f', 0.25), $K * $K))->view(DType::Float32, [$K, $K]);
+    return [new Graph(['y' => new MatMul(new Skein\Exp(new Input('x', DType::Float32, [$M, $K])), $W)]),
+        ['x' => Buffer::fromString(str_repeat(pack('f', 0.0), $K * $M))->view(DType::Float32, [$M, $K])]];   // exp(0) = 1: every element of the product is 4096 * 0.25
+}
+
+function oom_skip(): string
+{
+    if (!extension_loaded('skein') || getenv('SKEIN_PHPT_PARALLEL')) return 'skip run one at a time';
+    foreach (Skein\devices() as $d) if ($d['name'] === 'ggml-cuda:0') return '';
+    return 'skip needs ggml-cuda:0';
+}

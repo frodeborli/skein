@@ -1891,6 +1891,25 @@ void probe_target(void *ctx, pl_target *t)
 }
 
 
+/* (memory round) a compile that ran out of memory on a device: what the device has free now, with nothing of this plan on it, is the most the plan may
+ * use there (other processes, other plans of the project hold the rest). Every target on that card. Returns how many targets it lowered (0: it was
+ * known already, or the device is host memory, or its backend does not say) */
+static int lower_to_free(PPlan *pl, pl_target *t)
+{
+	if (!t->user || t->host || t->unified) return 0;
+	const sk_backend_device *ds = nullptr;
+	size_t n = 0;
+	if (backend_devices((BackendRec *)t->user, &ds, &n) != SK_OK) return 0;
+	uint64_t fr = 0;
+	for (size_t k = 0; k < n; k++) if (t->device == std::string(ds[k].name)) fr = ds[k].free_memory;
+	if (!fr) return 0;
+	int lowered = 0;
+	for (auto &x : pl->targets)
+		if (!x->host && !x->unified && !strcmp(x->phys, t->phys) && (!x->mem_seen || fr < x->mem_seen)) { x->mem_seen = fr; lowered++; }
+	if (lowered && getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: out of memory on %s: it has %.2f GB free, the plan may use no more there\n", t->name, fr / 1e9);
+	return lowered;
+}
+
 /* the placement, its stages compiled. What a compiled stage needs on its device (the backend's plan_memory, or what a compile that ran out of
  * memory said it needs) is compared with the plan's estimate for it; where it is more, the difference is reserved on that device and the
  * program planned again (at most 4 times: what is reserved only grows). So the plan holds what the backends really allocate, the same every
@@ -1953,7 +1972,7 @@ sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 			uint64_t need = nz && nz->kind == SKJ_NUM ? (uint64_t)nz->num + ps.state : 0;
 			skj_free(d);
 			if (need > ps.weights + ps.state + ps.acts) more[ps.dev] += need - (ps.weights + ps.state + ps.acts);
-			if (more.empty()) return give_up(st);
+			if (lower_to_free(pl, ps.dev) == 0 && more.empty()) return give_up(st);
 		} else if (pl->failed_stage >= 0 && (uint32_t)pl->failed_stage < pl->out.n && last_error()->detail && strstr(last_error()->detail, "\"split\"")) {
 			/* the backend cannot lay out a graph that large at once: stages of at most half as many operations on that device */
 			pl_stage &ps = pl->out.st[pl->failed_stage];
@@ -2485,6 +2504,7 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 				out_now.size() > 1 ? " and without the other targets on the same physical device" : "");
 			return run_placed(pl, params, inputs, scalars, outputs);
 		}
+		if (st == SK_E_OUT_OF_MEMORY) { std::string m = last_error()->message; return fail(SK_E_DOES_NOT_FIT, "The program does not fit the devices as they are now: %s", m.c_str()); }   /* (memory round) no other device to place it on: a refusal, not a run-time error */
 		return st;
 	}
 	{

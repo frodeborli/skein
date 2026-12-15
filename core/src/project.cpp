@@ -1640,8 +1640,9 @@ uint64_t device_memory_left_api(const char *backend, const char *device)
 sk_status project_compile_failed(sk_graph *g, sk_status st)
 {
 	sk_project *p = project_of(g);
-	if (st != SK_E_OUT_OF_MEMORY || !(g->project || p->budgets.load())) return st;
+	if (st != SK_E_OUT_OF_MEMORY) return st;
 	std::string why = last_error()->message;
+	if (!(g->project || p->budgets.load())) return fail(SK_E_DOES_NOT_FIT, "The program does not fit the device as it is now: %s", why.c_str());   /* (memory round) no project to say what else holds the memory: still a refusal, not a run-time error */
 	refresh(p);
 	std::lock_guard<std::mutex> l(p->mu);
 	std::set<std::string> phys;
