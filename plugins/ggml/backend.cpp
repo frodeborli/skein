@@ -10284,6 +10284,19 @@ sk_status g_plan_reside(void *, void *plan, int where, const char *spill_dir)
 	}
 	return SK_OK;
 }
+/* (memory limits are guidance) the device's graph buffer given back between runs: made again, as when the plans on the device lay out again (the next run
+ * of any plan on it allocates the buffer it needs) */
+sk_status g_release_working(void *, void *plan)
+{
+	Plan *pl = (Plan *)plan;
+	DevLock dl(pl->dev);
+	std::lock_guard<std::recursive_mutex> lk(g_mu);
+	if (!pl->alloc || !pl->alloc->ga) return SK_OK;
+	ggml_gallocr_free(pl->alloc->ga);
+	pl->alloc->ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(pl->be));
+	pl->alloc->last = nullptr;
+	return SK_OK;
+}
 /* the graph's values live in the device's one graph buffer, which each plan on the device uses in turn (SharedAlloc) */
 sk_status g_plan_memory_shared(void *, void *plan, uint64_t *bytes) { *bytes = ((Plan *)plan)->compute_bytes + vis_scratch((Plan *)plan); return SK_OK; }
 
@@ -10477,6 +10490,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	b.shutdown = g_shutdown;
 	b.plan_memory = g_plan_memory;
 	b.plan_memory_shared = g_plan_memory_shared;
+	b.release_working = g_release_working;
 	b.step_workspace = g_step_workspace;
 	b.plan_memory_kinds = g_plan_memory_kinds;
 	b.weight_as_is = g_weight_as_is;

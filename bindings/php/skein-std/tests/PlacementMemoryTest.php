@@ -70,8 +70,9 @@ t('placement memory: the estimate is what the compiled stages hold, per device (
     }
 });
 
-t('activation checkpointing saves memory on ggml (round 43): a 12-layer llama at 256 tokens, its training step with checkpointLayers on and off: the measured values of the step (ggml\'s layout of them) fall by more than a third with it and the estimate by more than a quarter, the estimate stays an upper bound; the losses agree; the automatic choice takes it where the step fits only with it, and says what it costs', function () {
-    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml plugin)\n"; return; }
+/** a 12-layer llama made of llama-tiny's two layers repeated (a temp directory the test removes) */
+function deep_llama_dir(): string
+{
     $dir = sys_get_temp_dir() . '/skein-deep-llama-' . getmypid();
     @mkdir($dir);
     $src = __DIR__ . '/data/llama-tiny';
@@ -85,6 +86,12 @@ t('activation checkpointing saves memory on ggml (round 43): a 12-layer llama at
         for ($l = (int)$m[1]; $l < 12; $l += 2) $out["model.layers.$l.$m[2]"] = $v;   // (the two layers, repeated)
     }
     Skein\safetensors\save($out, "$dir/model.safetensors");
+    return $dir;
+}
+
+t('activation checkpointing saves memory on ggml (round 43): a 12-layer llama at 256 tokens, its training step with checkpointLayers on and off: the measured values of the step (ggml\'s layout of them) fall by more than a third with it and the estimate by more than a quarter, the estimate stays an upper bound; the losses agree; the automatic choice takes it where the step fits only with it, and says what it costs', function () {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml plugin)\n"; return; }
+    $dir = deep_llama_dir();
     $row = []; for ($i = 0; $i <= 256; $i++) $row[] = ($i * 7 + 3) % 100;
     $r = [];
     try {
@@ -97,29 +104,27 @@ t('activation checkpointing saves memory on ggml (round 43): a 12-layer llama at
                 $q = ($x['held'] + $x['shared']) / $x['est'];
                 check($q >= 0.5 && $q <= 1.01, sprintf('checkpointing %s on %s: held / estimate %.3f (%d of %d bytes)', $ck ? 'on' : 'off', $dev, $q, $x['held'] + $x['shared'], $x['est']));
             }
-            $r[] = ['loss' => $loss, 'measured' => $p['ran'][0]['backend_shared_bytes'], 'estimated' => $p['stages'][0]['activations']];
+            $r[] = ['loss' => $loss, 'measured' => $p['ran'][0]['backend_shared_bytes'], 'estimated' => $p['stages'][0]['activations'], 'stage' => $p['stages'][0]];
         }
-        /* automatic: a cap between the two needs, and checkpointing is chosen, with what it costs. (widen round 14) The cap is derived from the
-         * fit check's own needs, not a constant: a fixed 26M stopped fitting even with checkpointing once the estimate counted copying permutes
-         * and aligned values. A need is the plan's DoesNotFitException breakdown, asked again at the cap it names until the step fits: under a
-         * cap far below it the plan counts the step's results as the host's (state 5.2 MB here against 10.4 MB at the operating point), at the
-         * operating point as the device's. Each Trainer in a project of its own (no program another one compiled) */
-        $need = function (bool $ck) use ($dir, $row): int {
-            for ($cap = 1 << 20, $i = 0; $i < 6; $i++) {
-                $t = new Trainer(load($dir), loss: fn($o, $b) => new CrossEntropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-3), devices: ['ggml:ggml-cpu:0' => $cap], checkpointLayers: $ck, project: new Skein\Project(prefer: 'accuracy'));
-                try { $t->step(next_token_batch($row)); return $cap; }
-                catch (RuntimeException $e) { if (!$e->getPrevious() instanceof Skein\DoesNotFitException) throw $e; $cap = max($e->getPrevious()->breakdown['needed'], $cap + 1); }
-            }
-            throw new RuntimeException("no cap the step fits found (the last asked: $cap bytes)");
-        };
-        [$on, $off] = [$need(true), $need(false)];
-        check($off > $on, sprintf('the step needs %.1f MB with checkpointing, %.1f MB without', $on / 2**20, $off / 2**20));
-        echo sprintf("     (the step needs %.1f MB with checkpointing, %.1f MB without: a cap of %.1f MB)\n", $on / 2**20, $off / 2**20, ($on + $off) / 2**21);
-        $t = new Trainer(load($dir), loss: fn($o, $b) => new CrossEntropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-3), devices: ['ggml:ggml-cpu:0' => intdiv($on + $off, 2)], project: new Skein\Project(prefer: 'accuracy'));
-        $t->step(next_token_batch($row));
+        /* automatic (memory limits are guidance): a cap between the two steps' temporary memory, over what stays (the weights, the optimizer's state, the
+         * backend's own memory), and checkpointing is chosen to get under it, with what it costs; the step runs. The cap is derived from the plans (the
+         * guesses of the first plan, which the Trainer asks), not a constant. Each Trainer in a project of its own (no program another one compiled) */
+        [$off, $on] = [$r[0]['stage'], $r[1]['stage']];
+        check($on['temporary_guess'] < $off['temporary_guess'] && $on['stable'] === $off['stable'], 'the temporary memory with and without checkpointing: ' . json_encode([$on['temporary_guess'], $off['temporary_guess']]));
+        $base = $off['workspace'] + $off['stable'];
+        $mk = fn($cap) => new Trainer(load($dir), loss: fn($o, $b) => new CrossEntropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-3), devices: ['ggml:ggml-cpu:0' => (int)$cap], project: new Skein\Project(prefer: 'accuracy'));
+        $t = $mk($base + ($off['temporary_guess'] + $on['temporary_guess']) / 2);
+        $loss = $t->step(next_token_batch($row));
         $why = implode("\n", $t->placement()['explain']);
-        check($t->model->checkpointLayers, "automatic: $why");
-        check(preg_match('/without it the step does not fit the devices\. It computes the 12 layers again in the backward pass: about \d+% more compute per step, and saves about [\d.]+ GB/', $why) === 1, $why);
+        check($t->model->checkpointLayers && is_finite($loss), "automatic: $why");
+        check(preg_match('/without it the step\'s temporary memory goes over the devices\' limits, with it it does not\. It computes the 12 layers again in the backward pass: about \d+% more compute per step, and saves about [\d.]+ GB/', $why) === 1, $why);
+        // room for the step without it: off. A cap below what stays (weights and state): refused, checkpointing or not
+        $t = $mk($base + $off['temporary_guess'] * 1.1);
+        $t->step(next_token_batch($row));
+        check(!$t->model->checkpointLayers, 'room for the step: checkpointing on');
+        $t = $mk($base / 2);
+        try { $t->step(next_token_batch($row)); check(false, 'a cap below what stays: ran'); }
+        catch (RuntimeException $e) { check($e->getPrevious() instanceof Skein\DoesNotFitException, $e->getMessage()); }
     } finally {
         array_map('unlink', glob("$dir/*"));
         rmdir($dir);
@@ -251,7 +256,7 @@ t('project (round 103): a run that runs out of memory on a device again each tim
     check(microtime(true) - $t < 10 && (int)($mm[1] ?? 99) <= 4, sprintf('%.1f s, weights moved off %s times', microtime(true) - $t, $mm[1] ?? '?'));
 });
 
-t('placement memory (archs round 9): a Generator halves a prefill chunk on a refusal a smaller chunk can fix (the breakdown\'s weights and state fit what is available, and half the activations would fit beside them) and gives the tokens it gives uncapped; a refusal for the weights, or one where half the chunk would not fit either, is thrown at once (each try could move other models\' weights; the round-103 test above). A placed graph\'s out-of-memory became a DoesNotFitException in archs round 9, which the Generator did not halve at all', function () {
+t('placement memory (memory limits are guidance): a cap is for what stays (weights, the KV cache): a Generator whose weights do not fit it is refused; one whose weights and state fit but not the prefill chunk\'s temporary activations runs, the chunk kept, and gives the tokens it gives uncapped (it was refused, or its chunk halved, by a guess of memory that is only held while a run lasts). A real out-of-memory of a backend still halves the chunk (oom_*.phpt)', function () {
     if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: it needs the ggml plugin's CPU device)\n"; return; }
     $dir = __DIR__ . '/data/llama-tiny';
     $prompt = array_map(fn($i) => 1 + $i % 50, range(0, 255));
@@ -263,16 +268,16 @@ t('placement memory (archs round 9): a Generator halves a prefill chunk on a ref
     $b = null;
     try { $gen(1024); } catch (Skein\DoesNotFitException $e) { $b = $e->breakdown; }
     check($b !== null && $b['weights'] > $b['available'], 'weights short: ' . ($b === null ? 'not refused' : $bd($b)));
-    // room for the step graph, not for the 256-token chunk nor half of it: refused at once, the chunk kept
+    // room for the step graph (its weights, its state and its temporary memory), not for the 256-token chunk's: runs, the chunk kept
     $g = $gen(($b['weights'] + $b['state'] + $b['activations']) * 1.05);
-    $c = null;
-    try { $toks($g); } catch (Skein\DoesNotFitException $e) { $c = $e->breakdown; }
-    check($c !== null && $g->chunk === 256 && $c['weights'] + $c['state'] + intdiv($c['activations'], 2) > $c['available'], 'half the chunk short too: ' . ($c === null ? 'not refused' : "chunk {$g->chunk}, " . $bd($c)));
-    // half the chunk's activations fit: halved, the same tokens
-    $g = $gen($c['weights'] + $c['state'] + intdiv($c['activations'] * 3, 4));
     $got = null;
     try { $got = $toks($g); } catch (Skein\DoesNotFitException $e) { $got = $e->getMessage() . ' ' . $bd($e->breakdown); }
-    check($got === $want && $g->chunk < 256, "activations short: chunk {$g->chunk}, tokens " . json_encode($got) . ' want ' . json_encode($want));
+    check($got === $want && $g->chunk === 256, "the chunk's activations over the cap: chunk {$g->chunk}, tokens " . json_encode($got) . ' want ' . json_encode($want));
+    // room for the weights and the state only: runs too
+    $g = $gen($b['weights'] + $b['state'] + 4096);
+    $got = null;
+    try { $got = $toks($g); } catch (Skein\DoesNotFitException $e) { $got = $e->getMessage() . ' ' . $bd($e->breakdown); }
+    check($got === $want, 'room for what stays only: ' . json_encode($got) . ' want ' . json_encode($want));
 });
 
 t('placement() with $into (widen round 15): a result a run writes into its input\'s tensor counts as that memory, before any run has shown it; the Trainer\'s automatic checkpointing asks the plan of the step as it runs', function () {

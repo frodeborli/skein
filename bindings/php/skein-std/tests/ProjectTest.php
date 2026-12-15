@@ -232,10 +232,10 @@ function project_models(): string
     return rtrim(getenv('SKEIN_MODELS') ?: getenv('HOME') . '/models', '/');
 }
 
-function project_held(Project $p, string $name, string $target): int
+function project_held(Project $p, string $name, string $target, bool $stays = false): int
 {
-    $mem = 0;
-    foreach ($p->memory()['graphs'] as $h) if ($h['name'] === $name) foreach ($h['memory'] as $t => $x) if ($t === $target) $mem = max($mem, $x['weights'] + $x['working'] + $x['state']);
+    $mem = 0;   // ($stays: only what stays between runs, weights and state: a budget is checked against that, a run's working memory may go over it while the run lasts)
+    foreach ($p->memory()['graphs'] as $h) if ($h['name'] === $name) foreach ($h['memory'] as $t => $x) if ($t === $target) $mem = max($mem, $x['weights'] + ($stays ? 0 : $x['working']) + $x['state']);
     return $mem;
 }
 
@@ -278,7 +278,7 @@ t('project: eviction on every ggml device: two models that do not fit a budget t
         project_tokens($a, [5, 17, 3], 6);
         project_tokens($b, [5, 17, 3], 6);
         $target = "ggml:$dev";
-        $ha = project_held($p, 'llama-tiny', $target); $hb = project_held($p, 'qwen3_5-tiny', $target);
+        $ha = project_held($p, 'llama-tiny', $target, true); $hb = project_held($p, 'qwen3_5-tiny', $target, true);
         // one at a time, not both: a quarter of the smaller one short of the two. (Not the larger one and a quarter: what a model holds is its
         // last plan's, the decode step's; since round 83 its one row is exact as it is, without the three products and temporaries of the
         // prefill at 'accuracy', so the prefill needs more than the model holds after decoding)
@@ -308,7 +308,7 @@ t('project: eviction order: an idle background model\'s weights go before an idl
     foreach (['qwen2.5' => 'normal', 'smollm2' => 'background', 'qwen3' => 'interactive'] as $n => $r) $g[$n] = new Skein\models\Generator($p->load($dirs[$n], $n, $r), 64, $opts);
     $want = [];
     foreach ($g as $n => $x) $want[$n] = project_tokens($x, [9707, 11, 1879], 3);   // no budget yet: all three on the card
-    $h = []; foreach ($g as $n => $_) $h[$n] = project_held($p, $n, "ggml:$gpu[0]");
+    $h = []; foreach ($g as $n => $_) $h[$n] = project_held($p, $n, "ggml:$gpu[0]", true);
     $p->setBudget($gpu[0], (string)($h['qwen2.5'] + $h['qwen3'] + ($h['smollm2'] >> 1)));   // two of them, not three
     $p->reside($g['smollm2']->graph(), 'drop'); $p->reside($g['qwen3']->graph(), 'drop');           // qwen3 off; then: qwen2.5 runs, smollm2 runs (most recent)
     check(project_tokens($g['qwen2.5'], [9707, 11, 1879], 3) === $want['qwen2.5'], 'qwen2.5 tokens');
@@ -492,7 +492,7 @@ t('project: a long interactive conversation pushes an idle background job\'s KV 
     project_tokens($chat, $long, 20);
     $max = fn(string $n, string $k) => max(array_merge([0], ...array_map(fn($h) => $h['name'] === $n ? array_column($h['memory'], $k) : [], $p->memory()['graphs'])));
     // room for the chat alone and half the job's state: its weights go first, then its state
-    $p->setBudget($gpu[0], (string)($max('chat', 'weights') + $max('chat', 'state') + $max('chat', 'working') + intdiv($max('batch', 'state'), 2)));
+    $p->setBudget($gpu[0], (string)($max('chat', 'weights') + $max('chat', 'state') + intdiv($max('batch', 'state'), 2)));
     project_tokens($chat, $long, 20);   // the conversation goes on
     $x = $p->explain();
     explain_consistent($p, $x, __LINE__ . '');
@@ -577,7 +577,7 @@ t('project: arranging weighs the costs per round: a model that runs once per rou
     $row = []; for ($i = 0; $i <= 512; $i++) $row[] = ($i * 7 + 3) % 1000;
     $in = ['tokens' => next_token_batch($row)['tokens']];
     $want = project_flat(project_on('ggml', $gpu[0])->compute(load($dirs['encoder'])->forward(512), $in, 'logits')[0]);
-    $p = new Project([$gpu[0] => ['budget' => '3200M'], 'ggml:ggml-cpu:0'], prefer: 'accuracy');   // either fits, not both
+    $p = new Project([$gpu[0] => ['budget' => '2500M'], 'ggml:ggml-cpu:0'], prefer: 'accuracy');   // either's weights and state fit, not both (memory limits are guidance: a run's temporary memory is not counted)
     $p->setRunsPerRound('chat', 30);      // a conversation's tokens
     $p->setRunsPerRound('encoder', 1);    // once per round, 512 tokens at a time
     $placed = ['devices' => ["ggml:$gpu[0]", 'ggml:ggml-cpu:0']];
@@ -905,7 +905,7 @@ t('project: eviction writes weights with nowhere else to go to the spill directo
             $a = project_tiny($p, 'qwen3_5-tiny', 'background', $opts);
             $b = project_tiny($p, 'llama-tiny', 'normal', $opts);
             project_tokens($a, [5, 17, 3], 6); project_tokens($b, [5, 17, 3], 6);
-            $ha = project_held($p, 'qwen3_5-tiny', "ggml:$dev"); $hb = project_held($p, 'llama-tiny', "ggml:$dev");
+            $ha = project_held($p, 'qwen3_5-tiny', "ggml:$dev", true); $hb = project_held($p, 'llama-tiny', "ggml:$dev", true);
             $p->setBudget($dev, (string)($ha + $hb - (min($ha, $hb) >> 2)));   // (one at a time, not both: see the test of eviction on every ggml device)
             project_tokens($b, [5, 17, 3], 6);   // qwen3_5-tiny goes: its transformed weights cannot stay in 1 byte of host memory
             check(str_contains($p->explain(), 'written to the spill directory'), "$dev: nothing spilled:\n" . $p->explain());

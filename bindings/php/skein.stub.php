@@ -405,6 +405,10 @@ final class Project implements \JsonSerializable
      * or "-2G" (all but that), role 'compute' or 'overflow'), or an array: target ("ggml:ggml-cuda:0", "cuda:0", "cpu") => ['budget' => '20G',
      * 'fraction' => 0.9, 'reserve' => '2G', 'role' => 'compute' | 'overflow'] (all optional), or a target alone. With compute devices listed, its
      * recipes run there (one: pinned to it; several: placed over them, see placement()); without, where the backends choose.
+     * A budget (like the memory cap of placement()'s 'devices') is guidance for what STAYS on the device: weights, and state that stays between runs. A run's
+     * temporary memory (activations) may exceed it while the run lasts, and what a backend keeps allocated for it afterwards is given back when that would
+     * leave the device over the budget. Placement prefers plans where the temporary memory fits too (checkpointing, smaller chunks), but never refuses a
+     * run for it: only weights and state over the budget are refused (Skein\DoesNotFitException).
      * The settings of everything it runs (null: not set): $prefer 'speed' (the default) | 'balance' | 'accuracy' (a soft choice among defined
      * meanings, resolved per backend and device: docs/design/project.md "What prefer means"); $matmulPrecision 'medium' | 'high' | 'highest';
      * $deterministic; $fusedKernels; $requireKernels; $numerics 'exact' | 'llama.cpp' | 'mixed' | 'auto'; dynamic batching: $batching 'dynamic' |
@@ -462,7 +466,7 @@ final class Project implements \JsonSerializable
      * Where the recipe runs here: the stages (backend, device, the program steps, the memory of weights, state and activations, the bytes passed on),
      * the estimated time, per input the stage that reads it ('inputs' => [name => ['stage', 'backend', 'device']]: keep a state there and it is updated
      * in place, never moved), the hand-overs of the runs so far, and a readable report. Placed over several devices with the backend 'auto' and the
-     * options 'devices' (a list of targets, or target => memory cap), 'placement', 'dimensions', 'pins' (operation => target), 'profile', 'workload',
+     * options 'devices' (a list of targets, or target => memory cap: guidance for what stays, see new Project()), 'placement', 'dimensions', 'pins' (operation => target), 'profile', 'workload',
      * 'simulate' (target => ['kind' => 'cuda', 'memory' => '24G', 'backend' => ...]: devices that do not exist, planning only), given to add() or
      * new Project(). $inputs give the sizes of unknown dimensions when there are no bounds. $into (output name => Tensor, as computeInto()'s): the
      * plan of a run that writes those outputs into those tensors, a destination that is an input's tensor counted as that input's memory (a
@@ -472,9 +476,10 @@ final class Project implements \JsonSerializable
      * 'temporary' (the rest of its state and its activations). Temporary memory is a guess until the stage has run ('temporary_source' 'guess';
      * 'temporary_guess' always has the guess: the values alive across the layers and the largest operation's working memory, at least a fifth of the
      * stable memory for a step of little work that updates persistent state) and what its backend measured after ('measured': its graph memory, kernel scratch and
-     * small inputs as its allocator reports them, kept per device and size and used by every later plan; not what the device's pools grow by). A guess does not refuse a run: when no plan fits it the plan
-     * counts only the stable memory ('relaxed' true) and the backend's recovery from running out of memory applies; only a stage whose stable memory
-     * does not fit is refused. A stage's 'ran' entry has what its backend holds as weights
+     * small inputs as its allocator reports them, kept per device and size and used by every later plan; not what the device's pools grow by). A guess does not refuse a run, whether or not the device has a cap or budget (a limit is guidance: temporary memory may go over it
+     * while a run lasts, what stays may not): when no plan fits the guess the plan counts only the stable memory ('relaxed' true) and the backend's
+     * recovery from running out of memory applies; only a stage whose stable memory does not fit is refused. After a run on a capped device that holds more than
+     * the cap between runs, the backend's kept working memory is given back. A stage's 'ran' entry has what its backend holds as weights
      * ('weights_uploaded' on the device, 'weights_shared' with the device's other plans).
      */
     public function placement(Graph|Expression $recipe, array $inputs = [], ?array $into = null): array {}
@@ -569,7 +574,7 @@ final class Project implements \JsonSerializable
      * What the project's recipes may hold on a device together: at most $budget ('20G', '512M', bytes), at most $fraction of its memory, and never its
      * last $reserve; the smallest of those that are given (none: no limit). Two names of one physical device share one budget. $role: 'compute' or
      * 'overflow' (host memory for weights moved off a device: its budget bounds what eviction keeps there; beyond it they go to the spill directory).
-     * Not on the default project.
+     * A budget is guidance for what stays (weights and state): a run's temporary memory may go over it while it lasts. Not on the default project.
      */
     public function setBudget(string $device, ?string $budget = null, ?float $fraction = null, ?string $reserve = null, string $role = 'compute'): void {}
     /**

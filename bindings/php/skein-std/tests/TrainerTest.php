@@ -167,7 +167,8 @@ t('Trainer: activation checkpointing (checkpointLayers): the same losses on and 
     $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));
     if (!$gpu || !in_array('ggml-cpu:0', Skein\backends()['ggml'], true)) { echo "     (automatic: skipped, it needs a GPU and the CPU of the ggml plugin)\n"; return; }
     $devs = ["ggml:$gpu[0]", 'ggml:ggml-cpu:0'];
-    $tight = new Trainer(load($dir), loss: trainer_loss(), devices: [$devs[0] => '1M', $devs[1] => '1M'], project: P());
+    // (memory limits are guidance) a cap below what stays (weights, the optimizer's state) is refused, whatever checkpointing does
+    $tight = new Trainer(load($dir), loss: trainer_loss(), devices: [$devs[0] => '1K', $devs[1] => '1K'], project: P());
     try { $tight->step($batch); check(false, 'no error'); }
     catch (RuntimeException $e) { check($tight->model->checkpointLayers && str_contains($e->getMessage(), 'does not fit') && str_contains($e->getMessage(), 'To make it fit: fewer tokens per batch, activation checkpointing is on already, or another device'), $e->getMessage()); }
     $roomy = new Trainer(load($dir), loss: trainer_loss(), devices: $devs, project: P());

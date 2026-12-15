@@ -1967,6 +1967,32 @@ static void measure_stages(PPlan *pl, bool after_run)
 	}
 }
 
+/* (memory limits are guidance) after a run: a device with a cap (a user's, a project's budget) that the stages on it hold more than between runs (their weights, the
+ * state that stays, and the backend's working memory it keeps allocated: ggml's one graph buffer per device) is let go of that working memory, so that it does not
+ * stay over the cap; the next run allocates it again. A cap that even the weights and state exceed is refused when planned, not here */
+static void release_over_cap(PPlan *pl)
+{
+	std::lock_guard<std::recursive_mutex> g(pl->mu);
+	std::map<const pl_target *, uint64_t> held;
+	for (uint32_t i = 0; i < pl->out.n && i < pl->stages.size(); i++) {
+		Stage *sg = pl->stages[i].get();
+		const pl_stage &ps = pl->out.st[i];
+		sk_plan_memory k;
+		memset(&k, 0, sizeof k);
+		k.struct_size = sizeof k;
+		if (ps.host_take || !sg->plan || ps.usable == UINT64_MAX || !ps.usable || !has_kinds(sg->be) || sg->be->b.plan_memory_kinds(sg->be->b.state, sg->plan, &k) != SK_OK) continue;
+		held[ps.dev] += k.weights + ps.pstate + k.working;
+	}
+	for (uint32_t i = 0; i < pl->out.n && i < pl->stages.size(); i++) {
+		Stage *sg = pl->stages[i].get();
+		const pl_stage &ps = pl->out.st[i];
+		auto h = held.find(ps.dev);
+		if (h == held.end() || h->second <= ps.usable + ps.reused || !sg->plan || sg->be->b.struct_size < offsetof(sk_backend, release_working) + sizeof sg->be->b.release_working || !sg->be->b.release_working) continue;
+		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: %s holds %.2f GB, over its cap (%.2f GB): the working memory is given back\n", ps.dev->name, h->second / 1e9, ps.usable / 1e9);
+		sg->be->b.release_working(sg->be->b.state, sg->plan);
+	}
+}
+
 /* the placement, its stages compiled. What a compiled stage needs on its device (the backend's plan_memory, or what a compile that ran out of
  * memory said it needs) is compared with the plan's estimate for it; where it is more, the difference is reserved on that device and the
  * program planned again (at most 4 times: what is reserved only grows). So the plan holds what the backends really allocate, the same every
@@ -2516,6 +2542,7 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 		st = one->be->b.run(one->be->b.state, one->plan, params, inputs, scalars, outputs);
 		if (st == SK_OK) {
 			if (!pl->runs++) measure_stages(pl, true);
+			release_over_cap(pl);
 			pl->run_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
 			return SK_OK;
 		}
@@ -2590,6 +2617,7 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 		}
 	}
 	if (!pl->runs++) measure_stages(pl, true);
+	release_over_cap(pl);
 	pl->run_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
 	if (getenv("SKEIN_PLACE_DEBUG"))
 		fprintf(stderr, "placement run: %zu stages, %.2f ms; %" PRIu64 " hand-overs through the host, %.1f KB, %.3f ms\n", stages.size(),

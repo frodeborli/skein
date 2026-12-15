@@ -426,6 +426,10 @@ typedef struct sk_backend {
 	 * SK_E_UNSUPPORTED: none known */
 	sk_status (*step_workspace)(void *state, const sk_program *program, const char *device, uint64_t *bytes, uint64_t *scratch, uint64_t *graph_bytes,
 		uint64_t *own_bytes);
+	/* Optional (memory limits are guidance): give back the memory the backend keeps for the graph's values between runs (plan_memory_shared and the
+	 * plan's own part of working memory), now that no run of the plan is in flight: the device holds only the weights and state until the next run, which
+	 * allocates it again. Called after a run on a device whose cap the plan's weights, state and working memory together exceed. */
+	sk_status (*release_working)(void *state, void *plan);
 } sk_backend;
 
 typedef struct sk_plan_memory {

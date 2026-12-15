@@ -1795,7 +1795,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 			memset(&x, 0, sizeof x);
 			memcpy(x.mem_dev, mem_dev, sizeof x.mem_dev);
 			x.c = &c; x.is_output = is_output; x.host_take = host_take; x.nd = nd; x.M = M; x.cand = cand; x.mem = mem; x.macts = macts; x.mnp = mnp; x.mem_ip = mem_ip; x.ip_dev = in->in_place_dev; x.mem_host = mem_host; x.host_dev = in->host_dev; x.bad = bad; x.tp = tp; x.pr = pr;
-			for (uint32_t d = 0; d < nd; d++) { x.maxops[d] = in->devs[d]->max_stage_ops; x.relaxed[d] = in->temp_free && d < 32 && !(in->caps && in->caps[d]); }
+			for (uint32_t d = 0; d < nd; d++) { x.maxops[d] = in->devs[d]->max_stage_ops; x.relaxed[d] = in->temp_free && d < 32; }
 			x.xmem = NULL;
 			if (in->decomp_peak) {   /* per device and block: the largest intermediate of a decomposition that device runs in it (and the largest scratch) */
 				x.xmem = ecalloc((size_t)nd * M * M + 1, sizeof(uint64_t));
@@ -1826,7 +1826,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 						const uint64_t g = macts[(size_t)i * M + j];
 						t[(size_t)i * M + j] = t[(size_t)i * M + j] - (g < t[(size_t)i * M + j] ? g : t[(size_t)i * M + j]) + ex->bytes;
 					}
-					macts[(size_t)i * M + j] = 0;   /* (what a plan that does not count temporary memory leaves out: nothing of a measure) */
+					macts[(size_t)i * M + j] = ex->bytes;   /* (what a plan that counts only what stays leaves out: the measure) */
 					continue;
 				}
 				if (!x.xmem) x.xmem = ecalloc((size_t)nd * M * M + 1, sizeof(uint64_t));

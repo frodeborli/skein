@@ -259,6 +259,7 @@ final class Trainer
         };
         $activations = fn(array $p) => max(array_column($p['stages'], 'activations'));   // (the largest stage's: those of several devices are not one memory)
         $targets = fn(array $p) => count(array_unique(array_column($p['stages'], 'target')));
+        $relaxed = fn(array $p) => in_array(true, array_column($p['stages'], 'relaxed'), true);   // (a limit is guidance: the plan's weights and state fit, its temporary memory does not)
         $kept = $make(false);
         try {
             $off = $this->project->placement($kept, $in($kept), $into($kept));
@@ -268,13 +269,15 @@ final class Trainer
             $acts = $e->breakdown['activations'] ?? null;
         }
         $use = false;
-        if ($off === null || $targets($off) > 1) {
+        $under = false;
+        if ($off === null || $targets($off) > 1 || $relaxed($off)) {
             $ck = $make(true);
             $on = $this->project->placement($ck, $in($ck), $into($ck));   // (does not fit either: the error says what to do, step())
-            $use = $off === null || $targets($on) < $targets($off);
+            $under = $off !== null && $targets($on) >= $targets($off) && $relaxed($off) && !$relaxed($on);   // (checkpointing gets the temporary memory under the limits)
+            $use = $off === null || $targets($on) < $targets($off) || $under;
         }
         $this->checkpointWhy[$key] = $use
-            ? 'Activation checkpointing is on: ' . ($off === null ? 'without it the step does not fit the devices' : "without it the step needs {$targets($off)} devices, with it {$targets($on)}") . '. ' . $this->checkpointCost($batch, $acts === null ? null : $acts - $activations($on))
+            ? 'Activation checkpointing is on: ' . ($off === null ? 'without it the step does not fit the devices' : ($under ? "without it the step's temporary memory goes over the devices' limits, with it it does not" : "without it the step needs {$targets($off)} devices, with it {$targets($on)}")) . '. ' . $this->checkpointCost($batch, $acts === null ? null : $acts - $activations($on))
             : 'Activation checkpointing is off: the step fits the devices without it (checkpointLayers: true turns it on).';
         $this->model->checkpointLayers = $use;
         return $this->graphs[$key] = $use ? $ck : $kept;

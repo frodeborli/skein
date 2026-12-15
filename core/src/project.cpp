@@ -928,35 +928,39 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 				uint64_t held = o.weights + o.state + o.working;
 				uint64_t total = o.weights + w_new + o.state + s_new + std::max(o.working, e.second.working);
 				if (total <= cap) continue;
-				std::vector<Candidate> cs = w + s + e.second.working <= cap ? candidates(p, e.first, g, mine) : std::vector<Candidate>();
+				/* (memory limits are guidance) the budget is checked against what stays: weights and state. Working memory is temporary, so a model whose
+				 * weights and state fit is let run (it may go over the budget while it runs, and is released after: held_on / release_working) */
+				const uint64_t stable = o.weights + w_new + o.state + s_new;
+				if (stable <= cap) continue;
+				std::vector<Candidate> cs = w + s <= cap ? candidates(p, e.first, g, mine) : std::vector<Candidate>();
 				if (!cs.empty()) {   /* the first in the order makes room; then everything is looked at again */
 					Candidate c = cs[0];
 					std::string dev = e.second.device, nm = h.name;
 					l.unlock();
-					evict(p, c, e.first, dev, nm, rank, total - cap);
+					evict(p, c, e.first, dev, nm, rank, stable - cap);
 					evicted = true;
 					break;
 				}
-				if (w + s + e.second.working <= cap) {   /* rule 6: an idle lower-ranked model's state to host memory */
+				if (w + s <= cap) {   /* rule 6: an idle lower-ranked model's state to host memory */
 					StateMove sm = state_candidate(p, e.first, g, e.second, rank);
 					if (sm.bytes) {
 						std::string dev = e.second.device, nm = h.name;
 						l.unlock();
-						move_state(p, sm, e.first, dev, nm, rank, total - cap);
+						move_state(p, sm, e.first, dev, nm, rank, stable - cap);
 						evicted = true;
 						break;
 					}
 				}
-				if (w + s + e.second.working <= cap && o.running) {   /* what a running graph holds is free to move once its run ends */
-					why = gb(total - cap) + " more on " + e.second.device;
+				if (w + s <= cap && o.running) {   /* what a running graph holds is free to move once its run ends */
+					why = gb(stable - cap) + " more on " + e.second.device;
 					can_wait = true;
 					break;
 				}
 				std::string name = h.name;
-				refuse_msg = "'" + name + "' does not fit on " + e.second.device + " in this project: it needs " + gb(w + s + e.second.working)
-					+ " there (weights " + gb(w) + ", working memory " + gb(e.second.working) + (s ? ", state " + gb(s) : std::string()) + "), and the project allows "
+				refuse_msg = "'" + name + "' does not fit on " + e.second.device + " in this project: it keeps " + gb(w + s)
+					+ " there (weights " + gb(w) + (s ? ", state " + gb(s) : std::string()) + "; working memory, " + gb(e.second.working) + ", is temporary and not counted), and the project allows "
 					+ gb(cap) + " there, ";
-				if (o.who.empty() || w + s + e.second.working > cap) refuse_msg += o.who.empty() ? "so it does not fit even alone. Give the project more of " + e.second.device + " (Project::setBudget()), or run it on a device with more memory."
+				if (o.who.empty() || w + s > cap) refuse_msg += o.who.empty() ? "so it does not fit even alone. Give the project more of " + e.second.device + " (Project::setBudget()), or run it on a device with more memory."
 					: "so it does not fit even with every other model's weights moved off. Give the project more of " + e.second.device + " (Project::setBudget()), or run it on a device with more memory.";
 				else refuse_msg += "of which " + gb(held) + " is held by " + held_words(o) + ", and none of it can be moved off: what is held is state (a sequence's KV cache, optimizer moments), weights that '" + name
 					+ "' shares, or weights with nowhere to go (host memory full and no spill directory). To make room: give the project more of " + e.second.device
@@ -1653,7 +1657,7 @@ uint64_t device_memory_left_api(const char *backend, const char *device)
 	std::lock_guard<std::mutex> l(p->mu);
 	uint64_t cap = p->cap(phys);
 	Held h = held_on(p, phys, nullptr);
-	uint64_t held = h.weights + h.state + h.working;
+	uint64_t held = h.weights + h.state;   /* (memory limits are guidance: what stays; the working memory of the graphs is temporary) */
 	return held >= cap ? 0 : cap - held;
 }
 
