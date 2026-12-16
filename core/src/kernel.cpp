@@ -133,6 +133,8 @@ struct Gen {
 	std::vector<Leaf> leaves;
 	std::map<std::pair<const sk_expr *, int>, int> leaf_ix;
 	int T = 32;
+	bool split = false;                              /* (fusion) a row with no reductions or scans may be split over several groups: see S */
+	int S = 1;                                       /* the groups a row is split over: its elements are independent, and few rows would leave the device idle */
 	int64_t max_row_work = 0;                        /* (round 2) the most elements a row's loop goes over */
 	int64_t shared_bytes = 0;
 	int nreductions = 0, nscans = 0;
@@ -864,11 +866,17 @@ struct Gen {
 			if ((x->op == SKOP_SUM || x->op == SKOP_MAX || x->op == SKOP_PROD) && !reduction(x)) return false;
 			if (x->op == SKOP_SCAN && !scan(x)) return false;
 		}
+		/* a row with no reductions or scans has independent elements: split over groups of about 16 elements a thread (a [4, 1024, 576] sum was
+		 * 4 groups of 256 threads, 0.76 ms; a short row stays one group) */
+		if (split && !nreductions && !nscans && !shared_bytes && !getenv("SKEIN_FUSE_NO_SPLIT")) {   /* (SKEIN_FUSE_NO_SPLIT=1: one group a row, as before) */
+			int64_t per = (int64_t)T * 16, S0 = (W + per - 1) / per;
+			S = (int)std::max<int64_t>(1, std::min<int64_t>(S0, ((int64_t)1 << 30) / std::max<int64_t>(1, N)));
+		}
 		for (size_t j = 0; j < outs.size(); j++) {
 			const sk_expr *o = outs[j];
 			int64_t C = row_elems(j);
 			if (C < 0) return no("an output whose elements per row are known only when it runs");
-			line("for (int e = lane; e < " + std::to_string(C) + "; e += " + std::to_string(T) + ") {");
+			line("for (int e = lane; e < " + std::to_string(C) + "; e += " + std::to_string((int64_t)T * S) + ") {");
 			ind++; push();
 			Idx I = delin("e", o->t, oax[j], "row");
 			line("ST_" + std::to_string(j) + "(row * " + std::to_string(C) + " + e, " + val(o, I, o->t.dtype) + ");");
@@ -906,7 +914,8 @@ struct Gen {
 		s += globals;
 		s += "[shader(\"compute\")]\n[numthreads(" + std::to_string(T) + ", 1, 1)]\n";
 		s += "void skein_kernel(uint3 sk_group : SV_GroupID, uint3 sk_thread : SV_GroupThreadID, SK_PARAMS)\n{\n";
-		s += "\tint row = int(sk_group.x);\n\tint lane = int(sk_thread.x);\n";
+		if (S > 1) s += "\tint row = int(sk_group.x) / " + std::to_string(S) + ";\n\tint lane = (int(sk_group.x) % " + std::to_string(S) + ") * " + std::to_string(T) + " + int(sk_thread.x);\n";
+		else s += "\tint row = int(sk_group.x);\n\tint lane = int(sk_thread.x);\n";
 		s += body;
 		s += "}\n";
 		return s;
@@ -1015,7 +1024,7 @@ bool node_of(sk_context *ctx, Gen &g, std::vector<sk_expr *> &outs, const char *
 		imult.push_back(it->second.second);
 		istat.push_back(Gen::per_row(x->t, sym));
 	}
-	std::vector<sk_attr> at(10);
+	std::vector<sk_attr> at(11);
 	memset(at.data(), 0, sizeof(sk_attr) * at.size());
 	at[0].name = "source"; at[0].kind = SK_ATTR_STRING; at[0].u.s = src.c_str();
 	at[1].name = "entry"; at[1].kind = SK_ATTR_STRING; at[1].u.s = "skein_kernel";
@@ -1026,6 +1035,7 @@ bool node_of(sk_context *ctx, Gen &g, std::vector<sk_expr *> &outs, const char *
 	at[6].name = "row_elems"; at[6].kind = SK_ATTR_INTS; at[6].u.ints.data = oel.data(); at[6].u.ints.count = oel.size();
 	at[7].name = "out_dtypes"; at[7].kind = SK_ATTR_INTS; at[7].u.ints.data = odts.data(); at[7].u.ints.count = odts.size();
 	at[8].name = "in_mult"; at[8].kind = SK_ATTR_INTS; at[8].u.ints.data = imult.data(); at[8].u.ints.count = imult.size();
+	at[10].name = "splits"; at[10].kind = SK_ATTR_INT; at[10].u.i = g.S;
 	at[9].name = "in_static"; at[9].kind = SK_ATTR_INTS; at[9].u.ints.data = istat.data(); at[9].u.ints.count = istat.size();
 	std::vector<sk_dtype> odt;
 	std::vector<int32_t> ond;
@@ -1343,7 +1353,7 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 		bool ok = false;
 		if (w.empty()) {
 			Gen g;
-			g.ctx = ctx; g.start = expr_serial_now(); g.N = N; g.regset = &reg; g.oax = oax;
+			g.ctx = ctx; g.start = expr_serial_now(); g.N = N; g.regset = &reg; g.oax = oax; g.split = true;
 			if (!g.form(res)) w = g.why;
 			else if (N == 1 && g.max_row_work > ((int64_t)1 << 14)) w = "one row of " + std::to_string(g.max_row_work) + " elements (one group of threads: the backend's kernels spread such a row over the device)";
 			else {
