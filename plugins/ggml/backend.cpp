@@ -178,6 +178,7 @@ struct Dev {
 	                                       * ggml-vulkan with MMVQ off, ggml-metal (mul_mv reads float activations; mul_mm, for batches over 8,
 	                                       * stages them as half, as llama.cpp's Metal does). ggml-cuda and ggml-cpu quantise the activation. */
 	bool cpu = false;                     /* ggml-cpu: also its Float16 x Float32 products round the activation to Float16 */
+	bool vulkan = false;                  /* ggml-vulkan */
 	bool cuda = false;                    /* ggml-cuda. Its binary operations, and ggml-cpu's, claim Float32 x Float16 -> Float32 but cannot do it (binbcast.cu reads
 	                                       * the Float16 operand as Float32 and asserts; binary-ops.cpp aborts): only ggml-vulkan's are given that */
 	bool metal = false;                   /* ggml-metal: claims MUL_MAT of every block-quantised weight with a Float16 activation, but has only the
@@ -1474,7 +1475,9 @@ char q2s_own;
  * plugin holds its operands and results in; an own node whose userdata is the GenKernel, srcs the operands (contiguous), its value the results one
  * after another (one ggml type). Made once per source, dtypes and device, kept for the process (g_gen) */
 struct GenKernel {
-	std::string ptx, entry;
+	std::string ptx, entry;   /* (ptx: the PTX text of a CUDA kernel, the SPIR-V module of a Vulkan one) */
+	bool vulkan = false;
+	int nptrs = 0;
 	int threads = 0, splits = 1;   /* (splits: the groups a row is spread over) */
 	int64_t shared = 0;
 	std::vector<int64_t> row_elems;   /* (compiler round 2) per result its elements a row: the rows are the run's (a node's elements / their sum) */
@@ -1483,6 +1486,7 @@ struct GenKernel {
 	bool cached = false;
 	void *fn = nullptr;   /* (loaded on its device when a plan is made: gen_kernels.cu) */
 	int cuda_dev = -1;
+	uint32_t max_groups = 0;   /* (vulkan: the most groups a launch may have) */
 };
 std::mutex g_gen_mu;
 std::map<std::string, std::unique_ptr<GenKernel>> g_gen;
@@ -1491,6 +1495,16 @@ bool gen_kernel_op(const void *ud) { std::lock_guard<std::mutex> lk(g_gen_mu); r
 /* (compiler round 2) the rows generated kernel s runs at a run's sizes: res_n per result, op_n per operand their elements (-1: not known). 0:
  * not known yet; -1: the sizes are not those the kernel was made for (why) */
 int64_t gen_rows(const sk_step &s, const std::vector<int64_t> &res_n, const std::vector<int64_t> &op_n, std::string &why);
+/* (vulkan round 1) the same on ggml-vulkan (gen_vulkan.cpp) */
+#ifdef SKEIN_GGML_VULKAN_KERNELS
+struct SkGenVkInfo { uint32_t shared_max, max_invocations, max_groups_x, max_group_x, max_push; int denorm32, infnan32, bda; };
+extern "C" int skein_genvk_device(ggml_backend_t be, SkGenVkInfo *info, char *err, size_t n);
+extern "C" int skein_genvk_load(ggml_backend_t be, const void *spv, size_t size, int nptrs, void **fn, char *err, size_t n);
+extern "C" int skein_genvk_launch(ggml_backend_t be, void *fn, unsigned grid, ggml_tensor *const *ts, const size_t *offs, int nts, char *err, size_t n);
+constexpr bool vk_kernels = true;
+#else
+constexpr bool vk_kernels = false;
+#endif
 #ifdef SKEIN_GGML_CUDA_KERNELS
 extern "C" int skein_gen_load(int device, const char *ptx, const char *entry, void **fn, char *err, size_t n);
 extern "C" int skein_gen_device(int device, int *shared_max, char *arch, size_t n);
@@ -1552,6 +1566,7 @@ struct Tr {
 	std::map<std::string, ggml_tensor *> dq_made;   /* the weights dequantised for this plan's products, by their key */
 	bool cpu;
 	bool cuda;
+	bool vulkan;
 	bool metal;
 	int prod_prec;    /* (Dev::precision, Dev::chunk_rows: product_class()) */
 	int chunk_rows;
@@ -4843,8 +4858,9 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		 * (gpt-oss through Generator: claimed for ggml-cuda, planned on ggml-cpu): its kernels run as their decompositions */
 		int d = p->device ? dev_by_name(p->device) : -1;
 		if (d < 0) NOC("a generated kernel runs as its decomposition where the program names no device");
-		if (!devs[d].cuda) NOC("a generated kernel runs as its decomposition on %s (generated kernels run on ggml-cuda so far)", devs[d].name.c_str());
-		if (!own_kernels) NOC("a generated kernel: the plugin was built without its CUDA kernels");
+		if (!devs[d].cuda && !devs[d].vulkan) NOC("a generated kernel runs as its decomposition on %s (generated kernels run on ggml-cuda and ggml-vulkan so far)", devs[d].name.c_str());
+		if (devs[d].cuda && !own_kernels) NOC("a generated kernel: the plugin was built without its CUDA kernels");
+		if (devs[d].vulkan && !vk_kernels) NOC("a generated kernel: the plugin was built without its Vulkan kernels");
 		if (s.noperands >= GGML_MAX_SRC) NOC("a generated kernel of %u operands runs as its decomposition (an own node takes %d)", s.noperands, GGML_MAX_SRC - 1);   /* (ggml_custom_4d: n_args < GGML_MAX_SRC) */
 		const sk_attr *od = attr(s, "out_dtypes");
 		if (!od || od->kind != SK_ATTR_INTS) NOC("a generated kernel without its results' dtypes");
@@ -5189,14 +5205,42 @@ std::shared_ptr<std::vector<uint8_t>> param_host_keep(const sk_program *p, int32
  * cache on disk), loaded on the device, kept for the process. Null: why (a failure is kept too: asked again, the same answer) */
 GenKernel *gen_kernel_get(const sk_step &s, int d, const std::vector<int32_t> &held, std::string &why)
 {
-#ifdef SKEIN_GGML_CUDA_KERNELS
 	const sk_attr *src = attr(s, "source"), *entry = attr(s, "entry"), *oe = attr(s, "row_elems");
 	if (!src || src->kind != SK_ATTR_STRING || !entry || entry->kind != SK_ATTR_STRING || !oe || oe->kind != SK_ATTR_INTS) { why = "a generated kernel without its source"; return nullptr; }
 	const std::string &nm = devs[d].name;
-	int cdev = nm.rfind("ggml-cuda:", 0) == 0 ? atoi(nm.c_str() + 10) : -1, shmax = 0;
-	char arch[16] = "";
-	if (cdev < 0 || skein_gen_device(cdev, &shmax, arch, sizeof arch)) { why = "the CUDA device of " + nm + " is not found"; return nullptr; }
-	std::string key = std::to_string(cdev) + "|" + arch + "|";
+	const bool vk = devs[d].vulkan;
+	int cdev = -1, shmax = 0;
+	uint32_t max_groups = 0;
+	char arch[48] = "";
+	if (vk) {   /* (vulkan round 1) the device's limits, and the numerics it must hold to (denormals, infinity and NaN preserved: what CUDA does) */
+#ifdef SKEIN_GGML_VULKAN_KERNELS
+		SkGenVkInfo vi;
+		char e[300] = "";
+		if (skein_genvk_device(backend_of(d), &vi, e, sizeof e)) { why = e; return nullptr; }
+		if (!vi.bda) { why = nm + " has no buffer device addresses"; return nullptr; }
+		if (!vi.infnan32) { why = nm + " does not preserve infinity and NaN in Float32 (shaderSignedZeroInfNanPreserveFloat32)"; return nullptr; }
+		/* denormals: kept where the device promises it (shaderDenormPreserveFloat32); the RTX 3090's driver does not, and flushes them in every Float32
+		 * operation (measured: a denormal times 2 and the smallest normal times 0.5 are 0), ggml-vulkan's own kernels as much as these */
+		shmax = (int)vi.shared_max;
+		max_groups = vi.max_groups_x;
+		snprintf(arch, sizeof arch, "%sinfnan", vi.denorm32 ? "denorm," : "");
+		const int64_t th = attr_i(s, "threads", 0);
+		if (th > (int64_t)vi.max_invocations || th > (int64_t)vi.max_group_x) { why = "it runs " + std::to_string(th) + " threads a group, " + nm + " allows " + std::to_string(std::min(vi.max_invocations, vi.max_group_x)); return nullptr; }
+		if (8 * (int64_t)held.size() > (int64_t)vi.max_push) { why = "it has " + std::to_string(held.size()) + " operands and results, " + nm + " takes " + std::to_string(vi.max_push / 8) + " (push constants)"; return nullptr; }
+#else
+		why = "the plugin was built without its Vulkan kernels";
+		return nullptr;
+#endif
+	} else {
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		cdev = nm.rfind("ggml-cuda:", 0) == 0 ? atoi(nm.c_str() + 10) : -1;
+		if (cdev < 0 || skein_gen_device(cdev, &shmax, arch, sizeof arch)) { why = "the CUDA device of " + nm + " is not found"; return nullptr; }
+#else
+		why = "the plugin was built without its CUDA kernels";
+		return nullptr;
+#endif
+	}
+	std::string key = (vk ? nm : std::to_string(cdev)) + "|" + arch + "|";
 	for (int32_t h : held) key += std::to_string(h) + ",";
 	key += "|";
 	key += src->u.s;
@@ -5210,7 +5254,7 @@ GenKernel *gen_kernel_get(const sk_step &s, int d, const std::vector<int32_t> &h
 	std::string dkey = nm + "|" + devs[d].phys;
 	sk_kernel_target t;
 	memset(&t, 0, sizeof t);
-	t.struct_size = sizeof t; t.target = "cuda"; t.arch = arch; t.device_key = dkey.c_str(); t.held = held.data(); t.nheld = held.size();
+	t.struct_size = sizeof t; t.target = vk ? "spirv" : "cuda"; t.arch = arch; t.device_key = dkey.c_str(); t.held = held.data(); t.nheld = held.size();
 	sk_kernel_code c;
 	if (sk_kernel_compile(src->u.s, entry->u.s, &t, &c) != SK_OK) { why = sk_last_error()->message ? sk_last_error()->message : "it does not compile"; failed[key] = why; return nullptr; }
 	std::unique_ptr<GenKernel> k(new GenKernel());
@@ -5218,6 +5262,9 @@ GenKernel *gen_kernel_get(const sk_step &s, int d, const std::vector<int32_t> &h
 	k->compile_ms = c.compile_ms; k->cached = c.cached;
 	sk_kernel_code_free(&c);
 	k->entry = entry->u.s;
+	k->vulkan = vk;
+	k->nptrs = (int)held.size();
+	k->max_groups = max_groups;
 	k->threads = (int)attr_i(s, "threads", 0);
 	k->splits = (int)attr_i(s, "splits", 1);
 	k->shared = attr_i(s, "shared", 0);
@@ -5226,16 +5273,19 @@ GenKernel *gen_kernel_get(const sk_step &s, int d, const std::vector<int32_t> &h
 	k->cuda_dev = cdev;
 	char err[600] = "";
 	if (k->threads <= 0 || k->row_total <= 0) { why = "a generated kernel's launch shape is out of range"; failed[key] = why; return nullptr; }
-	if (skein_gen_load(cdev, k->ptx.c_str(), k->entry.c_str(), &k->fn, err, sizeof err)) { why = err; failed[key] = why; return nullptr; }
+	if (vk) {
+#ifdef SKEIN_GGML_VULKAN_KERNELS
+		if (skein_genvk_load(backend_of(d), k->ptx.data(), k->ptx.size(), k->nptrs, &k->fn, err, sizeof err)) { why = err; failed[key] = why; return nullptr; }
+#endif
+	} else {
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		if (skein_gen_load(cdev, k->ptx.c_str(), k->entry.c_str(), &k->fn, err, sizeof err)) { why = err; failed[key] = why; return nullptr; }
+#endif
+	}
 	GenKernel *r = k.get();
 	g_gen_set.insert(r);
 	g_gen[key] = std::move(k);
 	return r;
-#else
-	(void)s; (void)d; (void)held;
-	why = "the plugin was built without its CUDA kernels";
-	return nullptr;
-#endif
 }
 
 int64_t gen_rows(const sk_step &s, const std::vector<int64_t> &res_n, const std::vector<int64_t> &op_n, std::string &why)
@@ -5263,7 +5313,7 @@ int64_t gen_rows(const sk_step &s, const std::vector<int64_t> &res_n, const std:
 /* (compiler round 1) a generated kernel as an own node (compute_own_ops launches it); its results views of the node's value */
 bool Tr::gen_kernel(uint32_t i, const sk_step &s)
 {
-	if (!cuda || !own_kernels) return no("a generated kernel off ggml-cuda");
+	if (!(cuda && own_kernels) && !(vulkan && vk_kernels)) return no("a generated kernel off ggml-cuda and ggml-vulkan");
 	if (s.noperands >= GGML_MAX_SRC) return no("a generated kernel of %u operands (an own node takes %d)", s.noperands, GGML_MAX_SRC - 1);
 	const sk_attr *od = attr(s, "out_dtypes");
 	if (!od || od->kind != SK_ATTR_INTS) return no("a generated kernel without its results' dtypes");
@@ -5305,6 +5355,7 @@ bool Tr::gen_kernel(uint32_t i, const sk_step &s)
 	int64_t rows = gen_rows(s, rn, on, w);
 	if (rows == 0 && check) rows = 1;   /* (supports(): a program of sizes not known yet; the plan of a run knows them) */
 	if (rows <= 0) return no("%s", rows ? w.c_str() : "a generated kernel whose rows are not known");
+	if (k->vulkan && (uint64_t)rows * (uint64_t)k->splits > k->max_groups) return no("a generated kernel of %lld groups, %s takes %u", (long long)(rows * k->splits), devs[pl->dev].name.c_str(), k->max_groups);
 	ggml_tensor *node = ggml_custom_4d(g, ot, rows * k->row_total, 1, 1, 1, args.data(), (int)args.size(), own_op_cpu, 1, k);
 	pl->own_ops = true;
 	pl->gen_kernels++;
@@ -6936,6 +6987,7 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 	tr.float_qmm = pl->dev >= 0 && devs[pl->dev].float_qmm;
 	tr.cpu = pl->dev >= 0 && devs[pl->dev].cpu;
 	tr.cuda = pl->dev >= 0 && devs[pl->dev].cuda;
+	tr.vulkan = pl->dev >= 0 && devs[pl->dev].vulkan;
 	tr.metal = pl->dev >= 0 && devs[pl->dev].metal;
 	if (pl->dev >= 0 && !tr.cpu && pl->exact_tanh && !check) {
 		Dev &dv = devs[pl->dev];
@@ -7677,12 +7729,28 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 			}
 		}
 		if (gen_kernel_op(custom_params(t).userdata)) {   /* (compiler round 1) a generated kernel */
-#ifdef SKEIN_GGML_CUDA_KERNELS
 			const GenKernel *gk = (const GenKernel *)custom_params(t).userdata;
+			int64_t rows = ggml_nelements(t) / gk->row_total;   /* (the node holds rows * row_total elements: gen_kernel) */
+			if (gk->vulkan) {   /* (vulkan round 1) its operands' and results' buffers' addresses, on ggml-vulkan's queue */
+#ifdef SKEIN_GGML_VULKAN_KERNELS
+				ggml_tensor *ts[GGML_MAX_SRC + 32];
+				size_t offs[GGML_MAX_SRC + 32];
+				int np = 0;
+				for (int j = 0; j < GGML_MAX_SRC && t->src[j]; j++) { ts[np] = t->src[j]; offs[np++] = 0; }
+				int64_t off = 0;
+				for (int64_t e : gk->row_elems) { ts[np] = t; offs[np++] = (size_t)off * ggml_type_size(t->type); off += rows * e; }
+				char err[300] = "";
+				if (skein_genvk_launch(pl->be, gk->fn, (unsigned)(rows * gk->splits), ts, offs, np, err, sizeof err) != 0) { fprintf(stderr, "ggml plugin: %s\n", err); return GGML_STATUS_FAILED; }
+				continue;
+#else
+				return GGML_STATUS_FAILED;
+#endif
+			}
+#ifdef SKEIN_GGML_CUDA_KERNELS
 			void *ptrs[GGML_MAX_SRC + 32];
 			int np = 0;
 			for (int j = 0; j < GGML_MAX_SRC && t->src[j]; j++) ptrs[np++] = t->src[j]->data;
-			int64_t off = 0, rows = ggml_nelements(t) / gk->row_total;   /* (the node holds rows * row_total elements: gen_kernel) */
+			int64_t off = 0;
 			for (int64_t e : gk->row_elems) { ptrs[np++] = (char *)t->data + (size_t)off * ggml_type_size(t->type); off += rows * e; }
 			if (skein_gen_launch(pl->be, gk->fn, (unsigned)(rows * gk->splits), (unsigned)gk->threads, ptrs, np) != 0) return GGML_STATUS_FAILED;
 			continue;
@@ -10460,6 +10528,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 		x.float_qmm = kind == "vulkan" || kind == "metal" || kind == "rpc";
 		x.cpu = kind == "cpu";
 		x.cuda = kind == "cuda";
+		x.vulkan = kind == "vulkan";
 		x.metal = kind == "metal" || kind == "rpc";
 		x.unified = x.cpu || kind == "metal";
 		x.precision = x.cpu ? SK_PRECISION_HIGHEST : 0;   /* (a GPU's: product_class(), when it is first planned for) */
