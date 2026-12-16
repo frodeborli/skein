@@ -122,7 +122,8 @@ for f in "$OUT"/ggml/bin/libggml*; do cp -P "$f" "$lib/"; done   # (llama.cpp's 
 
 # libskein and its ggml plugin
 say "building libskein and its ggml plugin"
-cmake -S "$ROOT" -B "$OUT/skein" -DCMAKE_BUILD_TYPE=Release -DSKEIN_PLUGIN_GGML=ON -DSKEIN_PLUGIN_PJRT=OFF -DSKEIN_PLUGIN_IREE=OFF \
+# (-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON: the plugin is copied from this build tree, so its run path is the installed one, $ORIGIN/.., not the build directories)
+cmake -S "$ROOT" -B "$OUT/skein" -DCMAKE_BUILD_TYPE=Release -DSKEIN_PLUGIN_GGML=ON -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DSKEIN_PLUGIN_PJRT=OFF -DSKEIN_PLUGIN_IREE=OFF \
 	-DSKEIN_PLUGIN_ONNXRUNTIME=OFF -DSKEIN_BUILD_TESTS=OFF -DGGML_LIB_DIR="$lib" -DGGML_INCLUDE_DIR="$src/ggml/include" \
 	-DSKEIN_PLUGIN_DIR="$SKEIN_PLUGIN_DIR" -DSKEIN_GGML_RPATH="$origin/.." -DSKEIN_GGML_CUDA_KERNELS=$( [ "$CUDA" = yes ] && echo ON || echo OFF) \
 	-DSKEIN_SLANG=$(echo "$SLANG" | tr a-z A-Z | sed 's/^YES$/ON/;s/^NO$/OFF/') ${SKEIN_SLANG_DIR:+"-DSKEIN_SLANG_DIR=$SKEIN_SLANG_DIR"} \

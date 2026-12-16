@@ -56,9 +56,11 @@ if test "$PHP_SKEIN" != "no"; then
       SKEIN_CUDA_ARCHITECTURES="$skein_arch" SKEIN_GGML_SOURCE="$skein_src" SKEIN_SLANG="$PHP_SKEIN_SLANG" SKEIN_SLANG_DIR="$skein_slang_dir" \
       sh "$SKEIN_ROOT/tools/pie/native.sh" || AC_MSG_ERROR([building libskein failed (the lines above say why)])
     PHP_ADD_INCLUDE($SKEIN_ROOT/core/include)
-    PHP_ADD_LIBRARY_WITH_PATH(skein, $SKEIN_NATIVE/lib, SKEIN_SHARED_LIBADD)
-    dnl (libskein found where make install puts it, then in the build directory: a module loaded before make install)
-    SKEIN_SHARED_LIBADD="-Wl,-rpath,$SKEIN_EXTDIR/skein $SKEIN_SHARED_LIBADD"
+    dnl (linked against the build's libskein, found when loaded beside it: make install puts libskein in <extension_dir>/skein/, so the module's run path is
+    dnl $ORIGIN/skein, never the build directory or the extension directory's absolute path. PHP_ADD_LIBRARY_WITH_PATH would add the build directory
+    dnl to the run path; the build tree's own module finds libskein through modules/skein, a link made by Makefile.frag)
+    case $host_os in darwin*) skein_origin='@loader_path' ;; *) skein_origin='$$ORIGIN' ;; esac
+    SKEIN_SHARED_LIBADD="-L$SKEIN_NATIVE/lib -lskein -Wl,-rpath,'$skein_origin/skein' $SKEIN_SHARED_LIBADD"
     PHP_SUBST(SKEIN_NATIVE)
     PHP_ADD_MAKEFILE_FRAGMENT($abs_srcdir/Makefile.frag)
   fi
