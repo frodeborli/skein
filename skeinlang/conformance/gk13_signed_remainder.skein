@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// generated kernels: the remainder and the quotient of negative integers in the row's loop (% is C's, the sign of the left operand; intdiv is exact
+// after it). Regression: ggml-vulkan on an NVIDIA driver gave OpSRem the remainder of the unsigned value (-6 % 3 was 1)
+//! input x = rng.standard_normal((4, 24)).astype(np.float32)
+//! input k = np.tile(np.arange(-12, 12), (4, 1)).astype(np.int32)
+//! expect = x + np.fmod(k, 3).astype(np.float32) + ((k - np.fmod(k, 4)) // 4).astype(np.float32) * 2 + np.fmod(k, 5).astype(np.float32) * 3
+//! tol 1e-6
+//! kernels 1
+skein 1;
+(x: f32[n, d], k: i32[n, d]) => foreach (zip(x, k) as [r, q]) => r + f32(q % 3) + f32(intdiv(q, 4)) * 2 + f32(q % 5) * 3

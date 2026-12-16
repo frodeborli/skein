@@ -13,6 +13,11 @@ if(SKEIN_SLANG_ENABLED)   # (bundling Slang) where libskein finds it, from an in
 	add_executable(slang_find core/slang_find.c)
 	target_include_directories(slang_find PRIVATE ${PROJECT_SOURCE_DIR}/core/include)
 	target_link_libraries(slang_find dl)
+	add_executable(kernel_spirv core/kernel_spirv.c)   # (vulkan round 1) a generated kernel compiled for SPIR-V: its numerics, remainder and x - x
+	target_include_directories(kernel_spirv PRIVATE ${PROJECT_SOURCE_DIR}/core/include)
+	target_link_libraries(kernel_spirv skein)
+	add_test(NAME kernel_spirv COMMAND kernel_spirv)
+	set_tests_properties(kernel_spirv PROPERTIES SKIP_RETURN_CODE 77)
 	add_test(NAME slang_layout COMMAND sh ${PROJECT_SOURCE_DIR}/tests/core/slang_layout.sh $<TARGET_FILE:slang_find> ${PROJECT_BINARY_DIR}/core ${CMAKE_COMMAND})
 endif()
 add_executable(mapped_share core/mapped_share.cpp)   # (round 84) a file mapped again while it is mapped: one mapping (core/src/mapped.h)

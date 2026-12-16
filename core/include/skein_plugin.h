@@ -462,8 +462,10 @@ typedef struct sk_plan_memory {
  * The kernel's parameters are pointers, in that order: the operands, then the results. */
 typedef struct sk_kernel_target {
 	uint32_t struct_size;
-	const char *target;                   /* "cuda" (PTX), later "spirv", "metal" */
-	const char *arch;                     /* the device's architecture as the target names it ("sm_86"); NULL: the target's default */
+	const char *target;                   /* "cuda" (PTX), "spirv" (a Vulkan compute shader, entry point "main", its parameters a push constant block of 64-bit
+	                                       * device addresses, 8 bytes each in order), later "metal" */
+	const char *arch;                     /* the device's architecture as the target names it ("sm_86"); for "spirv" the numerics the device keeps, a comma separated
+	                                       * list: "denorm" (Float32 denormals preserved), "infnan" (infinity, NaN and signed zero preserved); NULL: the target's default */
 	const char *device_key;               /* identifies the device for the cache (its name and driver); NULL: none */
 	const int32_t *held;                  /* per operand, then per result: the sk_dtype the backend holds the value in (Bool as Float32 ...) */
 	size_t nheld;

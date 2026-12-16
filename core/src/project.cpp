@@ -2471,8 +2471,9 @@ SK_API sk_status sk_project_explain(sk_project *p, const sk_graph *recipe, char 
 		s += "; held now " + gb(o.weights + o.state + o.working) + " (weights " + gb(o.weights) + ", state " + gb(o.state) + ", working memory " + gb(o.working) + ")";
 		if (cap != UINT64_MAX) s += ", free " + gb(cap > o.weights + o.state + o.working ? cap - (o.weights + o.state + o.working) : 0);
 		s += "\n";
-		if (dn.second.rfind("ggml-cuda", 0) == 0) {   /* (bundled Slang) the graph's fused and generated kernels need Slang: on, or off and why */
-			if (sk_kernel_available("cuda") == SK_OK) s += "  Generated kernels: on (Slang compiles them for this device)\n";
+		const bool gen_cuda = dn.second.rfind("ggml-cuda", 0) == 0;
+		if (gen_cuda || dn.second.rfind("ggml-vulkan", 0) == 0) {   /* (bundled Slang) the graph's fused and generated kernels need Slang: on, or off and why */
+			if (sk_kernel_available(gen_cuda ? "cuda" : "spirv") == SK_OK) s += "  Generated kernels: on (Slang compiles them for this device)\n";
 			else {
 				std::string m = sk_last_error()->message ? sk_last_error()->message : "";
 				if (m.compare(0, 19, "generated kernels: ") == 0) m.erase(0, 19);

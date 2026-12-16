@@ -601,7 +601,7 @@ struct Gen {
 			case SKOP_MAXIMUM: return ctype(odt) == C_B ? "(" + a + " || " + b + ")" : f ? "sk_max(" + a + ", " + b + ")" : "max(" + a + ", " + b + ")";
 			case SKOP_FLOOR_DIVIDE: return f ? rnd(odt, "sk_fdiv(" + a + ", " + b + ")") : std::string("sk_idiv_") + ctname(odt) + "(" + a + ", " + b + ")";
 			case SKOP_REMAINDER: return f ? rnd(odt, "sk_fmodp(" + a + ", " + b + ")") : std::string("sk_imod_") + ctname(odt) + "(" + a + ", " + b + ")";
-			case SKOP_FMOD: return f ? rnd(odt, "fmod(" + a + ", " + b + ")") : "(" + b + " == 0 ? " + ctname(odt) + "(0) : " + a + " % " + b + ")";
+			case SKOP_FMOD: return f ? rnd(odt, "fmod(" + a + ", " + b + ")") : "(" + b + " == 0 ? " + ctname(odt) + "(0) : SK_SREM(" + a + ", " + b + "))";
 			case SKOP_BITWISE_AND: return "(" + a + (ctype(odt) == C_B ? " && " : " & ") + b + ")";
 			case SKOP_BITWISE_OR: return "(" + a + (ctype(odt) == C_B ? " || " : " | ") + b + ")";
 			default: return "(" + a + (ctype(odt) == C_B ? " != " : " ^ ") + b + ")";
@@ -908,8 +908,8 @@ struct Gen {
 		s += "float sk_fdiv(float a, float b) { if (b == 0.0f) return a / b; float m = fmod(a, b); float d = (a - m) / b; if (m != 0.0f) { if ((b < 0.0f) != (m < 0.0f)) d -= 1.0f; } float fl; if (d != 0.0f) { fl = floor(d); if (d - fl > 0.5f) fl += 1.0f; } else fl = asfloat(asuint(a / b) & 0x80000000u); return fl; }\n";
 		for (const char *t : { "int", "int64_t" }) {
 			std::string T(t);
-			s += T + " sk_idiv_" + T + "(" + T + " a, " + T + " b) { if (b == " + T + "(0)) return " + T + "(0); " + T + " q = a / b; if ((a % b != " + T + "(0)) && ((a < " + T + "(0)) != (b < " + T + "(0)))) q -= " + T + "(1); return q; }\n";
-			s += T + " sk_imod_" + T + "(" + T + " a, " + T + " b) { if (b == " + T + "(0)) return " + T + "(0); " + T + " r = a % b; if (r != " + T + "(0) && ((r < " + T + "(0)) != (b < " + T + "(0)))) r += b; return r; }\n";
+			s += T + " sk_idiv_" + T + "(" + T + " a, " + T + " b) { if (b == " + T + "(0)) return " + T + "(0); " + T + " q = a / b; if ((SK_SREM(a, b) != " + T + "(0)) && ((a < " + T + "(0)) != (b < " + T + "(0)))) q -= " + T + "(1); return q; }\n";
+			s += T + " sk_imod_" + T + "(" + T + " a, " + T + " b) { if (b == " + T + "(0)) return " + T + "(0); " + T + " r = SK_SREM(a, b); if (r != " + T + "(0) && ((r < " + T + "(0)) != (b < " + T + "(0)))) r += b; return r; }\n";
 		}
 		if (uses_sub0) s += "float sk_sub0(float x) { __target_switch { case cuda: __intrinsic_asm \"($0 - $0)\"; } }\n";
 		if (uses_erf) s += "float sk_erf(float x) { __target_switch { case cuda: __intrinsic_asm \"erff($0)\"; } }\n";
@@ -1438,6 +1438,60 @@ bool store_expr(int dt, int h, const std::string &p, std::string &out)
 }
 
 #ifdef SKEIN_HAVE_SLANG
+/* a SPIR-V module (words) with the execution mode SignedZeroInfNanPreserve (width 32) for its entry point, and the capability and extension it needs:
+ * Vulkan does not otherwise promise that infinity and NaN, or a signed zero, survive an operation (the isfinite test, x - x). The module's header
+ * is 5 words; the capabilities, extensions and the rest follow in the order the specification gives: the capability goes before the first
+ * instruction that is not OpCapability, the extension after the last OpExtension (OpExtInstImport and the rest come after those), the execution
+ * mode after the OpEntryPoint (and its OpExecutionMode instructions). Done once a kernel; false: not a module this can patch */
+bool spv_preserve_infnan(std::string &bin)
+{
+	if (bin.size() < 24 || bin.size() % 4) return false;
+	std::vector<uint32_t> w(bin.size() / 4);
+	memcpy(w.data(), bin.data(), bin.size());
+	if (w[0] != 0x07230203u) return false;
+	std::vector<uint32_t> o(w.begin(), w.begin() + 5);
+	size_t i = 5;
+	uint32_t entry = 0;
+	bool cap = false, ext = false, mode = false, has_ext = false;
+	auto word_count = [&](size_t at) { return (size_t)(w[at] >> 16); };
+	auto op = [&](size_t at) { return w[at] & 0xffff; };
+	const uint32_t OpCapability = 17, OpExtension = 10, OpEntryPoint = 15, OpExecutionMode = 16;
+	for (; i < w.size();) {
+		size_t n = word_count(i);
+		if (!n || i + n > w.size()) return false;
+		uint32_t c = op(i);
+		if (c == OpCapability && w[i + 1] == 4466) return true;   /* (already there) */
+		if (c == OpExtension) {
+			const char *nm = (const char *)&w[i + 1];
+			if (!strcmp(nm, "SPV_KHR_float_controls")) has_ext = true;
+		}
+		/* where each goes: before the first instruction after the capabilities; after the last extension; after the entry point and the modes */
+		if (!cap && c != OpCapability) {
+			o.push_back((2u << 16) | OpCapability); o.push_back(4466);   /* SignedZeroInfNanPreserve */
+			cap = true;
+		}
+		if (!ext && c != OpCapability && c != OpExtension) {
+			if (!has_ext) {
+				const char nm[] = "SPV_KHR_float_controls";   /* 22 characters and a NUL: 6 words */
+				uint32_t ws[6] = {};
+				memcpy(ws, nm, sizeof nm);
+				o.push_back((7u << 16) | OpExtension);
+				for (uint32_t x : ws) o.push_back(x);
+			}
+			ext = true;
+		}
+		if (c == OpEntryPoint) entry = w[i + 2];
+		if (!mode && ext && c != OpEntryPoint && c != OpExecutionMode && entry) {
+			o.push_back((4u << 16) | OpExecutionMode); o.push_back(entry); o.push_back(4461); o.push_back(32);   /* SignedZeroInfNanPreserve, 32 bits */
+			mode = true;
+		}
+		o.insert(o.end(), w.begin() + i, w.begin() + i + n);
+		i += n;
+	}
+	if (!cap || !ext || !mode) return false;
+	bin.assign((const char *)o.data(), o.size() * 4);
+	return true;
+}
 struct Slang {
 	std::mutex mu;
 	bool tried = false;
@@ -1507,7 +1561,7 @@ using namespace sk;
 SK_API sk_status sk_kernel_available(const char *target)
 {
 #ifdef SKEIN_HAVE_SLANG
-	if (!target || strcmp(target, "cuda")) return fail(SK_E_UNSUPPORTED, "generated kernels: the target '%s' is not one libskein compiles for yet (cuda)", target ? target : "");
+	if (!target || (strcmp(target, "cuda") && strcmp(target, "spirv"))) return fail(SK_E_UNSUPPORTED, "generated kernels: the target '%s' is not one libskein compiles for yet (cuda, spirv)", target ? target : "");
 	Slang &s = slang_lib();
 	std::lock_guard<std::mutex> lk(s.mu);
 	if (!slang_open(s)) return fail(SK_E_UNSUPPORTED, "generated kernels: %s", s.err.c_str());
@@ -1548,20 +1602,32 @@ SK_API sk_status sk_kernel_compile(const char *source, const char *entry, const 
 		pre += in ? "#define LD_" + std::to_string(k) + "(o) (" + e + ")\n" : "#define ST_" + std::to_string(k) + "(o, v) " + e + "\n";
 	}
 	pre += "#define SK_PARAMS " + params + "\n";
+	/* the remainder of signed integers, as C's (the dividend's sign): the SPIR-V OpSRem Slang emits is not that on NVIDIA's Vulkan driver (a negative
+	 * dividend gives the remainder of its unsigned value: -6 % 3 is 1), so there it is made of the quotient, which is truncated */
+	pre += !strcmp(target->target, "spirv") ? "#define SK_SREM(a, b) ((a) - ((a) / (b)) * (b))\n" : "#define SK_SREM(a, b) ((a) % (b))\n";
 	/* the line after the header: the label; the macros go after the helper functions' line (sk_rb is used by the reads) */
 	size_t at = src.find("float sk_max");
 	if (at == std::string::npos) return fail(SK_E_VALUE, "sk_kernel_compile(): the source's helpers are missing");
 	src.insert(at, pre);
 #ifdef SKEIN_HAVE_SLANG
-	if (strcmp(target->target, "cuda")) return fail(SK_E_UNSUPPORTED, "generated kernels: the target '%s' is not one libskein compiles for yet (cuda)", target->target);
+	const bool spv = !strcmp(target->target, "spirv");
+	if (!spv && strcmp(target->target, "cuda")) return fail(SK_E_UNSUPPORTED, "generated kernels: the target '%s' is not one libskein compiles for yet (cuda, spirv)", target->target);
+	/* (vulkan round 1) SPIR-V: Slang has no erf for it; x - x is made opaque by |x| * 0 (the CUDA form is an inline asm); `arch` is the device's
+	 * features the code must hold to, a comma separated list: "denorm" (denormals preserved), "infnan" (infinity and NaN, signed zero preserved:
+	 * the execution mode SignedZeroInfNanPreserve, which is added to the module) */
+	if (spv) {
+		if (src.find("sk_erf(") != std::string::npos) return fail(SK_E_UNSUPPORTED, "generated kernels: erf has no SPIR-V implementation");
+		size_t k = src.find("float sk_sub0(float x) { __target_switch { case cuda: __intrinsic_asm \"($0 - $0)\"; } }");
+		if (k != std::string::npos) src.replace(k, strlen("float sk_sub0(float x) { __target_switch { case cuda: __intrinsic_asm \"($0 - $0)\"; } }"), "float sk_sub0(float x) { return abs(x) * 0.0f; }");
+	}
 	Slang &s = slang_lib();
 	std::lock_guard<std::mutex> lk(s.mu);
 	if (!slang_open(s)) return fail(SK_E_UNSUPPORTED, "generated kernels: %s", s.err.c_str());
 	std::string arch = target->arch ? target->arch : "";
-	std::string key = std::string("cuda\n") + arch + "\n" + (target->device_key ? target->device_key : "") + "\n" + s.version + "\n" + entry + "\n" + src;
+	std::string key = std::string(spv ? "spirv\n" : "cuda\n") + arch + "\n" + (target->device_key ? target->device_key : "") + "\n" + s.version + "\n" + entry + "\n" + src;
 	char kh[40];
 	snprintf(kh, sizeof kh, "%016" PRIx64, kgen::fnv(key));
-	std::string dir = std::string(host_cache_dir()) + "/kernels", path = dir + "/" + kh + ".ptx";
+	std::string dir = std::string(host_cache_dir()) + "/kernels", path = dir + "/" + kh + (spv ? ".spv" : ".ptx");
 	if (!getenv("SKEIN_KERNEL_NOCACHE")) {
 		std::ifstream f(path, std::ios::binary);
 		if (f) {
@@ -1578,9 +1644,21 @@ SK_API sk_status sk_kernel_compile(const char *source, const char *entry, const 
 	}
 	auto t0 = std::chrono::steady_clock::now();
 	slang::TargetDesc td;
-	td.format = SLANG_PTX;
+	td.format = spv ? SLANG_SPIRV : SLANG_PTX;
 	slang::CompilerOptionEntry opt[2];
-	std::string garch = arch.rfind("sm_", 0) == 0 ? "--gpu-architecture=compute_" + arch.substr(3) : "";
+	std::string garch = !spv && arch.rfind("sm_", 0) == 0 ? "--gpu-architecture=compute_" + arch.substr(3) : "";
+	bool denorm = false, infnan = false;
+	if (spv) {   /* (an expression is evaluated as written: NoContraction, as nvrtc's --fmad=false) */
+		td.profile = s.gs->findProfile("spirv_1_5");
+		td.floatingPointMode = SLANG_FLOATING_POINT_MODE_PRECISE;
+		denorm = arch.find("denorm") != std::string::npos;
+		infnan = arch.find("infnan") != std::string::npos;
+		opt[0].name = slang::CompilerOptionName::DenormalModeFp32;
+		opt[0].value.kind = slang::CompilerOptionValueKind::Int;
+		opt[0].value.intValue0 = denorm ? SLANG_FP_DENORM_MODE_PRESERVE : SLANG_FP_DENORM_MODE_ANY;
+		td.compilerOptionEntries = opt;
+		td.compilerOptionEntryCount = 1;
+	} else {
 	opt[0].name = slang::CompilerOptionName::DownstreamArgs;
 	opt[0].value.kind = slang::CompilerOptionValueKind::String;
 	opt[0].value.stringValue0 = "nvrtc";
@@ -1589,6 +1667,7 @@ SK_API sk_status sk_kernel_compile(const char *source, const char *entry, const 
 	opt[1].value.stringValue1 = garch.c_str();
 	td.compilerOptionEntries = opt;
 	td.compilerOptionEntryCount = garch.empty() ? 1 : 2;
+	}
 	slang::SessionDesc sd;
 	sd.targets = &td;
 	sd.targetCount = 1;
@@ -1607,12 +1686,14 @@ SK_API sk_status sk_kernel_compile(const char *source, const char *entry, const 
 	std::string d;
 	if (ses->createCompositeComponentType(parts, 2, &comp, &diag) < 0 || !comp || comp->link(&linked, &diag) < 0 || !linked || linked->getEntryPointCode(0, 0, &code, &diag) < 0 || !code) {
 		d = diag_text();
-		st = fail(SK_E_BACKEND, "generated kernels: Slang does not compile the kernel for CUDA: %s", d.c_str());
+		st = fail(SK_E_BACKEND, "generated kernels: Slang does not compile the kernel for %s: %s", spv ? "Vulkan" : "CUDA", d.c_str());
 	} else {
 		diag_text();
-		out->size = code->getBufferSize();
+		std::string bin((const char *)code->getBufferPointer(), code->getBufferSize());
+		if (spv && infnan && !spv_preserve_infnan(bin)) { d = "the SPIR-V module could not be given SignedZeroInfNanPreserve"; st = fail(SK_E_BACKEND, "generated kernels: %s", d.c_str()); goto done; }
+		out->size = bin.size();
 		out->code = malloc(out->size + 1);
-		memcpy(out->code, code->getBufferPointer(), out->size);
+		memcpy(out->code, bin.data(), out->size);
 		((char *)out->code)[out->size] = 0;
 		out->compile_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 		if (mkdirs(dir)) {   /* (written whole, then renamed: a reader never sees half a file) */
@@ -1625,6 +1706,7 @@ SK_API sk_status sk_kernel_compile(const char *source, const char *entry, const 
 			}
 		}
 	}
+done:
 	if (code) code->release();
 	if (linked) linked->release();
 	if (comp) comp->release();
