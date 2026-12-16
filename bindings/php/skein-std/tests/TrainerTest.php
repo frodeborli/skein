@@ -198,6 +198,9 @@ t('Trainer on one GPU (widen round 5): the Parameters and the optimizer\'s state
     $t = new Trainer(load(__DIR__ . '/data/llama-tiny'), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-2), precision: DType::Float32, devices: ["ggml:$gpu[0]"], project: P());
     $t->step(next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 5]));
     check(!$host($t->values()) && !$host((fn() => $this->state)->call($t)), 'a CausalLM: ' . json_encode([$host($t->values()), $host((fn() => $this->state)->call($t))]));
+    /* (fixes round) one device is a placement too: the step was measured (before, the one-device shortcut left the plan's temporary memory the guess) */
+    $st = $t->placement()['stages'];
+    check(count($st) === 1 && $st[0]['temporary_source'] === 'measured', 'a one-device Trainer\'s plan after a step: ' . json_encode(array_column($st, 'temporary_source')));
 });
 
 t('Trainer in Float16 on a GPU (widen round 6): activation checkpointing changes the losses only within Float16\'s rounding, under prefer \'speed\' and \'accuracy\'. It decides which values a layer keeps for the backward pass, and so where the plugin rounds to Float16 (a value kept is rounded; one read once may be read as computed: ggml\'s GLU, under fused kernels). Round 5 saw 12.28 against 11.98 after 13 AdamW steps of SmolLM2; one step\'s gradients with and without differ by 0.6% at most, each as far from Float32\'s (2.6% to 2.7% for the embedding) as the other', function () {
@@ -239,7 +242,7 @@ t('Trainer (widen round 6; round 14: BF16 autocast the default): a Float32 step 
 t('Trainer on one device keeps its backend options (widen round 7: they were dropped when devices named one device)', function () {
     $t = new Trainer(load(__DIR__ . '/data/llama-tiny'), trainer_loss(), devices: ['ggml:ggml-cpu:0'], options: ['attention_grad_kernel' => 'off'], precision: DType::Float32, project: P());
     $o = (new ReflectionProperty(Trainer::class, 'options'))->getValue($t);
-    check(($o['attention_grad_kernel'] ?? null) === 'off' && ($o['device'] ?? null) === 'ggml-cpu:0', json_encode($o));
+    check(($o['attention_grad_kernel'] ?? null) === 'off' && ($o['devices'] ?? null) === ['ggml:ggml-cpu:0'], json_encode($o));   /* (one device is a placement of one: its options carry 'devices') */
 });
 
 t('Trainer on ggml-cpu alone keeps a CausalLM\'s values and the optimizer\'s state there (widen round 10: they were made on the first GPU and stayed there, the devices compared by class; a step given ggml-cpu alone failed with "no memory on ggml-cuda:0")', function () {

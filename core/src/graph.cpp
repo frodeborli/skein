@@ -3447,6 +3447,10 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 			c->be->b.plan_info(c->be->b.state, c->plan, info, sizeof info);
 			if (info[0]) { s += ",\"backend_info\":"; s += info; }
 		}
+		if (c->be->name == "placement") {   /* a placed plan: what each stage's backend knows of its own plan (the counters of its compile, e.g. the ggml plugin's matmul_bf16_weights), in stage order */
+			std::string stage_info;
+			if (!placement_record(c->plan, &stage_info, nullptr).empty()) s += ",\"stage_info\":" + stage_info;
+		}
 		s += "}";
 	}
 	s += "]}";

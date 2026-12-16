@@ -594,7 +594,7 @@ SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_
 SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, size_t ninputs, const sk_binding *into, size_t ninto, char **json_out);
 /* The plans the graph has compiled (a plan per set of outputs computed, per input shape signature for backends with static shapes), as JSON
  * {"plans": [{"backend", "outputs", "operations", "compile_ms" (the backend's compile()), "plan_cache_hits" (later builds that found the plan),
- * "runs", "ms_per_run" (synchronous runs), "backend_info" (the backend's own: sk_backend.plan_info)}]}. Handed over; sk_free_string. */
+ * "runs", "ms_per_run" (synchronous runs), "backend_info" (the backend's own: sk_backend.plan_info; a placed plan: "stage_info", the list of its stages' own)}]}. Handed over; sk_free_string. */
 SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out);
 /* (round 104) A caller of the graph's dynamic batching makes no more calls (its sequence ended): the batcher stops expecting it back at once.
  * A graph on one device waits for the callers of its passes to come back with their next calls (decode), and gives up a caller that does not
