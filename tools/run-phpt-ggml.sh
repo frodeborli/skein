@@ -5,6 +5,8 @@
 php=$1 b=$2; shift 2
 here=$(cd "$(dirname "$0")/.." && pwd)
 export SKEIN_PLUGIN_PATH=$b/cmake/plugins/ggml/libskein-backend-ggml.so
+# (vulkan round 1) a plugin with generated kernels on ggml-vulkan has the text of their error messages: the *_vulkan tests skip without it
+grep -q "ggml-vulkan's device memory" "$b/cmake/plugins/ggml/libskein-backend-ggml.so" 2>/dev/null && export SKEIN_PHPT_VULKAN_KERNELS=1
 export SKEIN_PROFILE=none   # no device profile: the output must not depend on the user's profile file (run-tests.php drops empty variables)
 out=$(mktemp)
 exts="-d extension=$b/buffers/modules/buffers.so -d extension=$b/php/modules/skein.so"
