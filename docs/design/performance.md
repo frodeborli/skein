@@ -64,7 +64,12 @@ General performance first; search-based tuning (below) only once the compiler ca
    proved) generalised: interval analysis over the graph from weights, norms and the operations' guarantees, choosing the cheapest safe type
    (Float16, BFloat16, FP8, integers) per intermediate. Can start early.
 6. **Vulkan (SPIR-V), Metal and CPU generation** from the same intermediate form; tiling, subgroups and layout chosen per device by
-   measurement, not per vendor by hand.
+   measurement, not per vendor by hand. *Vulkan, round 1 (2026-12-16):* the generated kernels compile to SPIR-V with the same bundled
+   `libslang-compiler.so` (nothing more of Slang's files is needed: all 81 kernels of the conformance suite compile) and run on ggml-vulkan
+   (`plugins/ggml/gen_vulkan.cpp`): the SkeinLang kernels pass runs 23 of 33 as generated code on `ggml-vulkan:0`, as on ggml-cuda. They are slower
+   than ggml's own operations there (Float32 SmolLM2 training -8%, a qwen3-0.6b decode of 4 sequences 2.9 times slower): ggml-vulkan has no
+   hook to record a plugin's kernel in its own command stream, so each kernel ends ggml's part (a graph compute and its wait) and is submitted with
+   a wait of its own, about 0.14 ms each; a hook there (a custom operation ggml-vulkan records into its current command buffer) is the fix.
 7. **Training**: gradients fused across layers, the planner choosing what to recompute from the memory estimate, fused optimiser steps.
 8. **Multi-device splits in the compiler** (below).
 

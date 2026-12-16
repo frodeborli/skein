@@ -67,6 +67,14 @@ network: download `slang-2026.23.1-linux-x86_64-glibc-2.27.tar.gz` (Linux on arm
 `--with-skein-slang-dir=<the unpacked directory>`. `SKEIN_SLANG_LIB=/path/libslang-compiler.so` makes a run use another Slang (a version
 newer than the one built against may not load; the error says so). Slang's licence is in `slang/LICENSE`; Skein itself is MIT OR Apache-2.0.
 
+**Generated kernels on Vulkan.** Where the ggml build has ggml-vulkan, the plugin also runs the generated kernels on it (SPIR-V from the same
+bundled Slang; nothing else to install). It reads ggml-vulkan's private structures, so it is built with the headers of the ggml-vulkan it runs on:
+`vulkan/vulkan.hpp` and `spirv/unified1/spirv.hpp` (`SKEIN_VULKAN_INCLUDE_DIR`, or `VULKAN_SDK`) and `ggml-vulkan-shaders.hpp`, which ggml's build
+generates (found in its build tree; `SKEIN_GGML_VULKAN_SHADERS_DIR`). Without them the plugin is built without these kernels
+(`-DSKEIN_GGML_VULKAN_KERNELS=OFF` leaves them out) and the graph runs ggml's own operations. A device runs a kernel only if it reports what the
+kernel needs (buffer device addresses, Float32 infinity and NaN preserved, subgroups of 32 with shuffles for the row reductions, the group's threads and
+shared memory, push constants); `explain()` says why a kernel runs as its operations.
+
 By default each backend is built when its toolkit is found. The build stops with an error, rather than silently building for the CPU only,
 when the machine has an NVIDIA GPU but neither the CUDA toolkit nor the Vulkan SDK. `pie install -v` shows the build's output, and the logs
 are in the build directory PIE prints (`native/*.log`).
