@@ -1501,6 +1501,7 @@ struct SkGenVkInfo { uint32_t shared_max, max_invocations, max_groups_x, max_gro
 extern "C" int skein_genvk_device(ggml_backend_t be, SkGenVkInfo *info, char *err, size_t n);
 extern "C" int skein_genvk_load(ggml_backend_t be, const void *spv, size_t size, int nptrs, void **fn, char *err, size_t n);
 extern "C" int skein_genvk_launch(ggml_backend_t be, void *fn, unsigned grid, ggml_tensor *const *ts, const size_t *offs, int nts, char *err, size_t n);
+extern "C" int skein_genvk_flush(ggml_backend_t be, char *err, size_t n);
 constexpr bool vk_kernels = true;
 #else
 constexpr bool vk_kernels = false;
@@ -7697,11 +7698,22 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 	const int n = ggml_graph_n_nodes(gf);
 	[[maybe_unused]] const ggml_tensor *awq_staged = nullptr;   /* (the activation whose staging the next awq_left products of it read: set by the first of a run of them) */
 	[[maybe_unused]] int awq_left = 0;   /* (the own kernels': a build without them has none) */
+#ifdef SKEIN_GGML_VULKAN_KERNELS
+	struct VkBatch {   /* (vulkan round 1) the generated kernels launched since the last part: run before ggml computes anything, and when this ends */
+		ggml_backend_t be;
+		char err[300] = "";
+		bool flush() { if (skein_genvk_flush(be, err, sizeof err)) { fprintf(stderr, "ggml plugin: %s\n", err); return false; } return true; }
+		~VkBatch() { char e[300]; skein_genvk_flush(be, e, sizeof e); }
+	} vkb{ pl->be };
+#endif
 	for (int k = 0, i0 = 0; k <= n; k++) {
 		if (k < n && !own_op(ggml_graph_node(gf, k))) continue;
 		bool work = false;
 		for (int j = i0; j < k && !work; j++) work = !no_op(ggml_graph_node(gf, j));
 		if (work) {
+#ifdef SKEIN_GGML_VULKAN_KERNELS
+			if (devs[pl->dev].vulkan && !vkb.flush()) return GGML_STATUS_FAILED;
+#endif
 			ggml_cgraph part = graph_view(gf, i0, k);
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			if (!g_run_graphs && devs[pl->dev].cuda && ((pl->run_graph && !g_no_run_graphs) || pl->ggml_short || pl->rg_fails)) skein_ggml_graph_off(pl->be, part.nodes[0], pl->ggml_graphs_off || pl->ggml_short);
@@ -8004,6 +8016,9 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 		return GGML_STATUS_FAILED;
 #endif
 	}
+#ifdef SKEIN_GGML_VULKAN_KERNELS
+	if (devs[pl->dev].vulkan && !vkb.flush()) return GGML_STATUS_FAILED;
+#endif
 	if (!capturing) ggml_backend_synchronize(pl->be);
 	return GGML_STATUS_SUCCESS;
 }

@@ -44,6 +44,7 @@ struct Api {
 	PFN_vkCmdBindPipeline bindPipeline = nullptr;
 	PFN_vkCmdPushConstants pushConstants = nullptr;
 	PFN_vkCmdDispatch dispatch = nullptr;
+	PFN_vkCmdPipelineBarrier barrier = nullptr;
 	PFN_vkCreateFence createFence = nullptr;
 	PFN_vkWaitForFences waitFences = nullptr;
 	PFN_vkResetFences resetFences = nullptr;
@@ -60,7 +61,7 @@ const Api *get_api()
 		LOAD(createModule, "vkCreateShaderModule"); LOAD(destroyModule, "vkDestroyShaderModule"); LOAD(createLayout, "vkCreatePipelineLayout");
 		LOAD(createPipelines, "vkCreateComputePipelines"); LOAD(createPool, "vkCreateCommandPool"); LOAD(allocCmd, "vkAllocateCommandBuffers");
 		LOAD(beginCmd, "vkBeginCommandBuffer"); LOAD(endCmd, "vkEndCommandBuffer"); LOAD(resetCmd, "vkResetCommandBuffer");
-		LOAD(bindPipeline, "vkCmdBindPipeline"); LOAD(pushConstants, "vkCmdPushConstants"); LOAD(dispatch, "vkCmdDispatch");
+		LOAD(barrier, "vkCmdPipelineBarrier"); LOAD(bindPipeline, "vkCmdBindPipeline"); LOAD(pushConstants, "vkCmdPushConstants"); LOAD(dispatch, "vkCmdDispatch");
 		LOAD(createFence, "vkCreateFence"); LOAD(waitFences, "vkWaitForFences"); LOAD(resetFences, "vkResetFences");
 #undef LOAD
 	});
@@ -82,6 +83,7 @@ struct DevState {
 	VkCommandPool pool = VK_NULL_HANDLE;
 	VkCommandBuffer cb = VK_NULL_HANDLE;
 	VkFence fence = VK_NULL_HANDLE;
+	bool open = false;   /* a batch is being recorded: mu is held (by the thread that recorded it) until skein_genvk_flush() */
 };
 std::mutex states_mu;
 std::map<vk_device_struct *, DevState *> states;
@@ -216,8 +218,10 @@ extern "C" int skein_genvk_load(ggml_backend_t be, const void *spv, size_t size,
 	return 0;
 }
 
-/* a launch: `grid` groups; the kernel's parameters the addresses of ts[i] + offs[i] bytes (operands, then results), on the device's compute queue.
- * Returns when it has run. 0 on success */
+/* a launch: `grid` groups; the kernel's parameters the addresses of ts[i] + offs[i] bytes (operands, then results), recorded in the device's batch of
+ * kernels (a command buffer, started by the first), with a barrier after it for the next one. The batch runs, on the device's compute queue, at
+ * skein_genvk_flush(): the caller flushes before ggml computes anything else and when it is done. The device is the caller's (its lock held) from
+ * the first launch until the flush. 0 on success */
 extern "C" int skein_genvk_launch(ggml_backend_t be, void *fn, unsigned grid, ggml_tensor *const *ts, const size_t *offs, int nts, char *err, size_t n)
 {
 	const Api *a = get_api();
@@ -239,19 +243,41 @@ extern "C" int skein_genvk_launch(ggml_backend_t be, void *fn, unsigned grid, gg
 	std::string why;
 	DevState *s = state_of(c, a, why);
 	if (!s) { snprintf(err, n, "%s", why.c_str()); return 1; }
-	std::lock_guard<std::mutex> lk(s->mu);
-	VkDevice dev = (VkDevice)c->device->device;
-	VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr };
-	if (a->resetCmd(s->cb, 0) != VK_SUCCESS || a->beginCmd(s->cb, &bi) != VK_SUCCESS) { snprintf(err, n, "a generated kernel's command buffer could not be started"); return 1; }
+	if (!s->open) {
+		s->mu.lock();
+		VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr };
+		if (a->resetCmd(s->cb, 0) != VK_SUCCESS || a->beginCmd(s->cb, &bi) != VK_SUCCESS) { s->mu.unlock(); snprintf(err, n, "a generated kernel's command buffer could not be started"); return 1; }
+		s->open = true;
+	}
 	a->bindPipeline(s->cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
 	a->pushConstants(s->cb, p->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t)(8 * nts), addr);
 	a->dispatch(s->cb, grid, 1, 1);
-	if (a->endCmd(s->cb) != VK_SUCCESS) { snprintf(err, n, "a generated kernel's command buffer could not be recorded"); return 1; }
-	vk::CommandBuffer cb = s->cb;
-	vk::SubmitInfo si({}, {}, cb, {});
-	a->resetFences(dev, 1, &s->fence);
-	try { c->device->compute_queue->handle->submit(si, vk::Fence(s->fence)); }
-	catch (const std::exception &e) { snprintf(err, n, "the device does not take a generated kernel: %s", e.what()); return 1; }
-	if (a->waitFences(dev, 1, &s->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { snprintf(err, n, "a generated kernel did not complete"); return 1; }
+	VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
+	a->barrier(s->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
 	return 0;
+}
+
+/* the device's batch of launched kernels run on its compute queue, and waited for (nothing open: nothing done). 0 on success */
+extern "C" int skein_genvk_flush(ggml_backend_t be, char *err, size_t n)
+{
+	const Api *a = get_api();
+	ggml_backend_vk_context *c = vk_ctx(be);
+	if (!a || !c) return 0;
+	std::string why;
+	DevState *s = state_of(c, a, why);
+	if (!s || !s->open) return 0;
+	s->open = false;
+	int r = 0;
+	VkDevice dev = (VkDevice)c->device->device;
+	if (a->endCmd(s->cb) != VK_SUCCESS) { snprintf(err, n, "a generated kernel's command buffer could not be recorded"); r = 1; }
+	else {
+		vk::CommandBuffer cb = s->cb;
+		vk::SubmitInfo si({}, {}, cb, {});
+		a->resetFences(dev, 1, &s->fence);
+		try { c->device->compute_queue->handle->submit(si, vk::Fence(s->fence)); }
+		catch (const std::exception &e) { snprintf(err, n, "the device does not take a generated kernel: %s", e.what()); r = 1; }
+		if (!r && a->waitFences(dev, 1, &s->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { snprintf(err, n, "a generated kernel did not complete"); r = 1; }
+	}
+	s->mu.unlock();
+	return r;
 }
