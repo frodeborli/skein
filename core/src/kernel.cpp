@@ -138,7 +138,7 @@ struct Gen {
 	int64_t max_row_work = 0;                        /* (round 2) the most elements a row's loop goes over */
 	int64_t shared_bytes = 0;
 	int nreductions = 0, nscans = 0;
-	bool uses_erf = false;
+	bool uses_erf = false, uses_sub0 = false;
 	/* the code */
 	std::string body, globals;
 	int ind = 1, nv = 0;
@@ -593,7 +593,8 @@ struct Gen {
 			bool f = ctype(odt) == C_F;
 			switch (x->op) {
 			case SKOP_ADD: return rnd(odt, a + " + " + b);
-			case SKOP_SUB: return rnd(odt, a + " - " + b);
+			/* (x - x: Slang folds it to 0 whatever the floating point mode, where it is NaN for NaN and infinity: the test of IsFinite; an opaque source text) */
+			case SKOP_SUB: if (f && a == b) { uses_sub0 = true; return rnd(odt, "sk_sub0(" + a + ")"); } return rnd(odt, a + " - " + b);
 			case SKOP_MUL: return rnd(odt, a + " * " + b);
 			case SKOP_DIV: return rnd(odt, a + " / " + b);
 			case SKOP_POW: return rnd(odt, "pow(" + a + ", " + b + ")");
@@ -910,6 +911,7 @@ struct Gen {
 			s += T + " sk_idiv_" + T + "(" + T + " a, " + T + " b) { if (b == " + T + "(0)) return " + T + "(0); " + T + " q = a / b; if ((a % b != " + T + "(0)) && ((a < " + T + "(0)) != (b < " + T + "(0)))) q -= " + T + "(1); return q; }\n";
 			s += T + " sk_imod_" + T + "(" + T + " a, " + T + " b) { if (b == " + T + "(0)) return " + T + "(0); " + T + " r = a % b; if (r != " + T + "(0) && ((r < " + T + "(0)) != (b < " + T + "(0)))) r += b; return r; }\n";
 		}
+		if (uses_sub0) s += "float sk_sub0(float x) { __target_switch { case cuda: __intrinsic_asm \"($0 - $0)\"; } }\n";
 		if (uses_erf) s += "float sk_erf(float x) { __target_switch { case cuda: __intrinsic_asm \"erff($0)\"; } }\n";
 		s += globals;
 		s += "[shader(\"compute\")]\n[numthreads(" + std::to_string(T) + ", 1, 1)]\n";
