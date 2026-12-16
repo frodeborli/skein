@@ -17,7 +17,7 @@ $vocab = json_decode(file_get_contents("$dir/config.json"), true)['vocab_size'];
 $rows = [];
 for ($b = 0; $b < $B; $b++) { $r = []; for ($i = 0; $i <= $T; $i++) $r[] = ($b * 7919 + $i * 31 + 3) % $vocab; $rows[] = $r; }
 $batch = Skein\text\next_token_batch($rows);
-$devices = $backend === 'ggml' ? ['ggml:ggml-cuda:0'] : null;
+$devices = $backend === 'ggml' ? ['ggml:' . (getenv('DEV') ?: 'ggml-cuda:0')] : null;   /* DEV=ggml-vulkan:0: another device */
 
 if ($kind === 'full') {
     $t = new Trainer(Skein\models\load($dir), loss: fn($o, $b) => new CrossEntropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-5),
