@@ -20,6 +20,12 @@ of the plugin's on ggml-cuda, and a Float32 conv2d runs the plugin's staged kern
 Float32). An AdamW step computes its new weights and moments in the state's own memory. Logs in `runs/widen/r11/t/exp6.out`; see
 "Fixed in round 11" below.
 
+Training round 9, 2026-12-16: SmolLM2 BF16 0.297 to 0.191 s a step (13.8k to 21.4k tokens/s; torch eager 23.8k, torch.compile 32.9k), checkpointed
+0.353 to 0.239 s, the LoRA step 0.310 to 0.285 s and with checkpointing 0.361 to 0.371 s; Float32 0.233 to 0.163 s. Three general fixes (below,
+"Fixed in round 9"): a fused kernel without reductions spread over groups, BFloat16 products on their BFloat16 operands, and `x - x` no longer
+folded away (which had turned a Float16 step's weights to NaN since fusion). Logs in `runs/merge/train/t/` (base.out, final.out,
+final-other.out), profiles in `runs/merge/train/prof/` (main 39c165d7 plus the round).
+
 ## Setup
 
 - **Card and host**: RTX 3090 (24 GB, driver 580.196.07) on a Xeon E5-2697 v3. Every run took the GPU lock, NUMA node 0 and MemoryMax 40G.
@@ -53,21 +59,21 @@ Workloads:
 
 SmolLM2-135M, B = 4, T = 1024 (s/step, tokens/s; card memory over idle):
 
-| Compute | Checkpointing | Skein before | Skein round 5 | Skein round 6 | Skein round 7 | torch eager | torch.compile |
-|---|---|---|---|---|---|---|---|
-| BF16 | off | 1.952 s, 2,098 tok/s, 9.6 GB | 0.722 s, 5,677 tok/s, 9.7 GB | 0.510 s, 8,034, 9.8 GB | **0.297 s, 13,782**, 8.4 GB | 0.169 s, 24,227, 8.3 GB | 0.126 s, 32,634, 7.1 GB |
-| BF16 | on | aborts (illegal memory access) | 0.803 s, 5,099, 7.8 GB | 0.565 s, 7,247, 7.7 GB | **0.353 s, 11,609**, 7.0 GB | 0.302 s, 13,578, 5.0 GB | 0.148 s, 27,660, 4.9 GB |
-| FP16 | off | | 0.685 s, 5,979, 8.9 GB | 0.551 s, 7,437, 9.0 GB | **0.337 s, 12,162**, 7.5 GB | 0.169 s, 24,212, 8.3 GB | 0.127 s, 32,309, 7.1 GB |
-| FP16 | on | | 0.745 s, 5,501, 8.1 GB | 0.601 s, 6,811, 6.8 GB | **0.386 s, 10,616**, 6.3 GB | 0.298 s, 13,731, 5.0 GB | 0.151 s, 27,106, 4.9 GB |
-| Float32 | off | aborts (illegal memory access) | 0.565 s, 7,244, 10.4 GB | 0.445 s, 9,199, 10.3 GB | **0.233 s, 17,552**, 9.3 GB | 0.319 s, 12,851, 14.9 GB | 0.299 s, 13,686, 9.4 GB |
-| Float32 | on | | 0.607 s, 6,743, 7.6 GB | 0.492 s, 8,328, 7.5 GB | **0.276 s, 14,823**, 4.7 GB | 0.425 s, 9,648, 5.5 GB | 0.368 s, 11,133, 5.0 GB |
+| Compute | Checkpointing | Skein before | Skein round 5 | Skein round 6 | Skein round 7 | Skein round 9 | torch eager | torch.compile |
+|---|---|---|---|---|---|---|---|---|
+| BF16 | off | 1.952 s, 2,098 tok/s, 9.6 GB | 0.722 s, 5,677 tok/s, 9.7 GB | 0.510 s, 8,034, 9.8 GB | **0.297 s, 13,782**, 8.4 GB | **0.191 s, 21,399**, 8.4 GB | 0.169 s, 24,227, 8.3 GB | 0.126 s, 32,634, 7.1 GB |
+| BF16 | on | aborts (illegal memory access) | 0.803 s, 5,099, 7.8 GB | 0.565 s, 7,247, 7.7 GB | **0.353 s, 11,609**, 7.0 GB | **0.239 s, 17,134**, 4.9 GB | 0.302 s, 13,578, 5.0 GB | 0.148 s, 27,660, 4.9 GB |
+| FP16 | off | | 0.685 s, 5,979, 8.9 GB | 0.551 s, 7,437, 9.0 GB | **0.337 s, 12,162**, 7.5 GB | **0.320 s, 12,813**, 8.1 GB (on main before this round the loss was NaN from the second step: fixed below) | 0.169 s, 24,212, 8.3 GB | 0.127 s, 32,309, 7.1 GB |
+| FP16 | on | | 0.745 s, 5,501, 8.1 GB | 0.601 s, 6,811, 6.8 GB | **0.386 s, 10,616**, 6.3 GB | **0.378 s, 10,838**, 4.8 GB | 0.298 s, 13,731, 5.0 GB | 0.151 s, 27,106, 4.9 GB |
+| Float32 | off | aborts (illegal memory access) | 0.565 s, 7,244, 10.4 GB | 0.445 s, 9,199, 10.3 GB | **0.233 s, 17,552**, 9.3 GB | **0.163 s, 25,161**, 8.3 GB | 0.319 s, 12,851, 14.9 GB | 0.299 s, 13,686, 9.4 GB |
+| Float32 | on | | 0.607 s, 6,743, 7.6 GB | 0.492 s, 8,328, 7.5 GB | **0.276 s, 14,823**, 4.7 GB | **0.199 s, 20,598**, 4.9 GB | 0.425 s, 9,648, 5.5 GB | 0.368 s, 11,133, 5.0 GB |
 
 Llama 3.2 1B LoRA, B = 4, T = 512:
 
-| Checkpointing | Skein before | Skein round 5 | Skein round 6 | Skein round 7 | Skein round 8 | torch eager | torch.compile |
-|---|---|---|---|---|---|---|---|
-| off | | does not fit (estimate: weights 9.67 GB, activations 18.45 GB) | 0.824 s, 2,485 tok/s, 12.1 GB | 0.309 s, 6,618 tok/s, 10.1 GB | **0.310 s, 6,599**, 10.1 GB | 0.220 s, 9,299 tok/s, 9.3 GB | 0.197 s, 10,418, 8.1 GB |
-| on | 1.031 s, 1,987 tok/s, 8.7 GB | 1.015 s, 2,018, 8.3 GB | 0.963 s, 2,128, 8.2 GB | 0.842 s, 2,432, 6.5 GB | **0.361 s, 5,671**, 6.2 GB | 0.287 s, 7,131, 6.5 GB | 0.250 s, 8,200, 6.5 GB |
+| Checkpointing | Skein before | Skein round 5 | Skein round 6 | Skein round 7 | Skein round 8 | Skein round 9 | torch eager | torch.compile |
+|---|---|---|---|---|---|---|---|---|
+| off | | does not fit (estimate: weights 9.67 GB, activations 18.45 GB) | 0.824 s, 2,485 tok/s, 12.1 GB | 0.309 s, 6,618 tok/s, 10.1 GB | **0.310 s, 6,599**, 10.1 GB | **0.285 s, 7,177**, 10.1 GB | 0.220 s, 9,299 tok/s, 9.3 GB | 0.197 s, 10,418, 8.1 GB |
+| on | 1.031 s, 1,987 tok/s, 8.7 GB | 1.015 s, 2,018, 8.3 GB | 0.963 s, 2,128, 8.2 GB | 0.842 s, 2,432, 6.5 GB | **0.361 s, 5,671**, 6.2 GB | **0.371 s, 5,519**, 6.2 GB | 0.287 s, 7,131, 6.5 GB | 0.250 s, 8,200, 6.5 GB |
 
 ResNet-50 and ViT-B/16, batch 32 (images/s; Skein computes an `Expression`'s layers in their Parameters' dtype, Float32; since round 14 the
 `Trainer`'s default is BF16 autocast, matmul precision 'medium': the default column is the autocast one, 'high' the opt-out):
@@ -276,6 +282,73 @@ element-wise work and copies, about 190 ms against 35: the products of activatio
 scales 16, transposes 11. By bytes written (`SKEIN_GGML_TRACE`): erf's polynomial in GELU's gradient 24 GB of the step's (round 12: one
 kernel, 0.265 to 0.205 s), products 11.5 GB, adds 6.0 GB, the permutes' copies 3.8 GB, the sums' transposes 2.9 GB. Next: layer norm's
 gradient and GELU's as kernels of their own (each about ten passes now).
+
+## Where the time goes after round 9
+
+nsys, `runs/merge/train/prof/` (per step of the timed steps, the card idle otherwise; `runs/widen/r12/tools/kern.py`). SmolLM2 BF16, B 4, T 1024.
+Kernel time a step: main 304 ms (0.301 s), after round 9 188 ms (0.191 s); torch.compile 132 ms (1,891 launches), eager 125 ms (3,850).
+
+| | main 39c165d7 | round 9 | torch.compile |
+|---|---|---|---|
+| generated kernels (`skein_kernel`: 4 groups of 256 threads each) | 65 ms, 69 launches | 2.7 ms | the triton kernels, about 15 ms |
+| copies and casts, contiguous (`cpy_scalar_contiguous`, `vis_to16`) | 69 ms, 2,565 | 33.5 ms, 1,299 | none of this size |
+| strided copies (`cpy_scalar`) and transposes | 32 ms, 1,338 | 21 ms, 863 | 1 ms |
+| element-wise passes (`k_bin_bcast` adds and products) | 18 ms, 554 | 17.8 ms, 541 | in the fused kernels |
+| products (cuBLAS, `Kernel2`, the BFloat16 gemms) | about 62 ms | about 60 ms | about 62 ms |
+| attention's backward (`vag_rows`, `vag_cols`) | 21 ms | 21 ms | 26 ms (fmha) |
+| AdamW, rope, norms, cross entropy | about 21 ms | about 15 ms | about 15 ms |
+
+What is left, in order: (1) 1,299 contiguous copies and 863 strided copies and transposes a step: the casts around the float32 norms and residuals (an
+add, RMS norm, scale and casts that fusion declines, below), the permutes of q, k, v to heads and back (`permute > CONT`, 14 ms) and the
+stacked gradients' concat (`concat > CPY`, `SET`, 10 ms); (2) 541 element-wise launches of ggml's own kernels, the groups fusion declines;
+(3) the weights' gradients one product each, the attention's backward at 21 ms against fmha's 26 (nothing to gain).
+
+Why fusion leaves the rest (`SKEIN_FUSE_DEBUG=1`, one step): 2 groups a layer are formed (and 7 more a step); about 210
+are declined by the memory rule (its results held until the last reader of any: `add rms_norm` 58, `add cast reshape` 48, `mul cast` and
+`cast mul` 60, `add cast add` 29, others 11) and 7 along concat's rows. Measured, not a lever as it stands: lifting the rule for the groups without
+reductions fused them all and changed the step by 0.2 ms; lifting it for all groups made the step 0.386 s, because a group with a row
+reduction takes its outermost dimension as its rows (a [4, 1024, 576] norm is 4 groups of 256 threads: 2.5 ms each, 58 of them). Rows over
+the product of the leading dimensions are the next compiler change, with a rule for the memory of results read far apart.
+
+## Fixed in round 9
+
+1. **A fused kernel without reductions is spread over groups.** A generated kernel ran one group of 256 threads for each row, a row being its
+   results' outermost dimension above 1: the backward's element-wise chains over [4, 1024, 576] were 4 groups, 0.76 to 1.36 ms each, two a
+   layer (63 ms of the 304). With no reduction or scan the elements of a row are independent: the kernel takes a group for every 4,096
+   elements of a row (the launch's `splits`; the same values bit for bit). 13.6k to 16.4k tokens/s. `SKEIN_FUSE_NO_SPLIT=1`: as before.
+   Test: tests/ggml/fusion_split_rows.phpt (`backend_info` `gen_split`, the values against the reference).
+2. **Products of BFloat16 values on their BFloat16 operands.** A BFloat16 step's products (its activations, the weights cast from their
+   masters and the gradients are BFloat16 in the graph) were translated by widening both operands to Float32 (a copy of each, a transposing
+   one for the weight), ggml's product rounding the activation back to BFloat16 inside, then a cast of the Float32 result: 663 casts to
+   BFloat16, 393 to Float32 and 211 transposing copies a step, 62 ms. They are now `own_matmul`'s product of views on the operands as they
+   are (a transposed view as it is), Float32 sums, the result written as BFloat16 by cuBLAS: 16.4k to 21.4k tokens/s. The sums run in
+   another kernel than ggml's, so the loss trajectory moves in the fourth decimal (below). At matmul precision 'medium' and below;
+   `SKEIN_GGML_NO_BF16_MATMUL=1`: as before. Test: tests/ggml/matmul_bf16.phpt (the contract of the matmul, the plan's `matmul_views`).
+3. **`x - x` is computed.** Slang folds a float `x - x` to 0 (at every floating point mode), so `IsFinite` (`x - x == 0`) of a value a
+   generated kernel computes said every value was finite: the Float16 step's loss scaler never skipped an overflowing step, and its weights
+   were NaN from the second step (SKEIN_FUSE=0 trained). The generator writes `x - x` as an opaque intrinsic. The Float16 loss trajectory is
+   now the one of SKEIN_FUSE=0, to the digit. Test: tests/ggml/fusion_isfinite.phpt.
+
+| tokens/s (`runs/merge/train/t/`) | SmolLM2 BF16 | SmolLM2 BF16, checkpointed | LoRA | LoRA, checkpointed |
+|---|---|---|---|---|
+| main 39c165d7 (base.out) | 13,626 | 11,647 | 5,640 | 2,827 |
+| fix 1 | 16,438 | | | |
+| fixes 1, 2 | 21,399 | | | |
+| round 9 (final.out) | 21,329 | 17,134 | 7,177 | 5,519 |
+| torch eager / compile (base.out) | 23,782 / 32,895 | 14,644 / 27,657 | 9,271 / 10,413 | 7,171 / 8,238 |
+
+Loss trajectories (SmolLM2 BF16, B 4, T 1024, steps 1 to 10; `runs/merge/train/traj.php`), main (`SKEIN_FUSE_NO_SPLIT=1`,
+`SKEIN_GGML_NO_BF16_MATMUL=1`) and round 9:
+
+| | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| main | 12.7614 | 12.7553 | 12.7384 | 12.7329 | 12.6768 | 12.6610 | 12.6564 | 12.4978 | 12.4854 | 12.4806 |
+| fix 1 | the same, to 6 decimals | | | | | | | | | |
+| round 9 | 12.7606 | 12.7543 | 12.7388 | 12.7305 | 12.6762 | 12.6622 | 12.6556 | 12.4985 | 12.4863 | 12.4801 |
+
+The round's largest difference is 2.4e-3 (step 4); torch eager and compile differ from each other by 1.1e-3 on the same data (12.3679,
+12.3668 at step 13), so BFloat16 rounding of the sums accounts for it. Float16: 12.7602 four times (the scaler backing off), then 12.7212,
+12.6356, 12.6049, 12.5900, 12.4010, 12.3773, 12.3619, 12.3029, 12.2834, equal to SKEIN_FUSE=0's.
 
 ## Fixed in round 13
 
