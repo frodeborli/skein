@@ -1967,14 +1967,21 @@ struct Tr {
 		}
 		return nullptr;
 	}
-	ggml_tensor *own_matmul(ggml_tensor *wt, ggml_tensor *x, int prec, bool exact)
+	/* bf16: both operands BFloat16 (a BFloat16 training step's: its activations, weights cast from their masters and gradients are BFloat16 in the
+	 * graph): the product as they are, Float32 sums, the result BFloat16 (rounded once, as the cast of a Float32 result was), where the translation
+	 * widened both operands to Float32 for ggml's product (copies of both, one rounded back inside it, and the result cast: 5 passes over the
+	 * operands' size a product). Precision 'medium' and below, as autocast's; SKEIN_GGML_NO_BF16_MATMUL=1: as before */
+	ggml_tensor *own_matmul(ggml_tensor *wt, ggml_tensor *x, int prec, bool exact, bool bf16 = false)
 	{
-		if (!cuda || exact || getenv("SKEIN_GGML_NO_OWN_MATMUL") || prec > SK_PRECISION_HIGH || wt->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32) return nullptr;
+		if (bf16 ? (prec > SK_PRECISION_MEDIUM || wt->type != GGML_TYPE_BF16 || x->type != GGML_TYPE_BF16 || getenv("SKEIN_GGML_NO_BF16_MATMUL"))
+		         : (wt->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32)) return nullptr;
+		if (!cuda || exact || getenv("SKEIN_GGML_NO_OWN_MATMUL") || prec > SK_PRECISION_HIGH) return nullptr;
 		/* (a model's own weight: its products as before at 'medium', TF32 (bf16_product's rule: inference keeps its weights' products), only the
 		 * copy of its transpose gone; a weight this plan's optimizer updates: autocast's, as an activation) */
 		bool weight = false, trained_w = false;
 		for (ggml_tensor *t : { wt, x }) {
 			const bool held = param_of.count(t) || (t->view_src && param_of.count(t->view_src));
+			if (bf16) continue;
 			if (prec <= SK_PRECISION_MEDIUM && trained_root(t)) trained_w = true;
 			else weight |= held;
 		}
@@ -1995,9 +2002,11 @@ struct Tr {
 		bool da, db;
 		const int la = lay(wt, &lda, &da), lb = lay(x, &ldb, &db);
 		if (!la || !lb || lda > INT32_MAX || ldb > INT32_MAX) return nullptr;
-		const bool half = prec <= SK_PRECISION_MEDIUM && !weight;
+		const bool half = bf16 || (prec <= SK_PRECISION_MEDIUM && !weight);
 		if (half) {
 			if (!da || !db) return nullptr;
+		}
+		if (half && !bf16) {
 			/* (the bytes in their own order converted, then the operand's view of them again: a contiguous conversion, not a transposing copy) */
 			auto to16 = [&](ggml_tensor *t, int l) {
 				ggml_tensor *k = l == 1 ? t : ggml_transpose(g, t);   /* (K contiguous: its rows) */
@@ -2014,12 +2023,13 @@ struct Tr {
 		}
 		VisOp op;
 		op.kind = VIS_MATMUL; op.O = M; op.N = N; op.C = K; op.half = half; op.exact = false;
+		op.out16 = bf16;
 		op.mm_ta = la == 1; op.mm_tb = lb == 2; op.mm_lda = lda; op.mm_ldb = ldb;
 		if (!check) { pl->matmul_views++; if (half && trained_w) pl->matmul_bf16_weights++; }
 		pl->vis_ops.push_back(op);
 		pl->own_ops = true;
 		ggml_tensor *args[2] = { wt, x };
-		return ggml_custom_4d(g, GGML_TYPE_F32, M, N, 1, 1, args, 2, own_op_cpu, 1, &pl->vis_ops.back());
+		return ggml_custom_4d(g, bf16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, M, N, 1, 1, args, 2, own_op_cpu, 1, &pl->vis_ops.back());
 	}
 #endif
 	/* (widen round 6) a view of contiguous bytes whose axes, adjacent ones in memory merged, are [b][a] or [b][a][c] of the bytes' [a][b][c]: made
@@ -4324,6 +4334,17 @@ bool Tr::step(uint32_t i)
 			};
 			wt = host_weight(gtype(dst), wne, std::move(f), key);
 		} else {
+#ifdef SKEIN_GGML_CUDA_KERNELS
+			if (!direct && !mmq_pad && !post && a.dtype == SK_BFLOAT16 && bs.dtype == SK_BFLOAT16 && dt == SK_BFLOAT16 && O(0).t && O(0).t->type == GGML_TYPE_BF16
+				&& v[s.operands[1]].t && v[s.operands[1]].t->type == GGML_TYPE_BF16) {
+				ggml_tensor *xo = uncopied(O(0).t);
+				if (ggml_tensor *own = own_matmul(ggml_transpose(g, uncopied(v[s.operands[1]].t)), xo, sk_step_precision(p, &s), exact, true)) {
+					const int64_t *xn = xo->ne;
+					r = ggml_is_contiguous(xo) ? ggml_reshape_4d(g, own, own->ne[0], xn[1], xn[2], xn[3]) : own;
+					break;
+				}
+			}
+#endif
 			ggml_tensor *b = f32(v[s.operands[1]].t);
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			if (O(0).t && O(0).t->type == GGML_TYPE_F32 && a.dtype == SK_FLOAT32 && bs.dtype == SK_FLOAT32 && b->type == GGML_TYPE_F32) {
@@ -4338,6 +4359,16 @@ bool Tr::step(uint32_t i)
 			wt = copy(ggml_transpose(g, b));
 		}
 #ifdef SKEIN_GGML_CUDA_KERNELS
+		/* a BFloat16 weight as it is (b = permute(W): the product x W^T, a BFloat16 step's forward) of BFloat16 values: the product of views (own_matmul's bf16) */
+		if (!direct && !mmq_pad && !post && a.dtype == SK_BFLOAT16 && bs.dtype == SK_BFLOAT16 && dt == SK_BFLOAT16 && wt && wt->type == GGML_TYPE_BF16 && O(0).t && O(0).t->type == GGML_TYPE_BF16
+			&& bs.kind == SK_STEP_OP && bs.op == SKOP_PERMUTE_DIMS && bs.ndim == 2 && bs.iv[0] == 1 && bs.iv[1] == 0) {
+			ggml_tensor *xo = uncopied(O(0).t);
+			if (ggml_tensor *own = own_matmul(uncopied(wt), xo, sk_step_precision(p, &s), exact, true)) {
+				const int64_t *xn = xo->ne;
+				r = ggml_is_contiguous(xo) ? ggml_reshape_4d(g, own, own->ne[0], xn[1], xn[2], xn[3]) : own;
+				break;
+			}
+		}
 		/* (widen round 14) a weight as it is (the transpose of the product's operand, or a captured one's) and an activation that is a transposed view:
 		 * the product of views, not a copy of the activation (x^T W^T, a training step's gradient of a product by its first operand) */
 		if (!direct && !mmq_pad && !post && O(0).t && O(0).t->type == GGML_TYPE_F32 && a.dtype == SK_FLOAT32 && bs.dtype == SK_FLOAT32

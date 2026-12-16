@@ -62,6 +62,7 @@ struct VisOp {
 	 * K axis has unit stride (cuBLAS transposes it), mm_lda its other axis's stride in elements; mm_tb: b's other axis has unit stride. M = O, N, K = C;
 	 * exact: Float32 products (else TF32, as ggml-cuda's Float32 products) */
 	bool mm_ta = false, mm_tb = false;
+	bool out16 = false;   /* (half, operands already BFloat16: no rounding pass) the result [M, N] in BFloat16, the sums rounded once in the product */
 	int64_t mm_lda = 0, mm_ldb = 0;
 	/* batch_norm (widen round 11): srcs x [N, C, S], weight [C] and bias [C] or none (Float32); the result [y | mean [C] | biased var [C]]. Its
 	 * gradient: srcs dy, x, weight, mean, var; the result [dx | dweight | dbias]. N, C, S, eps, weight, bias */

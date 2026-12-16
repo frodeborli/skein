@@ -1522,7 +1522,7 @@ int matmul_views(ggml_backend_cuda_context *ctx, const VisOp &o, const ggml_tens
 	const cublasComputeType_t ct = o.half || o.exact ? CUBLAS_COMPUTE_32F : CUBLAS_COMPUTE_32F_FAST_TF32;
 	const float one = 1.0f, zero = 0.0f;
 	return cublasGemmEx(h, o.mm_ta ? CUBLAS_OP_T : CUBLAS_OP_N, o.mm_tb ? CUBLAS_OP_T : CUBLAS_OP_N, (int)o.O, (int)o.N, (int)o.C, &one, t->src[0]->data, et,
-	                    (int)o.mm_lda, t->src[1]->data, et, (int)o.mm_ldb, &zero, t->data, CUDA_R_32F, (int)o.O, ct, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS;
+	                    (int)o.mm_lda, t->src[1]->data, et, (int)o.mm_ldb, &zero, t->data, o.out16 ? CUDA_R_16BF : CUDA_R_32F, (int)o.O, ct, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS;
 }
 
 }   // namespace
