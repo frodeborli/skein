@@ -12,6 +12,7 @@
 // The staging of a block is two regions per rank (by parity): a rank writes round r + 2 only after every rank set its flag of round r + 1, which a
 // rank does after it read round r. A rank that never arrives leaves the others' flags unmet: each stops at its timeout; no device waits for ever.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
 
@@ -35,6 +36,7 @@ struct TpGroup {
 	volatile int64_t *flags = nullptr;
 	float *staging = nullptr;
 	int64_t host_rounds[TP_MAX][TP_NB] = {};   /* a CPU rank's counters (a GPU rank's: in its device's memory, tp_coll.cu) */
+	std::atomic<int64_t> arrived[TP_MAX] = {};   /* per rank: the collectives its host has reached (launched, or part of a CUDA graph it launched): tp_arrive() */
 	float *stage(int par, int rank, int b) const { return staging + (((size_t)par * k + rank) * TP_NB + b) * TP_CB; }
 };
 
@@ -56,6 +58,12 @@ struct TpShape {
 
 TpGroup *tp_group(int64_t id, int k);   /* made on first use; nullptr when its memory could not be had */
 bool tp_cpu_collective(const TpColl &c, const TpShape &sh, const float *x, float *out);
+/* The host side of a launch. A collective's kernel spins on its device until every peer's kernel runs. A host thread that launches one and goes on
+ * can then block in a driver call (the lazy load of the next kernel it launches, which waits for the device) while holding ggml-cuda's launch mutex,
+ * which a peer's thread needs to reach its own collective: the group deadlocks. So no rank launches collective n before every rank's host reached it
+ * (the launch itself takes no lock of ggml's). n collectives at once (a CUDA graph's): wait false, the count only (its kernels are loaded already).
+ * False (the group's error set) when a peer did not arrive within the timeout or the group failed. */
+bool tp_arrive(const TpColl &c, int64_t n, bool wait);
 bool tp_group_error(int64_t id, char *msg, size_t n);   /* true (msg set) when the group failed */
 
 extern "C" {

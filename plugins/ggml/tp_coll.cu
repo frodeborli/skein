@@ -153,6 +153,9 @@ extern "C" int skein_tp_collective(ggml_backend_t be, const TpColl *c, const TpS
 	for (int q = 0; q < c->k; q++) { a.sizes[q] = c->sizes[q]; a.off[q] = sh->off[q]; }
 	a.timeout_ms = c->timeout_ms;
 	a.timeout_ns = c->timeout_ms * 1000000;
-	skein_launch(tp_coll_kernel, dim3(TP_NB), dim3(256), 0, ctx->stream(), a);
+	cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+	if (cudaStreamIsCapturing(ctx->stream(), &cs) != cudaSuccess) { cudaGetLastError(); return 1; }
+	if (cs == cudaStreamCaptureStatusNone && !tp_arrive(*c, 1, true)) return 1;   /* (a capture runs nothing: its graph's launch counts, backend.cpp) */
+	tp_coll_kernel<<<dim3(TP_NB), dim3(256), 0, ctx->stream()>>>(a);   /* (not skein_launch: that takes ggml-cuda's launch mutex, tp_arrive()) */
 	return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }

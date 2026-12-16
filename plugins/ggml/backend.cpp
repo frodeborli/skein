@@ -8606,6 +8606,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 			const int hit = pl->rg_exec[0] && pl->rg_key[0] == key ? 0 : pl->rg_exec[1] && pl->rg_key[1] == key ? 1 : -1;
 			if (hit >= 0) {
 				done = skein_graph_launch(pl->be, pl->rg_exec[hit]) == 0;
+				if (done && !pl->tp_colls.empty()) tp_arrive(pl->tp_colls.front(), (int64_t)pl->tp_colls.size(), false);   /* (its collectives count as reached: the peers' direct launches wait for them) */
 				pl->rg_stamp = ++graph_clock;
 				pl->rg_last = hit;
 				if (done) pl->rg_replays++;
@@ -8620,7 +8621,7 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 				const int ce = skein_capture_end(pl->be, cs == GGML_STATUS_SUCCESS, &pl->rg_exec[q]);
 				skein_graph_bytes_seen = nullptr;
 				if (tm && ce == 0) fprintf(stderr, "ggml run graph: %d nodes, %.2f MiB of device memory to make it (%.0f bytes a node)\n", ggml_graph_n_nodes(pl->gf), took / 1048576.0, (double)took / std::max(1, ggml_graph_n_nodes(pl->gf)));
-				if (ce == 0 && skein_graph_launch(pl->be, pl->rg_exec[q]) == 0) { pl->rg_key[q] = key; pl->rg_last = q; pl->rg_captures++; pl->rg_stamp = ++graph_clock; done = true; }
+				if (ce == 0 && skein_graph_launch(pl->be, pl->rg_exec[q]) == 0) { pl->rg_key[q] = key; pl->rg_last = q; pl->rg_captures++; pl->rg_stamp = ++graph_clock; done = true; if (!pl->tp_colls.empty()) tp_arrive(pl->tp_colls.front(), (int64_t)pl->tp_colls.size(), false); }
 				else if (ce == 2) {   /* (ternary round 11, issue #6) the device's memory ran out making it: the run computed directly, with no CUDA graph (ggml's
 					                   * own would run out the same way, and ggml aborts the process then); captured again when there is room, three times at most */
 					pl->rg_key[q] = 0;

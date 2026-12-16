@@ -134,3 +134,20 @@ t('tensor parallelism (tp round 3): device collectives (the ggml plugin\'s, thro
     try { $after = $q->compute($G3, $in)[0]->toArray(); } catch (Throwable $e) { check(false, 'the same group after its failure: ' . $e->getMessage()); }
     check($diff($after, $ref[0]) < 1e-4, 'the same group after its failure: ' . $diff($after, $ref[0]));
 });
+
+t('tensor parallelism (stall fix): a Generator over every ggml-cuda device (two or more) with the placement \'tensor\', its first rank held back at the start of each run: the other ranks reach their collective and spin, and must not deadlock the rank that comes late (a device\'s kernel spinning in a collective blocks the driver call of the next kernel its host thread loads, which holds ggml-cuda\'s launch mutex, which the late rank\'s thread needs to launch its own collective: the group stalled for tp_timeout_ms before; now no rank launches a collective before every rank\'s host reached it)', function () {
+    $cuda = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => str_starts_with($d, 'ggml-cuda:')));
+    if (count($cuda) < 2) { echo "     (skipped: it needs two ggml-cuda devices)\n"; return; }
+    $devs = array_map(fn($d) => "ggml:$d", array_slice($cuda, 0, 3));
+    $dir = tp_llama(16, 8);
+    $tokens = function (array $opts) use ($dir, $devs) {
+        $g = new Skein\models\Generator(load($dir, DType::Float32), 64, ['backend' => 'auto', 'devices' => $devs, 'placement' => 'tensor'] + $opts);
+        $got = [];
+        foreach ([range(1, 20), range(40, 47)] as $prompt) { $o = []; foreach ($g->generate($prompt, 10) as $t) $o[] = $t; $got[] = $o; }
+        return $got;
+    };
+    $want = $tokens([]);
+    $t0 = microtime(true);
+    $got = $tokens(['tp_test_delay_rank' => 0, 'tp_test_delay_ms' => 300, 'tp_timeout_ms' => 20000]);
+    check($got === $want && microtime(true) - $t0 < 15, sprintf('%.1f s: %s', microtime(true) - $t0, json_encode($got)));
+});

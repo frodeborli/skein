@@ -43,6 +43,29 @@ TpGroup *tp_group(int64_t id, int k)
 	return g;
 }
 
+bool tp_arrive(const TpColl &c, int64_t n, bool wait)
+{
+	TpGroup *g = tp_group(c.id, c.k);
+	if (!g) return false;
+	const int64_t mine = g->arrived[c.rank].fetch_add(n) + n;
+	if (!wait) return true;
+	auto t0 = std::chrono::steady_clock::now();
+	for (int q = 0; q < c.k; q++)
+		for (int spin = 0; g->arrived[q].load() < mine; spin++) {
+			if (g->err->code) return false;
+			if ((spin & 255) == 255) {
+				int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+				if (ms > c.timeout_ms) {
+					std::lock_guard<std::mutex> l(g_tp_mu);
+					if (!g->err->code) { g->err->waiting = c.rank; g->err->missing = q; g->err->point = c.point; g->err->round = mine; g->err->ms = c.timeout_ms; std::atomic_thread_fence(std::memory_order_seq_cst); g->err->code = 1; }
+					return false;
+				}
+			}
+			std::this_thread::yield();
+		}
+	return true;
+}
+
 bool tp_group_error(int64_t id, char *msg, size_t n)
 {
 	std::lock_guard<std::mutex> l(g_tp_mu);
@@ -65,6 +88,7 @@ extern "C" __attribute__((visibility("default"))) void skein_ggml_tp_reset(int64
 	TpGroup *g = it->second;
 	memset(g->base, 0, 4096 + sizeof(int64_t) * (size_t)g->k * TP_NB);
 	memset(g->host_rounds, 0, sizeof g->host_rounds);
+	for (auto &a : g->arrived) a.store(0);
 	std::atomic_thread_fence(std::memory_order_seq_cst);
 #ifdef SKEIN_GGML_CUDA_KERNELS
 	skein_tp_dev_reset(id);
@@ -105,6 +129,7 @@ bool tp_cpu_collective(const TpColl &c, const TpShape &sh, const float *x, float
 {
 	TpGroup *g = tp_group(c.id, c.k);
 	if (!g) return false;
+	g->arrived[c.rank].fetch_add(1);   /* (a CPU rank's host is its device: the count only, for the GPU ranks' tp_arrive) */
 	const int k = c.k, me = c.rank;
 	int64_t span = 0;   /* the floats of the payload a rank sends: the largest */
 	if (c.kind == 0) span = sh.n;

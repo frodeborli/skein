@@ -89,6 +89,7 @@ struct Group {
 	int64_t timeout_ms = 60000;
 	int late_rank = -1;   /* (option tp_test_late_rank: a test keeps that device from the group's first run: it never arrives) */
 	int fail_rank = -1;   /* (option tp_test_fail_rank: in the group's first run that device fails on its own, before it runs) */
+	int delay_rank = -1; int64_t delay_ms = 0;   /* (options tp_test_delay_rank, tp_test_delay_ms: in every run that device starts that late, the others already running: the launch order of tp_arrive's regression test) */
 	int64_t id = 0;       /* device collectives: the group's id in the ggml plugin (0: host callbacks) */
 	std::mutex mu;
 	std::condition_variable cv;
@@ -975,6 +976,7 @@ std::shared_ptr<TpPlan> make_plan(sk_graph *g, const std::vector<uint32_t> &req,
 	if (!to.empty()) pl->grp->timeout_ms = std::max<int64_t>(1, strtoll(to.c_str(), nullptr, 10));
 	if (!lr.empty()) pl->grp->late_rank = (int)strtol(lr.c_str(), nullptr, 10);
 	if (std::string fr = opt_value(g, "tp_test_fail_rank"); !fr.empty()) pl->grp->fail_rank = (int)strtol(fr.c_str(), nullptr, 10);
+	if (std::string dr = opt_value(g, "tp_test_delay_rank"), dm = opt_value(g, "tp_test_delay_ms"); !dr.empty() && !dm.empty()) { pl->grp->delay_rank = (int)strtol(dr.c_str(), nullptr, 10); pl->grp->delay_ms = strtoll(dm.c_str(), nullptr, 10); }
 	{   /* device collectives (the ggml plugin's, through pinned host memory: tp round 3): every device a ggml device, none listed twice (two parts on one
 		 * device take turns there: one would wait at a collective for the other, which cannot start), unless tp_collectives says 'host' */
 		std::string mode = opt_value(g, "tp_collectives");
@@ -996,7 +998,7 @@ std::shared_ptr<TpPlan> make_plan(sk_graph *g, const std::vector<uint32_t> &req,
 		Part &p = *pp;
 		p.ctx = g->ctx; p.k = k;
 		p.grp = std::make_shared<Group>();
-		p.grp->k = k; p.grp->timeout_ms = pl->grp->timeout_ms; p.grp->late_rank = pl->grp->late_rank; p.grp->fail_rank = pl->grp->fail_rank; p.grp->id = pl->grp->id;
+		p.grp->k = k; p.grp->timeout_ms = pl->grp->timeout_ms; p.grp->late_rank = pl->grp->late_rank; p.grp->fail_rank = pl->grp->fail_rank; p.grp->delay_rank = pl->grp->delay_rank; p.grp->delay_ms = pl->grp->delay_ms; p.grp->id = pl->grp->id;
 		for (auto &a : alias) p.aliased.insert(a.second);
 		if (!p.run(outs)) { fail(SK_E_VALUE, "The placement 'tensor': %s", p.err.c_str()); return nullptr; }
 		res_of_out.assign(req.size(), -1);
@@ -1048,7 +1050,7 @@ std::shared_ptr<TpPlan> make_plan(sk_graph *g, const std::vector<uint32_t> &req,
 		std::vector<std::string> keep;
 		for (const std::string &o : s->options) {
 			std::string kk = o.substr(0, o.find('='));
-			if (kk == "devices" || kk == "placement" || kk == "device" || kk == "tp_timeout_ms" || kk == "tp_test_late_rank" || kk == "tp_test_fail_rank" || kk == "tp_collectives") continue;
+			if (kk == "devices" || kk == "placement" || kk == "device" || kk == "tp_timeout_ms" || kk == "tp_test_late_rank" || kk == "tp_test_fail_rank" || kk == "tp_test_delay_rank" || kk == "tp_test_delay_ms" || kk == "tp_collectives") continue;
 			keep.push_back(o);
 		}
 		if (c != std::string::npos) keep.push_back("device=\"" + dev.substr(c + 1) + "\"");
@@ -1313,6 +1315,7 @@ sk_status tp_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const st
 		ro.async_min_ns = INT64_MAX;
 		ro.flags = 0;   /* (no deferred run, no gathering of calls: every part runs now and is waited for; a device collective's error is read after the run) */
 		if (d == grp.late_rank && run_no == 1) return SK_OK;   /* (the test of a device that never arrives: in the group's first run it does not run at all) */
+		if (d == grp.delay_rank && grp.delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(grp.delay_ms));
 		sk_job *j = nullptr;
 		sk_status s = d == grp.fail_rank && run_no == 1 ? fail(SK_E_DEVICE, "test failure (option tp_test_fail_rank)")
 		                                                : sk_run(pl->shards[(size_t)d], bs[(size_t)d].data(), bs[(size_t)d].size(), &ro, &j);
