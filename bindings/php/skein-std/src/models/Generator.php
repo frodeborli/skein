@@ -14,7 +14,8 @@ use Skein\{Cast, Contiguous, Full, Graph, Reshape};
  * rows up in, block-quantised ones too, in host memory without it, with the same tokens. It still works, with an E_USER_DEPRECATED notice), sampleK (K > 0: the graph also picks the K highest logits on the device, and greedy and sampled decoding both use them: only K numbers
  * and K token ids come back per token; sampling is then limited to the K most likely tokens), prefillChunk (the tokens of the prompt per run, default 512, at most maxLen: halved
  * when a chunk does not fit in the device's memory; 1 feeds the prompt token by token, which is never the default), gdn_state ('f16' or 'f32': the dtype of a gated delta rule
- * model's recurrent states, Qwen3_5::withStateDtype(); default 'f16' for slot pools on ggml-cuda unless the model's numerics are 'exact', else 'f32'; round 93), threads, and
+ * model's recurrent states, Qwen3_5::withStateDtype(); default 'f16' for slot pools on ggml-cuda unless the model's numerics are 'exact', else 'f32'; round 93), pauseMs (slot pools: the longest, in ms, that
+ * a prompt's piece may hold the sequences that decode: the piece's size is the largest whose measured pass is within it; default 300, 0: the chunk always), threads, and
  * any other backend option (Project::add()'s options).
  * Chunks and steps run the same graph, so its weights are on the device once. A backend that compiles per shape (pjrt) sees few sizes:
  * the chunk, then the rest of the prompt in powers of two, then 1.
@@ -230,7 +231,7 @@ final class Generator
         if ($backend === 'ggml' || $backend === 'pjrt') {   // the states live on its device (round 84, pjrt: in host memory, about 22 MB went up and down at every step of Qwen3.5-0.8B)
             $this->device = self::deviceOf($backend, $options['device'] ?? (\Skein\backends()[$backend][0] ?? throw new \RuntimeException("The $backend plugin has no device")));
         }
-        $opts = array_diff_key($options, ['backend' => 1, 'embedInGraph' => 1, 'prefillChunk' => 1, 'sampleK' => 1, 'mtp' => 1, 'mtpDraft' => 1, 'gdn_state' => 1, '_trial' => 1, '_trial_rates' => 1]);
+        $opts = array_diff_key($options, ['backend' => 1, 'embedInGraph' => 1, 'prefillChunk' => 1, 'sampleK' => 1, 'mtp' => 1, 'mtpDraft' => 1, 'gdn_state' => 1, 'pauseMs' => 1, '_trial' => 1, '_trial_rates' => 1]);
         if (($backend === 'ggml' || $backend === 'pjrt') && !isset($opts['devices'])) $opts['device'] = $this->device->name;   // (the device the states are on: the graph's too)
         if ($backend === 'ggml' && !isset($opts['mmq_from']) && ($mf = $model->tuned()[array_key_first($this->tuneAt)]['mmq_from'] ?? [])) {   // (the tuning's kernel choice: plan options)
             $opts['mmq_from'] = implode(',', array_map(fn($t, $b) => Tune::ggmlType($t) . ":$b", array_keys($mf), $mf));
@@ -238,6 +239,7 @@ final class Generator
         if ($backend === 'ggml' && !isset($opts['q4k_mma_rows']) && ($mr = $model->tuned()[array_key_first($this->tuneAt)]['q4k_mma_rows'] ?? null)) $opts['q4k_mma_rows'] = $mr;
         $this->sampleK = (int)($options['sampleK'] ?? 0);
         $this->chunkAsked = (int)($options['prefillChunk'] ?? 512);
+        $this->pauseMs = (float)($options['pauseMs'] ?? $this->pauseMs);
         $this->chunk = max(1, min($maxLen, $this->chunkAsked));
         if (($k = (int)($options['mtp'] ?? 0)) > 0) {
             $d = $options['mtpDraft'] ?? 'q4_k';
@@ -1405,33 +1407,43 @@ final class Generator
     /** (ternary round 12) the sequences of the pools past their prompt (decoding), and the batcher's pass times by tokens as last read */
     private int $decoding = 0;
     private array $passMs = [];
+    /** the longest a prompt's piece may hold the sequences that decode (option pauseMs, ms; 0: no limit) */
+    private float $pauseMs = 300.0;
     private int $passAt = 0;
 
     /**
-     * (ternary round 12, issue #7) The most tokens of a prompt's piece while sequences decode: a decode step and a prompt's pass take turns on the
-     * device (libskein's batcher), so a decoding sequence's tokens are a step and a piece apart, and a smaller piece is a shorter wait. But a pass
-     * has a large fixed cost (the 27B AWQ: 64 tokens 107 ms, 128 143, 256 191, 512 354; a decode step 24 to 60 ms): pieces of 64 took its prompts'
-     * rate to 60% and the first tokens' p95 to three times. So: the smallest of PIECE, 2 PIECE, 4 PIECE ... up to the chunk whose measured rate
-     * (tokens per ms of its passes, the batcher's pass times by tokens) is nine tenths of the chunk's at least; a size not measured yet is taken
-     * once, from the largest down, and so measured; the chunk until it is measured itself
+     * (issue #7) The most tokens of a prompt's piece while sequences decode. A decode step and a prompt's pass take turns on the device (libskein's
+     * batcher), so a decoding sequence's next token comes one prompt pass later: that pass is its pause. The piece is the largest size whose measured pass
+     * (the batcher's pass_ms by tokens, never a constant of a device or a model) is within the pause target (option pauseMs); with no stream decoding
+     * the chunk is used. See pieceForPause(). The times are read at most four times a second (the stats are a document of every plan).
      */
     private function turnPiece(): int
     {
         $now = hrtime(true);
-        if ($now - $this->passAt > 250_000_000) {   // (read at most four times a second: the stats are a document of every plan)
+        if ($now - $this->passAt > 250_000_000) {
             $this->passMs = [];
             foreach ($this->project->stats($this->graph)['batching']['pass_ms'] ?? [] as $k => $ms) $this->passMs[(int)$k] = (float)$ms;
             $this->passAt = $now;
         }
-        $top = self::PIECE;
-        while ($top * 2 <= $this->chunk) $top *= 2;   // (the pieces' sizes are the batcher's buckets of pass times: powers of two from 64)
-        if (($this->passMs[$top] ?? 0) <= 0) return $this->chunk;
-        $want = 0.9 * $top / $this->passMs[$top];
-        $take = $top;
-        for ($s = $top / 2; $s >= self::PIECE; $s /= 2) {
-            $ms = $this->passMs[$s] ?? 0;
+        return self::pieceForPause($this->passMs, $this->chunk, $this->pauseMs);
+    }
+
+    /**
+     * (issue #7) The piece of a prompt that runs between two tokens of the sequences that decode: the largest of PIECE, 2 PIECE, 4 PIECE ... up to
+     * $chunk (the sizes the batcher measures, its buckets of tokens) whose pass time is within $pauseMs, at least PIECE. $passMs maps a size to the
+     * measured time of a pass of that many tokens, in ms (the batcher's stats, 'pass_ms'). A size not measured yet is run once (the smallest first, and
+     * the next only when the one before is within the target), and so measured; $chunk when $pauseMs is 0 or less (no limit).
+     *
+     * @param array<int, float> $passMs measured pass times by tokens
+     */
+    public static function pieceForPause(array $passMs, int $chunk, float $pauseMs): int
+    {
+        if ($pauseMs <= 0 || $chunk <= self::PIECE) return $chunk;
+        $take = self::PIECE;
+        for ($s = self::PIECE; $s <= $chunk; $s *= 2) {
+            $ms = $passMs[$s] ?? 0;
             if ($ms <= 0) return $s;   // (not measured: taken once)
-            if ($s / $ms < $want) break;
+            if ($ms > $pauseMs) break;
             $take = $s;
         }
         return $take;

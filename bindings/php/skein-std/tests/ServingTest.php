@@ -63,3 +63,21 @@ t('generator: the measured max_batch_tokens does not scale a plan\'s fixed tempo
     check($g->maxBatchTokens === 512, "measured after the first prompt: {$g->maxBatchTokens} tokens a run (512 asked)");
     check(count($tokens) === 3, 'tokens');
 });
+
+/* (issue #7) a prompt's piece while sequences decode is sized by the measured pass times: the largest size (64, 128, 256 ...) whose pass is within
+ * the pause target, at least 64; a size not measured yet is run once, the smallest first. A fixed table of pass times stands for the batcher's stats */
+t('generator: the prompt piece while others decode is the largest whose measured pass is within the pause target', function () {
+    $f = Skein\models\Generator::pieceForPause(...);
+    $pass = [1 => 25.0, 64 => 107.0, 128 => 143.0, 256 => 191.0, 512 => 354.0];   // (Qwen3.8-27B AWQ on a 3090)
+    check($f($pass, 512, 200.0) === 256, '200 ms: 256 (' . $f($pass, 512, 200.0) . ')');
+    check($f($pass, 512, 150.0) === 128, '150 ms: 128');
+    check($f($pass, 512, 400.0) === 512, '400 ms: 512');
+    check($f($pass, 512, 50.0) === 64, 'under every pass: the smallest piece, 64');
+    check($f($pass, 320, 400.0) === 256, 'a chunk of 320: 256, the largest size up to it');
+    check($f($pass, 512, 0.0) === 512, 'no target: the chunk');
+    check($f($pass, 64, 10.0) === 64 && $f($pass, 40, 10.0) === 40, 'a chunk of 64 or less: the chunk');
+    check($f([], 512, 200.0) === 64, 'nothing measured: 64 first');
+    check($f([64 => 107.0], 512, 200.0) === 128, '64 measured within the target: 128 is run once');
+    check($f([64 => 107.0, 128 => 300.0], 512, 200.0) === 64, '128 measured over the target: 64, 256 is not tried');
+    check($f($pass, 512, 200.0) === $f($pass + [32 => 5.0, 1024 => 1.0], 512, 200.0), 'other sizes of the table do not matter');
+});
