@@ -56,3 +56,11 @@ t('tokenizer: GGUF byte-level BPE adds a BOS only when the file says so, or by d
     check($enc($meta(['tokenizer.ggml.pre' => 'llama-bpe'])) === [2, 0, 1], 'llama-bpe without the key: BOS');
     check($enc($meta(['tokenizer.ggml.pre' => 'llama-bpe', 'tokenizer.ggml.add_bos_token' => false])) === [0, 1], 'the key false wins');
 });
+
+t('tokenizer: a WordPiece GGUF that names no [CLS] uses the vocabulary\'s own; one without any is refused (regression #9: silently no [CLS])', function () {
+    $meta = ['tokenizer.ggml.model' => 'bert', 'tokenizer.ggml.tokens' => ['[PAD]', '[CLS]', '[SEP]', "\u{2581}hello"], 'tokenizer.ggml.token_type' => [3, 3, 3, 1], 'tokenizer.ggml.seperator_token_id' => 2];
+    check(Skein\tokenizers\Tokenizer::fromGguf($meta)->encode('hello', true) === [1, 3, 2], 'the [CLS] of the vocabulary');
+    $meta['tokenizer.ggml.tokens'] = ['[PAD]', '<a>', '[SEP]', "\u{2581}hello"];
+    try { Skein\tokenizers\Tokenizer::fromGguf($meta); throw new LogicException('no error'); }
+    catch (RuntimeException $e) { check(str_contains($e->getMessage(), '[CLS]'), $e->getMessage()); }
+});

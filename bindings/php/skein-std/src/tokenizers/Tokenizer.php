@@ -139,8 +139,11 @@ final class Tokenizer
             foreach ($meta['tokenizer.ggml.token_type'] ?? [] as $id => $t) if ($t === 3) $added[] = ['id' => $id, 'content' => $tokens[$id]];
             $vocab = [];
             foreach ($tokens as $id => $t) $vocab[$t] ??= $id;
-            return new self(['model' => ['type' => 'WordPiece', 'vocab' => $vocab, 'unk' => $meta['tokenizer.ggml.unknown_token_id'] ?? 100], 'added_tokens' => $added,
-                'cls' => $meta['tokenizer.ggml.cls_token_id'] ?? $meta['tokenizer.ggml.bos_token_id'] ?? null, 'sep' => $meta['tokenizer.ggml.seperator_token_id'] ?? $meta['tokenizer.ggml.eos_token_id'] ?? null]);
+            /* [CLS] and [SEP] as the file names them; newer converters name neither, then the vocabulary's own [CLS] and [SEP] are used (as llama.cpp does); a WordPiece vocabulary without them is refused */
+            $cls = $meta['tokenizer.ggml.cls_token_id'] ?? $meta['tokenizer.ggml.bos_token_id'] ?? $vocab['[CLS]'] ?? null;
+            $sep = $meta['tokenizer.ggml.seperator_token_id'] ?? $meta['tokenizer.ggml.separator_token_id'] ?? $meta['tokenizer.ggml.eos_token_id'] ?? $vocab['[SEP]'] ?? null;
+            if ($cls === null || $sep === null) throw new \RuntimeException('The WordPiece GGUF vocabulary has no ' . ($cls === null ? '[CLS]' : '[SEP]') . ' token and the file names none (tokenizer.ggml.cls_token_id / seperator_token_id): its embeddings cannot be computed correctly');
+            return new self(['model' => ['type' => 'WordPiece', 'vocab' => $vocab, 'unk' => $meta['tokenizer.ggml.unknown_token_id'] ?? 100], 'added_tokens' => $added, 'cls' => $cls, 'sep' => $sep]);
         }
         if (($meta['tokenizer.ggml.model'] ?? '') === 'gemma4') {   /* BPE on raw characters (llama.cpp: a BOS is always added, whatever the file says) */
             $tokens = $meta['tokenizer.ggml.tokens'];

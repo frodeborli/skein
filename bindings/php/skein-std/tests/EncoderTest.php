@@ -36,3 +36,10 @@ t('encoder: Qwen3-Embedding 0.6B (a qwen3 decoder with last-token pooling) embed
         check($dot > 0.999, sprintf('cosine %.7f for %s', $dot, json_encode($i['text'])));
     }
 });
+
+t('encoder: a WordPiece GGUF that names no [CLS] (bge-small, newer converter) encodes with the vocabulary\'s [CLS] and [SEP] (regression #9)', function () {
+    $f = (getenv('SKEIN_EMBED_MODELS') ?: '') . '/bge-small-en-v1.5-q8_0.gguf';
+    if (!is_file($f)) { echo "     (skipped: set SKEIN_EMBED_MODELS to a directory with bge-small-en-v1.5-q8_0.gguf)\n"; return; }
+    $ids = (new Skein\gguf\Weights($f))->tokenizer()->encode('Hello world', true);
+    check($ids === [101, 7592, 2088, 102], json_encode($ids));
+});
