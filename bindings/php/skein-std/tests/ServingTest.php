@@ -22,6 +22,7 @@ t('generator: the default max_batch_tokens measured after the first prompt piece
     check($b1 === 512 && $b4 <= $b1, "the estimate within the budget, at most the chunk asked: $b1 at 1 GB, $b4 at 4 MB");
     check($a4 >= 64 && $a4 < 512, "measured after the first prompt: $a4 tokens a run (the estimate $b4)");
     check($c4 === min(256, $a4), "the prompt's chunk follows it: $c4");
+    check($a4 % 64 === 0, "the measured tokens a run are a multiple of 64 (a piece of the bounded set): $a4");
     check($a1 === 512, "with room: the chunk asked, 512 ($a1; a pass of several prompts' chunks takes memory the plan's values do not count)");
     check($t4 === $t1, 'the same tokens');
 });

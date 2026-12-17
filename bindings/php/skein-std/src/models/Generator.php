@@ -554,6 +554,9 @@ final class Generator
         // values do not count (ggml's temporaries of its products): measured 5325 tokens for the 27B at 16 slots, the first pass of eight prompts'
         // chunks wanted 994 MB more than the device had)
         $tokens = (int)max(min(64, $this->chunkAsked), min($this->chunkAsked, 8192, intdiv(max(0, (int)($mem * 0.9) - $held - $fixed - $this->slots * $this->slotBytes()), max(1, intdiv($values, $n)))));
+        // (a multiple of PIECE, down: the chunk is a run's size, one of the bounded set of plan shapes, and the measure is a ceiling; the 27B's 318 was a
+        // plan of 318 tokens next to the multiples of 64)
+        if ($tokens > self::PIECE) $tokens -= $tokens % self::PIECE;
         if ($tokens === ($this->defaults['max_batch_tokens'] ?? null)) return;
         $this->defaults['max_batch_tokens'] = $tokens;
         $this->seen = -1;   // (sync() applies it at the next call: the prompt's next pieces and the runs' cap)
