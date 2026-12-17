@@ -5138,13 +5138,30 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		for (uint32_t j = 0; j < 4; j++) if (p->steps[s.operands[j]].dtype != SK_FLOAT32) NOC("adamw: Float32 parameters and moments");
 		return true;
 	case SKOP_MATMUL_NBITS:
-		if (attr_i(s, "block_size", 32) != 32) NOC("matmul_nbits: ggml's Q4_0 has blocks of 32");
+		if (attr_i(s, "block_size", 32) % 32) NOC("matmul_nbits: blocks of a multiple of 32 (ggml's Q4_0 has blocks of 32)");
 		for (uint32_t j = 1; j < s.noperands; j++) if (p->steps[s.operands[j]].kind != SK_STEP_PARAM) NOC("matmul_nbits: the weights must be captured tensors (they are repacked once)");
 		return true;
 	default:
 		NOC("%s has no kernel in ggml here", s.op_name ? s.op_name : "the operation");
 	}
 #undef NOC
+}
+
+/* (issue #12) the scales (sdt: Float16 or Float32) and the zero points (nibbles, absent: null) of a 4-bit weight with blocks of blk weights (a multiple of 32), as of blocks
+ * of 32, each repeated blk / 32 times: what ggml's Q4_0 and the plugin's own products read. The weight's 4-bit values are as they are */
+struct Blocks32 { std::shared_ptr<std::vector<uint8_t>> s, z; };
+Blocks32 blocks32(const uint8_t *sb, const uint8_t *zb, int64_t N, int64_t K, int64_t blk, int sdt)
+{
+	const int64_t m = blk / 32, g = K / blk, nb = K / 32, esz = sdt == SK_FLOAT32 ? 4 : 2;
+	Blocks32 b;
+	b.s = std::make_shared<std::vector<uint8_t>>((size_t)(N * nb * esz));
+	if (zb) b.z = std::make_shared<std::vector<uint8_t>>((size_t)((N * nb + 1) / 2), 0);
+	for (int64_t n = 0; n < N; n++) for (int64_t gg = 0; gg < g; gg++) for (int64_t r = 0; r < m; r++) {
+		const int64_t src = n * g + gg, dst = n * nb + gg * m + r;
+		memcpy(b.s->data() + dst * esz, sb + src * esz, esz);
+		if (zb) (*b.z)[dst / 2] |= (uint8_t)(((zb[src / 2] >> (4 * (src & 1))) & 15) << (4 * (dst & 1)));
+	}
+	return b;
 }
 
 /* the GT of a captured tensor of the program that is one of ggml's own device tensors, whole (not a view into one), or nullptr */
@@ -6763,6 +6780,12 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		if (!check && (!qb || !sb || (s.noperands > 3 && !zb))) return no("matmul_nbits: the weights are not in host memory");
 		const int sdt = st(2).dtype;
 		if (sdt != SK_FLOAT16 && sdt != SK_FLOAT32) return no("matmul_nbits: scales of dtype %d", sdt);
+		/* (issue #12) blocks of 64, 128 ... weights (compressed-tensors, GPTQ): the scales and zero points repeated to blocks of 32. The keys of the weights stay those of the
+		 * file's pointers (and the block size): a weight shared by plans is found by them */
+		const int64_t blk = attr_i(s, "block_size", 32);
+		const uint8_t *sb_file = sb, *zb_file = zb;
+		Blocks32 b32;
+		if (blk != 32 && !check) { b32 = blocks32(sb, zb, N, K, blk, sdt); sb = b32.s->data(); zb = zb ? b32.z->data() : nullptr; }
 		/* numerics 'mixed' with the activation quantised to Q8_1 (cast(cast(x, Q8_1), dtype): what skein-std's models write under 'mixed' and
 		 * 'auto'): ggml's integer product of the activation's source and the weight's blocks below, under the contract of 'mixed' (llama.cpp's
 		 * products: the Q5_0/Q4_0 offset is taken with the float sum of the activation) */
@@ -6822,9 +6845,9 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				const int mvr = highest ? 4 : std::min(4, pl->awq_mv_rows);
 				const int64_t Np = skein_awq_rows(K, N);
 				HostFill wf;
-				if (!check) wf = [K, N, Np, qb, sb, zb](uint8_t *d) { par_for(Np, 1, [&](int64_t lo, int64_t hi) { skein_awq_repack(qb, (const uint16_t *)sb, zb, d, K, N, lo, hi); }, K); };
+				if (!check) wf = [K, N, Np, qb, sb, zb, b32](uint8_t *d) { par_for(Np, 1, [&](int64_t lo, int64_t hi) { skein_awq_repack(qb, (const uint16_t *)sb, zb, d, K, N, lo, hi); }, K); };
 				int64_t wne[4] = { (int64_t)skein_awq_bytes(K, N), 1, 1, 1 };
-				char key[96]; snprintf(key, sizeof key, "awq:%p:%p:%p", (const void *)qb, (const void *)sb, (const void *)zb);
+				char key[112]; snprintf(key, sizeof key, "awq:%p:%p:%p:%lld", (const void *)qb, (const void *)sb_file, (const void *)zb_file, (long long)blk);
 				ggml_tensor *wt = host_weight(GGML_TYPE_I8, wne, std::move(wf), key);
 				ggml_tensor *xa = cont(f32(aq ? v[p->steps[xs.operands[0]].operands[0]].t : O(0).t));
 				xa = ggml_reshape_2d(g, xa, K, ggml_nelements(xa) / K);
@@ -6840,7 +6863,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 #endif
 		if ((!float_qmm && !aq) || sdt != SK_FLOAT16) {   /* (q - z) s in Float32 (the decomposition's weight, exactly) as a dense Float32 weight: ggml-cuda and ggml-cpu quantise the activation of a Q4_0 product, and Q4_0's scale is Float16 */
 			HostFill wf;
-			if (!check) wf = [N, K, nb, qb, sb, zb, sdt](uint8_t *d) { par_for(N * K, K, [&](int64_t lo, int64_t hi) { for (int64_t n = lo / K; n < hi / K; n++) for (int64_t kk = 0; kk < K; kk++) {
+			if (!check) wf = [N, K, nb, qb, sb, zb, sdt, b32](uint8_t *d) { par_for(N * K, K, [&](int64_t lo, int64_t hi) { for (int64_t n = lo / K; n < hi / K; n++) for (int64_t kk = 0; kk < K; kk++) {
 				int64_t e = n * K + kk, idx = n * nb + kk / 32;
 				int q = (qb[e / 2] >> (4 * (e & 1))) & 15, z = zb ? (zb[idx / 2] >> (4 * (idx & 1))) & 15 : 8;
 				float sc;
@@ -6851,7 +6874,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			} }); };
 			int64_t wne[4] = { K, N, 1, 1 }, ne[4];
 			ggml_tensor *xa = f32(cont(O(0).t));
-			char key[96]; snprintf(key, sizeof key, "nbd:%p:%p:%p", (const void *)qb, (const void *)sb, (const void *)zb);
+			char key[112]; snprintf(key, sizeof key, "nbd:%p:%p:%p:%lld", (const void *)qb, (const void *)sb_file, (const void *)zb_file, (long long)blk);
 			ggml_tensor *y = ggml_mul_mat(g, host_weight(GGML_TYPE_F32, wne, std::move(wf), key), ggml_reshape_2d(g, xa, K, ggml_nelements(xa) / K));
 			ggml_mul_mat_set_prec(y, GGML_PREC_F32);
 			if (!ne_of(s, ne)) return false;
@@ -6864,9 +6887,9 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		const ggml_type wtype = !zb ? GGML_TYPE_Q4_0 : aq ? GGML_TYPE_Q4_1 : GGML_TYPE_Q5_0;
 		const size_t bb = ggml_type_size(wtype);
 		int64_t wne[4] = { K, N, 1, 1 };
-		char wkey_[96]; snprintf(wkey_, sizeof wkey_, "nb:%p:%p:%p", (const void *)qb, (const void *)sb, (const void *)zb);
+		char wkey_[112]; snprintf(wkey_, sizeof wkey_, "nb:%p:%p:%p:%lld", (const void *)qb, (const void *)sb_file, (const void *)zb_file, (long long)blk);
 		HostFill wbytes;
-		if (!check && !have_weight(wtype, wne, wkey_)) wbytes = [N, K, nb, bb, wtype, qb, sb, zb](uint8_t *d) { par_for(N * nb * 32, nb * 32, [&](int64_t lo, int64_t hi) { for (int64_t n = lo / (nb * 32); n < hi / (nb * 32); n++) for (int64_t b = 0; b < nb; b++) {
+		if (!check && !have_weight(wtype, wne, wkey_)) wbytes = [N, K, nb, bb, wtype, qb, sb, zb, b32](uint8_t *d) { par_for(N * nb * 32, nb * 32, [&](int64_t lo, int64_t hi) { for (int64_t n = lo / (nb * 32); n < hi / (nb * 32); n++) for (int64_t b = 0; b < nb; b++) {
 			int64_t idx = n * nb + b;
 			uint8_t *blk = d + (size_t)idx * bb;
 			memcpy(blk, sb + idx * 2, 2);   /* d = s (Float16) */
