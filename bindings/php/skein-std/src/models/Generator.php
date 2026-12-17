@@ -15,7 +15,8 @@ use Skein\{Cast, Contiguous, Full, Graph, Reshape};
  * and K token ids come back per token; sampling is then limited to the K most likely tokens), prefillChunk (the tokens of the prompt per run, default 512, at most maxLen: halved
  * when a chunk does not fit in the device's memory; 1 feeds the prompt token by token, which is never the default), gdn_state ('f16' or 'f32': the dtype of a gated delta rule
  * model's recurrent states, Qwen3_5::withStateDtype(); default 'f16' for slot pools on ggml-cuda unless the model's numerics are 'exact', else 'f32'; round 93), pauseMs (slot pools: the longest, in ms, that
- * a prompt's piece may hold the sequences that decode: the piece's size is the largest whose measured pass is within it; default 300, 0: the chunk always), threads, and
+ * a prompt's piece may hold the sequences that decode: the piece's size is the largest whose measured pass is within it; default 300, 0: the chunk always), prewarm (slot pools: false
+ * turns prewarm() off, as does the environment variable SKEIN_NO_PREWARM), threads, and
  * any other backend option (Project::add()'s options).
  * Chunks and steps run the same graph, so its weights are on the device once. A backend that compiles per shape (pjrt) sees few sizes:
  * the chunk, then the rest of the prompt in powers of two, then 1.
@@ -35,11 +36,12 @@ use Skein\{Cast, Contiguous, Full, Graph, Reshape};
  * @property-read int $prepared (ternary round 10) slot pools: the decode steps' prepared calls made (Project::prepare()); a sequence's steps reuse them
  * @property-read int $deviceSteps (round 96) slot pools: the decode steps queued on the device by a sequence generating alone (the device-resident loop)
  * @property-read int $maxBatchTokens slot pools: the tokens of a coalesced run at most (0: no cap)
+ * @property-read int $prewarmPlans (issue #7) the plans prewarm() has prepared
  */
 final class Generator
 {
     /** the counters above, read-only outside the class (the properties are private: written only here) */
-    private const READABLE = ['position', 'chunk', 'rounds', 'accepted', 'slots', 'admitted', 'maxBatchTokens', 'deviceSteps', 'prepared'];
+    private const READABLE = ['position', 'chunk', 'rounds', 'accepted', 'slots', 'admitted', 'maxBatchTokens', 'deviceSteps', 'prepared', 'prewarmPlans'];
 
     public function __get(string $name): int
     {
@@ -231,7 +233,7 @@ final class Generator
         if ($backend === 'ggml' || $backend === 'pjrt') {   // the states live on its device (round 84, pjrt: in host memory, about 22 MB went up and down at every step of Qwen3.5-0.8B)
             $this->device = self::deviceOf($backend, $options['device'] ?? (\Skein\backends()[$backend][0] ?? throw new \RuntimeException("The $backend plugin has no device")));
         }
-        $opts = array_diff_key($options, ['backend' => 1, 'embedInGraph' => 1, 'prefillChunk' => 1, 'sampleK' => 1, 'mtp' => 1, 'mtpDraft' => 1, 'gdn_state' => 1, 'pauseMs' => 1, '_trial' => 1, '_trial_rates' => 1]);
+        $opts = array_diff_key($options, ['backend' => 1, 'embedInGraph' => 1, 'prefillChunk' => 1, 'sampleK' => 1, 'mtp' => 1, 'mtpDraft' => 1, 'gdn_state' => 1, 'pauseMs' => 1, 'prewarm' => 1, '_trial' => 1, '_trial_rates' => 1]);
         if (($backend === 'ggml' || $backend === 'pjrt') && !isset($opts['devices'])) $opts['device'] = $this->device->name;   // (the device the states are on: the graph's too)
         if ($backend === 'ggml' && !isset($opts['mmq_from']) && ($mf = $model->tuned()[array_key_first($this->tuneAt)]['mmq_from'] ?? [])) {   // (the tuning's kernel choice: plan options)
             $opts['mmq_from'] = implode(',', array_map(fn($t, $b) => Tune::ggmlType($t) . ":$b", array_keys($mf), $mf));
@@ -240,6 +242,7 @@ final class Generator
         $this->sampleK = (int)($options['sampleK'] ?? 0);
         $this->chunkAsked = (int)($options['prefillChunk'] ?? 512);
         $this->pauseMs = (float)($options['pauseMs'] ?? $this->pauseMs);
+        $this->prewarmOn = ($options['prewarm'] ?? true) && !getenv('SKEIN_NO_PREWARM');
         $this->chunk = max(1, min($maxLen, $this->chunkAsked));
         if (($k = (int)($options['mtp'] ?? 0)) > 0) {
             $d = $options['mtpDraft'] ?? 'q4_k';
@@ -771,6 +774,7 @@ final class Generator
         $this->freeSlots = array_merge($this->freeSlots, $slots);
         sort($this->freeSlots);
         $this->wakeSlotWaiter();
+        if ($this->active === 0) foreach ($this->idleWaiters as $pair) fwrite($pair[1], 'x');   // (prewarm() goes on)
     }
 
     /** the first waiting generate() goes on when its slots are free */
@@ -1447,6 +1451,94 @@ final class Generator
             $take = $s;
         }
         return $take;
+    }
+
+    private bool $prewarmOn = true;
+    private bool $prewarmed = false;
+    /** the plans prewarm() has prepared */
+    private int $prewarmPlans = 0;
+    /** @var list<array{resource, resource}> socket pairs of prewarm() waiting for the Generator to be idle (written by releaseSlots() when no sequence is left) */
+    private array $idleWaiters = [];
+
+    /**
+     * (issue #7) Prepares in idle time the plans a prompt's pieces will need, so that a prompt of a length not seen before does not compile (the 27B:
+     * about 70 plans of 0.3 s each; a new length took 1 s on the first request). Call it once after the model is loaded, in a Fiber of the application's
+     * loop (Skein\setup_async()): `$loop->spawn(fn() => $gen->prewarm())`. The Generator has no loop of its own to run it in.
+     *
+     * The plans are the bounded set the pieces come in: the chunk and the multiples of 64 up to it, and the lengths 2 to 63 of a prompt's last piece, plus the decode
+     * step. Each is made by running a piece of dummy tokens through a free
+     * slot (the pools are written, as any sequence's run does; a slot starts a sequence from its first position), one plan at a time, and only while no
+     * sequence is running or waiting: a request that arrives waits for the plan being prepared (a compile on the calling thread, about 0.3 s, then the
+     * run) and for nothing more, and the next plan waits until the Generator is idle again (the fiber suspends). A plan that is made holds what any
+     * plan holds and nothing else: the dummy pieces' inputs are freed after each. The sizes of the coalesced passes of several prompts and of decode
+     * rows (2, 4, 8, 16) are not prepared.
+     *
+     * Once for the Generator; turned off by the option prewarm => false or the environment variable SKEIN_NO_PREWARM. Without a fiber with a waiter it
+     * cannot yield and does nothing. @return int the plans prepared by this call
+     */
+    public function prewarm(): int
+    {
+        if ($this->slots < 1 || $this->bucketed || !$this->prewarmOn || $this->prewarmed || \Skein\waiter() === null || \Fiber::getCurrent() === null) return 0;
+        $this->prewarmed = true;
+        $made = 0;
+        try {
+            if ($this->measureTokens) {   // (the first piece of a prompt measures max_batch_tokens, and so the chunk: the set follows it)
+                if (!$this->prewarmRun(min(self::PIECE, $this->chunk))) return $made;
+                $made++;
+                $this->prewarmPlans++;
+            }
+            $this->sync();
+            $sizes = [];
+            for ($t = intdiv($this->chunk, self::PIECE) * self::PIECE; $t >= self::PIECE; $t -= self::PIECE) $sizes[] = $t;
+            if ($this->chunk % self::PIECE !== 0) array_unshift($sizes, $this->chunk);
+            $todo = [1, ...$sizes];   // (a piece that does not end a prompt runs the same plan as one that does: both write the next token)
+            for ($t = min(self::PIECE - 1, $this->chunk); $t >= 2; $t--) if (!in_array($t, $sizes, true)) $todo[] = $t;
+            foreach ($todo as $t) {
+                if ($t > $this->maxLen) continue;
+                if (!$this->prewarmRun($t)) return $made;
+                $made++;
+                $this->prewarmPlans++;
+            }
+        } catch (\Throwable $e) {   // (a plan the device cannot hold, or a failed compile: the request that needs it reports it)
+        }
+        return $made;
+    }
+
+    /** one plan of prewarm(): when idle, a piece of $t dummy tokens through a free slot. false: no fiber to wait in */
+    private function prewarmRun(int $t): bool
+    {
+        while ($this->active > 0 || $this->slotWaiters || !$this->freeSlots) {   // (a request is here: wait until the Generator is idle)
+            if (!$this->waitOnPair($this->idleWaiters, false)) return false;
+        }
+        $slot = array_shift($this->freeSlots);
+        $seq = (object)['position' => 0, 'slotT' => self::scalar($slot), 'posT' => self::scalar(0), 'nextT' => self::scalar(0), 'topV' => null, 'topI' => null, 'logitsT' => null, 'into' => []];
+        try {
+            $this->runInSlot($seq, array_fill(0, $t, 0), 'none');
+        } finally {
+            if ($seq->batched ?? false) $this->project->leave($this->graph);
+            $this->releaseSlots([$slot]);
+        }
+        $tmp = [];
+        return $this->waitOnPair($tmp, true);   // (a turn for the fibers that run now: a request that came meanwhile starts, and prewarm() sees it)
+    }
+
+    /** the fiber waits through the waiter on a socket pair kept in $list (written to wake it), or at once ($now) for the loop's turn; false: no fiber to wait in */
+    private function waitOnPair(array &$list, bool $now): bool
+    {
+        $waiter = \Skein\waiter();
+        if ($waiter === null || \Fiber::getCurrent() === null) return false;
+        $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        stream_set_blocking($pair[0], false);
+        $list[] = $pair;
+        if ($now) fwrite($pair[1], 'x');
+        try {
+            $waiter($pair[0]);
+        } finally {
+            foreach ($list as $i => $p) if ($p === $pair) array_splice($list, $i, 1);
+            fclose($pair[0]);
+            fclose($pair[1]);
+        }
+        return true;
     }
 
     /** the tokens of the last run of a prompt of $n tokens (piece() from its start) */

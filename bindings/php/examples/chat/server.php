@@ -68,6 +68,7 @@ $run = function (Fiber $f, $value = null) use (&$waiting) {
     unset($waiting[spl_object_id($f)]);
     if (!$f->isTerminated()) $waiting[spl_object_id($f)] = [$f, $s];
 };
+$run(new Fiber(fn() => $gen->prewarm()));   // the plans of the prompt pieces, prepared while no request is here (it waits for idle when one comes)
 while (true) {
     $r = [$server];
     foreach ($waiting as [$f, $s]) $r[] = $s;

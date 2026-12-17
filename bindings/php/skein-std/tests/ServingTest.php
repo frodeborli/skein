@@ -81,3 +81,76 @@ t('generator: the prompt piece while others decode is the largest whose measured
     check($f([64 => 107.0, 128 => 300.0], 512, 200.0) === 64, '128 measured over the target: 64, 256 is not tried');
     check($f($pass, 512, 200.0) === $f($pass + [32 => 5.0, 1024 => 1.0], 512, 200.0), 'other sizes of the table do not matter');
 });
+
+/* (issue #7) prewarm(): the plans of a prompt's pieces prepared in idle time, in a fiber, one at a time. The tiny model on ggml-cpu, 2 slots, a chunk of 128:
+ * the set is the decode step, 128 and 64, and the lengths 2 to 63: 65 plans */
+$prewarmLoop = function (array $fibers) {   // (a plain scheduler: a fiber waits by suspending with its stream; started in the given order)
+    $fib = $streams = [];
+    foreach ($fibers as $k => $f) { $fib[$k] = $f; $streams[$k] = $f->start(); if ($f->isTerminated()) unset($fib[$k], $streams[$k]); }
+    while ($fib) {
+        $r = $streams; $w = $e = null;
+        if (!stream_select($r, $w, $e, 60)) throw new RuntimeException('timeout');
+        foreach ($r as $k => $_) { $s = $fib[$k]->resume(); if ($fib[$k]->isTerminated()) unset($fib[$k], $streams[$k]); else $streams[$k] = $s; }
+    }
+};
+$prewarmGen = function (array $opts = []) {
+    $m = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', project: new Skein\Project(['ggml-cpu:0'], backend: 'ggml'), slots: 2, settings: ['maxBatchTokens' => 128]);
+    return new Skein\models\Generator($m, 400, ['backend' => 'ggml', 'device' => 'ggml-cpu:0', 'prefillChunk' => 128] + $opts);
+};
+t('generator: prewarm() prepares the plans of the pieces; a prompt of a new length then makes none, with the tokens it has without (ggml-cpu)', function () use ($prewarmLoop, $prewarmGen) {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
+    $prompt = fn($n) => array_map(fn($i) => 5 + ($i * 7) % 90, range(1, $n));
+    $cold = $prewarmGen();
+    $want = [];
+    foreach ([77, 150, 301] as $n) $want[$n] = iterator_to_array($cold->generate($prompt($n), 4), false);
+    $g = $prewarmGen();
+    Skein\setup_async(fn($s) => Fiber::suspend($s));
+    $made = 0;
+    $prewarmLoop([new Fiber(function () use ($g, &$made) { $made = $g->prewarm(); })]);
+    $plans = count($g->stats()['plans']);
+    $got = [];
+    $prewarmLoop([new Fiber(function () use ($g, $prompt, &$got) { foreach ([77, 150, 301] as $n) $got[$n] = iterator_to_array($g->generate($prompt($n), 4), false); })]);
+    Skein\reset_async();
+    check($made === $g->prewarmPlans && $made === 65, "prewarm() prepared $made plans (the decode step, 2 sizes of piece, lengths 2 to 63)");
+    check(count($g->stats()['plans']) === $plans, 'prompts of 77, 150 and 301 tokens made no plan: ' . (count($g->stats()['plans']) - $plans));
+    check($got === $want, 'the tokens are those of a Generator that did not prewarm');
+    check($g->prewarm() === 0, 'prewarm() is done once');
+});
+
+t('generator: prewarm() yields to a request: it waits for the Generator to be idle, and goes on after (ggml-cpu)', function () use ($prewarmLoop, $prewarmGen) {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
+    $g = $prewarmGen();
+    Skein\setup_async(fn($s) => Fiber::suspend($s));
+    $at = [];
+    $made = 0;
+    $pre = new Fiber(function () use ($g, &$made) { $made = $g->prewarm(); });
+    $req = new Fiber(function () use ($g, &$at) {   // (arrives when prewarm() has made 3 plans: it holds the Generator until its last token)
+        $at['start'] = $g->prewarmPlans;
+        foreach ($g->generate(array_map(fn($i) => 5 + ($i * 7) % 90, range(1, 100)), 6) as $_) $at['last'] = $g->prewarmPlans;
+        $at['end'] = $g->prewarmPlans;
+    });
+    // prewarm() runs its first plans; the request's fiber is started by the loop below once 3 are made
+    $fib = ['pre' => $pre]; $streams = ['pre' => $pre->start()];
+    while ($fib) {
+        if (!isset($at['start']) && $g->prewarmPlans >= 3) { $fib['req'] = $req; $streams['req'] = $req->start(); }
+        $r = $streams; $w = $e = null;
+        if ($r && !stream_select($r, $w, $e, 60)) throw new RuntimeException('timeout');
+        foreach ($r as $k => $_) { $s = $fib[$k]->resume(); if ($fib[$k]->isTerminated()) unset($fib[$k], $streams[$k]); else $streams[$k] = $s; }
+    }
+    Skein\reset_async();
+    check(isset($at['end']) && $at['end'] - $at['start'] <= 1, 'while the request ran prewarm() made at most the plan it was in: ' . json_encode($at));
+    check($made === 65 && $g->prewarmPlans === $made, "and it went on when the Generator was idle again: $made plans in all");
+});
+
+t('generator: prewarm is off with the option prewarm => false and with SKEIN_NO_PREWARM (ggml-cpu)', function () use ($prewarmLoop, $prewarmGen) {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
+    $off = $prewarmGen(['prewarm' => false]);
+    putenv('SKEIN_NO_PREWARM=1');
+    $env = $prewarmGen();
+    putenv('SKEIN_NO_PREWARM');
+    Skein\setup_async(fn($s) => Fiber::suspend($s));
+    $made = [];
+    $prewarmLoop([new Fiber(function () use ($off, $env, &$made) { $made = [$off->prewarm(), $env->prewarm()]; })]);
+    Skein\reset_async();
+    check($made === [0, 0] && $off->prewarmPlans === 0 && !$off->stats()['plans'] && !$env->stats()['plans'], 'no plan prepared: ' . json_encode($made));
+});
