@@ -536,11 +536,16 @@ final class Generator
     private function measureBatchTokens(int $n): void
     {
         $this->measureTokens = false;
-        $values = $held = 0;
+        $values = $held = $fixed = 0;
         foreach ($this->project->stats($this->graph)['plans'] ?? [] as $pl) {
             $bi = $pl['backend_info'] ?? [];
             if (!isset($bi['graph_bytes'], $bi['held_bytes'])) continue;
-            $values = max($values, (int)$bi['graph_bytes'] + (int)($bi['temp_bytes'] ?? 0) + (int)($bi['scratch_bytes'] ?? 0));   // (the largest: the piece's; the decode steps' are smaller. With its operations' temporaries)
+            // (the largest: the piece's; the decode steps' are smaller. With its operations' temporaries, but not their fixed part (ggml-cuda: 128 MiB of
+            // workspaces and a weight's copy, which do not grow with the tokens: over the 64 tokens of the first piece they made 2 MiB a token, and the 27B
+            // at 16 slots 222 tokens a run, its prompts in pieces of 222: 441 tokens a second against 698 with 512)
+            $fix = (int)($bi['temp_fixed_bytes'] ?? 0);
+            $values = max($values, (int)$bi['graph_bytes'] + (int)($bi['temp_bytes'] ?? 0) - $fix + (int)($bi['scratch_bytes'] ?? 0));
+            $fixed = max($fixed, $fix);
             $held = max($held, (int)$bi['held_bytes']);
         }
         $mem = $this->deviceMemory($this->slotArgs[0]);
@@ -548,7 +553,7 @@ final class Generator
         // (at most a prompt's chunk: a pass of several prompts' chunks gains little once the device is busy with one, and takes memory the plan's
         // values do not count (ggml's temporaries of its products): measured 5325 tokens for the 27B at 16 slots, the first pass of eight prompts'
         // chunks wanted 994 MB more than the device had)
-        $tokens = (int)max(min(64, $this->chunkAsked), min($this->chunkAsked, 8192, intdiv(max(0, (int)($mem * 0.9) - $held - $this->slots * $this->slotBytes()), max(1, intdiv($values, $n)))));
+        $tokens = (int)max(min(64, $this->chunkAsked), min($this->chunkAsked, 8192, intdiv(max(0, (int)($mem * 0.9) - $held - $fixed - $this->slots * $this->slotBytes()), max(1, intdiv($values, $n)))));
         if ($tokens === ($this->defaults['max_batch_tokens'] ?? null)) return;
         $this->defaults['max_batch_tokens'] = $tokens;
         $this->seen = -1;   // (sync() applies it at the next call: the prompt's next pieces and the runs' cap)

@@ -45,3 +45,20 @@ t('generator: prompts of 32 lengths run in pieces of 10 sizes, a plan each (ggml
     foreach ([69, 645, 1041] as $n) $same += $whole->generate(array_map(fn($i) => 5 + ($i * 7) % 90, range(1, $n)), 1)->current() === $first[$n];
     check($same === 3, "the first tokens of 69, 645 and 1041 tokens are those of the prompt in one run ($same of 3)");
 });
+
+/* (issue #7) the measured max_batch_tokens leaves out the part of a plan's temporaries that does not grow with the tokens (ggml-cuda: 128 MiB of
+ * workspaces, a weight's copy). Counted per token over the 64 tokens of the first prompt piece it made 2 MiB a token: Qwen3.8-27B at 16 slots got 222
+ * tokens a run (its prompts in pieces of 222: 441 tokens a second against 698 with 512). Here the tiny model under a 1 GB budget on ggml-cuda: the
+ * room is a few hundred MB, the tokens' own values are kilobytes */
+t('generator: the measured max_batch_tokens does not scale a plan\'s fixed temporaries per token (ggml-cuda)', function () {
+    $dev = null;
+    foreach (Skein\backends()['ggml'] ?? [] as $d) if (str_starts_with($d, 'ggml-cuda')) { $dev = $d; break; }
+    if ($dev === null) { echo "     (skipped: no ggml-cuda)\n"; return; }
+    $p = new Skein\Project([$dev], backend: 'ggml');
+    $p->setBudget($dev, '1G');
+    $m = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', project: $p, slots: 2);
+    $g = new Skein\models\Generator($m, 256, ['backend' => 'ggml', 'device' => $dev]);
+    $tokens = iterator_to_array($g->generate(range(5, 104), 3), false);
+    check($g->maxBatchTokens === 512, "measured after the first prompt: {$g->maxBatchTokens} tokens a run (512 asked)");
+    check(count($tokens) === 3, 'tokens');
+});
