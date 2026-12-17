@@ -37,6 +37,17 @@ t('encoder: Qwen3-Embedding 0.6B (a qwen3 decoder with last-token pooling) embed
     }
 });
 
+t('encoder: embed() on a ggml device moves the result to the host itself (regression #8: "its memory is not host accessible"); an encoder and a decoder embedder', function () {
+    $d = getenv('SKEIN_EMBED_MODELS') ?: '';
+    if (!is_file("$d/all-MiniLM-L6-v2.F16.gguf")) { echo "     (skipped: set SKEIN_EMBED_MODELS to a directory with all-MiniLM-L6-v2.F16.gguf and Qwen3-Embedding-0.6B-Q8_0.gguf)\n"; return; }
+    $o = ['backend' => 'ggml', 'device' => getenv('SKEIN_DEVICE') ?: 'ggml-cpu:0'];
+    $v = Skein\models\encoder("$d/all-MiniLM-L6-v2.F16.gguf", $o)->embed('Hello');
+    check(count($v) === 384 && abs(array_sum(array_map(fn($x) => $x * $x, $v)) - 1) < 1e-4, 'MiniLM: 384 floats, unit norm');
+    if (!is_file("$d/Qwen3-Embedding-0.6B-Q8_0.gguf")) return;
+    $v = Skein\models\decoder_embedder("$d/Qwen3-Embedding-0.6B-Q8_0.gguf", $o)->embed('Hello');
+    check(count($v) === 1024 && abs(array_sum(array_map(fn($x) => $x * $x, $v)) - 1) < 1e-4, 'Qwen3-Embedding: 1024 floats, unit norm');
+});
+
 t('encoder: a WordPiece GGUF that names no [CLS] (bge-small, newer converter) encodes with the vocabulary\'s [CLS] and [SEP] (regression #9)', function () {
     $f = (getenv('SKEIN_EMBED_MODELS') ?: '') . '/bge-small-en-v1.5-q8_0.gguf';
     if (!is_file($f)) { echo "     (skipped: set SKEIN_EMBED_MODELS to a directory with bge-small-en-v1.5-q8_0.gguf)\n"; return; }
