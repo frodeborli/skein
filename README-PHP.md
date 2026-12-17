@@ -91,6 +91,11 @@ Add `-DGGML_CUDA=ON` (the CUDA toolkit) and/or `-DGGML_VULKAN=ON` (the Vulkan SD
 `-DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_BLAS=OFF -DGGML_ACCELERATE=OFF -DCMAKE_BUILD_RPATH=@loader_path` (Metal; ggml-cpu then sums
 as on Linux).
 
+A ggml with CUDA (or Vulkan) does not load on a machine without that GPU's driver (a container without `--gpus`: `libcuda.so.1` is missing), and
+the plugin with it. To ship one package for GPU servers and laptops, also build ggml without the GPU backends (a second `ggml-build-cpu` with the CPU
+flags above) and pass `-DSKEIN_GGML_FALLBACK_LIB_DIR=$PWD/ggml-build-cpu/bin` to step 4: it builds `libskein-fallback-ggml.so` beside the plugin,
+which libskein loads, CPU only, when `libskein-backend-ggml.so` does not load.
+
 **4. libskein, the ggml plugin, ext-buffers and ext-skein:**
 
 ```sh

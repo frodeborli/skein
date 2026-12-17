@@ -5275,7 +5275,7 @@ GenKernel *gen_kernel_get(const sk_step &s, int d, const std::vector<int32_t> &h
 	k->row_elems.assign(oe->u.ints.data, oe->u.ints.data + oe->u.ints.count);
 	for (int64_t e : k->row_elems) k->row_total += e;
 	k->cuda_dev = cdev;
-	char err[600] = "";
+	[[maybe_unused]] char err[600] = "";
 	if (k->threads <= 0 || k->row_total <= 0) { why = "a generated kernel's launch shape is out of range"; failed[key] = why; return nullptr; }
 	if (vk) {
 #ifdef SKEIN_GGML_VULKAN_KERNELS
@@ -7664,7 +7664,7 @@ constexpr uint64_t GRAPH_NODE_BYTES = 3072, GRAPH_BASE_BYTES = 2u << 20, GRAPH_B
 uint64_t graph_bytes(const Plan *pl) { return pl->gf ? GRAPH_BASE_BYTES + GRAPH_NODE_BYTES * (uint64_t)ggml_graph_n_nodes(pl->gf) : 0; }
 uint64_t graph_held(const Plan *pl) { return (uint64_t)((pl->rg_exec[0] != nullptr) + (pl->rg_exec[1] != nullptr)) * graph_bytes(pl); }
 /* whether the device has the free memory to make a graph of the plan's run now */
-bool graph_room(Plan *pl)
+[[maybe_unused]] bool graph_room(Plan *pl)
 {
 	size_t fr = 0, tot = 0;
 	ggml_backend_dev_memory(devs[pl->dev].dev, &fr, &tot);
@@ -7674,10 +7674,10 @@ bool graph_room(Plan *pl)
 std::mutex graph_mu;
 std::set<Plan *> graph_plans;   /* the plans that hold or held a run graph (graph_mu) */
 std::atomic<uint64_t> graph_clock{0};
-void graph_plan_gone(Plan *pl) { std::lock_guard<std::mutex> lk(graph_mu); graph_plans.erase(pl); }
+[[maybe_unused]] void graph_plan_gone(Plan *pl) { std::lock_guard<std::mutex> lk(graph_mu); graph_plans.erase(pl); }
 /* room within the device's graph budget for one more graph of pl: the graphs of the plans on its device that ran least recently are let go (made
  * again when they run again) until it fits; false when it cannot (pl's own are the budget). The device's lock is held: no plan of the device runs */
-bool graph_make_room(Plan *pl)
+[[maybe_unused]] bool graph_make_room(Plan *pl)
 {
 	std::lock_guard<std::mutex> lk(graph_mu);
 	const uint64_t budget = pl->graph_budget ? pl->graph_budget : GRAPH_BUDGET, need = pl->rg_exec[0] && pl->rg_exec[1] ? 0 : graph_bytes(pl);   /* (both made: one is replaced) */
@@ -7691,7 +7691,9 @@ bool graph_make_room(Plan *pl)
 		}
 		if (held + need <= budget) { graph_plans.insert(pl); return true; }
 		if (!old) return false;
+#ifdef SKEIN_GGML_CUDA_KERNELS   /* (a build without ggml-cuda holds no run graph: this loop is not reached) */
 		for (int q = 0; q < 2; q++) { skein_graph_free(old->rg_exec[q]); old->rg_exec[q] = nullptr; old->rg_key[q] = 0; }
+#endif
 		old->graph_lets++;
 	}
 }
@@ -7746,7 +7748,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 		}
 		if (gen_kernel_op(custom_params(t).userdata)) {   /* (compiler round 1) a generated kernel */
 			const GenKernel *gk = (const GenKernel *)custom_params(t).userdata;
-			int64_t rows = ggml_nelements(t) / gk->row_total;   /* (the node holds rows * row_total elements: gen_kernel) */
+			[[maybe_unused]] int64_t rows = ggml_nelements(t) / gk->row_total;   /* (the node holds rows * row_total elements: gen_kernel) */
 			if (gk->vulkan) {   /* (vulkan round 1) its operands' and results' buffers' addresses, on ggml-vulkan's queue */
 #ifdef SKEIN_GGML_VULKAN_KERNELS
 				ggml_tensor *ts[GGML_MAX_SRC + 32];

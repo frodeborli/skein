@@ -62,8 +62,21 @@ void load_plugin(const std::string &path)
 	for (const std::string &p : loaded_paths) if (p == path) return;
 	loaded_paths.push_back(path);
 	dl = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-	/* (warnings: a plugin that does not load leaves its devices out, and nothing else would say why) */
-	if (!dl) { host_log(SK_HINT_WARNING, (std::string("the plugin ") + path + " does not load: " + dlerror()).c_str()); return; }
+	/* (issue #15) a plugin whose libraries are missing (the ggml plugin of a build with CUDA on a machine without the NVIDIA driver) has a fallback
+	 * built without them beside it: <dir>/libskein-backend-<name>.so, <dir>/libskein-fallback-<name>.so */
+	if (!dl) {
+		std::string why = dlerror(), fb;
+		size_t slash = path.rfind('/'), at = path.find("libskein-backend-", slash == std::string::npos ? 0 : slash + 1);
+		struct stat st;
+		if (at != std::string::npos) fb = path.substr(0, at) + "libskein-fallback-" + path.substr(at + 17);
+		if (!fb.empty() && stat(fb.c_str(), &st) == 0) {
+			dl = dlopen(fb.c_str(), RTLD_NOW | RTLD_LOCAL);
+			if (dl) host_log(SK_HINT_HINT, (std::string("the plugin ") + path + " does not load (" + why + "): its fallback " + fb + " is used").c_str());
+			else why += "; its fallback " + fb + " does not load either: " + dlerror();
+		}
+		/* (warnings: a plugin that does not load leaves its devices out, and nothing else would say why) */
+		if (!dl) { host_log(SK_HINT_WARNING, (std::string("the plugin ") + path + " does not load: " + why).c_str()); return; }
+	}
 	init = (skein_plugin_init_fn)dlsym(dl, "skein_plugin_init");
 	if (!init) { host_log(SK_HINT_WARNING, ("no skein_plugin_init in " + path).c_str()); dlclose(dl); return; }
 	handles.push_back(dl);
