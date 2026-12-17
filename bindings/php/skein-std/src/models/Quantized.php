@@ -40,6 +40,14 @@ final class Quantized
         if ($packed->shape[0] !== $n || $packed->shape[1] * 8 !== $k || $block * $nb !== $k || ($block & ($block - 1)) || $block < 16) {
             throw new \RuntimeException("$name: the shapes do not describe a 4-bit weight of [$n, $k] with a power of two block of at least 16");
         }
+        // an activation-order checkpoint (GPTQ desc_act) permutes the columns into groups; this product reads consecutive groups, so a real permutation would be silently wrong
+        if ($w->has("$name.weight_g_idx")) {
+            foreach ($w->get("$name.weight_g_idx")->jsonSerialize() as $i => $g) {
+                if ($g !== intdiv($i, $block)) {
+                    throw new \RuntimeException("$name: compressed-tensors with weight_g_idx (actorder group) is not supported yet");
+                }
+            }
+        }
         // the packed integers are the nibbles of the weight, byte for byte (the first feature of eight in the low bits): a UInt4 view of the same mapped memory
         $b = $packed->buffer->view(DType::UInt4, [$n, $k]);
         $zeros = $w->has("$name.weight_zero_point")

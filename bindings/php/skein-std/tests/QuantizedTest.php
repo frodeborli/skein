@@ -331,3 +331,25 @@ t('archs round 14: kvBound covers hybrid layers (a layer without self-attention 
     $old === false ? putenv('SKEIN_TUNE') : putenv("SKEIN_TUNE=$old");
     @unlink($f); @unlink("$f.lock");
 });
+
+t('compressed-tensors with weight_g_idx (activation order): a real permutation is refused, the identity (consecutive groups) is accepted (it was loaded and read as consecutive groups: silently wrong results)', function () {
+    $dir = sys_get_temp_dir() . '/gidx' . getmypid(); @mkdir($dir);
+    try {
+        [, $path] = make_pack_quantized($dir, 'l', 16, 128, 32, true, 7);
+        $base = [];
+        $w0 = new Weights($path);
+        foreach (['weight_packed', 'weight_scale', 'weight_shape', 'weight_zero_point'] as $n) $base["l.$n"] = $w0->stored("l.$n");
+        $ident = range(0, 127); $ident = array_map(fn($i) => intdiv($i, 32), $ident);
+        $perm = $ident; [$perm[0], $perm[100]] = [$perm[100], $perm[0]];
+        foreach (['identity' => $ident, 'permuted' => $perm] as $what => $g) {
+            save($base + ['l.weight_g_idx' => Buffer::fromString(pack('l*', ...$g))->view(DType::Int32, [128])], "$dir/$what.safetensors");
+            $w = new Weights("$dir/$what.safetensors");
+            $err = null;
+            try { Quantized::operands($w, 'l', DType::Float32); } catch (\RuntimeException $e) { $err = $e->getMessage(); }
+            if ($what === 'identity') check($err === null, "identity g_idx refused: $err");
+            else check($err !== null && str_contains($err, 'compressed-tensors with weight_g_idx (actorder group) is not supported yet'), "permuted g_idx: " . json_encode($err));
+        }
+    } finally {
+        array_map('unlink', glob("$dir/*") ?: []); @rmdir($dir);
+    }
+});
