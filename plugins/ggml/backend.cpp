@@ -1506,6 +1506,8 @@ constexpr bool vk_kernels = true;
 #else
 constexpr bool vk_kernels = false;
 #endif
+/* (vulkan round 1) generated kernels on ggml-vulkan are opt in: SKEIN_VULKAN_KERNELS=1 (each kernel ends ggml's part of the graph, which costs more than the fusion saves) */
+bool vulkan_kernels_wanted() { const char *e = getenv("SKEIN_VULKAN_KERNELS"); return e && *e && atoi(e) > 0; }
 #ifdef SKEIN_GGML_CUDA_KERNELS
 extern "C" int skein_gen_load(int device, const char *ptx, const char *entry, void **fn, char *err, size_t n);
 extern "C" int skein_gen_device(int device, int *shared_max, char *arch, size_t n);
@@ -4862,6 +4864,7 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		if (!devs[d].cuda && !devs[d].vulkan) NOC("a generated kernel runs as its decomposition on %s (generated kernels run on ggml-cuda and ggml-vulkan so far)", devs[d].name.c_str());
 		if (devs[d].cuda && !own_kernels) NOC("a generated kernel: the plugin was built without its CUDA kernels");
 		if (devs[d].vulkan && !vk_kernels) NOC("a generated kernel: the plugin was built without its Vulkan kernels");
+		if (devs[d].vulkan && !vulkan_kernels_wanted()) NOC("generated kernels on Vulkan are off; SKEIN_VULKAN_KERNELS=1 turns them on (each one splits ggml-vulkan's graph: slower than its own operations today)");
 		if (s.noperands >= GGML_MAX_SRC) NOC("a generated kernel of %u operands runs as its decomposition (an own node takes %d)", s.noperands, GGML_MAX_SRC - 1);   /* (ggml_custom_4d: n_args < GGML_MAX_SRC) */
 		const sk_attr *od = attr(s, "out_dtypes");
 		if (!od || od->kind != SK_ATTR_INTS) NOC("a generated kernel without its results' dtypes");
@@ -5315,6 +5318,7 @@ int64_t gen_rows(const sk_step &s, const std::vector<int64_t> &res_n, const std:
 bool Tr::gen_kernel(uint32_t i, const sk_step &s)
 {
 	if (!(cuda && own_kernels) && !(vulkan && vk_kernels)) return no("a generated kernel off ggml-cuda and ggml-vulkan");
+	if (vulkan && !vulkan_kernels_wanted()) return no("generated kernels on Vulkan are off; SKEIN_VULKAN_KERNELS=1 turns them on");
 	if (s.noperands >= GGML_MAX_SRC) return no("a generated kernel of %u operands (an own node takes %d)", s.noperands, GGML_MAX_SRC - 1);
 	const sk_attr *od = attr(s, "out_dtypes");
 	if (!od || od->kind != SK_ATTR_INTS) return no("a generated kernel without its results' dtypes");

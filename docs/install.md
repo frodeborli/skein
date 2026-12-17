@@ -67,8 +67,10 @@ network: download `slang-2026.23.1-linux-x86_64-glibc-2.27.tar.gz` (Linux on arm
 `--with-skein-slang-dir=<the unpacked directory>`. `SKEIN_SLANG_LIB=/path/libslang-compiler.so` makes a run use another Slang (a version
 newer than the one built against may not load; the error says so). Slang's licence is in `slang/LICENSE`; Skein itself is MIT OR Apache-2.0.
 
-**Generated kernels on Vulkan.** Where the ggml build has ggml-vulkan, the plugin also runs the generated kernels on it (SPIR-V from the same
-bundled Slang; nothing else to install). It reads ggml-vulkan's private structures, so it is built with the headers of the ggml-vulkan it runs on:
+**Generated kernels on Vulkan (opt in: `SKEIN_VULKAN_KERNELS=1`).** Where the ggml build has ggml-vulkan, the plugin can run the generated kernels on it (SPIR-V from the same
+bundled Slang; nothing else to install). They are off by default: each kernel splits ggml-vulkan's graph (it has no hook to record a plugin's operation in its own
+command buffer), which made a qwen3-0.6b decode of 4 sequences 475 -> 165 tokens/s, so fused groups there run as their operations unless the variable is set
+(`explain()` says so). It reads ggml-vulkan's private structures, so it is built with the headers of the ggml-vulkan it runs on:
 `vulkan/vulkan.hpp` and `spirv/unified1/spirv.hpp` (`SKEIN_VULKAN_INCLUDE_DIR`, or `VULKAN_SDK`) and `ggml-vulkan-shaders.hpp`, which ggml's build
 generates (found in its build tree; `SKEIN_GGML_VULKAN_SHADERS_DIR`). Without them the plugin is built without these kernels
 (`-DSKEIN_GGML_VULKAN_KERNELS=OFF` leaves them out) and the graph runs ggml's own operations. A device runs a kernel only if it reports what the

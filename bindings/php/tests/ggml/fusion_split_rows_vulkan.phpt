@@ -5,6 +5,7 @@ ggml-vulkan (generated kernels as SPIR-V, Slang): a fused element-wise kernel ov
 $c = false; foreach (Skein\backends()['ggml'] as $d) if (str_starts_with($d, 'ggml-vulkan')) $c = true; if (!$c) die('skip needs ggml-vulkan'); if (!getenv('SKEIN_PHPT_VULKAN_KERNELS')) die('skip the plugin has no generated kernels on ggml-vulkan'); ?>
 --ENV--
 SKEIN_FUSE=1
+SKEIN_VULKAN_KERNELS=1
 --FILE--
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType, CpuDevice};
