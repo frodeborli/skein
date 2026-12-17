@@ -6,6 +6,9 @@
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <mutex>
+#include <string>
 #include "common.cuh"
 #include "ggml-backend-impl.h"
 
@@ -34,10 +37,21 @@ extern "C" int skein_gen_load(int device, const char *ptx, const char *entry, vo
 /* the most shared memory a group of threads may have on CUDA device `device` (bytes), and its compute capability as "sm_XY" */
 extern "C" int skein_gen_device(int device, int *shared_max, char *arch, size_t n)
 {
-	cudaDeviceProp p;
-	if (cudaGetDeviceProperties(&p, device) != cudaSuccess) { cudaGetLastError(); return 1; }
-	*shared_max = (int)p.sharedMemPerBlock;
-	snprintf(arch, n, "sm_%d%d", p.major, p.minor);
+	/* (issue #7) kept per device: cudaGetDeviceProperties takes about a millisecond, and a program's 3000 generated kernels asked it for each claim,
+	 * three times a new shape (0.75 s of a new prompt length's 1.3 s) */
+	static std::mutex mu;
+	static std::map<int, std::pair<int, std::string>> known;
+	std::lock_guard<std::mutex> lk(mu);
+	auto it = known.find(device);
+	if (it == known.end()) {
+		cudaDeviceProp p;
+		if (cudaGetDeviceProperties(&p, device) != cudaSuccess) { cudaGetLastError(); return 1; }
+		char a[16];
+		snprintf(a, sizeof a, "sm_%d%d", p.major, p.minor);
+		it = known.emplace(device, std::make_pair((int)p.sharedMemPerBlock, std::string(a))).first;
+	}
+	*shared_max = it->second.first;
+	snprintf(arch, n, "%s", it->second.second.c_str());
 	return 0;
 }
 
