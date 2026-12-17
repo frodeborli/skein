@@ -30,6 +30,14 @@ extern "C" void skein_ggml_graph_off(ggml_backend_t be, const void *key, bool of
 #endif
 }
 
+/* (issue #6, the test hook pool_test) a request of bytes to ggml-cuda's pool of temporary memory, given back at once: past what the device has, ggml aborts */
+extern "C" void skein_pool_alloc_test(ggml_backend_t be, size_t bytes)
+{
+	ggml_backend_cuda_context *ctx = (ggml_backend_cuda_context *)be->context;
+	ggml_cuda_set_device(ctx->device);
+	ggml_cuda_pool_alloc<char> a(ctx->pool(), bytes);
+}
+
 extern "C" int skein_backend_device(ggml_backend_t be) { return ((ggml_backend_cuda_context *)be->context)->device; }
 
 /* the stream captured from here on (relaxed: ggml's pools may allocate meanwhile, as in ggml's own capture). 0 on success */

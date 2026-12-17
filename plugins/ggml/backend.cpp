@@ -1018,6 +1018,8 @@ alignas(256) char lazy_mark[256];
 /* (archs round 6) translate() runs where a client's program arrives (skein-node's supports and compile): a shape ggml refuses (its GGML_ASSERT in a reshape, a view) must not abort the
  * process. While translating, ggml's abort callback throws: translate() answers "unsupported" with ggml's message and the step */
 thread_local bool tl_translating = false;
+thread_local bool tl_running = false;   /* (issue #6) a run of a plan is on this thread's stack */
+thread_local bool tl_cuda_oom = false;   /* ggml-cuda logged an out of memory error on this thread (its CUDA_CHECK aborts next) */
 thread_local int32_t tl_translating_step = -1;
 thread_local const sk_step *tl_translating_at = nullptr;
 struct GgmlRefused : std::runtime_error { using std::runtime_error::runtime_error; };
@@ -1083,6 +1085,7 @@ void graph_plan_gone(Plan *pl);   /* (ternary round 11: its run graphs leave the
 
 #ifdef SKEIN_GGML_CUDA_KERNELS
 extern "C" void skein_graph_free(void *exec);   /* (run_graph.cu) */
+extern "C" void skein_pool_alloc_test(ggml_backend_t be, size_t bytes);
 extern "C" int skein_host_map(const void *p, size_t n);
 extern "C" void skein_host_unmap(const void *p, size_t n);
 #endif
@@ -1135,6 +1138,7 @@ struct Plan {
 	int64_t rg_fails = 0, graph_skips = 0;  /* (ternary round 11) instantiations of the run's graph that failed; runs made without a CUDA graph for want of memory */
 	uint64_t rg_stamp = 0;                  /* (ternary round 11) when its run graph last ran (graph_make_room(): the least recently run are let go first) */
 	uint64_t graph_budget = 0;              /* (ternary round 11) option graph_budget=<bytes>: the run graphs a device holds at most (0: GRAPH_BUDGET) */
+	bool pool_test = false;                 /* (issue #6) option pool_test=1, a test hook, never a default: each run first asks ggml-cuda's pool of temporary memory for more than the device has free (what a server's decode step does when its pool must grow on a full card) */
 	int64_t graph_test = 0;                 /* (ternary round 11) option graph_test=<n>, a test hook, never a default: n > 0, the device memory free for a CUDA graph is
 	                                         * seen as at most n bytes; -1: every instantiation of the run's graph fails as out of memory */
 	int64_t io_ns = 0, all_ns = 0, nruns = 0;
@@ -8053,10 +8057,13 @@ bool scalar_value(const sk_program *p, Plan *pl, int32_t k, const DLManagedTenso
 
 /* may_defer (round 96): a run whose results all stay on this device (no destination in host memory, no guard's flag to read back, no operation
  * on the host) returns once its work is queued; the tensors it reads and writes hold its event (GT::ev) */
-sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs, bool may_defer = false)
+sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs, bool may_defer)
 {
 	if (pl->delay_us < 0) return fail(SK_E_BACKEND, "ggml: every run on %s fails (the test hook pass_delay_us=-1)", devs[pl->dev].name.c_str());
 	for (auto &h : pl->held) if (h->where && !wbuf_restore(h.get())) return oom(pl, "its weights (brought back to the device)");   /* (moved away: sk_graph_reside) */
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	if (pl->pool_test) { size_t fr = 0, tot = 0; ggml_backend_dev_memory(devs[pl->dev].dev, &fr, &tot); skein_pool_alloc_test(pl->be, fr + (256u << 20)); }
+#endif
 	auto tr0 = std::chrono::steady_clock::now();
 	timespec cpu0; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu0);
 	std::lock_guard<std::mutex> g(pl->run_mu);
@@ -8905,6 +8912,26 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 	return st;
 }
 
+sk_status oom(const Plan *pl, const char *what);
+
+/* (issue #6) a run whose device memory ran out inside ggml-cuda (its pool of temporary memory growing: cuMemCreate, cudaMalloc; its CUDA graphs) is
+ * an out of memory error of the plan, not an abort of the process: ggml-cuda's CUDA_CHECK logs "CUDA error: out of memory" and aborts, and the abort
+ * callback throws instead while a run is on the stack. The failed allocation left ggml's pool as it was. The caller sees DoesNotFitException (or
+ * the program is placed again with what is free now: free_stale) */
+sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs, bool may_defer = false)
+{
+	tl_running = true; tl_cuda_oom = false;
+	try {
+		sk_status st = run_plan_raw(pl, inputs, scalars, outputs, may_defer);
+		tl_running = false;
+		return st;
+	} catch (const GgmlRefused &) {
+		tl_running = false;
+		tl_cuda_oom = false;
+		return oom(pl, "a run's temporary memory");
+	}
+}
+
 /* ---- the backend ---- */
 
 std::atomic<bool> free_stale{false};   /* (memory round) set by oom(), cleared when the next compile begins */
@@ -9343,6 +9370,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		else return fail(SK_E_VALUE, "ggml: q4k_mma_sums is ordered or atomic, not '%s'", v.c_str());
 	}
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "graph_test=", 11)) pl->graph_test = strtoll(options[i] + 11, nullptr, 10);
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "pool_test=", 10)) pl->pool_test = atoi(options[i] + 10) != 0;
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "temp_test=", 10)) pl->temp_test = strtoll(options[i] + 10, nullptr, 10);
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "graph_budget=", 13)) pl->graph_budget = strtoull(options[i] + 13, nullptr, 10);
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "run_graph=", 10)) {
@@ -10511,12 +10539,13 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	 * handler (GGML_NO_BACKTRACE) */
 	if (!getenv("GGML_BACKTRACE")) {
 		setenv("GGML_NO_BACKTRACE", "1", 0);
-		ggml_set_abort_callback([](const char *message) { if (tl_translating) throw GgmlRefused(message); fprintf(stderr, "ggml: %s\n", message); fflush(stderr); });
+		ggml_set_abort_callback([](const char *message) { if (tl_translating || (tl_running && tl_cuda_oom)) throw GgmlRefused(message); fprintf(stderr, "ggml: %s\n", message); fflush(stderr); });
 	}
 	ggml_log_set([](ggml_log_level level, const char *text, void *) {
 		if (level < GGML_LOG_LEVEL_WARN) return;
 		/* (memory round) a failed allocation is reported by the plugin (DoesNotFitException) or recovered from (the program placed again): ggml's own lines about it are for SKEIN_GGML_TRACE */
-		if ((strstr(text, "cudaMalloc failed") || strstr(text, "failed to allocate")) && !getenv("SKEIN_GGML_TRACE")) return;
+		if (strstr(text, "CUDA error: out of memory")) tl_cuda_oom = true;
+		if ((strstr(text, "cudaMalloc failed") || strstr(text, "failed to allocate") || (tl_running && tl_cuda_oom)) && !getenv("SKEIN_GGML_TRACE")) return;
 		fputs(text, stderr);
 	}, nullptr);   /* ggml's chatter off */   /* products with quantised weights in floating point: the activation is not quantised */
 	/* SKEIN_GGML_RPC=host:port[,host:port...]: the devices of those ggml-rpc servers (ggml-rpc-server) as devices "ggml-rpc:N", when ggml was
