@@ -155,6 +155,8 @@ final class Tokenizer
         $pre = $meta['tokenizer.ggml.pre'] ?? 'default';
         $pre = ['dbrx' => 'llama-bpe', 'smaug-bpe' => 'llama-bpe', 'refact' => 'smollm', 'starcoder' => 'smollm', 'codeshell' => 'smollm'][$pre] ?? $pre;   // (llama.cpp's groups: dbrx is "same as llama3" (Phi-4); refact and starcoder cut digits singly, as smollm (Granite 3 MoE))
         if ($pre === 'pixtral') $pre = 'tekken';   // (Nemotron-H 30B: llama.cpp's tekken, which also takes a word that is a token whole as that token)
+        /* llama.cpp: a BOS is added when the file says so (tokenizer.ggml.add_bos_token); without that key only the Llama 3 pre-tokenizer family gets one, the other byte-level BPE vocabularies none */
+        $addBos = $meta['tokenizer.ggml.add_bos_token'] ?? in_array($meta['tokenizer.ggml.pre'] ?? 'default', ['llama3', 'llama-v3', 'llama-bpe', 'falcon3', 'falcon-h1', 'pixtral', 'midm-2.0', 'lfm2'], true);
         $ignoreMerges = $pre === 'lfm2' || $pre === 'tekken';   // (llama.cpp: Llama 3's pre-tokenizer, a word that is a token whole is that token)
         if ($pre === 'lfm2') $pre = 'llama-bpe';
         $tokens = $meta['tokenizer.ggml.tokens'];
@@ -165,7 +167,7 @@ final class Tokenizer
             'model' => ['type' => 'BPE', 'vocab' => array_flip($tokens), 'merges' => $meta['tokenizer.ggml.merges'] ?? [], 'ignore_merges' => $ignoreMerges],
             'added_tokens' => $added,
             'pre_tokenizer' => self::GGUF_PRE[$pre] ?? throw new \RuntimeException("The GGUF pre-tokenizer '$pre' is not known here"),
-            'post_processor' => ($meta['tokenizer.ggml.add_bos_token'] ?? true) && isset($meta['tokenizer.ggml.bos_token_id'])   /* a BOS before the text, as the file says (llama.cpp adds one where the file does not say: Llama 3) */
+            'post_processor' => $addBos && isset($meta['tokenizer.ggml.bos_token_id'])   /* a BOS before the text, as the file says (llama.cpp's default without the key: Llama 3 only) */
                 ? ['type' => 'TemplateProcessing', 'single' => [['SpecialToken' => ['id' => 'BOS']], ['Sequence' => ['id' => 'A']]], 'special_tokens' => ['BOS' => ['ids' => [$meta['tokenizer.ggml.bos_token_id']]]]]
                 : null,
         ]);

@@ -45,3 +45,14 @@ t('tokenizer: a model directory without tokenizer.json is a RuntimeException tha
     try { Skein\tokenizers\load($dir); throw new LogicException('no error'); }
     catch (RuntimeException $e) { check($e->getMessage() === "No tokenizer file '$dir/tokenizer.json': the model directory has no tokenizer.json", $e->getMessage()); }
 });
+
+t('tokenizer: GGUF byte-level BPE adds a BOS only when the file says so, or by default for the Llama 3 family (regression #13: Qwen got one without the key)', function () {
+    $meta = fn(array $extra) => $extra + ['tokenizer.ggml.model' => 'gpt2', 'tokenizer.ggml.tokens' => ['a', 'b', '<s>'], 'tokenizer.ggml.token_type' => [1, 1, 3], 'tokenizer.ggml.merges' => [], 'tokenizer.ggml.bos_token_id' => 2];
+    $enc = fn(array $m) => Skein\tokenizers\Tokenizer::fromGguf($m)->encode('ab', true);
+    check($enc($meta(['tokenizer.ggml.pre' => 'qwen2'])) === [0, 1], 'qwen2 without the key: no BOS');
+    check($enc($meta(['tokenizer.ggml.pre' => 'qwen35'])) === [0, 1], 'qwen35 without the key: no BOS');
+    check($enc($meta([])) === [0, 1], 'no pre, no key: no BOS');
+    check($enc($meta(['tokenizer.ggml.pre' => 'qwen2', 'tokenizer.ggml.add_bos_token' => true])) === [2, 0, 1], 'the key true: BOS');
+    check($enc($meta(['tokenizer.ggml.pre' => 'llama-bpe'])) === [2, 0, 1], 'llama-bpe without the key: BOS');
+    check($enc($meta(['tokenizer.ggml.pre' => 'llama-bpe', 'tokenizer.ggml.add_bos_token' => false])) === [0, 1], 'the key false wins');
+});
