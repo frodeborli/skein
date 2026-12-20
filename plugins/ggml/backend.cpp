@@ -4857,6 +4857,20 @@ GenKernel *gen_kernel_get(const sk_step &s, int d, const std::vector<int32_t> &h
 int held_of_step(const sk_step &x) { return x.kind == SK_STEP_OP && x.op == SKOP_CONSTANT ? SK_FLOAT32 : x.dtype == SK_BOOL ? SK_FLOAT32 : held(x.dtype); }
 const sk_attr *attr(const sk_step &s, const char *n);
 
+/* whether generated kernels run on device d (-1: the program names none) as things are; else why (sk_backend.runs_kernels, and the first thing
+ * claims() asks of a kernel) */
+bool kernels_on_device(int d, char *why, size_t n)
+{
+#define NOK(...) do { if (why && n) snprintf(why, n, __VA_ARGS__); return false; } while (0)
+	if (d < 0) NOK("a generated kernel runs as its decomposition where the program names no device");
+	if (!devs[d].cuda && !devs[d].vulkan) NOK("a generated kernel runs as its decomposition on %s (generated kernels run on ggml-cuda and ggml-vulkan so far)", devs[d].name.c_str());
+	if (devs[d].cuda && !own_kernels) NOK("a generated kernel: the plugin was built without its CUDA kernels");
+	if (devs[d].vulkan && !vk_kernels) NOK("a generated kernel: the plugin was built without its Vulkan kernels");
+	if (devs[d].vulkan && !vulkan_kernels_wanted()) NOK("generated kernels on Vulkan are off; SKEIN_VULKAN_KERNELS=1 turns them on (each one splits ggml-vulkan's graph: slower than its own operations today)");
+#undef NOK
+	return true;
+}
+
 bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 {
 	const sk_step &s = p->steps[i];
@@ -4865,11 +4879,7 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		/* (compiler round 2) on the device the program is for; a program that names none may be planned on another than the first preferred
 		 * (gpt-oss through Generator: claimed for ggml-cuda, planned on ggml-cpu): its kernels run as their decompositions */
 		int d = p->device ? dev_by_name(p->device) : -1;
-		if (d < 0) NOC("a generated kernel runs as its decomposition where the program names no device");
-		if (!devs[d].cuda && !devs[d].vulkan) NOC("a generated kernel runs as its decomposition on %s (generated kernels run on ggml-cuda and ggml-vulkan so far)", devs[d].name.c_str());
-		if (devs[d].cuda && !own_kernels) NOC("a generated kernel: the plugin was built without its CUDA kernels");
-		if (devs[d].vulkan && !vk_kernels) NOC("a generated kernel: the plugin was built without its Vulkan kernels");
-		if (devs[d].vulkan && !vulkan_kernels_wanted()) NOC("generated kernels on Vulkan are off; SKEIN_VULKAN_KERNELS=1 turns them on (each one splits ggml-vulkan's graph: slower than its own operations today)");
+		if (!kernels_on_device(d, why, n)) return false;
 		if (s.noperands >= GGML_MAX_SRC) NOC("a generated kernel of %u operands runs as its decomposition (an own node takes %d)", s.noperands, GGML_MAX_SRC - 1);   /* (ggml_custom_4d: n_args < GGML_MAX_SRC) */
 		const sk_attr *od = attr(s, "out_dtypes");
 		if (!od || od->kind != SK_ATTR_INTS) NOC("a generated kernel without its results' dtypes");
@@ -10036,6 +10046,7 @@ sk_status g_copy(void *, DLManagedTensorVersioned *dst, const DLManagedTensorVer
 }
 
 bool g_claims(void *, const sk_program *p, uint32_t step, char *why, size_t whylen) { return claims_step(p, step, why, whylen); }
+bool g_runs_kernels(void *, const char *device, char *why, size_t whylen) { return kernels_on_device(device ? dev_by_name(device) : -1, why, whylen); }
 
 /* the patterns the plugin runs as one (placement keeps each in one stage and asks about it whole): the argmax as skein_std writes it,
  * cast(-max(-where(equal(x, max(x)), iota, n))) — the steps from the first max to the cast, the iota's chain included (Tr::argmax) */
@@ -10675,7 +10686,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	b.weight_as_is = g_weight_as_is;
 	b.plan_reside = g_plan_reside;
 	b.tensor_reside = g_tensor_reside;
-	b.claims = g_claims;
+	b.claims = g_claims; b.runs_kernels = g_runs_kernels;
 	b.units = g_units;
 	b.plan_info = g_plan_info;
 	return reg(&b);

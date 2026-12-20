@@ -1639,7 +1639,7 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 		 * the backend claims every kernel formed (a kernel's results are one node, held until the last reader of any of them, each kernel's own
 		 * node: 56 kernels of an LSTM and a GRU over 5 steps held 6.5 KB more on ggml-cuda than the unfused walk counted). SKEIN_FUSE=0: unfused */
 		std::unique_ptr<Bound> fz;
-		if (ok && be && policy && fusion_wanted() && !d->fused) {
+		if (ok && be && policy && fusion_wanted() && !d->fused && backend_runs_kernels(be, policy->device)) {
 			fz.reset(bound_fused(ctx, d, nullptr));
 			if (fz) {
 				fz->prog->p.prefer = policy->prefer; fz->prog->p.matmul_precision = policy->matmul_precision; fz->prog->p.deterministic = policy->deterministic;
@@ -1853,6 +1853,17 @@ bool backend_claims(BackendRec *be, const sk_program *p, uint32_t i, char *why, 
 	return be->b.claims(be->b.state, p, i, why, whylen);
 }
 
+/* (compiler round 3) whether a generated kernel can run in a program on be's `device` (null or "": the program names none): fusion groups are
+ * formed only then. A backend that claims nothing runs none (the reference backend formed every graph's groups and decomposed them again: 6.5 ms
+ * of a 24-layer stack's 8 ms plan); one with runs_kernels() says (ggml-cpu, ggml-vulkan with its generated kernels off); another is asked kernel
+ * by kernel, as before */
+bool backend_runs_kernels(BackendRec *be, const char *device)
+{
+	if (!be->b.claims || be->b.struct_size < offsetof(sk_backend, claims) + sizeof be->b.claims) return false;
+	if (be->b.struct_size < offsetof(sk_backend, runs_kernels) + sizeof be->b.runs_kernels || !be->b.runs_kernels) return true;
+	return be->b.runs_kernels(be->b.state, device && *device ? device : nullptr, nullptr, 0);
+}
+
 std::set<const sk_expr *> q8_1_readbacks(const Bound *b)
 {
 	std::set<const sk_expr *> nodes;
@@ -1963,16 +1974,21 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 	if (!(cur = settle(cur))) return nullptr;
 	/* (compiler round 2) the element-wise and row-wise operations left fused into generated kernels, where be launches them (those it does not
 	 * claim decomposed again: the operations they were) */
-	if (fuse && fusion_wanted() && !cur->fused) {
+	if (fuse && fusion_wanted() && !cur->fused && backend_runs_kernels(be, pol.device.c_str())) {
 		std::unique_ptr<Bound> &slot = cur->expanded["\x02fused" + be->name + (sc ? sc->sig : std::string())];
 		std::map<const sk_expr *, std::vector<int64_t>> hint;   /* (at the run's sizes: kernels made for them) */
 		if (!slot && sc) { std::vector<int64_t> sdims; std::vector<std::vector<int64_t>> sivs; std::vector<sk_step> ssteps; sized_steps(cur, *sc, sdims, sivs, ssteps, hint); }
+		const bool made = !slot;
+		auto tf = std::chrono::steady_clock::now();
 		if (!slot && (slot.reset(bound_fused(ctx, cur, sc ? &hint : nullptr)), slot)) slot->fused = true;
+		auto ts = std::chrono::steady_clock::now();
 		if (slot) {
 			Bound *f = settle(slot.get());
 			if (!f) return nullptr;
 			if (fused_kernels_in(f)) cur = f;
 		}
+		if (made && getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] libskein: fusion of %u steps for %s: groups formed in %.1f ms, claimed in %.1f ms (%d kernels)\n", (unsigned)b->prog->p.nsteps, be->name.c_str(),
+			std::chrono::duration<double, std::milli>(ts - tf).count(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count(), slot ? fused_kernels_in(cur) : 0);
 	}
 	/* a claimed scan: its body as this backend runs it (its named operations decomposed where the backend does not claim them) */
 	for (uint32_t i = 0; i < cur->prog->steps.size(); i++) {

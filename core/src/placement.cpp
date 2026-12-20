@@ -1353,7 +1353,8 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 		if (s.kind == SK_STEP_OP && s.op == SKOP_CAST && backend_claims(st->be, sp, i, why, sizeof why))
 			st->named.push_back(std::string("cast to ") + sk_dtype_name((sk_dtype)s.dtype) + ": fused" + (why[0] ? std::string(" (") + why + ")" : std::string()));
 	}
-	if (unclaimed.empty() && !fusion_wanted()) return SK_OK;   /* (compiler round 2: fusion makes the stage's expressions too) */
+	const bool fuse = fusion_wanted() && backend_runs_kernels(st->be, st->t->device);   /* (compiler round 3: only where the stage's device runs generated kernels) */
+	if (unclaimed.empty() && !fuse) return SK_OK;   /* (compiler round 2: fusion makes the stage's expressions too) */
 	if (!g) { if (unclaimed.empty()) return SK_OK; return pfail(SK_E_INTERNAL, "placement: stage %u on %s needs decompositions, but its program has no expressions", si, st->t->name); }
 	sk_context *ctx = nullptr;
 	for (sk_expr *e : g->step_expr) if (e) { ctx = e->ctx; break; }
@@ -1452,7 +1453,7 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 	/* (compiler round 2) the element-wise and row-wise operations left fused into generated kernels where the stage's backend launches them (those
 	 * it does not claim decomposed again: the operations they were) */
 	int fused = 0;
-	if (fusion_wanted() && !cur->fused) {
+	if (fuse && !cur->fused) {
 		std::unique_ptr<Bound> &slot = cur->expanded["\x02fused"];
 		std::map<const sk_expr *, std::vector<int64_t>> sizes;   /* (the stage's nodes at its inputs' sizes: kernels made for them) */
 		for (uint32_t i = 0; i < cp_prog->p.nsteps && i < cur->prog->step_expr.size(); i++) {

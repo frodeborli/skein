@@ -430,6 +430,11 @@ typedef struct sk_backend {
 	 * plan's own part of working memory), now that no run of the plan is in flight: the device holds only the weights and state until the next run, which
 	 * allocates it again. Called after a run on a device whose cap the plan's weights, state and working memory together exceed. */
 	sk_status (*release_working)(void *state, void *plan);
+	/* Optional (compiler round 3): whether the backend runs generated kernels ("skein.kernel" steps, below) on `device` (NULL: a program that
+	 * names none) as things are now: false, and libskein forms no fusion groups for a program there (they would each be refused by claims() and
+	 * decomposed again: the same program, made the long way); true: it may claim them (claims() still decides for each). Without the function
+	 * libskein forms the groups and asks. *why (may be NULL, whylen bytes): when false, the reason */
+	bool (*runs_kernels)(void *state, const char *device, char *why, size_t whylen);
 } sk_backend;
 
 typedef struct sk_plan_memory {

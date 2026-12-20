@@ -150,6 +150,7 @@ std::set<const sk_expr *> q8_1_readbacks(const Bound *b);
 bool keeps_q8_1(int32_t num, int32_t prio, BackendRec *be, const std::string &device);
 /* does the backend claim step i of p (a named operation or an external node)? why: the reason when not */
 bool backend_claims(BackendRec *be, const sk_program *p, uint32_t i, char *why, size_t whylen);
+bool backend_runs_kernels(BackendRec *be, const char *device);   /* whether fusion groups are worth forming for a program on be's device (sk_backend.runs_kernels; a backend that claims nothing: no) */
 /* what the decomposition of the node x (a named operation or a decomposable external node) costs for operands of the types `in`, down to primitives:
  * its operations, the bytes of their results, the largest of them */
 bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t *ops, uint64_t *bytes, uint64_t *peak, BackendRec *be = nullptr, const sk_program *policy = nullptr, int depth = 0,
