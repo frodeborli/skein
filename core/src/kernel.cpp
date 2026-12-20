@@ -1300,6 +1300,7 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 			for (size_t m : mem) for (uint32_t j = 0; j < order[m]->n; j++) {
 				const sk_expr *o = order[m]->in[j];
 				if (reg0.count(o)) continue;
+				if (leaf_op(o)) continue;   /* (compiler round 3) an input, a weight or a constant is held whenever it is read: the plan frees none of them (a chain that reads the graph's inputs first and ends ten operations later was refused for holding them) */
 				size_t &l = opl[o];
 				l = std::max(l, m);
 			}
