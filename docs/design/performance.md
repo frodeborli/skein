@@ -27,6 +27,10 @@ Fastest is the default; deterministic sums stay opt-in.
 - Fusion of any graph at placement (on by default; `SKEIN_FUSE=0` for tracing only): element-wise operations, casts, views, row reductions,
   the standard library's norms, softmax and activations and their gradients. Not: products, integer arithmetic, lookups of stored tables.
 - CSE on bound graphs. Generated kernels take the row count at run time, so one kernel serves every prompt length.
+- Partial graphs: a program placed over several devices is compiled stage by stage. The cuts are chosen on the program's operations; each stage's
+  fusion groups are then formed from its own operations and compiled for its own device (CUDA's PTX, SPIR-V, or the operations themselves where
+  the device has no generated kernels), so no kernel lies across a cut and a stage's compile needs nothing of the other stages. A stage on a
+  skein-node is compiled on the node, for the node's device. Tests: `fusion_split_stages*.phpt`, `node_split_kernels.phpt`.
 - The gap ledger (runs/compiler/gaps.md): generated against `SKEIN_FUSE=0`. Training step 2.26x, small-model decode 1.5x, gpt-oss decode
   1.19x, gpt-oss prefill 0.74x.
 

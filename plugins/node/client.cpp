@@ -247,6 +247,15 @@ sk_status n_devices(void *, const sk_backend_device **out, size_t *count)
 	return SK_OK;
 }
 
+/* (compiler round 3) the device a program is for (sk_program.device: "<node>/<its device>") as the node names it; null: none, or not this node's.
+ * Without it the node's backend was asked about a program for no device, and claimed no generated kernel: a stage here ran its fusion groups as
+ * their operations */
+const char *remote_device(const sk_program *p)
+{
+	if (p->device) for (size_t k = 0; k < conn->dev_names.size(); k++) if (conn->dev_names[k] == p->device) return conn->remote_names[k].c_str();
+	return nullptr;
+}
+
 /* claims: the node's answers for every named or external step of a program, asked once per program (the program's bytes as the key) */
 std::mutex claims_mu;
 std::map<std::string, std::vector<std::pair<bool, std::string>>> claim_cache;
@@ -261,7 +270,7 @@ struct Trace {
 bool n_claims(void *, const sk_program *p, uint32_t step, char *why, size_t whylen)
 {
 	if (conn->gone) return true;   /* (gone: the compile says so, SK_E_DEVICE; not "cannot run this graph") */
-	HashOut hk; put_program(hk, p);   /* (asked once a step: the program's hash, its bytes only when it is new) */
+	HashOut hk; put_program(hk, p, remote_device(p));   /* (asked once a step: the program's hash, its bytes only when it is new) */
 	char keybuf[24]; snprintf(keybuf, sizeof keybuf, "%016llx", (unsigned long long)hk.h);
 	std::string key = keybuf;
 	{
@@ -270,7 +279,7 @@ bool n_claims(void *, const sk_program *p, uint32_t step, char *why, size_t whyl
 		if (it != claim_cache.end() && step < it->second.size()) { snprintf(why, whylen, "%s", it->second[step].second.c_str()); return it->second[step].first; }
 	}
 	Trace tr("claims", p->nsteps);
-	Out o; put_program(o, p);
+	Out o; put_program(o, p, remote_device(p));
 	std::vector<uint32_t> asked;
 	for (uint32_t i = 0; i < p->nsteps; i++) if (p->steps[i].kind == SK_STEP_OP && (SKOP_IS_NAMED(p->steps[i].op) || p->steps[i].op == SKOP_EXTERNAL)) asked.push_back(i);
 	if (std::find(asked.begin(), asked.end(), step) == asked.end()) asked.push_back(step);
@@ -291,7 +300,7 @@ bool n_supports(void *, const sk_program *p, char *why, size_t whylen)
 {
 	if (conn->gone) return true;   /* (gone: the compile says so, SK_E_DEVICE; not "cannot run this graph") */
 	Trace tr("supports", p->nsteps);
-	Out o; put_program(o, p);
+	Out o; put_program(o, p, remote_device(p));
 	Frame r;
 	tr.sent();
 	if (!conn->call(M_SUPPORTS, o.b, r)) return true;
@@ -304,7 +313,7 @@ bool n_supports(void *, const sk_program *p, char *why, size_t whylen)
 void n_units(void *, const sk_program *p, int32_t *unit_of)
 {
 	if (conn->gone) return;
-	Out o; put_program(o, p);
+	Out o; put_program(o, p, remote_device(p));
 	Frame r;
 	if (!conn->call(M_UNITS, o.b, r) || r.type != M_OK) return;
 	try { In in(r.body.data(), r.body.size()); uint32_t n = in.u32(); for (uint32_t k = 0; k < n && k < p->nsteps; k++) unit_of[k] = in.i32(); } catch (...) {}
@@ -322,7 +331,7 @@ sk_status n_compile(void *, const sk_program *p, const char *const *options, siz
 	Trace tr("compile", p->nsteps);
 	Out o;
 	o.u64(P->id);
-	put_program(o, p);
+	put_program(o, p, remote_device(p));
 	o.u32((uint32_t)opts.size()); for (const std::string &s : opts) o.str(s);
 	o.u32(p->nparams);
 	const uint64_t max_inline = getenv("SKEIN_NODE_MAX_INLINE") ? strtoull(getenv("SKEIN_NODE_MAX_INLINE"), nullptr, 10) : (64ull << 20);
@@ -340,7 +349,7 @@ sk_status n_compile(void *, const sk_program *p, const char *const *options, siz
 		if (const sk_program *rc = getenv("SKEIN_NODE_NO_RECIPES") ? nullptr : sk_fold_recipe(pt)) {   /* (ternary round 5) */
 			if (getenv("SKEIN_NODE_DEBUG")) fprintf(stderr, "skein node: captured tensor %u sent as its recipe (%u steps over %u tensors)\n", k, rc->nsteps, rc->nparams);
 			o.u8(2);
-			put_program(o, rc);
+			put_program(o, rc, remote_device(rc));
 			for (uint32_t q = 0; q < rc->nparams; q++) {
 				sk_status st = put_param(rc->params[q], rc->param_paths ? rc->param_paths[q] : nullptr, rc->param_offsets ? rc->param_offsets[q] : 0, k);
 				if (st != SK_OK) return st;

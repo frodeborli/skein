@@ -42,7 +42,7 @@
 
 namespace node {
 
-constexpr uint32_t PROTOCOL = 1;
+constexpr uint32_t PROTOCOL = 2;   /* (2: a program carries the device it is for, compiler round 3) */
 constexpr uint32_t MAX_FRAME = 1u << 31;   /* (a frame past 2 GB is an error: a stage's activations are far smaller) */
 
 enum Msg : uint8_t {
@@ -370,8 +370,9 @@ template <class O> inline void put_attr(O &o, const sk_attr &a)
 	case SK_ATTR_BYTES: o.bytes(a.u.bytes.data, a.u.bytes.size); break;
 	}
 }
-/* a program's steps and settings (params as their count: what a param is travels apart) */
-template <class O> inline void put_program(O &o, const sk_program *p)
+/* a program's steps and settings (params as their count: what a param is travels apart). device: the device the program is for as the reader
+ * names it (the client: the node's own name of its device); null: as the program names it */
+template <class O> inline void put_program(O &o, const sk_program *p, const char *device = nullptr)
 {
 	o.u32(p->nsteps);
 	for (uint32_t i = 0; i < p->nsteps; i++) {
@@ -404,6 +405,7 @@ template <class O> inline void put_program(O &o, const sk_program *p)
 	o.u8(p->scalar_values != nullptr);
 	if (p->scalar_values) for (uint32_t k = 0; k < p->nscalars; k++) { o.i64(p->scalar_values[k].i); o.f64(p->scalar_values[k].d); }
 	o.i32(p->matmul_precision); o.i32(p->prefer); o.i32(p->deterministic); o.i32(p->fused_kernels); o.i32(p->numerics);
+	o.str(device ? device : p->device);   /* (what a backend claims may depend on the device: a generated kernel is claimed for one) */
 }
 
 /* a program read back: it owns everything its pointers point to */
@@ -485,6 +487,7 @@ inline void get_program(In &in, Program &P)
 	P.p.dim_ranges = P.ranges.empty() ? nullptr : P.ranges.data();
 	if (in.u8()) { for (uint32_t k = 0; k < P.p.nscalars; k++) { sk_scalar v; v.i = in.i64(); v.d = in.f64(); P.scalars.push_back(v); } P.p.scalar_values = P.scalars.data(); }
 	P.p.matmul_precision = in.i32(); P.p.prefer = in.i32(); P.p.deterministic = in.i32(); P.p.fused_kernels = in.i32(); P.p.numerics = in.i32();
+	P.p.device = P.keep_opt(in);
 	for (uint32_t i = 0; i < n; i++) if (P.steps[i].noperands) for (uint32_t k = 0; k < P.steps[i].noperands; k++) if (P.steps[i].operands[k] < 0 || (uint32_t)P.steps[i].operands[k] >= i) throw std::runtime_error("a step whose operand is not an earlier step");
 }
 
