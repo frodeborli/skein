@@ -960,7 +960,7 @@ bool batch_policy(sk_graph *g, int64_t *max_rows, int64_t *max_tokens, int stage
 	return on;
 }
 
-static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require, const Policy &pol, const ShapeCtx *sc = nullptr);
+static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require, const Policy &pol, const ShapeCtx *sc = nullptr, bool fuse = true);
 static bool specialises(const BackendRec *be);
 static bool has_symbolic(const sk_program &p);
 static void sized_steps(const Bound *cur, const ShapeCtx &sc, std::vector<int64_t> &sdims, std::vector<std::vector<int64_t>> &sivs, std::vector<sk_step> &ssteps,
@@ -1890,13 +1890,13 @@ static void sized_steps(const Bound *cur, const ShapeCtx &sc, std::vector<int64_
 
 /* the bound backend `be` runs: the steps it does not claim replaced by their decompositions, again on the result until it claims every
  * named step left. require: the decomposition of a named operation is an error (require_kernels). Cached per backend. */
-static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require, const Policy &pol, const ShapeCtx *sc)
+static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require, const Policy &pol, const ShapeCtx *sc, bool fuse)
 {
 	/* the numerics resolved for this backend's device: activation quantisations removed (exact) or kept */
 	bool strip = b->has_q8_1 && !keeps_q8_1(pol.num, pol.prio, be, pol.device);
 	Policy rp = pol;
 	if (rp.num == SK_NUMERICS_AUTO) rp.num = strip ? SK_NUMERICS_EXACT : SK_NUMERICS_MIXED;
-	std::string rkey = be->name + '\0' + rp.key() + (strip ? "x" : "") + (sc ? sc->sig : std::string()) + '\0' + pol.device;   /* (and the device: compiler round 1) */   /* (claims may depend on the policy: the precision of products, fused kernels; and with sc on the sizes) */
+	std::string rkey = be->name + '\0' + rp.key() + (strip ? "x" : "") + (sc ? sc->sig : std::string()) + '\0' + pol.device + (fuse ? "" : "\x01nofuse");   /* (and the device: compiler round 1) */   /* (claims may depend on the policy: the precision of products, fused kernels; and with sc on the sizes) */
 	auto it = b->resolved.find(rkey);
 	if (it != b->resolved.end()) { rp.apply(it->second->prog->p); return it->second; }
 	Bound *cur = b;
@@ -1963,7 +1963,7 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 	if (!(cur = settle(cur))) return nullptr;
 	/* (compiler round 2) the element-wise and row-wise operations left fused into generated kernels, where be launches them (those it does not
 	 * claim decomposed again: the operations they were) */
-	if (fusion_wanted() && !cur->fused) {
+	if (fuse && fusion_wanted() && !cur->fused) {
 		std::unique_ptr<Bound> &slot = cur->expanded["\x02fused" + be->name + (sc ? sc->sig : std::string())];
 		std::map<const sk_expr *, std::vector<int64_t>> hint;   /* (at the run's sizes: kernels made for them) */
 		if (!slot && sc) { std::vector<int64_t> sdims; std::vector<std::vector<int64_t>> sivs; std::vector<sk_step> ssteps; sized_steps(cur, *sc, sdims, sivs, ssteps, hint); }
@@ -1979,7 +1979,7 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 		sk_step &s = cur->prog->steps[i];
 		if (s.kind != SK_STEP_OP || (s.op != SKOP_SCAN && s.op != SKOP_WHILE_LOOP && s.op != SKOP_COND) || i >= cur->prog->step_expr.size()) continue;
 		const sk_expr *x = cur->prog->step_expr[i];
-		Bound *body = s.op == SKOP_SCAN ? scan_body(ctx, x) : ctl_body(x), *eb = body ? for_backend(ctx, body, be, require, pol) : nullptr;
+		Bound *body = s.op == SKOP_SCAN ? scan_body(ctx, x) : ctl_body(x), *eb = body ? for_backend(ctx, body, be, require, pol, nullptr, fuse) : nullptr;
 		if (!eb) return nullptr;
 		if (s.op == SKOP_SCAN) scan_patch(eb, x); else ctl_patch(eb, x);
 		s.body = &eb->prog->p;
@@ -2298,7 +2298,12 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 			std::vector<std::string> po = graph_options(g);
 			Policy pol;
 			if (!resolve_policy(ctx, po, pol)) return last_status();
-			Bound *eb = for_backend(ctx, b, one, kernels_required(po), pol, &sc);
+			/* (compiler round 3) no generated kernels here: a kernel is formed in a stage, from the stage's own operations, for the stage's device
+			 * (decompose_stage). The option "device" beside "devices" names no stage's device: with it the kernels formed here, over the whole
+			 * program, were claimed for that device and placed as opaque steps, so the operations in them left their pins and a group lay
+			 * across what would be a cut (tanh pinned to ggml-cuda:0 and rms_norm to ggml-vulkan:0: one stage on ggml-vulkan:0) */
+			pol.device.clear();
+			Bound *eb = for_backend(ctx, b, one, kernels_required(po), pol, &sc, false);
 			if (!eb) return last_status();
 			if (eb != b) return prepare_bound_full(g, eb, bindings, nb, rp);
 		}
