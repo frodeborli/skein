@@ -82,6 +82,18 @@ t('generator: the prompt piece while others decode is the largest whose measured
     check($f($pass, 512, 200.0) === $f($pass + [32 => 5.0, 1024 => 1.0], 512, 200.0), 'other sizes of the table do not matter');
 });
 
+/* (issue #7, regression) the pause target is off by default: 300 ms made the pieces of a prompt small while others decoded, and on Qwen3.8-27B AWQ at
+ * 16 requests cost 28% of the tokens a second against no target (91.7 -> 66.0 tok/s; 0: 83.8, 1000: 92.8). The option stays */
+t('generator: no pause target by default (pauseMs 0: a prompt runs in chunks while others decode); the option sets one (ggml-cpu)', function () {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
+    $m = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', project: new Skein\Project(['ggml-cpu:0'], backend: 'ggml'), slots: 2);
+    $g = new Skein\models\Generator($m, 256, ['backend' => 'ggml', 'device' => 'ggml-cpu:0']);
+    $s = new Skein\models\Generator($m, 256, ['backend' => 'ggml', 'device' => 'ggml-cpu:0', 'pauseMs' => 150]);
+    check($g->pauseMs === 0.0, "default: no target ({$g->pauseMs})");
+    check(Skein\models\Generator::pieceForPause([64 => 107.0, 128 => 143.0], 128, $g->pauseMs) === 128, 'and so the piece is the chunk');
+    check($s->pauseMs === 150.0, "pauseMs => 150: {$s->pauseMs}");
+});
+
 /* (issue #7) prewarm(): the plans of a prompt's pieces prepared in idle time, in a fiber, one at a time. The tiny model on ggml-cpu, 2 slots, a chunk of 128:
  * the set is the decode step, 128 and 64, and the lengths 2 to 63: 65 plans */
 $prewarmLoop = function (array $fibers) {   // (a plain scheduler: a fiber waits by suspending with its stream; started in the given order)

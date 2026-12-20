@@ -15,7 +15,8 @@ use Skein\{Cast, Contiguous, Full, Graph, Reshape};
  * and K token ids come back per token; sampling is then limited to the K most likely tokens), prefillChunk (the tokens of the prompt per run, default 512, at most maxLen: halved
  * when a chunk does not fit in the device's memory; 1 feeds the prompt token by token, which is never the default), gdn_state ('f16' or 'f32': the dtype of a gated delta rule
  * model's recurrent states, Qwen3_5::withStateDtype(); default 'f16' for slot pools on ggml-cuda unless the model's numerics are 'exact', else 'f32'; round 93), pauseMs (slot pools: the longest, in ms, that
- * a prompt's piece may hold the sequences that decode: the piece's size is the largest whose measured pass is within it; default 300, 0: the chunk always), prewarm (slot pools: false
+ * a prompt's piece may hold the sequences that decode: the piece's size is the largest whose measured pass is within it; default 0, no limit: the chunk always. A
+ * target trades throughput for the decoding streams' inter-token gaps: on Qwen3.8-27B AWQ at 16 requests 300 ms cost 28% of the tokens a second, issue #7), prewarm (slot pools: false
  * turns prewarm() off, as does the environment variable SKEIN_NO_PREWARM), threads, and
  * any other backend option (Project::add()'s options).
  * Chunks and steps run the same graph, so its weights are on the device once. A backend that compiles per shape (pjrt) sees few sizes:
@@ -37,13 +38,14 @@ use Skein\{Cast, Contiguous, Full, Graph, Reshape};
  * @property-read int $deviceSteps (round 96) slot pools: the decode steps queued on the device by a sequence generating alone (the device-resident loop)
  * @property-read int $maxBatchTokens slot pools: the tokens of a coalesced run at most (0: no cap)
  * @property-read int $prewarmPlans (issue #7) the plans prewarm() has prepared
+ * @property-read float $pauseMs (issue #7) slot pools: the pause target of a prompt's piece while others decode, in ms (option pauseMs; 0: no limit)
  */
 final class Generator
 {
     /** the counters above, read-only outside the class (the properties are private: written only here) */
-    private const READABLE = ['position', 'chunk', 'rounds', 'accepted', 'slots', 'admitted', 'maxBatchTokens', 'deviceSteps', 'prepared', 'prewarmPlans'];
+    private const READABLE = ['position', 'chunk', 'rounds', 'accepted', 'slots', 'admitted', 'maxBatchTokens', 'deviceSteps', 'prepared', 'prewarmPlans', 'pauseMs'];
 
-    public function __get(string $name): int
+    public function __get(string $name): int|float
     {
         return in_array($name, self::READABLE, true) ? $this->$name : throw new \Error('Undefined property: ' . self::class . '::$' . $name);
     }
@@ -1411,8 +1413,9 @@ final class Generator
     /** (ternary round 12) the sequences of the pools past their prompt (decoding), and the batcher's pass times by tokens as last read */
     private int $decoding = 0;
     private array $passMs = [];
-    /** the longest a prompt's piece may hold the sequences that decode (option pauseMs, ms; 0: no limit) */
-    private float $pauseMs = 300.0;
+    /** the longest a prompt's piece may hold the sequences that decode (option pauseMs, ms; 0: no limit, the default: a target of 300 ms made small
+     * pieces under load and cost throughput and time to first token, 28% of the tokens a second at 16 requests on the 27B, issue #7) */
+    private float $pauseMs = 0.0;
     private int $passAt = 0;
 
     /**
