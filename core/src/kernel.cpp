@@ -958,6 +958,12 @@ std::string hex(uint64_t v) { char b[20]; snprintf(b, sizeof b, "%016" PRIx64, v
 
 } // namespace
 
+std::string kernel_id(const sk_step &s)
+{
+	for (uint32_t k = 0; k < s.nattrs; k++) if (!strcmp(s.attrs[k].name, "source") && s.attrs[k].kind == SK_ATTR_STRING) return hex(fnv(s.attrs[k].u.s)).substr(0, 8);
+	return "";
+}
+
 namespace {
 /* the node of a formed kernel (g), its results replacing outs */
 /* real: (fusion at a run's sizes) the graph's nodes the part's stand-ins of known sizes stand for: the node's operands */

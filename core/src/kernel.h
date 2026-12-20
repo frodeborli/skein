@@ -22,6 +22,10 @@ bool form_rows(sk_context *ctx, uint64_t start, std::vector<sk_expr *> &outs, in
 void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const sk_expr *, sk_expr *> &replace, std::vector<std::string> &notes,
 	const std::map<const sk_expr *, std::vector<int64_t>> *sizes = nullptr);   /* sizes: per node its dimensions at a run's sizes (kernels made for them) */
 
+/* a generated kernel step's id: the first 8 hex digits of its source's hash, as SKEIN_FUSE_DEBUG's notes name it ("kernel d315c1ff: ..."); ""
+ * for a step without a source */
+std::string kernel_id(const sk_step &s);
+
 /* the name of the EXTERNAL node of a generated kernel */
 constexpr const char *KERNEL_NAME = "skein.kernel";
 

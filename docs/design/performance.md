@@ -42,6 +42,12 @@ Fastest is the default; deterministic sums stay opt-in.
   attn_decode.cu, the fused add-norm kernels.
 - Compile time is gated like memory: a new prompt length's plan must stay cheap (today 50-150 ms). A compiler change that makes it cost
   a second is a failure, not a surprise.
+  `tools/benchmarks/general/plan_cost.php <model> [limit ms]` measures it (the first token of a new prompt length against the same length
+  again) and fails above the limit. Fusion groups are formed only where a kernel can run (`sk_backend.runs_kernels`), so a device without
+  generated kernels pays nothing for them.
+- One kernel inside a model: `SKEIN_KERNEL_DECLINE=<id>,...` (the ids `SKEIN_FUSE_DEBUG=1` prints; `all`) runs those kernels as their
+  operations, the rest as generated code: the difference in the model's step time is what that kernel costs or saves there, graph splitting
+  included. It is the switch the cost model's measurements use, not a setting.
 - Success criteria for the compiler:
   - **generality**: one compiler change improves several unrelated architectures, with no model-specific rule; a change must improve the
     ledger as a whole, not one row;

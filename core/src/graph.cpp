@@ -1850,6 +1850,13 @@ bool backend_claims(BackendRec *be, const sk_program *p, uint32_t i, char *why, 
 		if (why && whylen) snprintf(why, whylen, "the backend claims no operations");
 		return false;
 	}
+	/* (compiler round 3) SKEIN_KERNEL_DECLINE=<id>,<id>... (the ids of SKEIN_FUSE_DEBUG's notes; "all": every one): those generated kernels run as
+	 * their operations on every device, as if their backend had declined them. A switch for measuring what one kernel costs or saves inside a
+	 * model's graph (read each time; plans made before keep their kernels) */
+	if (const char *dl = getenv("SKEIN_KERNEL_DECLINE"); dl && *dl && p->steps[i].op == SKOP_EXTERNAL && p->steps[i].name && !strcmp(p->steps[i].name, kgen::KERNEL_NAME)) {
+		std::string id = kgen::kernel_id(p->steps[i]);
+		if (!strcmp(dl, "all") || (!id.empty() && strstr(dl, id.c_str()))) { if (why && whylen) snprintf(why, whylen, "generated kernel %s is declined (SKEIN_KERNEL_DECLINE)", id.c_str()); return false; }
+	}
 	return be->b.claims(be->b.state, p, i, why, whylen);
 }
 
