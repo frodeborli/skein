@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// generated kernels (compiler round 3): attention written per query row, its two products as sums (the scores of a row's keys, the values weighted): the
+// scores are a reduction per key kept in the group's memory, the softmax two more, the result a reduction per element: one kernel, no product
+// outside it. Each row has its own keys and values (a head's cache at a decode step: one query a head)
+//! input q = rng.standard_normal((6, 16)).astype(np.float32)
+//! input k = rng.standard_normal((6, 40, 16)).astype(np.float32)
+//! input v = rng.standard_normal((6, 40, 16)).astype(np.float32)
+//! expect = np.stack([attention(q[i:i + 1], k[i], v[i])[0] for i in range(6)])
+//! tol 1e-5
+//! kernels 1
+skein 1;
+(q: f32[n, d], k: f32[n, s, d], v: f32[n, s, d]) => foreach (zip(q, k, v) as [r, kr, vr]) { let sc = sum(kr * r, axis: 1) / sqrt(d); let e = exp(sc - max(sc)); let p = e / sum(e); yield sum(vr * reshape(p, [s, 1]), axis: 0); }
