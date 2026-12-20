@@ -1135,6 +1135,7 @@ struct Plan {
 	bool ggml_short = false;                /* (ternary round 11) ggml-cuda's own graphs off for this run: the device has not the memory to make one (graph_room()) */
 	int64_t rg_captures = 0, rg_replays = 0;
 	int64_t graph_lets = 0;                 /* (ternary round 11) its run graphs let go for another plan's (graph_make_room()) */
+	uint64_t gg_key = 0; int gg_same = 0; int64_t mem_reads = 0;   /* (compiler round 3) the key of the last run given to ggml's own graphs, and the runs in a row it had (0, 1, 2 = ggml has its graph: no memory read) */
 	int64_t rg_fails = 0, graph_skips = 0;  /* (ternary round 11) instantiations of the run's graph that failed; runs made without a CUDA graph for want of memory */
 	uint64_t rg_stamp = 0;                  /* (ternary round 11) when its run graph last ran (graph_make_room(): the least recently run are let go first) */
 	uint64_t graph_budget = 0;              /* (ternary round 11) option graph_budget=<bytes>: the run graphs a device holds at most (0: GRAPH_BUDGET) */
@@ -8768,7 +8769,14 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 	 * when the device's memory runs out making it: its graphs off for this run where the device has not the memory for one */
 	if (!done && devs[pl->dev].cuda && !g_run_graphs && !pl->ggml_graphs_off) {
 		const bool was = pl->ggml_short;
-		pl->ggml_short = !graph_room(pl);
+		/* (compiler round 3) the device's free memory is read only at a run where ggml-cuda may make a graph: it makes one at the second run in a row
+		 * with the same properties (its warm-up; run_key() is what it compares) and only launches it from then on. Reading the memory at every run
+		 * (cudaMemGetInfo) cost about 1 ms a run of every plan without a node of the plugin's own, whatever it computed (tanh of 576 elements: 980 us,
+		 * 45 us without) */
+		const uint64_t gk = run_key(pl->gf);
+		pl->gg_same = gk == pl->gg_key && !was ? std::min(pl->gg_same + 1, 2) : 0;
+		pl->gg_key = gk;
+		if (pl->gg_same < 2) { pl->ggml_short = !graph_room(pl); pl->mem_reads++; }
 		if (pl->ggml_short) pl->graph_skips++;
 		if (!pl->own_ops && (pl->ggml_short || was) && ggml_graph_n_nodes(pl->gf) > 0) skein_ggml_graph_off(pl->be, ggml_graph_node(pl->gf, 0), pl->ggml_short);
 	}
@@ -9820,8 +9828,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 		if (!o && !no_op(t) && !in) parts++;
 		if (o) in = false; else if (!no_op(t)) in = true;
 	}
-	snprintf(buf, n, "{\"nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"temp_bytes\":%" PRIu64 ",\"temp_fixed_bytes\":%" PRIu64 ",\"held_bytes\":%" PRIu64 ",\"run_graph_exec_bytes\":%" PRIu64 ",\"run_graph_held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_graph_fails\":%lld,\"run_graph_skips\":%lld,\"run_graph_lets\":%lld,\"run_ggml_graphs_off\":%s,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"gen_kernels\":%d,\"gen_fused\":%d,\"gen_split\":%d}", nodes, concats, view_copies, own, parts, pl->compute_bytes, vis_scratch(pl), pl->temp_bytes, pl->temp_fixed, plan_need(pl) - pl->compute_bytes - vis_scratch(pl), devs[pl->dev].cuda ? graph_bytes(pl) : (uint64_t)0, graph_held(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
-		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->rg_fails, (long long)pl->graph_skips, (long long)pl->graph_lets, pl->ggml_graphs_off || pl->ggml_short ? "true" : "false", (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->gen_kernels, pl->gen_fused, pl->gen_split);
+	snprintf(buf, n, "{\"nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"temp_bytes\":%" PRIu64 ",\"temp_fixed_bytes\":%" PRIu64 ",\"held_bytes\":%" PRIu64 ",\"run_graph_exec_bytes\":%" PRIu64 ",\"run_graph_held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_graph_fails\":%lld,\"run_graph_skips\":%lld,\"run_graph_lets\":%lld,\"run_memory_reads\":%lld,\"run_ggml_graphs_off\":%s,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"gen_kernels\":%d,\"gen_fused\":%d,\"gen_split\":%d}", nodes, concats, view_copies, own, parts, pl->compute_bytes, vis_scratch(pl), pl->temp_bytes, pl->temp_fixed, plan_need(pl) - pl->compute_bytes - vis_scratch(pl), devs[pl->dev].cuda ? graph_bytes(pl) : (uint64_t)0, graph_held(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
+		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->rg_fails, (long long)pl->graph_skips, (long long)pl->graph_lets, (long long)pl->mem_reads, pl->ggml_graphs_off || pl->ggml_short ? "true" : "false", (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->gen_kernels, pl->gen_fused, pl->gen_split);
 	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
 	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */
 	std::string k = "\"kernels\":{\"mmq_from\":{";
