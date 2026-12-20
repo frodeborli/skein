@@ -75,3 +75,26 @@ t('encoder: an Encoder or a DecoderEmbedder that embedded, dropped with its weig
     }
 });
 
+/* (issue #17, regression) a DecoderEmbedder keeps a graph per bucket of prompt lengths (16, 24, 32, 48 ...), not one per length without a bound;
+ * a prompt is padded to its bucket, after its tokens, which the causal attention keeps out of its rows: the embedding is the one of the prompt alone */
+t('encoder: a DecoderEmbedder\'s graphs are by bucket of prompt lengths (prompts of 1 to 40 words: 4 graphs), the padded embedding the prompt\'s own (regression #17)', function () {
+    $f = (getenv('SKEIN_EMBED_MODELS') ?: '') . '/Qwen3-Embedding-0.6B-Q8_0.gguf';
+    if (!is_file($f)) { echo "     (skipped: set SKEIN_EMBED_MODELS to a directory with Qwen3-Embedding-0.6B-Q8_0.gguf)\n"; return; }
+    check(array_map([Skein\models\DecoderEmbedder::class, 'bucket'], [1, 16, 17, 24, 25, 33, 49, 97, 200]) === [16, 16, 24, 24, 32, 48, 64, 128, 256], 'the buckets');
+    $model = Skein\models\load($f);
+    $e = new Skein\models\DecoderEmbedder($model, ['backend' => 'ggml', 'device' => 'ggml-cpu:0']);
+    $words = explode(' ', 'the history of the hanseatic league begins in the twelfth century when merchants of lubeck and other towns on the baltic coast joined to protect their trade routes and markets across northern europe for three hundred years');
+    $lens = [];
+    foreach (range(1, 40) as $n) { $text = implode(' ', array_slice($words, 0, $n)); $v = $e->embed($text); $lens[count($e->tokenizer->encode($text, true))] = $v; }
+    $graphs = (new ReflectionProperty($e, 'graphs'))->getValue($e);
+    check(count($lens) >= 30 && count($graphs) <= 4, count($lens) . ' prompt lengths, ' . count($graphs) . ' graphs (' . implode(', ', array_keys($graphs)) . ')');
+    $text = implode(' ', array_slice($words, 0, 7));   // the same prompt through a graph of its own length (no padding)
+    $ids = $e->tokenizer->encode($text, true);
+    if ($model->weights->file->metadata['tokenizer.ggml.add_eos_token'] ?? false) $ids[] = (int)$model->weights->file->metadata['tokenizer.ggml.eos_token_id'];
+    $h = (new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0']))->compute($model->forward(count($ids))->withTaps(['norm']), ['tokens' => Buffers\Buffer::fromString(pack('q*', ...$ids))->view(Buffers\DType::Int64, [count($ids)])], 'norm')[0]->toArray();
+    $last = (is_array($h[0][0] ?? null) ? $h[0] : $h)[count($ids) - 1];
+    $n = sqrt(array_sum(array_map(fn($x) => $x * $x, $last)));
+    $got = $e->embed($text);
+    $d = max(array_map(fn($a, $b) => abs($a / $n - $b), $last, $got));
+    check($d < 1e-4, "the padded prompt's embedding is the prompt's own (largest difference $d)");
+});

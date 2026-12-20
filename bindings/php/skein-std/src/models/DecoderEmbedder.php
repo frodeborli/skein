@@ -6,7 +6,11 @@ use Skein\Graph;
 
 /**
  * An embedding model that is a decoder (GGUF qwen3 with a pooling type: Qwen3-Embedding): the final normed hidden states of the prompt, pooled as the file says
- * (llama.cpp's pooling_type: 1 mean, 2 first token, 3 last token), L2-normalised. The model's forward() graph per prompt length (its logits are not asked for).
+ * (llama.cpp's pooling_type: 1 mean, 2 first token, 3 last token), L2-normalised. The model's forward() graph per bucket of prompt lengths (its logits are
+ * not asked for): a prompt is padded to its bucket (16, 24, 32, 48, 64, 96 ...: each a power of two or 1.5 times one, so at most a third of a run is
+ * padding), which the causal attention keeps out of the prompt's own rows (issue #17: a graph per distinct length, without a bound, grew a server's
+ * memory with every new length). The graphs are the model's in a project of the embedder's own, under the model's name: dropped with it, their
+ * cached plans go too (issue #22).
  */
 final class DecoderEmbedder
 {
@@ -17,6 +21,7 @@ final class DecoderEmbedder
     private readonly int $pooling;
     private readonly bool $addEos;
     private readonly int $eos;
+    private readonly int $context;
 
     public function __construct(private readonly CausalLM $model, private readonly array $options = ['backend' => 'ggml', 'device' => 'ggml-cuda:0'])
     {
@@ -25,6 +30,7 @@ final class DecoderEmbedder
         $this->pooling = (int)($m["$a.pooling_type"] ?? 3);
         $this->addEos = (bool)($m['tokenizer.ggml.add_eos_token'] ?? false);
         $this->eos = (int)($m['tokenizer.ggml.eos_token_id'] ?? 0);
+        $this->context = (int)($m["$a.context_length"] ?? PHP_INT_MAX);
         $this->tokenizer = $model->weights->tokenizer();
     }
 
@@ -34,14 +40,16 @@ final class DecoderEmbedder
         $ids = $this->tokenizer->encode($text, true);
         if ($this->addEos) $ids[] = $this->eos;
         $T = count($ids);
+        $B = max($T, min(self::bucket($T), $this->context));   // (not past the model's context)
         $this->project ??= new \Skein\Project(backend: $this->options['backend'], options: ['device' => $this->options['device']]);
-        if (!isset($this->graphs[$T])) {   // (issue #22: the model's graph in the project under its name, so that its cached plans go with it)
-            $this->graphs[$T] = $this->model->forward($T)->withTaps(['norm']);
-            $this->project->add($this->graphs[$T], name: $this->model->setting('name') ?? (string)($this->model->config['model_type'] ?? 'embedder'));
+        if (!isset($this->graphs[$B])) {
+            $this->graphs[$B] = $this->model->forward($B)->withTaps(['norm']);
+            $this->project->add($this->graphs[$B], name: $this->model->setting('name') ?? (string)($this->model->config['model_type'] ?? 'embedder'));
         }
-        $g = $this->graphs[$T];
-        $h = $this->project->compute($g, ['tokens' => Buffer::fromString(pack('q*', ...$ids))->view(DType::Int64, [$T])], 'norm')[0]->toArray();
-        if (is_array($h[0][0] ?? null)) $h = $h[0];   // [1, T, hidden] or [T, hidden]
+        $tokens = array_pad($ids, $B, $ids[$T - 1]);   // (the padding: after the prompt, which causal attention does not let it see)
+        $h = $this->project->compute($this->graphs[$B], ['tokens' => Buffer::fromString(pack('q*', ...$tokens))->view(DType::Int64, [$B])], 'norm')[0]->toArray();
+        if (is_array($h[0][0] ?? null)) $h = $h[0];   // [1, B, hidden] or [B, hidden]
+        $h = array_slice($h, 0, $T);
         $v = match ($this->pooling) {
             1 => array_map(fn(...$col) => array_sum($col) / $T, ...$h),
             2 => $h[0],
@@ -49,5 +57,14 @@ final class DecoderEmbedder
         };
         $n = sqrt(array_sum(array_map(fn($x) => $x * $x, $v)));
         return array_map(fn($x) => $x / $n, $v);
+    }
+
+    /** (issue #17) the padded length of a prompt of $t tokens: the least of 16, 24, 32, 48, 64, 96 ... (2^k and 1.5 * 2^k) that holds it */
+    public static function bucket(int $t): int
+    {
+        for ($b = 16; ; $b *= 2) {
+            if ($t <= $b) return $b;
+            if ($t <= $b + $b / 2) return (int)($b + $b / 2);
+        }
     }
 }
