@@ -34,8 +34,12 @@ final class DecoderEmbedder
         $ids = $this->tokenizer->encode($text, true);
         if ($this->addEos) $ids[] = $this->eos;
         $T = count($ids);
-        $g = $this->graphs[$T] ??= $this->model->forward($T)->withTaps(['norm']);
         $this->project ??= new \Skein\Project(backend: $this->options['backend'], options: ['device' => $this->options['device']]);
+        if (!isset($this->graphs[$T])) {   // (issue #22: the model's graph in the project under its name, so that its cached plans go with it)
+            $this->graphs[$T] = $this->model->forward($T)->withTaps(['norm']);
+            $this->project->add($this->graphs[$T], name: $this->model->setting('name') ?? (string)($this->model->config['model_type'] ?? 'embedder'));
+        }
+        $g = $this->graphs[$T];
         $h = $this->project->compute($g, ['tokens' => Buffer::fromString(pack('q*', ...$ids))->view(DType::Int64, [$T])], 'norm')[0]->toArray();
         if (is_array($h[0][0] ?? null)) $h = $h[0];   // [1, T, hidden] or [T, hidden]
         $v = match ($this->pooling) {

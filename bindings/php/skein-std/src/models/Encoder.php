@@ -94,7 +94,11 @@ final class Encoder
     {
         if (is_array($text)) return array_map(fn($t) => $this->embed($t), $text);
         $ids = array_slice($this->tokenizer->encode($text, true), 0, $this->config['context']);
-        $this->project ??= new \Skein\Project(backend: $this->options['backend'], options: ['device' => $this->options['device']]);
+        if (!$this->project) {   // (issue #22: a model of the project, by its name, so that its cached plans go with it: compute() alone left them in
+            // libskein's plan cache, which holds what a plan was made of, and a dropped Encoder that had embedded kept its weights, 89 MB for MiniLM-L6)
+            $this->project = new \Skein\Project(backend: $this->options['backend'], options: ['device' => $this->options['device']]);
+            $this->project->add($this->graph(), name: (string)($this->weights->file->metadata['general.name'] ?? $this->config['arch']));
+        }
         $in = Buffer::fromString(pack('q*', ...$ids))->view(DType::Int64, [count($ids)]);
         return $this->project->compute($this->graph(), ['tokens' => $in], 'embedding')[0]->toArray();
     }

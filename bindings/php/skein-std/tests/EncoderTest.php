@@ -54,3 +54,24 @@ t('encoder: a WordPiece GGUF that names no [CLS] (bge-small, newer converter) en
     $ids = (new Skein\gguf\Weights($f))->tokenizer()->encode('Hello world', true);
     check($ids === [101, 7592, 2088, 102], json_encode($ids));
 });
+
+/* (issue #22, regression) an Encoder that has embedded, dropped with its Weights, lets its file go: its graph ran through compute() alone, and
+ * libskein's plan cache kept the plan and what it was made of (the file's tensors, their Float32 copies): 89 MB a cycle for MiniLM-L6. Seen here
+ * by the file's mappings in /proc/self/maps. A DecoderEmbedder alike (Qwen3-Embedding) */
+t('encoder: an Encoder or a DecoderEmbedder that embedded, dropped with its weights, lets its file go (no cached plan holds it: regression #22)', function () {
+    $d = getenv('SKEIN_EMBED_MODELS') ?: '';
+    if (!is_file("$d/all-MiniLM-L6-v2.F16.gguf") || !is_readable('/proc/self/maps')) { echo "     (skipped: set SKEIN_EMBED_MODELS to a directory with all-MiniLM-L6-v2.F16.gguf; Linux)\n"; return; }
+    $o = ['backend' => 'ggml', 'device' => getenv('SKEIN_DEVICE') ?: 'ggml-cpu:0'];
+    foreach (['all-MiniLM-L6-v2.F16.gguf' => 'encoder', 'Qwen3-Embedding-0.6B-Q8_0.gguf' => 'decoder_embedder'] as $file => $make) {
+        $f = realpath("$d/$file");
+        if ($f === false) continue;
+        $maps = fn() => count(array_filter(file('/proc/self/maps'), fn($l) => str_contains($l, $f)));
+        $e = ("Skein\\models\\$make")($f, $o);
+        $e->embed('Hello world');
+        $held = $maps();
+        unset($e);
+        gc_collect_cycles();
+        check($held > 0 && $maps() === 0, "$file: mapped $held times while it embeds, " . $maps() . ' times after it is dropped');
+    }
+});
+
