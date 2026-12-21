@@ -1417,6 +1417,7 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 	auto settle = [&]() -> sk_status {
 	for (int round = 0; round < 16; round++) {   /* what the decompositions brought: claimed, or decomposed in turn */
 		std::set<const sk_expr *> more;
+		std::map<const sk_expr *, int> attn;
 		/* (widen round 8) the claims under the stage's policy: a bound made here has none (prefer unset, fused kernels off), so an unrolled loop's
 		 * attention and attention_grad (a checkpointed model's layers) ran as their decompositions: a LoRA step with checkpointing 0.84 s, 0.31 s without */
 		for (sk_program *cpp : { &cur->prog->p, const_cast<sk_program *>(&cp_prog->p) }) {
@@ -1437,13 +1438,26 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 				if (!had && std::find(st->named.begin(), st->named.end(), r) == st->named.end()) st->named.push_back(r);
 				if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u round %d: %s\n", si, round, r.c_str());
 			}
+			/* (compiler round 4, item 3) an attention whose implementation in the standard library measures faster on the stage's device */
+			if (s.op == SKOP_ATTENTION) {
+				char aw[300];
+				if (int impl = attention_choice(st->be, &cp_prog->p, i, cur->prog->step_expr[i], aw, sizeof aw)) {
+					attn[cur->prog->step_expr[i]] = impl;
+					more.insert(cur->prog->step_expr[i]);
+					st->named.push_back(std::string("attention: ") + aw);
+					continue;
+				}
+			}
 			if (ok) continue;
 			if (pl->require_kernels && SKOP_IS_NAMED(s.op)) return pfail(SK_E_VALUE, "require_kernels: %s in stage %u would be decomposed on %s: %s", s.op_name, si, st->t->name, why);
 			more.insert(cur->prog->step_expr[i]);
 		}
 		if (more.empty()) break;
 		std::unique_ptr<Bound> &slot = cur->expanded[st->be->name];
-		if (!slot && !(slot.reset(bound_expand(ctx, cur, more)), slot)) return last_status();
+		tl_attention_impl = attn.empty() ? nullptr : &attn;
+		if (!slot) slot.reset(bound_expand(ctx, cur, more));
+		tl_attention_impl = nullptr;
+		if (!slot) return last_status();
 		slot->fused = cur->fused;
 		cur = slot.get();
 		cp_prog = at_size(cur);

@@ -1361,6 +1361,7 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		 * the expressions its program borrows (Prog::step_expr, read when the placer decomposes and infers sizes: another graph's call of placement()
 		 * after the graph that made the plan is gone read freed expressions) */
 		c->kernels_declined = b->kernels_declined;
+		for (const std::string &w : b->decomposed) if (!w.compare(0, 13, "attention on ") && w.find("the standard library's ") != std::string::npos) c->attention_choices.push_back(w);
 			if (be->b.flags & SK_BACKEND_CONST_PARAMS) {
 			for (sk_expr *e : b->params) c->held.push_back(retain(e));
 			for (sk_expr *e : b->roots) c->held.push_back(retain(e));
@@ -1531,6 +1532,7 @@ Bound *bound_fused(sk_context *ctx, Bound *b, const std::map<const sk_expr *, st
 	Bound *nb = bound_build(res, b->prog->ranges);
 	for (sk_expr *r : res) release(r);
 	if (!nb) clear_error();
+	else nb->decomposed = b->decomposed;   /* (what b decomposed and why, as its expansions keep it: the plan's attention_choices) */
 	return nb;
 }
 
@@ -1924,6 +1926,81 @@ double kcost_least(const std::vector<double> &v) { return v.empty() ? 0 : *std::
 bool kcost_faster(const KCost &c) { return c.k > 0 && c.k < 0.95 * c.d; }
 
 /* the kernel of step i (node x) and its operations, each timed alone on be's `device` at the step's sizes */
+/* the least time of a run of each of n programs (bounds as be runs them, of inputs of the same names and sizes) on the device, in us:
+ * compiled at their sizes, inputs of ones on the device, 4 runs each first (they lay the plan out and capture it where the backend replays
+ * runs), then the programs in turn until the fastest is 15% from the next or 96 runs of each are in. false: not measured (fail_at) */
+static bool time_bounds(BackendRec *be, Policy pol, const std::string &device, Bound **eb, int n, double *least, std::string &fail_at)
+{
+	bool ok = true;
+	std::vector<void *> plans((size_t)n, nullptr);
+	std::vector<std::shared_ptr<Prog>> spec((size_t)n);   /* (a program whose sizes follow from its integers, a reshape to computed sizes: at those sizes, as a plan is made) */
+	std::map<std::string, DLManagedTensorVersioned *> on_dev;
+	/* (an operand of more than 16M elements is not put on the device a second time for a measurement: the device may have no room for it
+	 * beside the model, and the plan's memory was planned without it) */
+	for (int w = 0; w < n && ok; w++) for (size_t q = 0; q < eb[w]->names.size() && ok; q++) {
+		const sk_step &is = eb[w]->prog->p.steps[eb[w]->in_step[q]];
+		int64_t m = 1;
+		for (int a = 0; a < is.ndim; a++) m = is.dims[a] < 0 ? m : m * is.dims[a];
+		if (m > ((int64_t)1 << 24)) { ok = false; fail_at = "an operand of more than 16M elements"; }
+	}
+	std::string dopt = "device=\"" + device + "\"";
+	const char *ov[1] = { dopt.c_str() };
+	for (int w = 0; w < n && ok; w++) {
+		spec[w] = prog_specialised(eb[w], [](const sk_step &is, int a) -> int64_t { return a < is.ndim ? is.dims[a] : -1; }, [](const sk_step &, std::vector<int64_t> &) { return false; });
+		clear_error();
+		Prog *pg = spec[w] ? spec[w].get() : eb[w]->prog.get();
+		pol.apply(pg->p);
+		if (be->b.flags & SK_BACKEND_CONST_PARAMS) { pg->p.params = pg->params.data(); pg->p.param_paths = pg->param_paths.data(); pg->p.param_offsets = pg->param_offsets.data(); }
+		if (be->b.compile(be->b.state, &pg->p, ov, 1, &plans[w]) != SK_OK || !plans[w]) { ok = false; fail_at = "the plan of program " + std::to_string(w) + ": " + (last_error()->message ? last_error()->message : ""); }
+		pg->p.params = nullptr; pg->p.param_paths = nullptr; pg->p.param_offsets = nullptr;
+	}
+	/* the inputs, on the device: ones (a time does not depend on the values; ones divide and index without a fault) */
+	for (int w = 0; w < n && ok; w++) for (size_t q = 0; q < eb[w]->names.size() && ok; q++) {
+		if (on_dev.count(eb[w]->names[q])) continue;
+		const sk_step &is = (spec[w] ? spec[w].get() : eb[w]->prog.get())->p.steps[eb[w]->in_step[q]];
+		sk_dtype_info di;
+		int64_t m = 1, shape[MAX_NDIM];
+		for (int a = 0; a < is.ndim; a++) { shape[a] = is.dims[a]; m *= is.dims[a]; }
+		if (is.dtype < 0 || is.ndim < 0 || m < 0 || m > ((int64_t)1 << 24) || sk_dtype_describe((sk_dtype)is.dtype, &di) != SK_OK || !di.size) { ok = false; fail_at = "an operand's type"; break; }
+		std::vector<uint8_t> host((size_t)m * di.size + 8, 0);
+		const float one = 1.0f;
+		sk_convert(SK_FLOAT32, &one, 0, (sk_dtype)is.dtype, host.data(), 1, m);
+		DLManagedTensorVersioned h{}, *d = nullptr;
+		h.dl_tensor.data = host.data(); h.dl_tensor.device = { kDLCPU, 0 }; h.dl_tensor.ndim = is.ndim; h.dl_tensor.shape = shape;
+		sk_dtype_to_dlpack((sk_dtype)is.dtype, &h.dl_tensor.dtype);
+		if (sk_transfer(nullptr, &h, device.c_str(), &d) != SK_OK || !d) { ok = false; fail_at = std::string("an operand to the device: ") + (last_error()->message ? last_error()->message : ""); break; }
+		on_dev[eb[w]->names[q]] = d;
+	}
+	auto run = [&](int w) -> double {
+		Bound *e = eb[w];
+		std::vector<const DLManagedTensorVersioned *> prm, in;
+		for (sk_expr *pe : e->params) prm.push_back(pe->tensor);
+		for (const std::string &nm : e->names) in.push_back(on_dev[nm]);
+		std::vector<DLManagedTensorVersioned *> out(e->prog->p.noutputs, nullptr);
+		auto t0 = std::chrono::steady_clock::now();
+		sk_status st = be->b.run(be->b.state, plans[w], prm.data(), in.data(), e->scalars.data(), out.data());
+		double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+		for (DLManagedTensorVersioned *o : out) if (o && o->deleter) o->deleter(o);
+		if (st != SK_OK && fail_at.empty()) fail_at = "the run of program " + std::to_string(w) + ": " + (last_error()->message ? last_error()->message : "");
+		return st == SK_OK ? us : -1;
+	};
+	for (int r = 0; r < 4 && ok; r++) for (int w = 0; w < n; w++) if (run(w) < 0) ok = false;
+	std::vector<std::vector<double>> t((size_t)n);
+	for (int r = 0; r < 96 && ok; r++) {
+		for (int w = 0; w < n; w++) { double us = run(w); if (us < 0) ok = false; t[w].push_back(us); }
+		if (ok && (r + 1) % 16 == 0) {
+			std::vector<double> l;
+			for (int w = 0; w < n; w++) l.push_back(kcost_least(t[w]));
+			std::sort(l.begin(), l.end());
+			if (n < 2 || l[1] > 1.15 * l[0]) break;
+		}
+	}
+	for (int w = 0; w < n; w++) least[w] = ok ? kcost_least(t[w]) : 0;
+	for (void *pl : plans) if (pl) be->b.free_plan(be->b.state, pl);
+	for (auto &kv : on_dev) if (kv.second && kv.second->deleter) kv.second->deleter(kv.second);
+	return ok;
+}
+
 KCost kernel_measure(BackendRec *be, const sk_program *p, uint32_t i, const sk_expr *x, const std::string &device, std::string &fail_at)
 {
 	KCost c;
@@ -1933,9 +2010,7 @@ KCost kernel_measure(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
 	if (!re || re->kind != SK_ATTR_INTS || x->n != s.noperands) { fail_at = "its step's operands"; return c; }
 	std::vector<sk_expr *> ins, roots;
 	std::unique_ptr<Bound> bk, bd;
-	void *plans[2] = { nullptr, nullptr };
 	Bound *eb[2] = { nullptr, nullptr };
-	std::map<std::string, DLManagedTensorVersioned *> on_dev;
 	bool ok = true;
 	/* the operands: a captured tensor or a constant as it is (the plan holds it as the model's plan does), a computed value an input of its size */
 	for (uint32_t j = 0; j < x->n && ok; j++) {
@@ -1997,69 +2072,10 @@ KCost kernel_measure(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
 		eb[1] = for_backend(ctx, bd.get(), be, false, pol, nullptr, false);
 		ok = eb[0] && eb[1] && fused_kernels_in(eb[0]) == 1 && fused_kernels_in(eb[1]) == 0;
 		if (!ok) fail_at = std::string("the two programs for the backend: ") + (last_error()->message ? last_error()->message : "");
-		/* (an operand of more than 16M elements is not put on the device a second time for a measurement: the device may have no room for it
-		 * beside the model, and the plan's memory was planned without it; such a group stays a kernel, unmeasured, as before the cost model) */
-		for (int w = 0; w < 2 && ok; w++) for (size_t q = 0; q < eb[w]->names.size() && ok; q++) {
-			const sk_step &is = eb[w]->prog->p.steps[eb[w]->in_step[q]];
-			int64_t n = 1;
-			for (int a = 0; a < is.ndim; a++) n = is.dims[a] < 0 ? n : n * is.dims[a];
-			if (n > ((int64_t)1 << 24)) { ok = false; fail_at = "an operand of more than 16M elements"; }
-		}
-		std::string dopt = "device=\"" + device + "\"";
-		const char *ov[1] = { dopt.c_str() };
-		std::shared_ptr<Prog> spec[2];   /* (a program whose sizes follow from its integers, a reshape to computed sizes: at those sizes, as a plan is made) */
-		for (int w = 0; w < 2 && ok; w++) {
-			spec[w] = prog_specialised(eb[w], [](const sk_step &is, int a) -> int64_t { return a < is.ndim ? is.dims[a] : -1; }, [](const sk_step &, std::vector<int64_t> &) { return false; });
-			clear_error();
-			Prog *pg = spec[w] ? spec[w].get() : eb[w]->prog.get();
-			pol.apply(pg->p);
-			if (be->b.flags & SK_BACKEND_CONST_PARAMS) { pg->p.params = pg->params.data(); pg->p.param_paths = pg->param_paths.data(); pg->p.param_offsets = pg->param_offsets.data(); }
-			if (be->b.compile(be->b.state, &pg->p, ov, 1, &plans[w]) != SK_OK || !plans[w]) { ok = false; fail_at = std::string(w ? "the operations' plan: " : "the kernel's plan: ") + (last_error()->message ? last_error()->message : ""); }
-			pg->p.params = nullptr; pg->p.param_paths = nullptr; pg->p.param_offsets = nullptr;
-		}
-		/* the inputs, on the device: ones (a time does not depend on the values; ones divide and index without a fault) */
-		for (int w = 0; w < 2 && ok; w++) for (size_t q = 0; q < eb[w]->names.size() && ok; q++) {
-			if (on_dev.count(eb[w]->names[q])) continue;
-			const sk_step &is = (spec[w] ? spec[w].get() : eb[w]->prog.get())->p.steps[eb[w]->in_step[q]];
-			sk_dtype_info di;
-			int64_t n = 1, shape[MAX_NDIM];
-			for (int a = 0; a < is.ndim; a++) { shape[a] = is.dims[a]; n *= is.dims[a]; }
-			if (is.dtype < 0 || is.ndim < 0 || n < 0 || n > ((int64_t)1 << 24) || sk_dtype_describe((sk_dtype)is.dtype, &di) != SK_OK || !di.size) { ok = false; fail_at = "an operand's type"; break; }
-			std::vector<uint8_t> host((size_t)n * di.size + 8, 0);
-			const float one = 1.0f;
-			sk_convert(SK_FLOAT32, &one, 0, (sk_dtype)is.dtype, host.data(), 1, n);
-			DLManagedTensorVersioned h{}, *d = nullptr;
-			h.dl_tensor.data = host.data(); h.dl_tensor.device = { kDLCPU, 0 }; h.dl_tensor.ndim = is.ndim; h.dl_tensor.shape = shape;
-			sk_dtype_to_dlpack((sk_dtype)is.dtype, &h.dl_tensor.dtype);
-			if (sk_transfer(nullptr, &h, device.c_str(), &d) != SK_OK || !d) { ok = false; fail_at = std::string("an operand to the device: ") + (last_error()->message ? last_error()->message : ""); break; }
-			on_dev[eb[w]->names[q]] = d;
-		}
-		auto run = [&](int w) -> double {
-			Bound *e = eb[w];
-			std::vector<const DLManagedTensorVersioned *> prm, in;
-			for (sk_expr *pe : e->params) prm.push_back(pe->tensor);
-			for (const std::string &nm : e->names) in.push_back(on_dev[nm]);
-			std::vector<DLManagedTensorVersioned *> out(e->prog->p.noutputs, nullptr);
-			auto t0 = std::chrono::steady_clock::now();
-			sk_status st = be->b.run(be->b.state, plans[w], prm.data(), in.data(), e->scalars.data(), out.data());
-			double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-			for (DLManagedTensorVersioned *o : out) if (o && o->deleter) o->deleter(o);
-			if (st != SK_OK && fail_at.empty()) fail_at = std::string(w ? "the operations' run: " : "the kernel's run: ") + (last_error()->message ? last_error()->message : "");
-			return st == SK_OK ? us : -1;
-		};
-		/* (the first runs lay the plan out and capture it where the backend replays runs; then the two in turn, until their least times are
-		 * apart or 96 runs of each are in) */
-		for (int r = 0; r < 4 && ok; r++) for (int w = 0; w < 2; w++) if (run(w) < 0) ok = false;
-		std::vector<double> t[2];
-		for (int r = 0; r < 96 && ok; r++) {
-			for (int w = 0; w < 2; w++) { double us = run(w); if (us < 0) ok = false; t[w].push_back(us); }
-			if (ok && (r + 1) % 16 == 0) { double a = kcost_least(t[0]), b = kcost_least(t[1]); if (a > 1.15 * b || b > 1.15 * a) break; }
-		}
-		if (ok) { c.k = kcost_least(t[0]); c.d = kcost_least(t[1]); }
+		double least[2] = { 0, 0 };
+		if (ok && time_bounds(be, pol, device, eb, 2, least, fail_at)) { c.k = least[0]; c.d = least[1]; }
 	}
 	tl_kcost_measuring--;
-	for (int w = 0; w < 2; w++) if (plans[w]) be->b.free_plan(be->b.state, plans[w]);
-	for (auto &kv : on_dev) if (kv.second && kv.second->deleter) kv.second->deleter(kv.second);
 	bk.reset(); bd.reset();
 	for (sk_expr *r : roots) release(r);
 	if (y) release(y);
@@ -2068,6 +2084,165 @@ KCost kernel_measure(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
 	return c;
 }
 } // namespace
+
+/* (compiler round 4, item 3) attention chooses its implementation by measurement on the target. For the attention of step i, which be
+ * runs (x its node): the attention as the backend runs it, the standard library's flashAttention and, for one query a head, its flashDecoding
+ * (skeinlang/std.skein, lowered with their loops as generated kernels: ops.cpp attention_std), each a small program at the plan's sizes
+ * timed in turn on the device (the backend's: its own kernel where it claims the attention, else the decomposition, fused as a plan has it). 0: the backend's (also when nothing can be measured: sizes not known, an attention the two are not written
+ * for, a device without generated kernels); 1: flashAttention; 2: flashDecoding, when it is faster than the backend's by more than a
+ * twentieth, with why. Kept as the fusion costs are: by backend, device, builds, heads, sizes (queries and keys by powers of two), in the
+ * process and in <cache>/kernels/<hash>.cost. SKEIN_ATTENTION_MEASURE=0: the backend's, unmeasured.
+ * (tests) SKEIN_TEST_ATTENTION_COST="<backend us> <flashAttention us> <flashDecoding us>": every measurement's answer */
+namespace {
+struct ACost { double t[3] = { 0, 0, 0 }; };
+std::mutex g_acost_mu;
+std::map<std::string, ACost> g_acost;
+int acost_best(const ACost &c)
+{
+	int best = 0;
+	for (int w = 1; w < 3; w++) if (c.t[w] > 0 && c.t[0] > 0 && c.t[w] < 0.95 * c.t[0] && (!best || c.t[w] < c.t[best])) best = w;
+	return best;
+}
+ACost attention_measure(BackendRec *be, const sk_program *p, const sk_expr *x, const int64_t *qd, const int64_t *kd, const int64_t *vd, const std::string &device, std::string &fail_at)
+{
+	ACost c;
+	sk_context *ctx = x->ctx;
+	std::vector<sk_expr *> ins;
+	const int64_t *dd[3] = { qd, kd, vd };
+	const char *nm[3] = { "aq", "ak", "av" };
+	for (int j = 0; j < 3; j++) {
+		Type t;
+		t.dtype = x->in[j]->t.dtype; t.ndim = 4;
+		for (int a = 0; a < 4; a++) t.dims[a] = dd[j][a];
+		sk_expr *in = expr_new(ctx, SKOP_INPUT, t, nullptr, 0, nullptr, 0, 0);
+		in->name = strdup(nm[j]);
+		ins.push_back(in);
+	}
+	sk_expr *y = rebuild(ctx, x, ins), *root = nullptr;
+	if (y) {   /* (one element of the result: no copy of it is timed) */
+		std::vector<int64_t> one;
+		for (int a = 0; a < y->t.ndim; a++) { one.push_back(0); one.push_back(1); one.push_back(1); one.push_back(0); }
+		Operand ro;
+		ro.e = y;
+		root = build(ctx, SKOP_SLICE, &ro, 1, one.data(), (uint32_t)one.size(), 0, -1);
+	}
+	if (!root) fail_at = std::string("the attention's node: ") + (last_error()->message ? last_error()->message : "");
+	tl_kcost_measuring++;
+	std::unique_ptr<Bound> b[3];
+	Bound *eb[3] = { nullptr, nullptr, nullptr };
+	int which[3], n = 0;
+	Policy pol;
+	pol.prio = p->prefer; pol.prec = p->matmul_precision; pol.det = p->deterministic; pol.fused = p->fused_kernels; pol.num = p->numerics; pol.device = p->device ? p->device : "";
+	for (int w = 0; root && w < 3; w++) {
+		if (w == 2 && qd[2] != 1) continue;
+		if (!w) b[0].reset(bound_build({ root }, {}));
+		else if (b[0]) {
+			std::map<const sk_expr *, int> impl{ { y, w } };
+			std::set<const sk_expr *> nodes{ y };
+			tl_attention_impl = &impl;
+			b[w].reset(bound_expand(ctx, b[0].get(), nodes));
+			tl_attention_impl = nullptr;
+		}
+		/* (as a plan has them: fusion on. While measuring, fusion's own cost model is off: every claimed group a kernel) */
+		Bound *e = b[w] ? for_backend(ctx, b[w].get(), be, false, pol, nullptr, true) : nullptr;
+		clear_error();
+		/* (the library's: its loop a generated kernel be runs, one the code asked for, not that kernel's decomposition) */
+		bool loop_kernel = false;
+		if (e) for (const sk_step &q : e->prog->steps) if (q.kind == SK_STEP_OP && q.op == SKOP_EXTERNAL && q.name && !strcmp(q.name, kgen::KERNEL_NAME)) { const char *lb = kernel_label(q); if (lb && !strstr(lb, "fused from")) loop_kernel = true; }
+		if (!e || (w && !loop_kernel)) { if (!w) { fail_at = "the attention as the backend runs it"; break; } continue; }
+		eb[n] = e; which[n++] = w;
+	}
+	double least[3] = { 0, 0, 0 };
+	if (n >= 2 && which[0] == 0 && time_bounds(be, pol, device, eb, n, least, fail_at)) for (int k = 0; k < n; k++) c.t[which[k]] = least[k];
+	else if (n == 1 && fail_at.empty()) fail_at = "no implementation of the standard library runs as a generated kernel here";
+	tl_kcost_measuring--;
+	for (auto &u : b) u.reset();
+	if (root) release(root);
+	if (y) release(y);
+	for (sk_expr *o : ins) release(o);
+	clear_error();
+	return c;
+}
+} // namespace
+
+int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_expr *x, char *why, size_t whylen)
+{
+	const sk_step &s = p->steps[i];
+	if (tl_kcost_measuring || !x || s.kind != SK_STEP_OP || s.op != SKOP_ATTENTION || s.noperands != 3 || !attention_std_fits(x)) return 0;
+	if (const char *e = getenv("SKEIN_ATTENTION_MEASURE"); e && *e && atoi(e) <= 0) return 0;
+	int64_t d[3][4];
+	for (int j = 0; j < 3; j++) {
+		const sk_step &os = p->steps[s.operands[j]];
+		if (os.ndim != 4 || !os.dims) return 0;
+		for (int a = 0; a < 4; a++) if ((d[j][a] = os.dims[a]) <= 0) return 0;   /* (sizes known only when it runs: nothing to measure at) */
+	}
+	std::string device = p->device ? p->device : "";
+	if (device.empty()) {
+		const sk_backend_device *ds = nullptr;
+		size_t n = 0;
+		if (!be->b.devices || backend_devices(be, &ds, &n) != SK_OK || !n || !ds[0].name) { clear_error(); return 0; }
+		device = ds[0].name;
+	}
+	if (!backend_runs_kernels(be, device.c_str())) return 0;
+	static const char *const names[3] = { "the attention as the backend runs it", "flashAttention", "flashDecoding" };
+	auto say = [&](const ACost &c, int w) {
+		if (why && whylen) snprintf(why, whylen, "the standard library's %s measured faster than the attention as the backend runs it on %s at %" PRId64 " queries over %" PRId64 " keys: %.1f us against %.1f us", names[w], device.c_str(), d[0][2], d[1][2], c.t[w], c.t[0]);
+		return w;
+	};
+	if (const char *e = getenv("SKEIN_TEST_ATTENTION_COST"); e && *e) {
+		ACost t;
+		if (sscanf(e, "%lf %lf %lf", &t.t[0], &t.t[1], &t.t[2]) != 3) return 0;
+		if (d[0][2] != 1) t.t[2] = 0;
+		int w = acost_best(t);
+		return w ? say(t, w) : 0;
+	}
+	auto bucket = [](int64_t v) { int64_t b = 1; while (b < v) b <<= 1; return b; };
+	char shape[200];
+	const sk_attr *ca = kstep_attr(s, "causal");
+	snprintf(shape, sizeof shape, "attention %" PRId64 " %" PRId64 " %" PRId64 " %" PRId64 " %" PRId64 " %" PRId64 " %d %d", d[0][1], d[1][1], bucket(d[0][2]), bucket(d[1][2]), d[0][3], d[2][3], (int)s.dtype, ca && (ca->kind == SK_ATTR_BOOL ? (int)ca->u.b : (int)(ca->u.i != 0)) ? 1 : 0);
+	std::string key = be->name + "\n" + device + "\n" + skein_build() + "\n" + plugin_build(be) + "\n" + shape;
+	ACost c;
+	bool known = false;
+	{
+		std::lock_guard<std::mutex> lk(g_acost_mu);
+		auto it = g_acost.find(key);
+		if (it != g_acost.end()) { c = it->second; known = true; }
+	}
+	char kh[40];
+	snprintf(kh, sizeof kh, "%016" PRIx64, fnv64(key));
+	std::string dir = std::string(host_cache_dir()) + "/kernels", path = dir + "/" + kh + ".cost";
+	const bool disk = !getenv("SKEIN_KERNEL_NOCACHE");
+	if (!known && disk) {
+		if (FILE *f = fopen(path.c_str(), "rb")) {
+			if (fscanf(f, "%lf %lf %lf", &c.t[0], &c.t[1], &c.t[2]) == 3 && c.t[0] > 0) known = true; else c = ACost();
+			fclose(f);
+		}
+	}
+	if (!known) {
+		auto t0 = std::chrono::steady_clock::now();
+		std::string fail_at;
+		c = attention_measure(be, p, x, d[0], d[1], d[2], device, fail_at);
+		if (getenv("SKEIN_TIMING") || getenv("SKEIN_FUSE_DEBUG"))
+			fprintf(stderr, "attention: %" PRId64 " heads over %" PRId64 ", %" PRId64 " queries over %" PRId64 " keys on %s measured in %.1f ms: the backend's %.1f us, flashAttention %.1f us, flashDecoding %.1f us%s\n",
+				d[0][1], d[1][1], d[0][2], d[1][2], device.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), c.t[0], c.t[1], c.t[2],
+				c.t[0] <= 0 ? (" (not measured, the backend's kept: " + fail_at + ")").c_str() : (std::string(": ") + names[acost_best(c)]).c_str());
+		if (c.t[0] > 0 && disk) {   /* (written whole, then renamed) */
+			mkdir(std::string(host_cache_dir()).c_str(), 0777);
+			mkdir(dir.c_str(), 0777);
+			std::string tmp = path + ".tmp" + std::to_string(getpid());
+			if (FILE *f = fopen(tmp.c_str(), "wb")) {
+				bool ok = fprintf(f, "%.3f %.3f %.3f\n", c.t[0], c.t[1], c.t[2]) > 0;
+				ok = fclose(f) == 0 && ok;
+				if (!ok || rename(tmp.c_str(), path.c_str()) != 0) unlink(tmp.c_str());
+			}
+		}
+		std::lock_guard<std::mutex> lk(g_acost_mu);
+		if (g_acost.size() >= 4096) g_acost.clear();
+		g_acost[key] = c;
+	}
+	int w = acost_best(c);
+	return w ? say(c, w) : 0;
+}
 
 /* whether the generated kernel of step i (a fusion group be claims; x its node) is slower than its operations on the program's device: then
  * why says so with both times and the kernel is not formed (the step is decomposed, as one the backend does not claim) */
@@ -2217,6 +2392,7 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 	for (int round = 0; round < 16 && cur->has_named; round++) {
 		std::set<const sk_expr *> nodes;
 		std::vector<std::string> why_all;
+		std::map<const sk_expr *, int> attn;   /* (attentions that run as an implementation of the standard library: attention_choice) */
 		rp.apply(cur->prog->p);
 		const sk_program *p = &cur->prog->p;
 		/* sc: the claims see the program specialised to the run's shapes, and the decompositions those sizes */
@@ -2238,6 +2414,17 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 
 			if (!s.decomposable) continue;
 			/* (compiler round 4) a fusion group is a kernel where the backend claims it and it is not measured slower than its operations there */
+			/* (compiler round 4, item 3) an attention whose implementation in the standard library measures faster here than the attention as
+			 * be runs it (its own kernel, or the decomposition where it has none for this attention): that one */
+			if (s.op == SKOP_ATTENTION) {
+				char aw[300];
+				if (int impl = attention_choice(be, p, i, cur->prog->step_expr[i], aw, sizeof aw)) {
+					attn[cur->prog->step_expr[i]] = impl;
+					nodes.insert(cur->prog->step_expr[i]);
+					why_all.push_back(std::string("attention on ") + be->name + ": " + aw);
+					continue;
+				}
+			}
 			if (!kernel_cost_declines(be, p, i, cur->prog->step_expr[i], why, sizeof why, true) && backend_claims(be, p, i, why, sizeof why) && !kernel_cost_declines(be, p, i, cur->prog->step_expr[i], why, sizeof why, false)) continue;
 			if (s.op == SKOP_CALLBACK) {   /* (no decomposition, whatever its operands: the graph runs in parts around it; round 58: one of no operands was copied, not
 				                         * refused, and the expansion repeated until memory ran out) */
@@ -2258,7 +2445,9 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 		std::unique_ptr<Bound> &slot = cur->expanded[be->name + (sc ? sc->sig : std::string())];
 		if (!slot) {
 			bld::tl_dim_hint = sc ? &hint : nullptr;
+			tl_attention_impl = attn.empty() ? nullptr : &attn;
 			slot.reset(bound_expand(ctx, cur, nodes));
+			tl_attention_impl = nullptr;
 			bld::tl_dim_hint = nullptr;
 			if (!slot) return nullptr;
 			slot->decomposed = cur->decomposed;
@@ -3827,11 +4016,14 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 			s += ",\"folded\":" + std::to_string(nf);
 		}
 		if (!c->policy.empty()) { s += ",\"policy\":"; s += c->policy; }
-		if (!c->kernels_declined.empty()) {   /* (compiler round 4) the fusion groups that run as their operations, and why: [what and why, how many] */
+		/* (compiler round 4) the generated kernels that run as their operations, and the attentions that run as an implementation of the
+		 * standard library, each with why: [what and why, how many] */
+		for (const auto &kv : { std::make_pair("kernels_declined", &c->kernels_declined), std::make_pair("attention_choices", &c->attention_choices) }) {
+			if (kv.second->empty()) continue;
 			std::map<std::string, int> cnt;
 			std::vector<std::string> ord;
-			for (const std::string &w : c->kernels_declined) if (!cnt[w]++) ord.push_back(w);
-			s += ",\"kernels_declined\":[";
+			for (const std::string &w : *kv.second) if (!cnt[w]++) ord.push_back(w);
+			s += std::string(",\"") + kv.first + "\":[";
 			for (size_t q = 0; q < ord.size(); q++) s += std::string(q ? "," : "") + "[" + json_str(ord[q]) + "," + std::to_string(cnt[ord[q]]) + "]";
 			s += "]";
 		}

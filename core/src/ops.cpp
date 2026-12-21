@@ -1196,6 +1196,59 @@ sk_status apply_named(sk_context *ctx, int op, sk_expr *const *ops, uint32_t n, 
 }
 
 /* the decomposition of the named node x applied to ops (x's operands, or replacements of them): new references in outs */
+/* (compiler round 4, item 3) attention as one of the standard library's implementations, where the graph's compiler chose one for a node by
+ * measurement (graph.cpp: attention_choice): the node's decomposition is then that function of skeinlang/std.skein, lowered with its
+ * loops as generated kernels, on the node's own operands. impl 1: flashAttention, 2: flashDecoding (one query a head).
+ * attention_std_fits(): the attentions the two are written for: one batch, no mask, sinks or soft cap, the default scale, Float32,
+ * queries and keys of sizes known when building that whole tiles divide (tiles of at most 32, the library's default) */
+thread_local const std::map<const sk_expr *, int> *tl_attention_impl = nullptr;
+/* (the library's tiles divide the axis: partial tiles are not in the language yet) the largest tile of at most 32 that divides n; 0: none of
+ * at least 8 (or n itself) */
+static int64_t attention_tile(int64_t n)
+{
+	for (int64_t d = n < 32 ? n : 32; d >= 1; d--) if (n % d == 0) return d >= 8 || d == n ? d : 0;
+	return 0;
+}
+bool attention_std_fits(const sk_expr *x)
+{
+	if (x->op != SKOP_ATTENTION || x->n != 3 || !x->ext) return false;
+	const AttrList &at = x->ext->attrs;
+	const Type &q = x->in[0]->t, &k = x->in[1]->t, &v = x->in[2]->t;
+	if (q.ndim != 4 || k.ndim != 4 || v.ndim != 4 || q.dims[0] != 1 || k.dims[0] != 1 || v.dims[0] != 1) return false;
+	if (q.dtype != SK_FLOAT32 || k.dtype != SK_FLOAT32 || v.dtype != SK_FLOAT32) return false;
+	if (q.dims[1] <= 0 || k.dims[1] <= 0 || q.dims[3] <= 0 || v.dims[3] <= 0) return false;
+	if (q.dims[2] <= 0 || k.dims[2] <= 0 || !attention_tile(q.dims[2]) || !attention_tile(k.dims[2])) return false;   /* (sizes known when building, of whole tiles) */
+	double sc = attr_f(at, "scale"), cap = attr_f(at, "softcap");
+	if (cap != 0 && !std::isnan(cap)) return false;
+	return std::isnan(sc) || std::fabs(sc * std::sqrt((double)q.dims[3]) - 1.0) < 1e-6;
+}
+static Ref attention_std(Dec &b, const std::vector<Ref> &o, const AttrList &at, int impl)
+{
+	Items qd = b.dims(o[0]), kd = b.dims(o[1]), vd = b.dims(o[2]);
+	Ref q = b.reshape(o[0], { qd[1], qd[2], qd[3] }), k = b.reshape(o[1], { kd[1], kd[2], kd[3] }), v = b.reshape(o[2], { vd[1], vd[2], vd[3] });
+	std::string src = "skein 1;\n(q: f32[hq, t, d], k: f32[hk, s, d], v: f32[hk, s, dv]) => ";
+	if (!qd[2].is_int || !kd[2].is_int) raise(SK_E_VALUE, "the standard library's attention: sizes not known when building");
+	int64_t qt = attention_tile(qd[2].v), kt = attention_tile(kd[2].v), parts = kt ? kd[2].v / kt : 0;
+	if (!qt || !kt) raise(SK_E_VALUE, "the standard library's attention: no whole tiles of %" PRId64 " queries and %" PRId64 " keys", qd[2].v, kd[2].v);
+	int64_t chunks = parts % 4 == 0 ? 4 : parts % 2 == 0 ? 2 : 1;
+	if (impl == 2) src += "flashDecoding(q, k, v, chunks: " + std::to_string(chunks) + ", ktile: " + std::to_string(kt) + ")";
+	else src += std::string("flashAttention(q, k, v") + (attr_i(at, "causal") ? ", causal: true" : "") + ", qtile: " + std::to_string(qt) + ", ktile: " + std::to_string(kt) + ")";
+	src += "\n";
+	sk_lang_arg args[3] = { { "q", nullptr, q.p, nullptr, nullptr }, { "k", nullptr, k.p, nullptr, nullptr }, { "v", nullptr, v.p, nullptr, nullptr } };
+	const char *opts[1] = { "kernels=true" };
+	sk_named_expr *outs = nullptr;
+	sk_lang_run_check *checks = nullptr;
+	size_t nouts = 0, nchecks = 0;
+	char *json = nullptr;
+	sk_status st = sk_lang_build(b.ctx, "<attention>", src.c_str(), src.size(), args, 3, opts, 1, &outs, &nouts, &checks, &nchecks, &json);
+	if (json) sk_free_string(json);
+	if (st != SK_OK) raise_last();
+	Ref y = nouts == 1 && !nchecks && outs[0].expr ? Ref::borrow(outs[0].expr) : Ref();
+	sk_lang_free_built(outs, nouts, checks, nchecks);
+	if (!y.p) raise(SK_E_VALUE, "the standard library's %s as attention: not one value without run checks", impl == 2 ? "flashDecoding" : "flashAttention");
+	return b.reshape(y, { qd[0], qd[1], qd[2], vd[3] });
+}
+
 bool decompose_named(sk_context *ctx, const sk_expr *x, const std::vector<sk_expr *> &ops, std::vector<sk_expr *> &outs)
 {
 	if (x->op == SKOP_SCAN) return scan_unroll(ctx, x, ops, outs);
@@ -1214,6 +1267,7 @@ bool decompose_named(sk_context *ctx, const sk_expr *x, const std::vector<sk_exp
 		}
 		std::vector<Ref> r;
 		if (empty) for (const Type &t : x->ext->outputs) { Items d; for (int a = 0; a < t.ndim; a++) d.push_back(Item(t.dims[a])); r.push_back(b.full(d, (int64_t)0, t.dtype)); }
+		else if (x->op == SKOP_ATTENTION && tl_attention_impl && tl_attention_impl->count(x)) r = { attention_std(b, o, x->ext->attrs, tl_attention_impl->at(x)) };
 		else r = decompose_op(b, x->op, o, x->ext->attrs);
 		outs.clear();
 		for (Ref &e : r) { outs.push_back(e.p); e.p = nullptr; }

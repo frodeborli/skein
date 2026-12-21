@@ -42,6 +42,16 @@ Fastest is the default; deterministic sums stay opt-in.
 - What did not become a kernel is in the plan: `Project::stats()` has `kernels_declined` per plan (`[what and why, how many]`), and
   `explain()` lists them, each with the id `SKEIN_KERNEL_DECLINE` takes: a group the backend does not run (its group of threads needs more
   memory than the device gives one), or one measured slower than its operations, with both times.
+- Attention chooses its implementation by measurement (2026-12-21): for an attention of one batch without mask, sinks or soft cap, in
+  Float32, of sizes known when the graph is built, the candidates are the attention as the backend runs it (its own kernel, or the
+  decomposition where it has none), the standard library's `flashAttention` and, for one query a head, its `flashDecoding`, lowered as
+  written with their loops as generated kernels on the node's own operands (tiles of at most 32 that divide the sizes). Each is a small
+  program at the plan's sizes timed on the device; one faster than the backend's by more than a twentieth runs, and the plan says so
+  (`Project::stats()`: `attention_choices`). Kept like the fusion costs. On the 3090: ggml's flash attention wins where it exists (6 heads
+  over 3, 32 x 48, d 64: 64 us against 90); where it does not (a head dimension of 16) the library's kernel wins (45 us against 82 for the
+  fused decomposition). `SKEIN_ATTENTION_MEASURE=0`: the backend's. Not covered: `attention_kv` and the pooled caches (other
+  operations), batches, masks, sizes known only when running (the library's tiles must divide the axis: partial tiles are not in the
+  language).
 - Partial graphs: a program placed over several devices is compiled stage by stage. The cuts are chosen on the program's operations; each stage's
   fusion groups are then formed from its own operations and compiled for its own device (CUDA's PTX, SPIR-V, or the operations themselves where
   the device has no generated kernels), so no kernel lies across a cut and a stage's compile needs nothing of the other stages. A stage on a

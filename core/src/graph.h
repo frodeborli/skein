@@ -55,6 +55,7 @@ struct Compiled {
 	std::string rkey;                          /* (round 99) the program's structure (and shapes), hashed: its entry in a recorded plan (sk_graph_plan_json) */
 	std::vector<std::string> opts;             /* (round 99) the options its backend compiled it with */
 	std::vector<std::string> kernels_declined; /* (compiler round 4) the fusion groups that are not kernels in it and why (sk_graph_stats: "kernels_declined"), as its bound has them */
+	std::vector<std::string> attention_choices; /* (compiler round 4) the attentions of its program that run as an implementation of the standard library, chosen by measurement, and why (sk_graph_stats: "attention_choices") */
 	std::atomic<uint64_t> hits{0}, runs{0}, run_ns{0};   /* plan cache hits after the first; synchronous runs and their time */
 	int32_t dev_type = -1, dev_id = 0;         /* (round 97) the DLPack device its backend runs it on (-1: not known): an input on another
 	                                            * device is copied to host memory for the run (run_sync), not refused */
@@ -152,6 +153,7 @@ std::set<const sk_expr *> q8_1_readbacks(const Bound *b);
 bool keeps_q8_1(int32_t num, int32_t prio, BackendRec *be, const std::string &device);
 /* does the backend claim step i of p (a named operation or an external node)? why: the reason when not */
 bool backend_claims(BackendRec *be, const sk_program *p, uint32_t i, char *why, size_t whylen);
+int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_expr *x, char *why, size_t whylen);   /* (compiler round 4) 0: the backend's attention; 1, 2: the standard library's flashAttention, flashDecoding, measured faster on the program's device */
 bool kernel_cost_declines(BackendRec *be, const sk_program *p, uint32_t i, const sk_expr *x, char *why, size_t whylen, bool known_only);   /* (compiler round 4) fusion's cost model: the kernel of step i is measured slower than its operations on the program's device */
 bool backend_runs_kernels(BackendRec *be, const char *device);   /* whether fusion groups are worth forming for a program on be's device (sk_backend.runs_kernels; a backend that claims nothing: no) */
 /* what the decomposition of the node x (a named operation or a decomposable external node) costs for operands of the types `in`, down to primitives:
