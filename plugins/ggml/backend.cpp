@@ -1493,6 +1493,7 @@ struct GenKernel {
 	void *fn = nullptr;   /* (loaded on its device when a plan is made: gen_kernels.cu) */
 	int cuda_dev = -1;
 	uint32_t max_groups = 0;   /* (vulkan: the most groups a launch may have) */
+	std::vector<int64_t> row_stride;   /* (compiler round 5, CUDA) per operand: its elements a row where the launch gives its row stride (gen_row_stride), else 0 */
 };
 std::mutex g_gen_mu;
 std::map<std::string, std::unique_ptr<GenKernel>> g_gen;
@@ -1517,7 +1518,7 @@ bool vulkan_kernels_wanted() { const char *e = getenv("SKEIN_VULKAN_KERNELS"); r
 #ifdef SKEIN_GGML_CUDA_KERNELS
 extern "C" int skein_gen_load(int device, const char *ptx, const char *entry, void **fn, char *err, size_t n);
 extern "C" int skein_gen_device(int device, int *shared_max, char *arch, size_t n);
-extern "C" int skein_gen_launch(ggml_backend_t be, void *fn, unsigned grid, unsigned threads, void *const *ptrs, int nptrs);
+extern "C" int skein_gen_launch(ggml_backend_t be, void *fn, unsigned grid, unsigned threads, void *const *ptrs, int nptrs, const int *ints, int nints);
 #endif
 
 /* Philox4x32-10 (core's decomposition of philox, ops.cpp): the 4 words of counter block j from the offset are elements 4j .. 4j+3 */
@@ -5271,6 +5272,26 @@ std::shared_ptr<std::vector<uint8_t>> param_host_keep(const sk_program *p, int32
 
 /* (compiler round 1) a generated kernel of step s on device d (its operands and results held in these dtypes): compiled by libskein (Slang, its
  * cache on disk), loaded on the device, kept for the process. Null: why (a failure is kept too: asked again, the same answer) */
+/* (compiler round 5) the row stride, in elements, of a generated kernel's operand t that holds `inner` elements a row: the distance between
+ * the starts of two rows. t's first axes hold a row's elements, contiguous, and one axis after them the rows (a slice of the rows of a wider
+ * value: the q, k and v of one joined product; a contiguous value: `inner`). -1 where t is not such a value (permuted, a step inside a row) */
+static int64_t gen_row_stride(const ggml_tensor *t, int64_t inner)
+{
+	const size_t es = ggml_type_size(t->type);
+	if (ggml_blck_size(t->type) != 1 || inner <= 0) return -1;
+	int d = 0;
+	int64_t n = 1;
+	while (d < GGML_MAX_DIMS && n < inner) n *= t->ne[d++];
+	if (n != inner) return -1;
+	for (int i = 0; i < d; i++) if (t->nb[i] != (i ? t->nb[i - 1] * (size_t)t->ne[i - 1] : es)) return -1;
+	int r = d;
+	while (r < GGML_MAX_DIMS && t->ne[r] == 1) r++;
+	if (r >= GGML_MAX_DIMS) return inner;   /* (one row) */
+	for (int i = r + 1; i < GGML_MAX_DIMS; i++) if (t->ne[i] != 1) return -1;
+	if (t->nb[r] < (size_t)inner * es || t->nb[r] % es || t->nb[r] / es > (size_t)INT32_MAX) return -1;
+	return (int64_t)(t->nb[r] / es);
+}
+
 GenKernel *gen_kernel_get(const sk_step &s, int d, const std::vector<int32_t> &held, std::string &why)
 {
 	const sk_attr *src = attr(s, "source"), *entry = attr(s, "entry"), *oe = attr(s, "row_elems");
@@ -5340,6 +5361,7 @@ GenKernel *gen_kernel_get(const sk_step &s, int d, const std::vector<int32_t> &h
 	k->shared = attr_i(s, "shared", 0);
 	k->row_elems.assign(oe->u.ints.data, oe->u.ints.data + oe->u.ints.count);
 	for (int64_t e : k->row_elems) k->row_total += e;
+	if (const sk_attr *rs = attr(s, "in_rowstride"); !vk && rs && rs->kind == SK_ATTR_INTS) for (size_t j = 0; j < rs->u.ints.count; j++) k->row_stride.push_back(rs->u.ints.data[j]);
 	k->cuda_dev = cdev;
 	[[maybe_unused]] char err[600] = "";
 	if (k->threads <= 0 || k->row_total <= 0) { why = "a generated kernel's launch shape is out of range"; failed[key] = why; return nullptr; }
@@ -5393,7 +5415,11 @@ bool Tr::gen_kernel(uint32_t i, const sk_step &s)
 	for (uint32_t j = 0; j < s.noperands; j++) {
 		ggml_tensor *t = v[s.operands[j]].t;
 		if (!t) return no("a generated kernel's operand %u is not a value here", j);
-		if (!ggml_is_contiguous(t)) t = ggml_cont(g, t);
+		/* (compiler round 5) a view whose rows lie apart is read as it is where the kernel takes the operand's row stride (CUDA): the
+		 * q and k norms of a decode step of several rows each read a slice of the joined q/k/v product, 56 copies a step of Qwen3-0.6B */
+		const sk_attr *rsa = attr(s, "in_rowstride");
+		const bool by_rows = cuda && rsa && rsa->kind == SK_ATTR_INTS && j < rsa->u.ints.count && rsa->u.ints.data[j] != 0 && gen_row_stride(t, rsa->u.ints.data[j]) > 0 && !getenv("SKEIN_KERNEL_NO_ROW_STRIDE");
+		if (!ggml_is_contiguous(t) && !by_rows) t = ggml_cont(g, t);
 		int h = t->type == GGML_TYPE_F32 ? SK_FLOAT32 : t->type == GGML_TYPE_F16 ? SK_FLOAT16 : t->type == GGML_TYPE_BF16 ? SK_BFLOAT16 : t->type == GGML_TYPE_I32 ? SK_INT32 : -1;
 		if (h < 0) return no("a generated kernel's operand of ggml type %s", ggml_type_name(t->type));
 		args.push_back(t);
@@ -7846,7 +7872,14 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 			for (int j = 0; j < GGML_MAX_SRC && t->src[j]; j++) ptrs[np++] = t->src[j]->data;
 			int64_t off = 0;
 			for (int64_t e : gk->row_elems) { ptrs[np++] = (char *)t->data + (size_t)off * ggml_type_size(t->type); off += rows * e; }
-			if (skein_gen_launch(pl->be, gk->fn, (unsigned)(rows * gk->splits), (unsigned)gk->threads, ptrs, np) != 0) return GGML_STATUS_FAILED;
+			int strides[GGML_MAX_SRC], ns = 0;   /* (compiler round 5) the row strides of the operands that take one: one row, the stride is not used */
+			for (int j = 0; j < GGML_MAX_SRC && t->src[j] && (size_t)j < gk->row_stride.size(); j++) if (gk->row_stride[(size_t)j]) {
+				int64_t rs = gen_row_stride(t->src[j], gk->row_stride[(size_t)j]);
+				if (rs < 0 && ggml_is_contiguous(t->src[j])) rs = gk->row_stride[(size_t)j];   /* (a contiguous value of other axes: its rows follow each other) */
+				if (rs < 0) return GGML_STATUS_FAILED;
+				strides[ns++] = (int)rs;
+			}
+			if (skein_gen_launch(pl->be, gk->fn, (unsigned)(rows * gk->splits), (unsigned)gk->threads, ptrs, np, strides, ns) != 0) return GGML_STATUS_FAILED;
 			continue;
 #else
 			return GGML_STATUS_FAILED;

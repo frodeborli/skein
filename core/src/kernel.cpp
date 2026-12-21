@@ -445,6 +445,33 @@ struct Gen {
 		s = r;
 		return true;
 	}
+	/* (round 5) the position of operand k's element at index I. Where the index along the operand's outermost axis is the row itself, the
+	 * position is row * SK_RS_k + the rest: SK_RS_k is the operand's elements a row, or, where every read of the operand has this form
+	 * and the target takes it, a parameter of the launch (the operand's row stride: a backend then hands a view whose rows lie apart,
+	 * a slice of a wider product's rows, as it is, without a copy). rs_use: per operand bit 1 read so, bit 2 read otherwise */
+	std::vector<int> rs_use;
+	std::string leaf_at(int k, const sk_expr *x, const Idx &I)
+	{
+		if (rs_use.size() <= (size_t)k) rs_use.resize((size_t)k + 1, 0);
+		const int a0 = first_axis(x->t, -1);
+		bool inner = a0 >= 0 && a0 + 1 < x->t.ndim;
+		for (int a = a0 + 1; inner && a < x->t.ndim; a++) if (x->t.dims[a] < 0) inner = false;
+		if (inner && I[(size_t)a0] == "row") {
+			Idx J = I;
+			J[(size_t)a0] = "0";
+			rs_use[(size_t)k] |= 1;
+			return ix(add("row * SK_RS_" + std::to_string(k), lin(J, x->t)));
+		}
+		rs_use[(size_t)k] |= 2;
+		return lin(I, x->t);
+	}
+	/* per operand: its elements a row where the launch gives its row stride, else 0 */
+	std::vector<int64_t> row_strides() const
+	{
+		std::vector<int64_t> r(leaves.size(), 0);
+		for (size_t k = 0; k < leaves.size() && k < rs_use.size(); k++) if (rs_use[k] == 1) { const Type &t = leaves[k].node->t; r[k] = per_row(t, first_axis(t, -1)); }
+		return r;
+	}
 	/* the register that holds operand k at index I, its read added to the prologue; "" where it is read in place (an index that depends on
 	 * a value, the registers full) */
 	std::string hoist_load(int k, const sk_expr *x, const Idx &I)
@@ -462,7 +489,7 @@ struct Gen {
 		const int si = ind;
 		ind = has_e ? 2 : 1;
 		push();
-		std::string ld = "LD_" + std::to_string(k) + "(" + lin(J, x->t) + ")";
+		std::string ld = "LD_" + std::to_string(k) + "(" + leaf_at(k, x, J) + ")";
 		pop();
 		ind = si;
 		std::swap(lines, body);
@@ -591,7 +618,7 @@ struct Gen {
 			if (x->op == SKOP_INPUT && !top_level_leaf(x)) { no("an input of a scan's body it does not know"); return "0"; }
 			int k = leaf(x, dt);
 			if (in_dom && binds.empty() && why.empty()) { std::string h = hoist_load(k, x, I); if (!h.empty()) return h; }
-			return "LD_" + std::to_string(k) + "(" + lin(I, x->t) + ")";
+			return "LD_" + std::to_string(k) + "(" + leaf_at(k, x, I) + ")";
 		}
 		auto O = [&](uint32_t k, int want) { return opnd(x, k, bc(I, x, x->in[k]), want); };
 		switch (x->op) {
@@ -1492,6 +1519,13 @@ struct Gen {
 		s += " ;";
 		for (sk_expr *o : outs) s += std::string(" ") + dshort(o->t.dtype);
 		s += "\n// " + label + "\n";
+		{   /* (round 5) the operands whose row stride the launch gives (their elements a row; 0: none), read by sk_kernel_compile; the others' fixed */
+			std::vector<int64_t> rs = row_strides();
+			bool any = false;
+			for (int64_t v : rs) if (v) any = true;
+			if (any) { s += "// skein-row-strides:"; for (int64_t v : rs) s += " " + std::to_string(v); s += "\n"; }
+			for (size_t k = 0; k < leaves.size() && k < rs_use.size(); k++) if (rs_use[k] == 3) { const Type &t = leaves[k].node->t; s += "#define SK_RS_" + std::to_string(k) + " " + std::to_string(per_row(t, first_axis(t, -1))) + "\n"; }
+		}
 		s += "float sk_rh(float x) { return float(half(x)); }\n";
 		s += "float sk_rb(float x) { uint u = asuint(x); if ((u & 0x7fffffffu) > 0x7f800000u) return asfloat(u | 0x400000u); u += 0x7fffu + ((u >> 16) & 1u); return asfloat(u & 0xffff0000u); }\n";
 		s += "float sk_max(float a, float b) { return isnan(a) || isnan(b) ? a + b : max(a, b); }\n";
@@ -1673,7 +1707,9 @@ bool node_of(sk_context *ctx, Gen &g, std::vector<sk_expr *> &outs, const char *
 		imult.push_back(it->second.second);
 		istat.push_back(Gen::per_row(x->t, sym));
 	}
-	std::vector<sk_attr> at(12);
+	std::vector<int64_t> irs = g.row_strides();   /* (round 5) per operand: its elements a row where the launch gives its row stride (0: not) */
+	irs.resize(ops.size(), 0);
+	std::vector<sk_attr> at(13);
 	memset(at.data(), 0, sizeof(sk_attr) * at.size());
 	at[0].name = "source"; at[0].kind = SK_ATTR_STRING; at[0].u.s = src.c_str();
 	at[1].name = "entry"; at[1].kind = SK_ATTR_STRING; at[1].u.s = "skein_kernel";
@@ -1687,6 +1723,7 @@ bool node_of(sk_context *ctx, Gen &g, std::vector<sk_expr *> &outs, const char *
 	at[10].name = "splits"; at[10].kind = SK_ATTR_INT; at[10].u.i = g.S;
 	at[11].name = "shared_units"; at[11].kind = SK_ATTR_INT; at[11].u.i = g.coop_bytes ? g.coop_bytes + g.coop_pad : 0;   /* (more of the group's memory where the target's matrix units are used: the operands' copies and the arrays' rounding) */
 	at[9].name = "in_static"; at[9].kind = SK_ATTR_INTS; at[9].u.ints.data = istat.data(); at[9].u.ints.count = istat.size();
+	at[12].name = "in_rowstride"; at[12].kind = SK_ATTR_INTS; at[12].u.ints.data = irs.data(); at[12].u.ints.count = irs.size();
 	std::vector<sk_dtype> odt;
 	std::vector<int32_t> ond;
 	std::vector<std::vector<int64_t>> odims;
@@ -2258,6 +2295,19 @@ SK_API sk_status sk_kernel_compile(const char *source, const char *entry, const 
 		params += std::string(params.empty() ? "" : ", ") + "uniform " + st + "* " + p;
 		if (in ? !load_expr(dt, h, p + "[(o)]", e) : !store_expr(dt, h, p + "[(o)]", e)) return fail(SK_E_UNSUPPORTED, "generated kernels: %s held as %s", sk_dtype_name((sk_dtype)dt), sk_dtype_name((sk_dtype)h));
 		pre += in ? "#define LD_" + std::to_string(k) + "(o) (" + e + ")\n" : "#define ST_" + std::to_string(k) + "(o, v) " + e + "\n";
+	}
+	{   /* (round 5) the row strides the launch gives: Int32 parameters after the addresses on CUDA; elsewhere the operand's elements a row (the
+		 * backend hands such a target contiguous operands) */
+		size_t rl = src.find("\n// skein-row-strides:");
+		if (rl != std::string::npos) {
+			std::istringstream rs(src.substr(rl + 22, src.find('\n', rl + 1) - rl - 22));
+			size_t k = 0;
+			for (int64_t v; rs >> v; k++) {
+				if (!v) continue;
+				if (!strcmp(target->target, "cuda")) { params += ", uniform int rs" + std::to_string(k); pre += "#define SK_RS_" + std::to_string(k) + " rs" + std::to_string(k) + "\n"; }
+				else pre += "#define SK_RS_" + std::to_string(k) + " " + std::to_string(v) + "\n";
+			}
+		}
 	}
 	pre += "#define SK_PARAMS " + params + "\n";
 	/* the remainder of signed integers, as C's (the dividend's sign): the SPIR-V OpSRem Slang emits is not that on NVIDIA's Vulkan driver (a negative

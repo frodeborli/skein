@@ -44,6 +44,11 @@ Fastest is the default; deterministic sums stay opt-in.
   keeps the mask of active lanes with a vote at every branch (7.1 us a launch against 2.3 in a loop). `SKEIN_KERNEL_NO_HOIST=1`: the
   reads where the values are used, as before (measuring). Decode of 16 rows of Qwen3-0.6B: the step with every kernel formed 4.42 ->
   4.12 ms, with the cost model choosing 4.07, without fusion 4.22.
+- An operand whose rows lie apart is read as it is (2026-12-21, CUDA): where every read of an operand takes the row itself as the index
+  of its outermost axis, the operand's row stride is a parameter of the launch (the node's `in_rowstride`, the source's
+  `// skein-row-strides:` line), and the ggml plugin hands a view of the rows of a wider value (the q, k and v of one joined product)
+  without the copy it made before: 56 copies a decode step of 16 rows of Qwen3-0.6B, 4.16 -> 4.07 ms with every kernel formed. On
+  other targets the stride is the operand's elements a row and the copy stays. `SKEIN_KERNEL_NO_ROW_STRIDE=1`: the copies (measuring).
 - The backend's own operations stay whole: `sk_backend.own_steps` names the steps a backend computes inside an operation of its own that
   spans several (ggml: skein-std's Argmax, with the head's product before it on CUDA), and fusion leaves them. A kernel over two steps of
   such an operation hid it from the backend: a decode step of 16 rows of Qwen3-0.6B took 6.3 ms, 4.2 without fusion.

@@ -55,15 +55,18 @@ extern "C" int skein_gen_device(int device, int *shared_max, char *arch, size_t 
 	return 0;
 }
 
-/* a launch: grid groups of `threads` threads, the parameters the kernel's pointers (operands, then results), on the backend's stream */
-extern "C" int skein_gen_launch(ggml_backend_t be, void *fn, unsigned grid, unsigned threads, void *const *ptrs, int nptrs)
+/* a launch: grid groups of `threads` threads, the parameters the kernel's pointers (operands, then results) and then its Int32 parameters
+ * (the row strides of the operands that take one), on the backend's stream */
+extern "C" int skein_gen_launch(ggml_backend_t be, void *fn, unsigned grid, unsigned threads, void *const *ptrs, int nptrs, const int *ints, int nints)
 {
 	ggml_backend_cuda_context *ctx = (ggml_backend_cuda_context *)be->context;
 	ggml_cuda_set_device(ctx->device);
 	void *vals[64];
-	void *args[64];
-	if (nptrs > 64) return 1;
+	void *args[128];
+	int iv[64];
+	if (nptrs > 64 || nints > 64) return 1;
 	for (int i = 0; i < nptrs; i++) { vals[i] = ptrs[i]; args[i] = &vals[i]; }
+	for (int i = 0; i < nints; i++) { iv[i] = ints[i]; args[nptrs + i] = &iv[i]; }
 	CUresult r = cuLaunchKernel((CUfunction)fn, grid, 1, 1, threads, 1, 1, 0, (CUstream)ctx->stream(), args, nullptr);
 	return r == CUDA_SUCCESS ? 0 : 1;
 }
