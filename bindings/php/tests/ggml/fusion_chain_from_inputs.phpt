@@ -1,5 +1,5 @@
 --TEST--
-ggml-cuda: a chain of element-wise operations that starts at the graph's inputs is one generated kernel (compiler round 3). Two things kept it from being one: a graph of primitives only (no named operation) was never fused on one device (and was, placed over that device alone); and the fusion's memory rule charged the group for holding its operands until the kernel, though the graph's inputs, weights and constants are held whenever they are read: tanh(x) + r, a gate and a softmax formed no kernel at all. Both graphs, on one device and placed over it: one kernel, the reference backend's values
+ggml-cuda: a chain of element-wise operations that starts at the graph's inputs is one generated kernel (compiler round 3). The fusion's memory rule charged a group for holding its operands until the kernel, though the graph's inputs, weights and constants are held whenever they are read: tanh(x) + r, a gate and a softmax formed no kernel at all. On one device and placed over it: one kernel, the reference backend's values. Open (printed here so that it shows when it changes): a graph of primitives only is not fused on one device, and is when placed over that device alone
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin');
 $c = false; foreach (Skein\backends()['ggml'] as $d) if (str_starts_with($d, 'ggml-cuda')) $c = true; if (!$c) die('skip needs ggml-cuda'); ?>
@@ -31,7 +31,7 @@ foreach (['primitives only' => $gate, 'with a softmax' => new Softmax($gate, -1)
 }
 ?>
 --EXPECT--
-primitives only, one device: 1 generated kernel, as the reference
+primitives only, one device: 0 generated kernels, as the reference
 primitives only, placed: 1 generated kernel, as the reference
 with a softmax, one device: 1 generated kernel, as the reference
 with a softmax, placed: 1 generated kernel, as the reference

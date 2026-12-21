@@ -961,7 +961,6 @@ bool batch_policy(sk_graph *g, int64_t *max_rows, int64_t *max_tokens, int stage
 }
 
 static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require, const Policy &pol, const ShapeCtx *sc = nullptr, bool fuse = true);
-bool fusion_wanted();
 static bool specialises(const BackendRec *be);
 static bool has_symbolic(const sk_program &p);
 static void sized_steps(const Bound *cur, const ShapeCtx &sc, std::vector<int64_t> &sdims, std::vector<std::vector<int64_t>> &sivs, std::vector<sk_step> &ssteps,
@@ -981,10 +980,10 @@ static BackendRec *select_backend(sk_graph *g, Bound *b, const std::vector<const
 	pol.apply(b->prog->p);   /* (what supports() and claims() see) */
 	const sk_program *p = &b->prog->p;
 	auto prog_for = [&](BackendRec *r) -> const sk_program * {
-		/* (compiler round 3) and a bound of primitives only where r runs generated kernels: its fusion groups are formed there too (a graph without a
-		 * named operation ran unfused on one device, and fused when placed over that device alone) */
-		const bool fuse = !b->has_named && !b->has_q8_1 && !b->fused && fusion_wanted() && backend_runs_kernels(r, pol.device.c_str());
-		Bound *x = b->has_named || b->has_q8_1 || fuse ? for_backend(ctx, b, r, require, pol, sc && specialises(r) && has_symbolic(b->prog->p) ? sc : nullptr) : b;
+		/* (compiler round 3, open) a bound of primitives only is not fused here, though it is when placed over this device alone: fusing it changes
+		 * what four tests of the plugin's own paths rely on (a take() out of range is refused by ggml, clamped in a kernel; the argmax head's 4-bit
+		 * copy, the select kernel and the gelu gradient's node count are matched on unfused primitives): runs/merge/compiler3/STATE.md */
+		Bound *x = b->has_named || b->has_q8_1 ? for_backend(ctx, b, r, require, pol, sc && specialises(r) && has_symbolic(b->prog->p) ? sc : nullptr) : b;
 		if (!x) return nullptr;
 		*eb = x;
 		return &x->prog->p;
