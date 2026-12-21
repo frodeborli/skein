@@ -1494,6 +1494,11 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 			keep.insert(x);
 			for (const sk_expr *y = x->in[0]; y->op != OP_TENSOR; y = y->in[0]) keep.insert(y);
 		}
+		/* (compiler round 3) and every other take(): an index out of range is an error (the reference backend's, the language's "positions are
+		 * checked", the ggml plugin's check of the indices before or after a run). A generated kernel clamps the index and has no way to report
+		 * it, so fused the error was lost. The take stays the backend's operation; what is around it fuses. (The kernels the SkeinLang lowering
+		 * forms keep their takes: its positions are known when building, or carry the lowering's own check) */
+		for (const sk_expr *x : order) if (x->op == SKOP_TAKE) keep.insert(x);
 	}
 	/* groups: each fusable node starts one; a node joins its operands' groups unless that makes a cycle (a path from a group back into it through a
 	 * node outside it). reach[v]: the groups (first ids) with a path to v; mask: the first ids of a group's merged ids */
