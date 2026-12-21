@@ -5,6 +5,7 @@ ggml-cuda and ggml-vulkan: a program split over two devices of different code ge
 $c = $v = false; foreach (Skein\backends()['ggml'] as $d) { if (str_starts_with($d, 'ggml-cuda')) $c = true; if (str_starts_with($d, 'ggml-vulkan')) $v = true; } if (!$c || !$v) die('skip needs ggml-cuda and ggml-vulkan');
 if (!getenv('SKEIN_PHPT_VULKAN_KERNELS')) die('skip the plugin has no generated kernels on ggml-vulkan'); ?>
 --ENV--
+SKEIN_FUSE_MEASURE=0
 SKEIN_FUSE=1
 SKEIN_VULKAN_KERNELS=1
 SKEIN_PROFILE=none

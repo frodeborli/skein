@@ -2,6 +2,8 @@
 ggml-cuda: GEGLU of a Float16 weight's product of many rows, f = x @ W^T + b, f[..., :D] * gelu(f[..., D:]), is one own node (vision.cu: the product into scratch memory, one pass) and equals the reference within 2e-3 of the largest value; the shapes that are not the pattern (f read by something else, the halves the other way round, the tanh gelu, few rows) run as before and equal it too
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [])) echo 'skip no ggml-cuda'; ?>
+--ENV--
+SKEIN_FUSE_MEASURE=0
 --FILE--
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../vision.inc';

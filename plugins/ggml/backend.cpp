@@ -3061,6 +3061,11 @@ ggml_tensor *Tr::quant_head(int32_t base, int64_t n, int64_t rows, int32_t reade
 #endif
 }
 
+/* (compiler round 4) sk_backend.own_steps: the steps a translation finds computed inside an operation of its own that spans several (set while
+ * g_own_steps translates a program to see) */
+static thread_local std::vector<uint8_t> *tl_own_steps;
+static void own_step(int32_t k) { if (tl_own_steps && k >= 0 && (size_t)k < tl_own_steps->size()) (*tl_own_steps)[(size_t)k] = 1; }
+
 bool Tr::argmax(uint32_t i)
 {
 	auto at = [&](int32_t k) -> const sk_step & { return p->steps[k]; };
@@ -3082,6 +3087,14 @@ bool Tr::argmax(uint32_t i)
 	if (!is(ix, SKOP_ARANGE) || at(ix).iv[3] || at(ix).iv[5] || at(ix).iv[0] != 0 || at(ix).iv[2] != 1) return false;
 	int64_t n = xs.dims[last];
 	argmax_last_n = n;
+	if (tl_own_steps) {   /* (the steps of this argmax: what fusion leaves to it. The largest and the comparison with it, and where x is skein-std's test for NaN, that test) */
+		for (int32_t k : { (int32_t)i, c.operands[0], mx, at(mx).operands[0], wh, at(wh).operands[0], eq.operands[1] }) own_step(k);
+		if (is(x, SKOP_CAST) && is(at(x).operands[0], SKOP_EQUAL)) {
+			const sk_step &e1 = at(at(x).operands[0]);
+			own_step(x); own_step(at(x).operands[0]);
+			if (is(e1.operands[0], SKOP_CAST) && is(at(e1.operands[0]).operands[0], SKOP_EQUAL)) { own_step(e1.operands[0]); own_step(at(e1.operands[0]).operands[0]); }
+		}
+	}
 	ggml_tensor *t = f32(cont(v[x].t));
 	int64_t rows = ggml_nelements(t) / n;
 	if ((double)n * (double)rows >= (double)(1 << 24)) return false;   /* (positions held in Float32: exact below 2^24) */
@@ -10080,6 +10093,25 @@ sk_status g_copy(void *, DLManagedTensorVersioned *dst, const DLManagedTensorVer
 bool g_claims(void *, const sk_program *p, uint32_t step, char *why, size_t whylen) { return claims_step(p, step, why, whylen); }
 bool g_runs_kernels(void *, const char *device, char *why, size_t whylen) { return kernels_on_device(device ? dev_by_name(device) : -1, why, whylen); }
 
+/* (compiler round 4) sk_backend.own_steps: the program translated for its device as supports() does, the steps of the operations the
+ * translation computes as one noted (Tr::argmax) */
+uint32_t g_own_steps(void *, const sk_program *p, uint8_t *taken)
+{
+	if (devs.empty() || !p->nsteps) return 0;
+	int d = p->device ? dev_by_name(p->device) : -1;
+	if (d < 0) { std::vector<int> o = preferred_devs(); if (o.empty()) return 0; d = o[0]; }
+	std::vector<uint8_t> m(p->nsteps, 0);
+	Plan pl;
+	pl.dev = d;
+	char w[400] = "";
+	tl_own_steps = &m;
+	translate(&pl, p, true, w, sizeof w);
+	tl_own_steps = nullptr;
+	uint32_t n = 0;
+	for (uint32_t i = 0; i < p->nsteps; i++) if (m[i]) { taken[i] = 1; n++; }
+	return n;
+}
+
 /* the patterns the plugin runs as one (placement keeps each in one stage and asks about it whole): the argmax as skein_std writes it,
  * cast(-max(-where(equal(x, max(x)), iota, n))) — the steps from the first max to the cast, the iota's chain included (Tr::argmax) */
 void g_units(void *, const sk_program *p, int32_t *unit_of)
@@ -10718,7 +10750,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	b.weight_as_is = g_weight_as_is;
 	b.plan_reside = g_plan_reside;
 	b.tensor_reside = g_tensor_reside;
-	b.claims = g_claims; b.runs_kernels = g_runs_kernels;
+	b.claims = g_claims; b.runs_kernels = g_runs_kernels; b.own_steps = g_own_steps;
 	b.units = g_units;
 	b.plan_info = g_plan_info;
 	return reg(&b);

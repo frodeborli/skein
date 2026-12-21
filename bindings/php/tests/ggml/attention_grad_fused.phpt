@@ -4,6 +4,8 @@ rows past a tile, more keys than queries, head dimensions 40 to 128, a loss's ti
 (attention_grad_kernel=off), the same bits on every run
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
+--ENV--
+SKEIN_FUSE_MEASURE=0
 --FILE--
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../grad.inc';

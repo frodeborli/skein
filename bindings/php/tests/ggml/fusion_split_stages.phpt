@@ -4,6 +4,7 @@ ggml-cuda and ggml-cpu: a program split over two devices is compiled half by hal
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin');
 $c = $h = false; foreach (Skein\backends()['ggml'] as $d) { if (str_starts_with($d, 'ggml-cuda')) $c = true; if (str_starts_with($d, 'ggml-cpu')) $h = true; } if (!$c || !$h) die('skip needs ggml-cuda and ggml-cpu'); ?>
 --ENV--
+SKEIN_FUSE_MEASURE=0
 SKEIN_FUSE=1
 SKEIN_PROFILE=none
 --FILE--

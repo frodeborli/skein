@@ -195,6 +195,15 @@ std::vector<std::string> warnings_of(const char *json)
 	return w;
 }
 
+static void skl_env_default(const char *k, const char *v)   /* an environment variable's value where it has none */
+{
+	if (getenv(k)) return;
+#ifdef _WIN32
+	_putenv_s(k, v);
+#else
+	setenv(k, v, 0);
+#endif
+}
 bool g_kernels = false, g_generated = false;   /* (compiler round 1) test --kernels: lowered with generated kernels; --generated: each one must run as one */
 int g_formed = 0, g_ran = 0, g_on_host = 0, g_kernel_cases = 0;
 struct Run { sk_status st = SK_OK; std::string msg; sk_lang_tensor *out = nullptr; size_t nout = 0; bool split = false; std::vector<std::string> warnings; int formed = 0, ran = 0, on_host = 0; };
@@ -640,7 +649,7 @@ int skl_main(int argc, char **argv)
 		if (std::string(argv[a]) == "--lower" && a + 2 < argc) { g_lower = argv[a + 1]; a += 2; }
 		for (;; a++) {
 			if (a + 1 < argc && std::string(argv[a]) == "--kernels") g_kernels = true;
-			else if (a + 1 < argc && std::string(argv[a]) == "--generated") g_kernels = g_generated = true;
+			else if (a + 1 < argc && std::string(argv[a]) == "--generated") { g_kernels = g_generated = true; skl_env_default("SKEIN_FUSE_MEASURE", "0"); }   /* (the kernels themselves: fusion's groups formed whether or not they measure faster than their operations here; compiler round 4) */
 			else break;
 		}
 		std::string dir = argv[a];

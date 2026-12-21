@@ -3,6 +3,7 @@ ggml: take() out of range is an error in a fused graph too (compiler round 3). A
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --ENV--
+SKEIN_FUSE_MEASURE=0
 SKEIN_PROFILE=none
 --FILE--
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0

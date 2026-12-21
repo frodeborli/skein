@@ -31,9 +31,17 @@ $held = function (string $fuse) use ($v, $dev, $T, $H, $L) {
     $h = 0; foreach ($pl['ran'] as $k => $r) $h += $r['backend_bytes'] + $pl['stages'][$k]['state'];
     return $h;
 };
+putenv('SKEIN_FUSE_MEASURE=0');   // (the kernels themselves: every group formed)
 $on = $held('1'); $off = $held('0');
 if (getenv('SHOW')) printf("unfused %.1f MB, fused %.1f MB\n", $off / 1e6, $on / 1e6);
 echo $on <= $off * 1.05 + 2e6 ? "fused holds no more\n" : sprintf("fused holds %.1f MB against %.1f MB unfused\n", $on / 1e6, $off / 1e6);
+// (compiler round 4) some of the kernels declined (here: measured slower; a backend that does not claim one is the same): their operations and
+// what follows them keep their places among the steps. Made anew they came last in the written order and the step held 720 MB
+putenv('SKEIN_FUSE_MEASURE'); putenv('SKEIN_TEST_KERNEL_COST=100 1 fused from 3 operations');
+$some = $held('1');
+if (getenv('SHOW')) printf("fused, the kernels of 3 operations declined: %.1f MB\n", $some / 1e6);
+echo $some <= $off * 1.05 + 2e6 ? "fused with some kernels declined holds no more\n" : sprintf("fused with some kernels declined holds %.1f MB against %.1f MB unfused\n", $some / 1e6, $off / 1e6);
 ?>
 --EXPECT--
 fused holds no more
+fused with some kernels declined holds no more

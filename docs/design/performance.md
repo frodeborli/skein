@@ -27,6 +27,18 @@ Fastest is the default; deterministic sums stay opt-in.
 - Fusion of any graph at placement (on by default; `SKEIN_FUSE=0` for tracing only): element-wise operations, casts, views, row reductions,
   the standard library's norms, softmax and activations and their gradients. Not: products, integer arithmetic, lookups of stored tables.
 - CSE on bound graphs. Generated kernels take the row count at run time, so one kernel serves every prompt length.
+- The cost model of fusion (2026-12-21, order item 1's first form): a fusion group is a kernel only where the kernel is measured faster
+  than its operations on the device. The kernel and its decomposition are compiled as two small programs at the plan's sizes and timed in
+  turn on the device (the least of 16 to 96 runs each); the kernel stays if it is faster by more than a twentieth of the operations' time.
+  Kept per kernel source, backend, device, build and rows by powers of two, in the process and beside the compiled kernels
+  (`<cache>/kernels/<hash>.cost`). A kernel the code asked for (a SkeinLang loop lowered with kernels) is not measured: it runs as written.
+  `SKEIN_FUSE_MEASURE=0` forms every claimed group (the tests of the kernels themselves). What it cannot see is what a kernel does to its
+  surroundings; measuring a plan with and without its kernels over its first runs is the form that can, and is not built.
+- The backend's own operations stay whole: `sk_backend.own_steps` names the steps a backend computes inside an operation of its own that
+  spans several (ggml: skein-std's Argmax, with the head's product before it on CUDA), and fusion leaves them. A kernel over two steps of
+  such an operation hid it from the backend: a decode step of 16 rows of Qwen3-0.6B took 6.3 ms, 4.2 without fusion.
+- Fusion's cache: the kernels a plan kept are the groups tried for the next plan of the same program and shape class (the inputs' sizes by
+  powers of two); a class that kept none forms none.
 - Partial graphs: a program placed over several devices is compiled stage by stage. The cuts are chosen on the program's operations; each stage's
   fusion groups are then formed from its own operations and compiled for its own device (CUDA's PTX, SPIR-V, or the operations themselves where
   the device has no generated kernels), so no kernel lies across a cut and a stage's compile needs nothing of the other stages. A stage on a

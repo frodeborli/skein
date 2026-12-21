@@ -435,6 +435,13 @@ typedef struct sk_backend {
 	 * decomposed again: the same program, made the long way); true: it may claim them (claims() still decides for each). Without the function
 	 * libskein forms the groups and asks. *why (may be NULL, whylen bytes): when false, the reason */
 	bool (*runs_kernels)(void *state, const char *device, char *why, size_t whylen);
+	/* Optional (may be NULL; a struct too small to hold it has none): the steps of `program` (its sizes known, its device named or not) that the
+	 * backend computes inside an operation of its own that spans several steps (the argmax skein-std writes with max, equal and where, which
+	 * ggml computes in one pass, or together with the product before it). taken[i] is set to 1 for each such step (nsteps bytes, zero on entry);
+	 * returns how many. libskein's fusion leaves those steps as they are: a generated kernel over some of them would hide the operation from the
+	 * backend, which would then compute the rest step by step (a decode step of 16 rows lost a third of its speed that way). Without the
+	 * function fusion takes every step it can. */
+	uint32_t (*own_steps)(void *state, const sk_program *program, uint8_t *taken);
 } sk_backend;
 
 typedef struct sk_plan_memory {

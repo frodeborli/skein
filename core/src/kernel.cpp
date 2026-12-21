@@ -1443,7 +1443,22 @@ sk_status dec_run(void *ud, sk_context *ctx, const sk_expr *const *ops, size_t n
 	std::map<const sk_expr *, sk_expr *> repl;
 	for (size_t i = 0; i < n && i < d->from.size(); i++) if (d->from[i] && d->from[i] != ops[i] && !repl.count(d->from[i])) repl[d->from[i]] = const_cast<sk_expr *>(ops[i]);
 	std::vector<sk_expr *> res;
+	const uint64_t before = expr_serial_now();
 	if (!substitute(ctx, nullptr, 0, d->outs, res, nullptr, nullptr, &repl)) return last_status();
+	/* (compiler round 4) the operations take the places the group's nodes had among the steps (never before their operands'), as fusion's own
+	 * rewrite keeps them: made anew they were last in the written order, the order a backend lays a plan's memory out by, and a
+	 * checkpointed training step with one kernel of two declined held 722 MB where the unfused step holds 247 */
+	{
+		std::set<const sk_expr *> seen;
+		std::function<void(const sk_expr *, sk_expr *)> place = [&](const sk_expr *o, sk_expr *nw) {
+			if (nw->serial <= before || !seen.insert(nw).second) return;   /* (an operand of the kernel, or a node placed already) */
+			uint64_t m = o->made;
+			if (nw->op == o->op && nw->n == o->n) for (uint32_t k = 0; k < nw->n; k++) place(o->in[k], nw->in[k]);
+			for (uint32_t k = 0; k < nw->n; k++) m = std::max(m, nw->in[k]->made);
+			nw->made = m;
+		};
+		for (size_t k = 0; k < res.size() && k < d->outs.size(); k++) if (res[k]) place(d->outs[k], res[k]);
+	}
 	for (size_t k = 0; k < nout && k < res.size(); k++) out[k] = res[k];
 	for (size_t k = nout; k < res.size(); k++) release(res[k]);
 	return SK_OK;
@@ -1635,7 +1650,7 @@ struct Bits {
 } // namespace
 
 void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const sk_expr *, sk_expr *> &replace, std::vector<std::string> &notes,
-	const std::map<const sk_expr *, std::vector<int64_t>> *sizes)
+	const std::map<const sk_expr *, std::vector<int64_t>> *sizes, const std::set<const sk_expr *> *leave, std::map<const void *, std::vector<const sk_expr *>> *formed)
 {
 	/* the nodes, operands first */
 	std::vector<const sk_expr *> order;
@@ -1657,6 +1672,7 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 	/* a product's weight as its backend reads it (a tensor, through views, casts and a take of chosen rows: an indexed product, ggml's MUL_MAT_ID)
 	 * stays as it is: fused, the product would get a computed copy */
 	std::set<const sk_expr *> keep;
+	if (leave) keep = *leave;   /* (compiler round 4) what the backend computes inside operations of its own */
 	{
 		std::function<bool(const sk_expr *)> weightside = [&](const sk_expr *x) -> bool {
 			if (x->op == OP_TENSOR) return true;
@@ -1847,6 +1863,7 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 				}
 				sk_expr *y = expr_new(ctx, x->op, sized(x), ops.data(), (uint32_t)ops.size(), x->iv.data(), (uint32_t)x->iv.size(), x->fv);
 				y->ext = x->ext;
+				y->made = x->made;   /* (its place among the steps: the node's it stands for; a kernel decomposed again puts its operations back there: dec_run) */
 				clone[x] = y; made.push_back(y);
 			}
 		}
@@ -1887,6 +1904,7 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 		for (sk_expr *m : made) release(m);   /* (what the kernel's decomposition needs, it holds) */
 		if (ok) {
 			for (size_t j = 0; j < outs.size(); j++) replace[outs0[j]] = res[j];   /* (res: the kernel's results, references taken over) */
+			if (formed && !res.empty() && res[0]->op == SKOP_RESULT && res[0]->n == 1 && res[0]->in[0]->ext) (*formed)[res[0]->in[0]->ext.get()].assign(reg0.begin(), reg0.end());
 			notes.push_back(w);
 		} else {
 			for (sk_expr *r : res) release(r);

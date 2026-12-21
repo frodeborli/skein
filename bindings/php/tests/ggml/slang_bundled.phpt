@@ -4,6 +4,7 @@ generated kernels with the bundled Slang (beside libskein: the build tree's core
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin');
 $c = false; foreach (Skein\backends()['ggml'] as $d) if (str_starts_with($d, 'ggml-cuda')) $c = true; if (!$c) die('skip needs ggml-cuda'); ?>
 --ENV--
+SKEIN_FUSE_MEASURE=0
 SKEIN_FUSE=1
 SKEIN_KERNEL_NOCACHE=1
 SKEIN_SLANG_LIB=

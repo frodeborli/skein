@@ -1428,7 +1428,8 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 			const sk_step &s = cp_prog->steps[i];
 			char why[200];
 			if (!s.decomposable) continue;
-			bool ok = backend_claims(st->be, &cp_prog->p, i, why, sizeof why);
+			const sk_expr *kx = i < cp_prog->step_expr.size() ? cp_prog->step_expr[i] : nullptr;
+			bool ok = !kernel_cost_declines(st->be, &cp_prog->p, i, kx, why, sizeof why, true) && backend_claims(st->be, &cp_prog->p, i, why, sizeof why) && !kernel_cost_declines(st->be, &cp_prog->p, i, kx, why, sizeof why, false);   /* (compiler round 4: a fusion group measured slower than its operations on the stage's device is not a kernel there) */
 			if (SKOP_IS_NAMED(s.op)) {   /* (the report: the named operations a decomposition brought that the stage had not, once per operation and outcome) */
 				std::string r = std::string(s.op_name) + (ok ? ": kernel (in a decomposition)" : std::string(": decomposed (in a decomposition: ") + why + ")"), own = std::string(s.op_name) + ": ";
 				bool had = false;
@@ -1460,7 +1461,7 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 			const sk_step &q = cp_prog->steps[i];
 			if (cur->prog->step_expr[i] && q.ndim > 0 && q.dims) sizes[cur->prog->step_expr[i]] = std::vector<int64_t>(q.dims, q.dims + q.ndim);
 		}
-		if (!slot && (slot.reset(bound_fused(ctx, cur, &sizes)), slot)) slot->fused = true;
+		if (!slot && (slot.reset(bound_fused(ctx, cur, &sizes, st->be, &cp_prog->p)), slot)) slot->fused = true;
 		if (slot) {
 			Bound *c0 = cur;
 			const Prog *p0 = cp_prog;

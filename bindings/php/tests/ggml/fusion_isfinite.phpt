@@ -4,6 +4,7 @@ ggml: IsFinite (x - x == 0) of a value a generated kernel computes flags an infi
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin');
 $c = false; foreach (Skein\backends()['ggml'] as $d) if (str_starts_with($d, 'ggml-cuda')) $c = true; if (!$c) die('skip needs ggml-cuda'); ?>
 --ENV--
+SKEIN_FUSE_MEASURE=0
 SKEIN_FUSE=1
 --FILE--
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0

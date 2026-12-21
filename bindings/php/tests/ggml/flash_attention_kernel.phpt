@@ -5,6 +5,7 @@ ggml-cuda: FlashAttention and FlashDecoding written in SkeinLang (the standard l
 $c = false; foreach (Skein\backends()['ggml'] as $d) if (str_starts_with($d, 'ggml-cuda')) $c = true; if (!$c) die('skip needs ggml-cuda');
 if (!function_exists('Skein\lang\build')) die('skip needs SkeinLang'); ?>
 --ENV--
+SKEIN_FUSE_MEASURE=0
 SKEIN_PROFILE=none
 --FILE--
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0

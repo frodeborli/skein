@@ -54,6 +54,7 @@ struct Compiled {
 	std::string policy;                        /* the resolved policy, JSON (sk_graph_stats: "policy") */
 	std::string rkey;                          /* (round 99) the program's structure (and shapes), hashed: its entry in a recorded plan (sk_graph_plan_json) */
 	std::vector<std::string> opts;             /* (round 99) the options its backend compiled it with */
+	std::vector<std::string> kernels_declined; /* (compiler round 4) the fusion groups that are not kernels in it and why (sk_graph_stats: "kernels_declined"), as its bound has them */
 	std::atomic<uint64_t> hits{0}, runs{0}, run_ns{0};   /* plan cache hits after the first; synchronous runs and their time */
 	int32_t dev_type = -1, dev_id = 0;         /* (round 97) the DLPack device its backend runs it on (-1: not known): an input on another
 	                                            * device is copied to host memory for the run (run_sync), not refused */
@@ -91,6 +92,7 @@ struct Bound {
 	std::map<std::string, std::unique_ptr<Bound>> expanded;   /* per backend: the steps it does not claim decomposed ("*": all of them) */
 	std::map<std::string, Bound *> resolved;  /* per backend: the bound it runs (this one, or the end of the chain of expansions) */
 	std::vector<std::string> decomposed;      /* this bound as an expansion: "op on backend: reason" for every named step it decomposed */
+	std::vector<std::string> kernels_declined; /* (compiler round 4) the fusion groups formed for this bound that are not kernels in it: "<what the group is> on <backend>: <why>" (the backend did not claim it, or it was measured slower than its operations) */
 	std::map<std::string, std::shared_ptr<Compiled>> spec;   /* SK_BACKEND_STATIC_SHAPES: per input shape signature */
 	std::vector<bool> spec_sread; bool spec_sread_known = false;   /* the scalars that shape values are computed from (structural: found once) */
 	/* the last run's preparation (prepare_bound()): bindings of the same names in the same places, tensors of the same dtypes, shapes and devices,
@@ -135,13 +137,13 @@ Bound *bound_graph(const std::vector<sk_expr *> &roots, const std::vector<sk_dim
 Bound *bound_decomposed(sk_context *ctx, Bound *b);   /* every named operation (and decomposable external node) replaced by primitives (NULL after the error) */
 Bound *bound_expand(sk_context *ctx, Bound *b, const std::set<const sk_expr *> &nodes);
 bool fusion_wanted();                                    /* (compiler round 2) */
-Bound *bound_fused(sk_context *ctx, Bound *b, const std::map<const sk_expr *, std::vector<int64_t>> *sizes = nullptr);   /* b's fusion groups formed into generated kernels (kernel.cpp; sizes: its nodes' at a run's); null: none */
+Bound *bound_fused(sk_context *ctx, Bound *b, const std::map<const sk_expr *, std::vector<int64_t>> *sizes = nullptr, BackendRec *be = nullptr, const sk_program *sized = nullptr, const std::set<const sk_expr *> *only = nullptr, std::map<const void *, std::vector<const sk_expr *>> *members = nullptr);   /* (be, sized: b's program as be is asked about it; the steps be computes inside operations of its own are left as they are) */     /* b's fusion groups formed into generated kernels (kernel.cpp; sizes: its nodes' at a run's); null: none */
 int fused_kernels_in(const Bound *b);                    /* the generated kernels among b's steps */   /* those nodes replaced by their decompositions (one level) */
 std::shared_ptr<Prog> prog_specialised(const Bound *b, const std::function<int64_t(const sk_step &, int)> &input_dim, const std::function<bool(const sk_step &, std::vector<int64_t> &)> &input_val);   /* (archs round 10) b's program at its inputs' sizes */
 /* replaces inputs (bindings) and/or the nodes in `expand` by their decompositions (one level: a decomposition may contain named operations)
  * in the trees of roots; results get new references. known_inputs: the input names that bindings may name (NULL: the inputs of the trees). */
 bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const std::vector<sk_expr *> &roots, std::vector<sk_expr *> &results, const std::vector<std::string> *known_inputs,
-	const std::set<const sk_expr *> *expand, const std::map<const sk_expr *, sk_expr *> *replace = nullptr);   /* replace: nodes by other ones (borrowed) */
+	const std::set<const sk_expr *> *expand, const std::map<const sk_expr *, sk_expr *> *replace = nullptr, bool placed = false);   /* replace: nodes by other ones (borrowed); placed: a rebuilt node keeps its place among the steps */
 /* the nodes of b that read an activation quantisation back (a cast of a cast to Q8_1): what substitute() with them in `expand` removes (each one
  * becomes the quantised value's source, cast to its dtype) */
 std::set<const sk_expr *> q8_1_readbacks(const Bound *b);
@@ -150,6 +152,7 @@ std::set<const sk_expr *> q8_1_readbacks(const Bound *b);
 bool keeps_q8_1(int32_t num, int32_t prio, BackendRec *be, const std::string &device);
 /* does the backend claim step i of p (a named operation or an external node)? why: the reason when not */
 bool backend_claims(BackendRec *be, const sk_program *p, uint32_t i, char *why, size_t whylen);
+bool kernel_cost_declines(BackendRec *be, const sk_program *p, uint32_t i, const sk_expr *x, char *why, size_t whylen, bool known_only);   /* (compiler round 4) fusion's cost model: the kernel of step i is measured slower than its operations on the program's device */
 bool backend_runs_kernels(BackendRec *be, const char *device);   /* whether fusion groups are worth forming for a program on be's device (sk_backend.runs_kernels; a backend that claims nothing: no) */
 /* what the decomposition of the node x (a named operation or a decomposable external node) costs for operands of the types `in`, down to primitives:
  * its operations, the bytes of their results, the largest of them */

@@ -3,6 +3,7 @@
  * synchronous runs and copies. Ported from ext-buffers-graph (graph.c, backend.c). */
 #ifndef _WIN32
 #include <unistd.h>
+#include <sys/stat.h>
 extern char **environ;   /* (POSIX: declared by no header on macOS) */
 #endif
 #include "graph.h"
@@ -541,7 +542,7 @@ static sk_expr *rebuild_placed(sk_context *ctx, const sk_expr *x, std::vector<sk
 }
 
 bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const std::vector<sk_expr *> &roots, std::vector<sk_expr *> &results,
-	const std::vector<std::string> *known_inputs, const std::set<const sk_expr *> *expand, const std::map<const sk_expr *, sk_expr *> *replace)
+	const std::vector<std::string> *known_inputs, const std::set<const sk_expr *> *expand, const std::map<const sk_expr *, sk_expr *> *replace, bool placed)
 {
 	Dfs d;
 	RopeMemoScope rope_tables;   /* (the expansion's ropes share their tables) */
@@ -648,9 +649,9 @@ bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const st
 					cp[j] = constant_new(ctx, (int)(c->iv[1] + 1), c->iv[0], c->fv, odt);
 					memo[cp[j]] = cp[j];   /* owned through the memo, released at the end */
 				}
-				if (ok) nv = rebuild(ctx, x, cp);
+				if (ok) nv = placed ? rebuild_placed(ctx, x, cp) : rebuild(ctx, x, cp);
 			} else if (changed) {
-				nv = rebuild(ctx, x, ops);
+				nv = placed ? rebuild_placed(ctx, x, ops) : rebuild(ctx, x, ops);
 				if (!nv) { ok = false; break; }
 			} else {
 				nv = retain(x);
@@ -1359,7 +1360,8 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		/* a CONST_PARAMS plan is shared by the graphs of the same structure and the same captured tensors (the plan cache): it holds those tensors, and
 		 * the expressions its program borrows (Prog::step_expr, read when the placer decomposes and infers sizes: another graph's call of placement()
 		 * after the graph that made the plan is gone read freed expressions) */
-		if (be->b.flags & SK_BACKEND_CONST_PARAMS) {
+		c->kernels_declined = b->kernels_declined;
+			if (be->b.flags & SK_BACKEND_CONST_PARAMS) {
 			for (sk_expr *e : b->params) c->held.push_back(retain(e));
 			for (sk_expr *e : b->roots) c->held.push_back(retain(e));
 		}
@@ -1453,11 +1455,24 @@ static bool check_dims(sk_graph *g, const sk_binding *bindings, size_t n)
 bool fusion_wanted() { const char *e = getenv("SKEIN_FUSE"); return !e || !*e || atoi(e) > 0; }
 
 /* b with its fusion groups formed into generated kernels (kernel.cpp, kgen::fuse); null when none was formed (or after an error) */
-Bound *bound_fused(sk_context *ctx, Bound *b, const std::map<const sk_expr *, std::vector<int64_t>> *sizes)
+/* only: the nodes groups may be made of (the kernels another plan of the same shape class kept: fusion's cache); members: per kernel formed, its nodes */
+Bound *bound_fused(sk_context *ctx, Bound *b, const std::map<const sk_expr *, std::vector<int64_t>> *sizes, BackendRec *be, const sk_program *sized, const std::set<const sk_expr *> *only,
+	std::map<const void *, std::vector<const sk_expr *>> *members)
 {
 	std::map<const sk_expr *, sk_expr *> repl;
 	std::vector<std::string> notes;
-	kgen::fuse(ctx, b->roots, repl, notes, sizes);
+	/* (compiler round 4) the steps the backend computes inside operations of its own (sk_backend.own_steps): no group takes them */
+	std::set<const sk_expr *> leave;
+	if (only) { for (const sk_expr *e : b->prog->step_expr) if (e && !only->count(e)) leave.insert(e); }
+	else if (be && be->b.struct_size >= offsetof(sk_backend, own_steps) + sizeof be->b.own_steps && be->b.own_steps) {
+		const sk_program *p = sized ? sized : &b->prog->p;
+		std::vector<uint8_t> taken(p->nsteps, 0);
+		if (be->b.own_steps(be->b.state, p, taken.data()))
+			for (uint32_t i = 0; i < p->nsteps && i < b->prog->step_expr.size(); i++) if (taken[i] && b->prog->step_expr[i]) leave.insert(b->prog->step_expr[i]);
+		clear_error();
+		if (getenv("SKEIN_FUSE_DEBUG") && !leave.empty()) fprintf(stderr, "fusion: %zu steps left to %s's own operations\n", leave.size(), be->name.c_str());
+	}
+	kgen::fuse(ctx, b->roots, repl, notes, sizes, leave.empty() ? nullptr : &leave, members);
 	if (getenv("SKEIN_FUSE_DEBUG")) for (const std::string &n : notes) fprintf(stderr, "fusion: %s\n", n.c_str());
 	if (repl.empty()) { clear_error(); return nullptr; }
 	/* a kernel runs where its operands are made, and each of its results where the value it stands for was (rebuild_placed() keeps these places) */
@@ -1532,8 +1547,14 @@ Bound *bound_expand(sk_context *ctx, Bound *b, const std::set<const sk_expr *> &
 {
 	std::vector<sk_expr *> res;
 	Bound *nb;
+	/* (compiler round 4) generated kernels decomposed again (a group the backend does not claim, or one measured slower than its operations):
+	 * the operations and every node after them keep the places the fused graph's nodes had among the steps, as fusion's own rewrite keeps
+	 * them. Made in the order they are built, the nodes after a declined kernel came last in the written order (the order a backend lays a
+	 * plan's memory out by): a checkpointed training step with one kernel of two declined held 720 MB where it holds 247 with both or none */
+	bool placed = !nodes.empty();
+	for (const sk_expr *x : nodes) if (!(x->op == SKOP_EXTERNAL && x->ext && x->ext->name == kgen::KERNEL_NAME)) placed = false;
 
-	if (!substitute(ctx, nullptr, 0, b->roots, res, nullptr, &nodes)) return nullptr;
+	if (!substitute(ctx, nullptr, 0, b->roots, res, nullptr, &nodes, nullptr, placed)) return nullptr;
 	nb = bound_build(res, b->prog->ranges);
 	for (sk_expr *r : res) release(r);
 	return nb;
@@ -1874,6 +1895,267 @@ bool backend_runs_kernels(BackendRec *be, const char *device)
 	return be->b.runs_kernels(be->b.state, device && *device ? device : nullptr, nullptr, 0);
 }
 
+/* ---- (compiler round 4) fusion's cost model: a group is a kernel only where the kernel is measured faster than its operations ----
+ * A kernel that fusion formed (not one the code asked for: a SkeinLang loop lowered with kernels is run as written) is timed once against its
+ * decomposition, on the device it would run on, at the sizes of the plan that first meets it: two small programs (the kernel alone; the
+ * operations it replaces, as the backend runs them unfused), the same operands on the device, the median time of a run of each. The answer is
+ * kept per kernel source, backend, device and number of rows (by powers of two), in the process and beside the compiled kernels on disk
+ * (<cache>/kernels/<hash>.cost: "kernel-us operations-us"; SKEIN_KERNEL_NOCACHE: not on disk), for the builds of libskein and the plugin that
+ * measured it. No list of operations and no device's figures are written here: what is slower on the device at hand is not formed there.
+ * SKEIN_FUSE_MEASURE=0: every group the backend claims is a kernel, unmeasured (tests of the kernels themselves; tracing a difference). */
+namespace {
+struct KCost { double k = 0, d = 0; };   /* us a run: the kernel, its operations (0: could not be measured: the kernel is kept) */
+std::mutex g_kcost_mu;
+std::map<std::string, KCost> g_kcost;
+thread_local int tl_kcost_measuring = 0;   /* inside a measurement: its own programs are compiled as they are */
+
+const sk_attr *kstep_attr(const sk_step &s, const char *name)
+{
+	for (uint32_t k = 0; k < s.nattrs; k++) if (!strcmp(s.attrs[k].name, name)) return &s.attrs[k];
+	return nullptr;
+}
+
+/* (the least of the runs: what a run costs when nothing else delays it; a median moved by 3 us between two measurements of one kernel) */
+double kcost_least(const std::vector<double> &v) { return v.empty() ? 0 : *std::min_element(v.begin(), v.end()); }
+
+/* formed: the kernel faster than its operations by more than the measurement tells apart. A run of either small program is mostly the cost of
+ * a run (some 50 us on a GPU, the same for both), and two measurements of one kernel differ by a microsecond or two: a twentieth of the
+ * operations' time is that margin. Within it the operations stay (they are what the backend's own patterns and memory plan know) */
+bool kcost_faster(const KCost &c) { return c.k > 0 && c.k < 0.95 * c.d; }
+
+/* the kernel of step i (node x) and its operations, each timed alone on be's `device` at the step's sizes */
+KCost kernel_measure(BackendRec *be, const sk_program *p, uint32_t i, const sk_expr *x, const std::string &device, std::string &fail_at)
+{
+	KCost c;
+	const sk_step &s = p->steps[i];
+	sk_context *ctx = x->ctx;
+	const sk_attr *re = kstep_attr(s, "row_elems");
+	if (!re || re->kind != SK_ATTR_INTS || x->n != s.noperands) { fail_at = "its step's operands"; return c; }
+	std::vector<sk_expr *> ins, roots;
+	std::unique_ptr<Bound> bk, bd;
+	void *plans[2] = { nullptr, nullptr };
+	Bound *eb[2] = { nullptr, nullptr };
+	std::map<std::string, DLManagedTensorVersioned *> on_dev;
+	bool ok = true;
+	/* the operands: a captured tensor or a constant as it is (the plan holds it as the model's plan does), a computed value an input of its size */
+	for (uint32_t j = 0; j < x->n && ok; j++) {
+		sk_expr *u = x->in[j];
+		if (u->n == 0 && u->op != SKOP_INPUT) { ins.push_back(retain(u)); continue; }
+		const sk_step &os = p->steps[s.operands[j]];
+		/* (a size of one of the program's values, which a reshape of the decomposition takes its sizes from: the size of an input of that
+		 * value's sizes, so that the plans know it as the model's plan does) */
+		if (os.kind == SK_STEP_OP && os.op == SKOP_DIM && os.noperands == 1 && u->n == 1) {
+			const sk_step &ds = p->steps[os.operands[0]];
+			Type t;
+			t.dtype = ds.dtype; t.ndim = ds.ndim;
+			if (ds.dtype < 0 || ds.ndim < 0 || ds.ndim > MAX_NDIM) ok = false;
+			for (int a = 0; ok && a < ds.ndim; a++) { t.dims[a] = ds.dims[a]; if (ds.dims[a] < 0) ok = false; }
+			if (!ok) { fail_at = "operand " + std::to_string(j) + ": a size not known"; break; }
+			sk_expr *in = expr_new(ctx, SKOP_INPUT, t, nullptr, 0, nullptr, 0, 0);
+			in->name = strdup(("kd" + std::to_string(j)).c_str());
+			std::vector<sk_expr *> one{ in };
+			sk_expr *d = rebuild(ctx, u, one);
+			release(in);
+			if (!d) { ok = false; fail_at = "operand " + std::to_string(j) + ": its size"; break; }
+			ins.push_back(d);
+			continue;
+		}
+		Type t;
+		t.dtype = os.dtype; t.ndim = os.ndim;
+		if (os.dtype < 0 || os.ndim < 0 || os.ndim > MAX_NDIM) ok = false;
+		for (int a = 0; ok && a < os.ndim; a++) { t.dims[a] = os.dims[a]; if (os.dims[a] < 0) ok = false; }
+		if (!ok) { fail_at = "operand " + std::to_string(j) + " of sizes not known"; break; }
+		sk_expr *in = expr_new(ctx, SKOP_INPUT, t, nullptr, 0, nullptr, 0, 0);
+		in->name = strdup(("k" + std::to_string(j)).c_str());
+		ins.push_back(in);
+	}
+	sk_expr *y = ok ? rebuild(ctx, x, ins) : nullptr;
+	if (ok && !y) fail_at = std::string("the kernel's node: ") + (last_error()->message ? last_error()->message : "");
+	for (size_t k = 0; y && k < re->u.ints.count; k++) {
+		sk_expr *r = nullptr;
+		if (sk_expr_result(y, k, &r) != SK_OK || !r) { ok = false; break; }
+		/* (the program's result is one element of each: a model reads a kernel's results where they are, and so does the reader of the
+		 * operations' results; whole results handed out would be copied, a permuted one element by element) */
+		std::vector<int64_t> one;
+		for (int a = 0; a < r->t.ndim; a++) { one.push_back(0); one.push_back(1); one.push_back(1); one.push_back(0); }
+		Operand ro;
+		ro.e = r;
+		sk_expr *sl = r->t.ndim > 0 ? build(ctx, SKOP_SLICE, &ro, 1, one.data(), (uint32_t)one.size(), 0, -1) : retain(r);
+		release(r);
+		if (!sl) { ok = false; fail_at = std::string("a result's element: ") + (last_error()->message ? last_error()->message : ""); break; }
+		roots.push_back(sl);
+	}
+	tl_kcost_measuring++;
+	if (y && ok && !roots.empty()) {
+		bk.reset(bound_build(roots, {}));
+		if (bk) { std::set<const sk_expr *> nodes{ y }; bd.reset(bound_expand(ctx, bk.get(), nodes)); }
+	}
+	if (bk && bd) {
+		Policy pol;
+		pol.prio = p->prefer; pol.prec = p->matmul_precision; pol.det = p->deterministic; pol.fused = p->fused_kernels; pol.num = p->numerics; pol.device = p->device ? p->device : "";
+		eb[0] = for_backend(ctx, bk.get(), be, false, pol, nullptr, false);
+		eb[1] = for_backend(ctx, bd.get(), be, false, pol, nullptr, false);
+		ok = eb[0] && eb[1] && fused_kernels_in(eb[0]) == 1 && fused_kernels_in(eb[1]) == 0;
+		if (!ok) fail_at = std::string("the two programs for the backend: ") + (last_error()->message ? last_error()->message : "");
+		/* (an operand of more than 16M elements is not put on the device a second time for a measurement: the device may have no room for it
+		 * beside the model, and the plan's memory was planned without it; such a group stays a kernel, unmeasured, as before the cost model) */
+		for (int w = 0; w < 2 && ok; w++) for (size_t q = 0; q < eb[w]->names.size() && ok; q++) {
+			const sk_step &is = eb[w]->prog->p.steps[eb[w]->in_step[q]];
+			int64_t n = 1;
+			for (int a = 0; a < is.ndim; a++) n = is.dims[a] < 0 ? n : n * is.dims[a];
+			if (n > ((int64_t)1 << 24)) { ok = false; fail_at = "an operand of more than 16M elements"; }
+		}
+		std::string dopt = "device=\"" + device + "\"";
+		const char *ov[1] = { dopt.c_str() };
+		std::shared_ptr<Prog> spec[2];   /* (a program whose sizes follow from its integers, a reshape to computed sizes: at those sizes, as a plan is made) */
+		for (int w = 0; w < 2 && ok; w++) {
+			spec[w] = prog_specialised(eb[w], [](const sk_step &is, int a) -> int64_t { return a < is.ndim ? is.dims[a] : -1; }, [](const sk_step &, std::vector<int64_t> &) { return false; });
+			clear_error();
+			Prog *pg = spec[w] ? spec[w].get() : eb[w]->prog.get();
+			pol.apply(pg->p);
+			if (be->b.flags & SK_BACKEND_CONST_PARAMS) { pg->p.params = pg->params.data(); pg->p.param_paths = pg->param_paths.data(); pg->p.param_offsets = pg->param_offsets.data(); }
+			if (be->b.compile(be->b.state, &pg->p, ov, 1, &plans[w]) != SK_OK || !plans[w]) { ok = false; fail_at = std::string(w ? "the operations' plan: " : "the kernel's plan: ") + (last_error()->message ? last_error()->message : ""); }
+			pg->p.params = nullptr; pg->p.param_paths = nullptr; pg->p.param_offsets = nullptr;
+		}
+		/* the inputs, on the device: ones (a time does not depend on the values; ones divide and index without a fault) */
+		for (int w = 0; w < 2 && ok; w++) for (size_t q = 0; q < eb[w]->names.size() && ok; q++) {
+			if (on_dev.count(eb[w]->names[q])) continue;
+			const sk_step &is = (spec[w] ? spec[w].get() : eb[w]->prog.get())->p.steps[eb[w]->in_step[q]];
+			sk_dtype_info di;
+			int64_t n = 1, shape[MAX_NDIM];
+			for (int a = 0; a < is.ndim; a++) { shape[a] = is.dims[a]; n *= is.dims[a]; }
+			if (is.dtype < 0 || is.ndim < 0 || n < 0 || n > ((int64_t)1 << 24) || sk_dtype_describe((sk_dtype)is.dtype, &di) != SK_OK || !di.size) { ok = false; fail_at = "an operand's type"; break; }
+			std::vector<uint8_t> host((size_t)n * di.size + 8, 0);
+			const float one = 1.0f;
+			sk_convert(SK_FLOAT32, &one, 0, (sk_dtype)is.dtype, host.data(), 1, n);
+			DLManagedTensorVersioned h{}, *d = nullptr;
+			h.dl_tensor.data = host.data(); h.dl_tensor.device = { kDLCPU, 0 }; h.dl_tensor.ndim = is.ndim; h.dl_tensor.shape = shape;
+			sk_dtype_to_dlpack((sk_dtype)is.dtype, &h.dl_tensor.dtype);
+			if (sk_transfer(nullptr, &h, device.c_str(), &d) != SK_OK || !d) { ok = false; fail_at = std::string("an operand to the device: ") + (last_error()->message ? last_error()->message : ""); break; }
+			on_dev[eb[w]->names[q]] = d;
+		}
+		auto run = [&](int w) -> double {
+			Bound *e = eb[w];
+			std::vector<const DLManagedTensorVersioned *> prm, in;
+			for (sk_expr *pe : e->params) prm.push_back(pe->tensor);
+			for (const std::string &nm : e->names) in.push_back(on_dev[nm]);
+			std::vector<DLManagedTensorVersioned *> out(e->prog->p.noutputs, nullptr);
+			auto t0 = std::chrono::steady_clock::now();
+			sk_status st = be->b.run(be->b.state, plans[w], prm.data(), in.data(), e->scalars.data(), out.data());
+			double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+			for (DLManagedTensorVersioned *o : out) if (o && o->deleter) o->deleter(o);
+			if (st != SK_OK && fail_at.empty()) fail_at = std::string(w ? "the operations' run: " : "the kernel's run: ") + (last_error()->message ? last_error()->message : "");
+			return st == SK_OK ? us : -1;
+		};
+		/* (the first runs lay the plan out and capture it where the backend replays runs; then the two in turn, until their least times are
+		 * apart or 96 runs of each are in) */
+		for (int r = 0; r < 4 && ok; r++) for (int w = 0; w < 2; w++) if (run(w) < 0) ok = false;
+		std::vector<double> t[2];
+		for (int r = 0; r < 96 && ok; r++) {
+			for (int w = 0; w < 2; w++) { double us = run(w); if (us < 0) ok = false; t[w].push_back(us); }
+			if (ok && (r + 1) % 16 == 0) { double a = kcost_least(t[0]), b = kcost_least(t[1]); if (a > 1.15 * b || b > 1.15 * a) break; }
+		}
+		if (ok) { c.k = kcost_least(t[0]); c.d = kcost_least(t[1]); }
+	}
+	tl_kcost_measuring--;
+	for (int w = 0; w < 2; w++) if (plans[w]) be->b.free_plan(be->b.state, plans[w]);
+	for (auto &kv : on_dev) if (kv.second && kv.second->deleter) kv.second->deleter(kv.second);
+	bk.reset(); bd.reset();
+	for (sk_expr *r : roots) release(r);
+	if (y) release(y);
+	for (sk_expr *o : ins) release(o);
+	clear_error();
+	return c;
+}
+} // namespace
+
+/* whether the generated kernel of step i (a fusion group be claims; x its node) is slower than its operations on the program's device: then
+ * why says so with both times and the kernel is not formed (the step is decomposed, as one the backend does not claim) */
+bool kernel_cost_declines(BackendRec *be, const sk_program *p, uint32_t i, const sk_expr *x, char *why, size_t whylen, bool known_only)
+{
+	const sk_step &s = p->steps[i];
+	if (tl_kcost_measuring || !x || s.op != SKOP_EXTERNAL || !s.name || strcmp(s.name, kgen::KERNEL_NAME)) return false;
+	const char *lb = kernel_label(s);
+	if (!lb || !strstr(lb, "fused from")) return false;   /* (a kernel the code asked for is run as written) */
+	if (const char *e = getenv("SKEIN_FUSE_MEASURE"); e && *e && atoi(e) <= 0) return false;
+	const sk_attr *src = kstep_attr(s, "source"), *re = kstep_attr(s, "row_elems");
+	if (!src || src->kind != SK_ATTR_STRING || !re || re->kind != SK_ATTR_INTS || !re->u.ints.count || re->u.ints.data[0] <= 0) return false;
+	/* the rows: of the first result's step */
+	int64_t rows = -1;
+	for (uint32_t j = i + 1; j < p->nsteps; j++) {
+		const sk_step &rs = p->steps[j];
+		if (rs.kind != SK_STEP_OP || rs.op != SKOP_RESULT || rs.operands[0] != (int32_t)i || rs.niv < 1 || rs.iv[0] != 0) continue;
+		int64_t n = 1;
+		for (int a = 0; a < rs.ndim; a++) n = rs.dims[a] < 0 || n < 0 ? -1 : n * rs.dims[a];
+		if (n >= 0) rows = n / re->u.ints.data[0];
+		break;
+	}
+	if (rows < 1) return false;   /* (sizes known only when it runs: nothing to measure at) */
+	int64_t bucket = 1;
+	while (bucket < rows) bucket <<= 1;
+	std::string device = p->device ? p->device : "";
+	if (device.empty()) {
+		const sk_backend_device *ds = nullptr;
+		size_t n = 0;
+		if (!be->b.devices || backend_devices(be, &ds, &n) != SK_OK || !n || !ds[0].name) { clear_error(); return false; }
+		device = ds[0].name;
+	}
+	std::string key = be->name + "\n" + device + "\n" + skein_build() + "\n" + plugin_build(be) + "\n" + std::to_string(bucket) + "\n" + src->u.s;
+	/* (tests) SKEIN_TEST_KERNEL_COST="<kernel us> <operations us>[ <text>]": every measurement's answer (text: of the kernels whose label has
+	 * it; the others are formed), neither made nor kept */
+	if (const char *e = getenv("SKEIN_TEST_KERNEL_COST"); e && *e) {
+		KCost t;
+		int used = 0;
+		if (sscanf(e, "%lf %lf %n", &t.k, &t.d, &used) < 2 || t.k <= 0 || kcost_faster(t)) return false;
+		if (used > 0 && e[used] && !strstr(lb, e + used)) return false;
+		if (why && whylen) snprintf(why, whylen, "measured slower than its operations on %s at %" PRId64 " rows: %.1f us against %.1f us", device.c_str(), rows, t.k, t.d);
+		return true;
+	}
+	KCost c;
+	bool known = false;
+	{
+		std::lock_guard<std::mutex> lk(g_kcost_mu);
+		auto it = g_kcost.find(key);
+		if (it != g_kcost.end()) { c = it->second; known = true; }
+	}
+	char kh[40];
+	snprintf(kh, sizeof kh, "%016" PRIx64, fnv64(key));
+	std::string dir = std::string(host_cache_dir()) + "/kernels", path = dir + "/" + kh + ".cost";
+	const bool disk = !getenv("SKEIN_KERNEL_NOCACHE");
+	if (!known && disk) {
+		if (FILE *f = fopen(path.c_str(), "rb")) {
+			if (fscanf(f, "%lf %lf", &c.k, &c.d) == 2 && c.k > 0 && c.d > 0) known = true; else c = KCost();
+			fclose(f);
+		}
+	}
+	if (!known && known_only) return false;   /* (asked before the backend's claim, which compiles the kernel: a kernel known to be slower is not compiled) */
+	if (!known) {
+		auto t0 = std::chrono::steady_clock::now();
+		std::string fail_at;
+		c = kernel_measure(be, p, i, x, device, fail_at);
+		if (getenv("SKEIN_TIMING") || getenv("SKEIN_FUSE_DEBUG"))
+			fprintf(stderr, "fusion: kernel %s at %" PRId64 " rows on %s measured in %.1f ms: %.1f us, its operations %.1f us%s\n", kgen::kernel_id(s).c_str(), rows, device.c_str(),
+				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), c.k, c.d, c.k <= 0 ? (" (not measured, kept: " + fail_at + ")").c_str() : kcost_faster(c) ? "" : ": not formed");
+		if (c.k > 0 && disk) {   /* (written whole, then renamed) */
+			mkdir(std::string(host_cache_dir()).c_str(), 0777);
+			mkdir(dir.c_str(), 0777);
+			std::string tmp = path + ".tmp" + std::to_string(getpid());
+			if (FILE *f = fopen(tmp.c_str(), "wb")) {
+				bool ok = fprintf(f, "%.3f %.3f\n", c.k, c.d) > 0;
+				ok = fclose(f) == 0 && ok;
+				if (!ok || rename(tmp.c_str(), path.c_str()) != 0) unlink(tmp.c_str());
+			}
+		}
+	}
+	{
+		std::lock_guard<std::mutex> lk(g_kcost_mu);
+		g_kcost[key] = c;
+	}
+	if (c.k <= 0 || kcost_faster(c)) return false;
+	if (why && whylen) snprintf(why, whylen, "measured slower than its operations on %s at %" PRId64 " rows: %.1f us against %.1f us", device.c_str(), rows, c.k, c.d);
+	return true;
+}
+
 std::set<const sk_expr *> q8_1_readbacks(const Bound *b)
 {
 	std::set<const sk_expr *> nodes;
@@ -1911,6 +2193,10 @@ static void sized_steps(const Bound *cur, const ShapeCtx &sc, std::vector<int64_
 
 /* the bound backend `be` runs: the steps it does not claim replaced by their decompositions, again on the result until it claims every
  * named step left. require: the decomposition of a named operation is an error (require_kernels). Cached per backend. */
+static std::mutex g_fuse_class_mu;
+struct FuseClass { std::vector<uint32_t> kept; std::vector<std::string> declined; };
+static std::map<std::string, FuseClass> g_fuse_class;   /* (compiler round 4) fusion's cache: program, backend, device, policy and shape class -> the steps of the kernels kept */
+
 static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require, const Policy &pol, const ShapeCtx *sc, bool fuse)
 {
 	/* the numerics resolved for this backend's device: activation quantisations removed (exact) or kept */
@@ -1950,7 +2236,9 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 			const sk_step &s = p->steps[i];
 			char why[200];
 
-			if (!s.decomposable || backend_claims(be, p, i, why, sizeof why)) continue;
+			if (!s.decomposable) continue;
+			/* (compiler round 4) a fusion group is a kernel where the backend claims it and it is not measured slower than its operations there */
+			if (!kernel_cost_declines(be, p, i, cur->prog->step_expr[i], why, sizeof why, true) && backend_claims(be, p, i, why, sizeof why) && !kernel_cost_declines(be, p, i, cur->prog->step_expr[i], why, sizeof why, false)) continue;
 			if (s.op == SKOP_CALLBACK) {   /* (no decomposition, whatever its operands: the graph runs in parts around it; round 58: one of no operands was copied, not
 				                         * refused, and the expansion repeated until memory ran out) */
 				tl_ctl_unclaimed = true;
@@ -1963,7 +2251,7 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 			}
 			nodes.insert(cur->prog->step_expr[i]);
 			if (SKOP_IS_NAMED(s.op)) why_all.push_back(std::string(s.op_name) + " on " + be->name + ": " + (why[0] ? why : "not claimed"));
-			else if (s.op == SKOP_EXTERNAL && s.name && !strcmp(s.name, "skein.kernel")) why_all.push_back(std::string("generated kernel (") + kernel_label(s) + ") on " + be->name + ": " + (why[0] ? why : "not claimed"));
+			else if (s.op == SKOP_EXTERNAL && s.name && !strcmp(s.name, "skein.kernel")) why_all.push_back(std::string("generated kernel ") + kgen::kernel_id(s) + " (" + kernel_label(s) + ") on " + be->name + ": " + (why[0] ? why : "not claimed"));   /* (its id: what SKEIN_KERNEL_DECLINE takes) */
 		}
 		if (nodes.empty()) break;
 		if (getenv("SKEIN_PLACE_DEBUG")) for (const std::string &w : why_all) fprintf(stderr, "decomposed (round %d, policy %s): %s\n", round, rp.key().c_str(), w.c_str());
@@ -1987,15 +2275,68 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 	if (fuse && fusion_wanted() && !cur->fused && backend_runs_kernels(be, pol.device.c_str())) {
 		std::unique_ptr<Bound> &slot = cur->expanded["\x02fused" + be->name + (sc ? sc->sig : std::string())];
 		std::map<const sk_expr *, std::vector<int64_t>> hint;   /* (at the run's sizes: kernels made for them) */
-		if (!slot && sc) { std::vector<int64_t> sdims; std::vector<std::vector<int64_t>> sivs; std::vector<sk_step> ssteps; sized_steps(cur, *sc, sdims, sivs, ssteps, hint); }
+		std::vector<int64_t> sdims; std::vector<std::vector<int64_t>> sivs; std::vector<sk_step> ssteps;
+		rp.apply(cur->prog->p);
+		sk_program sp = cur->prog->p;   /* (the program as the backend is asked about it: at the run's sizes) */
+		if (!slot && sc) { sized_steps(cur, *sc, sdims, sivs, ssteps, hint); sp.steps = ssteps.data(); }
 		const bool made = !slot;
 		auto tf = std::chrono::steady_clock::now();
-		if (!slot && (slot.reset(bound_fused(ctx, cur, sc ? &hint : nullptr)), slot)) slot->fused = true;
+		/* (compiler round 4) fusion's cache: the kernels a plan of this program kept (claimed, and not slower than their operations) are the
+		 * groups tried for the next plan of the same shape class (every input's sizes by powers of two: the classes the cost model measures
+		 * in). A batched decode meets a new composition of rows every few steps; each formed every group again (20 to 45 ms) to keep the same
+		 * few, or none. Kept by the program's structure (Bound::key: a decomposition made again for other sizes is another Bound of the same
+		 * steps), as the steps the kept kernels compute */
+		std::string ckey;
+		std::vector<uint32_t> kept;
+		std::vector<std::string> declined;   /* (the groups that are not kernels, and why: the plan's "kernels_declined") */
+		bool known = false;
+		Bound *const unfused = cur;
+		std::map<const void *, std::vector<const sk_expr *>> members;
+		if (!slot) {
+			ckey = be->name + '\0' + pol.device + '\0' + rp.key() + '\0' + cur->key + '\0';
+#ifdef _WIN32
+			char **env0 = _environ;
+#else
+			char **env0 = environ;
+#endif
+			for (char **e = env0; e && *e; e++) if (!strncmp(*e, "SKEIN_", 6)) { ckey += *e; ckey += '\0'; }   /* (the SKEIN_ switches: fusion and the backend's claims read them, as a plan's key has them) */
+			ckey += '\0';
+			if (sc) for (const std::string &nm : cur->names) {
+				const DLManagedTensorVersioned *t = sc->input(nm);
+				ckey += nm + ":";
+				for (int a = 0; t && a < t->dl_tensor.ndim; a++) { int64_t bk = 1; while (bk < t->dl_tensor.shape[a]) bk <<= 1; ckey += std::to_string(bk) + ","; }
+				ckey += ";";
+			}
+			{
+				std::lock_guard<std::mutex> lk(g_fuse_class_mu);
+				auto it = g_fuse_class.find(ckey);
+				if (it != g_fuse_class.end()) { kept = it->second.kept; declined = it->second.declined; known = true; }
+			}
+			std::set<const sk_expr *> only;
+			for (uint32_t k : kept) if (k < cur->prog->step_expr.size() && cur->prog->step_expr[k]) only.insert(cur->prog->step_expr[k]);
+			if (!known || !only.empty()) { if ((slot.reset(bound_fused(ctx, cur, sc ? &hint : nullptr, be, &sp, known ? &only : nullptr, &members)), slot)) slot->fused = true; }
+		}
 		auto ts = std::chrono::steady_clock::now();
 		if (slot) {
 			Bound *f = settle(slot.get());
 			if (!f) return nullptr;
+			if (made && !known) for (const std::string &w : f->decomposed) if (!w.compare(0, 17, "generated kernel ")) declined.push_back(w);
 			if (fused_kernels_in(f)) cur = f;
+		}
+		if (made) cur->kernels_declined = declined;
+		if (made && !known) {   /* the steps of the kernels that stayed */
+			std::unordered_map<const sk_expr *, uint32_t> at;
+			for (uint32_t k = 0; k < unfused->prog->step_expr.size(); k++) if (unfused->prog->step_expr[k]) at[unfused->prog->step_expr[k]] = k;
+			if (cur != unfused) for (uint32_t k = 0; k < cur->prog->steps.size() && k < cur->prog->step_expr.size(); k++) {
+				const sk_step &q = cur->prog->steps[k];
+				const sk_expr *e = cur->prog->step_expr[k];
+				if (q.kind != SK_STEP_OP || q.op != SKOP_EXTERNAL || !q.name || strcmp(q.name, kgen::KERNEL_NAME) || !e || !e->ext) continue;
+				auto it = members.find(e->ext.get());
+				if (it != members.end()) for (const sk_expr *m : it->second) { auto a = at.find(m); if (a != at.end()) kept.push_back(a->second); }
+			}
+			std::lock_guard<std::mutex> lk(g_fuse_class_mu);
+			if (g_fuse_class.size() >= 4096) g_fuse_class.clear();
+			g_fuse_class[ckey] = FuseClass{ kept, declined };
 		}
 		if (made && getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] libskein: fusion of %u steps for %s: groups formed in %.1f ms, claimed in %.1f ms (%d kernels)\n", (unsigned)b->prog->p.nsteps, be->name.c_str(),
 			std::chrono::duration<double, std::milli>(ts - tf).count(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count(), slot ? fused_kernels_in(cur) : 0);
@@ -3472,6 +3813,14 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 			s += ",\"folded\":" + std::to_string(nf);
 		}
 		if (!c->policy.empty()) { s += ",\"policy\":"; s += c->policy; }
+		if (!c->kernels_declined.empty()) {   /* (compiler round 4) the fusion groups that run as their operations, and why: [what and why, how many] */
+			std::map<std::string, int> cnt;
+			std::vector<std::string> ord;
+			for (const std::string &w : c->kernels_declined) if (!cnt[w]++) ord.push_back(w);
+			s += ",\"kernels_declined\":[";
+			for (size_t q = 0; q < ord.size(); q++) s += std::string(q ? "," : "") + "[" + json_str(ord[q]) + "," + std::to_string(cnt[ord[q]]) + "]";
+			s += "]";
+		}
 		if (c->front) { s += ",\"lookups\":"; s += lookup_front_json(c->front); }
 		if (c->be->b.struct_size >= offsetof(sk_backend, plan_info) + sizeof(c->be->b.plan_info) && c->be->b.plan_info) {
 			char info[4096] = "";

@@ -4,6 +4,7 @@ ggml-vulkan (generated kernels): opt in with SKEIN_VULKAN_KERNELS=1 (each kernel
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin');
 $c = false; foreach (Skein\backends()['ggml'] as $d) if (str_starts_with($d, 'ggml-vulkan')) $c = true; if (!$c) die('skip needs ggml-vulkan'); if (!getenv('SKEIN_PHPT_VULKAN_KERNELS')) die('skip the plugin has no generated kernels on ggml-vulkan'); ?>
 --ENV--
+SKEIN_FUSE_MEASURE=0
 SKEIN_FUSE=1
 --FILE--
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0

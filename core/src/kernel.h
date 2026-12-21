@@ -6,6 +6,7 @@
 #include "core.h"
 #include <string>
 #include <map>
+#include <set>
 #include <vector>
 
 namespace sk {
@@ -20,7 +21,9 @@ bool form_rows(sk_context *ctx, uint64_t start, std::vector<sk_expr *> &outs, in
  * group), each group of two or more operations that would be kernels of their own formed into one generated kernel. replace: per value a group
  * computes that is read outside it (or a root), the kernel's result (a reference the caller releases). notes: per group, what was formed or why not */
 void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const sk_expr *, sk_expr *> &replace, std::vector<std::string> &notes,
-	const std::map<const sk_expr *, std::vector<int64_t>> *sizes = nullptr);   /* sizes: per node its dimensions at a run's sizes (kernels made for them) */
+	const std::map<const sk_expr *, std::vector<int64_t>> *sizes = nullptr,   /* sizes: per node its dimensions at a run's sizes (kernels made for them) */
+	const std::set<const sk_expr *> *leave = nullptr,   /* leave: nodes no group takes (what the backend computes inside operations of its own: sk_backend.own_steps) */
+	std::map<const void *, std::vector<const sk_expr *>> *formed = nullptr);   /* formed: per kernel formed (by its node's ext), the graph's nodes it computes */
 
 /* a generated kernel step's id: the first 8 hex digits of its source's hash, as SKEIN_FUSE_DEBUG's notes name it ("kernel d315c1ff: ..."); ""
  * for a step without a source */

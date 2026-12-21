@@ -276,8 +276,13 @@ t('Trainer (compiler round 2): BFloat16 fine-tuning on ggml-cuda with fusion int
     $rows = [];
     for ($i = 0; $i + 65 <= count($ids) && count($rows) < 32; $i += 65) $rows[] = array_slice($ids, $i, 65);
     $curve = function (string $fuse, int $seed) use ($dir, $rows, $gpu) {
-        $was = getenv('SKEIN_FUSE');
+        $was = getenv('SKEIN_FUSE'); $wasm = getenv('SKEIN_FUSE_MEASURE');
         putenv("SKEIN_FUSE=$fuse");
+        // (compiler round 4) every group a kernel: the test is of the kernels' numerics. With the cost model choosing (some groups kernels,
+        // some their operations: a third mix of roundings) seed 1 has an excursion at steps 63-64 (0.275 against 0.141 unfused, 0.171 with
+        // every kernel) and its window leaves the band of three runs; over 8 seeds the three are the same (window 4: 0.1050 unfused,
+        // 0.1062 every kernel, 0.1064 chosen), and with every kernel declined the losses are the unfused ones bit for bit
+        putenv('SKEIN_FUSE_MEASURE=0');
         try {
             mt_srand($seed);
             $t = new Trainer(load($dir), loss: fn($o, $b) => new CrossEntropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-4), precision: DType::BFloat16,
@@ -288,7 +293,7 @@ t('Trainer (compiler round 2): BFloat16 fine-tuning on ggml-cuda with fusion int
                 $loss[] = $t->step(next_token_batch(array_map(fn($k) => $rows[$k], array_splice($order, 0, 4))));
             }
             return array_map(fn($c) => array_sum($c) / count($c), array_chunk($loss, 20));
-        } finally { putenv($was === false ? 'SKEIN_FUSE' : "SKEIN_FUSE=$was"); }
+        } finally { putenv($was === false ? 'SKEIN_FUSE' : "SKEIN_FUSE=$was"); putenv($wasm === false ? 'SKEIN_FUSE_MEASURE' : "SKEIN_FUSE_MEASURE=$wasm"); }
     };
     $plain = $fused = [];
     foreach ([1, 2, 3] as $seed) { $plain[] = $curve('0', $seed); $fused[] = $curve('1', $seed); }
