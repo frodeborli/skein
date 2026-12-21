@@ -39,6 +39,9 @@ Fastest is the default; deterministic sums stay opt-in.
   such an operation hid it from the backend: a decode step of 16 rows of Qwen3-0.6B took 6.3 ms, 4.2 without fusion.
 - Fusion's cache: the kernels a plan kept are the groups tried for the next plan of the same program and shape class (the inputs' sizes by
   powers of two); a class that kept none forms none.
+- What did not become a kernel is in the plan: `Project::stats()` has `kernels_declined` per plan (`[what and why, how many]`), and
+  `explain()` lists them, each with the id `SKEIN_KERNEL_DECLINE` takes: a group the backend does not run (its group of threads needs more
+  memory than the device gives one), or one measured slower than its operations, with both times.
 - Partial graphs: a program placed over several devices is compiled stage by stage. The cuts are chosen on the program's operations; each stage's
   fusion groups are then formed from its own operations and compiled for its own device (CUDA's PTX, SPIR-V, or the operations themselves where
   the device has no generated kernels), so no kernel lies across a cut and a stage's compile needs nothing of the other stages. A stage on a

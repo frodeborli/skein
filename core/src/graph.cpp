@@ -2270,6 +2270,14 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 	return cur;
 	};
 	if (!(cur = settle(cur))) return nullptr;
+	/* (compiler round 4) the kernels the graph came with (a SkeinLang loop lowered with kernels) that be does not run: named in the plan, with
+	 * why (stats "kernels_declined", explain()): one whose group needs more memory than the device gives a group ran as its operations
+	 * without a word */
+	/* (b a bound made from one that went through here, its constant parts folded: what that one had, and what is decomposed now) */
+	std::vector<std::string> lowered_declined = b->kernels_declined;
+	for (size_t k = b->kernels_declined.empty() ? 0 : std::min(b->decomposed.size(), cur->decomposed.size()); k < cur->decomposed.size(); k++)
+		if (!cur->decomposed[k].compare(0, 17, "generated kernel ")) lowered_declined.push_back(cur->decomposed[k]);
+	if (!lowered_declined.empty() && cur->kernels_declined.empty()) cur->kernels_declined = lowered_declined;
 	/* (compiler round 2) the element-wise and row-wise operations left fused into generated kernels, where be launches them (those it does not
 	 * claim decomposed again: the operations they were) */
 	if (fuse && fusion_wanted() && !cur->fused && backend_runs_kernels(be, pol.device.c_str())) {
@@ -2323,7 +2331,13 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 			if (made && !known) for (const std::string &w : f->decomposed) if (!w.compare(0, 17, "generated kernel ")) declined.push_back(w);
 			if (fused_kernels_in(f)) cur = f;
 		}
-		if (made) cur->kernels_declined = declined;
+		if (made) {
+			/* (a bound folded from one fused already forms the groups of its remaining operations again: a group declined both times is named once) */
+			std::map<std::string, int> had;
+			for (const std::string &w : lowered_declined) had[w.substr(0, 25)]++;   /* ("generated kernel <id>": the reason's figures may be another plan's of the class) */
+			cur->kernels_declined = lowered_declined;
+			for (const std::string &w : declined) if (had[w.substr(0, 25)]-- <= 0) cur->kernels_declined.push_back(w);
+		}
 		if (made && !known) {   /* the steps of the kernels that stayed */
 			std::unordered_map<const sk_expr *, uint32_t> at;
 			for (uint32_t k = 0; k < unfused->prog->step_expr.size(); k++) if (unfused->prog->step_expr[k]) at[unfused->prog->step_expr[k]] = k;

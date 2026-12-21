@@ -2435,6 +2435,25 @@ SK_API sk_status sk_project_explain(sk_project *p, const sk_graph *recipe, char 
 					rw += b;
 				}
 			}
+			/* (compiler round 4) the generated kernels of its plans that run as their operations, and why (the backend does not run the kernel:
+			 * its group needs more memory than the device gives one; or it is measured slower than its operations there) */
+			{
+				std::vector<std::pair<std::string, double>> dk;
+				const skj *plans = doc ? skj_get(doc, "plans") : nullptr;
+				for (const skj *c = plans && plans->kind == SKJ_ARR ? plans->child : nullptr; c; c = c->next) {
+					const skj *kd = skj_get(c, "kernels_declined");
+					for (const skj *e = kd && kd->kind == SKJ_ARR ? kd->child : nullptr; e; e = e->next) {
+						const skj *t = e->kind == SKJ_ARR ? e->child : nullptr, *n = t ? t->next : nullptr;
+						if (!t || t->kind != SKJ_STR || !n || n->kind != SKJ_NUM) continue;
+						bool have = false;
+						for (auto &d : dk) if (d.first == t->str) { d.second = std::max(d.second, n->num); have = true; }
+						if (!have) dk.push_back({ t->str, n->num });
+					}
+				}
+				if (!dk.empty()) rw += "  Generated kernels that run as their operations (the id after 'generated kernel' is what SKEIN_KERNEL_DECLINE takes):\n";
+				for (size_t q = 0; q < dk.size() && q < 12; q++) { char b[40]; snprintf(b, sizeof b, " (%.0f in a plan)\n", dk[q].second); rw += "    " + dk[q].first + b; }
+				if (dk.size() > 12) rw += "    and " + std::to_string(dk.size() - 12) + " more (Project::stats(): kernels_declined)\n";
+			}
 			skj_free(doc);
 		}
 		clear_error();

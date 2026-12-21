@@ -633,6 +633,7 @@ Bound *bound_folded(sk_context *ctx, Bound *b, bool stage)
 	for (sk_expr *e : made) release(e);
 	if (!nb) { b->expanded["\x01fold"].reset(); return b; }
 	nb->decomposed = b->decomposed;
+	nb->kernels_declined = b->kernels_declined;   /* (compiler round 4: the plan is made of nb) */
 	nb->expanded["\x01fold"].reset();   /* (folded: nothing more, until a decomposition makes new parts) */
 	b->expanded["\x01fold"].reset(nb);
 	return nb;
