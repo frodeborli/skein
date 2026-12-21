@@ -10,15 +10,20 @@
  *     group) or the elements among them;
  *   - a scan (a foreach sequential inside the row's loop): run by one thread of the group, element after element, its carries in registers,
  *     its stacked values in shared memory.
+ *   - (round 3) a scan whose state per row is tensors, or whose body has a reduction or a product (a foreach over tiles with a running state:
+ *     FlashAttention's online softmax): run by the whole group, step after step; its state in shared memory (two copies: a new element may
+ *     read any old one), its reductions and products computed there each step (group_scan());
+ *   - (round 3) a product, inside such a loop's row: each element of a @ b by one thread, a loop over the inner dimension (product()); and a
+ *     value that costs a transcendental and is read at least twice per element by what follows (kept_values()).
  * The rest is computed where it is read, and the outputs are written by the group's threads, element by element.
  *
  * The node is an EXTERNAL node "skein.kernel" (skein_plugin.h) whose decomposition is the part as the lowering made it: a backend that does not
  * claim it (the reference backend, a device without a Slang target, a kernel that does not compile) runs that. Its operands are the values the
  * part reads from outside (the graph's values made before the loop, constants, tensors); the scalars of the program stay run-time values.
  *
- * What is not a kernel here (form_rows() says why, and the lowering keeps its graph): products (they keep their own kernels: cuBLAS, ggml's,
- * the plugin's), named operations other than those that decompose into what is below, Float64 and the narrow integers, dynamic sizes,
- * data-dependent slices, reductions inside a scan, a scan whose state per row is more than one number. */
+ * What is not a kernel here (form_rows() says why, and the lowering keeps its graph): a product outside a loop with state (products of whole
+ * rows keep their own kernels: cuBLAS, ggml's, the plugin's), named operations other than those that decompose into what is below, Float64
+ * and the narrow integers, dynamic sizes, data-dependent slices, a scan inside a scan, a tensor-state scan's values per step read. */
 #include "kernel.h"
 #include "graph.h"
 #include <algorithm>
@@ -133,6 +138,7 @@ struct Gen {
 	std::vector<Leaf> leaves;
 	std::map<std::pair<const sk_expr *, int>, int> leaf_ix;
 	int T = 32;
+	bool lit_consts = false;                         /* (round 3) the kernel has a loop: its scalar constants are written as values, not operands */
 	bool split = false;                              /* (fusion) a row with no reductions or scans may be split over several groups: see S */
 	int S = 1;                                       /* the groups a row is split over: its elements are independent, and few rows would leave the device idle */
 	int64_t max_row_work = 0;                        /* (round 2) the most elements a row's loop goes over */
@@ -144,6 +150,7 @@ struct Gen {
 	int ind = 1, nv = 0;
 	std::vector<std::map<std::string, std::string>> memo;
 	std::vector<std::map<const sk_expr *, std::function<std::string(const Idx &)>>> binds;   /* a scan body's Inputs while its iteration is written */
+	std::vector<std::pair<uint32_t, Idx>> *state_reads = nullptr;   /* (round 3) the reads of a group-run scan's state while its new state is written */
 
 	~Gen() { for (sk_expr *e : held) release(e); }
 	bool no(const std::string &w) { if (why.empty()) why = w; return false; }
@@ -161,8 +168,9 @@ struct Gen {
 				st.pop_back();
 				if (!seen.insert(x).second) continue;
 				if (stop ? stop->count(x) || leaf_op(x) : !in_part(x)) continue;
+				if (x->op == SKOP_SCAN) continue;   /* (its body: expanded on its own; the loop itself stays a loop: a scan is among the named operations
+				                                     * now, and decomposing it here unrolled every loop of a kernel, one copy of its body per step) */
 				if (SKOP_IS_NAMED(x->op)) named.insert(x);
-				if (x->op == SKOP_SCAN) continue;   /* (its body: expanded on its own) */
 				for (uint32_t k = 0; k < x->n; k++) st.push_back(x->in[k]);
 			}
 			if (named.empty()) return true;
@@ -201,7 +209,10 @@ struct Gen {
 		case SKOP_SLICE:
 			for (uint32_t k = 0; k + 3 < x->iv.size(); k += 4) if ((x->iv[k + 3] >> 8) & 0xffff) return no("a slice at a position from the data");
 			break;
-		case SKOP_MATMUL: return no("a product (products keep their own kernels)");
+		case SKOP_MATMUL:   /* (round 3) a product of the row's own values: its elements computed by the group's threads (product()) */
+			if (x->in[0]->t.ndim < 2 || x->in[1]->t.ndim < 2) return no("a product of a vector");
+			if (ctype(x->t.dtype) != C_F || ctype(x->in[0]->t.dtype) != C_F || ctype(x->in[1]->t.dtype) != C_F) return no("a product of integers");
+			break;
 		default: return no(std::string("the generator does not know ") + op_names[x->op]);
 		}
 		if (x->op == SKOP_RESULT && x->in[0]->op != SKOP_SCAN) return no(std::string("a result of ") + op_names[x->in[0]->op]);
@@ -268,8 +279,10 @@ struct Gen {
 					int a = -1;
 					if (ia >= 0) {
 						if (k < s.nc) a = ia;
-						else if (k < s.nc + s.nx) a = ia + 1;
-						else {
+						else if (k < s.nc + s.nx) {   /* (round 3) a sequence without rows (the key tiles every row reads): no row axis */
+							auto f = ax.find(s.params[k]);
+							a = f == ax.end() || f->second < 0 ? -1 : f->second + 1;
+						} else {
 							auto f = ax.find(s.params[k]);
 							a = f == ax.end() ? -1 : f->second;
 						}
@@ -332,6 +345,18 @@ struct Gen {
 				if (a < 0) return no("a reduction over the rows");
 				if (c != 1) return no("a reduction of rows a reshape joined");
 				if (!set_ax(x, a, inside)) return false;
+				break;
+			}
+			case SKOP_MATMUL: {
+				if (c != 1) return no("a product of rows a reshape joined");
+				for (uint32_t k = 0; k < 2; k++) {
+					const sk_expr *x = y->in[k];
+					int a = -1;
+					if (r < y->t.ndim - 2) { int q = r - (y->t.ndim - x->t.ndim); if (q >= 0 && q < x->t.ndim - 2 && x->t.dims[q] != 1) a = q; }
+					else if (r == y->t.ndim - 2) { if (k == 0) a = x->t.ndim - 2; }
+					else if (k == 1) a = x->t.ndim - 1;
+					if (!set_ax(x, a, inside)) return false;
+				}
 				break;
 			}
 			case SKOP_CONCAT:
@@ -471,7 +496,8 @@ struct Gen {
 	{
 		const int odt = x->t.dtype;
 		if (leaf_op(x) || !in_part(x)) {
-			if (x->op == SKOP_CONSTANT && !binds.empty() && !top_level_leaf(x)) {   /* a scan body's constants: fixed values of the body */
+			if (x->op == SKOP_CONSTANT && (lit_consts || (!binds.empty() && !top_level_leaf(x)))) {   /* a scan body's constants: fixed values of the body;
+				                                                                                   * (round 3) and those of a kernel with a loop: the loop's first step is written before it, the same code */
 				int d = odt >= 0 ? odt : dt;
 				if (ctype(d) == C_F) return flit(x->fv);
 				if (ctype(d) == C_B) return x->iv[0] ? "true" : "false";
@@ -486,6 +512,29 @@ struct Gen {
 		case SKOP_CONTIGUOUS: case SKOP_BROADCAST_TO: return opnd(x, 0, bc(I, x, x->in[0]), odt);
 		case SKOP_RESHAPE: {
 			const sk_expr *a = x->in[0];
+			/* (round 3) the axes the two shapes share in front and at the end keep their indices; only the axes between are joined and split
+			 * (tiles of rows: [tiles, tile, d] of [n, d] is tiles * tile + row and the same column: no division per element) */
+			bool known = true;
+			for (int q = 0; q < x->t.ndim; q++) if (x->t.dims[q] < 0) known = false;
+			for (int q = 0; q < a->t.ndim; q++) if (a->t.dims[q] < 0) known = false;
+			if (known) {
+				const int ny = x->t.ndim, na = a->t.ndim;
+				int lead = 0, trail = 0;
+				while (lead < ny && lead < na && x->t.dims[lead] == a->t.dims[lead]) lead++;
+				while (trail < ny - lead && trail < na - lead && x->t.dims[ny - 1 - trail] == a->t.dims[na - 1 - trail]) trail++;
+				Type ym, am;
+				ym.ndim = ny - lead - trail; am.ndim = na - lead - trail;
+				Idx IM;
+				for (int q = 0; q < ym.ndim; q++) { ym.dims[q] = x->t.dims[lead + q]; IM.push_back(I[(size_t)(lead + q)]); }
+				for (int q = 0; q < am.ndim; q++) am.dims[q] = a->t.dims[lead + q];
+				Idx J(I.begin(), I.begin() + lead);
+				if (am.ndim > 0) {
+					Idx JM = delin(ym.ndim > 0 ? lin(IM, ym) : std::string("0"), am, -1);
+					J.insert(J.end(), JM.begin(), JM.end());
+				}
+				J.insert(J.end(), I.end() - trail, I.end());
+				return opnd(x, 0, J, odt);
+			}
 			std::string e = lin(I, x->t);
 			return opnd(x, 0, delin(e, a->t), odt);
 		}
@@ -706,8 +755,7 @@ struct Gen {
 			line("}");
 		} else {
 			if (M * (ctype(dt) == C_I64 ? 8 : 4) > (1 << 20)) return no("a reduction of more than 1 MiB per row");
-			globals += "groupshared " + std::string(ct) + " " + name + "[" + std::to_string(M) + "];\n";
-			shared_bytes += M * (ctype(dt) == C_I64 ? 8 : 4);
+			name = sh_alloc(name, ct, M, m, ctype(dt) == C_I64 ? 8 : 4);
 			line("for (int o = lane; o < " + std::to_string(M) + "; o += " + std::to_string(T) + ") {");
 			ind++; push();
 			Idx MI = delin("o", m->t, a);
@@ -728,12 +776,251 @@ struct Gen {
 		mat.insert(m);
 		return why.empty();
 	}
+	/* (round 3) the arrays of the group's memory, reused: one whose value is no longer read (the first step of a loop, written before the loop,
+	 * once the loop's state is set; a step's own values after the loop) serves a later value of the same type and size. Without it FlashAttention
+	 * in tiles of 32 x 32 of dimension 64 held its first step's products twice and passed the 48 KiB a group has on CUDA */
+	struct ShArr { std::string name, ct; int64_t n; const sk_expr *node; bool free; };
+	std::vector<ShArr> sharr;
+	std::string sh_alloc(const std::string &name, const char *ct, int64_t n, const sk_expr *node, int64_t bytes)
+	{
+		for (ShArr &a : sharr) if (a.free && a.ct == ct && a.n == n) { a.free = false; a.node = node; return a.name; }
+		globals += "groupshared " + std::string(ct) + " " + name + "[" + std::to_string(n) + "];\n";
+		shared_bytes += n * bytes;
+		sharr.push_back({ name, ct, n, node, false });
+		return name;
+	}
+	/* the arrays whose values nothing read after scan `sn`'s state is set: free */
+	void sh_release_before(const sk_expr *sn)
+	{
+		std::set<const sk_expr *> live, seen, held_nodes;
+		for (const ShArr &a : sharr) if (!a.free) held_nodes.insert(a.node);
+		std::vector<const sk_expr *> st(outs.begin(), outs.end());
+		const ScanX &s = scans[sn];
+		while (!st.empty()) {
+			const sk_expr *x = st.back();
+			st.pop_back();
+			if (!seen.insert(x).second || !region.count(x)) continue;
+			if (held_nodes.count(x)) { live.insert(x); continue; }   /* (kept: what it was made of is not read again) */
+			if (x == sn) { for (uint32_t k = s.nc; k < x->n; k++) st.push_back(x->in[k]); continue; }   /* (its starting state is set; the rest is read at every step) */
+			for (uint32_t k = 0; k < x->n; k++) st.push_back(x->in[k]);
+		}
+		for (ShArr &a : sharr) if (!a.free && !live.count(a.node)) a.free = true;
+	}
+
+	/* (round 3) a value kept in the group's memory: its elements of a row, each computed by one thread */
+	bool keep_shared(const sk_expr *x, const std::string &name0, const std::function<std::string(const Idx &)> &value)
+	{
+		int a = ax.count(x) ? ax[x] : -1;
+		if (a >= 0 && mult.count(x) && mult[x] != 1) { std::string sh; for (int q = 0; q < x->t.ndim; q++) sh += (q ? ", " : "") + std::to_string(x->t.dims[q]); return no(std::string("a value kept per row whose rows a reshape joined (") + op_names[x->op] + " [" + sh + "], rows on axis " + std::to_string(a) + " x " + std::to_string(mult[x]) + ")"); }
+		const int64_t M = per_row(x->t, a);
+		const int dt = x->t.dtype;
+		if (M < 0) return no("a value kept per row whose size is known only when it runs");
+		if (M * (ctype(dt) == C_I64 ? 8 : 4) > (1 << 20)) return no("a value of more than 1 MiB per row");
+		const std::string name = sh_alloc(name0, ctname(dt), M, x, ctype(dt) == C_I64 ? 8 : 4);
+		line("for (int o = lane; o < " + std::to_string(M) + "; o += " + std::to_string(T) + ") {");
+		ind++; push();
+		std::string v = value(delin("o", x->t, a));
+		line(name + "[o] = " + v + ";");
+		pop(); ind--;
+		line("}");
+		line("GroupMemoryBarrierWithGroupSync();");
+		mat_name[x] = M == 1 ? name + "[0]" : name;
+		mat_count[x] = M;
+		mat.insert(x);
+		return why.empty();
+	}
+	/* (round 3) a product a @ b of the row's values: each element of the result by one thread, a loop over the inner dimension (plain arithmetic;
+	 * the matrix units of a target: a later round), accumulated in Float32 and rounded once */
+	bool product(const sk_expr *m)
+	{
+		const sk_expr *A = m->in[0], *B = m->in[1];
+		const int64_t K = A->t.dims[A->t.ndim - 1];
+		if (K < 0) return no("a product over a dimension known only when it runs");
+		const int dt = m->t.dtype, nd = m->t.ndim;
+		return keep_shared(m, "pr" + std::to_string(nreductions++), [&](const Idx &MI) {
+			line("float acc = 0.0f;");
+			line("for (int e = 0; e < " + std::to_string(K) + "; e++) {");
+			ind++; push();
+			Idx JA((size_t)A->t.ndim, "0"), JB((size_t)B->t.ndim, "0");
+			for (int q = 0; q < A->t.ndim - 2; q++) if (A->t.dims[q] != 1) JA[(size_t)q] = MI[(size_t)(q + nd - A->t.ndim)];
+			for (int q = 0; q < B->t.ndim - 2; q++) if (B->t.dims[q] != 1) JB[(size_t)q] = MI[(size_t)(q + nd - B->t.ndim)];
+			JA[(size_t)A->t.ndim - 2] = MI[(size_t)nd - 2]; JA[(size_t)A->t.ndim - 1] = "e";
+			JB[(size_t)B->t.ndim - 2] = "e"; JB[(size_t)B->t.ndim - 1] = MI[(size_t)nd - 1];
+			line("acc += " + opnd(m, 0, JA, SK_FLOAT32) + " * " + opnd(m, 1, JB, SK_FLOAT32) + ";");
+			pop(); ind--;
+			line("}");
+			return rnd(dt, "acc");
+		});
+	}
+	/* (round 3) the values among `nodes` (in the order they were made) to compute once per row and keep in the group's memory, where the code has
+	 * products or a loop the group runs: a value read at least twice per element by what follows (a product reads each element of an operand once
+	 * per element of its other side; a broadcast reads a [tile, 1] value once per column) and that costs a transcendental to compute. `roots`: the
+	 * values read at the end, and the elements read of each. Reductions and products are kept anyway; views are never kept (index arithmetic) */
+	std::set<const sk_expr *> kept_values(const std::vector<const sk_expr *> &nodes, const std::vector<std::pair<const sk_expr *, int64_t>> &roots)
+	{
+		std::set<const sk_expr *> in(nodes.begin(), nodes.end()), r;
+		auto elems = [&](const sk_expr *x) { return per_row(x->t, ax.count(x) ? ax[x] : -1); };
+		auto natural = [](const sk_expr *x) { return x->op == SKOP_SUM || x->op == SKOP_MAX || x->op == SKOP_PROD || x->op == SKOP_MATMUL || x->op == SKOP_RESULT || x->op == SKOP_SCAN; };
+		auto view = [](const sk_expr *x) { return x->op == SKOP_RESHAPE || x->op == SKOP_PERMUTE_DIMS || x->op == SKOP_SLICE || x->op == SKOP_BROADCAST_TO || x->op == SKOP_CONTIGUOUS || x->op == SKOP_FLIP || x->op == SKOP_TAKE || x->op == SKOP_FULL || x->op == SKOP_ARANGE || x->op == SKOP_CAST; };
+		std::map<const sk_expr *, bool> heavy;
+		for (const sk_expr *x : nodes) {
+			bool h = x->op == SKOP_EXP || x->op == SKOP_LOG || x->op == SKOP_SQRT || x->op == SKOP_SIN || x->op == SKOP_COS || x->op == SKOP_TANH || x->op == SKOP_ERF || x->op == SKOP_SIGMOID || x->op == SKOP_POW || x->op == SKOP_DIV || x->op == SKOP_RECIPROCAL;
+			if (!natural(x)) for (uint32_t k = 0; k < x->n && !h; k++) if (in.count(x->in[k]) && !natural(x->in[k]) && heavy[x->in[k]]) h = true;
+			heavy[x] = h;
+		}
+		std::map<const sk_expr *, int64_t> D;
+		for (auto &rt : roots) D[rt.first] += rt.second;
+		for (size_t i = nodes.size(); i-- > 0;) {
+			const sk_expr *y = nodes[i];
+			const int64_t n = elems(y);
+			int64_t P = D[y];
+			if (y->op == SKOP_SCAN || y->op == SKOP_RESULT) continue;
+			if (n < 0) P = 0;
+			else if (y->op == SKOP_MATMUL) P = n * std::max<int64_t>(1, y->in[0]->t.dims[y->in[0]->t.ndim - 1]);
+			else if (natural(y)) P = std::max<int64_t>(0, elems(y->in[0]));
+			else if (!view(y) && heavy[y] && D[y] >= 2 * n && !(ax.count(y) && ax[y] >= 0 && mult.count(y) && mult[y] != 1)) { r.insert(y); P = n; }
+			for (uint32_t k = 0; k < y->n; k++) if (in.count(y->in[k])) D[y->in[k]] += P;
+		}
+		return r;
+	}
+	/* (round 3) a scan whose state per row is tensors (a foreach over tiles inside the row's loop with a running state: FlashAttention's online
+	 * softmax): the group runs it together. Its state is in the group's memory; each step computes the body's reductions and products there, then
+	 * every thread its share of the new state's elements (into a second copy: a new element may read any element of the old state) */
+	bool group_scan(const sk_expr *sn)
+	{
+		ScanX &s = scans[sn];
+		const std::string id = "s" + std::to_string(s.id);
+		const int64_t L = s.length;
+		if (!s.used_y.empty()) return no("a scan of tensors per row whose values per step are read (only its last state)");
+		std::set<const sk_expr *> ps(s.params.begin(), s.params.end());
+		std::vector<const sk_expr *> bo = collect(s.roots, [&](const sk_expr *e) { return !leaf_op(e) && !ps.count(e); });
+		for (const sk_expr *b : bo) {
+			if (b->op == SKOP_SCAN || b->op == SKOP_RESULT) return no("a scan inside a scan's body");
+			if (!supported(b)) return false;
+		}
+		std::vector<std::string> cur(s.nc), nxt(s.nc);
+		std::vector<int64_t> M(s.nc);
+		for (uint32_t k = 0; k < s.nc; k++) {
+			const sk_expr *pk = s.params[k];
+			const int dt = pk->t.dtype;
+			if (ax.count(pk) && ax[pk] >= 0 && ax[pk] != s.ax) return no("a scan whose state has its rows on another axis");
+			M[k] = per_row(pk->t, s.ax);
+			if (M[k] < 0) return no("a scan whose state per row is of a size known only when it runs");
+			if (M[k] * (ctype(dt) == C_I64 ? 8 : 4) > (1 << 20)) return no("a scan whose state is more than 1 MiB per row");
+			cur[k] = id + "c" + std::to_string(k); nxt[k] = id + "n" + std::to_string(k);
+			globals += "groupshared " + std::string(ctname(dt)) + " " + cur[k] + "[" + std::to_string(M[k]) + "];\n";
+			shared_bytes += M[k] * (ctype(dt) == C_I64 ? 8 : 4);
+			/* the state the loop starts with */
+			line("for (int o = lane; o < " + std::to_string(M[k]) + "; o += " + std::to_string(T) + ") {");
+			ind++; push();
+			Idx I = delin("o", pk->t, s.ax), J((size_t)sn->in[k]->t.ndim, "0");
+			const int off = pk->t.ndim - sn->in[k]->t.ndim;
+			for (int q = 0; q < sn->in[k]->t.ndim; q++) if (sn->in[k]->t.dims[q] != 1 && q + off >= 0) J[(size_t)q] = I[(size_t)(q + off)];
+			line(cur[k] + "[o] = " + opnd(sn, k, J, dt) + ";");
+			pop(); ind--;
+			line("}");
+		}
+		line("GroupMemoryBarrierWithGroupSync();");
+		sh_release_before(sn);
+		const std::set<const sk_expr *> body_nodes(bo.begin(), bo.end());
+		line("for (int it = 0; it < " + std::to_string(L) + "; it++) {");
+		ind++; push();
+		line("int j = " + std::string(s.reverse ? std::to_string(L - 1) + " - it" : "it") + ";");
+		binds.emplace_back();
+		for (uint32_t k = 0; k < s.nc; k++) {
+			const sk_expr *pk = s.params[k];
+			std::string cv = cur[k];
+			const int a = s.ax;
+			binds.back()[pk] = [this, cv, pk, a, k](const Idx &I) { if (state_reads) state_reads->push_back({ k, I }); return cv + "[" + lin(I, pk->t, a) + "]"; };
+		}
+		for (uint32_t k = 0; k < s.nx; k++) {
+			uint32_t o = s.nc + k;
+			binds.back()[s.params[o]] = [this, sn, o](const Idx &I) {
+				Idx J{ "j" };
+				J.insert(J.end(), I.begin(), I.end());
+				return opnd(sn, o, J, sn->in[o]->t.dtype);
+			};
+		}
+		for (uint32_t k = 0; k < s.nf; k++) {
+			uint32_t o = s.nc + s.nx + k;
+			binds.back()[s.params[o]] = [this, sn, o](const Idx &I) { return opnd(sn, o, I, sn->in[o]->t.dtype); };
+		}
+		std::vector<std::pair<const sk_expr *, int64_t>> ends;
+		for (uint32_t k = 0; k < s.nc; k++) ends.push_back({ s.roots[k], M[k] });
+		const std::set<const sk_expr *> keep = kept_values(bo, ends);
+		for (const sk_expr *b : bo) {
+			if ((b->op == SKOP_SUM || b->op == SKOP_MAX || b->op == SKOP_PROD) && !reduction(b)) return false;
+			if (b->op == SKOP_MATMUL && !product(b)) return false;
+			if (keep.count(b) && !keep_shared(b, "k" + std::to_string(nreductions++), [&](const Idx &I) { return compute_kept(b, I); })) return false;
+		}
+		/* the new state. Where each new element reads of the old state its own element only (the online softmax's: m = max(m, ..), l = l * c + ..,
+		 * acc = acc * c + .., c kept), it is written in place; else into a second copy that then replaces the first (a new element may read any) */
+		const size_t mark = body.size();
+		bool in_place = true;
+		for (uint32_t k = 0; k < s.nc; k++) {
+			const sk_expr *r = s.roots[k];
+			line("for (int o = lane; o < " + std::to_string(M[k]) + "; o += " + std::to_string(T) + ") {");
+			ind++; push();
+			Idx I = delin("o", s.params[k]->t, s.ax), J((size_t)r->t.ndim, "0");
+			const int off = s.params[k]->t.ndim - r->t.ndim;
+			for (int q = 0; q < r->t.ndim; q++) if (r->t.dims[q] != 1 && q + off >= 0) J[(size_t)q] = I[(size_t)(q + off)];
+			std::vector<std::pair<uint32_t, Idx>> reads;
+			state_reads = &reads;
+			std::string nv2 = conv(val(r, J, r->t.dtype), r->t.dtype, s.params[k]->t.dtype);
+			state_reads = nullptr;
+			for (auto &rd : reads) if (rd.first != k || rd.second != I) in_place = false;
+			line(nxt[k] + "[o] = " + nv2 + ";");
+			pop(); ind--;
+			line("}");
+		}
+		line("GroupMemoryBarrierWithGroupSync();");
+		if (in_place) {
+			std::string seg = body.substr(mark);
+			for (uint32_t k = 0; k < s.nc; k++) {
+				const std::string from = nxt[k] + "[o] = ", to = cur[k] + "[o] = ";
+				for (size_t at = seg.find(from); at != std::string::npos; at = seg.find(from, at + to.size())) seg.replace(at, from.size(), to);
+			}
+			body.resize(mark);
+			body += seg;
+		} else {
+			for (uint32_t k = 0; k < s.nc; k++) {
+				const int dt = s.params[k]->t.dtype;
+				globals += "groupshared " + std::string(ctname(dt)) + " " + nxt[k] + "[" + std::to_string(M[k]) + "];\n";
+				shared_bytes += M[k] * (ctype(dt) == C_I64 ? 8 : 4);
+				line("for (int o = lane; o < " + std::to_string(M[k]) + "; o += " + std::to_string(T) + ") " + cur[k] + "[o] = " + nxt[k] + "[o];");
+			}
+			line("GroupMemoryBarrierWithGroupSync();");
+		}
+		binds.pop_back();
+		pop(); ind--;
+		line("}");
+		nscans++;
+		for (ShArr &a : sharr) if (!a.free && body_nodes.count(a.node)) a.free = true;   /* (a step's own values: not read after the loop) */
+		for (const sk_expr *r : results_of_scan[sn]) {
+			uint32_t k = (uint32_t)r->iv[0];
+			mat.insert(r); mat_count[r] = M[k]; mat_name[r] = M[k] == 1 ? cur[k] + "[0]" : cur[k];
+		}
+		return why.empty();
+	}
+	/* the value of a node about to be kept, computed (val() would read the kept copy once it is marked) */
+	std::string compute_kept(const sk_expr *x, const Idx &I)
+	{
+		std::string r = compute(x, I, x->t.dtype);
+		return r;
+	}
 	bool scan(const sk_expr *sn)
 	{
 		ScanX &s = scans[sn];
 		const std::string id = "s" + std::to_string(s.id);
 		const int64_t L = s.length;
 		if (L < 0) return no("a scan of a length known only when it runs");
+		{   /* (round 3) state of more than a number per row, or a reduction or product in the body: run by the group together */
+			bool group = false;
+			for (uint32_t k = 0; k < s.nc; k++) if (per_row(s.params[k]->t, s.ax) != 1) group = true;
+			std::set<const sk_expr *> ps(s.params.begin(), s.params.end());
+			for (const sk_expr *b : collect(s.roots, [&](const sk_expr *e) { return !leaf_op(e) && !ps.count(e); })) if (b->op == SKOP_SUM || b->op == SKOP_MAX || b->op == SKOP_PROD || b->op == SKOP_MATMUL) group = true;
+			if (group) return group_scan(sn);
+		}
 		for (uint32_t k = 0; k < s.nc; k++) if (per_row(s.params[k]->t, s.ax) != 1) return no("a scan whose state per row is more than one number");
 		for (uint32_t k = 0; k < s.ny; k++) if (per_row(s.roots[s.nc + k]->t, s.ax) != 1) return no("a scan that yields more than one number per row and step");
 		/* every value of the body: no reduction, no scan */
@@ -847,6 +1134,13 @@ struct Gen {
 				results_of_scan[x->in[0]].push_back(x);
 			}
 		}
+		{   /* (round 3) a product is generated only where the row's code is a loop with state (tile after tile: the code says how it runs); a
+			 * product of whole rows keeps its own kernel (cuBLAS, ggml's, the plugin's) as before */
+			bool prod = false, loop = false;
+			for (const sk_expr *x : order) { if (x->op == SKOP_MATMUL) prod = true; if (x->op == SKOP_SCAN) loop = true; }
+			if (prod && !loop) return no("a product (products keep their own kernels)");
+			lit_consts = loop;
+		}
 		for (const sk_expr *x : order) for (uint32_t k = 0; k < x->n; k++) if (!inside(x->in[k])) top_leaves.insert(x->in[k]);
 		/* the row axes */
 		if (N != 1) {
@@ -858,14 +1152,34 @@ struct Gen {
 		int64_t W = 1;
 		for (size_t j = 0; j < outs.size(); j++) W = std::max(W, row_elems(j));
 		for (const sk_expr *x : order) if (x->op == SKOP_SUM || x->op == SKOP_MAX || x->op == SKOP_PROD) W = std::max(W, per_row(x->in[0]->t, -1) / std::max<int64_t>(1, per_row(x->t, -1)));   /* (-1 / -1: a reduction over static axes of symbolic values: about right) */
+		{   /* (round 3) the products, and the state and products of the scans the group runs together: an element a thread */
+			std::vector<const sk_expr *> all(order.begin(), order.end());
+			for (auto &kv : scans) {
+				std::set<const sk_expr *> ps(kv.second.params.begin(), kv.second.params.end());
+				for (const sk_expr *b : collect(kv.second.roots, [&](const sk_expr *e) { return !leaf_op(e) && !ps.count(e); })) all.push_back(b);
+				for (uint32_t k = 0; k < kv.second.nc; k++) W = std::max(W, per_row(kv.second.params[k]->t, kv.second.ax));
+			}
+			for (const sk_expr *x : all) if (x->op == SKOP_MATMUL) W = std::max(W, per_row(x->t, ax.count(x) ? ax[x] : -1));
+		}
 		max_row_work = W;
 		T = 32;
 		while (T < 256 && (int64_t)T * 4 < W) T *= 2;
 		/* the code: the reductions and scans in order, then the outputs */
 		push();
+		std::set<const sk_expr *> keep;
+		{   /* (only where the code has a product or a loop the group runs: the kernels of element-wise rows stay as they were) */
+			bool tiled = false;
+			for (const sk_expr *x : order) if (x->op == SKOP_MATMUL || x->op == SKOP_SCAN) tiled = true;
+			std::vector<std::pair<const sk_expr *, int64_t>> ends;
+			for (size_t j = 0; j < outs.size(); j++) ends.push_back({ outs[j], std::max<int64_t>(0, row_elems(j)) });
+			for (const sk_expr *x : order) if (x->op == SKOP_SCAN) for (uint32_t k = 0; k < x->n; k++) ends.push_back({ x->in[k], std::max<int64_t>(0, per_row(x->in[k]->t, ax.count(x->in[k]) ? ax[x->in[k]] : -1)) });
+			if (tiled) keep = kept_values(order, ends);
+		}
 		for (const sk_expr *x : order) {
 			if ((x->op == SKOP_SUM || x->op == SKOP_MAX || x->op == SKOP_PROD) && !reduction(x)) return false;
+			if (x->op == SKOP_MATMUL && !product(x)) return false;
 			if (x->op == SKOP_SCAN && !scan(x)) return false;
+			if (keep.count(x) && !keep_shared(x, "k" + std::to_string(nreductions++), [&](const Idx &I) { return compute_kept(x, I); })) return false;
 		}
 		/* a row with no reductions or scans has independent elements: split over groups of about 16 elements a thread (a [4, 1024, 576] sum was
 		 * 4 groups of 256 threads, 0.76 ms; a short row stays one group) */
@@ -994,7 +1308,7 @@ bool node_of(sk_context *ctx, Gen &g, std::vector<sk_expr *> &outs, const char *
 			st.pop_back();
 			if (!seen.insert(x).second) continue;
 			if (!g.in_part(x)) {
-				if (!have.count(x) && x->op != SKOP_SCAN) {
+				if (!have.count(x) && x->op != SKOP_SCAN && x->op != SKOP_CONSTANT) {   /* (round 3: a constant written into the kernel stays a constant of the decomposition) */
 					int dt = x->t.dtype >= 0 ? x->t.dtype : default_dtype(x->t.weak);
 					if (ctype(dt) < 0 && x->t.dtype >= 0) { delete dec; for (sk_expr *o : ops) release(o); note = std::string("an operand of ") + dtname(x->t.dtype); return false; }
 					sk_expr *y = x->t.dtype < 0 ? typed_constant(ctx, x, dt) : retain(real_of(x));
