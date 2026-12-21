@@ -254,8 +254,8 @@ compiler forms and one written by hand in SkeinLang.
   once per element (the weights `p` read by `sum` and by the product, the rescaling `c`) is computed once and kept. A loop stays a loop:
   `gk04`/`gk05`'s scans were being unrolled into one copy of their body per step. The standard library has `flashAttention(q, k, v,
   causal:, qtile:, ktile:)` (heads, grouped heads, causal) and `flashDecoding(q, k, v, chunks:, ktile:)` (one query a head over a long
-  context: a group per part of the keys, the parts' states combined by `flashMerge`), written as LANGUAGE.md's FlashAttention; lowered
-  with `kernels`, each is one generated kernel on ggml-cuda and ggml-vulkan (`gk15` .. `gk17`, `std_flash_attention`,
+  context: a group per part of the keys, the parts' states combined as `flashMerge` combines them, a max and two sums), written as LANGUAGE.md's FlashAttention; lowered
+  with `kernels`, the loops of each are one generated kernel on ggml-cuda and ggml-vulkan (`gk15` .. `gk17`, `std_flash_attention`,
   `std_flash_decoding`). The code says how it runs: tile sizes are its parameters, not hints, and nothing recognises its shape. What the
   lowering needed for it: `x.tiles(t)` of a graph value is a view (a reshape), not a gather through an offset per element; a tensor of
   one value made when building is `full()`; a loop position divided by a built-time integer (`(i \ perHead) \ group`: the head of a

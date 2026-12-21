@@ -1,5 +1,5 @@
 --TEST--
-ggml-cuda: FlashAttention and FlashDecoding written in SkeinLang (the standard library's flashAttention and flashDecoding: query tiles in parallel, key tiles in a loop with the online softmax's state, the products of a tile inside) each run as ONE generated kernel and give the attention operation's values (compiler round 3). Regressions: a product inside the kernel wrote over its own operand (its array had the operand pointers' name); the kernel had more operands than a ggml node takes (constants, offsets of tiles); Skein\lang\build() had no 'kernels' option
+ggml-cuda: FlashAttention and FlashDecoding written in SkeinLang (the standard library's flashAttention and flashDecoding: query tiles in parallel, key tiles in a loop with the online softmax's state, the products of a tile inside) run as generated kernels (flashAttention one; flashDecoding one for the parts and two small ones that combine them) and give the attention operation's values (compiler round 3). Regressions: a product inside the kernel wrote over its own operand (its array had the operand pointers' name); the kernel had more operands than a ggml node takes (constants, offsets of tiles); Skein\lang\build() had no 'kernels' option
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin');
 $c = false; foreach (Skein\backends()['ggml'] as $d) if (str_starts_with($d, 'ggml-cuda')) $c = true; if (!$c) die('skip needs ggml-cuda');
@@ -37,4 +37,4 @@ foreach ([
 --EXPECT--
 flashAttention, 6 heads over 3, 32 queries over 48 keys, tiles of 8: 1 generated kernel, the attention operation's values
 flashAttention, causal: 1 generated kernel, the attention operation's values
-flashDecoding, 6 heads over 2, one query over 96 keys in 4 parts: 1 generated kernel, the attention operation's values
+flashDecoding, 6 heads over 2, one query over 96 keys in 4 parts: 3 generated kernels, the attention operation's values

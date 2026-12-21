@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // the standard library's flashDecoding (compiler round 3) against naive attention (NumPy): one query a head, 6 query heads over 2 key heads,
-// 48 keys in 3 parts of 16, tiles of 4. Lowered with kernels: one generated kernel (the parts), their states merged after it
+// 48 keys in 3 parts of 16, tiles of 4. Lowered with kernels: one generated kernel (the parts), their states combined after it
 //! input q = rng.standard_normal((6, 1, 8)).astype(np.float32)
 //! input k = rng.standard_normal((2, 48, 8)).astype(np.float32)
 //! input v = rng.standard_normal((2, 48, 5)).astype(np.float32)

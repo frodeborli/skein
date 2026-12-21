@@ -864,7 +864,7 @@ struct Gen {
 		auto view = [](const sk_expr *x) { return x->op == SKOP_RESHAPE || x->op == SKOP_PERMUTE_DIMS || x->op == SKOP_SLICE || x->op == SKOP_BROADCAST_TO || x->op == SKOP_CONTIGUOUS || x->op == SKOP_FLIP || x->op == SKOP_TAKE || x->op == SKOP_FULL || x->op == SKOP_ARANGE || x->op == SKOP_CAST; };
 		std::map<const sk_expr *, bool> heavy;
 		for (const sk_expr *x : nodes) {
-			bool h = x->op == SKOP_EXP || x->op == SKOP_LOG || x->op == SKOP_SQRT || x->op == SKOP_SIN || x->op == SKOP_COS || x->op == SKOP_TANH || x->op == SKOP_ERF || x->op == SKOP_SIGMOID || x->op == SKOP_POW || x->op == SKOP_DIV || x->op == SKOP_RECIPROCAL;
+			bool h = x->op == SKOP_EXP || x->op == SKOP_LOG || x->op == SKOP_SQRT || x->op == SKOP_SIN || x->op == SKOP_COS || x->op == SKOP_TANH || x->op == SKOP_ERF || x->op == SKOP_SIGMOID || x->op == SKOP_POW;   /* (a division is not: keeping scores / sqrt(d) cost a tile of memory and a pass) */
 			if (!natural(x)) for (uint32_t k = 0; k < x->n && !h; k++) if (in.count(x->in[k]) && !natural(x->in[k]) && heavy[x->in[k]]) h = true;
 			heavy[x] = h;
 		}

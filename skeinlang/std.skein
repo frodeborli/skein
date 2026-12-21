@@ -185,7 +185,7 @@ flashAttention(q: [hq, t, d], k: [hk, s, d], v: [hk, s, dv], causal = false, qti
 // FlashDecoding (compiler round 3): attention of one query a head over a long context (a decode step), as this code says. The keys of a
 // key head in `chunks` parts; one group of threads per (key head, part) computes the part's online-softmax state tile by tile for the query
 // heads of that key head (a tile of hq / hk queries); a part's state leaves the group as one tensor [queries, dv + 2] (acc, l, m). The
-// parts' states are then combined by flashMerge, a few numbers per query. s a multiple of chunks, s / chunks of ktile.
+// parts' states are then combined as flashMerge combines them, a few numbers per query. s a multiple of chunks, s / chunks of ktile.
 flashDecoding(q: [hq, t, d], k: [hk, s, d], v: [hk, s, dv], chunks = 4, ktile = 32) {
     assert(t == 1, "flashDecoding(): one query a head (t == 1); flashAttention() takes tiles of queries");
     let scale = 1.0 / sqrt(f32(d));
@@ -204,12 +204,13 @@ flashDecoding(q: [hq, t, d], k: [hk, s, d], v: [hk, s, dv], chunks = 4, ktile = 
         }
         yield concat([st.acc, st.l, st.m], axis: 1);
     };
-    let byPart = permute(reshape(parts, [hk, chunks, group, dv + 2]), [1, 0, 2, 3]);
-    let total = { m: full([hk, group, 1], -inf, f32), l: zeros([hk, group, 1], f32), acc: zeros([hk, group, dv], f32) };
-    foreach sequential (byPart as pt) {
-        total = flashMerge(total, { m: slice(pt, dv + 1, 1, axis: 2), l: slice(pt, dv, 1, axis: 2), acc: slice(pt, 0, dv, axis: 2) });
-    }
-    let out = reshape(total.acc / total.l, [hq, t, dv]);   // (a line starting with `(` after the loop's `}` would be read as a call of it)
+    // the parts' states combined: flashMerge over all the parts of a key head at once (the rule is associative and commutative, so folding
+    // it is one max and two sums, where a fold part after part was two kernels a part)
+    let st = reshape(parts, [hk, chunks, group, dv + 2]);
+    let mp = slice(st, dv + 1, 1, axis: 3);
+    let c = flashRescale(mp, max(mp, axis: 1, keepdims: true));
+    let total = sum(slice(st, 0, dv, axis: 3) * c, axis: 1) / sum(slice(st, dv, 1, axis: 3) * c, axis: 1);
+    let out = reshape(total, [hq, t, dv]);
     (q.dtype)(out)
 }
 
