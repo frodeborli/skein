@@ -2967,6 +2967,10 @@ struct Interp {
 			if (tensors && seq && opt.prune && src.n > 1 && !n->ref && position_if(n->y, n->s2)) {
 				std::string at = std::to_string(n->line) + ":" + std::to_string(n->col);
 				if (opt.lower.rfind("pjrt", 0) == 0) unroll_notes.push_back("the loop at " + at + " kept one scan (pjrt)");
+				/* (compiler round 3) lowered with kernels, inside a loop over rows: one scan too. The loop is then the kernel's own, and a step
+				 * whose new state is where(c, .., the old state) with c one value a row is skipped in the kernel where c does not hold
+				 * (kgen: group_scan): the tiles a row does not take are not computed, and the loop is not unrolled into the graph */
+				else if (opt.kernels && !loops.empty()) unroll_notes.push_back("the loop at " + at + " kept one scan (kernels: the kernel skips the steps a row does not take)");
 				else if (src.n > 4096) unroll_notes.push_back("the loop at " + at + " kept one scan (" + std::to_string(src.n) + " elements, past the cap of 4096)");
 				else { unrolled = true; unroll_notes.push_back("the loop at " + at + " run element by element (" + std::to_string(src.n) + ")"); }
 			}

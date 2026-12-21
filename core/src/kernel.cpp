@@ -968,7 +968,29 @@ struct Gen {
 		const int64_t L = s.length;
 		if (!s.used_y.empty()) return no("a scan of tensors per row whose values per step are read (only its last state)");
 		std::set<const sk_expr *> ps(s.params.begin(), s.params.end());
-		std::vector<const sk_expr *> bo = collect(s.roots, [&](const sk_expr *e) { return !leaf_op(e) && !ps.count(e); });
+		/* a step a row does not take: every new state is where(c, .., the old state) with one c, a single value a row (an `if` on the loop's
+		 * and the row's positions around the step: a tile of keys wholly after a tile of queries). The step is then run only where c holds:
+		 * `if (c) { the step }`, the same for every thread of the group. The code's condition decides; nothing is assumed about its form */
+		std::vector<const sk_expr *> roots(s.roots.begin(), s.roots.begin() + s.nc);
+		const sk_expr *taken = nullptr;
+		{
+			auto base = [](const sk_expr *x) { while (x->op == SKOP_BROADCAST_TO || x->op == SKOP_RESHAPE || x->op == SKOP_CONTIGUOUS) x = x->in[0]; return x; };
+			bool all = s.nc > 0;
+			const sk_expr *c = nullptr;
+			for (uint32_t k = 0; k < s.nc && all; k++) {
+				const sk_expr *r = s.roots[k];
+				if (r->op != SKOP_WHERE || r->n != 3 || base(r->in[2]) != s.params[k] || (c && base(r->in[0]) != c)) { all = false; break; }
+				c = base(r->in[0]);
+			}
+			if (all && c && !ps.count(c) && per_row(c->t, ax.count(c) ? ax[c] : -1) == 1 && !getenv("SKEIN_KERNEL_NO_SKIP")) {
+				taken = c;
+				for (uint32_t k = 0; k < s.nc; k++) roots[k] = s.roots[k]->in[1];
+			}
+		}
+		std::vector<sk_expr *> from;
+		for (const sk_expr *r : roots) from.push_back(const_cast<sk_expr *>(r));
+		if (taken) from.push_back(const_cast<sk_expr *>(taken));
+		std::vector<const sk_expr *> bo = collect(from, [&](const sk_expr *e) { return !leaf_op(e) && !ps.count(e); });
 		for (const sk_expr *b : bo) {
 			if (b->op == SKOP_SCAN || b->op == SKOP_RESULT) return no("a scan inside a scan's body");
 			if (!supported(b)) return false;
@@ -1021,8 +1043,12 @@ struct Gen {
 			binds.back()[s.params[o]] = [this, sn, o](const Idx &I) { return opnd(sn, o, I, sn->in[o]->t.dtype); };
 			param_src[s.params[o]] = sn->in[o];
 		}
+		if (taken) {
+			line("if (" + val(taken, delin("0", taken->t, ax.count(taken) ? ax[taken] : -1), taken->t.dtype) + ") {");
+			ind++; push();
+		}
 		std::vector<std::pair<const sk_expr *, int64_t>> ends;
-		for (uint32_t k = 0; k < s.nc; k++) ends.push_back({ s.roots[k], M[k] });
+		for (uint32_t k = 0; k < s.nc; k++) ends.push_back({ roots[k], M[k] });
 		const std::set<const sk_expr *> keep = kept_values(bo, ends);
 		for (const sk_expr *b : bo) {
 			if ((b->op == SKOP_SUM || b->op == SKOP_MAX || b->op == SKOP_PROD) && !reduction(b)) return false;
@@ -1034,7 +1060,7 @@ struct Gen {
 		const size_t mark = body.size();
 		bool in_place = true;
 		for (uint32_t k = 0; k < s.nc; k++) {
-			const sk_expr *r = s.roots[k];
+			const sk_expr *r = roots[k];
 			line("for (int o = lane; o < " + std::to_string(M[k]) + "; o += " + std::to_string(T) + ") {");
 			ind++; push();
 			Idx I = delin("o", s.params[k]->t, s.ax), J((size_t)r->t.ndim, "0");
@@ -1067,6 +1093,7 @@ struct Gen {
 			}
 			line("GroupMemoryBarrierWithGroupSync();");
 		}
+		if (taken) { pop(); ind--; line("}"); }
 		binds.pop_back();
 		pop(); ind--;
 		line("}");

@@ -169,13 +169,16 @@ flashAttention(q: [hq, t, d], k: [hk, s, d], v: [hk, s, dv], causal = false, qti
         let h = (i \ perHead) \ group;
         let qpos = (i % perHead) * qtile + (s - t) + range(qtile);
         let st = { m: full([qtile, 1], -inf, f32), l: zeros([qtile, 1], f32), acc: zeros([qtile, dv], f32) };
+        let qlast = (i % perHead) * qtile + (s - t) + qtile - 1;
         foreach (zip(k[h].tiles(ktile), v[h].tiles(ktile)) as j => [kt, vt]) merge (st: flashMerge) {
-            let raw = (qt @ f32(kt).transpose()) * scale;
-            let scores = causal ? (qpos.unsqueeze(1) < j * ktile + range(ktile) ? -inf : raw) : raw;
-            let m = maximum(st.m, max(scores, axis: 1, keepdims: true));
-            let p = m == -inf ? 0.0 : exp(scores - m);
-            let c = flashRescale(st.m, m);
-            st = { m: m, l: st.l * c + sum(p, axis: 1, keepdims: true), acc: st.acc * c + p @ f32(vt) };
+            if (!causal || j * ktile <= qlast) {   // (causal: a tile of keys wholly after this tile's last query is not computed)
+                let raw = (qt @ f32(kt).transpose()) * scale;
+                let scores = causal ? (qpos.unsqueeze(1) < j * ktile + range(ktile) ? -inf : raw) : raw;
+                let m = maximum(st.m, max(scores, axis: 1, keepdims: true));
+                let p = m == -inf ? 0.0 : exp(scores - m);
+                let c = flashRescale(st.m, m);
+                st = { m: m, l: st.l * c + sum(p, axis: 1, keepdims: true), acc: st.acc * c + p @ f32(vt) };
+            }
         }
         yield (q.dtype)(st.acc / st.l);
     };
