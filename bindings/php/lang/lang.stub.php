@@ -14,7 +14,8 @@ namespace Skein\lang;
  * to a Project as any other Expressions. $args: name => Tensor|Expression (a tensor parameter), or name => [key => Tensor|Expression|Closure]
  * (a record: a checkpoint's tensors by their literal names; a field given as a Closure is called, without arguments, the first time the
  * script reads it, so only the tensors a model reads are made). $source: the script's text (null: read $path); $path also places its `use`s. $options:
- * 'merge_check', 'explain', 'pushdown', 'prune' (booleans) and 'policy' => [key => value] as sk_lang_run takes them; 'checks' => false: positions
+ * 'merge_check', 'explain', 'pushdown', 'prune', 'kernels' (booleans; 'kernels' => true: parallel loops over rows and tiles become generated
+ * kernels, skeinlang/README.md) and 'policy' => [key => value] as sk_lang_run takes them; 'checks' => false: positions
  * read from data (indices, slots) are used as they are, without run checks or a clamped copy (the caller vouches for them; out of bounds is
  * then undefined), so a backend sees the program's own reads and writes of a slot pool. 'numerics' => 'llama.cpp' | 'auto' | 'mixed': a product
  * whose weight is read from Q8_0, Q4_K, Q5_K or Q6_K blocks reads its activation quantised to Q8_1, as skein-std's model classes do under those

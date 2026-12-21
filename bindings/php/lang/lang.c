@@ -141,8 +141,8 @@ ZEND_FUNCTION(Skein_lang_build)
 				continue;
 			}
 			if (!key || !(zend_string_equals_literal(key, "merge_check") || zend_string_equals_literal(key, "explain") || zend_string_equals_literal(key, "pushdown")
-				|| zend_string_equals_literal(key, "prune") || zend_string_equals_literal(key, "checks"))) {
-				zend_argument_value_error(4, "has an option %s%s%s: they are 'merge_check', 'explain', 'pushdown', 'prune', 'checks', 'numerics' and 'policy'", key ? "'" : "", key ? ZSTR_VAL(key) : "without a name", key ? "'" : "");
+				|| zend_string_equals_literal(key, "prune") || zend_string_equals_literal(key, "checks") || zend_string_equals_literal(key, "kernels"))) {
+				zend_argument_value_error(4, "has an option %s%s%s: they are 'merge_check', 'explain', 'pushdown', 'prune', 'checks', 'kernels', 'numerics' and 'policy'", key ? "'" : "", key ? ZSTR_VAL(key) : "without a name", key ? "'" : "");
 				goto done;
 			}
 			smart_str_append(&opts[no], key);

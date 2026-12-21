@@ -56,7 +56,7 @@ struct Ten {
 	Ref mask;                                            /* a selection whose length depends on the data: the elements (first axis) where mask holds */
 	/* lowering: an integer a * i + b of one batched loop's position i (loop: its axis; -1 none; -2: range(n) itself, whose elements in a
 	 * loop over it are its positions): brackets with it are a strided slice */
-	struct Affine { int loop = -1; int64_t a = 1, b = 0; } affine;
+	struct Affine { int loop = -1; int64_t a = 1, b = 0, div = 1; } affine;   /* (compiler round 3) div: (a * i + b) \\ div, a position counted in groups (the head of a tile) */
 	int64_t n() const { return numel(shape); }
 	const uint8_t *data() const { return buf->data(); }
 };
@@ -392,11 +392,39 @@ struct Interp {
 
 	/* ---- the reference backend, one operation at a time ---- */
 
+	std::map<std::string, Ref> interned;   /* (compiler round 3) constant(): small position tensors by content */
 	Ref constant(const Ten &t)
 	{
+		/* (compiler round 3) a tensor of one value everywhere (the zeros and fills a loop's state starts with): full(), which a generated kernel
+		 * writes as that value, not a tensor operand of the graph */
+		if (!t.shape.empty() && t.n() > 1 && (t.dt == SK_FLOAT32 || t.dt == SK_INT64 || t.dt == SK_BOOL)) {
+			const size_t es = t.dt == SK_INT64 ? 8 : t.dt == SK_BOOL ? 1 : 4;
+			const uint8_t *d = (const uint8_t *)t.data();
+			bool same = t.buf && t.buf->size() >= (size_t)t.n() * es;
+			for (int64_t q = 1; q < t.n() && same; q++) if (memcmp(d, d + (size_t)q * es, es)) same = false;
+			if (same) {
+				bld::Items it;
+				for (int64_t n : t.shape) it.push_back(bld::Item(n));
+				if (t.dt == SK_FLOAT32) { float f; memcpy(&f, d, 4); return B->full(it, Opd((double)f), (sk_dtype)t.dt); }
+				if (t.dt == SK_BOOL) return B->full(it, Opd(*d != 0), (sk_dtype)t.dt);
+				int64_t v; memcpy(&v, d, 8);
+				return B->full(it, Opd(v), (sk_dtype)t.dt);
+			}
+		}
+		/* (compiler round 3) equal small tensors of positions made when building (k[h] and v[h] of one h) are one constant of the graph */
+		const bool small = (t.dt == SK_INT64 || t.dt == SK_BOOL) && t.buf && t.buf->size() <= 65536 && !t.shape.empty();
+		std::string key;
+		if (small) {
+			key = std::to_string(t.dt);
+			for (int64_t n : t.shape) key += "," + std::to_string(n);
+			key += ":" + std::string((const char *)t.data(), (size_t)t.n() * (t.dt == SK_INT64 ? 8 : 1));
+			auto it = interned.find(key);
+			if (it != interned.end()) return it->second;
+		}
 		DLManagedTensorVersioned *dl = dl_of(t);
 		sk_expr *e = nullptr;
 		if (sk_constant(ctx, dl, &e) != SK_OK) { dl->deleter(dl); bld::raise_last(); }
+		if (small) { interned[key] = Ref(e); return interned[key]; }
 		return Ref(e);
 	}
 	/* a host tensor as a DLPack tensor (read only; its deleter frees it) */
@@ -629,7 +657,7 @@ struct Interp {
 			/* an affine function of a loop's position stays one: i + b, i - b, b + i, a * i, i * a (b, a built-time integers) */
 			if (lowering && r.t == Value::Tensor && (op == "+" || op == "-" || op == "*")) {
 				const Value *t = a.t == Value::Tensor ? &a : &b, *k = a.t == Value::Tensor ? &b : &a;
-				if (t->t == Value::Tensor && t->ten.affine.loop >= 0 && k->t == Value::Num && k->isint) {
+				if (t->t == Value::Tensor && t->ten.affine.loop >= 0 && t->ten.affine.div == 1 && k->t == Value::Num && k->isint) {
 					Ten::Affine af = t->ten.affine;
 					if (op == "+") af.b += k->i;
 					else if (op == "-") { if (t == &a) af.b -= k->i; else { af.a = -af.a; af.b = k->i - af.b; } }
@@ -1477,6 +1505,29 @@ struct Interp {
 				if (t.shape[i] % s) fail("build", at, "tiles(): dimension " + std::to_string(i) + " of " + describe(x) + " is not a multiple of " + std::to_string(s) + " (partial tiles are not specified)");
 				ts.push_back(s); nt.push_back(t.shape[i] / s);
 			}
+			/* (compiler round 3) of a graph's value of known sizes: a view (a reshape; two tile axes: with a permutation between), no offsets. The
+			 * gather below read an Int64 offset per element (8 bytes for each 4 of data) and gave a kernel one more operand per tiled tensor */
+			if (t.sym) {
+				bool known = true;
+				for (int64_t d : t.shape) if (d < 0) known = false;
+				for (int64_t d : t.batch) if (d < 0) known = false;
+				if (known) {
+					const size_t nb = t.batch.size();
+					std::vector<int64_t> split = t.batch, perm, joined = t.batch;
+					for (size_t i = 0; i < k; i++) { split.push_back(nt[i]); split.push_back(ts[i]); }
+					split.insert(split.end(), t.shape.begin() + (long)k, t.shape.end());
+					for (size_t i = 0; i < nb; i++) perm.push_back((int64_t)i);
+					for (size_t i = 0; i < k; i++) perm.push_back((int64_t)(nb + 2 * i));
+					for (size_t i = 0; i < k; i++) perm.push_back((int64_t)(nb + 2 * i + 1));
+					for (size_t i = nb + 2 * k; i < split.size(); i++) perm.push_back((int64_t)i);
+					joined.push_back(numel(nt));
+					joined.insert(joined.end(), ts.begin(), ts.end());
+					joined.insert(joined.end(), t.shape.begin() + (long)k, t.shape.end());
+					Ref e = reshape(expr_of(t), split);
+					if (k > 1) e = B->permute(e, perm);
+					return Value::tensor(of_expr(reshape(e, joined), nb));
+				}
+			}
 			/* [tiles (row-major), tile..., the remaining axes] as offsets, then gathered */
 			std::vector<int64_t> shape{ numel(nt) };
 			shape.insert(shape.end(), ts.begin(), ts.end());
@@ -2021,6 +2072,10 @@ struct Interp {
 				int64_t cnt = idx.shape[0], lo = idx.affine.b, hi = idx.affine.b + idx.affine.a * (cnt - 1);
 				if (cnt) { check_pos(at, lo, len, known); check_pos(at, hi, len, known); }   /* (the others lie between) */
 			} else if (known && v.ten.host) { Ten h = v.ten; h.buf = h.host; for (int64_t k = 0; k < h.n(); k++) check_pos(at, geti(h, k), len, true); }
+			else if (idx.affine.loop >= 0 && idx.shape.empty() && !idx.mask && (size_t)idx.affine.loop < idx.batch.size() && idx.batch[(size_t)idx.affine.loop] > 0 && idx.affine.a > 0
+				&& idx.affine.b >= 0 && (idx.affine.b + idx.affine.a * (idx.batch[(size_t)idx.affine.loop] - 1)) / idx.affine.div < len) {
+				/* (compiler round 3) a function of a loop's position alone, in range for every element: nothing to check when it runs */
+			}
 			else if (opt.checks) idx = check_positions(at, idx, len);   /* (round 94: checks=false, the host vouches for its positions) */
 			ix.sym = idx;
 			return ix;
@@ -2117,6 +2172,9 @@ struct Interp {
 			std::string nm = e->k == K::Method ? e->s : cal && (cal->k == K::Std || cal->k == K::Name) ? cal->s : "";
 			std::vector<const Node *> args(e->v.begin(), e->v.end());
 			bool user = cal && cal->k == K::Name && cal->decl;
+			/* (compiler round 3) a standard library function called from the standard library is not looked into, as when a script calls it (K::Std):
+			 * its sizes come from its tensors' shapes, not from the caller's position (flashAttention's max() and sum() made its loop run tile by tile) */
+			if (user && cal->decl->file && cal->decl->file->path == "<std>") user = false;
 			if (nm == "__text") for (const Node *a : args) if (reads_any(a, d)) return true;
 			if (nm == "has" && args.size() == 2 && reads_any(args[1], d)) return true;
 			if (sizes.count(nm)) {   /* (the sizes only: zeros, ones, full take the shape first; reshape(x, s), first(x, n) ...: after x) */
@@ -2279,7 +2337,20 @@ struct Interp {
 			/* an index affine in one loop's position (a * i + b, from a batched foreach): a strided slice of x, not a gather (round 74) */
 			const Ten::Affine &af = ix.sym.affine;
 			int64_t N = af.loop >= 0 && (size_t)af.loop < ix.sym.batch.size() ? ix.sym.batch[(size_t)af.loop] : 0;
-			if (ix.sym.sym && af.loop >= 0 && ix.shape.empty() && af.a > 0 && N > 0 && af.b >= 0 && af.b + af.a * (N - 1) < t.shape[ax]) {
+			if (ix.sym.sym && af.loop >= 0 && af.div > 1 && ix.shape.empty() && af.a > 0 && N > 0 && af.b >= 0 && (af.b + af.a * (N - 1)) / af.div < t.shape[ax]) {
+				/* (compiler round 3) positions counted in groups, (a * i + b) \ div: the rows of x at positions known now, one take */
+				Ten off = make(SK_INT64, { N });
+				for (int64_t q = 0; q < N; q++) ((int64_t *)wdata(off))[q] = (af.b + af.a * q) / af.div;
+				Ref e = B->take(expr_of(to_sym(t)), Opd(constant(off)), (int64_t)ax);   /* [pre, N, post] */
+				std::vector<int64_t> perm{ (int64_t)ax };
+				for (size_t k = 0; k < t.shape.size(); k++) if (k != ax) perm.push_back((int64_t)k);
+				if (ax) e = B->permute(e, perm);
+				std::vector<int64_t> bt(ix.sym.batch.size(), 1);
+				bt[(size_t)af.loop] = N;
+				gathers++;
+				return Value::tensor(of_expr(reshape(e, cat(bt, shape)), bt.size()));
+			}
+			if (ix.sym.sym && af.loop >= 0 && af.div == 1 && ix.shape.empty() && af.a > 0 && N > 0 && af.b >= 0 && af.b + af.a * (N - 1) < t.shape[ax]) {
 				bld::Range r; r.start = bld::Bound(af.b); r.stop = bld::Bound(af.b + af.a * (N - 1) + 1); r.step = af.a;
 				std::vector<bld::Range> rs(t.shape.size());
 				for (size_t k = 0; k < rs.size(); k++) if (k != ax) { rs[k].start = bld::Bound((int64_t)0); rs[k].stop = bld::Bound(t.shape[k]); }
@@ -2502,7 +2573,13 @@ struct Interp {
 		}
 		if (lowering) modulo_check(at, a, b);
 		/* (a - fmod(a, b)) is a multiple of b: its floor division is exact */
-		return prim(at, { a, b }, [&](std::vector<Opd> &o) { return B->bin("floor_divide", Opd(B->sub(o[0], Opd(B->bin("fmod", o[0], o[1])))), o[1]); });
+		Value r = prim(at, { a, b }, [&](std::vector<Opd> &o) { return B->bin("floor_divide", Opd(B->sub(o[0], Opd(B->bin("fmod", o[0], o[1])))), o[1]); });
+		/* (compiler round 3) a loop's position divided by a built-time integer is still known for every element: (a * i + b) \ div */
+		if (lowering && r.t == Value::Tensor && a.t == Value::Tensor && a.ten.affine.loop >= 0 && a.ten.affine.a > 0 && a.ten.affine.b >= 0 && b.t == Value::Num && b.i > 0) {
+			r.ten.affine = a.ten.affine;
+			r.ten.affine.div *= b.i;
+		}
+		return r;
 	}
 
 	/* ---- places: what assignments and & loops write to ---- */
@@ -2895,6 +2972,7 @@ struct Interp {
 			}
 			if (tensors && !unrolled && src.n <= 4096 && position_needed(n)) {   /* (round 81: decided statically, round 80 tried the scan first) */
 				unrolled = true;
+				if (getenv("SKEIN_KERNEL_DEBUG")) fprintf(stderr, "kernel note: the loop at %d:%d run element by element (%lld): its position is used where a value known when building is required\n", n->line, n->col, (long long)src.n);
 				unroll_notes.push_back("the loop at " + std::to_string(n->line) + ":" + std::to_string(n->col) + " run element by element (" + std::to_string(src.n) + "): its position is used where a value known when building is required");
 			}
 			if (unrolled) decided.push_back({ n, src.n, true });
@@ -2984,7 +3062,7 @@ struct Interp {
 	void kernel_of(Node *n, Value &r, uint64_t made0, int64_t N, size_t nchecks)
 	{
 		std::string at = (n->file ? n->file->path : std::string("<input>")) + ":" + std::to_string(n->line) + ":" + std::to_string(n->col);
-		auto note = [&](const std::string &w) { kernel_notes.push_back("the foreach at " + at + ": " + w); };
+		auto note = [&](const std::string &w) { kernel_notes.push_back("the foreach at " + at + ": " + w); if (getenv("SKEIN_KERNEL_DEBUG")) fprintf(stderr, "kernel note: the foreach at %s: %s\n", at.c_str(), w.c_str()); };
 		if (!n->state.empty() || n->ref || n->passes || n->yields != 1) return note("not a kernel: it has state, & or passes its yields on");
 		if (checks.size() != nchecks) return note("not a kernel: its positions are checked when it runs");
 		if (r.t != Value::Tensor || !r.ten.sym || r.ten.mask || !r.ten.batch.empty() || r.ten.shape.empty() || r.ten.shape[0] != N) return note("not a kernel: its value is not one tensor of a row per element");
@@ -3790,7 +3868,7 @@ struct Interp {
 			}
 			return false;
 		};
-		auto pos = [&](const Value &v) { return v.t == Value::Tensor && v.ten.sym && v.ten.affine.loop >= 0 && v.ten.affine.a != 0 && v.ten.shape.empty() && !v.ten.mask; };
+		auto pos = [&](const Value &v) { return v.t == Value::Tensor && v.ten.sym && v.ten.affine.loop >= 0 && v.ten.affine.div == 1 && v.ten.affine.a != 0 && v.ten.shape.empty() && !v.ten.mask; };
 		int64_t k = 0;
 		bool left;
 		const Value *p;
