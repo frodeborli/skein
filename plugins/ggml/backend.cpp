@@ -2104,6 +2104,24 @@ struct Tr {
 		if (!m || !cuda || m->ne[3] != 1 || q->ne[3] <= 1 || m->nb[3] == 0) return m;   /* (nb[3] 0: made so already, a LenView cut) */
 		return ggml_view_4d(g, m, m->ne[0], m->ne[1], m->ne[2], 1, m->nb[1], m->ne[2] == 1 ? 0 : m->nb[2], 0, 0);
 	}
+	/* (issue #21) the rows a flash attention mask of T rows a sequence needs in memory past its last sequence's start: ggml-cuda's scan of the mask
+	 * (flash_attn_mask_to_KV_max, launch_fattn: several sequences, 1024 queries or more) reads a query tile's ncols1 rows, up to 64, whatever
+	 * the mask's rows, and so up to 63 rows past the end of a mask of fewer: past the plan's input memory it faulted ("an illegal memory access",
+	 * reported at the next launch: SkeinApp's soak, decode steps of 2 to 4 sequences of Qwen3-0.6B coalesced, within minutes). What lies in
+	 * the rows past a sequence's only widens the keys the scan keeps, and the kernels' results there are dropped */
+	int64_t fa_room(int64_t T) const { return cuda ? GGML_PAD(T, 64) - T : 0; }
+	/* a mask leaf of `rows` rows of S keys (Float16) with that room after them, and its view as flash attention reads it: [S, T, 1, B] */
+	ggml_tensor *fa_leaf(int64_t S, int64_t rows, int64_t T)
+	{
+		ggml_tensor *t = ggml_new_tensor_2d(in, GGML_TYPE_F16, S, rows + fa_room(T));
+		ggml_set_input(t);
+		return t;
+	}
+	ggml_tensor *fa_rows(ggml_tensor *leaf, int64_t T, int64_t B)
+	{
+		if (B == 1 && leaf->ne[1] == T) return leaf;
+		return ggml_view_4d(g, leaf, leaf->ne[0], T, 1, B, leaf->nb[1], leaf->nb[1] * T, leaf->nb[1] * T, 0);
+	}
 	/* wt @ xa at Float32 precision; on ggml-cuda, more than 16 rows of a Float16 or BFloat16 weight [K, N] in parts of 16 rows (*in_parts set).
 	 * ggml-cuda gives such a product to cuBLAS, which at Float32 precision first converts the whole weight to Float32 (its bytes read, 4
 	 * written and read again) at every run; each part of 16 rows, its own kernels' limit (mmf.cu), reads the weight as it is: while the parts
@@ -6020,11 +6038,11 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		if (attr_i(s, "causal", 0)) {
 			for (Aux &x : pl->aux) if (x.kind == AUX_CAUSAL && x.T == T && x.MAX == S) mask = x.t;
 			if (!mask) {
-				mask = ggml_new_tensor_2d(in, GGML_TYPE_F16, S, T);
-				ggml_set_input(mask);
+				mask = fa_leaf(S, T, T);   /* (the leaf attention's flash attention may share: its room) */
 				Aux a; a.kind = AUX_CAUSAL; a.pos_step = -1; a.t = mask; a.T = T; a.MAX = S;
 				pl->aux.push_back(a);
 			}
+			mask = fa_rows(mask, T, 1);
 		}
 		ggml_tensor *P = ggml_soft_max_ext(g, ggml_mul_mat(g, k, q), mask, scale, 0.0f);   /* [S, T, Hq, B] */
 		ggml_tensor *dP = ggml_mul_mat(g, vv, dy);   /* [S, T, Hq, B] */
@@ -6379,11 +6397,11 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		if (attr_i(s, "causal", 0)) {
 			for (Aux &x : pl->aux) if (x.kind == AUX_CAUSAL && x.T == T && x.MAX == S) mask = x.t;
 			if (!mask) {
-				mask = ggml_new_tensor_2d(in, GGML_TYPE_F16, S, T);
-				ggml_set_input(mask);
+				mask = fa_leaf(S, T, T);
 				Aux a; a.kind = AUX_CAUSAL; a.pos_step = -1; a.t = mask; a.T = T; a.MAX = S;
 				pl->aux.push_back(a);
 			}
+			mask = fa_rows(mask, T, 1);
 		}
 		if (s.noperands > 3) {
 			const sk_step &ms = st(3);
@@ -6394,7 +6412,10 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			if (md[3] != S || md[2] != T) m = ggml_repeat(g, m, ggml_new_tensor_4d(g, GGML_TYPE_F32, S, T, md[1], md[0]));
 			if (mask) m = ggml_add(g, m, ggml_cast(g, mask, GGML_TYPE_F32));
 			mf = m;
-			mask = ggml_cast(g, m, GGML_TYPE_F16);
+			if (const int64_t room = fa_room(T)) {   /* (made here: room after its rows, fa_room(); flash attention wants it contiguous) */
+				ggml_tensor *pm = ggml_cast(g, ggml_pad(g, ggml_reshape_2d(g, m, S, ggml_nrows(m)), 0, (int)room, 0, 0), GGML_TYPE_F16);
+				mask = ggml_view_4d(g, pm, S, T, m->ne[2], m->ne[3], pm->nb[1], pm->nb[1] * T, pm->nb[1] * T * m->ne[2], 0);
+			} else mask = ggml_cast(g, m, GGML_TYPE_F16);
 		} else if (mask && S < T) mf = ggml_cast(g, mask, GGML_TYPE_F32);   /* (causal with fewer keys than queries: the first rows see none) */
 		/* a row that sees no key: NaN, as the reference's softmax of nothing (flash attention gives 0 there): log(the keys it sees) * 0, -inf * 0 */
 		ggml_tensor *nan_rows = mf ? ggml_scale(g, ggml_log(g, ggml_sum_rows(g, ggml_exp(g, mf))), 0.0f) : nullptr;   /* [1, T, H or 1, B or 1]: 0, or NaN */
@@ -6445,15 +6466,16 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		int dt = qs.dtype;
 		int64_t window = attr_i(s, "window", 0);
 		auto aux_of = [&](int kind, int64_t row) -> ggml_tensor * {   /* (the rows: one tensor; the masks: one per row, each a tensor of its own (aligned for every device)) */
-			for (Aux &x : pl->aux) if (x.kind == kind && x.pos_step == s.operands[5] && x.slot_step == s.operands[6] && x.T == T && x.MAX == MAX && x.B == B && x.hk == (bypos ? 1 : Hk) && x.row == row && x.window == (kind == AUX_SLOT_MASK ? window : 0)) return x.t;
+			const int64_t mrows = row < 0 ? B : 1;   /* (a mask: the rows' of every row, row -1, or of one; with fa_room() after them) */
+			for (Aux &x : pl->aux) if (x.kind == kind && x.pos_step == s.operands[5] && x.slot_step == s.operands[6] && x.T == T && x.MAX == MAX && x.B == B && x.hk == (bypos ? 1 : Hk) && x.row == row && x.window == (kind == AUX_SLOT_MASK ? window : 0)) return kind == AUX_SLOT_MASK ? fa_rows(x.t, T, mrows) : x.t;
 			ggml_tensor *t = kind == AUX_SLOT_ROWS ? ggml_new_tensor_1d(in, GGML_TYPE_I64, B * T * (bypos ? 1 : Hk))
 			               : kind == AUX_SLOT_IDX ? ggml_new_tensor_1d(in, GGML_TYPE_I32, B)
 			               : kind == AUX_SLOT_POS ? ggml_new_tensor_1d(in, GGML_TYPE_I32, 2 * B)
-			               : row < 0 ? ggml_new_tensor_4d(in, GGML_TYPE_F16, MAX, T, 1, B) : ggml_new_tensor_2d(in, GGML_TYPE_F16, MAX, T);   /* (row -1: every row's mask) */
+			               : fa_leaf(MAX, T * mrows, T);   /* (row -1: every row's mask) */
 			ggml_set_input(t);
 			Aux a; a.kind = kind; a.pos_step = s.operands[5]; a.slot_step = s.operands[6]; a.t = t; a.T = T; a.MAX = MAX; a.B = B; a.hk = bypos ? 1 : Hk; a.bypos = bypos; a.window = kind == AUX_SLOT_MASK ? window : 0; a.pad = T; a.row = row;
 			pl->aux.push_back(a);
-			return t;
+			return kind == AUX_SLOT_MASK ? fa_rows(t, T, mrows) : t;
 		};
 		ggml_tensor *rows = aux_of(AUX_SLOT_ROWS, -1);
 		auto write = [&](int j, ggml_tensor *pool) {   /* the T new rows of every row b into the pool, as rows of D * Hk (positions) or D (heads) */
@@ -6543,12 +6565,12 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		int64_t window = attr_i(s, "window", 0);
 		auto aux_of = [&](int kind, int64_t pad) -> ggml_tensor * {
 			int64_t w = kind == AUX_MASK ? window : 0;
-			for (Aux &x : pl->aux) if (x.kind == kind && x.pos_step == s.operands[5] && x.T == T && x.MAX == MAX && x.pad == pad && x.window == w) return x.t;
-			ggml_tensor *t = kind == AUX_ROWS ? ggml_new_tensor_1d(in, GGML_TYPE_I64, T) : ggml_new_tensor_2d(in, GGML_TYPE_F16, MAX, pad);
+			for (Aux &x : pl->aux) if (x.kind == kind && x.pos_step == s.operands[5] && x.T == T && x.MAX == MAX && x.pad == pad && x.window == w) return kind == AUX_MASK ? fa_rows(x.t, pad, 1) : x.t;
+			ggml_tensor *t = kind == AUX_ROWS ? ggml_new_tensor_1d(in, GGML_TYPE_I64, T) : fa_leaf(MAX, pad, pad);
 			ggml_set_input(t);
 			Aux a; a.kind = kind; a.pos_step = s.operands[5]; a.t = t; a.T = T; a.MAX = MAX; a.pad = pad; a.window = w;
 			pl->aux.push_back(a);
-			return t;
+			return kind == AUX_MASK ? fa_rows(t, pad, 1) : t;
 		};
 		ggml_tensor *rows = aux_of(AUX_ROWS, 0);
 		/* a Float32 key or value cast to a Float16 cache, read by nothing else: set_rows converts it (the same rounding, to nearest even), no copy */
