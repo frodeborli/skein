@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// the standard library's flashAttention and flashDecoding on Float16 inputs (compiler round 3): the product of queries and keys has Float16 values on
+// both sides, so a target with matrix units computes it there (CUDA's tensor cores; elsewhere the arithmetic loop: the same numbers, Float32
+// accumulation). Sizes that are not the units' multiples on purpose: 6 queries a tile, 12 keys a tile, dimensions 24 and 10; decoding with 3
+// queries a key head. Against naive attention (NumPy, float64) within Float16's precision
+//! input q = (rng.standard_normal((4, 12, 24)) * 0.5).astype(np.float16)
+//! input k = (rng.standard_normal((2, 24, 24)) * 0.5).astype(np.float16)
+//! input v = rng.standard_normal((2, 24, 10)).astype(np.float16)
+//! expect plain = np.stack([attention(q[h], k[h // 2], v[h // 2]) for h in range(4)])
+//! expect decode = np.stack([attention(q[h, 11:12], k[h // 2], v[h // 2]) for h in range(4)])
+//! tol 1e-2 4e-3
+//! kernels 2
+skein 1;
+(q: f16[hq, t, d], k: f16[hk, s, d], v: f16[hk, s, dv]) => { plain: flashAttention(q, k, v, qtile: 6, ktile: 12), decode: flashDecoding(slice(q, 11, 1, axis: 1), k, v, chunks: 2, ktile: 4) }

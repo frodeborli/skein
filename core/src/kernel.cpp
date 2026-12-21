@@ -808,7 +808,7 @@ struct Gen {
 	}
 
 	/* (round 3) a value kept in the group's memory: its elements of a row, each computed by one thread */
-	bool keep_shared(const sk_expr *x, const std::string &name0, const std::function<std::string(const Idx &)> &value)
+	bool keep_shared(const sk_expr *x, const std::string &name0, const std::function<std::string(const Idx &)> &value, const std::function<void(const std::string &)> &units = nullptr)
 	{
 		int a = ax.count(x) ? ax[x] : -1;
 		if (a >= 0 && mult.count(x) && mult[x] != 1) { std::string sh; for (int q = 0; q < x->t.ndim; q++) sh += (q ? ", " : "") + std::to_string(x->t.dims[q]); return no(std::string("a value kept per row whose rows a reshape joined (") + op_names[x->op] + " [" + sh + "], rows on axis " + std::to_string(a) + " x " + std::to_string(mult[x]) + ")"); }
@@ -817,40 +817,115 @@ struct Gen {
 		if (M < 0) return no("a value kept per row whose size is known only when it runs");
 		if (M * (ctype(dt) == C_I64 ? 8 : 4) > (1 << 20)) return no("a value of more than 1 MiB per row");
 		const std::string name = sh_alloc(name0, ctname(dt), M, x, ctype(dt) == C_I64 ? 8 : 4);
+		if (units) { line("#ifdef SK_MMA"); units(name); line("#else"); }   /* (the target's matrix units where it has them: product()) */
 		line("for (int o = lane; o < " + std::to_string(M) + "; o += " + std::to_string(T) + ") {");
 		ind++; push();
 		std::string v = value(delin("o", x->t, a));
 		line(name + "[o] = " + v + ";");
 		pop(); ind--;
 		line("}");
+		if (units) line("#endif");
 		line("GroupMemoryBarrierWithGroupSync();");
 		mat_name[x] = M == 1 ? name + "[0]" : name;
 		mat_count[x] = M;
 		mat.insert(x);
 		return why.empty();
 	}
-	/* (round 3) a product a @ b of the row's values: each element of the result by one thread, a loop over the inner dimension (plain arithmetic;
-	 * the matrix units of a target: a later round), accumulated in Float32 and rounded once */
+	/* (round 3) a product a @ b of the row's values: each element of the result by one thread, a loop over the inner dimension, accumulated in
+	 * Float32 and rounded once.
+	 * Where the target has matrix units and the product can use them, the same product by them (the code carries both; SK_MMA, which
+	 * sk_kernel_compile defines for a target that has the units, picks). CUDA's tensor cores (mma.sync m16n8k16, Float16 operands, Float32
+	 * accumulation; compute capability 8.0 on): a warp computes a block of 16 x 8 results, 16 of the inner dimension a step, each thread holding
+	 * its 8 elements of a's block and 4 of b's (the instruction's layout: thread l of the warp, g = l / 4, t = l % 4, holds a[g | g + 8][2t, 2t + 1 |
+	 * 2t + 8, 2t + 9], b[2t, 2t + 1 | 2t + 8, 2t + 9][g] and results [g | g + 8][2t, 2t + 1]). Only where BOTH operands' values are Float16's
+	 * (Float16 values, or casts of them: f32(q) @ f32(k).transpose() of Float16 q and k): then the units' result is the Float32 product of the
+	 * same numbers, in another order of summation. A Float32 operand keeps the arithmetic loop: rounding it to use the units is the code's
+	 * to ask for (f16(p) @ v), never the compiler's. Any static sizes: a block past the product's edge holds zeros */
+	std::map<const sk_expr *, const sk_expr *> param_src;   /* a loop body's parameter that is a value of outside the loop: that value */
+	bool f16_valued(const sk_expr *x)
+	{
+		for (;;) {
+			if (x->t.dtype == SK_FLOAT16) return true;
+			auto ps = param_src.find(x);
+			if (ps != param_src.end()) { x = ps->second; continue; }   /* (f32(q) made before the loop and read in it) */
+			if (x->op != SKOP_CAST && x->op != SKOP_TAKE && x->op != SKOP_RESHAPE && x->op != SKOP_PERMUTE_DIMS && x->op != SKOP_SLICE && x->op != SKOP_BROADCAST_TO && x->op != SKOP_CONTIGUOUS) return false;
+			x = x->in[0];
+		}
+	}
+	bool uses_mma = false;
 	bool product(const sk_expr *m)
 	{
 		const sk_expr *A = m->in[0], *B = m->in[1];
 		const int64_t K = A->t.dims[A->t.ndim - 1];
 		if (K < 0) return no("a product over a dimension known only when it runs");
 		const int dt = m->t.dtype, nd = m->t.ndim;
+		auto operands = [&](const Idx &MI, const std::string &e, Idx &JA, Idx &JB) {
+			JA.assign((size_t)A->t.ndim, "0"); JB.assign((size_t)B->t.ndim, "0");
+			for (int q = 0; q < A->t.ndim - 2; q++) if (A->t.dims[q] != 1) JA[(size_t)q] = MI[(size_t)(q + nd - A->t.ndim)];
+			for (int q = 0; q < B->t.ndim - 2; q++) if (B->t.dims[q] != 1) JB[(size_t)q] = MI[(size_t)(q + nd - B->t.ndim)];
+			JA[(size_t)A->t.ndim - 2] = MI[(size_t)nd - 2]; JA[(size_t)A->t.ndim - 1] = e;
+			JB[(size_t)B->t.ndim - 2] = e; JB[(size_t)B->t.ndim - 1] = MI[(size_t)nd - 1];
+		};
+		const int a = ax.count(m) ? ax[m] : -1;
+		const int64_t R = nd >= 2 ? m->t.dims[nd - 2] : -1, C = nd >= 2 ? m->t.dims[nd - 1] : -1, all = per_row(m->t, a);
+		std::function<void(const std::string &)> units;
+		if (R > 0 && C > 0 && all > 0 && a < nd - 2 && A->t.ndim >= 2 && B->t.ndim >= 2 && f16_valued(A) && f16_valued(B) && !getenv("SKEIN_KERNEL_NO_UNITS"))
+			units = [&, a, R, C, all](const std::string &name) {   /* (a size that is no multiple of the block's: zeros around it, its results not written) */
+				const std::string sR = std::to_string(R), sC = std::to_string(C), sK = std::to_string(K);
+				const int64_t nbc = (C + 7) / 8, nbr = (R + 15) / 16;
+				uses_mma = true;
+				line("for (int blk = lane / 32; blk < " + std::to_string(all / (R * C) * nbc * nbr) + "; blk += " + std::to_string(T / 32) + ") {");
+				ind++; push();
+				line("int g = (lane % 32) >> 2, t4 = (lane % 32) & 3;");
+				line("int bc = blk % " + std::to_string(nbc) + ", br = (blk / " + std::to_string(nbc) + ") % " + std::to_string(nbr) + ", ld = blk / " + std::to_string(nbc * nbr) + ";");
+				line("float4 d = float4(0.0f, 0.0f, 0.0f, 0.0f);");
+				line("for (int k0 = 0; k0 < " + sK + "; k0 += 16) {");
+				ind++; push();
+				line("float fa[8];");
+				line("float fb[4];");
+				Idx JA, JB;
+				line("for (int u = 0; u < 8; u++) {");
+				ind++; push();
+				line("int ra = br * 16 + g + ((u >> 1) & 1) * 8, ea = k0 + 2 * t4 + (u >> 2) * 8 + (u & 1);");
+				line("bool ina = ra < " + sR + " && ea < " + sK + ";");
+				line("ea = min(ea, " + std::to_string(K - 1) + ");");
+				line("int oa = (ld * " + sR + " + min(ra, " + std::to_string(R - 1) + ")) * " + sC + ";");
+				operands(delin("oa", m->t, a), "ea", JA, JB);
+				line("fa[u] = ina ? " + opnd(m, 0, JA, SK_FLOAT32) + " : 0.0f;");
+				pop(); ind--;
+				line("}");
+				line("for (int u = 0; u < 4; u++) {");
+				ind++; push();
+				line("int cb = bc * 8 + g, eb = k0 + 2 * t4 + (u >> 1) * 8 + (u & 1);");
+				line("bool inb = cb < " + sC + " && eb < " + sK + ";");
+				line("eb = min(eb, " + std::to_string(K - 1) + ");");
+				line("int ob = ld * " + std::to_string(R * C) + " + min(cb, " + std::to_string(C - 1) + ");");
+				operands(delin("ob", m->t, a), "eb", JA, JB);
+				line("fb[u] = inb ? " + opnd(m, 1, JB, SK_FLOAT32) + " : 0.0f;");
+				pop(); ind--;
+				line("}");
+				line("d = sk_mma(fa[0], fa[1], fa[2], fa[3], fa[4], fa[5], fa[6], fa[7], fb[0], fb[1], fb[2], fb[3], d);");
+				pop(); ind--;
+				line("}");
+				line("int rc = br * 16 + g, cc = bc * 8 + 2 * t4, oc = (ld * " + sR + " + rc) * " + sC + " + cc;");
+				line("if (rc < " + sR + " && cc < " + sC + ") " + name + "[oc] = " + rnd(dt, "d.x") + ";");
+				line("if (rc < " + sR + " && cc + 1 < " + sC + ") " + name + "[oc + 1] = " + rnd(dt, "d.y") + ";");
+				line("if (rc + 8 < " + sR + " && cc < " + sC + ") " + name + "[oc + " + std::to_string(8 * C) + "] = " + rnd(dt, "d.z") + ";");
+				line("if (rc + 8 < " + sR + " && cc + 1 < " + sC + ") " + name + "[oc + " + std::to_string(8 * C + 1) + "] = " + rnd(dt, "d.w") + ";");
+				pop(); ind--;
+				line("}");
+			};
 		return keep_shared(m, "pr" + std::to_string(nreductions++), [&](const Idx &MI) {
 			line("float acc = 0.0f;");
 			line("for (int e = 0; e < " + std::to_string(K) + "; e++) {");
 			ind++; push();
-			Idx JA((size_t)A->t.ndim, "0"), JB((size_t)B->t.ndim, "0");
-			for (int q = 0; q < A->t.ndim - 2; q++) if (A->t.dims[q] != 1) JA[(size_t)q] = MI[(size_t)(q + nd - A->t.ndim)];
-			for (int q = 0; q < B->t.ndim - 2; q++) if (B->t.dims[q] != 1) JB[(size_t)q] = MI[(size_t)(q + nd - B->t.ndim)];
-			JA[(size_t)A->t.ndim - 2] = MI[(size_t)nd - 2]; JA[(size_t)A->t.ndim - 1] = "e";
-			JB[(size_t)B->t.ndim - 2] = "e"; JB[(size_t)B->t.ndim - 1] = MI[(size_t)nd - 1];
+			Idx JA, JB;
+			operands(MI, "e", JA, JB);
 			line("acc += " + opnd(m, 0, JA, SK_FLOAT32) + " * " + opnd(m, 1, JB, SK_FLOAT32) + ";");
 			pop(); ind--;
 			line("}");
 			return rnd(dt, "acc");
-		});
+		}, units);
 	}
 	/* (round 3) the values among `nodes` (in the order they were made) to compute once per row and keep in the group's memory, where the code has
 	 * products or a loop the group runs: a value read at least twice per element by what follows (a product reads each element of an operand once
@@ -944,6 +1019,7 @@ struct Gen {
 		for (uint32_t k = 0; k < s.nf; k++) {
 			uint32_t o = s.nc + s.nx + k;
 			binds.back()[s.params[o]] = [this, sn, o](const Idx &I) { return opnd(sn, o, I, sn->in[o]->t.dtype); };
+			param_src[s.params[o]] = sn->in[o];
 		}
 		std::vector<std::pair<const sk_expr *, int64_t>> ends;
 		for (uint32_t k = 0; k < s.nc; k++) ends.push_back({ s.roots[k], M[k] });
@@ -1068,6 +1144,7 @@ struct Gen {
 		for (uint32_t k = 0; k < s.nf; k++) {
 			uint32_t o = s.nc + s.nx + k;
 			binds.back()[s.params[o]] = [this, sn, o](const Idx &I) { return opnd(sn, o, I, sn->in[o]->t.dtype); };
+			param_src[s.params[o]] = sn->in[o];
 		}
 		std::vector<std::string> next(s.nc);
 		for (int k : s.used_y) {
@@ -1217,6 +1294,15 @@ struct Gen {
 		s += "float sk_rh(float x) { return float(half(x)); }\n";
 		s += "float sk_rb(float x) { uint u = asuint(x); if ((u & 0x7fffffffu) > 0x7f800000u) return asfloat(u | 0x400000u); u += 0x7fffu + ((u >> 16) & 1u); return asfloat(u & 0xffff0000u); }\n";
 		s += "float sk_max(float a, float b) { return isnan(a) || isnan(b) ? a + b : max(a, b); }\n";
+		if (uses_mma) s += std::string("#ifdef SK_MMA\n") + R"SK(float4 sk_mma(float a0, float a1, float a2, float a3, float a4, float a5, float a6, float a7, float b0, float b1, float b2, float b3, float4 c)
+{
+	__target_switch {
+	case cuda:
+		__requirePrelude(R"(static __forceinline__ __device__ float4 sk_mma_impl(float a0, float a1, float a2, float a3, float a4, float a5, float a6, float a7, float b0, float b1, float b2, float b3, float4 c) { float d0 = c.x, d1 = c.y, d2 = c.z, d3 = c.w; asm volatile("{ .reg .b16 h0, h1, h2, h3, h4, h5, h6, h7, g0, g1, g2, g3; .reg .b32 A0, A1, A2, A3, B0, B1; cvt.rn.f16.f32 h0, %4; cvt.rn.f16.f32 h1, %5; cvt.rn.f16.f32 h2, %6; cvt.rn.f16.f32 h3, %7; cvt.rn.f16.f32 h4, %8; cvt.rn.f16.f32 h5, %9; cvt.rn.f16.f32 h6, %10; cvt.rn.f16.f32 h7, %11; cvt.rn.f16.f32 g0, %12; cvt.rn.f16.f32 g1, %13; cvt.rn.f16.f32 g2, %14; cvt.rn.f16.f32 g3, %15; mov.b32 A0, {h0, h1}; mov.b32 A1, {h2, h3}; mov.b32 A2, {h4, h5}; mov.b32 A3, {h6, h7}; mov.b32 B0, {g0, g1}; mov.b32 B1, {g2, g3}; mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {A0, A1, A2, A3}, {B0, B1}, {%0, %1, %2, %3}; }" : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3) : "f"(a0), "f"(a1), "f"(a2), "f"(a3), "f"(a4), "f"(a5), "f"(a6), "f"(a7), "f"(b0), "f"(b1), "f"(b2), "f"(b3)); return make_float4(d0, d1, d2, d3); })");
+		__intrinsic_asm "sk_mma_impl($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)";
+	}
+}
+)SK" + "#endif\n";
 		/* NumPy's divmod (the reference backend's), in float */
 		s += "float sk_fmodp(float a, float b) { if (b == 0.0f) return fmod(a, b); float m = fmod(a, b); if (m != 0.0f) { if ((b < 0.0f) != (m < 0.0f)) m += b; } else m = asfloat(asuint(b) & 0x80000000u); return m; }\n";
 		s += "float sk_fdiv(float a, float b) { if (b == 0.0f) return a / b; float m = fmod(a, b); float d = (a - m) / b; if (m != 0.0f) { if ((b < 0.0f) != (m < 0.0f)) d -= 1.0f; } float fl; if (d != 0.0f) { fl = floor(d); if (d - fl > 0.5f) fl += 1.0f; } else fl = asfloat(asuint(a / b) & 0x80000000u); return fl; }\n";
@@ -1931,6 +2017,8 @@ SK_API sk_status sk_kernel_compile(const char *source, const char *entry, const 
 	/* the remainder of signed integers, as C's (the dividend's sign): the SPIR-V OpSRem Slang emits is not that on NVIDIA's Vulkan driver (a negative
 	 * dividend gives the remainder of its unsigned value: -6 % 3 is 1), so there it is made of the quotient, which is truncated */
 	pre += !strcmp(target->target, "spirv") ? "#define SK_SREM(a, b) ((a) - ((a) / (b)) * (b))\n" : "#define SK_SREM(a, b) ((a) % (b))\n";
+	/* (compiler round 3) the target's matrix units, where a kernel's products can use them (Gen::product): CUDA's tensor cores from compute capability 8.0 */
+	if (!strcmp(target->target, "cuda") && target->arch && !strncmp(target->arch, "sm_", 3) && atoi(target->arch + 3) >= 80) pre += "#define SK_MMA 1\n";
 	/* the line after the header: the label; the macros go after the helper functions' line (sk_rb is used by the reads) */
 	size_t at = src.find("float sk_max");
 	if (at == std::string::npos) return fail(SK_E_VALUE, "sk_kernel_compile(): the source's helpers are missing");
