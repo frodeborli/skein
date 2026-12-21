@@ -31,10 +31,11 @@ foreach ([
     $n = 0; foreach ($p->stats($gk)['plans'] as $pl) $n = max($n, $pl['backend_info']['gen_kernels'] ?? 0);
     $ref = $host((new Project(backend: 'reference'))->compute($ga, $in)[0]);
     $m = 0.0; foreach ($got as $i => $x) $m = max($m, abs($x - $ref[$i]));
-    echo "$what: $n generated kernel", $n === 1 ? '' : 's', $m <= 2e-5 ? ", the attention operation's values" : ", $m from the attention operation", "\n";
+    // (flashDecoding: its combine of the parts is fused into kernels of its own, or not with SKEIN_FUSE=0: only the loop's kernel is counted on)
+    echo "$what: ", str_starts_with($what, 'flashDecoding') ? ($n >= 1 ? 'the parts in a generated kernel' : 'no generated kernel') : "$n generated kernel" . ($n === 1 ? '' : 's'), $m <= 2e-5 ? ", the attention operation's values" : ", $m from the attention operation", "\n";
 }
 ?>
 --EXPECT--
 flashAttention, 6 heads over 3, 32 queries over 48 keys, tiles of 8: 1 generated kernel, the attention operation's values
 flashAttention, causal: 1 generated kernel, the attention operation's values
-flashDecoding, 6 heads over 2, one query over 96 keys in 4 parts: 3 generated kernels, the attention operation's values
+flashDecoding, 6 heads over 2, one query over 96 keys in 4 parts: the parts in a generated kernel, the attention operation's values
