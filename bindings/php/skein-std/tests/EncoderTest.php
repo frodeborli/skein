@@ -98,3 +98,25 @@ t('encoder: a DecoderEmbedder\'s graphs are by bucket of prompt lengths (prompts
     $d = max(array_map(fn($a, $b) => abs($a / $n - $b), $last, $got));
     check($d < 1e-4, "the padded prompt's embedding is the prompt's own (largest difference $d)");
 });
+
+/* (issue #17, regression) an Encoder's embed() makes a plan per bucket of text lengths, not one per length (MiniLM-L6 on ggml-cpu: 500 lengths
+ * took 500 plans, 1.9 MB each); the padding's keys masked, so the embedding is the one of the text alone (graph(), its own length) */
+t('encoder: an Encoder\'s embed() runs texts of 1 to 60 words in a plan per bucket of lengths, each embedding the text\'s own (regression #17)', function () {
+    $f = (getenv('SKEIN_EMBED_MODELS') ?: '') . '/all-MiniLM-L6-v2.F16.gguf';
+    if (!is_file($f)) { echo "     (skipped: set SKEIN_EMBED_MODELS to a directory with all-MiniLM-L6-v2.F16.gguf)\n"; return; }
+    $e = Skein\models\encoder($f, ['backend' => 'ggml', 'device' => 'ggml-cpu:0']);
+    $own = new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0']);
+    $worst = 0.0;
+    foreach (range(1, 60) as $n) {
+        $text = implode(' ', array_map(fn($i) => ['apple', 'river', 'stone', 'cloud', 'music'][$i % 5], range(1, $n)));
+        $v = $e->embed($text);
+        if ($n % 7 === 0) {
+            $ids = $e->tokenizer->encode($text, true);
+            $w = $own->compute($e->graph(), ['tokens' => Buffers\Buffer::fromString(pack('q*', ...$ids))->view(Buffers\DType::Int64, [count($ids)])], 'embedding')[0]->toArray();
+            $worst = max($worst, max(array_map(fn($a, $b) => abs($a - $b), $v, $w)));
+        }
+    }
+    $plans = count((new ReflectionProperty($e, 'project'))->getValue($e)->stats((fn() => $this->paddedGraph())->call($e))['plans'] ?? []);
+    check($plans <= 5, "60 lengths (3 to 62 tokens), $plans plans (16, 24, 32, 48, 64)");
+    check($worst < 1e-5, "the padded embeddings are the texts' own (largest difference $worst)");
+});
