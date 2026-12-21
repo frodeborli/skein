@@ -2,7 +2,7 @@
 namespace Skein\models;
 
 use Buffers\{Buffer, DType, Tensor};
-use Skein\{Attention, Concat, Contiguous, Cos, Expression, Gelu, Graph, Input, LayerNorm, MatMul, Permute, Reshape, Sigmoid, Silu, Sin, Slice, Sqrt, Take};
+use Skein\{Attention, Cast, Concat, Contiguous, Cos, Expression, Gelu, Graph, Input, LayerNorm, MatMul, Permute, Reshape, Sigmoid, Silu, Sin, Slice, Sqrt, Take};
 use Skein\safetensors\Weights;
 use Skein\tokenizers\ClipTokenizer;
 use Skein\nn\functional\{Conv2d, GroupNorm, UpsampleNearest2d};
@@ -152,7 +152,9 @@ final class StableDiffusion
         $ids = array_merge($this->tokenizer->encode($negative), $this->tokenizer->encode($prompt));
         $hidden = $p->compute($g['text'], ['tokens' => Buffer::fromString(pack('q*', ...$ids))->view(DType::Int64, [2, 77])])[0];
         $hidden = $hidden->buffer->device->hostAccessible ? $hidden : $hidden->to(\Buffers\CpuDevice::get());
-        $hidden = Buffer::fromString((new Contiguous($hidden))->getTensor()->buffer->toString())->view(DType::Float32, [1, ...$hidden->shape->toArray()]);   /* (one row: its pair) */
+        $hidden = Buffer::fromString((new Contiguous($hidden))->getTensor()->buffer->toString())->view($hidden->dtype, [1, ...$hidden->shape->toArray()]);   /* (one row: its pair) */
+        // (issue #19) the encoder's result in the dtype the device computed it in (ggml-cuda under speed: Float16), the UNet's input Float32
+        if ($hidden->dtype !== DType::Float32) $hidden = \Skein\internal\reference()->compute(new Graph(['h' => new Cast($hidden, DType::Float32)]))[0];
         $x = $latents ?? self::noise([1, 4, intdiv($height, 8), intdiv($width, 8)], $seed);
         $f = fn(float $v) => Buffer::fromString(pack('g', $v))->view(DType::Float32, [1]);
         foreach ($this->schedule($steps) as [$t, $at, $ap]) {

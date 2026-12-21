@@ -105,3 +105,39 @@ t('models: Stable Diffusion (bk-sdm-tiny): three fibers generating at once (othe
         }
     }
 });
+
+/* (issue #19, regression) a checkpoint whose text encoder is Float16 (a diffusers fp16 variant, as the Hub serves SkeinApp): the encoder's result is
+ * Float16, and generate() viewed its bytes as Float32 ("extends beyond the end of the buffer"). Now read in its dtype and given to the UNet as
+ * Float32. The fp16 text encoder is written here from bk-sdm-tiny's (the other parts linked); the image is diffusers' within what Float16 changes */
+t('models: Stable Diffusion (bk-sdm-tiny) with a Float16 text encoder generates, its Float16 result read as what it is (regression #19)', function () {
+    $d = getenv('SD_DIR') ?: '';
+    if (!is_file("$d/model_index.json")) { echo "     (skipped: set SD_DIR)\n"; return; }
+    $dev = null;
+    foreach (Skein\backends()['ggml'] ?? [] as $x) if (!str_starts_with($x, 'ggml-rpc')) { $dev ??= $x; if (!str_starts_with($x, 'ggml-cpu')) { $dev = $x; break; } }
+    if ($dev === null) { echo "     (skipped: no ggml device)\n"; return; }
+    $tmp = sys_get_temp_dir() . '/skein-sd-fp16-' . getmypid();
+    @mkdir("$tmp/text_encoder", 0777, true);
+    foreach (['unet', 'vae', 'tokenizer', 'scheduler', 'model_index.json'] as $f) @symlink("$d/$f", "$tmp/$f");
+    copy("$d/text_encoder/config.json", "$tmp/text_encoder/config.json");
+    try {
+        $te = new Skein\safetensors\Weights("$d/text_encoder/model.safetensors");
+        $half = [];
+        foreach ($te->names() as $n) $half[$n] = (new Skein\Cast($te->get($n), Buffers\DType::Float16))->compute();
+        Skein\safetensors\save($half, "$tmp/text_encoder/model.fp16.safetensors");
+        unset($half, $te);
+        $ref = new Skein\safetensors\Weights(__DIR__ . '/data/sd-bk-tiny-128-4.safetensors');
+        $want = unpack('g*', $ref->get('image')->buffer->toString());
+        $sd = new StableDiffusion($tmp, new Skein\Project(backend: 'ggml', options: ['device' => $dev]), dtype: Buffers\DType::Float16);
+        $img = $sd->generate('a red apple on a wooden table, studio photo', 4, 7.5, $ref->get('lat0'), height: 128, width: 128);
+        $got = unpack('g*', ($img->buffer->device->hostAccessible ? $img : $img->to(Buffers\CpuDevice::get()))->buffer->toString());
+        $sum = 0;
+        foreach ($want as $i => $w) $sum += abs($got[$i] - $w);
+        $mean = $sum / count($want);
+        printf("     %s: mean difference to diffusers' image %.3g\n", $dev, $mean);
+        check(count($got) === count($want) && $mean < 0.03, "$dev: the image (mean difference $mean)");
+    } finally {
+        @unlink("$tmp/text_encoder/model.fp16.safetensors"); @unlink("$tmp/text_encoder/config.json"); @rmdir("$tmp/text_encoder");
+        foreach (['unet', 'vae', 'tokenizer', 'scheduler', 'model_index.json'] as $f) @unlink("$tmp/$f");
+        @rmdir($tmp);
+    }
+});
