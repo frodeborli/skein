@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// the standard library's flashAttention (compiler round 3) against naive attention (NumPy): grouped heads (4 query heads over 2 key heads),
+// tiles of 4 queries and 4 keys; and causal, the queries the last 8 of the 12 positions. Lowered with kernels: one generated kernel each
+//! input q = rng.standard_normal((4, 8, 8)).astype(np.float32)
+//! input k = rng.standard_normal((2, 12, 8)).astype(np.float32)
+//! input v = rng.standard_normal((2, 12, 6)).astype(np.float32)
+//! expect plain = np.stack([attention(q[h], k[h // 2], v[h // 2]) for h in range(4)])
+//! expect causal = np.stack([(lambda s: (softmax(np.where(np.arange(12)[None, :] <= np.arange(8)[:, None] + 4, s, -np.inf)) @ v[h // 2].astype(np.float64)))(q[h].astype(np.float64) @ k[h // 2].astype(np.float64).T / math.sqrt(8)) for h in range(4)]).astype(np.float32)
+//! tol 1e-5 1e-6
+//! kernels 2
+skein 1;
+(q: f32[hq, t, d], k: f32[hk, s, d], v: f32[hk, s, dv]) => { plain: flashAttention(q, k, v, qtile: 4, ktile: 4), causal: flashAttention(q, k, v, causal: true, qtile: 4, ktile: 4) }

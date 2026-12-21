@@ -147,6 +147,72 @@ attention(q: [hq, t, d], k: [hk, s, d], v: [hk, s, dv], causal = false) {
     }
 }
 
+// FlashAttention (compiler round 3): attention as above, computed the way this code says. One group of threads per tile of qtile queries of a
+// head (the outer foreach, parallel); the keys and values ktile at a time (the inner loop), with the running state of the online softmax
+// carried from tile to tile: m the largest score so far, l the sum of exp(score - m), acc the values weighted by exp(score - m). No score
+// matrix is ever whole. flashMerge combines two partial states (the keys split in two: FlashDecoding). A generated kernel when the program
+// is lowered with kernels: the products of a tile are computed inside it. t a multiple of qtile, s of ktile (partial tiles: not yet).
+// causal: as attention's; a key after the query is masked inside its tile.
+flashRescale(old, cur) => cur == -inf ? 0.0 : exp(old - cur);   // (0 when nothing was seen: (-inf) - (-inf) is NaN)
+flashMerge(x, y) {
+    let m = maximum(x.m, y.m);
+    let cx = flashRescale(x.m, m);
+    let cy = flashRescale(y.m, m);
+    { m: m, l: x.l * cx + y.l * cy, acc: x.acc * cx + y.acc * cy }
+}
+flashAttention(q: [hq, t, d], k: [hk, s, d], v: [hk, s, dv], causal = false, qtile = 32, ktile = 32) {
+    let scale = 1.0 / sqrt(f32(d));
+    let perHead = intdiv(t, qtile);
+    let group = intdiv(hq, hk);
+    let out = foreach (q.tiles(1, qtile) as i => qt4) {
+        let qt = f32(reshape(qt4, [qtile, d]));
+        let h = (i \ perHead) \ group;
+        let qpos = (i % perHead) * qtile + (s - t) + range(qtile);
+        let st = { m: full([qtile, 1], -inf, f32), l: zeros([qtile, 1], f32), acc: zeros([qtile, dv], f32) };
+        foreach (zip(k[h].tiles(ktile), v[h].tiles(ktile)) as j => [kt, vt]) merge (st: flashMerge) {
+            let raw = (qt @ f32(kt).transpose()) * scale;
+            let scores = causal ? (qpos.unsqueeze(1) < j * ktile + range(ktile) ? -inf : raw) : raw;
+            let m = maximum(st.m, max(scores, axis: 1, keepdims: true));
+            let p = m == -inf ? 0.0 : exp(scores - m);
+            let c = flashRescale(st.m, m);
+            st = { m: m, l: st.l * c + sum(p, axis: 1, keepdims: true), acc: st.acc * c + p @ f32(vt) };
+        }
+        yield (q.dtype)(st.acc / st.l);
+    };
+    reshape(out, [hq, t, dv])
+}
+
+// FlashDecoding (compiler round 3): attention of one query a head over a long context (a decode step), as this code says. The keys of a
+// key head in `chunks` parts; one group of threads per (key head, part) computes the part's online-softmax state tile by tile for the query
+// heads of that key head (a tile of hq / hk queries); a part's state leaves the group as one tensor [queries, dv + 2] (acc, l, m). The
+// parts' states are then combined by flashMerge, a few numbers per query. s a multiple of chunks, s / chunks of ktile.
+flashDecoding(q: [hq, t, d], k: [hk, s, d], v: [hk, s, dv], chunks = 4, ktile = 32) {
+    assert(t == 1, "flashDecoding(): one query a head (t == 1); flashAttention() takes tiles of queries");
+    let scale = 1.0 / sqrt(f32(d));
+    let group = intdiv(hq, hk);
+    let part = intdiv(s, chunks);
+    let qg = reshape(q, [hk, group, d]);
+    let parts = foreach (zip(k.tiles(1, part), v.tiles(1, part)) as i => [kc, vc]) {
+        let qt = f32(qg[i \ chunks]);
+        let st = { m: full([group, 1], -inf, f32), l: zeros([group, 1], f32), acc: zeros([group, dv], f32) };
+        foreach (zip(reshape(kc, [part, d]).tiles(ktile), reshape(vc, [part, dv]).tiles(ktile)) as [kt, vt]) merge (st: flashMerge) {
+            let scores = (qt @ f32(kt).transpose()) * scale;
+            let m = maximum(st.m, max(scores, axis: 1, keepdims: true));
+            let p = m == -inf ? 0.0 : exp(scores - m);
+            let c = flashRescale(st.m, m);
+            st = { m: m, l: st.l * c + sum(p, axis: 1, keepdims: true), acc: st.acc * c + p @ f32(vt) };
+        }
+        yield concat([st.acc, st.l, st.m], axis: 1);
+    };
+    let byPart = permute(reshape(parts, [hk, chunks, group, dv + 2]), [1, 0, 2, 3]);
+    let total = { m: full([hk, group, 1], -inf, f32), l: zeros([hk, group, 1], f32), acc: zeros([hk, group, dv], f32) };
+    foreach sequential (byPart as pt) {
+        total = flashMerge(total, { m: slice(pt, dv + 1, 1, axis: 2), l: slice(pt, dv, 1, axis: 2), acc: slice(pt, 0, dv, axis: 2) });
+    }
+    let out = reshape(total.acc / total.l, [hq, t, dv]);   // (a line starting with `(` after the loop's `}` would be read as a call of it)
+    (q.dtype)(out)
+}
+
 // a causal depthwise convolution over time (round 94; the short convolution of Mamba and gated delta rule layers): x [b, t, c] after the
 // k - 1 inputs the state holds ([b, c, k - 1]), each channel with its own k taps (weight [c, k]); y[i] = sum_j window[i + j] * weight[j],
 // through silu when asked. The result and the state after the t inputs: { y: [b, t, c], state: [b, c, k - 1] }

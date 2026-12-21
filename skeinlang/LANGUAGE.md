@@ -469,6 +469,10 @@ flash(q: [n, d], k: [m, d], v: [m, d]) => foreach (q.tiles(64) as i => qt) {
 };
 ```
 
+The standard library has this as `flashAttention(q, k, v, causal:, qtile:, ktile:)` over heads, and `flashDecoding(q, k, v, chunks:, ktile:)`
+for one query a head over a long context (skeinlang/std.skein); lowered with kernels each is one generated kernel (README.md, "Generated
+kernels").
+
 A `merge` rule must treat the initial state as an identity: merging it with any state, including another initial state, must give that
 state back. Checked mode tests this alongside the split-versus-in-order comparison. (`exp(scores - m)` needs the same care: the standard
 library's `softmax` and `attention` define it so that a row with only `-inf` scores gives zeros, not NaN.)

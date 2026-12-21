@@ -245,6 +245,24 @@ compiler forms and one written by hand in SkeinLang.
   operations' decompositions compute in Float32 and round their results once (silu, gelu and softplus too since round 2). It is always
   used, also where it is slower than ggml's own kernels today (decode, a training step: runs/compiler/round2.md and the gap ledger
   runs/compiler/gaps.md): those gaps are the compiler's work.
+- **Loops over tiles with a running state** (compiler round 3): what FlashAttention needs. Inside a kernel's row, a `foreach` with state
+  (`sequential`, or a `merge` rule) whose state is tensors (the online softmax's `m`, `l`, `acc` of a tile of queries) is run by the whole
+  group of threads, step after step: the state lives in the group's memory, each step computes its reductions and products there and
+  every thread its share of the new state. A product inside such a loop (`qt @ kt.transpose()`, `p @ vt`: a tile's worth) is computed by
+  the kernel's threads, an element each (plain arithmetic for now; the matrix units of a target are the product's to pick later); a
+  product of whole rows outside such a loop keeps its own kernel as before. A value that costs a transcendental and is read more than
+  once per element (the weights `p` read by `sum` and by the product, the rescaling `c`) is computed once and kept. A loop stays a loop:
+  `gk04`/`gk05`'s scans were being unrolled into one copy of their body per step. The standard library has `flashAttention(q, k, v,
+  causal:, qtile:, ktile:)` (heads, grouped heads, causal) and `flashDecoding(q, k, v, chunks:, ktile:)` (one query a head over a long
+  context: a group per part of the keys, the parts' states combined by `flashMerge`), written as LANGUAGE.md's FlashAttention; lowered
+  with `kernels`, each is one generated kernel on ggml-cuda and ggml-vulkan (`gk15` .. `gk17`, `std_flash_attention`,
+  `std_flash_decoding`). The code says how it runs: tile sizes are its parameters, not hints, and nothing recognises its shape. What the
+  lowering needed for it: `x.tiles(t)` of a graph value is a view (a reshape), not a gather through an offset per element; a tensor of
+  one value made when building is `full()`; a loop position divided by a built-time integer (`(i \ perHead) \ group`: the head of a
+  tile) is known for every element, so indexing with it needs no check when it runs; the scalar constants of a kernel with a loop are
+  written into it (ggml takes 9 operands a node). Not yet: partial tiles (t a multiple of the tile), the `merge` rule used by the
+  compiler to split a loop by itself (flashDecoding writes the split), causal tiles skipped (they are computed and masked), tensor-core
+  and cooperative-matrix products, tiles staged in the group's memory. `Skein\lang\build(..., options: ['kernels' => true])` from PHP.
 - **Shared subexpressions** (round 2, on by default; `SKEIN_NO_CSE=1` off): when a graph is bound, equal primitive operations of equal
   operands are one node (hash-consing in creation order: a recipe's per-layer `cast(positions)` is one cast). Only values: not the
   graph's inputs, constants, callbacks, external nodes, named operations (random bits, slot pools, loops), scatters and slice updates (a

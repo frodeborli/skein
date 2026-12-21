@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// generated kernels (compiler round 3): FlashAttention as the code says it runs: query tiles in parallel (a group of threads each), key tiles
+// one after the other with the running state of the online softmax (m, l, acc: tensors per query tile, in the group's memory), the products
+// of a tile inside the kernel. One kernel; no score matrix. 16 queries and 24 keys in tiles of 4
+//! input q = rng.standard_normal((16, 8)).astype(np.float32)
+//! input k = rng.standard_normal((24, 8)).astype(np.float32)
+//! input v = rng.standard_normal((24, 8)).astype(np.float32)
+//! expect = attention(q, k, v)
+//! tol 1e-5 1e-6
+//! kernels 1
+skein 1;
+
+rescale(old, cur) => cur == -inf ? 0.0 : exp(old - cur);
+
+mergeState(x, y) {
+    let mx = maximum(x.m, y.m);
+    let cx = rescale(x.m, mx);
+    let cy = rescale(y.m, mx);
+    { m: mx, l: x.l * cx + y.l * cy, acc: x.acc * cx + y.acc * cy }
+}
+
+flashAttention(q: f32[n, d], k: f32[m, d], v: f32[m, d], tile = 4) {
+    let scale = 1.0 / sqrt(f32(d));
+    let out = foreach (q.tiles(tile) as qt) {
+        let s = { m: full([tile, 1], -inf, f32), l: zeros([tile, 1], f32), acc: zeros([tile, d], f32) };
+        foreach (zip(k.tiles(tile), v.tiles(tile)) as [kt, vt]) merge (s: mergeState) {
+            let scores = (qt @ kt.transpose()) * scale;
+            let mx = maximum(s.m, max(scores, axis: 1, keepdims: true));
+            let p = exp(scores - mx);
+            let c = rescale(s.m, mx);
+            s = { m: mx, l: s.l * c + sum(p, axis: 1, keepdims: true), acc: s.acc * c + p @ vt };
+        }
+        yield s.acc / s.l;
+    };
+    reshape(out, [n, d])
+}
+
+(q, k, v) => flashAttention(q, k, v)
