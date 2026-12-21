@@ -1503,7 +1503,7 @@ bool gen_kernel_op(const void *ud) { std::lock_guard<std::mutex> lk(g_gen_mu); r
 int64_t gen_rows(const sk_step &s, const std::vector<int64_t> &res_n, const std::vector<int64_t> &op_n, std::string &why);
 /* (vulkan round 1) the same on ggml-vulkan (gen_vulkan.cpp) */
 #ifdef SKEIN_GGML_VULKAN_KERNELS
-struct SkGenVkInfo { uint32_t shared_max, max_invocations, max_groups_x, max_group_x, max_push; int denorm32, infnan32, bda; };
+struct SkGenVkInfo { uint32_t shared_max, max_invocations, max_groups_x, max_group_x, max_push; int denorm32, infnan32, bda, coopmat; };
 extern "C" int skein_genvk_device(ggml_backend_t be, SkGenVkInfo *info, char *err, size_t n);
 extern "C" int skein_genvk_load(ggml_backend_t be, const void *spv, size_t size, int nptrs, void **fn, char *err, size_t n);
 extern "C" int skein_genvk_launch(ggml_backend_t be, void *fn, unsigned grid, ggml_tensor *const *ts, const size_t *offs, int nts, char *err, size_t n);
@@ -5278,7 +5278,9 @@ GenKernel *gen_kernel_get(const sk_step &s, int d, const std::vector<int32_t> &h
 		 * operation (measured: a denormal times 2 and the smallest normal times 0.5 are 0), ggml-vulkan's own kernels as much as these */
 		shmax = (int)vi.shared_max;
 		max_groups = vi.max_groups_x;
-		snprintf(arch, sizeof arch, "%sinfnan", vi.denorm32 ? "denorm," : "");
+		/* (compiler round 3) the device's cooperative matrices, for the products of a kernel that can use them, where the group's memory has room for the operands' copies too */
+		const bool coop = vi.coopmat && attr_i(s, "shared_units", 0) > 0 && attr_i(s, "shared", 0) + attr_i(s, "shared_units", 0) <= (int64_t)vi.shared_max && !getenv("SKEIN_KERNEL_NO_UNITS");
+		snprintf(arch, sizeof arch, "%sinfnan%s", vi.denorm32 ? "denorm," : "", coop ? ",coopmat" : "");
 		const int64_t th = attr_i(s, "threads", 0);
 		if (th > (int64_t)vi.max_invocations || th > (int64_t)vi.max_group_x) { why = "it runs " + std::to_string(th) + " threads a group, " + nm + " allows " + std::to_string(std::min(vi.max_invocations, vi.max_group_x)); return nullptr; }
 		if (8 * (int64_t)held.size() > (int64_t)vi.max_push) { why = "it has " + std::to_string(held.size()) + " operands and results, " + nm + " takes " + std::to_string(vi.max_push / 8) + " (push constants)"; return nullptr; }

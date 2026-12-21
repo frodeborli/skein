@@ -808,7 +808,7 @@ struct Gen {
 	}
 
 	/* (round 3) a value kept in the group's memory: its elements of a row, each computed by one thread */
-	bool keep_shared(const sk_expr *x, const std::string &name0, const std::function<std::string(const Idx &)> &value, const std::function<void(const std::string &)> &units = nullptr)
+	bool keep_shared(const sk_expr *x, const std::string &name0, const std::function<std::string(const Idx &)> &value, const std::function<void(const std::string &)> &units = nullptr, const std::function<void(const std::string &)> &coop = nullptr)
 	{
 		int a = ax.count(x) ? ax[x] : -1;
 		if (a >= 0 && mult.count(x) && mult[x] != 1) { std::string sh; for (int q = 0; q < x->t.ndim; q++) sh += (q ? ", " : "") + std::to_string(x->t.dims[q]); return no(std::string("a value kept per row whose rows a reshape joined (") + op_names[x->op] + " [" + sh + "], rows on axis " + std::to_string(a) + " x " + std::to_string(mult[x]) + ")"); }
@@ -817,7 +817,9 @@ struct Gen {
 		if (M < 0) return no("a value kept per row whose size is known only when it runs");
 		if (M * (ctype(dt) == C_I64 ? 8 : 4) > (1 << 20)) return no("a value of more than 1 MiB per row");
 		const std::string name = sh_alloc(name0, ctname(dt), M, x, ctype(dt) == C_I64 ? 8 : 4);
-		if (units) { line("#ifdef SK_MMA"); units(name); line("#else"); }   /* (the target's matrix units where it has them: product()) */
+		if (units) { line("#if defined(SK_MMA)"); units(name); }   /* (the target's matrix units where it has them: product()) */
+		if (units && coop) { line("#elif defined(SK_COOP)"); coop(name); }
+		if (units) line("#else");
 		line("for (int o = lane; o < " + std::to_string(M) + "; o += " + std::to_string(T) + ") {");
 		ind++; push();
 		std::string v = value(delin("o", x->t, a));
@@ -852,7 +854,9 @@ struct Gen {
 			x = x->in[0];
 		}
 	}
-	bool uses_mma = false;
+	bool uses_mma = false, uses_coop = false;
+	int ncoop = 0;
+	int64_t coop_bytes = 0, coop_pad = 0;
 	bool product(const sk_expr *m)
 	{
 		const sk_expr *A = m->in[0], *B = m->in[1];
@@ -915,6 +919,62 @@ struct Gen {
 				pop(); ind--;
 				line("}");
 			};
+		/* Vulkan's cooperative matrices (VK_KHR_cooperative_matrix; SK_COOP, defined where the device has 16 x 16 x 16 Float16 matrices with a
+		 * Float32 accumulator): they are loaded from memory, so the two operands' elements are first put in the group's memory as Float16
+		 * (a's rows; b's columns as rows), then each subgroup computes blocks of 16 x 16 results, 16 of the inner dimension a step, and stores
+		 * the accumulator into the product's array. A Float32 result for now; else the arithmetic loop */
+		std::function<void(const std::string &)> coop;
+		if (units && dt == SK_FLOAT32 && all * 4 <= (1 << 20))
+			coop = [&, a, R, C, all](const std::string &name) {   /* (sizes that are no multiples of 16: zeros around the copies, the results through a padded array) */
+				const int64_t Rp = (R + 15) / 16 * 16, Cp = (C + 15) / 16 * 16, Kp = (K + 15) / 16 * 16;
+				const int64_t L = all / (R * C), na = L * Rp * Kp, nb = L * Cp * Kp, nc = L * Rp * Cp, nbc = Cp / 16, nbr = Rp / 16;
+				const bool pad = Rp != R || Cp != C;
+				const std::string sKp = std::to_string(Kp), id = std::to_string(ncoop++);
+				const std::string sa = "ca" + id, sb = "cb" + id, sc = pad ? "cc" + id : name;
+				globals += "#ifdef SK_COOP\ngroupshared half " + sa + "[" + std::to_string(na) + "];\ngroupshared half " + sb + "[" + std::to_string(nb) + "];\n" + (pad ? "groupshared float " + sc + "[" + std::to_string(nc) + "];\n" : "") + "#endif\n";
+				coop_bytes = std::max(coop_bytes, 2 * (na + nb) + (pad ? 4 * nc : 0));   /* (counted apart: only a target with the matrices holds them) */
+				uses_coop = true;
+				Idx JA, JB;
+				line("for (int o = lane; o < " + std::to_string(na) + "; o += " + std::to_string(T) + ") {");
+				ind++; push();
+				line("int ea = o % " + sKp + ", ra = (o / " + sKp + ") % " + std::to_string(Rp) + ";");
+				line("bool ina = ra < " + std::to_string(R) + " && ea < " + std::to_string(K) + ";");
+				line("ea = min(ea, " + std::to_string(K - 1) + ");");
+				line("int oa = ((o / " + std::to_string(Rp * Kp) + ") * " + std::to_string(R) + " + min(ra, " + std::to_string(R - 1) + ")) * " + std::to_string(C) + ";");
+				operands(delin("oa", m->t, a), "ea", JA, JB);
+				line(sa + "[o] = ina ? half(" + opnd(m, 0, JA, SK_FLOAT32) + ") : half(0.0f);");
+				pop(); ind--;
+				line("}");
+				line("for (int o = lane; o < " + std::to_string(nb) + "; o += " + std::to_string(T) + ") {");
+				ind++; push();
+				line("int eb = o % " + sKp + ", cb = (o / " + sKp + ") % " + std::to_string(Cp) + ";");
+				line("bool inb = cb < " + std::to_string(C) + " && eb < " + std::to_string(K) + ";");
+				line("eb = min(eb, " + std::to_string(K - 1) + ");");
+				line("int ob = (o / " + std::to_string(Cp * Kp) + ") * " + std::to_string(R * C) + " + min(cb, " + std::to_string(C - 1) + ");");
+				operands(delin("ob", m->t, a), "eb", JA, JB);
+				line(sb + "[o] = inb ? half(" + opnd(m, 1, JB, SK_FLOAT32) + ") : half(0.0f);");
+				pop(); ind--;
+				line("}");
+				line("GroupMemoryBarrierWithGroupSync();");
+				line("for (int blk = int(sk_subgroup()); blk < " + std::to_string(L * nbc * nbr) + "; blk += " + std::to_string((T + 31) / 32) + ") {");
+				ind++;
+				line("int bc = blk % " + std::to_string(nbc) + ", br = (blk / " + std::to_string(nbc) + ") % " + std::to_string(nbr) + ", ld = blk / " + std::to_string(nbc * nbr) + ";");
+				line("var cacc = linalg.CoopMat<float, MemoryScope.Subgroup, 16, 16, linalg.CoopMatMatrixUse.MatrixAccumulator>(0.0f);");
+				line("for (int k0 = 0; k0 < " + sKp + "; k0 += 16) {");
+				ind++;
+				line("let ma = linalg.coopMatLoad<half, MemoryScope.Subgroup, 16, 16, linalg.CoopMatMatrixUse.MatrixA, linalg.CoopMatMatrixLayout.RowMajor, " + std::to_string(na) + ">(" + sa + ", uint((ld * " + std::to_string(Rp) + " + br * 16) * " + sKp + " + k0), " + sKp + "u);");
+				line("let mb = linalg.coopMatLoad<half, MemoryScope.Subgroup, 16, 16, linalg.CoopMatMatrixUse.MatrixB, linalg.CoopMatMatrixLayout.ColumnMajor, " + std::to_string(nb) + ">(" + sb + ", uint((ld * " + std::to_string(Cp) + " + bc * 16) * " + sKp + " + k0), " + sKp + "u);");
+				line("cacc = linalg.coopMatMulAdd<float, false, half, half, float, MemoryScope.Subgroup, 16, 16, 16>(ma, mb, cacc);");
+				ind--;
+				line("}");
+				line("cacc.Store<linalg.CoopMatMatrixLayout.RowMajor, " + std::to_string(pad ? nc : all) + ">(" + sc + ", uint((ld * " + std::to_string(Rp) + " + br * 16) * " + std::to_string(Cp) + " + bc * 16), " + std::to_string(Cp) + "u);");
+				ind--;
+				line("}");
+				if (pad) {
+					line("GroupMemoryBarrierWithGroupSync();");
+					line("for (int o = lane; o < " + std::to_string(all) + "; o += " + std::to_string(T) + ") " + name + "[o] = " + sc + "[((o / " + std::to_string(R * C) + ") * " + std::to_string(Rp) + " + (o / " + std::to_string(C) + ") % " + std::to_string(R) + ") * " + std::to_string(Cp) + " + o % " + std::to_string(C) + "];");
+				}
+			};
 		return keep_shared(m, "pr" + std::to_string(nreductions++), [&](const Idx &MI) {
 			line("float acc = 0.0f;");
 			line("for (int e = 0; e < " + std::to_string(K) + "; e++) {");
@@ -925,7 +985,7 @@ struct Gen {
 			pop(); ind--;
 			line("}");
 			return rnd(dt, "acc");
-		}, units);
+		}, units, coop);
 	}
 	/* (round 3) the values among `nodes` (in the order they were made) to compute once per row and keep in the group's memory, where the code has
 	 * products or a loop the group runs: a value read at least twice per element by what follows (a product reads each element of an operand once
@@ -1330,6 +1390,7 @@ struct Gen {
 	}
 }
 )SK" + "#endif\n";
+		if (uses_coop) s += "#ifdef SK_COOP\nuint sk_subgroup() { return spirv_asm { OpCapability GroupNonUniform; result:$$uint = OpLoad builtin(SubgroupId:uint); }; }\n#endif\n";
 		/* NumPy's divmod (the reference backend's), in float */
 		s += "float sk_fmodp(float a, float b) { if (b == 0.0f) return fmod(a, b); float m = fmod(a, b); if (m != 0.0f) { if ((b < 0.0f) != (m < 0.0f)) m += b; } else m = asfloat(asuint(b) & 0x80000000u); return m; }\n";
 		s += "float sk_fdiv(float a, float b) { if (b == 0.0f) return a / b; float m = fmod(a, b); float d = (a - m) / b; if (m != 0.0f) { if ((b < 0.0f) != (m < 0.0f)) d -= 1.0f; } float fl; if (d != 0.0f) { fl = floor(d); if (d - fl > 0.5f) fl += 1.0f; } else fl = asfloat(asuint(a / b) & 0x80000000u); return fl; }\n";
@@ -1340,6 +1401,24 @@ struct Gen {
 		}
 		if (uses_sub0) s += "float sk_sub0(float x) { __target_switch { case cuda: __intrinsic_asm \"($0 - $0)\"; } }\n";
 		if (uses_erf) s += "float sk_erf(float x) { __target_switch { case cuda: __intrinsic_asm \"erff($0)\"; } }\n";
+		if (uses_coop) {
+			/* The group's arrays with the matrices in use: each a multiple of 16 elements, a value alone followed by 15 more. Measured on
+			 * NVIDIA's driver 580 (RTX 3090): a cooperative matrix loaded from or stored to the group's memory hangs the device when the
+			 * arrays declared before it leave it at an offset that is no multiple of 16 bytes (arrays of 1, 2, 3, 5, 6 Float32 elements
+			 * hung; of 4, 8, 12, 16 did not). SK_SH rounds only where the matrices are compiled in */
+			s += "#ifdef SK_COOP\n#define SK_SH(n) (((n) + 15) / 16 * 16)\n#else\n#define SK_SH(n) (n)\n#endif\n";
+			size_t p0 = 0;
+			while (p0 < globals.size()) {
+				size_t e = globals.find('\n', p0);
+				std::string ln = globals.substr(p0, e - p0);
+				p0 = e + 1;
+				size_t a0 = ln.find('[');
+				if (ln.compare(0, 12, "groupshared ")) s += ln + "\n";
+				else if (a0 != std::string::npos) s += ln.substr(0, a0 + 1) + "SK_SH(" + ln.substr(a0 + 1, ln.find(']') - a0 - 1) + ")" + ln.substr(ln.find(']')) + "\n";
+				else s += ln + "\n#ifdef SK_COOP\n" + ln.substr(0, ln.size() - 1) + "_pad[15];\n#endif\n";
+				if (!ln.compare(0, 12, "groupshared ")) coop_pad += 15 * 8;
+			}
+		} else
 		s += globals;
 		s += "[shader(\"compute\")]\n[numthreads(" + std::to_string(T) + ", 1, 1)]\n";
 		s += "void skein_kernel(uint3 sk_group : SV_GroupID, uint3 sk_thread : SV_GroupThreadID, SK_PARAMS)\n{\n";
@@ -1459,7 +1538,7 @@ bool node_of(sk_context *ctx, Gen &g, std::vector<sk_expr *> &outs, const char *
 		imult.push_back(it->second.second);
 		istat.push_back(Gen::per_row(x->t, sym));
 	}
-	std::vector<sk_attr> at(11);
+	std::vector<sk_attr> at(12);
 	memset(at.data(), 0, sizeof(sk_attr) * at.size());
 	at[0].name = "source"; at[0].kind = SK_ATTR_STRING; at[0].u.s = src.c_str();
 	at[1].name = "entry"; at[1].kind = SK_ATTR_STRING; at[1].u.s = "skein_kernel";
@@ -1471,6 +1550,7 @@ bool node_of(sk_context *ctx, Gen &g, std::vector<sk_expr *> &outs, const char *
 	at[7].name = "out_dtypes"; at[7].kind = SK_ATTR_INTS; at[7].u.ints.data = odts.data(); at[7].u.ints.count = odts.size();
 	at[8].name = "in_mult"; at[8].kind = SK_ATTR_INTS; at[8].u.ints.data = imult.data(); at[8].u.ints.count = imult.size();
 	at[10].name = "splits"; at[10].kind = SK_ATTR_INT; at[10].u.i = g.S;
+	at[11].name = "shared_units"; at[11].kind = SK_ATTR_INT; at[11].u.i = g.coop_bytes ? g.coop_bytes + g.coop_pad : 0;   /* (more of the group's memory where the target's matrix units are used: the operands' copies and the arrays' rounding) */
 	at[9].name = "in_static"; at[9].kind = SK_ATTR_INTS; at[9].u.ints.data = istat.data(); at[9].u.ints.count = istat.size();
 	std::vector<sk_dtype> odt;
 	std::vector<int32_t> ond;
@@ -1742,7 +1822,8 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 				for (const sk_expr *u : users[o]) if (!reg0.count(u) && pos[u] >= place) later = true;
 				if (!later && place > kv.second) fused += bytes(o) * (double)(place - kv.second);
 			}
-			if (fused > unfused) w0 = "its memory over time would exceed the unfused nodes: results read far apart (one node holds them until the last reader), or operands held until the kernel";
+			static const bool rule_off = getenv("SKEIN_FUSE_MEMORY_RULE") && !atoi(getenv("SKEIN_FUSE_MEMORY_RULE"));   /* (a measuring switch: SKEIN_FUSE_MEMORY_RULE=0 forms the groups the rule declines) */
+			if (fused > unfused && !rule_off) w0 = "its memory over time would exceed the unfused nodes: results read far apart (one node holds them until the last reader), or operands held until the kernel";
 		}
 		/* at a run's sizes: the group made again over stand-ins of its operands whose sizes the graph knows only when it runs, every node of
 		 * the sizes the run gives it (the kernel is made for them; its operands are the graph's nodes: real) */
@@ -2046,6 +2127,8 @@ SK_API sk_status sk_kernel_compile(const char *source, const char *entry, const 
 	pre += !strcmp(target->target, "spirv") ? "#define SK_SREM(a, b) ((a) - ((a) / (b)) * (b))\n" : "#define SK_SREM(a, b) ((a) % (b))\n";
 	/* (compiler round 3) the target's matrix units, where a kernel's products can use them (Gen::product): CUDA's tensor cores from compute capability 8.0 */
 	if (!strcmp(target->target, "cuda") && target->arch && !strncmp(target->arch, "sm_", 3) && atoi(target->arch + 3) >= 80) pre += "#define SK_MMA 1\n";
+	/* Vulkan's cooperative matrices: where the backend says the device has them ("coopmat" among the features) */
+	if (!strcmp(target->target, "spirv") && target->arch && strstr(target->arch, "coopmat")) pre += "#define SK_COOP 1\n";
 	/* the line after the header: the label; the macros go after the helper functions' line (sk_rb is used by the reads) */
 	size_t at = src.find("float sk_max");
 	if (at == std::string::npos) return fail(SK_E_VALUE, "sk_kernel_compile(): the source's helpers are missing");

@@ -806,7 +806,7 @@ What a domain needs is a library module built from general features. Ideas kept 
   - The sum of the pools is the program's maximum memory, known before it runs, which fits the Project's budgets.
 - **Loops compiled to kernels** (Frode, 2026-11-20; started 2026-12-08, the compiler track). A tiled `foreach` whose sizes are known
   when building compiles to one GPU kernel: the outer parallel `foreach` becomes the thread blocks; the inner `merge` or sequential loop
-  a loop inside the kernel, its state in registers or shared memory; products of tiles (`qt @ kt.transpose()`) use the tensor cores. The
+  a loop inside the kernel, its state in registers or shared memory; products of tiles (`qt @ kt.transpose()`) of Float16 values use the tensor cores on CUDA and cooperative matrices on Vulkan. The
   code is generated in Slang (above, "How it compiles": one generator for every backend, Slang decided over CUDA C through NVRTC),
   launched as a part of a split ggml-cuda graph (later through pjrt's custom call too). Until it covers tiles with products and `merge`
   state, `flash.skein` (fl01) is correct but not FlashAttention-fast: it is lowered onto libskein's graph operations (on

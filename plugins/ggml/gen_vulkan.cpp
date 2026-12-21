@@ -124,7 +124,7 @@ std::string subgroup_why(const Api *a, VkPhysicalDevice pd)
 struct Pipe { VkPipeline pipe; VkPipelineLayout layout; int nptrs; };
 
 /* the Vulkan capabilities a module names, and the features that give them (SPIR-V capability numbers) */
-bool caps_ok(const void *spv, size_t size, const VkPhysicalDeviceFeatures2 &f, const VkPhysicalDeviceVulkan12Features &f12, const std::string &sg_why, std::string &why)
+bool caps_ok(const void *spv, size_t size, const VkPhysicalDeviceFeatures2 &f, const VkPhysicalDeviceVulkan12Features &f12, const std::string &sg_why, bool coopmat, std::string &why)
 {
 	const uint32_t *w = (const uint32_t *)spv;
 	size_t n = size / 4;
@@ -144,6 +144,9 @@ bool caps_ok(const void *spv, size_t size, const VkPhysicalDeviceFeatures2 &f, c
 			case 11: need = f.features.shaderInt64 ? nullptr : "shaderInt64"; break;
 			case 22: need = f.features.shaderInt16 ? nullptr : "shaderInt16"; break;
 			case 39: need = f12.shaderInt8 ? nullptr : "shaderInt8"; break;
+			case 5345: need = f12.vulkanMemoryModel ? nullptr : "vulkanMemoryModel"; break;   /* (a module with cooperative matrices is of the Vulkan memory model) */
+			case 5346: need = f12.vulkanMemoryModelDeviceScope ? nullptr : "vulkanMemoryModelDeviceScope"; break;
+			case 6022: need = coopmat ? nullptr : "cooperative matrices (VK_KHR_cooperative_matrix, enabled by ggml-vulkan)"; break;   /* CooperativeMatrixKHR: a product on the matrix units */
 			default: why = "the kernel needs SPIR-V capability " + std::to_string(c); return false;
 			}
 			if (c == 5347 && !f12.bufferDeviceAddress) need = "bufferDeviceAddress";
@@ -159,6 +162,7 @@ bool caps_ok(const void *spv, size_t size, const VkPhysicalDeviceFeatures2 &f, c
 struct SkGenVkInfo {
 	uint32_t shared_max, max_invocations, max_groups_x, max_group_x, max_push;
 	int denorm32, infnan32, bda;
+	int coopmat;   /* (compiler round 3) cooperative matrices of 16 x 16 x 16 Float16 with a Float32 accumulator, enabled on ggml-vulkan's device */
 };
 
 /* the limits and features of the ggml-vulkan device `be` that decide what kernels it can run. 0 on success, else err says why */
@@ -185,6 +189,7 @@ extern "C" int skein_genvk_device(ggml_backend_t be, SkGenVkInfo *info, char *er
 	info->denorm32 = p12.shaderDenormPreserveFloat32 ? 1 : 0;
 	info->infnan32 = p12.shaderSignedZeroInfNanPreserveFloat32 ? 1 : 0;
 	info->bda = f12.bufferDeviceAddress && c->device->buffer_device_address ? 1 : 0;
+	info->coopmat = c->device->fp16 && c->device->coopmat_support && c->device->coopmat_support_16x16x16_f32acc ? 1 : 0;
 	return 0;
 }
 
@@ -200,7 +205,7 @@ extern "C" int skein_genvk_load(ggml_backend_t be, const void *spv, size_t size,
 	VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12 };
 	a->getFeat2(pd, &f2);
 	std::string why;
-	if (!caps_ok(spv, size, f2, f12, subgroup_why(a, pd), why)) { snprintf(err, n, "%s", why.c_str()); return 1; }
+	if (!caps_ok(spv, size, f2, f12, subgroup_why(a, pd), c->device->fp16 && c->device->coopmat_support && c->device->coopmat_support_16x16x16_f32acc, why)) { snprintf(err, n, "%s", why.c_str()); return 1; }
 	VkDevice dev = (VkDevice)c->device->device;
 	VkShaderModuleCreateInfo mi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, size, (const uint32_t *)spv };
 	VkShaderModule mod;
