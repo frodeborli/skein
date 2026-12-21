@@ -166,3 +166,22 @@ t('generator: prewarm is off with the option prewarm => false and with SKEIN_NO_
     Skein\reset_async();
     check($made === [0, 0] && $off->prewarmPlans === 0 && !$off->stats()['plans'] && !$env->stats()['plans'], 'no plan prepared: ' . json_encode($made));
 });
+
+/* (issue #7, regression) without a pause target (pauseMs 0, the default) a prompt that runs while others decode does not read the batcher's pass
+ * times: turnPiece() read Project::stats(), a document of every plan, up to four times a second on the thread that runs every fiber, for a target
+ * there was not (27B, 16 slots, c16, prewarm's 71 plans: 105-116 tok/s against 120 without prewarm). With a target it reads them */
+t('generator: without a pause target the pass times are not read while others decode; with one they are (ggml-cpu)', function () use ($prewarmLoop, $prewarmGen) {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
+    $read = [];
+    foreach (['none' => [], 'target' => ['pauseMs' => 1000]] as $k => $opts) {
+        $g = $prewarmGen($opts);
+        Skein\setup_async(fn($s) => Fiber::suspend($s));
+        $prewarmLoop([
+            new Fiber(function () use ($g) { foreach ($g->generate([5, 6, 7], 40) as $_) {} }),
+            new Fiber(function () use ($g) { foreach ($g->generate(array_map(fn($i) => 5 + ($i * 7) % 90, range(1, 300)), 2) as $_) {} }),
+        ]);
+        Skein\reset_async();
+        $read[$k] = (new ReflectionProperty($g, 'passAt'))->getValue($g) > 0;
+    }
+    check($read === ['none' => false, 'target' => true], 'the pass times read: ' . json_encode($read));
+});

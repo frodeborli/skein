@@ -1406,7 +1406,7 @@ final class Generator
             while ($p * 2 <= $t) $p *= 2;
             return $p;
         }
-        if ($this->decoding > 0 && $t > self::PIECE) $t = min($t, $this->turnPiece());
+        if ($this->pauseMs > 0 && $this->decoding > 0 && $t > self::PIECE) $t = min($t, $this->turnPiece());   // (no target: the stats are not read)
         return $t === $this->chunk || $t < self::PIECE ? $t : $t - $t % self::PIECE;
     }
 
