@@ -263,6 +263,10 @@ compiler forms and one written by hand in SkeinLang.
   written into it (ggml takes 9 operands a node). Not yet: partial tiles (t a multiple of the tile), the `merge` rule used by the
   compiler to split a loop by itself (flashDecoding writes the split), causal tiles skipped (they are computed and masked), tensor-core
   and cooperative-matrix products, tiles staged in the group's memory. `Skein\lang\build(..., options: ['kernels' => true])` from PHP.
+  Measured (RTX 3090, Float32, against the attention operation = ggml's flash attention; 2026-12-21): prefill 9 heads 64 x 64 keys
+  1.1x its time on CUDA (0.8x on Vulkan), 256 x 256 2.1x (1.4x), 512 x 512 causal 3.3x (3.5x), 16 heads 1024 x 1024 causal 6.3x (5.6x);
+  decode (24 heads over 4, dimension 256) 2.7x at 256 keys, 2.3x at 2k, 1.3x at 8k in 32 parts (Vulkan 2.1x, 1.6x, 1.0x). Correct
+  everywhere; the distance at the large sizes is the scalar products' memory access and the causal tiles computed and masked.
 - **Shared subexpressions** (round 2, on by default; `SKEIN_NO_CSE=1` off): when a graph is bound, equal primitive operations of equal
   operands are one node (hash-consing in creation order: a recipe's per-layer `cast(positions)` is one cast). Only values: not the
   graph's inputs, constants, callbacks, external nodes, named operations (random bits, slot pools, loops), scatters and slice updates (a
