@@ -34,6 +34,16 @@ Fastest is the default; deterministic sums stay opt-in.
   (`<cache>/kernels/<hash>.cost`). A kernel the code asked for (a SkeinLang loop lowered with kernels) is not measured: it runs as written.
   `SKEIN_FUSE_MEASURE=0` forms every claimed group (the tests of the kernels themselves). What it cannot see is what a kernel does to its
   surroundings; measuring a plan with and without its kernels over its first runs is the form that can, and is not built.
+- A kernel of element-wise rows reads its operands once (2026-12-21): each element a thread needs is read into a register at the kernel's
+  start, the reductions and results are computed from registers, and nothing is read between the barriers or after a store. A thread
+  waits for each read in turn, and after a store the compiler must read again (an operand and a result may be the same memory, as far
+  as it knows): add + rms_norm read their operands three times and their constants once an element. Measured on an RTX 3090 inside a
+  captured run (16 rows of 1024): 3.1 us a launch before, 1.5 after; the operations apart 3.1. Several reductions a row over a multiple
+  of 32 elements (the q and k norms: 16 and 8 results of 128) are joined warp by warp instead of one thread a result reading its
+  elements in turn. A value of another lane is exchanged with the whole warp named (`__shfl_sync` on CUDA): Slang's `WaveReadLaneAt`
+  keeps the mask of active lanes with a vote at every branch (7.1 us a launch against 2.3 in a loop). `SKEIN_KERNEL_NO_HOIST=1`: the
+  reads where the values are used, as before (measuring). Decode of 16 rows of Qwen3-0.6B: the step with every kernel formed 4.42 ->
+  4.12 ms, with the cost model choosing 4.07, without fusion 4.22.
 - The backend's own operations stay whole: `sk_backend.own_steps` names the steps a backend computes inside an operation of its own that
   spans several (ggml: skein-std's Argmax, with the head's product before it on CUDA), and fusion leaves them. A kernel over two steps of
   such an operation hid it from the backend: a decode step of 16 rows of Qwen3-0.6B took 6.3 ms, 4.2 without fusion.

@@ -393,7 +393,92 @@ struct Gen {
 		std::string v = "i" + std::to_string(++nv);
 		line("int " + v + " = " + e + ";");
 		memo.back()[k] = v;
+		ixdef[v] = e;
 		return v;
+	}
+	/* ---- (round 5) the operands read once ----
+	 * A kernel of element-wise rows (no loop with state, no product) reads each element of its operands that a thread needs ONCE, at its start,
+	 * into the thread's registers; the reductions and the results are then computed from registers and nothing is read between the barriers
+	 * or after a store. Why: a thread waits for each read in turn, and a store ends the compiler's knowledge of what was read (an operand
+	 * and a result may be the same memory, as far as it knows), so the three loops of add + rms_norm read the same elements three times
+	 * and their constants once an element: measured on an RTX 3090 inside a captured run, 3.1 us a launch against 1.5 with one read
+	 * (the operations apart: 3.1). The loops over a row that share their trip (the first such loop's count and step, at most 16 elements a
+	 * thread) are written over `it`, the thread's it-th element; the reads go to a prologue as they are met (hoist_load), kept per operand
+	 * and index. SKEIN_KERNEL_NO_HOIST=1: as before (measuring). */
+	bool hoist_on = false, in_dom = false;
+	int64_t dom_C = 0, dom_stride = 0, dom_P = 0;
+	size_t pro_at = 0;
+	int nreg = 0;
+	int64_t reg_elems = 0;
+	std::map<std::string, std::string> ixdef, hoisted;
+	std::string pro_decl, pro_scalar, pro_loop;
+	void loop_open(int64_t C, int64_t stride)
+	{
+		in_dom = false;
+		if (hoist_on) {
+			if (!dom_C) { int64_t P = (C + stride - 1) / stride; if (P <= 16) { dom_C = C; dom_stride = stride; dom_P = P; } else dom_C = -1; }
+			in_dom = dom_C == C && dom_stride == stride;
+		}
+		if (in_dom) line("for (int it = 0; it < " + std::to_string(dom_P) + "; it++) { int e = lane + it * " + std::to_string(stride) + ";" + (C % stride ? " if (e >= " + std::to_string(C) + ") break;" : ""));
+		else line("for (int e = lane; e < " + std::to_string(C) + "; e += " + std::to_string(stride) + ") {");
+		ind++; push();
+	}
+	void loop_close() { pop(); ind--; line("}"); in_dom = false; }
+	/* an index expression with the names ix() gave written out: over e and row only (has_e: e is in it), or false */
+	bool expand_ix(std::string &s, bool &has_e, int depth = 0)
+	{
+		std::string r;
+		for (size_t i = 0; i < s.size();) {
+			if (!isalpha((unsigned char)s[i]) && s[i] != '_') { r += s[i++]; continue; }
+			size_t j = i;
+			while (j < s.size() && (isalnum((unsigned char)s[j]) || s[j] == '_')) j++;
+			std::string id = s.substr(i, j - i);
+			i = j;
+			if (id == "e") { has_e = true; r += id; continue; }
+			if (id == "row") { r += id; continue; }
+			auto it = ixdef.find(id);
+			if (it == ixdef.end() || depth > 8) return false;
+			std::string d = it->second;
+			if (!expand_ix(d, has_e, depth + 1)) return false;
+			r += "(" + d + ")";
+		}
+		s = r;
+		return true;
+	}
+	/* the register that holds operand k at index I, its read added to the prologue; "" where it is read in place (an index that depends on
+	 * a value, the registers full) */
+	std::string hoist_load(int k, const sk_expr *x, const Idx &I)
+	{
+		Idx J = I;
+		bool has_e = false;
+		for (std::string &q : J) if (!expand_ix(q, has_e)) return "";
+		std::string key = std::to_string(k);
+		for (const std::string &q : J) key += "," + q;
+		auto it = hoisted.find(key);
+		if (it != hoisted.end()) return it->second;
+		if (reg_elems + (has_e ? dom_P : 1) > 96) return "";
+		std::string saved, lines;
+		std::swap(saved, body);
+		const int si = ind;
+		ind = has_e ? 2 : 1;
+		push();
+		std::string ld = "LD_" + std::to_string(k) + "(" + lin(J, x->t) + ")";
+		pop();
+		ind = si;
+		std::swap(lines, body);
+		std::swap(saved, body);
+		std::string r = "r" + std::to_string(nreg++);
+		const char *ct = ctname(leaves[(size_t)k].dtype);
+		if (has_e) {
+			pro_decl += std::string("\t") + ct + " " + r + "[" + std::to_string(dom_P) + "];\n";
+			pro_loop += lines + "\t\t" + r + "[it] = " + ld + ";\n";
+			r += "[it]";
+			reg_elems += dom_P;
+		} else {
+			pro_scalar += lines + "\t" + ct + " " + r + " = " + ld + ";\n";
+			reg_elems++;
+		}
+		return hoisted[key] = r;
 	}
 	std::string mul(const std::string &a, int64_t m) { if (a == "0" || m == 0) return "0"; if (m == 1) return a; if (is_lit(a)) return std::to_string(std::stoll(a) * m); return a + " * " + std::to_string(m); }
 	std::string add(const std::string &a, const std::string &b) { if (a == "0") return b; if (b == "0") return a; if (is_lit(a) && is_lit(b)) return std::to_string(std::stoll(a) + std::stoll(b)); return "(" + a + " + " + b + ")"; }
@@ -505,6 +590,7 @@ struct Gen {
 			}
 			if (x->op == SKOP_INPUT && !top_level_leaf(x)) { no("an input of a scan's body it does not know"); return "0"; }
 			int k = leaf(x, dt);
+			if (in_dom && binds.empty() && why.empty()) { std::string h = hoist_load(k, x, I); if (!h.empty()) return h; }
 			return "LD_" + std::to_string(k) + "(" + lin(I, x->t) + ")";
 		}
 		auto O = [&](uint32_t k, int want) { return opnd(x, k, bc(I, x, x->in[k]), want); };
@@ -728,18 +814,16 @@ struct Gen {
 			line("{");
 			ind++; push();
 			line(std::string(ct) + " acc = " + identity(m->op, dt) + ";");
-			line("for (int e = lane; e < " + std::to_string(K) + "; e += " + std::to_string(T) + ") {");
-			ind++; push();
+			loop_open(K, T);
 			Idx MI((size_t)m->t.ndim, "0");
 			if (a >= 0) MI[(size_t)a] = "row";
 			std::string v = opnd(m, 0, xidx(MI, delin("e", kt, -1)), dt);
 			line("acc = " + combine(m->op, dt, "acc", v) + ";");
-			pop(); ind--;
-			line("}");
+			loop_close();
 			if (ctype(dt) == C_F || ctype(dt) == C_I32) {
 				/* (round 2) within each warp of 32 by exchanging registers (a butterfly: every lane ends with the warp's result), then the warps'
 				 * results by the first warp: two barriers, where the tree over the group took one per level */
-				const std::string sh = "sh_" + name, bf = "for (int s = 16; s > 0; s >>= 1) acc = " + combine(m->op, dt, "acc", "WaveReadLaneAt(acc, (lane & 31) ^ s)") + ";";
+				const std::string sh = "sh_" + name, bf = "for (int s = 16; s > 0; s >>= 1) acc = " + combine(m->op, dt, "acc", "sk_shfl(acc, (lane & 31) ^ s)") + ";";
 				line(bf);
 				line("if ((lane & 31) == 0) " + sh + "[lane >> 5] = acc;");
 				line("GroupMemoryBarrierWithGroupSync();");
@@ -753,6 +837,27 @@ struct Gen {
 			line(name + " = " + (sum16 ? rnd(dt, "sh_" + name + "[0]") : "sh_" + name + "[0]") + ";");
 			pop(); ind--;
 			line("}");
+		} else if (hoist_on && (ctype(dt) == C_F || ctype(dt) == C_I32) && K % 32 == 0 && M * (K / 32) <= 4096 && M * K < ((int64_t)1 << 30)) {
+			/* (round 5) several results a row, each over a multiple of 32 elements: the group's threads take the row's M * K reduced
+			 * elements in turn, each warp's 32 are of one result and joined by exchanging registers, the warps' parts are kept in the
+			 * group's memory and each result is joined from its K / 32 parts by one thread. Before, thread o read the K elements of
+			 * result o one after the other and the other threads waited: the q and k norms of a decode step (16 and 8 results of 128
+			 * elements a row) ran 16 and 8 of their 256 threads, each waiting for 128 reads in turn */
+			const int64_t KW = K / 32;
+			const std::string part = "sh_" + name + "p";
+			globals += "groupshared " + std::string(ct) + " " + part + "[" + std::to_string(M * KW) + "];\n";
+			shared_bytes += M * KW * 4;
+			name = sh_alloc(name, ct, M, m, 4);
+			loop_open(M * K, T);
+			Idx MI = delin(ix("(e) / " + std::to_string(K)), m->t, a);
+			std::string v = opnd(m, 0, xidx(MI, delin(ix("(e) % " + std::to_string(K)), kt, -1)), dt);
+			line(std::string(ct) + " acc = " + v + ";");
+			line("for (int s = 16; s > 0; s >>= 1) acc = " + combine(m->op, dt, "acc", "sk_shfl(acc, (lane & 31) ^ s)") + ";");
+			line("if ((lane & 31) == 0) " + part + "[(e) / 32] = acc;");
+			loop_close();
+			line("GroupMemoryBarrierWithGroupSync();");
+			line("for (int o = lane; o < " + std::to_string(M) + "; o += " + std::to_string(T) + ") { " + ct + " acc = " + identity(m->op, dt) + "; for (int j = 0; j < " + std::to_string(KW) + "; j++) acc = " + combine(m->op, dt, "acc", part + "[o * " + std::to_string(KW) + " + j]") + "; " + name + "[o] = " + (sum16 ? rnd(dt, "acc") : std::string("acc")) + "; }");
+			line("GroupMemoryBarrierWithGroupSync();");
 		} else {
 			if (M * (ctype(dt) == C_I64 ? 8 : 4) > (1 << 20)) return no("a reduction of more than 1 MiB per row");
 			name = sh_alloc(name, ct, M, m, ctype(dt) == C_I64 ? 8 : 4);
@@ -1329,6 +1434,12 @@ struct Gen {
 		T = 32;
 		while (T < 256 && (int64_t)T * 4 < W) T *= 2;
 		/* the code: the reductions and scans in order, then the outputs */
+		{
+			bool tiled = false;
+			for (const sk_expr *x : order) if (x->op == SKOP_MATMUL || x->op == SKOP_SCAN) tiled = true;
+			hoist_on = !tiled && !getenv("SKEIN_KERNEL_NO_HOIST");
+			pro_at = body.size();
+		}
 		push();
 		std::set<const sk_expr *> keep;
 		{   /* (only where the code has a product or a loop the group runs: the kernels of element-wise rows stay as they were) */
@@ -1355,14 +1466,17 @@ struct Gen {
 			const sk_expr *o = outs[j];
 			int64_t C = row_elems(j);
 			if (C < 0) return no("an output whose elements per row are known only when it runs");
-			line("for (int e = lane; e < " + std::to_string(C) + "; e += " + std::to_string((int64_t)T * S) + ") {");
-			ind++; push();
+			loop_open(C, (int64_t)T * S);
 			Idx I = delin("e", o->t, oax[j], "row");
 			line("ST_" + std::to_string(j) + "(row * " + std::to_string(C) + " + e, " + val(o, I, o->t.dtype) + ");");
-			pop(); ind--;
-			line("}");
+			loop_close();
 		}
 		pop();
+		if (!hoisted.empty()) {
+			std::string pro = pro_decl + pro_scalar;
+			if (!pro_loop.empty()) pro += "\tfor (int it = 0; it < " + std::to_string(dom_P) + "; it++) { int e = lane + it * " + std::to_string(dom_stride) + ";" + (dom_C % dom_stride ? " if (e >= " + std::to_string(dom_C) + ") break;" : "") + "\n" + pro_loop + "\t}\n";
+			body.insert(pro_at, pro);
+		}
 		if (!why.empty()) return false;
 		if (leaves.size() + outs.size() > 32) return no("more than 32 operands and results");
 		return true;
@@ -1399,6 +1513,12 @@ struct Gen {
 			s += T + " sk_idiv_" + T + "(" + T + " a, " + T + " b) { if (b == " + T + "(0)) return " + T + "(0); " + T + " q = a / b; if ((SK_SREM(a, b) != " + T + "(0)) && ((a < " + T + "(0)) != (b < " + T + "(0)))) q -= " + T + "(1); return q; }\n";
 			s += T + " sk_imod_" + T + "(" + T + " a, " + T + " b) { if (b == " + T + "(0)) return " + T + "(0); " + T + " r = SK_SREM(a, b); if (r != " + T + "(0) && ((r < " + T + "(0)) != (b < " + T + "(0)))) r += b; return r; }\n";
 		}
+		/* (round 5) a value of another lane of the warp. On CUDA with the whole warp named: Slang's WaveReadLaneAt keeps the mask of the
+		 * lanes that reached the call, which it makes with a vote at every branch on the way (the reduction of several results a row,
+		 * its exchange inside a loop: 7.1 us a launch against 1.9 with this, RTX 3090). Every exchange here is run by whole warps */
+		if (body.find("sk_shfl(") != std::string::npos)
+			for (const char *t : { "float", "int" })
+				s += std::string(t) + " sk_shfl(" + t + " x, int l) { __target_switch { case cuda: __intrinsic_asm \"__shfl_sync(0xffffffffu, $0, $1)\"; default: return WaveReadLaneAt(x, l); } }\n";
 		if (uses_sub0) s += "float sk_sub0(float x) { __target_switch { case cuda: __intrinsic_asm \"($0 - $0)\"; } }\n";
 		if (uses_erf) s += "float sk_erf(float x) { __target_switch { case cuda: __intrinsic_asm \"erff($0)\"; } }\n";
 		if (uses_coop) {
