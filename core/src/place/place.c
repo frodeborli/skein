@@ -876,6 +876,10 @@ typedef struct {
 	uint64_t *xmem;                    /* nd x M x M: what the decompositions of the block need beyond that on device d (NULL: nothing) */
 	uint64_t *xfig;                    /* (compiler round 8, decision 45) nd x M x M: the block's working memory on device d as its backend laid its program
 	                                    * out or a run measured it (pl_place_in.stage_extra), in place of the walk's (macts) and of xmem; UINT64_MAX: none */
+	uint64_t *xcap;                    /* (decision 45) nd x M x M: where the block has no figure of its own, the smallest figure of a laid-out block on
+	                                    * d that contains it (UINT64_MAX: none). The walk of a part is taken as no more than the layout of the whole:
+	                                    * a first filter still, an optimistic one (the fit check lays the plan's stages out and the plan is made again),
+	                                    * where the walk alone refused a plan that keeps the state apart and fits */
 	bool relaxed[32];                  /* (memory round) per device: only what the block holds between runs counts there, not its temporary memory (pl_place_in.temp_free, on a device without a cap) */
 	uint64_t *mnp;                     /* M x M: of mem, the block's state that is not persistent (inputs and results that only a run holds) */
 	uint64_t *macts;                   /* (widen round 13) M x M: of mem, the block's activations by the rules (sacc_acts(): no weights, no state) */
@@ -987,6 +991,8 @@ static uint64_t blk_mem(const dpc *x, int d, size_t i, size_t j)
 		const uint64_t g = x->macts[i * x->M + j];
 		v = v - (g < v ? g : v) + x->xfig[((size_t)d * x->M + i) * x->M + j];
 	}
+	else if (v != UINT64_MAX && x->xcap && d >= 0 && d < (int)x->nd && x->xcap[((size_t)d * x->M + i) * x->M + j] < x->macts[i * x->M + j])
+		v = v - (x->macts[i * x->M + j] < v ? x->macts[i * x->M + j] : v) + x->xcap[((size_t)d * x->M + i) * x->M + j];
 	return v;
 }
 
@@ -1803,7 +1809,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 			memcpy(x.mem_dev, mem_dev, sizeof x.mem_dev);
 			x.c = &c; x.is_output = is_output; x.host_take = host_take; x.nd = nd; x.M = M; x.cand = cand; x.mem = mem; x.macts = macts; x.mnp = mnp; x.mem_ip = mem_ip; x.ip_dev = in->in_place_dev; x.mem_host = mem_host; x.host_dev = in->host_dev; x.bad = bad; x.tp = tp; x.pr = pr;
 			for (uint32_t d = 0; d < nd; d++) { x.maxops[d] = in->devs[d]->max_stage_ops; x.relaxed[d] = in->temp_free && d < 32; }
-			x.xmem = NULL; x.xfig = NULL;
+			x.xmem = NULL; x.xfig = NULL; x.xcap = NULL;
 			if (in->decomp_peak) {   /* per device and block: the largest intermediate of a decomposition that device runs in it (and the largest scratch) */
 				x.xmem = ecalloc((size_t)nd * M * M + 1, sizeof(uint64_t));
 				for (uint32_t d = 0; d < nd; d++) for (uint32_t i = 0; i < M; i++) {
@@ -1836,6 +1842,18 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 				}
 				if (!x.xfig) { x.xfig = emalloc(((size_t)nd * M * M + 1) * sizeof(uint64_t)); for (size_t k = 0; k < (size_t)nd * M * M; k++) x.xfig[k] = UINT64_MAX; }
 				x.xfig[((size_t)ex->dev * M + i) * M + j] = ex->bytes;
+			}
+			for (uint32_t e = 0; e < in->nstage_extra; e++) {   /* (xcap: the blocks inside a laid-out block; by steps, so also where the operations are fewer: a plan with values kept apart) */
+				const struct pl_stage_extra *ex = &in->stage_extra[e];
+				if (ex->dev >= nd || (ex->at_least && !ex->measured)) continue;
+				if (!x.xcap) { x.xcap = emalloc(((size_t)nd * M * M + 1) * sizeof(uint64_t)); for (size_t k = 0; k < (size_t)nd * M * M; k++) x.xcap[k] = UINT64_MAX; }
+				for (uint32_t i = 0; i < M; i++) {
+					if (cand[i] >= c.n || (uint32_t)c.op_step[cand[i]] < ex->first) continue;
+					for (uint32_t j = i + 1; j < M && (uint32_t)c.op_step[cand[j] - 1] <= ex->last; j++) {
+						uint64_t *q = &x.xcap[((size_t)ex->dev * M + i) * M + j];
+						if (ex->bytes < *q) *q = ex->bytes;
+					}
+				}
 			}
 			if ((in->input_home || in->out_home) && !getenv("SKEIN_PLACE_NO_HOME_COST")) {   /* (widen round 11) per device and block: moving what lives elsewhere */
 				double *rt = home_results(&c, pr, nd), acc[32];
@@ -1927,6 +1945,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 done_dp:
 			if (x.xmem) efree(x.xmem);
 			if (x.xfig) efree(x.xfig);
+			if (x.xcap) efree(x.xcap);
 		}
 	}
 	if (!ok) goto done;

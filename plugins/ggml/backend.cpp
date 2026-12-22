@@ -10381,7 +10381,7 @@ uint64_t plan_need(const Plan *pl)
 			 * a context out (the placement rounds each weight so since round 12; the memory gate's RNN forward on ggml-cuda, 1 KB of small weights,
 			 * held 0.487 of its estimate counting the bare bytes) */
 			if (t->buffer) b += GGML_PAD(ggml_backend_buffer_get_alloc_size(t->buffer, t), ggml_backend_buffer_get_alignment(t->buffer));
-			else if (pl->begun && pl->be && !t->view_src) {   /* (decision 45: a plan begun, its tensors in no buffer yet: as the device's buffer will hold them) */
+			else if (pl->begun && pl->be) {   /* (views too: a view has its source's buffer once that is allocated, and is counted above) */   /* (decision 45: a plan begun, its tensors in no buffer yet: as the device's buffer will hold them) */
 				ggml_backend_buffer_type_t bt = ggml_backend_get_default_buffer_type(pl->be);
 				b += GGML_PAD(ggml_backend_buft_get_alloc_size(bt, t), ggml_backend_buft_get_alignment(bt));
 			}

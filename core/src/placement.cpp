@@ -362,7 +362,8 @@ struct Stage {
 	 * scratch (0: not asked); as_planned: made at the plan's typical sizes where the program has none (not the program a run compiles) or without
 	 * its decompositions (they failed): never compiled */
 	uint64_t w_own = 0, w_gone = 0, dry = 0;
-	bool dried = false, as_planned = false, at_typical = false;   /* (at_typical: sizes the program does not have were taken from the plan's typical ones) */
+	uint64_t dry_w = 0;   /* (of a plan begun: the weights it holds, the ones it made of its own included) */
+	bool dried = false, as_planned = false, at_typical = false, assumed = false;   /* (assumed: prepared with a cost-model answer nothing measured) */   /* (at_typical: sizes the program does not have were taken from the plan's typical ones) */
 	/* a host gather (round 67): per take of the stage (in its order) the table's param, the runs, the rows read and the bytes sent on, measured */
 	struct Lk { int32_t param = -1; std::atomic<uint64_t> runs{0}, rows{0}, bytes{0}, ns{0}; std::atomic<int64_t> first{0}, last{0}; };
 	std::vector<std::unique_ptr<Lk>> lk;
@@ -1280,11 +1281,12 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 			if (k.substr(0, a) == ac.devs[d]->name) pl->stage_extra.push_back({ d, (uint32_t)std::stoul(k.substr(a + 1, b - a - 1)), (uint32_t)std::stoul(k.substr(b + 1, c2 - b - 1)), m.second, mm == &pl->measured, false });
 	}
 	if (!pl->stage_extra.empty()) { in.stage_extra = pl->stage_extra.data(); in.nstage_extra = (uint32_t)pl->stage_extra.size(); }
+	bool strict_again = false;
 	for (int round = 0;; round++) {
 		if (!pl_place(&in, &out, err, sizeof err)) {
 			if (out.fit_detail && !in.temp_free) {   /* (memory round) the guess of temporary memory does not refuse a run: planned again by what stays between runs, and tried */
 				memcpy(err0, err, sizeof err0);   /* (and when that does not fit either, the refusal is worded by the full figures: this one) */
-				detail0 = out.fit_detail; out.fit_detail = nullptr;
+				free(detail0); detail0 = out.fit_detail; out.fit_detail = nullptr;
 				pl_place_free(&out);
 				memset(&out, 0, sizeof out);
 				in.temp_free = true; pl->relaxed = true;
@@ -1301,7 +1303,13 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		/* (widen round 13) the fit check: a stage of part of the program is estimated by what its backend's allocator lays the stage's own program
 		 * out in, as a whole-program stage is (graph_bytes); a stage without that figure yet gets it and the plan is made again (at most four more
 		 * times: a new plan may choose other stages) */
-		if (round == 4 || !stage_fit(pl, ac, out, dtyp, caps)) break;
+		if (round == 4) break;
+		const bool raised = stage_fit(pl, ac, out, dtyp, caps);
+		/* (decision 45) a plan the walk's figures refused and that was planned by what stays between runs: its stages are laid out now, and it is
+		 * planned once more by the full figures. The walk said 18.1 MB for a checkpointed training step whose plan holds 8.9: under a limit of 14
+		 * it was reported as over its temporary memory (relaxed), and the Trainer saw no gain in checkpointing */
+		if (raised && pl->relaxed && !strict_again) { strict_again = true; in.temp_free = false; pl->relaxed = false; }
+		else if (!raised) break;
 		in.stage_extra = pl->stage_extra.data(); in.nstage_extra = (uint32_t)pl->stage_extra.size();
 		pl_place_free(&out);
 		memset(&out, 0, sizeof out);
@@ -1766,12 +1774,20 @@ sk_status build_stages(PPlan *pl)
  * stage before fusion, the compiled plan another graph: a UNet's dry run said 97.5 MB where its plan held 90.2, and a card budget between the
  * two sent its convolutions to the CPU. SKEIN_PLACE_DRY_RUN_UNFUSED=1: the stage before its decompositions and fusion, as before.
  * True: an entry is new or changed (the plan is made again) */
-static uint64_t stage_dry_run(PPlan *pl, pl_target *t, const std::vector<int32_t> &set, const std::vector<int32_t> &outs, uint32_t si, const std::vector<int64_t> &dtyp, bool *at_typical)
+/* (decision 45) the weights a plan holds beyond those the placement counts for its stage: the tensors it makes of its own when it is made
+ * (a mask, a table of positions, an optimizer's constants: 16 KB in a training step of qwen3_5-tiny, whose weights are state). They are
+ * part of the stage's figure, so that weights + state + the figure is what the plan holds */
+static uint64_t beyond_counted(uint64_t held, uint64_t counted) { return held > counted ? held - counted : 0; }
+
+static uint64_t stage_dry_run(PPlan *pl, pl_target *t, const std::vector<int32_t> &set, const std::vector<int32_t> &outs, uint32_t si, const std::vector<int64_t> &dtyp, bool *at_typical, uint64_t counted)
 {
 	*at_typical = false;
 	BackendRec *be = (BackendRec *)t->user;
 	const std::string key = stage_key(t, set, outs);
 	auto it = pl->prepared.find(key);
+	/* a stage an estimate prepared with an assumed answer, asked about by the plan a run makes: prepared again, measuring. Its figure is not
+	 * the compiled plan's (a training step of qwen3_5-tiny: 15,488 bytes under what the stage then held) */
+	if (it != pl->prepared.end() && it->second->assumed && tl_making_placement) { pl->prepared.erase(it); it = pl->prepared.end(); }
 	if (it == pl->prepared.end()) {
 		if (pl->prepared.size() >= 32) pl->prepared.clear();   /* (candidates no plan kept) */
 		std::unique_ptr<Stage> st(new Stage());
@@ -1782,7 +1798,7 @@ static uint64_t stage_dry_run(PPlan *pl, pl_target *t, const std::vector<int32_t
 		const bool known_only = !tl_making_placement;
 		if (known_only) { tl_cost_known_only++; tl_cost_assumed = false; }
 		sk_status pst = unfused ? SK_E_VALUE : prepare_stage(pl, st.get(), set, outs, si, &dtyp);
-		if (known_only) { tl_cost_known_only--; st->as_planned |= tl_cost_assumed; }
+		if (known_only) { tl_cost_known_only--; st->as_planned |= tl_cost_assumed; st->assumed = tl_cost_assumed; }
 		if (pst != SK_OK) {   /* (what build_stages() will refuse, it reports: the stage as the plan has it) */
 			if (!unfused && getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s could not be prepared for its dry run (%s): laid out without its decompositions\n", si, t->name, last_error() && last_error()->message ? last_error()->message : "?");
 			clear_error();
@@ -1795,7 +1811,7 @@ static uint64_t stage_dry_run(PPlan *pl, pl_target *t, const std::vector<int32_t
 	}
 	Stage *st = it->second.get();
 	*at_typical = st->at_typical;
-	if (st->dried) return st->dry;
+	if (st->dried) return st->dry ? st->dry + beyond_counted(st->dry_w, counted) : 0;
 	st->dried = true;
 	if (be->b.flags & SK_BACKEND_CONST_PARAMS) { st->sub.p.params = st->sub.params.data(); st->sub.p.param_paths = st->sub.param_paths.data(); st->sub.p.param_offsets = st->sub.param_offsets.data(); }
 	/* the first half of its compile, where the backend has one: the plan made and laid out with the stage's options, no memory taken on the
@@ -1817,7 +1833,9 @@ static uint64_t stage_dry_run(PPlan *pl, pl_target *t, const std::vector<int32_t
 			if (st->as_planned) be->b.free_plan(be->b.state, plan);   /* (not the stage a run compiles: its figure only) */
 			else st->plan = plan;
 			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s: its plan (%u steps) begun and laid out: working memory %" PRIu64 " bytes\n", si, t->name, st->sub.p.nsteps, (uint64_t)k.working);
-			return st->dry = k.working ? k.working : 1;   /* (a plan of no working memory is a figure too) */
+			st->dry_w = k.weights;
+			st->dry = k.working ? k.working : 1;   /* (a plan of no working memory is a figure too) */
+			return st->dry + beyond_counted(st->dry_w, counted);
 		}
 		if (plan) be->b.free_plan(be->b.state, plan);
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s: its plan could not be begun (%s): a check translation's layout\n", si, t->name, last_error() && last_error()->message ? last_error()->message : "?");
@@ -1869,7 +1887,7 @@ static bool stage_fit(PPlan *pl, const AllowCtx &ac, const pl_plan_out &out, con
 		while (d < ac.devs.size() && ac.devs[d] != ps.dev) d++;
 		if (d == ac.devs.size() || !lays_out(be)) continue;
 		if (known(d, ps.first, ps.last_step, true)) continue;   /* (memory round) a stage a run measured keeps its measure */
-		const uint64_t bytes = stage_dry_run(pl, ps.dev, sets[si], outs[si], si, dtyp, &typ);
+		const uint64_t bytes = stage_dry_run(pl, ps.dev, sets[si], outs[si], si, dtyp, &typ, ps.weights);
 		if (getenv("SKEIN_PLACE_DEBUG") && bytes) fprintf(stderr, "placement: stage %u on %s: laid out in %" PRIu64 " bytes%s, the walk's estimate %" PRIu64 "\n", si, ps.dev->name, bytes, typ ? " at its typical sizes (a lower bound)" : "", ps.acts);
 		raised |= entry(d, ps.first, ps.last_step, bytes, typ);
 	}
@@ -1888,15 +1906,16 @@ static bool stage_fit(PPlan *pl, const AllowCtx &ac, const pl_plan_out &out, con
 		for (uint32_t si = 0; si < out.n; si++) if (!out.st[si].host_take && out.st[si].dev) only = placed == 1 ? out.st[si].dev : nullptr;
 		for (uint32_t i = 0; i < p->nsteps; i++) if (out.step_stage[i] >= 0) { one_stage[i] = 0; any = true; }
 		if (any) stage_sets(p, one_stage.data(), 1, set1, out1, last1);
-		uint64_t weights = 0;
+		uint64_t weights = 0, counted_all = 0;   /* (counted_all: the weights this plan counts, over its stages) */
 		for (const DLManagedTensorVersioned *t : pl->params) weights += dl_bytes(t);
+		for (uint32_t si = 0; si < out.n; si++) counted_all += out.st[si].weights;
 		for (uint32_t d = 0; any && out.n && !set1[0].empty() && d < ac.devs.size(); d++) {
 			BackendRec *be = (BackendRec *)ac.devs[d]->user;
 			const uint32_t first = out.st[0].first, last_step = out.st[out.n - 1].last_step;   /* (the planner's block of every operation) */
 			if (ac.devs[d] == only || !lays_out(be) || known(d, first, last_step, false) || d >= pl->dc_graph.size() || !pl->dc_graph[d]) continue;
 			if (d < caps.size() && caps[d] && weights > caps[d]) continue;
 			if (d >= 32 || !(out.alone_s[d] > 0) || out.alone_s[d] >= out.time_s) continue;   /* (no faster there than the plan made: its memory did not keep it out) */
-			const uint64_t bytes = stage_dry_run(pl, ac.devs[d], set1[0], out1[0], 0, dtyp, &typ);
+			const uint64_t bytes = stage_dry_run(pl, ac.devs[d], set1[0], out1[0], 0, dtyp, &typ, counted_all);
 			if (getenv("SKEIN_PLACE_DEBUG") && bytes) fprintf(stderr, "placement: the whole program on %s: laid out in %" PRIu64 " bytes as it would be compiled, %" PRIu64 " in a check of its operations\n", ac.devs[d]->name, bytes, pl->dc_graph[d]);
 			raised |= entry(d, first, last_step, bytes, typ);
 		}
@@ -2138,6 +2157,7 @@ static void measure_stages(PPlan *pl, bool after_run)
 		memset(&k, 0, sizeof k);
 		k.struct_size = sizeof k;
 		if (ps.host_take || !sg->plan || (ps.measured && !after_run) || !has_kinds(sg->be) || sg->be->b.plan_memory_kinds(sg->be->b.state, sg->plan, &k) != SK_OK) continue;
+		k.working += beyond_counted(k.weights, ps.weights);
 		pl->measured[std::string(ps.dev->name) + "|" + std::to_string(ps.first) + "|" + std::to_string(ps.last_step) + "|" + std::to_string(extent_bucket(pl->planned_extent))] = k.working;
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s measured%s: working %.1f MB (guess %.1f MB)\n", i, ps.dev->name, after_run ? " after its first run" : " at its compile", k.working / 1048576.0, ps.acts / 1048576.0);
 		if (!ps.measured) {
@@ -2220,6 +2240,7 @@ sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 				if (ps.host_take || !sg->plan || !sg->be->b.plan_memory || sg->be->b.plan_memory(sg->be->b.state, sg->plan, &need) != SK_OK) continue;
 				if (sg->be->b.struct_size < offsetof(sk_backend, plan_memory_shared) + sizeof sg->be->b.plan_memory_shared || !sg->be->b.plan_memory_shared
 					|| sg->be->b.plan_memory_shared(sg->be->b.state, sg->plan, &sh) != SK_OK || sh > need) sh = 0;
+				if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s holds %" PRIu64 " bytes (%" PRIu64 " of them shared); estimated weights %" PRIu64 " + activations %" PRIu64 "\n", i, ps.dev->name, need, sh, ps.weights, ps.acts);
 				est[ps.dev] += ps.weights + ps.state + ps.acts;
 				held[ps.dev] += need - sh + ps.state;   /* (the inputs it is given and the results it keeps: not the backend's) */
 				if (sh > shared[ps.dev]) shared[ps.dev] = sh;
