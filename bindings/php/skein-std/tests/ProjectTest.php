@@ -817,12 +817,17 @@ t('project: a text-to-image pipeline (step 11 groundwork; the families\' text en
     // 2. a card budget that holds the UNet and only part of the rest, by the placement's own estimates on the card (what it fits a budget
     // with; what a model was measured to hold can be less). Not on unified memory: there the card's budget is the CPU's too
     if ($unified) { echo "     (a card budget: skipped on unified memory)\n"; return; }
+    // (compiler round 7) "its own estimates": a new project fits a budget with the GUESS of a model's working memory (the plan's values laid out
+    // before fusion), and the figures of a plan that has run are the backend's measured ones. Generated kernels make the UNet hold 7 MB less
+    // than the guess (89.1 MB against 96.5): a budget from the measured figure was that much too small for the guess, and the placement put the
+    // UNet's convolutions on the CPU where this test wants the other models arranged. The larger of the two is what the budget must hold
+    $acts = fn(array $st) => $st['activations'] + max(0, $st['temporary_guess'] - $st['temporary']);
     $held = [];
-    foreach (['text', 'unet', 'vae'] as $n) { $held[$n] = 0; foreach ($p->placement($gs[$n], $ins[$n])['stages'] as $st) if ($st['target'] === "ggml:$gpu") $held[$n] += $st['weights'] + $st['state'] + $st['activations'] + $st['workspace']; }
+    foreach (['text', 'unet', 'vae'] as $n) { $held[$n] = 0; foreach ($p->placement($gs[$n], $ins[$n])['stages'] as $st) if ($st['target'] === "ggml:$gpu") $held[$n] += $st['weights'] + $st['state'] + $acts($st) + $st['workspace']; }
     check($held['unet'] > 0, 'the UNet has no stage on the card without a budget: ' . json_encode($held));
     // (the backend's own memory on the card, its workspace, is paid once, by the UNet: round 53; and ggml's working memory is one buffer the
     // plans of a device share, the UNet's the largest: round 54. The others need their weights and state)
-    foreach (['text', 'vae'] as $n) foreach ($p->placement($gs[$n], $ins[$n])['stages'] as $st) if ($st['target'] === "ggml:$gpu") $held[$n] -= $st['workspace'] + $st['activations'];
+    foreach (['text', 'vae'] as $n) foreach ($p->placement($gs[$n], $ins[$n])['stages'] as $st) if ($st['target'] === "ggml:$gpu") $held[$n] -= $st['workspace'] + $acts($st);
     // (memory round: the UNet's estimate is what its backend measured, which counts its small inputs the placement counts in its state as well: 1 MB of the budget the old guess did not have)
     $budget = $held['unet'] + intdiv(max($held['text'], $held['vae']), 2) - (2 << 20);
     unset($gs, $p);
