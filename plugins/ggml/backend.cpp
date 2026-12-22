@@ -1188,6 +1188,7 @@ struct Plan {
 	                                         * the default from the 3090's (docs/design/marlin-q4k.md, round 34): at 1 and 2 rows ggml's MMVQ is as fast
 	                                         * and the step keeps ggml-cuda's fused gate+up+GLU and one graph; above 32 rows MMQ's int8 mma wins */
 	bool own_ops = false;                   /* the graph has nodes the plugin runs itself (own_op) */
+	std::map<const ggml_tensor *, std::vector<ggml_tensor *>> gen_results;   /* (compiler round 7) per node of a generated kernel of several results: the nodes of its results after the first */
 	int gen_result_nodes = 0;               /* (compiler round 6) the nodes that hold one result each of the generated kernels of several results */
 	int gen_split = 0;                      /* of them, those that spread a row over several groups (elements independent: no reductions) */
 	int gen_fused = 0;                      /* (compiler round 2) of them, those fusion formed from a graph's operations (the rest: a lowered loop's) */
@@ -1500,13 +1501,16 @@ std::mutex g_gen_mu;
 std::map<std::string, std::unique_ptr<GenKernel>> g_gen;
 std::set<const void *> g_gen_set;
 bool gen_kernel_op(const void *ud) { std::lock_guard<std::mutex> lk(g_gen_mu); return g_gen_set.count(ud) > 0; }
-/* (compiler round 6) a generated kernel of several results: each result is an own node of this userdata that computes nothing and holds
- * that result's memory (its type and size its own), freed after its own last reader; the kernel's node (userdata the GenKernel, one element)
- * comes after them and writes them. Sources: a holder's are the kernel's operands and the holder before it, the kernel's its operands and
- * the last holder, so every holder is made, and no operand freed, before the launch. A result is read through a view of its holder that
- * names the kernel's node as a second source: its readers come after the launch in any order of the graph (as the empty views that keep a
- * fused kernel's operands, optimize_graph()). Until round 6 the results were views of ONE node, alive until the last reader of any: a
- * residual sum and its norm in one kernel kept the normed value for a whole layer */
+/* (compiler round 6) a generated kernel of several results: each result is a node of its own type and size, freed after its own last
+ * reader. (round 7) The kernel's node holds the first result; each further result is an own node of this userdata, which computes nothing:
+ * its sources are the kernel's operands and the kernel's node, and it comes directly after the kernel's node in the graph
+ * (gen_results_adjacent()), so ggml's allocator gives it its memory while everything the kernel reads is still alive, and before any other
+ * node is laid out; the kernel's node writes them all (Plan::gen_results names them). A reader of a result reads a node made after the
+ * launch whatever view it takes of it. Round 6 had a holder per result BEFORE the kernel's node and the results as views of the holders
+ * that named the kernel's node as a second source: a reader that takes a view's memory by its root (the plugin's reshapes do) read the
+ * holder, the kernel's node was in no path to the outputs, and the result was never written (a grouped convolution's columns: wrong
+ * values, tools/diffops; tests/ggml/fusion_results_read_by_root.phpt). Until round 6 the results were views of ONE node, alive until the
+ * last reader of any: a residual sum and its norm in one kernel kept the normed value for a whole layer */
 const int gen_holder_own = 0;
 /* (compiler round 2) the rows generated kernel s runs at a run's sizes: res_n per result, op_n per operand their elements (-1: not known). 0:
  * not known yet; -1: the sizes are not those the kernel was made for (why) */
@@ -4925,7 +4929,7 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		if (s.noperands >= GGML_MAX_SRC) NOC("a generated kernel of %u operands runs as its decomposition (an own node takes %d)", s.noperands, GGML_MAX_SRC - 1);   /* (ggml_custom_4d: n_args < GGML_MAX_SRC) */
 		const sk_attr *od = attr(s, "out_dtypes");
 		if (!od || od->kind != SK_ATTR_INTS) NOC("a generated kernel without its results' dtypes");
-		/* (compiler round 6) several results: the kernel's node also reads the last result's holder (gen_holder_own) */
+		/* (compiler round 6) several results: a result's node reads the kernel's operands and the kernel's node (gen_holder_own) */
 		if (od->u.ints.count > 1 && s.noperands + 1 >= GGML_MAX_SRC) NOC("a generated kernel of %u operands and %zu results runs as its decomposition (an own node takes %d sources)", s.noperands, (size_t)od->u.ints.count, GGML_MAX_SRC - 1);
 		for (size_t k = 0; k < od->u.ints.count; k++) {   /* (Tr::gen_kernel: each result a node of its own type) */
 			ggml_type ak = gtype(od->u.ints.data[k] == SK_BOOL ? SK_FLOAT32 : held((int)od->u.ints.data[k]));
@@ -5413,7 +5417,7 @@ int64_t gen_rows(const sk_step &s, const std::vector<int64_t> &res_n, const std:
 	return n;
 }
 
-/* (compiler round 1) a generated kernel as an own node (compute_own_ops launches it); its results views of the node's value */
+/* (compiler round 1) a generated kernel as an own node (compute_own_ops launches it); one result: the node's value; several: gen_holder_own */
 bool Tr::gen_kernel(uint32_t i, const sk_step &s)
 {
 	if (!(cuda && own_kernels) && !(vulkan && vk_kernels)) return no("a generated kernel off ggml-cuda and ggml-vulkan");
@@ -5464,20 +5468,18 @@ bool Tr::gen_kernel(uint32_t i, const sk_step &s)
 	if (rows == 0 && check) rows = 1;   /* (supports(): a program of sizes not known yet; the plan of a run knows them) */
 	if (rows <= 0) return no("%s", rows ? w.c_str() : "a generated kernel whose rows are not known");
 	if (k->vulkan && (uint64_t)rows * (uint64_t)k->splits > k->max_groups) return no("a generated kernel of %lld groups, %s takes %u", (long long)(rows * k->splits), devs[pl->dev].name.c_str(), k->max_groups);
-	/* one result: the kernel's node holds it. Several (compiler round 6): a holder each, then the kernel's node (gen_holder_own) */
+	/* one result: the kernel's node holds it. Several: the kernel's node holds the first, a node each for the others (gen_holder_own) */
 	const size_t nr = k->row_elems.size();
-	std::vector<ggml_tensor *> hold;
-	ggml_tensor *node = nullptr;
-	if (nr == 1) node = ggml_custom_4d(g, rt[0], rows * k->row_elems[0], 1, 1, 1, args.data(), (int)args.size(), own_op_cpu, 1, k);
-	else {
+	ggml_tensor *node = ggml_custom_4d(g, rt[0], rows * k->row_elems[0], 1, 1, 1, args.data(), (int)args.size(), own_op_cpu, 1, k);
+	std::vector<ggml_tensor *> rnode{ node };
+	if (nr > 1) {
 		std::vector<ggml_tensor *> srcs = args;
-		srcs.push_back(nullptr);
-		for (size_t q = 0; q < nr; q++) {
-			hold.push_back(ggml_custom_4d(g, rt[q], rows * k->row_elems[q], 1, 1, 1, srcs.data(), (int)srcs.size() - (q ? 0 : 1), own_op_cpu, 1, const_cast<int *>(&gen_holder_own)));
-			srcs.back() = hold.back();
-		}
+		srcs.push_back(node);
+		for (size_t q = 1; q < nr; q++) rnode.push_back(ggml_custom_4d(g, rt[q], rows * k->row_elems[q], 1, 1, 1, srcs.data(), (int)srcs.size(), own_op_cpu, 1, const_cast<int *>(&gen_holder_own)));
+		pl->gen_results[node].assign(rnode.begin() + 1, rnode.end());
 		pl->gen_result_nodes += (int)nr;
-		node = ggml_custom_4d(g, GGML_TYPE_F32, 1, 1, 1, 1, srcs.data(), (int)srcs.size(), own_op_cpu, 1, k);
+		/* (every result is made, read or not: the kernel writes it; the graph's order is settled by gen_results_adjacent()) */
+		if (gf) for (ggml_tensor *t : rnode) ggml_build_forward_expand(gf, t);
 	}
 	pl->own_ops = true;
 	pl->gen_kernels++;
@@ -5485,11 +5487,7 @@ bool Tr::gen_kernel(uint32_t i, const sk_step &s)
 	if (const sk_attr *lb = attr(s, "label"); lb && lb->kind == SK_ATTR_STRING && lb->u.s && strstr(lb->u.s, "fused from")) pl->gen_fused++;
 	std::vector<Val> r;
 	for (size_t q = 0; q < nr; q++) {
-		ggml_tensor *vw = node;
-		if (nr > 1) {
-			vw = ggml_view_1d(g, hold[q], rows * k->row_elems[q], 0);
-			vw->src[1] = node;
-		}
+		ggml_tensor *vw = rnode[q];
 		for (uint32_t j = i + 1; j < p->nsteps; j++) {
 			const sk_step &rs = p->steps[j];
 			int64_t ne[4];
@@ -7648,6 +7646,27 @@ void writes_after_reads(ggml_cgraph *gf, std::vector<Plan::StatePair> *pairs)
 	for (int k = 0; k < n; k++) gf->nodes[k] = order[k];
 }
 
+/* (compiler round 7) the results of a generated kernel of several results directly after their kernel's node, in their order (see
+ * gen_holder_own): they read the kernel's node and its operands only, so that is an order of the graph wherever they were */
+void gen_results_adjacent(Plan *pl, ggml_cgraph *gf)
+{
+	if (pl->gen_results.empty()) return;
+	const int n = ggml_graph_n_nodes(gf);
+	std::unordered_set<const ggml_tensor *> later, in_graph;
+	for (int k = 0; k < n; k++) in_graph.insert(ggml_graph_node(gf, k));
+	for (auto &kv : pl->gen_results) if (in_graph.count(kv.first)) for (ggml_tensor *r : kv.second) if (in_graph.count(r)) later.insert(r);
+	std::vector<ggml_tensor *> order;
+	order.reserve((size_t)n);
+	for (int k = 0; k < n; k++) {
+		ggml_tensor *t = ggml_graph_node(gf, k);
+		if (later.count(t)) continue;
+		order.push_back(t);
+		auto it = pl->gen_results.find(t);
+		if (it != pl->gen_results.end()) for (ggml_tensor *r : it->second) if (later.count(r)) order.push_back(r);
+	}
+	if ((int)order.size() == n) for (int k = 0; k < n; k++) gf->nodes[k] = order[(size_t)k];
+}
+
 /* the own nodes of a graph as early as their operands allow, each with the views it reads: own nodes that read the same values (a layer's gate and
  * up products, its q, k and v) come together, and ggml computes the graph in fewer parts (compute_own_ops). The other nodes keep their order */
 void group_own_ops(ggml_cgraph *gf)
@@ -7877,21 +7896,21 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 		if (custom_params(t).userdata == &gen_holder_own) continue;   /* (compiler round 6) a result of a generated kernel: its kernel's node writes it */
 		if (gen_kernel_op(custom_params(t).userdata)) {   /* (compiler round 1) a generated kernel */
 			const GenKernel *gk = (const GenKernel *)custom_params(t).userdata;
-			/* its results: the node itself, or (several) the holders behind its last source, the first result's last in that chain */
+			/* its results: the node itself, and (several) the nodes directly after it (Plan::gen_results; gen_results_adjacent()) */
 			ggml_tensor *rts[32] = { t };
 			const size_t nres = gk->row_elems.size();
 			int nops = 0;
 			while (nops < GGML_MAX_SRC && t->src[nops]) nops++;
 			if (nres < 1 || nres > 32) return GGML_STATUS_FAILED;
-			if (nres == 1) rts[0] = t;
-			else {
-				ggml_tensor *h = nops ? t->src[--nops] : nullptr;
-				for (size_t q = nres; q-- > 0;) {
-					if (!h || !own_op(h) || custom_params(h).userdata != &gen_holder_own) return GGML_STATUS_FAILED;
-					rts[q] = h;
-					int hn = 0;
-					while (hn < GGML_MAX_SRC && h->src[hn]) hn++;
-					h = q && hn ? h->src[hn - 1] : nullptr;
+			if (nres > 1) {
+				auto gr = pl->gen_results.find(t);
+				if (gr == pl->gen_results.end() || gr->second.size() != nres - 1 || k + (int)nres - 1 >= n) return GGML_STATUS_FAILED;
+				for (size_t q = 1; q < nres; q++) {
+					rts[q] = gr->second[q - 1];
+					if (ggml_graph_node(gf, k + (int)q) != rts[q] || !rts[q]->data) {   /* (not laid out with the kernel's node: its memory may be another value's) */
+						fprintf(stderr, "ggml plugin: a generated kernel's result %zu is not the node after its kernel's\n", q);
+						return GGML_STATUS_FAILED;
+					}
 				}
 			}
 			[[maybe_unused]] int64_t rows = ggml_nelements(rts[0]) / gk->row_elems[0];   /* (a result holds rows * its elements a row: gen_kernel) */
@@ -9270,6 +9289,7 @@ bool order_for_memory(Plan *pl)
 		for (ggml_tensor *t : order) ggml_build_forward_expand(gf, t);
 		optimize_graph(pl, gf);   /* (as compile() does to the first order) */
 		if (pl->own_ops) group_own_ops(gf);
+		gen_results_adjacent(pl, gf);
 		writes_after_reads(gf, &pl->state_pairs);
 	};
 	auto real = [](const ggml_tensor *t, int j) { return t->src[j] && t->src[j] != t; };   /* (ggml_cast() names its result as its own second source) */
@@ -9595,6 +9615,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	 * the fusions want (a rope with its view and set_rows, the experts' weighting after their product, the residual add after their sum) */
 	optimize_graph(pl.get(), pl->gf);
 	if (pl->own_ops) group_own_ops(pl->gf);
+	gen_results_adjacent(pl.get(), pl->gf);
 	writes_after_reads(pl->gf, &pl->state_pairs);
 
 
