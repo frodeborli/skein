@@ -1866,10 +1866,15 @@ struct Tr {
 		const uint8_t *b = pw == param_of.end() ? nullptr : param_bytes(p, pw->second);
 		if (pw != param_of.end() && (b || check)) {   /* a weight in host memory: converted once, when the plan is made */
 			int64_t n = ggml_nelements(t), ne[4] = { t->ne[0], t->ne[1], t->ne[2], t->ne[3] };
-			char key[48]; snprintf(key, sizeof key, "f32:%p", (const void *)b);
+			/* (compiler round 7) a weight on one of ggml's devices: b points into its host copy, which the fill keeps; it is named by the device
+			 * tensor's serial number, as converted() names it (the copy's address names nothing once the tensor is gone) */
+			std::shared_ptr<std::vector<uint8_t>> fetched = param_host_keep(p, pw->second);
+			GT *fg = fetched ? param_gt(p, pw->second) : nullptr;
+			char key[64];
+			if (fg) snprintf(key, sizeof key, "f32:gt%" PRIu64, fg->serial); else snprintf(key, sizeof key, "f32:%p", (const void *)b);
 			bool made = have_weight(GGML_TYPE_F32, ne, key);
 			HostFill f;
-			if (!made) f = [n, b, half = t->type == GGML_TYPE_F16](uint8_t *d) { par_for(n, 1, [&](int64_t lo, int64_t hi) {
+			if (!made) f = [n, b, fetched, half = t->type == GGML_TYPE_F16](uint8_t *d) { par_for(n, 1, [&](int64_t lo, int64_t hi) {
 				for (int64_t q = lo; q < hi; q++) {
 					float x = half ? ggml_fp16_to_fp32(((const ggml_fp16_t *)b)[q]) : ggml_bf16_to_fp32(((const ggml_bf16_t *)b)[q]);
 					memcpy(d + 4 * q, &x, 4);
@@ -2439,6 +2444,8 @@ struct Tr {
 	std::map<std::pair<int64_t, uint32_t>, ggml_tensor *> small_consts;
 	std::map<const ggml_tensor *, float> large_consts;   /* (widen round 11) filled() results too large to share: their value, for select() to read as one */
 	const bool no_const_share = getenv("SKEIN_GGML_NO_CONST_SHARE") != nullptr;
+	const bool no_weight_cast_once = getenv("SKEIN_GGML_NO_WEIGHT_CAST_ONCE") != nullptr;
+	std::map<int64_t, ggml_tensor *> dim_consts;   /* (compiler round 7) the sizes the program asks for (SKOP_DIM), each a value of the plan */
 	/* take()'s indices (step k, held as t) of an axis of dim rows, flattened, as get_rows reads them: a negative index counts from the end (the
 	 * reference's take; get_rows would read out of bounds), except where they cannot be negative (topk's, an arange from 0 up) */
 	/* the values step k can hold, when the program says (an integer interval): arange, topk's indices (of its axis), a constant, and what passes
@@ -3788,6 +3795,16 @@ bool Tr::step(uint32_t i)
 			v[i] = { O(0).t, dt };
 			return true;
 		}
+		/* (compiler round 7) a BFloat16 weight widened to Float32: once, when the plan is made (f32(): a weight of the plan, shared by the
+		 * plans of the same weights), not a copy every run. A norm's gain is such a cast: a decode step of Qwen3-0.6B launched 111 of them,
+		 * one for each norm, and a measurement of a norm's kernel against its operations counted one for the operations. Weights of at
+		 * most 2^18 elements (1 MB in Float32): a larger one stays a copy of the run, in the graph's memory, not a second weight on the
+		 * device for as long as the plan lives. Where the weight is not known when the plan is made (one a run writes), f32() is the
+		 * copy as before. SKEIN_GGML_NO_WEIGHT_CAST_ONCE=1: the copy every run
+		 * Only of a weight (a captured parameter, or a reshape of one): f32() of a value the graph computes is another thing (it is kept per
+		 * tensor, and a padded value has its parts set into it afterwards: concat_many_narrow.phpt and cross_entropy_kernel.phpt differed) */
+		if (dt == SK_FLOAT32 && O(0).t->type == GGML_TYPE_BF16 && ggml_nelements(O(0).t) <= ((int64_t)1 << 18) && !no_weight_cast_once
+			&& (param_of.count(O(0).t) || (O(0).t->view_src && param_of.count(O(0).t->view_src)))) { r = f32(O(0).t); break; }
 		r = as_dt(O(0).t, dt);
 		break;
 	case SKOP_MUL:   /* the chosen experts' outputs [k, 1, hid] (a reshape of ggml_mul_mat_id's [hid, k, 1]) times their weights [k, 1, 1]: the product on
@@ -4595,6 +4612,23 @@ bool Tr::step(uint32_t i)
 		const sk_step &x = p->steps[s.operands[0]];
 		int64_t ax = s.niv ? s.iv[0] : 0, d = ax >= 0 && ax < x.ndim ? x.dims[ax] : -1;
 		if (d < 0) return no("the size of an unknown dimension");
+		/* (compiler round 7) known when the plan is made: a value of the plan, written once. Until then an arange, a scale and a cast to
+		 * Int32 every run (three launches on a GPU). A generated kernel takes the sizes it loops over as operands: the measurement of a
+		 * kernel against its operations made them for the kernel alone (4 launches beside the kernel's one, where the model makes them
+		 * once for every kernel and the operations' program is specialised to them), and the norm of the queries and the keys, which wins
+		 * in the model, was declined. SKEIN_GGML_DIM_COMPUTED=1: as before */
+		if (gtype(dt) == GGML_TYPE_I32 && ne[0] * ne[1] * ne[2] * ne[3] == 1 && d <= INT32_MAX && !getenv("SKEIN_GGML_DIM_COMPUTED")) {
+			ggml_tensor *&k = dim_consts[d];
+			if (!k) {
+				const int32_t dv = (int32_t)d;
+				const int64_t one[4] = { 1, 1, 1, 1 };
+				HostBytes hb(4);
+				memcpy(hb.data(), &dv, 4);
+				k = host_weight(GGML_TYPE_I32, one, std::move(hb));
+			}
+			r = k;
+			break;
+		}
 		r = as_dt(filled(ne, (float)d), dt);
 		break;
 	}
@@ -6546,7 +6580,13 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		};
 		ggml_tensor *rows = aux_of(AUX_SLOT_ROWS, -1);
 		auto write = [&](int j, ggml_tensor *pool) {   /* the T new rows of every row b into the pool, as rows of D * Hk (positions) or D (heads) */
-			ggml_tensor *x = cont(O(j).t);   /* [Hk * D, T, B] */
+			/* (compiler round 7) a Float32 key or value cast to a Float16 pool, the cast read by nothing else: set_rows converts it (the same
+			 * rounding, to nearest even), no copy node, as attention_kv's cache above. A decode step of Qwen3-0.6B launched 56 such
+			 * copies, two a layer. SKEIN_GGML_SLOT_CAST_COPY=1: the copy, as before */
+			const sk_step &c = p->steps[s.operands[j]];
+			const bool as_f32_src = c.kind == SK_STEP_OP && c.op == SKOP_CAST && c.dtype == SK_FLOAT16 && uses[s.operands[j]] == 1 && p->steps[c.operands[0]].dtype == SK_FLOAT32
+				&& st(j + 2).dtype == SK_FLOAT16 && v[c.operands[0]].t && v[c.operands[0]].t->type == GGML_TYPE_F32 && !getenv("SKEIN_GGML_SLOT_CAST_COPY");
+			ggml_tensor *x = cont(as_f32_src ? v[c.operands[0]].t : O(j).t);   /* [Hk * D, T, B] */
 			ggml_tensor *src = bypos ? ggml_reshape_2d(g, x, D * Hk, T * B) : ggml_reshape_2d(g, x, D, Hk * T * B);
 			ggml_tensor *a = bypos ? ggml_reshape_2d(g, pool, D * Hk, MAX * S) : ggml_reshape_2d(g, pool, D, Hk * MAX * S);
 			ggml_tensor *r = runs(ggml_set_rows(g, a, (src->type == GGML_TYPE_F16 && a->type == GGML_TYPE_F16) || src->type == GGML_TYPE_F32 ? src : f32(src), rows));
@@ -10012,7 +10052,7 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	Plan *pl = (Plan *)plan;
 	DevLock dl(pl->dev);
 	std::lock_guard<std::recursive_mutex> lk(g_mu);
-	int nodes = pl->gf ? ggml_graph_n_nodes(pl->gf) : 0, own = 0, parts = 0, concats = 0, view_copies = 0;
+	int nodes = pl->gf ? ggml_graph_n_nodes(pl->gf) : 0, own = 0, parts = 0, concats = 0, view_copies = 0, computing = 0;
 	bool in = false;   /* (parts as compute_own_ops gives them to ggml: those with a node that computes) */
 	for (int k = 0; k < nodes; k++) {
 		const ggml_tensor *t = ggml_graph_node(pl->gf, k);
@@ -10020,10 +10060,13 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 		concats += t->op == GGML_OP_CONCAT;
 		view_copies += (t->op == GGML_OP_CONT || t->op == GGML_OP_CPY) && t->src[0]->view_src && t->src[0]->view_src->op != GGML_OP_NONE && t->src[0]->type == t->type;   /* (ternary round 10: copies that only lay a view of a computed tensor out; not an input's or a weight's) */
 		own += o;
+		/* (compiler round 7) the nodes that compute: what a run launches on a GPU, one kernel each or more (not the views, and not the
+		 * nodes that only hold a result of a generated kernel) */
+		computing += !no_op(t) && !(o && custom_params(t).userdata == &gen_holder_own);
 		if (!o && !no_op(t) && !in) parts++;
 		if (o) in = false; else if (!no_op(t)) in = true;
 	}
-	snprintf(buf, n, "{\"nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"temp_bytes\":%" PRIu64 ",\"temp_fixed_bytes\":%" PRIu64 ",\"held_bytes\":%" PRIu64 ",\"run_graph_exec_bytes\":%" PRIu64 ",\"run_graph_held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_graph_fails\":%lld,\"run_graph_skips\":%lld,\"run_graph_lets\":%lld,\"run_memory_reads\":%lld,\"run_ggml_graphs_off\":%s,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"gen_kernels\":%d,\"gen_fused\":%d,\"gen_split\":%d,\"gen_result_nodes\":%d}", nodes, concats, view_copies, own, parts, pl->compute_bytes, vis_scratch(pl), pl->temp_bytes, pl->temp_fixed, plan_need(pl) - pl->compute_bytes - vis_scratch(pl), devs[pl->dev].cuda ? graph_bytes(pl) : (uint64_t)0, graph_held(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
+	snprintf(buf, n, "{\"nodes\":%d,\"computing_nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"temp_bytes\":%" PRIu64 ",\"temp_fixed_bytes\":%" PRIu64 ",\"held_bytes\":%" PRIu64 ",\"run_graph_exec_bytes\":%" PRIu64 ",\"run_graph_held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_graph_fails\":%lld,\"run_graph_skips\":%lld,\"run_graph_lets\":%lld,\"run_memory_reads\":%lld,\"run_ggml_graphs_off\":%s,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"gen_kernels\":%d,\"gen_fused\":%d,\"gen_split\":%d,\"gen_result_nodes\":%d}", nodes, computing, concats, view_copies, own, parts, pl->compute_bytes, vis_scratch(pl), pl->temp_bytes, pl->temp_fixed, plan_need(pl) - pl->compute_bytes - vis_scratch(pl), devs[pl->dev].cuda ? graph_bytes(pl) : (uint64_t)0, graph_held(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
 		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->rg_fails, (long long)pl->graph_skips, (long long)pl->graph_lets, (long long)pl->mem_reads, pl->ggml_graphs_off || pl->ggml_short ? "true" : "false", (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->gen_kernels, pl->gen_fused, pl->gen_split, pl->gen_result_nodes);
 	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
 	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */
