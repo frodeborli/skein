@@ -101,6 +101,17 @@ def linear4(x, q, scales, zeros):
     w = (q.astype(np.float32) - zeros[:, grp].astype(np.float32)) * scales[:, grp].astype(np.float32)
     return (x.astype(np.float32) @ w.T).astype(np.float32)
 
+def seq2d(y, a=2, b=3):
+    """s = s / 2 + sum(tile) + key over the tiles [a, b] of y, row-major, the last of each axis shorter; s after every tile"""
+    s, out, i = np.float32(0), [], 0
+    for r in range(0, y.shape[0], a):
+        for c in range(0, y.shape[1], b):
+            s = np.float32(s * np.float32(0.5) + y[r:r + a, c:c + b].sum(dtype=np.float32) + np.float32(i))
+            out.append(s)
+            i += 1
+    return np.array(out, dtype=np.float32)
+
+
 def softplus(x):
     x64 = x.astype(np.float64)
     return np.log1p(np.exp(x64)).astype(x.dtype)

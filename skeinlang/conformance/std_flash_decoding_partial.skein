@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// the standard library's flashDecoding at lengths that divide into neither its parts nor its tiles (decision 42), against naive attention
+// (NumPy): one query a head, 6 query heads over 2 key heads, tiles of 4. a: 47 keys in 3 parts (16, 16, 15: the last part's tiles 4, 4,
+// 4, 3); b: 45 keys in 4 parts (12, 12, 12, 9: its tiles 4, 4, 1); c: 9 keys asked in 4 parts are 3 parts of 3
+//! input q = rng.standard_normal((6, 1, 8)).astype(np.float32)
+//! input ka = rng.standard_normal((2, 47, 8)).astype(np.float32)
+//! input va = rng.standard_normal((2, 47, 5)).astype(np.float32)
+//! input kb = rng.standard_normal((2, 45, 8)).astype(np.float32)
+//! input vb = rng.standard_normal((2, 45, 5)).astype(np.float32)
+//! expect a = gqa_attention(q, ka, va, False)
+//! expect b = gqa_attention(q, kb, vb, False)
+//! expect c = gqa_attention(q, ka[:, :9], va[:, :9], False)
+//! tol 1e-5 1e-6
+//! kernels 4
+skein 1;
+(q: f32[hq, t, d], ka: f32[hk, sa, d], va: f32[hk, sa, dv], kb: f32[hk, sb, d], vb: f32[hk, sb, dv]) => {
+    a: flashDecoding(q, ka, va, chunks: 3, ktile: 4),
+    b: flashDecoding(q, kb, vb, chunks: 4, ktile: 4),
+    c: flashDecoding(q, slice(ka, 0, 9, axis: 1), slice(va, 0, 9, axis: 1), chunks: 4, ktile: 4)
+}

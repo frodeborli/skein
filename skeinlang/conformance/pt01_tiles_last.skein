@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// partial tiles (decision 42): a length that is no multiple of the tile gives a shorter last tile (as PHP's array_chunk): 10 in tiles of
+// 4 are tiles of 4, 4 and 2. Never an empty tile, no fill value: a sum over a tile is right as written
+//! input x = np.arange(10, dtype=np.float32) + 1
+//! expect = np.array([x[0:4].sum(), x[4:8].sum(), x[8:].sum()], dtype=np.float32)
+skein 1;
+x => foreach (x.tiles(4) as t) { yield sum(t); }

@@ -54,6 +54,7 @@ struct Node {
 	File *file = nullptr;
 	std::string s, s2;
 	bool flag = false, ref = false;
+	bool concat = false;            /* foreach (...) concat { ... }: the yields joined along their first axis, not stacked */
 	bool paren = false;             /* written in parentheses: (a < b) < c is not a chain */
 	Node *x = nullptr, *y = nullptr, *z = nullptr;
 	Node *w = nullptr;               /* foreach after the checker: the let of its hidden source (see Checker::desugar_foreach) */

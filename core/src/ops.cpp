@@ -1200,14 +1200,14 @@ sk_status apply_named(sk_context *ctx, int op, sk_expr *const *ops, uint32_t n, 
  * measurement (graph.cpp: attention_choice): the node's decomposition is then that function of skeinlang/std.skein, lowered with its
  * loops as generated kernels, on the node's own operands. impl 1: flashAttention, 2: flashDecoding (one query a head).
  * attention_std_fits(): the attentions the two are written for: one batch, no mask, sinks or soft cap, the default scale, Float32,
- * queries and keys of sizes known when building that whole tiles divide (tiles of at most 32, the library's default) */
+ * queries and keys of sizes known when building. Tiles of at most 32 (the library's default): the largest that divides the length, or 32
+ * with a shorter last tile where none of at least 8 does (decision 42: the library takes any length) */
 thread_local const std::map<const sk_expr *, int> *tl_attention_impl = nullptr;
-/* (the library's tiles divide the axis: partial tiles are not in the language yet) the largest tile of at most 32 that divides n; 0: none of
- * at least 8 (or n itself) */
+/* the largest tile of at most 32 that divides n, when it is of at least 8 (or n itself); else 32, the last tile shorter */
 static int64_t attention_tile(int64_t n)
 {
-	for (int64_t d = n < 32 ? n : 32; d >= 1; d--) if (n % d == 0) return d >= 8 || d == n ? d : 0;
-	return 0;
+	for (int64_t d = n < 32 ? n : 32; d >= 1; d--) if (n % d == 0) return d >= 8 || d == n ? d : 32;
+	return 32;
 }
 bool attention_std_fits(const sk_expr *x)
 {
@@ -1217,7 +1217,7 @@ bool attention_std_fits(const sk_expr *x)
 	if (q.ndim != 4 || k.ndim != 4 || v.ndim != 4 || q.dims[0] != 1 || k.dims[0] != 1 || v.dims[0] != 1) return false;
 	if (q.dtype != SK_FLOAT32 || k.dtype != SK_FLOAT32 || v.dtype != SK_FLOAT32) return false;
 	if (q.dims[1] <= 0 || k.dims[1] <= 0 || q.dims[3] <= 0 || v.dims[3] <= 0) return false;
-	if (q.dims[2] <= 0 || k.dims[2] <= 0 || !attention_tile(q.dims[2]) || !attention_tile(k.dims[2])) return false;   /* (sizes known when building, of whole tiles) */
+	if (q.dims[2] <= 0 || k.dims[2] <= 0) return false;   /* (sizes known when building) */
 	double sc = attr_f(at, "scale"), cap = attr_f(at, "softcap");
 	if (cap != 0 && !std::isnan(cap)) return false;
 	return std::isnan(sc) || std::fabs(sc * std::sqrt((double)q.dims[3]) - 1.0) < 1e-6;
@@ -1228,9 +1228,11 @@ static Ref attention_std(Dec &b, const std::vector<Ref> &o, const AttrList &at, 
 	Ref q = b.reshape(o[0], { qd[1], qd[2], qd[3] }), k = b.reshape(o[1], { kd[1], kd[2], kd[3] }), v = b.reshape(o[2], { vd[1], vd[2], vd[3] });
 	std::string src = "skein 1;\n(q: f32[hq, t, d], k: f32[hk, s, d], v: f32[hk, s, dv]) => ";
 	if (!qd[2].is_int || !kd[2].is_int) raise(SK_E_VALUE, "the standard library's attention: sizes not known when building");
-	int64_t qt = attention_tile(qd[2].v), kt = attention_tile(kd[2].v), parts = kt ? kd[2].v / kt : 0;
-	if (!qt || !kt) raise(SK_E_VALUE, "the standard library's attention: no whole tiles of %" PRId64 " queries and %" PRId64 " keys", qd[2].v, kd[2].v);
+	int64_t qt = attention_tile(qd[2].v), kt = attention_tile(kd[2].v), parts = (kd[2].v + kt - 1) / kt;
+	/* the keys in 4 parts, or 2, of whole tiles where the tiles divide so; keys that end in a shorter tile: in as many parts when
+	 * there are that many tiles (the parts then end in a shorter one) */
 	int64_t chunks = parts % 4 == 0 ? 4 : parts % 2 == 0 ? 2 : 1;
+	if (kd[2].v % kt) chunks = parts >= 4 ? 4 : parts >= 2 ? 2 : 1;
 	if (impl == 2) src += "flashDecoding(q, k, v, chunks: " + std::to_string(chunks) + ", ktile: " + std::to_string(kt) + ")";
 	else src += std::string("flashAttention(q, k, v") + (attr_i(at, "causal") ? ", causal: true" : "") + ", qtile: " + std::to_string(qt) + ", ktile: " + std::to_string(kt) + ")";
 	src += "\n";

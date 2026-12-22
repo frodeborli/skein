@@ -71,8 +71,9 @@ Fastest is the default; deterministic sums stay opt-in.
   (`Project::stats()`: `attention_choices`). Kept like the fusion costs. On the 3090: ggml's flash attention wins where it exists (6 heads
   over 3, 32 x 48, d 64: 64 us against 90); where it does not (a head dimension of 16) the library's kernel wins (45 us against 82 for the
   fused decomposition). `SKEIN_ATTENTION_MEASURE=0`: the backend's. Not covered: `attention_kv` and the pooled caches (other
-  operations), batches, masks, sizes known only when running (the library's tiles must divide the axis: partial tiles are not in the
-  language).
+  operations), batches, masks, sizes known only when running. Any length known when building is covered (decision 42, 2026-12-22: the
+  library's tiles end in a shorter one where they do not divide the axis; tiles of the largest divisor up to 32 that is at least 8,
+  else 32).
 - Partial graphs: a program placed over several devices is compiled stage by stage. The cuts are chosen on the program's operations; each stage's
   fusion groups are then formed from its own operations and compiled for its own device (CUDA's PTX, SPIR-V, or the operations themselves where
   the device has no generated kernels), so no kernel lies across a cut and a stage's compile needs nothing of the other stages. A stage on a

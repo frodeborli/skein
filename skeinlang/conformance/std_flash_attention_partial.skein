@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// the standard library's flashAttention at lengths that are no multiples of its tiles (decision 42), against naive attention (NumPy):
+// grouped heads (4 query heads over 2 key heads), tiles of 4. a: 9 queries (4, 4, 1) over 15 keys (4, 4, 4, 3); b: 11 queries (4, 4, 3)
+// over 13 keys (4, 4, 4, 1); plain and causal (the queries the last of the positions). Lowered with kernels: two generated kernels each
+// (the full query tiles of every head; the heads' short tiles)
+//! input qa = rng.standard_normal((4, 9, 8)).astype(np.float32)
+//! input ka = rng.standard_normal((2, 15, 8)).astype(np.float32)
+//! input va = rng.standard_normal((2, 15, 6)).astype(np.float32)
+//! input qb = rng.standard_normal((4, 11, 8)).astype(np.float32)
+//! input kb = rng.standard_normal((2, 13, 8)).astype(np.float32)
+//! input vb = rng.standard_normal((2, 13, 6)).astype(np.float32)
+//! expect plainA = gqa_attention(qa, ka, va, False)
+//! expect causalA = gqa_attention(qa, ka, va, True)
+//! expect plainB = gqa_attention(qb, kb, vb, False)
+//! expect causalB = gqa_attention(qb, kb, vb, True)
+//! tol 1e-5 1e-6
+//! kernels 8
+skein 1;
+(qa: f32[hq, ta, d], ka: f32[hk, sa, d], va: f32[hk, sa, dv], qb: f32[hq, tb, d], kb: f32[hk, sb, d], vb: f32[hk, sb, dv]) => {
+    plainA: flashAttention(qa, ka, va, qtile: 4, ktile: 4), causalA: flashAttention(qa, ka, va, causal: true, qtile: 4, ktile: 4),
+    plainB: flashAttention(qb, kb, vb, qtile: 4, ktile: 4), causalB: flashAttention(qb, kb, vb, causal: true, qtile: 4, ktile: 4)
+}

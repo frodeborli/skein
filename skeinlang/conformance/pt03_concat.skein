@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// foreach (...) concat { ... }: the yields joined along their first axis, not stacked: [10], not [tiles, 4]
+//! input x = np.arange(10, dtype=np.float32)
+//! expect = x * 2
+skein 1;
+x => foreach (x.tiles(4) as t) concat { yield t * 2; }

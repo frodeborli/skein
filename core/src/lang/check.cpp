@@ -674,6 +674,8 @@ struct Checker {
 			else if (changed.empty()) err(n, "`sequential` has no effect here: this loop has no state, and its yields are always in source order (sequential is only about state); remove it");
 			else if (all_bits) err(n, "`sequential` has no effect here: the loop's only state is reductions by & | ^, which the order cannot change; remove it");
 		}
+		if (n->concat && n->passes) err(n, "`concat` on a foreach statement: its yields go to the enclosing foreach, which decides how they are joined; write `concat` there, or use this foreach as a value");
+		else if (n->concat && n->yields == 0 && errors() == errors_before) err(n, "`concat` has no effect here: this foreach yields nothing; remove it");
 		n->pure = !n->passes && !n->ref && changed.empty();
 		Node *only = nullptr;
 		int ny = n->passes ? 0 : count_yields(n->y, only);
@@ -682,6 +684,7 @@ struct Checker {
 			Node *iff = n->y->v.size() == 1 && !n->y->x && n->y->v[0]->k == K::ExprStmt ? n->y->v[0]->x : n->y->v.empty() ? n->y->x : nullptr;
 			n->filter = iff && iff->k == K::If && !iff->z && iff->y && iff->y->v.size() == 1 && iff->y->v[0] == only && !iff->y->x;
 		}
+		if (n->concat) n->one_yield = n->filter = false;   /* (row k of a concat's result is not element k's yield: never read in part) */
 		desugar_foreach(n);
 	}
 	/* the yields that reach a loop from its body (not those of expression loops inside it, which are their own) */

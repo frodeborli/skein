@@ -125,7 +125,7 @@ It reads like PHP and C: `let`, `foreach`, `yield`, `if`, `=>`, `[k => v]`-style
   for later (there is no `for` loop: `foreach (0 to n - 1 as i)` is the counting loop). Declaring one as a name (a `let`, a parameter, a
   `foreach` binding, a function, a `use` list) is a load error that names it: "'if' is a reserved word: choose another name" (round 75:
   the keywords were a syntax error there). Reserved words stay usable as field names after `.` and as record-literal keys
-  (`{ new: 1 }.new`). `as`, `sequential`, `merge` and `skein` are contextual: keywords only in a `foreach` head and in the version
+  (`{ new: 1 }.new`). `as`, `sequential`, `concat`, `merge` and `skein` are contextual: keywords only in a `foreach` head and in the version
   line; `to` and `step` only after an operand (`a to b step c`), so a variable `step` and the method `x.step(2)` keep working.
 - **Nothing is negative where a position or an axis is meant** (Frode, 2026-11-19): positions start at 0 and axes run 0 .. rank - 1;
   nothing counts from the end. A position or an axis outside its range is one error kind, "out of bounds" ("position 7 is out of
@@ -359,7 +359,19 @@ A `foreach` always has a body: a block, or `=> e`, which is sugar for `{ yield e
   write-backs would collide.
 - `x.rows()` and `x.columns()` are the rows and columns of a 2-d tensor (an error for other ranks). `x.tiles(t)` cuts the first axis
   into tiles of `t`, `x.tiles(a, b)` the first two into `a × b` tiles, in row-major order (the key of a tile is its position in that
-  order); a length that is not a multiple of the tile is a build error (no partial tiles).
+  order). **A length that is no multiple of the tile gives a shorter last tile** (decision 42, as PHP's `array_chunk`): 10 in tiles of
+  4 are tiles of 4, 4 and 2; `x.tiles(a, b)` is partial along each axis at its edge. There is never an empty tile, no fill value and
+  no mask: a sum or a maximum over a tile is right as written, and a `&` loop writes the short tile like the others. Tiles of two
+  shapes are no one tensor, so they can only be looped over (`foreach (x.tiles(t) as …)`, also inside `zip(…)` when the tilings line
+  up; `sum(x.tiles(4))` is a build error). **The loop's body is built once per tile shape** (two for one tiled axis, at most four for
+  two), a `merge` or `sequential` loop running the tiles in order with its state carried into the short one. Shapes are known when
+  building, so a body may size its values by its tile: `length(tile)`, `tile.shape[1]`.
+- **`foreach (…) concat { … }` joins the yields along their first axis** where a plain foreach stacks them: over `x.tiles(4)` of a
+  `[10]`, `concat { yield t * 2; }` is `[10]`, not `[tiles, 4]`. Yields of the tiles' own shapes cannot be stacked when the last tile
+  is shorter (a build error that names `concat`); joined, they need only agree on the other axes. `concat` works over any source (a
+  list of tensors of different lengths too); a 0-d yield has no first axis (a build error), and a statement foreach takes no `concat`
+  (its yields go to the enclosing loop). The word is contextual: `concat` between the head and the body (or `merge`, or `=>`), the
+  function `concat([...])` everywhere else. A concat's result is never read in part (row k is not element k's yield).
 - **The yield's shape comes from building the body once** (round 76, replacing round 70's "an empty result is `[0]`"): a loop over no
   elements keeps its trailing sizes, `foreach (0 to -1 as i) => zeros([3], f32)` is `(0, 3)`. Round 77: so does a filter that keeps
   nothing, of the yield's dtype: the body is built symbolically (both branches of an `if` on the data yield), the result is

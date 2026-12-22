@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// causal FlashAttention over grouped heads with partial tiles on both sides: 4 query heads of 10 queries (tiles of 4: 4, 4, 2) over 2 key
+// heads of 14 keys (4, 4, 4, 2). The tiles of the two tiled axes are of two shapes; the query loop is built once for the full tiles of
+// every head and once for the heads' short tiles, a tile's head and place from its key
+//! input q = rng.standard_normal((4, 10, 8)).astype(np.float32)
+//! input k = rng.standard_normal((2, 14, 8)).astype(np.float32)
+//! input v = rng.standard_normal((2, 14, 6)).astype(np.float32)
+//! expect = gqa_attention(q, k, v, True)
+//! tol 1e-5 1e-6
+//! kernels 2
+skein 1;
+
+rescale(old, cur) => cur == -inf ? 0.0 : exp(old - cur);
+
+mergeState(x, y) {
+    let mx = maximum(x.m, y.m);
+    let cx = rescale(x.m, mx);
+    let cy = rescale(y.m, mx);
+    { m: mx, l: x.l * cx + y.l * cy, acc: x.acc * cx + y.acc * cy }
+}
+
+flashCausal(q: f32[hq, t, d], k: f32[hk, s, d], v: f32[hk, s, dv], qtile = 4, ktile = 4) {
+    let scale = 1.0 / sqrt(f32(d));
+    let perHead = (t + qtile - 1) \ qtile;
+    let group = hq \ hk;
+    let out = foreach (q.tiles(1, qtile) as i => qt4) concat {
+        let nq = qt4.shape[1];
+        let qt = reshape(qt4, [nq, d]);
+        let h = (i \ perHead) \ group;
+        let qpos = (i % perHead) * qtile + (s - t) + range(nq);
+        let st = { m: full([nq, 1], -inf, f32), l: zeros([nq, 1], f32), acc: zeros([nq, dv], f32) };
+        foreach (zip(k[h].tiles(ktile), v[h].tiles(ktile)) as j => [kt, vt]) merge (st: mergeState) {
+            let raw = (qt @ kt.transpose()) * scale;
+            let scores = qpos.unsqueeze(1) < j * ktile + range(length(kt)) ? -inf : raw;
+            let mx = maximum(st.m, max(scores, axis: 1, keepdims: true));
+            let p = mx == -inf ? 0.0 : exp(scores - mx);
+            let c = rescale(st.m, mx);
+            st = { m: mx, l: st.l * c + sum(p, axis: 1, keepdims: true), acc: st.acc * c + p @ vt };
+        }
+        yield st.acc / st.l;
+    };
+    reshape(out, [hq, t, dv])
+}
+
+(q, k, v) => flashCausal(q, k, v)

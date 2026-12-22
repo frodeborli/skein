@@ -151,8 +151,9 @@ attention(q: [hq, t, d], k: [hk, s, d], v: [hk, s, dv], causal = false) {
 // head (the outer foreach, parallel); the keys and values ktile at a time (the inner loop), with the running state of the online softmax
 // carried from tile to tile: m the largest score so far, l the sum of exp(score - m), acc the values weighted by exp(score - m). No score
 // matrix is ever whole. flashMerge combines two partial states (the keys split in two: FlashDecoding). A generated kernel when the program
-// is lowered with kernels: the products of a tile are computed inside it. t a multiple of qtile, s of ktile (partial tiles: not yet).
-// causal: as attention's; a key after the query is masked inside its tile.
+// is lowered with kernels: the products of a tile are computed inside it. Any t and s: a length that is no multiple of its tile ends in a
+// shorter tile (the query loop is built for the full tiles and for the short ones, its yields joined: concat; the key loop carries its
+// state into the short tile). causal: as attention's; a key after the query is masked inside its tile.
 flashRescale(old, cur) => cur == -inf ? 0.0 : exp(old - cur);   // (0 when nothing was seen: (-inf) - (-inf) is NaN)
 flashMerge(x, y) {
     let m = maximum(x.m, y.m);
@@ -162,18 +163,19 @@ flashMerge(x, y) {
 }
 flashAttention(q: [hq, t, d], k: [hk, s, d], v: [hk, s, dv], causal = false, qtile = 32, ktile = 32) {
     let scale = 1.0 / sqrt(f32(d));
-    let perHead = intdiv(t, qtile);
+    let perHead = intdiv(t + qtile - 1, qtile);   // (the tiles of a head, the last one shorter when t is no multiple of qtile)
     let group = intdiv(hq, hk);
-    let out = foreach (q.tiles(1, qtile) as i => qt4) {
-        let qt = f32(reshape(qt4, [qtile, d]));
+    let out = foreach (q.tiles(1, qtile) as i => qt4) concat {
+        let nq = qt4.shape[1];                    // (this tile's queries: qtile, or what is left)
+        let qt = f32(reshape(qt4, [nq, d]));
         let h = (i \ perHead) \ group;
-        let qpos = (i % perHead) * qtile + (s - t) + range(qtile);
-        let st = { m: full([qtile, 1], -inf, f32), l: zeros([qtile, 1], f32), acc: zeros([qtile, dv], f32) };
-        let qlast = (i % perHead) * qtile + (s - t) + qtile - 1;
+        let qpos = (i % perHead) * qtile + (s - t) + range(nq);
+        let st = { m: full([nq, 1], -inf, f32), l: zeros([nq, 1], f32), acc: zeros([nq, dv], f32) };
+        let qlast = (i % perHead) * qtile + (s - t) + nq - 1;
         foreach (zip(k[h].tiles(ktile), v[h].tiles(ktile)) as j => [kt, vt]) merge (st: flashMerge) {
             if (!causal || j * ktile <= qlast) {   // (causal: a tile of keys wholly after this tile's last query is not computed)
                 let raw = (qt @ f32(kt).transpose()) * scale;
-                let scores = causal ? (qpos.unsqueeze(1) < j * ktile + range(ktile) ? -inf : raw) : raw;
+                let scores = causal ? (qpos.unsqueeze(1) < j * ktile + range(length(kt)) ? -inf : raw) : raw;
                 let m = maximum(st.m, max(scores, axis: 1, keepdims: true));
                 let p = m == -inf ? 0.0 : exp(scores - m);
                 let c = flashRescale(st.m, m);
@@ -188,17 +190,21 @@ flashAttention(q: [hq, t, d], k: [hk, s, d], v: [hk, s, dv], causal = false, qti
 // FlashDecoding (compiler round 3): attention of one query a head over a long context (a decode step), as this code says. The keys of a
 // key head in `chunks` parts; one group of threads per (key head, part) computes the part's online-softmax state tile by tile for the query
 // heads of that key head (a tile of hq / hk queries); a part's state leaves the group as one tensor [queries, dv + 2] (acc, l, m). The
-// parts' states are then combined as flashMerge combines them, a few numbers per query. s a multiple of chunks, s / chunks of ktile.
+// parts' states are then combined as flashMerge combines them, a few numbers per query. Any s: the parts are of ceil(s / chunks) keys,
+// the last one shorter (and fewer than `chunks` of them when that covers s), and a part's last tile of keys is shorter when ktile does
+// not divide it.
 flashDecoding(q: [hq, t, d], k: [hk, s, d], v: [hk, s, dv], chunks = 4, ktile = 32) {
     assert(t == 1, "flashDecoding(): one query a head (t == 1); flashAttention() takes tiles of queries");
     let scale = 1.0 / sqrt(f32(d));
     let group = intdiv(hq, hk);
-    let part = intdiv(s, chunks);
+    let part = intdiv(s + chunks - 1, chunks);
+    let nparts = intdiv(s + part - 1, part);
     let qg = reshape(q, [hk, group, d]);
     let parts = foreach (zip(k.tiles(1, part), v.tiles(1, part)) as i => [kc, vc]) {
-        let qt = f32(qg[i \ chunks]);
+        let np = kc.shape[1];                     // (this part's keys: part, or what is left)
+        let qt = f32(qg[i \ nparts]);
         let st = { m: full([group, 1], -inf, f32), l: zeros([group, 1], f32), acc: zeros([group, dv], f32) };
-        foreach (zip(reshape(kc, [part, d]).tiles(ktile), reshape(vc, [part, dv]).tiles(ktile)) as [kt, vt]) merge (st: flashMerge) {
+        foreach (zip(reshape(kc, [np, d]).tiles(ktile), reshape(vc, [np, dv]).tiles(ktile)) as [kt, vt]) merge (st: flashMerge) {
             let scores = (qt @ f32(kt).transpose()) * scale;
             let m = maximum(st.m, max(scores, axis: 1, keepdims: true));
             let p = m == -inf ? 0.0 : exp(scores - m);
@@ -209,7 +215,7 @@ flashDecoding(q: [hq, t, d], k: [hk, s, d], v: [hk, s, dv], chunks = 4, ktile = 
     };
     // the parts' states combined: flashMerge over all the parts of a key head at once (the rule is associative and commutative, so folding
     // it is one max and two sums, where a fold part after part was two kernels a part)
-    let st = reshape(parts, [hk, chunks, group, dv + 2]);
+    let st = reshape(parts, [hk, nparts, group, dv + 2]);
     let mp = slice(st, dv + 1, 1, axis: 3);
     let c = flashRescale(mp, max(mp, axis: 1, keepdims: true));
     let total = sum(slice(st, 0, dv, axis: 3) * c, axis: 1) / sum(slice(st, dv, 1, axis: 3) * c, axis: 1);

@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// concat on a statement foreach: its yields go to the enclosing loop
+//! error load 6:9 `concat` on a foreach statement
+skein 1;
+x => foreach (x.tiles(4) as t) concat {
+        foreach (t as e) concat { yield e.unsqueeze(0); }
+    }
+//! input x = np.arange(8, dtype=np.float32)

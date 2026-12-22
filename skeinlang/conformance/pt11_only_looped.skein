@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// tiles of two shapes are no one tensor: they can only be looped over
+//! error build 5:6 tiles with a shorter last tile
+skein 1;
+x => sum(x.tiles(4))
+//! input x = np.arange(10, dtype=np.float32)

@@ -15,10 +15,12 @@
 #   lambda      params, body                  (x, y) => expr;  x => expr
 #   param       name, type, default           name: a name, or a list of bind nodes
 #   type        dtype, dims                   f32[n, d] / [..., d] / [8, ?, 16] / T; dims: list of "..." "?" "8" "n", or null
-#   foreach     sequential, source, key, ref, value, merge, body
+#   foreach     sequential, source, key, ref, value, concat, merge, body
 #                                             foreach (xs as x) { … };  foreach sequential (xs as i => &x) { … }
 #                                             foreach (xs as x) merge (s: (a, b) => …) { … }
+#                                             foreach (x.tiles(4) as t) concat { … }
 #                                             sequential: "sequential" or null; key: a name or null; ref: "&" or null;
+#                                             concat: "concat" or null (the yields joined along their first axis);
 #                                             value: a name or a list of bind nodes; merge: list of merge_rule or null
 #   merge_rule  name, rule                    s: (a, b) => …   (the state variable and how two partial states combine)
 #   yield       key, value                    yield e;   (yield k => e; parses only to be reported: keyed yields were removed in
@@ -49,7 +51,7 @@
 # Comparisons parse as a chain; the checker rejects chains. Keywords: let, true, false, foreach, yield, if, else, use, std (never names).
 # Reserved for later (names the checker refuses): this, interface, is, return, match, enum, const, null, extends, class, struct, new,
 # break, continue, for. Every word, keywords included, is a record field after `.` and a record literal's key (cfg.class, { type: 1 }).
-# `skein` is a keyword only in `skein 1;` at the start of a file; `sequential`, `as` and `merge` only inside foreach's head; `to`
+# `skein` is a keyword only in `skein 1;` at the start of a file; `sequential`, `as`, `concat` and `merge` only inside foreach's head; `to`
 # and `step` only after an operand (a to b step c), so `x.step(2)` and a variable `step` stay names.
 #
 # Assignment is an expression (its value is the assigned value) but it sits outside Expr: it is allowed as a statement, as a
@@ -186,8 +188,8 @@ Primary "a value"
         <? return ['kind' => 'std', 'name' => '?', 'line' => $_line, 'col' => $_column]; ?>
     | name:Ident       <? return ['kind' => 'name', 'name' => $name, 'line' => $_line, 'col' => $_column]; ?>
 
-Foreach "a foreach" = KW_FOREACH @ _ sequential:Sequential? LP _ source:Expr _ KW_AS _ key:ForKey? ref:Ref? value:Binding _ RP merge:Merge? _ body:ForBody
-    <? return ['kind' => 'foreach', 'sequential' => $sequential, 'source' => $source, 'key' => $key, 'ref' => $ref, 'value' => $value, 'merge' => $merge, 'body' => $body, 'line' => $_line, 'col' => $_column]; ?>
+Foreach "a foreach" = KW_FOREACH @ _ sequential:Sequential? LP _ source:Expr _ KW_AS _ key:ForKey? ref:Ref? value:Binding _ RP concat:Concat? merge:Merge? _ body:ForBody
+    <? return ['kind' => 'foreach', 'sequential' => $sequential, 'source' => $source, 'key' => $key, 'ref' => $ref, 'value' => $value, 'concat' => $concat, 'merge' => $merge, 'body' => $body, 'line' => $_line, 'col' => $_column]; ?>
 # foreach (…) => e is foreach (…) { yield e; } (a foreach always has a body)
 ForBody "a foreach body ({ … } or => value; one statement only where the foreach is a whole value or a statement, not an operand)"
     = Block
@@ -196,6 +198,9 @@ ForBody "a foreach body ({ … } or => value; one statement only where the forea
 Sequential "sequential" = "sequential" !IdentChar _ <? return "sequential"; ?>
 ForKey "a key name (i =>)" = Ident _ ARROW _
 Ref "&" = "&" _ <? return "&"; ?>
+# `concat` after the head: the yields joined along their first axis (not stacked). A word of the head only where a body or a merge follows,
+# so `foreach (xs as x) concat([x, x]);` stays a call of the function concat
+Concat "concat" = _ "concat" !IdentChar &(_ ("{" | "=>" | KW_MERGE)) <? return "concat"; ?>
 Merge "a merge (s: rule, …)" = _ KW_MERGE @ _ LP _ MergeRule ...(COMMA MergeRule)* COMMA? _ RP
 MergeRule "a merge rule (name: function)" = name:Ident _ COLON @ _ rule:Expr
     <? return ['kind' => 'merge_rule', 'name' => $name, 'rule' => $rule, 'line' => $_line, 'col' => $_column]; ?>
@@ -236,8 +241,8 @@ IfS "an if"
     | KW_IF _ LP _ cond:Expr _ RP _ then:Block _ KW_ELSE _ else:(IfS | ElseBody)
         <? return ['kind' => 'if', 'cond' => $cond, 'then' => $then, 'else' => $else, 'line' => $_line, 'col' => $_column]; ?>
 ElseS "an else" = _ KW_ELSE @ _ (IfS | If | Block | OneBody)
-ForS "a foreach" = KW_FOREACH _ sequential:Sequential? LP _ source:Expr _ KW_AS _ key:ForKey? ref:Ref? value:Binding _ RP merge:Merge? _ body:OneBody
-    <? return ['kind' => 'foreach', 'sequential' => $sequential, 'source' => $source, 'key' => $key, 'ref' => $ref, 'value' => $value, 'merge' => $merge, 'body' => $body, 'line' => $_line, 'col' => $_column]; ?>
+ForS "a foreach" = KW_FOREACH _ sequential:Sequential? LP _ source:Expr _ KW_AS _ key:ForKey? ref:Ref? value:Binding _ RP concat:Concat? merge:Merge? _ body:OneBody
+    <? return ['kind' => 'foreach', 'sequential' => $sequential, 'source' => $source, 'key' => $key, 'ref' => $ref, 'value' => $value, 'concat' => $concat, 'merge' => $merge, 'body' => $body, 'line' => $_line, 'col' => $_column]; ?>
 # one statement as a body: a block of that statement
 OneBody "a body: { … } or one statement ending in ;" = stmt:OneStmt
     <? return ['kind' => 'block', 'stmts' => [$stmt], 'value' => null, 'line' => $_line, 'col' => $_column]; ?>

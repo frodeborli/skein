@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// FlashAttention over lengths that are no multiples of the tiles: 18 queries and 23 keys in tiles of 4. The query loop is built for the
+// full tiles and for the short one, and joins its yields (concat); the key loop carries its state from the full tiles into the short one
+//! input q = rng.standard_normal((18, 8)).astype(np.float32)
+//! input k = rng.standard_normal((23, 8)).astype(np.float32)
+//! input v = rng.standard_normal((23, 8)).astype(np.float32)
+//! expect = attention(q, k, v)
+//! tol 1e-5 1e-6
+//! kernels 2
+skein 1;
+
+rescale(old, cur) => cur == -inf ? 0.0 : exp(old - cur);
+
+mergeState(x, y) {
+    let mx = maximum(x.m, y.m);
+    let cx = rescale(x.m, mx);
+    let cy = rescale(y.m, mx);
+    { m: mx, l: x.l * cx + y.l * cy, acc: x.acc * cx + y.acc * cy }
+}
+
+flashAttention(q: f32[n, d], k: f32[m, d], v: f32[m, d], tile = 4) {
+    let scale = 1.0 / sqrt(f32(d));
+    foreach (q.tiles(tile) as qt) concat {
+        let nq = length(qt);
+        let s = { m: full([nq, 1], -inf, f32), l: zeros([nq, 1], f32), acc: zeros([nq, d], f32) };
+        foreach (zip(k.tiles(tile), v.tiles(tile)) as [kt, vt]) merge (s: mergeState) {
+            let scores = (qt @ kt.transpose()) * scale;
+            let mx = maximum(s.m, max(scores, axis: 1, keepdims: true));
+            let p = exp(scores - mx);
+            let c = rescale(s.m, mx);
+            s = { m: mx, l: s.l * c + sum(p, axis: 1, keepdims: true), acc: s.acc * c + p @ vt };
+        }
+        yield s.acc / s.l;
+    }
+}
+
+(q, k, v) => flashAttention(q, k, v)

@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// partial tiles: yields of the tiles' shapes cannot be stacked: the error names the fix
+//! error build 5:6 they cannot be stacked; write `foreach (...) concat { ... }` to join them along their first axis
+skein 1;
+x => foreach (x.tiles(4) as t) { yield t * 2; }
+//! input x = np.arange(10, dtype=np.float32)

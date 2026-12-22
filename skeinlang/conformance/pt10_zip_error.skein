@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// zip of tilings that do not line up
+//! error build 5:20 zip() of tiles that do not line up
+skein 1;
+(x, y) => foreach (zip(x.tiles(4), y.tiles(3)) as [a, b]) { yield sum(a) + sum(b); }
+//! input x = np.arange(10, dtype=np.float32)
+//! input y = np.arange(10, dtype=np.float32)

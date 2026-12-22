@@ -83,6 +83,7 @@ std::string body_hint(const std::string &src, size_t off, const std::string &exp
 			if (!strcmp(k, "foreach") && word(h, "sequential")) h = ws(h + 10);
 			h = parens(h);
 			if (h == std::string::npos) continue;
+			if (!strcmp(k, "foreach") && word(ws(h), "concat")) h = ws(h) + 6;
 			if (!strcmp(k, "foreach") && word(ws(h), "merge")) { h = parens(ws(ws(h) + 5)); if (h == std::string::npos) continue; }
 		}
 		size_t b = ws(h);
@@ -209,6 +210,7 @@ struct Conv {
 			n->flag = !str_of(skl_get(v, "sequential")).empty();
 			n->s2 = str_of(skl_get(v, "key"));
 			n->ref = !str_of(skl_get(v, "ref")).empty();
+			n->concat = !str_of(skl_get(v, "concat")).empty();
 			binding("value");
 			n->x = ch("source"); n->v = list("merge"); n->y = ch("body");
 			break;

@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// concat over tiles that divide the length ([12], where stacking gives [3, 4]), in the arrow form, with a key, over rows of a matrix
+// (each yield [2, 3]: the result [8, 3]) and over a list of tensors of different lengths
+//! input x = np.arange(12, dtype=np.float32)
+//! input m = np.arange(12, dtype=np.float32).reshape(4, 3)
+//! expect a = x + 1
+//! expect b = (x.reshape(3, 4) * np.arange(3, dtype=np.float32)[:, None]).reshape(12)
+//! expect c = np.stack([m, -m], axis=1).reshape(8, 3)
+//! expect d = np.concatenate([x[:2], x[:5], x[:1]])
+skein 1;
+(x, m) => {
+    a: foreach (x.tiles(4) as t) concat => t + 1,
+    b: foreach (x.tiles(4) as i => t) concat { yield t * f32(i); },
+    c: foreach (m as row) concat { yield concat([row.unsqueeze(0), -row.unsqueeze(0)]); },
+    d: foreach ([x.first(2), x.first(5), x.first(1)] as part) concat { yield part; }
+}

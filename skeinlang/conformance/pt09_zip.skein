@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// zip of two tilings that line up: each element a pair of tiles of the same count, the last pair short
+//! input x = np.arange(10, dtype=np.float32)
+//! input y = np.arange(20, dtype=np.float32).reshape(10, 2)
+//! expect = np.array([(x[a:a + 4, None] * y[a:a + 4]).sum() for a in (0, 4, 8)], dtype=np.float32)
+skein 1;
+(x, y) => foreach (zip(x.tiles(4), y.tiles(4)) as [a, b]) { yield sum(a.unsqueeze(1) * b); }

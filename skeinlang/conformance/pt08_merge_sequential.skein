@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// state over partial tiles: a merge loop and a sequential loop run the tiles in order, the short one last, with the tile's key; over two
+// tiled axes too (the tiles row-major)
+//! input x = np.arange(10, dtype=np.float32) + 1
+//! input y = np.arange(35, dtype=np.float32).reshape(5, 7)
+//! expect m = np.float32(x[0:4].sum() * 1 + x[4:8].sum() * 2 + x[8:].sum() * 3)
+//! expect s = np.float32(((x[0:4].sum() * 0.5) + x[4:8].sum()) * 0.5 + x[8:].sum())
+//! expect run = seq2d(y)
+skein 1;
+merged(x) {
+    let s = 0.0;
+    foreach (x.tiles(4) as j => t) merge (s: (a, b) => a + b) { s = s + f64(sum(t)) * f64(j + 1); }
+    f32(s)
+}
+halved(x) {
+    let s = f32(0);
+    foreach sequential (x.tiles(4) as t) { s = s * 0.5 + sum(t); }
+    s
+}
+running(y) {
+    let s = f32(0);
+    foreach sequential (y.tiles(2, 3) as i => t) { s = s * 0.5 + sum(t) + f32(i); yield s; }
+}
+(x, y) => { m: merged(x), s: halved(x), run: running(y) }

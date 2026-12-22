@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// `concat` is a word of foreach's head only before a body: the function concat stays a name everywhere, a loop's one-statement body too
+//! input x = np.arange(6, dtype=np.float32).reshape(3, 2)
+//! expect a = np.concatenate([x, x], axis=1)
+//! expect b = np.float32(x.sum() * 2)
+skein 1;
+total(x) {
+    let s = f32(0);
+    foreach (x as row) s += sum(concat([row, row]));
+    s
+}
+x => { a: foreach (x as row) => concat([row, row]), b: total(x) }

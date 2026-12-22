@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// a & loop writes the shorter last tile too (it is a view like the others)
+//! input x = np.arange(10, dtype=np.float32)
+//! expect = np.concatenate([x[0:4] * 3, x[4:8] * 3 + 1, x[8:] * 3 + 2])
+skein 1;
+scale(x, s) {
+    foreach (x.tiles(4) as i => &t) { t = t * s + f32(i); }
+    x
+}
+x => scale(x, 3)

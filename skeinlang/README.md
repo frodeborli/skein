@@ -260,7 +260,12 @@ compiler forms and one written by hand in SkeinLang.
   lowering needed for it: `x.tiles(t)` of a graph value is a view (a reshape), not a gather through an offset per element; a tensor of
   one value made when building is `full()`; a loop position divided by a built-time integer (`(i \ perHead) \ group`: the head of a
   tile) is known for every element, so indexing with it needs no check when it runs; the scalar constants of a kernel with a loop are
-  written into it (ggml takes 9 operands a node). Not yet: partial tiles (t a multiple of the tile), the `merge` rule used by the
+  written into it (ggml takes 9 operands a node). Partial tiles (decision 42, 2026-12-22): `x.tiles(t)` of any length, the last
+  tile shorter; a loop over them is built once per tile shape (a generated kernel each: the full tiles' and the short ones'), a
+  tile's key its position among them all (a table of positions known when building where the tiles of one shape are not consecutive:
+  indexing with it is one take), and `foreach (…) concat { … }` joins the yields. flashAttention and flashDecoding take any length
+  (`pt01` .. `pt16`, `std_flash_attention_partial`, `std_flash_decoding_partial`), and attention's measured choice covers them. For
+  sizes known when building: a graph built once for a length known only when it runs is not covered. Not yet: the `merge` rule used by the
   compiler to split a loop by itself (flashDecoding writes the split), causal tiles skipped (they are computed and masked), tensor-core
   and cooperative-matrix products, tiles staged in the group's memory. `Skein\lang\build(..., options: ['kernels' => true])` from PHP.
   Measured (RTX 3090, Float32, against the attention operation = ggml's flash attention; 2026-12-21): prefill 9 heads 64 x 64 keys

@@ -56,7 +56,14 @@ struct Ten {
 	Ref mask;                                            /* a selection whose length depends on the data: the elements (first axis) where mask holds */
 	/* lowering: an integer a * i + b of one batched loop's position i (loop: its axis; -1 none; -2: range(n) itself, whose elements in a
 	 * loop over it are its positions): brackets with it are a strided slice */
-	struct Affine { int loop = -1; int64_t a = 1, b = 0, div = 1; } affine;   /* (compiler round 3) div: (a * i + b) \\ div, a position counted in groups (the head of a tile) */
+	struct Affine {
+		int loop = -1; int64_t a = 1, b = 0, div = 1;
+		/* (partial tiles) a position that is no a * i + b: its value for every element of loop axis tloop, known when building (the
+		 * key of a tile in a loop over the tiles of one shape, which are not consecutive when two axes are tiled). Apart from loop,
+		 * which stays -1: what reads a, b and div sees an ordinary value */
+		int tloop = -1;
+		std::shared_ptr<const std::vector<int64_t>> table;
+	} affine;   /* (compiler round 3) div: (a * i + b) \\ div, a position counted in groups (the head of a tile) */
 	int64_t n() const { return numel(shape); }
 	const uint8_t *data() const { return buf->data(); }
 };
@@ -184,9 +191,25 @@ int dt_of_name(const std::string &n)
 struct Value;
 struct Closure;
 struct Lazy;
+/* x.tiles(t) of a length that is no multiple of t (decision 42): the tiles are of two shapes (four with two tiled axes), so they are no
+ * one tensor. They are held as runs, each the tiles of one shape as a tensor [tiles, tile..., the other axes]; a foreach over them builds
+ * its body once per run. A run's tiles lie in a block of the tile grid: `rows` tile rows by `cols` tiles a row (one axis tiled: every
+ * tile is a row, cols = 1). Runs of one `group` are the same tile rows, side by side. keys: each tile's position among all the tiles
+ * (row-major, the order of the yields) */
+struct TileRuns {
+	struct Run { int group = 0; int64_t rows = 0, cols = 0; std::vector<int64_t> keys; };
+	std::vector<Run> runs;
+	int64_t n = 0;   /* the tiles in all */
+	bool same(const TileRuns &o) const
+	{
+		if (runs.size() != o.runs.size()) return false;
+		for (size_t k = 0; k < runs.size(); k++) if (runs[k].group != o.runs[k].group || runs[k].keys != o.runs[k].keys) return false;
+		return true;
+	}
+};
 
 struct Value {
-	enum T { Void, Num, Boolw, Tensor, Str, Arr, Rec, Fn, Zip, DType, Later } t = Void;
+	enum T { Void, Num, Boolw, Tensor, Str, Arr, Rec, Fn, Zip, DType, Later, Tiles } t = Void;
 	bool isint = false;
 	bool big = false;           /* an integer literal above i64 (i holds its 64 bits): it meets only u64 */
 	int64_t i = 0;
@@ -199,6 +222,7 @@ struct Value {
 	std::shared_ptr<const std::vector<std::pair<std::string, Value>>> rec;       /* Rec */
 	std::shared_ptr<const Closure> fn;
 	std::shared_ptr<Lazy> lazy;                                                  /* Later: a value not built yet (Interp::eval_lazy) */
+	std::shared_ptr<const TileRuns> runs;                                        /* Tiles: x.tiles(t) with a shorter last tile; arr holds a tensor [tiles, tile...] per run */
 	/* (round 94) a record field of sk_lang_build given by a resolver: made the first time it is read (get_field); Void until then */
 	struct Field { std::function<sk_expr *()> make; std::shared_ptr<Value> made; };
 	std::shared_ptr<Field> field;
@@ -225,6 +249,7 @@ const char *kind_name(const Value &v)
 	case Value::Void: return "no value"; case Value::Num: return "a number"; case Value::Boolw: return "a bool"; case Value::Tensor: return "a tensor";
 	case Value::Str: return "a string"; case Value::Arr: return "an array"; case Value::Rec: return "a record"; case Value::Fn: return "a function";
 	case Value::Zip: return "a zip"; case Value::DType: return "a dtype"; case Value::Later: return "a value";
+	case Value::Tiles: return "tiles with a shorter last tile (they are of two shapes, so they can only be looped over: foreach (x.tiles(t) as tile))";
 	}
 	return "?";
 }
@@ -663,6 +688,14 @@ struct Interp {
 					else if (op == "-") { if (t == &a) af.b -= k->i; else { af.a = -af.a; af.b = k->i - af.b; } }
 					else { af.a *= k->i; af.b *= k->i; }
 					r.ten.affine = af;
+				}
+			}
+			if (lowering && r.t == Value::Tensor && (op == "+" || op == "-" || op == "*" || op == "%")) {   /* (partial tiles: a table of positions stays one) */
+				const Value *t = a.t == Value::Tensor ? &a : &b, *k = a.t == Value::Tensor ? &b : &a;
+				if (t->t == Value::Tensor && t->ten.affine.tloop >= 0 && k->t == Value::Num && k->isint && !(op == "%" && (t != &a || k->i <= 0))) {
+					auto tb = std::make_shared<std::vector<int64_t>>(*t->ten.affine.table);
+					for (int64_t &v : *tb) v = op == "+" ? v + k->i : op == "*" ? v * k->i : op == "-" ? (t == &a ? v - k->i : k->i - v) : ((v % k->i) + k->i) % k->i;
+					r.ten.affine.tloop = t->ten.affine.tloop; r.ten.affine.table = tb;
 				}
 			}
 			return r;
@@ -1289,6 +1322,96 @@ struct Interp {
 		}
 	}
 
+	/* x.tiles(t) where every tiled axis is a multiple of its tile: one tensor [tiles (row-major), tile..., the remaining axes] */
+	Value tiles_exact(Node *at, const Value &x, const std::vector<int64_t> &ts)
+	{
+		const size_t k = ts.size();
+		const Ten &t = x.ten;
+		std::vector<int64_t> nt;
+		for (size_t i = 0; i < k; i++) nt.push_back(t.shape[i] / ts[i]);
+		(void)at;
+		/* (compiler round 3) of a graph's value of known sizes: a view (a reshape; two tile axes: with a permutation between), no offsets. The
+		 * gather below read an Int64 offset per element (8 bytes for each 4 of data) and gave a kernel one more operand per tiled tensor */
+		if (t.sym) {
+			bool known = true;
+			for (int64_t d : t.shape) if (d < 0) known = false;
+			for (int64_t d : t.batch) if (d < 0) known = false;
+			if (known) {
+				const size_t nb = t.batch.size();
+				std::vector<int64_t> split = t.batch, perm, joined = t.batch;
+				for (size_t i = 0; i < k; i++) { split.push_back(nt[i]); split.push_back(ts[i]); }
+				split.insert(split.end(), t.shape.begin() + (long)k, t.shape.end());
+				for (size_t i = 0; i < nb; i++) perm.push_back((int64_t)i);
+				for (size_t i = 0; i < k; i++) perm.push_back((int64_t)(nb + 2 * i));
+				for (size_t i = 0; i < k; i++) perm.push_back((int64_t)(nb + 2 * i + 1));
+				for (size_t i = nb + 2 * k; i < split.size(); i++) perm.push_back((int64_t)i);
+				joined.push_back(numel(nt));
+				joined.insert(joined.end(), ts.begin(), ts.end());
+				joined.insert(joined.end(), t.shape.begin() + (long)k, t.shape.end());
+				Ref e = reshape(expr_of(t), split);
+				if (k > 1) e = B->permute(e, perm);
+				return Value::tensor(of_expr(reshape(e, joined), nb));
+			}
+		}
+		/* [tiles (row-major), tile..., the remaining axes] as offsets, then gathered */
+		std::vector<int64_t> shape{ numel(nt) };
+		shape.insert(shape.end(), ts.begin(), ts.end());
+		shape.insert(shape.end(), t.shape.begin() + (long)k, t.shape.end());
+		Ten off = make(SK_INT64, shape);
+		std::vector<int64_t> st = strides_of(t.shape), idx(shape.size(), 0);
+		for (int64_t q = 0; q < off.n(); q++) {
+			int64_t tile = idx[0], o = 0;
+			for (size_t i = k; i-- > 0;) { int64_t ti = tile % nt[i]; tile /= nt[i]; o += (ti * ts[i] + idx[1 + i]) * st[i]; }
+			for (size_t i = k; i < t.shape.size(); i++) o += idx[1 + k + (i - k)] * st[i];
+			((int64_t *)wdata(off))[q] = o;
+			for (size_t d = shape.size(); d-- > 0;) { if (++idx[d] < shape[d]) break; idx[d] = 0; }
+		}
+		return Value::tensor(gather_any(t, off));
+	}
+	/* x.tiles(t) with a shorter last tile along some axis (decision 42): the tiles of each shape as a run (TileRuns), each run the
+	 * exact tiles of a block of x. As PHP's array_chunk: tiles of t, then one of what is left; never an empty tile, no fill value */
+	Value tiles_partial(Node *at, const Value &x, const std::vector<int64_t> &ts)
+	{
+		const size_t k = ts.size();
+		struct Seg { int64_t start, len, tile, count; };
+		std::vector<std::vector<Seg>> segs(k);   /* per axis: the full tiles, then the short one */
+		std::vector<int64_t> nt(k);
+		for (size_t i = 0; i < k; i++) {
+			int64_t n = x.ten.shape[i], nf = n / ts[i], r = n % ts[i];
+			if (nf) segs[i].push_back({ 0, nf * ts[i], ts[i], nf });
+			if (r) segs[i].push_back({ nf * ts[i], r, r, 1 });
+			nt[i] = nf + (r ? 1 : 0);
+		}
+		auto block = [&](const Value &v, size_t axis, const Seg &g) {
+			if (g.start == 0 && g.len == v.ten.shape[axis]) return v;
+			Args q; q.pos = { v, Value::num_i(g.start), Value::num_i(g.len) }; q.named.push_back({ "axis", Value::num_i((int64_t)axis) });
+			return slice(at, q);
+		};
+		auto R = std::make_shared<TileRuns>();
+		std::vector<Value> parts;
+		int group = 0;
+		int64_t row0 = 0;
+		const int64_t width = k > 1 ? nt[1] : 1;
+		for (const Seg &g0 : segs[0]) {
+			Value rows = block(x, 0, g0);
+			int64_t col0 = 0;
+			for (const Seg &g1 : k > 1 ? segs[1] : std::vector<Seg>{ Seg{ 0, 0, 0, 1 } }) {
+				TileRuns::Run run;
+				run.group = group; run.rows = g0.count; run.cols = g1.count;
+				for (int64_t r = 0; r < g0.count; r++) for (int64_t c = 0; c < g1.count; c++) run.keys.push_back((row0 + r) * width + col0 + c);
+				std::vector<int64_t> tile{ g0.tile };
+				if (k > 1) tile.push_back(g1.tile);
+				parts.push_back(tiles_exact(at, k > 1 ? block(rows, 1, g1) : rows, tile));
+				R->runs.push_back(run);
+				R->n += g0.count * g1.count;
+				col0 += g1.count;
+			}
+			row0 += g0.count;
+			group++;
+		}
+		Value v; v.t = Value::Tiles; v.arr = std::make_shared<const std::vector<Value>>(parts); v.runs = R;
+		return v;
+	}
 	Value builtin(Node *at, const std::string &f, Args &a)
 	{
 		/* the operators' canonical forms */
@@ -1497,51 +1620,16 @@ struct Interp {
 			const Value &x = a.pos[0];
 			size_t k = a.pos.size() - 1;
 			if (x.t != Value::Tensor || x.ten.shape.size() < k) fail("build", at, "tiles() needs a tensor of at least " + std::to_string(k) + " dimensions, got " + describe(x));
-			const Ten &t = x.ten;
-			std::vector<int64_t> ts, nt;
+			std::vector<int64_t> ts;
+			bool partial = false;
 			for (size_t i = 0; i < k; i++) {
 				int64_t s = int_arg(at, a.pos[i + 1], "a tile size");
 				if (s <= 0) fail("build", at, "a tile size must be positive, got " + std::to_string(s));
-				if (t.shape[i] % s) fail("build", at, "tiles(): dimension " + std::to_string(i) + " of " + describe(x) + " is not a multiple of " + std::to_string(s) + " (partial tiles are not specified)");
-				ts.push_back(s); nt.push_back(t.shape[i] / s);
+				if (x.ten.shape[i] < 0) fail("build", at, "tiles(): dimension " + std::to_string(i) + " of " + describe(x) + " is not known when building");
+				if (x.ten.shape[i] % s) partial = true;
+				ts.push_back(s);
 			}
-			/* (compiler round 3) of a graph's value of known sizes: a view (a reshape; two tile axes: with a permutation between), no offsets. The
-			 * gather below read an Int64 offset per element (8 bytes for each 4 of data) and gave a kernel one more operand per tiled tensor */
-			if (t.sym) {
-				bool known = true;
-				for (int64_t d : t.shape) if (d < 0) known = false;
-				for (int64_t d : t.batch) if (d < 0) known = false;
-				if (known) {
-					const size_t nb = t.batch.size();
-					std::vector<int64_t> split = t.batch, perm, joined = t.batch;
-					for (size_t i = 0; i < k; i++) { split.push_back(nt[i]); split.push_back(ts[i]); }
-					split.insert(split.end(), t.shape.begin() + (long)k, t.shape.end());
-					for (size_t i = 0; i < nb; i++) perm.push_back((int64_t)i);
-					for (size_t i = 0; i < k; i++) perm.push_back((int64_t)(nb + 2 * i));
-					for (size_t i = 0; i < k; i++) perm.push_back((int64_t)(nb + 2 * i + 1));
-					for (size_t i = nb + 2 * k; i < split.size(); i++) perm.push_back((int64_t)i);
-					joined.push_back(numel(nt));
-					joined.insert(joined.end(), ts.begin(), ts.end());
-					joined.insert(joined.end(), t.shape.begin() + (long)k, t.shape.end());
-					Ref e = reshape(expr_of(t), split);
-					if (k > 1) e = B->permute(e, perm);
-					return Value::tensor(of_expr(reshape(e, joined), nb));
-				}
-			}
-			/* [tiles (row-major), tile..., the remaining axes] as offsets, then gathered */
-			std::vector<int64_t> shape{ numel(nt) };
-			shape.insert(shape.end(), ts.begin(), ts.end());
-			shape.insert(shape.end(), t.shape.begin() + (long)k, t.shape.end());
-			Ten off = make(SK_INT64, shape);
-			std::vector<int64_t> st = strides_of(t.shape), idx(shape.size(), 0);
-			for (int64_t q = 0; q < off.n(); q++) {
-				int64_t tile = idx[0], o = 0;
-				for (size_t i = k; i-- > 0;) { int64_t ti = tile % nt[i]; tile /= nt[i]; o += (ti * ts[i] + idx[1 + i]) * st[i]; }
-				for (size_t i = k; i < t.shape.size(); i++) o += idx[1 + k + (i - k)] * st[i];
-				((int64_t *)wdata(off))[q] = o;
-				for (size_t d = shape.size(); d-- > 0;) { if (++idx[d] < shape[d]) break; idx[d] = 0; }
-			}
-			return Value::tensor(gather_any(t, off));
+			return partial ? tiles_partial(at, x, ts) : tiles_exact(at, x, ts);
 		}
 		if (f == "first" || f == "last" || f == "from" || f == "reverse" || f == "step" || f == "firstElement" || f == "lastElement") {
 			if (a.pos.empty()) fail("build", at, f + "() needs a tensor");
@@ -1978,6 +2066,7 @@ struct Interp {
 			if (L.kind == 1) { e.scopes.emplace_back(); for (Node *st : L.n->v) exec(st, e); loop = L.n->x; }
 			if (loop->filter) return first_matches(loop, e, s.count);
 			Value src = eval_lazy(loop->w->x, e);
+			if (src.t != Value::Later && tile_runs(loop->w->x, src)) return select_rows(at, foreach(loop, e, &src), s);   /* (tiles with a shorter last tile: no part of them is a tensor) */
 			Value part = src.t == Value::Later ? restrict(at, src, s) : select_rows(at, src, s);
 			return foreach(loop, e, &part);
 		});
@@ -2076,6 +2165,7 @@ struct Interp {
 				&& idx.affine.b >= 0 && (idx.affine.b + idx.affine.a * (idx.batch[(size_t)idx.affine.loop] - 1)) / idx.affine.div < len) {
 				/* (compiler round 3) a function of a loop's position alone, in range for every element: nothing to check when it runs */
 			}
+			else if (table_index(idx, len)) { }   /* (partial tiles: the same, its values listed) */
 			else if (opt.checks) idx = check_positions(at, idx, len);   /* (round 94: checks=false, the host vouches for its positions) */
 			ix.sym = idx;
 			return ix;
@@ -2141,6 +2231,10 @@ struct Interp {
 	{
 		if (!e) return false;
 		if (e->k == K::Name && d.count(e->s)) return true;
+		/* (partial tiles) a shape or a dtype read is no read of the value: an element's shape is the same at every position of a loop
+		 * over a tensor, known when building (a body that sizes its state by its tile, length(tile), stays one loop) */
+		if (e->k == K::Field && (e->s == "shape" || e->s == "dtype")) return false;
+		if (e->k == K::Call && e->x && (e->x->k == K::Std || (e->x->k == K::Name && !e->x->decl)) && e->x->s == "length") return false;
 		for (const Node *c : { e->x, e->y, e->z }) if (reads_any(c, d)) return true;
 		for (const Node *c : e->v) if (reads_any(c, d)) return true;
 		return false;
@@ -2337,16 +2431,20 @@ struct Interp {
 			/* an index affine in one loop's position (a * i + b, from a batched foreach): a strided slice of x, not a gather (round 74) */
 			const Ten::Affine &af = ix.sym.affine;
 			int64_t N = af.loop >= 0 && (size_t)af.loop < ix.sym.batch.size() ? ix.sym.batch[(size_t)af.loop] : 0;
-			if (ix.sym.sym && af.loop >= 0 && af.div > 1 && ix.shape.empty() && af.a > 0 && N > 0 && af.b >= 0 && (af.b + af.a * (N - 1)) / af.div < t.shape[ax]) {
-				/* (compiler round 3) positions counted in groups, (a * i + b) \ div: the rows of x at positions known now, one take */
+			const bool tabled = table_index(ix.sym, t.shape[ax]);
+			if (tabled) N = (int64_t)af.table->size();
+			if (tabled || (ix.sym.sym && af.loop >= 0 && af.div > 1 && ix.shape.empty() && af.a > 0 && N > 0 && af.b >= 0 && (af.b + af.a * (N - 1)) / af.div < t.shape[ax])) {
+				/* (compiler round 3) positions counted in groups, (a * i + b) \ div: the rows of x at positions known now, one take.
+				 * (partial tiles) and positions listed for every element of the loop */
+				const int la = tabled ? af.tloop : af.loop;
 				Ten off = make(SK_INT64, { N });
-				for (int64_t q = 0; q < N; q++) ((int64_t *)wdata(off))[q] = (af.b + af.a * q) / af.div;
+				for (int64_t q = 0; q < N; q++) ((int64_t *)wdata(off))[q] = tabled ? (*af.table)[(size_t)q] : (af.b + af.a * q) / af.div;
 				Ref e = B->take(expr_of(to_sym(t)), Opd(constant(off)), (int64_t)ax);   /* [pre, N, post] */
 				std::vector<int64_t> perm{ (int64_t)ax };
 				for (size_t k = 0; k < t.shape.size(); k++) if (k != ax) perm.push_back((int64_t)k);
 				if (ax) e = B->permute(e, perm);
 				std::vector<int64_t> bt(ix.sym.batch.size(), 1);
-				bt[(size_t)af.loop] = N;
+				bt[(size_t)la] = N;
 				gathers++;
 				return Value::tensor(of_expr(reshape(e, cat(bt, shape)), bt.size()));
 			}
@@ -2579,6 +2677,11 @@ struct Interp {
 			r.ten.affine = a.ten.affine;
 			r.ten.affine.div *= b.i;
 		}
+		if (lowering && r.t == Value::Tensor && a.t == Value::Tensor && a.ten.affine.tloop >= 0 && b.t == Value::Num && b.isint && b.i > 0) {
+			auto tb = std::make_shared<std::vector<int64_t>>(*a.ten.affine.table);
+			for (int64_t &v : *tb) v = (v - (((v % b.i) + b.i) % b.i)) / b.i;   /* (floor) */
+			r.ten.affine.tloop = a.ten.affine.tloop; r.ten.affine.table = tb;
+		}
 		return r;
 	}
 
@@ -2659,7 +2762,7 @@ struct Interp {
 
 	/* the flat positions in the root tensor that a chain of views selects: the chain applied, step for step, to the positions (an Int64 tensor
 	 * of the root's shape holding 0, 1, 2 ...) */
-	Ten chain_offsets(Node *n, Node *top, const Ten &root, Env &env)
+	Value chain_offsets(Node *n, Node *top, const Ten &root, Env &env)
 	{
 		Value off = Value::tensor(iota(root.shape));
 		std::vector<Node *> steps;
@@ -2670,9 +2773,9 @@ struct Interp {
 			std::vector<Node *> rest(st->v.begin() + 1, st->v.end());
 			Args a = args(st, env, rest, &off);
 			off = builtin(st, st->x->s, a);
-			if (off.t != Value::Tensor) fail("build", st, "a view must be a tensor");
+			if (off.t != Value::Tensor && !(off.t == Value::Tiles && i == 0)) fail("build", st, off.t == Value::Tiles ? "a view of tiles with a shorter last tile: they can only be looped over (tiles() last)" : "a view must be a tensor");
 		}
-		return off.ten;
+		return off;
 	}
 
 	Value field(Node *n, const Value &o)
@@ -2718,6 +2821,7 @@ struct Interp {
 	int64_t length_of(Node *at, const Value &c)
 	{
 		if (c.t == Value::Arr) return (int64_t)c.arr->size();
+		if (c.t == Value::Tiles) return c.runs->n;
 		if (c.t == Value::Tensor) { if (c.ten.shape.empty()) fail("build", at, "foreach over a 0-d tensor: it has no elements"); return c.ten.shape[0]; }
 		fail("build", at, std::string("foreach needs a tensor, an array or zip(...), got ") + kind_name(c));
 	}
@@ -2764,6 +2868,9 @@ struct Interp {
 				Ten eoff;
 				if (ref_off) eoff = element(*ref_off, i);
 				exec(n->z, env);   /* let v = #s[k] (the checker's one loop form) */
+				if (const std::vector<int64_t> *keys = keys_of(n)) {   /* (partial tiles: element i of this run is tile keys[i] of them all) */
+					Ten k = make(SK_INT64, {}); memcpy(wdata(k), &(*keys)[(size_t)i], 8); k.known = known_positions == n; env.scopes.back()[n->s2] = Value::tensor(k);
+				}
 				eval_block(n->y, env, false);
 				if (ref_off) {
 					Value nv = env.scopes.back()[n->s];
@@ -2928,36 +3035,173 @@ struct Interp {
 		env.scopes.emplace_back();   /* (the hidden source #s, n->w) */
 		try { Value r = foreach_in(n, env, given); env.scopes.pop_back(); return r; } catch (...) { env.scopes.pop_back(); throw; }
 	}
+	/* (partial tiles) the keys of the run a loop is being built for, by loop; none: its elements are 0, 1, 2 ... */
+	std::map<const Node *, const std::vector<int64_t> *> run_keys;
+	const std::vector<int64_t> *keys_of(const Node *n) const { auto it = run_keys.find(n); return it == run_keys.end() ? nullptr : it->second; }
+	/* the runs of a source that is tiles with a shorter last tile (or a zip of such tiles, all of the same counts); null: an ordinary source */
+	std::shared_ptr<const TileRuns> tile_runs(Node *at, const Value &v)
+	{
+		if (v.t == Value::Tiles) return v.runs;
+		if (v.t != Value::Zip) return nullptr;
+		std::shared_ptr<const TileRuns> r;
+		for (const Value &c : *v.arr) if (c.t == Value::Tiles) { r = c.runs; break; }
+		if (!r) return nullptr;
+		for (const Value &c : *v.arr) {
+			if (c.t != Value::Tiles) fail("build", at, std::string("zip() of tiles with a shorter last tile and ") + (c.t == Value::Tensor ? describe(c) : kind_name(c)) + ": every part must be tiles of the same counts and shapes' pattern");
+			if (!c.runs->same(*r)) fail("build", at, "zip() of tiles that do not line up: " + std::to_string(r->n) + " tiles and " + std::to_string(c.runs->n) + " (or their short tiles are at different places)");
+		}
+		return r;
+	}
 	Value foreach_in(Node *n, Env &env, const Value *given)
 	{
 		Node *orig = n->w->x;   /* the source as written */
-		Source src;
-		Ten ref_off, ref_root;
-		bool by_offsets = false;
 		Place rp;
-		Value srcv;
+		Value srcv, off;
+		bool by_offsets = false;
 		if (n->ref) {
 			Node *top = place_of(orig, rp);
 			Value root = place_value(n, env, rp);
 			if (root.t == Value::Tensor) {
-				ref_root = root.ten;
-				ref_off = chain_offsets(orig, top, root.ten, env);
-				if (ref_off.sym) not_lowered(orig, "& over a view chosen by the data");
+				off = chain_offsets(orig, top, root.ten, env);
 				std::set<int64_t> seen;
-				for (int64_t k = 0; k < ref_off.n(); k++) if (!seen.insert(((const int64_t *)ref_off.data())[k]).second) fail("run", orig, "& over a view that holds one position twice: the write-backs would collide");
+				for (const Value &o : off.t == Value::Tiles ? *off.arr : std::vector<Value>{ off }) {
+					if (o.ten.sym) not_lowered(orig, "& over a view chosen by the data");
+					for (int64_t k = 0; k < o.ten.n(); k++) if (!seen.insert(((const int64_t *)o.ten.data())[k]).second) fail("run", orig, "& over a view that holds one position twice: the write-backs would collide");
+				}
 				by_offsets = true;
-				srcv = Value::tensor(gather_any(ref_root, ref_off));
 			} else if (root.t == Value::Arr && top == orig) {
 				srcv = root;
 			} else fail("build", orig, std::string("& needs a tensor or an array variable, got ") + kind_name(root));
 		} else srcv = given ? *given : eval(orig, env);
+		std::shared_ptr<const TileRuns> R = tile_runs(orig, by_offsets ? off : srcv);
+		if (!R) {
+			Ten ref_off, ref_root;
+			if (by_offsets) { ref_root = place_value(n, env, rp).ten; ref_off = off.ten; srcv = Value::tensor(gather_any(ref_root, ref_off)); }
+			return foreach_run(n, env, srcv, by_offsets, ref_off, ref_root, rp, true);
+		}
+		/* (decision 42) tiles of several shapes: the loop built once per run of same-shaped tiles, each as the loop over a tensor it
+		 * always was, its elements' keys those of the run's tiles; then the runs' yields joined in the tiles' order. A loop whose
+		 * state depends on the order (sequential, merge) needs the runs in the tiles' order: when two tiled axes put a short tile
+		 * at the end of every row, it is built tile by tile */
+		struct Piece { Value v; TileRuns::Run run; };
+		std::vector<Piece> pieces;
+		auto part = [&](const Value &v, size_t r) {
+			if (v.t == Value::Tiles) return (*v.arr)[r];
+			std::vector<Value> ps;
+			for (const Value &c : *v.arr) ps.push_back((*c.arr)[r]);
+			Value z; z.t = Value::Zip; z.arr = std::make_shared<const std::vector<Value>>(ps);
+			return z;
+		};
+		const Value &tv = by_offsets ? off : srcv;
+		bool ordered = n->flag, ascending = true;
+		for (auto &st : n->state) if (st.op == "merge" || st.op.empty()) ordered = true;
+		for (size_t r = 0; r < R->runs.size(); r++) for (size_t q = 0; q < R->runs[r].keys.size(); q++) {
+			const int64_t prev = q ? R->runs[r].keys[q - 1] : r ? R->runs[r - 1].keys.back() : -1;
+			if (R->runs[r].keys[q] <= prev) ascending = false;
+		}
+		if (!ordered || ascending) {
+			for (size_t r = 0; r < R->runs.size(); r++) pieces.push_back({ part(tv, r), R->runs[r] });
+		} else {
+			std::vector<std::pair<int64_t, std::pair<size_t, int64_t>>> order;
+			for (size_t r = 0; r < R->runs.size(); r++) for (size_t q = 0; q < R->runs[r].keys.size(); q++) order.push_back({ R->runs[r].keys[q], { r, (int64_t)q } });
+			std::sort(order.begin(), order.end());
+			auto one = [&](const Value &v, int64_t q) { Args a; a.pos = { v, Value::num_i(q), Value::num_i(1) }; return slice(orig, a); };
+			for (auto &o : order) {
+				Value run = part(tv, o.second.first), v;
+				if (run.t == Value::Zip) { std::vector<Value> ps; for (const Value &c : *run.arr) ps.push_back(one(c, o.second.second)); v.t = Value::Zip; v.arr = std::make_shared<const std::vector<Value>>(ps); }
+				else v = one(run, o.second.second);
+				TileRuns::Run t; t.group = (int)pieces.size(); t.rows = 1; t.cols = 1; t.keys = { o.first };
+				pieces.push_back({ v, t });
+			}
+		}
+		std::vector<Value> results;
+		for (Piece &pc : pieces) {
+			Ten ref_off, ref_root;
+			Value sv = pc.v;
+			if (by_offsets) { ref_root = place_value(n, env, rp).ten; ref_off = pc.v.ten; sv = Value::tensor(gather_any(ref_root, ref_off)); }   /* (the root as the runs before left it) */
+			auto was = run_keys.find(n);
+			const std::vector<int64_t> *outer = was == run_keys.end() ? nullptr : was->second;
+			run_keys[n] = &pc.run.keys;
+			Value r;
+			try { r = foreach_run(n, env, sv, by_offsets, ref_off, ref_root, rp, false, &pc == &pieces[0]); }
+			catch (...) { if (outer) run_keys[n] = outer; else run_keys.erase(n); throw; }
+			if (outer) run_keys[n] = outer; else run_keys.erase(n);
+			results.push_back(r);
+		}
+		if (n->passes || n->yields == 0) return Value();
+		/* the yields in the tiles' order: a group's runs lie side by side in its tile rows (joined along the row), the groups one after another */
+		std::vector<Value> rows;
+		std::vector<Value> parts;
+		Value first;
+		for (size_t k = 0; k < pieces.size(); k++) {
+			Value r = results[k];
+			if (r.t != Value::Tensor) fail("build", n, std::string("a foreach over tiles with a shorter last tile that yields ") + kind_name(r) + ": its yields must be tensors");
+			if (r.ten.mask) not_lowered(n, "a conditional yield in a foreach over tiles with a shorter last tile");
+			const int64_t cnt = pc_count(pieces[k].run);
+			if (!n->concat) { std::vector<int64_t> sh{ cnt, 1 }; sh.insert(sh.end(), r.ten.shape.begin() + 1, r.ten.shape.end()); r = reshaped(n, r, sh); }
+			else if (r.ten.shape.size() < 2) no_first_axis(n, r);
+			if (k == 0) first = r;
+			bool same = r.ten.shape.size() == first.ten.shape.size() && r.ten.dt == first.ten.dt;
+			for (size_t d = 2; same && d < r.ten.shape.size(); d++) if (r.ten.shape[d] != first.ten.shape[d]) same = false;
+			auto yshape = [&](const Value &v) { Ten e = v.ten; e.shape.erase(e.shape.begin(), e.shape.begin() + (n->concat ? 1 : 2)); return describe(Value::tensor(e)); };
+			if (!same) fail("build", n, n->concat
+				? "`concat` joins the yields along their first axis, and the tiles' yields differ on another: " + yshape(first) + " and " + yshape(r)
+				: "the tiles are of different shapes and so are this foreach's yields (" + yshape(first) + " and " + yshape(r) + "): they cannot be stacked; write `foreach (...) concat { ... }` to join them along their first axis");
+			std::vector<int64_t> sh{ pieces[k].run.rows, pieces[k].run.cols * r.ten.shape[1] };
+			sh.insert(sh.end(), r.ten.shape.begin() + 2, r.ten.shape.end());
+			parts.push_back(reshaped(n, r, sh));
+			if (k + 1 == pieces.size() || pieces[k + 1].run.group != pieces[k].run.group) {
+				Value row = parts.size() == 1 ? parts[0] : joined(n, parts, 1);
+				std::vector<int64_t> fl{ row.ten.shape[0] * row.ten.shape[1] };
+				fl.insert(fl.end(), row.ten.shape.begin() + 2, row.ten.shape.end());
+				rows.push_back(reshaped(n, row, fl));
+				parts.clear();
+			}
+		}
+		if (rows.empty()) return stack_yields(n, {}, srcv);
+		return rows.size() == 1 ? rows[0] : joined(n, rows, 0);
+	}
+	static int64_t pc_count(const TileRuns::Run &r) { return (int64_t)r.keys.size(); }
+	Value reshaped(Node *at, const Value &v, const std::vector<int64_t> &shape)
+	{
+		std::vector<Value> d;
+		for (int64_t k : shape) d.push_back(Value::num_i(k));
+		Args a; a.pos = { v, list_literal(at, d) };
+		return builtin(at, "reshape", a);
+	}
+	Value joined(Node *at, const std::vector<Value> &parts, int64_t axis)
+	{
+		Args a; a.pos = { Value::array(parts) }; a.named.push_back({ "axis", Value::num_i(axis) });
+		return builtin(at, "concat", a);
+	}
+	[[noreturn]] void no_first_axis(Node *n, const Value &stacked)
+	{
+		Ten e = stacked.ten; e.shape.erase(e.shape.begin());
+		fail("build", n, "`concat` joins the yields along their first axis, and a yield of " + describe(Value::tensor(e)) + " has none; remove `concat` to stack them");
+	}
+	/* `concat`: the stacked yields [elements, y0, ...] as [elements * y0, ...] */
+	Value concat_whole(Node *n, const Value &r)
+	{
+		if (!n->concat || n->passes || r.t == Value::Void) return r;
+		if (r.t != Value::Tensor) fail("build", n, std::string("`concat` joins tensors, and this foreach yields ") + kind_name(r));
+		if (r.ten.mask) not_lowered(n, "`concat` of conditional yields");
+		if (r.ten.shape.size() < 2) { if (r.ten.shape.size() == 1 && r.ten.shape[0] == 0) return r; no_first_axis(n, r); }
+		std::vector<int64_t> fl{ r.ten.shape[0] * r.ten.shape[1] };
+		fl.insert(fl.end(), r.ten.shape.begin() + 2, r.ten.shape.end());
+		return reshaped(n, r, fl);
+	}
+	/* a foreach over one collection (a tensor, an array, a zip of them): `whole`: the loop's whole source (not one run of tiles) */
+	Value foreach_run(Node *n, Env &env, const Value &srcv, bool by_offsets, const Ten &ref_off, const Ten &ref_root, const Place &rp, bool whole, bool first = true)
+	{
+		Node *orig = n->w->x;
+		Source src;
 		env.scopes.back()[n->w->s] = srcv;
 		src = source(orig, srcv);
 		bool unrolled = false;   /* (round 78: a loop with state run element by element to decide its ifs on positions) */
 		if (lowering) {
 			bool arrays = true, tensors = true;
 			for (const Value &c : src.parts) { if (c.t == Value::Tensor) arrays = false; else tensors = false; }
-			if (tensors && src.n == 0 && n->yields == 1 && !n->ref) { Value e; if (empty_shape(n, env, srcv, e)) { e.ten = to_sym(e.ten); return e; } }
+			if (tensors && src.n == 0 && n->yields == 1 && !n->ref) { Value e; if (empty_shape(n, env, srcv, e)) { e.ten = to_sym(e.ten); return whole ? concat_whole(n, e) : e; } }
 			bool seq = n->flag;
 			for (auto &st : n->state) if (st.op == "merge") seq = true;
 			/* round 78: a loop with state whose body has an if on its position (FlashAttention's j <= i) runs element by element, its
@@ -2986,7 +3230,7 @@ struct Interp {
 				Value r = seq ? loop_scan(n, env, src, srcv, by_offsets, ref_off, ref_root, rp) : loop_batched(n, env, src, srcv, by_offsets, ref_off, ref_root, rp);
 				sequential_check(n, env);
 				if (opt.kernels && !seq && loops.empty()) kernel_of(n, r, made0, src.n, nchecks);
-				return r;
+				return whole ? concat_whole(n, r) : r;
 			}
 			if (!arrays && !unrolled) not_lowered(orig, "zip() of an array and a tensor");
 		}
@@ -3002,7 +3246,8 @@ struct Interp {
 		known_positions = saved_known;
 		bool merged = false;
 		for (auto &s : n->state) if (s.op == "merge") merged = true;
-		if (opt.merge_check && merged && !n->flag && !lowering) merge_check(n, env, src, out, initial, by_offsets ? &ref_off : nullptr, by_offsets ? &ref_root : nullptr);
+		/* (a later run of tiles starts from the runs before it, not from the initial state the check splits from: checked on the first) */
+		if (opt.merge_check && merged && !n->flag && !lowering && first) merge_check(n, env, src, out, initial, by_offsets ? &ref_off : nullptr, by_offsets ? &ref_root : nullptr);
 
 		if (n->ref) {
 			if (by_offsets) place_set(n, env, rp, Value::tensor(out.written));
@@ -3011,7 +3256,14 @@ struct Interp {
 		sequential_check(n, env);
 		if (n->passes) return Value();
 		if (n->yields == 0) return Value();
-		if (out.yields.empty() && src.n >= 0) { Value e; if (empty_shape(n, env, srcv, e)) return e; }   /* (an empty source, or a filter that kept nothing) */
+		if (out.yields.empty() && src.n >= 0) { Value e; if (empty_shape(n, env, srcv, e)) return whole ? concat_whole(n, e) : e; }   /* (an empty source, or a filter that kept nothing) */
+		if (whole && n->concat && !out.yields.empty()) {   /* (element by element, the yields need not be of one length: joined as they are) */
+			for (const Value &y : out.yields) {
+				if (y.t != Value::Tensor) fail("build", n, std::string("`concat` joins tensors, and this foreach yields ") + (y.weak() ? describe(y) : kind_name(y)));
+				if (y.ten.shape.empty()) { Value st = Value::tensor(y.ten); st.ten.shape = { 1 }; no_first_axis(n, st); }
+			}
+			return joined(n, out.yields, 0);
+		}
 		return stack_yields(n, out.yields, srcv, &out.yield_ats);
 	}
 	/* an empty loop's result keeps the yield's shape (round 76): the body built once on an element of zeros (a scratch copy of the
@@ -3724,6 +3976,15 @@ struct Interp {
 	}
 	/* the positions checked when the program runs; returned with the bad ones 0, so the take itself never reads outside (the check reports
 	 * it: round 76, a backend's own take error came first) */
+	/* an index that is a table of one loop's positions (Affine::table), every value inside [0, len) */
+	static bool table_index(const Ten &idx, int64_t len)
+	{
+		const Ten::Affine &af = idx.affine;
+		if (af.tloop < 0 || !idx.sym || !idx.shape.empty() || idx.mask || (size_t)af.tloop >= idx.batch.size() || idx.batch[(size_t)af.tloop] != (int64_t)af.table->size()) return false;
+		for (size_t k = 0; k < idx.batch.size(); k++) if ((int)k != af.tloop && idx.batch[k] != 1) return false;
+		for (int64_t v : *af.table) if (v < 0 || v >= len) return false;
+		return true;
+	}
 	Ten check_positions(const Node *n, const Ten &idx, int64_t len)
 	{
 		Value iv = Value::tensor(idx);
@@ -3770,7 +4031,7 @@ struct Interp {
 		case Value::Tensor: return a.ten.sym ? a.ten.sym.p == b.ten.sym.p && a.ten.mask.p == b.ten.mask.p : a.ten.buf == b.ten.buf && a.ten.dt == b.ten.dt && a.ten.shape == b.ten.shape;
 		case Value::Str: return a.str == b.str;
 		case Value::DType: return a.dt == b.dt;
-		case Value::Arr: case Value::Zip:
+		case Value::Arr: case Value::Zip: case Value::Tiles:
 			if (a.arr == b.arr) return true;
 			if (a.arr->size() != b.arr->size()) return false;
 			for (size_t i = 0; i < a.arr->size(); i++) if (!same((*a.arr)[i], (*b.arr)[i])) return false;
@@ -3904,6 +4165,7 @@ struct Interp {
 			Ten t = of_expr(B->slice(v.ten.sym, rs), v.ten.batch.size(), v.ten.weak);
 			t.anykind = v.ten.anykind;
 			if (v.ten.affine.loop == (int)A) { t.affine = v.ten.affine; t.affine.b += t.affine.a * lo; }   /* (the position, on the rows from lo) */
+			if (v.ten.affine.tloop == (int)A) { t.affine.tloop = (int)A; t.affine.table = std::make_shared<std::vector<int64_t>>(v.ten.affine.table->begin() + lo, v.ten.affine.table->begin() + hi); }
 			v = Value::tensor(t);
 			return true;
 		}
@@ -4152,12 +4414,24 @@ struct Interp {
 		}
 		return src.zip ? Value::array(parts) : parts[0];
 	}
-	Value loop_key(int64_t N, size_t D)
+	/* the position of each element of a batched loop: 0, 1, 2 ...; (partial tiles) or the keys of the run the loop is built for */
+	Value loop_key(int64_t N, size_t D, const std::vector<int64_t> *keys = nullptr)
 	{
 		std::vector<int64_t> s2(D, 1);
 		s2.push_back(N);
-		Ten k = of_expr(reshape(constant(iota({ N })), s2), D + 1, true);
-		k.affine.loop = (int)D;
+		if (!keys) {
+			Ten k = of_expr(reshape(constant(iota({ N })), s2), D + 1, true);
+			k.affine.loop = (int)D;
+			return Value::tensor(k);
+		}
+		Ten ks = make(SK_INT64, { N });
+		memcpy(wdata(ks), keys->data(), (size_t)N * 8);
+		Ten k = of_expr(reshape(constant(ks), s2), D + 1, true);
+		const int64_t step = N > 1 ? (*keys)[1] - (*keys)[0] : 1;
+		bool line = step > 0;
+		for (int64_t i = 1; line && i < N; i++) if ((*keys)[(size_t)i] - (*keys)[(size_t)i - 1] != step) line = false;
+		if (line) { k.affine.loop = (int)D; k.affine.a = step; k.affine.b = (*keys)[0]; }
+		else { k.affine.tloop = (int)D; k.affine.table = std::make_shared<std::vector<int64_t>>(*keys); }
 		return Value::tensor(k);
 	}
 	int source_dt(const Value &srcv)
@@ -4283,7 +4557,7 @@ struct Interp {
 		Value written;
 		try {
 			std::map<std::string, int> tvars;
-			if (!n->s2.empty()) env.scopes.back()[n->s2] = loop_key(N, D);
+			if (!n->s2.empty()) env.scopes.back()[n->s2] = loop_key(N, D, keys_of(n));
 			bind(n, nullptr, el, env, tvars, "the element");
 			eval_block(n->y, env, false);
 			if (by_ref) written = env.scopes.back()[n->s];
@@ -4385,7 +4659,7 @@ struct Interp {
 		Value w0;
 		try {
 			std::map<std::string, int> tvars;
-			if (!n->s2.empty()) env.scopes.back()[n->s2] = Value::num_i(0);
+			if (!n->s2.empty()) env.scopes.back()[n->s2] = Value::num_i(keys_of(n) ? (*keys_of(n))[0] : 0);
 			bind(n, nullptr, element_at(0), env, tvars, "the element");
 			eval_block(n->y, env, false);
 			if (by_ref) w0 = env.scopes.back()[n->s];
@@ -4446,7 +4720,7 @@ struct Interp {
 			Ref kp = input_like(SK_INT64, {});
 			{
 				Ten ks = make(SK_INT64, { N - 1 });
-				for (int64_t i = 1; i < N; i++) ((int64_t *)wdata(ks))[i - 1] = i;
+				for (int64_t i = 1; i < N; i++) ((int64_t *)wdata(ks))[i - 1] = keys_of(n) ? (*keys_of(n))[(size_t)i] : i;
 				xs.push_back(constant(ks));
 				xparams.push_back(kp);
 			}
