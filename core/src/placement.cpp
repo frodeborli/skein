@@ -430,6 +430,7 @@ struct PPlan {
 	std::vector<uint64_t> dc_bytes, dc_peak, dc_scratch, dc_graph, dc_own;   /* (dc_graph, dc_own: per device, step_workspace()'s graph_bytes and own_bytes) */
 	std::vector<uint8_t> resident;            /* (archs round 9) targets x params: held on the target for another graph of the project (project_resident()) */
 	std::vector<uint8_t> dequant;             /* (archs round 10) targets x params: a block-quantised captured tensor the target holds dequantised (weight_as_is()) */
+	std::vector<uint64_t> made_caps;   /* (compiler round 8) the devices' limits the compiled plan (out) was made within */
 	std::vector<pl_stage_extra> stage_extra;   /* (widen round 13) plan_placement()'s fit check: blocks the backend lays out in more than the estimate */
 	/* (compiler round 8, decision 45) the stages the fit check made (stage_key(): target, steps, what it hands on): build_stages() compiles the ones
 	 * the plan kept, so a stage's decompositions and fusion are made once; emptied when the stages are built (and at 32 candidates) */
@@ -2225,6 +2226,7 @@ sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		if ((st = plan_placement(pl, inputs, scalars, out, ac, in, caps, pl->mode == PL_PLACE_REPLICATE ? PL_PLACE_SINGLE : pl->mode, dmax, dtyp)) != SK_OK) return st;
 		pl_place_free(&pl->out);
 		pl->out = out;
+		pl->made_caps = caps;
 		pl->planned_extent = in.extent;
 		pl->placed = true;
 		pl->stages.clear(); pl->retired.clear();   /* (the old stages' memory given back before the new ones are made; runs hold no stage between calls) */
@@ -3112,6 +3114,13 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 	for (const std::string &n : names) in_names.push_back(n.c_str());
 	st = plan_placement(pl, inputs, nullptr, out, ac, in, caps, pl->mode == PL_PLACE_REPLICATE ? PL_PLACE_SINGLE : pl->mode, dmax, dtyp);
 	if (st != SK_OK) return st;
+	/* (compiler round 8) a graph that has its stages compiled, asked under the limits and at the sizes they were made for: the report is of
+	 * that plan, with what its stages measured. A plan made again after a run can differ (the measure of a stage after its first run is
+	 * below its layout at compile, and a part of a measured block is taken as no larger than it: a checkpointed training step of
+	 * Qwen3-0.6B at 2048 tokens was then cut in three), and the report was of stages that do not exist, their memory a guess beside what
+	 * the devices held. Runs keep their compiled plan until the sizes or the limits change, and so does the report */
+	const bool compiled = pl->placed && pl->out.n && !pl->stages.empty() && caps == pl->made_caps && in.extent == pl->planned_extent;
+	if (compiled) std::swap(out, pl->out);
 	smart_str rep = {}, s = {}, ex = {};
 	const sk_program *p = pl->prog;
 	in.input_names = in_names.empty() ? nullptr : in_names.data();
@@ -3253,6 +3262,7 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 	smart_str_free(&s);
 	smart_str_free(&rep);
 	smart_str_free(&ex);
+	if (compiled) std::swap(out, pl->out);   /* (the compiled plan back in its place; the one made now is freed) */
 	pl_place_free(&out);
 	return SK_OK;
 }
