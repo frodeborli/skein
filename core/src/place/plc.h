@@ -102,7 +102,7 @@ void pl_profile_for(pl_target *t, const skj *doc, pl_prof *p, void (*probe)(void
 enum { PL_PLACE_AUTO, PL_PLACE_PIPELINE, PL_PLACE_SINGLE, PL_PLACE_REPLICATE };
 enum { PL_HOME_NONE = -1, PL_HOME_HOST = -2, PL_HOME_OTHER = -3 };
 
-struct pl_stage_extra { uint32_t dev, first, last; uint64_t bytes; bool measured; };   /* (widen round 13) pl_place_in.stage_extra: a block and its allocator's figure; (memory round) measured: bytes is what a run of that block
+struct pl_stage_extra { uint32_t dev, first, last; uint64_t bytes; bool measured; bool at_least; };   /* (widen round 13) pl_place_in.stage_extra: a block and its allocator's figure; (memory round) measured: bytes is what a run of that block
                                                                                  * needed above what it holds between runs, used as its temporary memory in place of any estimate */
 
 typedef struct {
@@ -132,8 +132,10 @@ typedef struct {
 	const uint64_t *graph_bytes;       /* (widen round 12) per device: what its backend's allocator lays the whole program's values out in (0: not known); a
 	                                    * stage of the whole program needs at least that and its scratch */
 	/* (widen round 13) optional: blocks whose own program a backend's allocator has laid out (placement.cpp's fit check, after a plan): a target's
-	 * index, the program steps of the block's first and last operation, and that figure (with the stage's scratch). It takes the place of the walk's
-	 * workspace for that block, as graph_bytes does for the whole program: max(the rules, the figure) */
+	 * index, the program steps of the block's first and last operation, and that figure (with the stage's scratch). It is the block's working
+	 * memory, in place of the walk's (compiler round 8, decision 45: the layout of the stage as it will be compiled; it had been max(the walk, the
+	 * figure)). at_least: the figure is of the program at its typical sizes where the plan is made for sizes up to their bounds (a program not yet
+	 * placed for a shape): a lower bound only, max(the rules, the figure) as before */
 	const struct pl_stage_extra *stage_extra;
 	uint32_t nstage_extra;
 	/* (memory round) the plan counts only what stays between runs (weights and persistent state), not temporary memory: the estimate of temporary memory is
@@ -177,6 +179,7 @@ typedef struct {
 	pl_target *dev;
 	uint32_t first, last, nsteps;
 	uint32_t last_step;                /* (widen round 13) the program step of its last operation (first is that of its first) */
+	bool laid;                         /* (compiler round 8, decision 45) acts is what its backend's allocator laid its program out in, as it will be compiled (a stage_extra entry) */
 	uint64_t weights, state, acts, cross_out;
 	uint64_t acts_guess;               /* (memory round) acts as the planner guessed it; acts is what a run measured when measured */
 	bool measured;
@@ -212,6 +215,7 @@ typedef struct {
 	uint32_t cpu_ops_speed;            /* and those a GPU could have run: the CPU estimated faster (small products) */
 	bool measured;
 	char *fit_detail;                  /* a plan that does not fit: the breakdown as JSON (sk_error.detail) */
+	double alone_s[32];                /* (compiler round 8) per device: the estimate of the whole program on it alone, its memory not asked (0: it cannot run it all, or not searched) */
 } pl_plan_out;
 
 bool pl_place(const pl_place_in *in, pl_plan_out *out, char *err, size_t errlen);

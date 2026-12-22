@@ -137,6 +137,8 @@ Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim
 Bound *bound_graph(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges);
 Bound *bound_decomposed(sk_context *ctx, Bound *b);   /* every named operation (and decomposable external node) replaced by primitives (NULL after the error) */
 Bound *bound_expand(sk_context *ctx, Bound *b, const std::set<const sk_expr *> &nodes);
+extern thread_local int tl_cost_known_only;              /* (compiler round 8) the cost model measures nothing (graph.cpp) */
+extern thread_local bool tl_cost_assumed;
 bool fusion_wanted();                                    /* (compiler round 2) */
 Bound *bound_fused(sk_context *ctx, Bound *b, const std::map<const sk_expr *, std::vector<int64_t>> *sizes = nullptr, BackendRec *be = nullptr, const sk_program *sized = nullptr, const std::set<const sk_expr *> *only = nullptr, std::map<const void *, std::vector<const sk_expr *>> *members = nullptr);   /* (be, sized: b's program as be is asked about it; the steps be computes inside operations of its own are left as they are) */     /* b's fusion groups formed into generated kernels (kernel.cpp; sizes: its nodes' at a run's); null: none */
 int fused_kernels_in(const Bound *b);                    /* the generated kernels among b's steps */   /* those nodes replaced by their decompositions (one level) */

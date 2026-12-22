@@ -21,7 +21,11 @@ $w3 = Buffer::fromString(str_repeat(pack('f', 0.001), $n * 1536))->view(DType::F
 $x = new Input('x', DType::Float32, ['batch', $n]);
 $in = ['x' => Buffer::fromString(str_repeat(pack('f', 0.5), 2 * $n))->view(DType::Float32, [2, $n])];
 // a GPU with room for the dequantised weight and the 25 MB beside it, not for the weight twice
-$p = new Project(backend: 'auto', numerics: 'exact', options: ['devices' => ['ggml:ggml-cuda:0' => 690 * 1048576, 'reference:cpu']]);
+// (compiler round 8, decision 45: and for the 128 MiB of working memory the plan holds on ggml-cuda, which dequantises the weight in the graph
+// (the rows gathered to Float32, and their transposed copy). The cap was 690 MiB: the plan's own figure does not fit it, and it never did:
+// both graphs RAN on reference:cpu there, and placement() afterwards, an estimate that did not count the plan's values, said ggml-cuda.
+// Both fit from 805 MiB; the weight counted twice would need 869)
+$p = new Project(backend: 'auto', numerics: 'exact', options: ['devices' => ['ggml:ggml-cuda:0' => 818 * 1048576, 'reference:cpu']]);
 $a = new Graph(['y' => new Tanh(new MatMul($x, new Cast($q, DType::Float32)))]);
 $b = new Graph(['y' => new Tanh(new MatMul(new Tanh(new MatMul($x, new Cast($q, DType::Float32))), $w3))]);
 $p->compute($a, $in);

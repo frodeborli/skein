@@ -559,7 +559,9 @@ t('project: two real models placed over the 3090 and the CPU, over the card\'s b
         echo preg_replace('/^/m', '     | ', rtrim($x)), "\n";
         check(str_contains($x, 'at 2.19 GB/s, the device\'s link'), "the arrangement did not use the pinned profile (link 2.19 GB/s):\n$x");
         check(str_contains($x, 'weights moved off a device 0 times'), "models were moved on and off:\n$x");
-        check(preg_match("/'chat' \\(interactive, [^\\n]*\\): all of it \\([^)]*\\) on $gpu[0]/", $x) === 1, "the chat is not all on the card:\n$x");
+        // (compiler round 8) explain() says where the memory is: the chat is on the card but for the table it looks up in, which its
+        // placement has in host memory (474 MB; "all of it (2.63 GB) on ggml-cuda:0" named the card's part as the whole)
+        check(preg_match("/'chat' \\(interactive, [^\\n]*\\): (all of it \\([^)]*\\)|[0-9.]+ GB of it) on $gpu[0](, [0-9.]+ MB in host memory \\([^)]*\\))?$/m", $x) === 1, "the chat is not on the card:\n$x");
         check(preg_match("/'batch' \\(background, [^\\n]*the rest \\([^)]*\\) on ggml-cpu:0[^\\n]*On ggml-cpu:0: about [^\\n]*Swapping: about [^\\n]*Chose ggml-cpu:0/", $x) === 1, "the background job is not on the CPU, with the numbers:\n$x");
         check($p->memory()['refused'] === 0, 'refused');
     } finally {
@@ -817,19 +819,16 @@ t('project: a text-to-image pipeline (step 11 groundwork; the families\' text en
     // 2. a card budget that holds the UNet and only part of the rest, by the placement's own estimates on the card (what it fits a budget
     // with; what a model was measured to hold can be less). Not on unified memory: there the card's budget is the CPU's too
     if ($unified) { echo "     (a card budget: skipped on unified memory)\n"; return; }
-    // (compiler round 7) "its own estimates": a new project fits a budget with the GUESS of a model's working memory (the plan's values laid out
-    // before fusion), and the figures of a plan that has run are the backend's measured ones. Generated kernels make the UNet hold 7 MB less
-    // than the guess (89.1 MB against 96.5): a budget from the measured figure was that much too small for the guess, and the placement put the
-    // UNet's convolutions on the CPU where this test wants the other models arranged. The larger of the two is what the budget must hold
-    $acts = fn(array $st) => $st['activations'] + max(0, $st['temporary_guess'] - $st['temporary']);
     $held = [];
-    foreach (['text', 'unet', 'vae'] as $n) { $held[$n] = 0; foreach ($p->placement($gs[$n], $ins[$n])['stages'] as $st) if ($st['target'] === "ggml:$gpu") $held[$n] += $st['weights'] + $st['state'] + $acts($st) + $st['workspace']; }
+    foreach (['text', 'unet', 'vae'] as $n) { $held[$n] = 0; foreach ($p->placement($gs[$n], $ins[$n])['stages'] as $st) if ($st['target'] === "ggml:$gpu") $held[$n] += $st['weights'] + $st['state'] + $st['activations'] + $st['workspace']; }
     check($held['unet'] > 0, 'the UNet has no stage on the card without a budget: ' . json_encode($held));
     // (the backend's own memory on the card, its workspace, is paid once, by the UNet: round 53; and ggml's working memory is one buffer the
     // plans of a device share, the UNet's the largest: round 54. The others need their weights and state)
-    foreach (['text', 'vae'] as $n) foreach ($p->placement($gs[$n], $ins[$n])['stages'] as $st) if ($st['target'] === "ggml:$gpu") $held[$n] -= $st['workspace'] + $acts($st);
-    // (memory round: the UNet's estimate is what its backend measured, which counts its small inputs the placement counts in its state as well: 1 MB of the budget the old guess did not have)
-    $budget = $held['unet'] + intdiv(max($held['text'], $held['vae']), 2) - (2 << 20);
+    foreach (['text', 'vae'] as $n) foreach ($p->placement($gs[$n], $ins[$n])['stages'] as $st) if ($st['target'] === "ggml:$gpu") $held[$n] -= $st['workspace'] + $st['activations'];
+    // (compiler round 8, decision 45: the figure a new project fits the budget with is the plan's own, the one a plan that has run reports: the
+    // budget is what the UNet holds and half of the larger of the others, to the byte. It had been 2 MB less, which the old guess, 1 MB under
+    // what the backend measured, still fit)
+    $budget = $held['unet'] + intdiv(max($held['text'], $held['vae']), 2);
     unset($gs, $p);
     $p = new Project([$gpu => ['budget' => (string)$budget], 'ggml:ggml-cpu:0'], prefer: 'accuracy');
     [$gs, [$xs, $image], $ins] = $inProject($p);
@@ -877,11 +876,16 @@ t('project: a placed graph is placed within the project\'s budgets (not checked 
         $p->add($base, name: 'placed', backend: 'auto', options: ['devices' => ["ggml:$gpu[0]", 'ggml:ggml-cpu:0']]);
         $got = project_flat($p->compute($base, $in, 'logits')[0]);
         $pl = $p->placement($base, $in);
-        $on = 0; $cpu = 0;
+        // (compiler round 8) what the backend keeps for itself on the card, its workspace, is there once however many stages run there (round
+        // 53: the plan counts it once a device). Added per stage, a plan of two stages on the card was counted 615 MB over what it holds:
+        // the figures a plan is fitted with are its stages' own now (decision 45), a third of the old guess for this model, and the
+        // planner runs a second, small stage on the card
+        $on = 0; $cpu = 0; $ws = 0;
         foreach ($pl['stages'] as $s) {
-            if ($s['target'] === "ggml:$gpu[0]") $on += $s['weights'] + $s['state'] + $s['activations'] + $s['workspace'];
+            if ($s['target'] === "ggml:$gpu[0]") { $on += $s['weights'] + $s['state'] + $s['activations']; $ws = max($ws, $s['workspace']); }
             if ($s['target'] === 'ggml:ggml-cpu:0') $cpu += $s['weights'];
         }
+        $on += $ws;
         $cap = (int)(rtrim($budget, 'GM') * (str_ends_with($budget, 'G') ? 1 << 30 : 1 << 20));
         check($on > 0 && $on <= $cap && $cpu > 0, "budget $budget: the GPU stages hold $on bytes (the CPU $cpu of weights)");
         $n = intdiv(count($want), 65);   // greedy tokens: the same, or a near tie (the CPU's products round differently from the GPU's)

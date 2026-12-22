@@ -874,6 +874,8 @@ typedef struct {
 	uint32_t *cand;                    /* positions */
 	uint64_t *mem;                     /* M x M: memory of the block between two candidates, UINT64_MAX: nothing holds it */
 	uint64_t *xmem;                    /* nd x M x M: what the decompositions of the block need beyond that on device d (NULL: nothing) */
+	uint64_t *xfig;                    /* (compiler round 8, decision 45) nd x M x M: the block's working memory on device d as its backend laid its program
+	                                    * out or a run measured it (pl_place_in.stage_extra), in place of the walk's (macts) and of xmem; UINT64_MAX: none */
 	bool relaxed[32];                  /* (memory round) per device: only what the block holds between runs counts there, not its temporary memory (pl_place_in.temp_free, on a device without a cap) */
 	uint64_t *mnp;                     /* M x M: of mem, the block's state that is not persistent (inputs and results that only a run holds) */
 	uint64_t *macts;                   /* (widen round 13) M x M: of mem, the block's activations by the rules (sacc_acts(): no weights, no state) */
@@ -981,12 +983,17 @@ static uint64_t blk_mem(const dpc *x, int d, size_t i, size_t j)
 	else if (x->mem_host && d < (int)x->nd && x->host_dev[d]) v = x->mem_host[i * x->M + j];
 	else v = x->mem[i * x->M + j];
 	if (v != UINT64_MAX && d >= 0 && d < (int)x->nd && x->relaxed[d]) { const uint64_t g = x->macts[i * x->M + j] + x->mnp[i * x->M + j]; v -= g < v ? g : v; }   /* (memory round) without temporary memory: its activations by the guess, and the state only a run holds */
+	else if (v != UINT64_MAX && x->xfig && d >= 0 && d < (int)x->nd && x->xfig[((size_t)d * x->M + i) * x->M + j] != UINT64_MAX) {
+		const uint64_t g = x->macts[i * x->M + j];
+		v = v - (g < v ? g : v) + x->xfig[((size_t)d * x->M + i) * x->M + j];
+	}
 	return v;
 }
 
 /* what the decompositions of the block need beyond its memory on device d (not on a device the guess of temporary memory does not count on) */
 static uint64_t blk_x(const dpc *x, int d, size_t i, size_t j)
 {
+	if (x->xfig && d >= 0 && d < (int)x->nd && x->xfig[((size_t)d * x->M + i) * x->M + j] != UINT64_MAX) return 0;   /* (the figure holds its decompositions' values and its scratch) */
 	return x->xmem && !(d >= 0 && d < (int)x->nd && x->relaxed[d]) ? x->xmem[((size_t)d * x->M + i) * x->M + j] : 0;
 }
 
@@ -1796,7 +1803,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 			memcpy(x.mem_dev, mem_dev, sizeof x.mem_dev);
 			x.c = &c; x.is_output = is_output; x.host_take = host_take; x.nd = nd; x.M = M; x.cand = cand; x.mem = mem; x.macts = macts; x.mnp = mnp; x.mem_ip = mem_ip; x.ip_dev = in->in_place_dev; x.mem_host = mem_host; x.host_dev = in->host_dev; x.bad = bad; x.tp = tp; x.pr = pr;
 			for (uint32_t d = 0; d < nd; d++) { x.maxops[d] = in->devs[d]->max_stage_ops; x.relaxed[d] = in->temp_free && d < 32; }
-			x.xmem = NULL;
+			x.xmem = NULL; x.xfig = NULL;
 			if (in->decomp_peak) {   /* per device and block: the largest intermediate of a decomposition that device runs in it (and the largest scratch) */
 				x.xmem = ecalloc((size_t)nd * M * M + 1, sizeof(uint64_t));
 				for (uint32_t d = 0; d < nd; d++) for (uint32_t i = 0; i < M; i++) {
@@ -1810,28 +1817,25 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 					}
 				}
 			}
-			for (uint32_t e = 0; e < in->nstage_extra; e++) {   /* (widen round 13) a block whose own program its backend's allocator has laid out: that figure in
-			                                                  * place of the walk's, as for a stage of the whole program (below): max(the rules, the figure) */
+			for (uint32_t e = 0; e < in->nstage_extra; e++) {   /* (widen round 13) a block whose own program its backend's allocator has laid out, or (memory
+			                                                  * round) that a run measured: that figure is the block's working memory on that device, in place
+			                                                  * of the walk's (blk_mem()). (compiler round 8, decision 45) The laid-out figure too: it had been
+			                                                  * max(the walk, the figure), and it is the layout of the plan that will be compiled; and a
+			                                                  * figure is its device's: a run's measure on one device had replaced the block's on all */
 				const struct pl_stage_extra *ex = &in->stage_extra[e];
 				uint32_t i = M, j = M;
 				if (ex->dev >= nd) continue;
 				for (uint32_t k = 0; k < M && i == M; k++) if (cand[k] < c.n && (uint32_t)c.op_step[cand[k]] == ex->first) i = k;
 				for (uint32_t k = i + 1; k < M && j == M; k++) if ((uint32_t)c.op_step[cand[k] - 1] == ex->last) j = k;
 				if (j == M) continue;
-				if (ex->measured) {   /* (memory round) what a run of this block needed: its temporary memory in place of the guess, in every table of its memory */
-					uint64_t *tabs[4] = { mem, mem_ip, mem_host, mem_dev[ex->dev] };
-					for (int k = 0; k < 4; k++) {
-						uint64_t *t = tabs[k];
-						if (!t || t[(size_t)i * M + j] == UINT64_MAX) continue;
-						const uint64_t g = macts[(size_t)i * M + j];
-						t[(size_t)i * M + j] = t[(size_t)i * M + j] - (g < t[(size_t)i * M + j] ? g : t[(size_t)i * M + j]) + ex->bytes;
-					}
-					macts[(size_t)i * M + j] = ex->bytes;   /* (what a plan that counts only what stays leaves out: the measure) */
+				if (ex->at_least && !ex->measured) {   /* (a figure at the typical sizes: a lower bound, as before decision 45) */
+					if (!x.xmem) x.xmem = ecalloc((size_t)nd * M * M + 1, sizeof(uint64_t));
+					const uint64_t rules = blk_mem(&x, (int)ex->dev, i, j);
+					x.xmem[((size_t)ex->dev * M + i) * M + j] = ex->bytes > rules ? ex->bytes - rules : 0;
 					continue;
 				}
-				if (!x.xmem) x.xmem = ecalloc((size_t)nd * M * M + 1, sizeof(uint64_t));
-				const uint64_t rules = blk_mem(&x, (int)ex->dev, i, j);
-				x.xmem[((size_t)ex->dev * M + i) * M + j] = ex->bytes > rules ? ex->bytes - rules : 0;
+				if (!x.xfig) { x.xfig = emalloc(((size_t)nd * M * M + 1) * sizeof(uint64_t)); for (size_t k = 0; k < (size_t)nd * M * M; k++) x.xfig[k] = UINT64_MAX; }
+				x.xfig[((size_t)ex->dev * M + i) * M + j] = ex->bytes;
 			}
 			if ((in->input_home || in->out_home) && !getenv("SKEIN_PLACE_NO_HOME_COST")) {   /* (widen round 11) per device and block: moving what lives elsewhere */
 				double *rt = home_results(&c, pr, nd), acc[32];
@@ -1857,7 +1861,14 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 					double cs;
 
 					for (uint32_t k = 0; k < nd; k++) u1[k] = k == d ? usable[k] : 0;
-					if (!run_dp(&x, true, u1, NULL, tb, &nt, &cs)) continue;
+					if (!run_dp(&x, true, u1, NULL, tb, &nt, &cs)) {
+						/* (compiler round 8, decision 45) what the whole program would take on this device alone if its memory held it: the fit
+						 * check lays the program out there when that is faster than the plan made (alone_s), and only then */
+						u1[d] = UINT64_MAX;
+						if (d < 32 && run_dp(&x, true, u1, NULL, tb, &nt, &cs)) out->alone_s[d] = cs;
+						continue;
+					}
+					if (d < 32) out->alone_s[d] = cs;
 					if (cs < best_single) { best_single = cs; memcpy(bs, tb, nt * sizeof(blk)); nbs = nt; single = true; }
 				}
 			}
@@ -1915,6 +1926,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 			ok = true;
 done_dp:
 			if (x.xmem) efree(x.xmem);
+			if (x.xfig) efree(x.xfig);
 		}
 	}
 	if (!ok) goto done;
@@ -1956,18 +1968,19 @@ done_dp:
 				/* (widen round 12) the whole program on one device: at least what its backend's allocator lays it out in (ggml's gallocr, whose free
 				 * blocks fragment: Float16 experts gathered on ggml-cpu took 160 MB where its values' walk peaks at 128) */
 				uint64_t fig = in->graph_bytes && in->graph_bytes[blks[s].dev] ? in->graph_bytes[blks[s].dev] + ms : 0;
-				bool own = first == 0 && last == c.n;
+				bool own = first == 0 && last == c.n, laid = false;
 				/* (widen round 13) a stage of part of the program: the figure the fit check had its backend's allocator give for the stage's own program
 				 * (placement.cpp's stage_fit(), its scratch included), by the same rule; until it has one, the whole program's figure bounds the walk
 				 * (as part_ws() in the DP) */
 				for (uint32_t e = 0; e < in->nstage_extra; e++)
 					if (in->stage_extra[e].dev == (uint32_t)blks[s].dev && in->stage_extra[e].first == (uint32_t)c.op_step[first] && in->stage_extra[e].last == (uint32_t)c.op_step[last - 1] && !in->stage_extra[e].measured)
-						fig = in->stage_extra[e].bytes, own = true;
+						fig = in->stage_extra[e].bytes, own = true, laid = !in->stage_extra[e].at_least;
 				if (fig) {   /* (its figure covers every value the lowering makes: it takes the place of the walk's, xm, not added to it) */
 					const uint64_t rules = st[s].acts - xm;
 					uint64_t w = fig > rules ? fig - rules : 0;
 					if (!own && (w > xm || getenv("SKEIN_PLACE_NO_PART_BOUND"))) w = xm;
-					st[s].acts = rules + w;
+					st[s].acts = laid ? fig : rules + w;
+					st[s].laid = laid;   /* (decision 45: the stage's own program laid out as it will be compiled is its working memory; the walk only until then) */
 					st[s].decomp = w;
 				}
 			}

@@ -1453,6 +1453,11 @@ static bool check_dims(sk_graph *g, const sk_binding *bindings, size_t n)
 
 /* fusion into generated kernels: on (compiler round 2: always used, its gaps closed rather than avoided); SKEIN_FUSE=0 turns it off, a switch for
  * tracing a difference. Read each time (a test turns it off and on) */
+/* (compiler round 8, decision 45) a plan made where nothing may be compiled and run (a project arranging its graphs holds its lock: an estimate):
+ * the cost model answers what it knows and measures nothing; an answer it did not know (the kernel formed, the backend's attention kept) is
+ * noted in tl_cost_assumed */
+thread_local int tl_cost_known_only = 0;
+thread_local bool tl_cost_assumed = false;
 bool fusion_wanted() { const char *e = getenv("SKEIN_FUSE"); return !e || !*e || atoi(e) > 0; }
 
 /* b with its fusion groups formed into generated kernels (kernel.cpp, kgen::fuse); null when none was formed (or after an error) */
@@ -2230,6 +2235,7 @@ int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
 			fclose(f);
 		}
 	}
+	if (!known && tl_cost_known_only) { tl_cost_assumed = true; return 0; }
 	if (!known) {
 		auto t0 = std::chrono::steady_clock::now();
 		std::string fail_at;
@@ -2316,6 +2322,7 @@ bool kernel_cost_declines(BackendRec *be, const sk_program *p, uint32_t i, const
 		}
 	}
 	if (!known && known_only) return false;   /* (asked before the backend's claim, which compiles the kernel: a kernel known to be slower is not compiled) */
+	if (!known && tl_cost_known_only) { tl_cost_assumed = true; return false; }
 	if (!known) {
 		auto t0 = std::chrono::steady_clock::now();
 		std::string fail_at;

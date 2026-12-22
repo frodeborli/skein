@@ -1403,6 +1403,7 @@ static void arrange(sk_project *p)
 			if (t.host) continue;
 			uint64_t rest = 0;   /* (tp round 2) what its estimate puts on the fast devices not arranged yet: what is left to give after this one. A model
 			                      * over three L4s was given "all of it (5.56 GB) on ggml-cuda:0", the part there, and the other two caps of 1 byte */
+			uint64_t host_part = 0;   /* (compiler round 8) what its estimate puts in host memory with this budget */
 			uint64_t &l = left[t.phys], &paid = ws_paid[t.phys], &wmax = work_max[t.phys], ws_here = 0, work_here = 0;
 			BackendRec *tbe = backend_find(t.name.substr(0, t.name.find(':')).c_str());
 			bool shares = tbe && has_shared(tbe);
@@ -1430,12 +1431,18 @@ static void arrange(sk_project *p)
 					}
 					need = b - std::min(b, (paid ? std::min(paid, ws_here) : 0) + (shares ? std::min(wmax, work_here) : 0));
 					for (auto &x : m->ts) if (!x.host && x.phys != t.phys && !a.caps.count(x.phys) && planned.count(x.phys)) rest += planned[x.phys];
+					std::set<std::string> hosts;
+					for (auto &x : m->ts) if (x.host && planned.count(x.phys) && hosts.insert(x.phys).second) host_part += planned[x.phys];
 				}
 				clear_error();
 			}
 			if (l == UINT64_MAX || need <= l) {
 				a.caps[t.phys] = l == UINT64_MAX ? 0 : l + credit();
-				why += (why.empty() ? "" : "; ") + (rest ? gb(need) + " of it on " : given ? "the rest (" + gb(need) + ") on " : std::string("all of it (") + gb(need) + ") on ") + label[t.phys];
+				/* (compiler round 8) where its memory is: a model whose placement has part of it on the CPU within this budget was reported as
+				 * "all of it (600 MB) on ggml-cuda:0" (the card's part; the 92 MB of a UNet's convolutions in host memory not said, nor the
+				 * 474 MB of a language model whose table is looked up in host memory) */
+				why += (why.empty() ? "" : "; ") + (rest || host_part ? gb(need) + " of it on " : given ? "the rest (" + gb(need) + ") on " : std::string("all of it (") + gb(need) + ") on ") + label[t.phys];
+				if (host_part) why += ", " + gb(host_part) + " in host memory" + (slow.empty() ? std::string() : " (its placement runs that part on " + slow + " within this budget)");
 				if (l != UINT64_MAX) l -= need;
 				if (!paid) paid = ws_here;
 				if (shares && work_here > wmax) wmax = work_here;

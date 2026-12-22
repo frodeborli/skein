@@ -30,7 +30,10 @@ foreach (['a mapped file' => Buffer::fromFile($f), "a caller's buffer" => Buffer
     $a0 = $anon();
     [$y] = array_values($p->compute($g, ['x' => $xv]));
     $grew = $anon() - $a0;
-    $est = $st['weights'] + $st['state'] + $st['activations'];
+    // (compiler round 8, decision 45) the stage's figure is the plan's own now (its weights and what its allocator lays its values out in),
+    // not a walk with margins: what the process holds besides the stage (the plan's own structures, the result as a PHP array, the
+    // allocator's pages: 24 KB over the old margin-free sum here) is allowed 1 MB
+    $est = $st['weights'] + $st['state'] + $st['activations'] + (1 << 20);
     printf("%s: %.3f; anonymous memory %s; within the estimate: %s\n", $what, $y[0][6], $grew < $N * $K * 4 / 4 ? 'less than a quarter of the weights' : 'at least a quarter of the weights (a copy)', $grew <= $est ? 'yes' : sprintf('no (%d > %d)', $grew, $est));
     unset($p, $g, $y);
 }

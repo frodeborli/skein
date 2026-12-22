@@ -356,6 +356,13 @@ struct Stage {
 	void *ref_plan = nullptr;
 	double compile_ms = -1;                    /* how long its backend took to compile it (-1: not compiled yet) */
 	bool host_take = false;
+	/* (compiler round 8, decision 45) a stage is made before it is compiled (prepare_stage(): its program as its backend will be given it, the
+	 * decompositions made and the kernels formed), so that the fit check lays out the plan that will run. w_own, w_gone: the weights the
+	 * decompositions hold of their own, and the program's they read no more; dry: what the backend's allocator lays that program out in, with its
+	 * scratch (0: not asked); as_planned: made at the plan's typical sizes where the program has none (not the program a run compiles) or without
+	 * its decompositions (they failed): never compiled */
+	uint64_t w_own = 0, w_gone = 0, dry = 0;
+	bool dried = false, as_planned = false, at_typical = false;   /* (at_typical: sizes the program does not have were taken from the plan's typical ones) */
 	/* a host gather (round 67): per take of the stage (in its order) the table's param, the runs, the rows read and the bytes sent on, measured */
 	struct Lk { int32_t param = -1; std::atomic<uint64_t> runs{0}, rows{0}, bytes{0}, ns{0}; std::atomic<int64_t> first{0}, last{0}; };
 	std::vector<std::unique_ptr<Lk>> lk;
@@ -423,10 +430,14 @@ struct PPlan {
 	std::vector<uint8_t> resident;            /* (archs round 9) targets x params: held on the target for another graph of the project (project_resident()) */
 	std::vector<uint8_t> dequant;             /* (archs round 10) targets x params: a block-quantised captured tensor the target holds dequantised (weight_as_is()) */
 	std::vector<pl_stage_extra> stage_extra;   /* (widen round 13) plan_placement()'s fit check: blocks the backend lays out in more than the estimate */
+	/* (compiler round 8, decision 45) the stages the fit check made (stage_key(): target, steps, what it hands on): build_stages() compiles the ones
+	 * the plan kept, so a stage's decompositions and fusion are made once; emptied when the stages are built (and at 32 candidates) */
+	std::map<std::string, std::unique_ptr<Stage>> prepared;
 	/* (memory round) temporary memory: what a compiled stage needed above what it holds between runs (the backend's own figure), per "<target>|<first step>|<last step>|<size bucket>":
 	 * the plan uses it in place of the guess whenever it is made again. relaxed: the guess of temporary memory did not fit, and the plan counts only what stays between
 	 * runs (a real shortage is the backend's, and recovered from by planning again with what the device has free) */
 	std::map<std::string, uint64_t> measured;
+	std::map<std::string, uint64_t> laid;   /* (compiler round 8, decision 45) the same key: the dry run's figure of a stage that was built (the guess its measure is reported beside) */
 	bool relaxed = false;
 	/* replicas */
 	std::vector<std::unique_ptr<PPlan>> reps;
@@ -1072,7 +1083,7 @@ static bool gpu_memory(const PPlan *pl, const DLDevice &d)
 	return true;
 }
 
-static bool stage_fit(PPlan *pl, const AllowCtx &ac, const pl_plan_out &out, const std::vector<int64_t> &dtyp);
+static bool stage_fit(PPlan *pl, const AllowCtx &ac, const pl_plan_out &out, const std::vector<int64_t> &dtyp, const std::vector<uint64_t> &caps);
 static uint64_t extent_bucket(uint64_t e) { uint64_t b = 1; while (b < e) b <<= 1; return b; }   /* (memory round) the size bucket measured temporary memory is kept for */
 
 sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, pl_plan_out &out, AllowCtx &ac, pl_place_in &in, std::vector<uint64_t> &caps, int mode,
@@ -1258,12 +1269,15 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 	memset(&out, 0, sizeof out);
 	pl->stage_extra.clear();
 	pl->relaxed = false;
-	for (const auto &m : pl->measured) {   /* (memory round) stages a run measured, at this size: their temporary memory is what was measured */
+	/* (memory round) stages a run measured, at this size: their temporary memory is what was measured; (decision 45) before them, what their
+	 * dry runs said: the guess the measure is reported beside (the measure, entered after it, is what the plan counts) */
+	for (const auto *mm : { &pl->laid, &pl->measured }) for (const auto &m : *mm) {
 		const std::string k = m.first;
 		size_t a = k.find('|'), b = k.find('|', a + 1), c2 = k.find('|', b + 1);
 		if (a == std::string::npos || b == std::string::npos || c2 == std::string::npos || (uint64_t)std::stoull(k.substr(c2 + 1)) != extent_bucket(in.extent)) continue;
+		if (mm == &pl->laid && !pl->measured.count(k)) continue;
 		for (uint32_t d = 0; d < ac.devs.size(); d++)
-			if (k.substr(0, a) == ac.devs[d]->name) pl->stage_extra.push_back({ d, (uint32_t)std::stoul(k.substr(a + 1, b - a - 1)), (uint32_t)std::stoul(k.substr(b + 1, c2 - b - 1)), m.second, true });
+			if (k.substr(0, a) == ac.devs[d]->name) pl->stage_extra.push_back({ d, (uint32_t)std::stoul(k.substr(a + 1, b - a - 1)), (uint32_t)std::stoul(k.substr(b + 1, c2 - b - 1)), m.second, mm == &pl->measured, false });
 	}
 	if (!pl->stage_extra.empty()) { in.stage_extra = pl->stage_extra.data(); in.nstage_extra = (uint32_t)pl->stage_extra.size(); }
 	for (int round = 0;; round++) {
@@ -1287,7 +1301,7 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		/* (widen round 13) the fit check: a stage of part of the program is estimated by what its backend's allocator lays the stage's own program
 		 * out in, as a whole-program stage is (graph_bytes); a stage without that figure yet gets it and the plan is made again (at most four more
 		 * times: a new plan may choose other stages) */
-		if (round == 4 || !stage_fit(pl, ac, out, dtyp)) break;
+		if (round == 4 || !stage_fit(pl, ac, out, dtyp, caps)) break;
 		in.stage_extra = pl->stage_extra.data(); in.nstage_extra = (uint32_t)pl->stage_extra.size();
 		pl_place_free(&out);
 		memset(&out, 0, sizeof out);
@@ -1319,7 +1333,7 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
  * replaced by their decompositions (again on the result until the backend claims every named step left), and the stage's program made from that */
 static bool has_kinds(const BackendRec *be) { return be->b.struct_size >= offsetof(sk_backend, plan_memory_kinds) + sizeof be->b.plan_memory_kinds && be->b.plan_memory_kinds; }
 uint64_t dl_bytes(const DLManagedTensorVersioned *t);
-static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
+static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::vector<int64_t> *typ = nullptr)
 {
 	const sk_program *p = pl->prog, *sp = &st->sub.p;
 	std::vector<uint32_t> unclaimed;
@@ -1402,7 +1416,8 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 			int32_t src = src_of(x, s);
 			if (src < 0 || (uint32_t)src >= p->nsteps) return -1;
 			const sk_step &o = p->steps[src];
-			return a < o.ndim && o.dims ? o.dims[a] : -1;
+			if (a >= o.ndim || !o.dims) return -1;
+			return o.dims[a] < 0 && typ ? (*typ)[(size_t)src * SK_MAX_NDIM + a] : o.dims[a];   /* (decision 45: a plan made before the sizes are known, at its typical sizes) */
 		}, [&](const sk_step &s, std::vector<int64_t> &v) -> bool {
 			int32_t src = src_of(x, s);
 			if (src < 0 || (size_t)src >= vals.size() || vals[src].empty()) return false;
@@ -1543,8 +1558,7 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si)
 		uint64_t own = 0, gone = 0;
 		for (const DLManagedTensorVersioned *t : n.own_params) own += dl_bytes(t);
 		for (int32_t src : read_before) if (std::find(n.param_src.begin(), n.param_src.end(), src) == n.param_src.end()) gone += dl_bytes(pl->params.empty() ? nullptr : pl->params[src]);
-		pl_stage &ps = pl->out.st[si];
-		ps.weights = ps.weights + own > gone ? ps.weights + own - gone : 0;
+		st->w_own = own; st->w_gone = gone;   /* (build_stages() counts them in the plan's stage) */
 	}
 	st->sub = std::move(n);
 	st->sub.p.outputs = st->sub.outputs.data();
@@ -1610,6 +1624,59 @@ static void stage_program(PPlan *pl, const std::vector<int32_t> &set, const std:
 	}
 }
 
+thread_local int tl_making_placement = 0;   /* (compiler round 8) inside make_placement(): the plan of a run, whose stages may be measured (the cost model) */
+
+static std::string stage_key(const pl_target *t, const std::vector<int32_t> &set, const std::vector<int32_t> &outs)
+{
+	std::string k = t->name;
+	k += '|';
+	k.append((const char *)set.data(), set.size() * sizeof(int32_t));
+	k += '|';
+	k.append((const char *)outs.data(), outs.size() * sizeof(int32_t));
+	return k;
+}
+
+/* the policy a stage's program is compiled and laid out under: the whole program's, resolved for the stage's device */
+static void stage_policy(PPlan *pl, Stage *st)
+{
+	const sk_program *p = pl->prog;
+	st->sub.p.matmul_precision = p->matmul_precision; st->sub.p.prefer = p->prefer; st->sub.p.deterministic = p->deterministic; st->sub.p.fused_kernels = p->fused_kernels;
+	st->sub.p.device = interned(st->t->device);
+	st->sub.p.numerics = keeps_q8_1(p->numerics, p->prefer, st->be, st->t->device) ? (p->numerics == SK_NUMERICS_AUTO ? SK_NUMERICS_MIXED : p->numerics) : SK_NUMERICS_EXACT;
+}
+
+/* the options a stage is compiled with: the default backend's for its stages, the stage's backend's own, and the device */
+static std::vector<std::string> stage_options(PPlan *pl, const Stage *st)
+{
+	std::vector<std::string> opts;
+	if (st->be->name == pl->deflt) opts = pl->rest;
+	if (pl->stage_opts.count(st->be->name)) for (const std::string &o : pl->stage_opts[st->be->name]) opts.push_back(o);
+	opts.push_back(std::string("device=\"") + st->t->device + "\"");
+	return opts;
+}
+
+static bool compiles_in_halves(const BackendRec *be) { return be->b.struct_size >= offsetof(sk_backend, compile_finish) + sizeof be->b.compile_finish && be->b.compile_begin && be->b.compile_finish && has_kinds(be); }
+
+/* (compiler round 8, decision 45) a stage (st->t, st->be set) as its backend will be given it: its program, the named operations its backend does
+ * not claim decomposed and the generated kernels formed, under the stage's policy. typ: the plan's typical sizes, for a program whose sizes are
+ * not known yet (the stage is then for the fit check only: as_planned) */
+static sk_status prepare_stage(PPlan *pl, Stage *st, const std::vector<int32_t> &set, const std::vector<int32_t> &outs, uint32_t si, const std::vector<int64_t> *typ, bool decompose = true)
+{
+	stage_program(pl, set, outs, st->sub, st->t->device);
+	if (typ && (st->be->b.flags & SK_BACKEND_STATIC_SHAPES))   /* at the typical sizes, as decomp_costs() asks of the whole program */
+		for (size_t k = 0; k < st->sub.steps.size(); k++) {
+			sk_step &x = st->sub.steps[k];
+			const int32_t src = st->sub.step_src[k];
+			bool known = src >= 0 && x.ndim > 0 && x.ndim <= SK_MAX_NDIM, differs = false;
+			for (int a = 0; known && a < x.ndim; a++) known = (*typ)[(size_t)src * SK_MAX_NDIM + a] >= 0;
+			if (known) for (int a = 0; a < x.ndim; a++) { differs |= st->sub.dims[k][a] != (*typ)[(size_t)src * SK_MAX_NDIM + a]; st->sub.dims[k][a] = (*typ)[(size_t)src * SK_MAX_NDIM + a]; }
+			st->as_planned |= differs; st->at_typical |= differs;
+		}
+	if (decompose) if (sk_status r = decompose_stage(pl, st, si, typ)) return r;
+	stage_policy(pl, st);
+	return SK_OK;
+}
+
 sk_status build_stages(PPlan *pl)
 {
 	const sk_program *p = pl->prog;
@@ -1620,14 +1687,14 @@ sk_status build_stages(PPlan *pl)
 	stage_sets(p, pl->out.step_stage, pl->out.n, sets, outss, last);
 	for (uint32_t si = 0; si < pl->out.n; si++) {
 		std::unique_ptr<Stage> st(new Stage());
-		const pl_stage &ps = pl->out.st[si];
+		pl_stage &ps = pl->out.st[si];
 		const std::vector<int32_t> &set = sets[si], &outs = outss[si];
 
 		st->t = ps.host_take ? pl->host.get() : ps.dev;
 		st->host_take = ps.host_take;
 		st->be = (BackendRec *)st->t->user;
 		if (!st->be) return pfail(SK_E_VALUE, "The simulated device '%s' cannot run a graph (it is for placement() only)", st->t->name);
-		stage_program(pl, set, outs, st->sub, st->t->device);
+		if (st->host_take) stage_program(pl, set, outs, st->sub, st->t->device);
 		if (st->host_take) {   /* a gather in place: libskein copies the rows itself (run_host_take) */
 			for (const sk_step &x : st->sub.steps) if (x.kind == SK_STEP_OP && x.op == SKOP_TAKE) {
 				st->lk.emplace_back(new Stage::Lk());
@@ -1636,21 +1703,20 @@ sk_status build_stages(PPlan *pl)
 			stages.push_back(std::move(st));
 			continue;
 		}
-		{   /* the named operations its backend does not claim: their decompositions, for this stage only */
-			sk_status dst = decompose_stage(pl, st.get(), si);
-			if (dst != SK_OK) return dst;
+		{   /* the named operations its backend does not claim: their decompositions, for this stage only, and its kernels (decision 45: the stage
+			 * the fit check made and laid out, where it made this one) */
+			auto it = pl->prepared.find(stage_key(st->t, set, outs));
+			if (it != pl->prepared.end() && !it->second->as_planned) { st = std::move(it->second); pl->prepared.erase(it); }
+			else if (sk_status dst = prepare_stage(pl, st.get(), set, outs, si, nullptr)) return dst;
+			/* (ternary round 8) the stage's weights: its own tensors (folded values, a decomposition's constants) held besides the program's
+			 * params, less the params the folding replaced (read no more) */
+			ps.weights = ps.weights + st->w_own > st->w_gone ? ps.weights + st->w_own - st->w_gone : 0;
 		}
 		/* compile: the default backend's options for its stages, and the device */
-		std::vector<std::string> opts;
-		if (st->be->name == pl->deflt) opts = pl->rest;
-		if (pl->stage_opts.count(st->be->name)) for (const std::string &o : pl->stage_opts[st->be->name]) opts.push_back(o);
-		opts.push_back(std::string("device=\"") + st->t->device + "\"");
+		std::vector<std::string> opts = stage_options(pl, st.get());
 		std::vector<const char *> ov;
 		for (const std::string &o : opts) ov.push_back(o.c_str());
 		char why[300] = "";
-		st->sub.p.matmul_precision = p->matmul_precision; st->sub.p.prefer = p->prefer; st->sub.p.deterministic = p->deterministic; st->sub.p.fused_kernels = p->fused_kernels;   /* (the whole program's resolved policy) */
-		st->sub.p.device = interned(st->t->device);
-		st->sub.p.numerics = keeps_q8_1(p->numerics, p->prefer, st->be, st->t->device) ? (p->numerics == SK_NUMERICS_AUTO ? SK_NUMERICS_MIXED : p->numerics) : SK_NUMERICS_EXACT;
 		if (st->be->b.flags & SK_BACKEND_CONST_PARAMS) {   /* (before supports(): a captured tensor's values may decide, as when the placement asked) */
 			st->sub.p.params = st->sub.params.data();
 			st->sub.p.param_paths = st->sub.param_paths.data();
@@ -1664,11 +1730,12 @@ sk_status build_stages(PPlan *pl)
 		}
 		clear_error();
 		auto tc = std::chrono::steady_clock::now();
-		sk_status cst = st->be->b.compile(st->be->b.state, &st->sub.p, ov.data(), ov.size(), &st->plan);
+		/* (decision 45) the stage the fit check began (its plan laid out, nothing on the device): finished; else compiled */
+		sk_status cst = st->plan ? st->be->b.compile_finish(st->be->b.state, st->plan) : st->be->b.compile(st->be->b.state, &st->sub.p, ov.data(), ov.size(), &st->plan);
 		st->compile_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
 		st->sub.p.params = nullptr; st->sub.p.param_paths = nullptr; st->sub.p.param_offsets = nullptr;
 		if (cst != SK_OK || !st->plan) {
-			st->plan = nullptr;
+			if (st->plan) { st->be->b.free_plan(st->be->b.state, st->plan); st->plan = nullptr; }
 			pl->failed_stage = (int32_t)si;
 			if (last_status() == SK_OK) fail(cst != SK_OK ? cst : SK_E_BACKEND, "Backend '%s' could not compile stage %u of the placement", st->be->name.c_str(), si);
 			return last_status();
@@ -1689,54 +1756,150 @@ sk_status build_stages(PPlan *pl)
 	return SK_OK;
 }
 
-/* (widen round 13) plan_placement()'s fit check: per stage of part of the program on a backend that answers step_workspace(), its own program (as
- * build_stages() makes it: stage_sets(), stage_program()) laid out by the backend's allocator, with the largest of its steps' scratch: that figure is
- * the block's entry in pl->stage_extra, which the planner takes in place of the walk's workspace, as for a stage of the whole program (graph_bytes).
- * Round 12 had the allocator's figure only for a stage of the whole program: ggml's gallocr fragments (Float16 experts gathered on ggml-cpu: 160 MB
- * laid out where the walk of the values peaks at 128), and a stage of a split plan held more than its estimate. True: an entry is new or changed
- * (the plan is made again) */
-static bool stage_fit(PPlan *pl, const AllowCtx &ac, const pl_plan_out &out, const std::vector<int64_t> &dtyp)
+/* (widen round 13) plan_placement()'s fit check: per stage on a backend that answers step_workspace(), its own program laid out by the backend's
+ * allocator, with the largest of its steps' scratch: that figure is the block's entry in pl->stage_extra, which the planner takes as the block's
+ * working memory in place of its walk of the values. Round 12 had the allocator's figure only for a stage of the whole program: ggml's gallocr
+ * fragments (Float16 experts gathered on ggml-cpu: 160 MB laid out where the walk of the values peaks at 128), and a stage of a split plan held
+ * more than its estimate.
+ * (compiler round 8, decision 45) The program laid out is the one that will be compiled: prepare_stage(), the decompositions made and the generated
+ * kernels formed, kept for build_stages(), and every stage is laid out, a stage of the whole program too. Until then the dry run was of the
+ * stage before fusion, the compiled plan another graph: a UNet's dry run said 97.5 MB where its plan held 90.2, and a card budget between the
+ * two sent its convolutions to the CPU. SKEIN_PLACE_DRY_RUN_UNFUSED=1: the stage before its decompositions and fusion, as before.
+ * True: an entry is new or changed (the plan is made again) */
+static uint64_t stage_dry_run(PPlan *pl, pl_target *t, const std::vector<int32_t> &set, const std::vector<int32_t> &outs, uint32_t si, const std::vector<int64_t> &dtyp, bool *at_typical)
+{
+	*at_typical = false;
+	BackendRec *be = (BackendRec *)t->user;
+	const std::string key = stage_key(t, set, outs);
+	auto it = pl->prepared.find(key);
+	if (it == pl->prepared.end()) {
+		if (pl->prepared.size() >= 32) pl->prepared.clear();   /* (candidates no plan kept) */
+		std::unique_ptr<Stage> st(new Stage());
+		st->t = t; st->be = be;
+		const bool unfused = getenv("SKEIN_PLACE_DRY_RUN_UNFUSED") != nullptr;
+		/* a plan that is no run's (an estimate for a project's arrangement, made under its lock; placement()): the cost model's known answers,
+		 * nothing measured; a stage with an answer assumed is not the one a run compiles */
+		const bool known_only = !tl_making_placement;
+		if (known_only) { tl_cost_known_only++; tl_cost_assumed = false; }
+		sk_status pst = unfused ? SK_E_VALUE : prepare_stage(pl, st.get(), set, outs, si, &dtyp);
+		if (known_only) { tl_cost_known_only--; st->as_planned |= tl_cost_assumed; }
+		if (pst != SK_OK) {   /* (what build_stages() will refuse, it reports: the stage as the plan has it) */
+			if (!unfused && getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s could not be prepared for its dry run (%s): laid out without its decompositions\n", si, t->name, last_error() && last_error()->message ? last_error()->message : "?");
+			clear_error();
+			st.reset(new Stage());
+			st->t = t; st->be = be;
+			prepare_stage(pl, st.get(), set, outs, si, &dtyp, false);
+			st->as_planned = true;
+		}
+		it = pl->prepared.emplace(key, std::move(st)).first;
+	}
+	Stage *st = it->second.get();
+	*at_typical = st->at_typical;
+	if (st->dried) return st->dry;
+	st->dried = true;
+	if (be->b.flags & SK_BACKEND_CONST_PARAMS) { st->sub.p.params = st->sub.params.data(); st->sub.p.param_paths = st->sub.param_paths.data(); st->sub.p.param_offsets = st->sub.param_offsets.data(); }
+	/* the first half of its compile, where the backend has one: the plan made and laid out with the stage's options, no memory taken on the
+	 * device. Its working memory is the plan's own figure (what measure_stages() reads of the finished plan). A check translation
+	 * (step_workspace(), below) is another lowering: the ggml plugin makes none of its own CUDA operations in one and knows no option, and a
+	 * VAE's dry run said 10.0 MiB where its plan held 9.0 */
+	if (compiles_in_halves(be) && !getenv("SKEIN_PLACE_DRY_RUN_CHECK")) {
+		std::vector<std::string> opts = stage_options(pl, st);
+		std::vector<const char *> ov;
+		for (const std::string &o : opts) ov.push_back(o.c_str());
+		sk_plan_memory k;
+		memset(&k, 0, sizeof k);
+		k.struct_size = sizeof k;
+		void *plan = nullptr;
+		sk_status r = be->b.compile_begin(be->b.state, &st->sub.p, ov.data(), ov.size(), &plan);
+		if (r == SK_OK && plan) r = be->b.plan_memory_kinds(be->b.state, plan, &k);
+		st->sub.p.params = nullptr; st->sub.p.param_paths = nullptr; st->sub.p.param_offsets = nullptr;
+		if (r == SK_OK && plan) {
+			if (st->as_planned) be->b.free_plan(be->b.state, plan);   /* (not the stage a run compiles: its figure only) */
+			else st->plan = plan;
+			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s: its plan (%u steps) begun and laid out: working memory %" PRIu64 " bytes\n", si, t->name, st->sub.p.nsteps, (uint64_t)k.working);
+			return st->dry = k.working ? k.working : 1;   /* (a plan of no working memory is a figure too) */
+		}
+		if (plan) be->b.free_plan(be->b.state, plan);
+		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s: its plan could not be begun (%s): a check translation's layout\n", si, t->name, last_error() && last_error()->message ? last_error()->message : "?");
+		clear_error();
+		if (be->b.flags & SK_BACKEND_CONST_PARAMS) { st->sub.p.params = st->sub.params.data(); st->sub.p.param_paths = st->sub.param_paths.data(); st->sub.p.param_offsets = st->sub.param_offsets.data(); }
+	}
+	if (!(be->b.struct_size >= offsetof(sk_backend, step_workspace) + sizeof be->b.step_workspace && be->b.step_workspace)) { st->sub.p.params = nullptr; st->sub.p.param_paths = nullptr; st->sub.p.param_offsets = nullptr; return 0; }
+	std::vector<uint64_t> one(st->sub.p.nsteps), sc(st->sub.p.nsteps, 0);
+	uint64_t gb = 0, ms = 0;
+	sk_status r = be->b.step_workspace(be->b.state, &st->sub.p, t->device, one.data(), sc.data(), &gb, nullptr);
+	st->sub.p.params = nullptr; st->sub.p.param_paths = nullptr; st->sub.p.param_offsets = nullptr;
+	if (r != SK_OK || !gb) { clear_error(); return 0; }
+	for (uint64_t v : sc) if (v > ms) ms = v;
+	if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s: its program as it will be compiled (%u steps) laid out in %" PRIu64 " bytes (+ %" PRIu64 " scratch)\n", si, t->name, st->sub.p.nsteps, gb, ms);
+	return st->dry = gb + ms;
+}
+
+static bool stage_fit(PPlan *pl, const AllowCtx &ac, const pl_plan_out &out, const std::vector<int64_t> &dtyp, const std::vector<uint64_t> &caps)
 {
 	const sk_program *p = pl->prog;
-	if (out.n < 2 || getenv("SKEIN_PLACE_NO_STEP_WORKSPACE")) return false;
+	if (getenv("SKEIN_PLACE_NO_STEP_WORKSPACE")) return false;
 	std::vector<int32_t> last;
 	std::vector<std::vector<int32_t>> sets, outs;
 	bool raised = false;
+	auto lays_out = [](const BackendRec *be) { return be && (compiles_in_halves(be) || (be->b.struct_size >= offsetof(sk_backend, step_workspace) + sizeof be->b.step_workspace && be->b.step_workspace)); };
+	/* the block [first, last] on device d: its entry, from its dry run; true: new or changed */
+	auto entry = [&](uint32_t d, uint32_t first, uint32_t last_step, uint64_t bytes, bool at_least) {
+		pl_stage_extra *e = nullptr;
+		for (pl_stage_extra &x : pl->stage_extra) if (!x.measured && x.dev == d && x.first == first && x.last == last_step) e = &x;
+		if (!bytes || (e && e->bytes == bytes)) return false;   /* (this plan already has it) */
+		if (!e) { pl->stage_extra.push_back({ d, first, last_step, 0, false, at_least }); e = &pl->stage_extra.back(); }
+		e->bytes = bytes;
+		return true;
+	};
+	bool typ = false;
+	auto known = [&](uint32_t d, uint32_t first, uint32_t last_step, bool measured_only) {
+		for (const pl_stage_extra &x : pl->stage_extra) if ((x.measured || !measured_only) && x.dev == d && x.first == first && x.last == last_step) return true;
+		return false;
+	};
 
 	stage_sets(p, out.step_stage, out.n, sets, outs, last);
+	uint32_t placed = 0;
 	for (uint32_t si = 0; si < out.n; si++) {
 		const pl_stage &ps = out.st[si];
 		if (ps.host_take || !ps.dev) continue;
+		placed++;
 		BackendRec *be = (BackendRec *)ps.dev->user;
 		uint32_t d = 0;
 		while (d < ac.devs.size() && ac.devs[d] != ps.dev) d++;
-		if (d == ac.devs.size() || !be || be->b.struct_size < offsetof(sk_backend, step_workspace) + sizeof be->b.step_workspace || !be->b.step_workspace) continue;
-		bool known = false;   /* (memory round) a stage a run measured keeps its measure */
-		for (const pl_stage_extra &x : pl->stage_extra) if (x.measured && x.dev == d && x.first == ps.first && x.last == ps.last_step) known = true;
-		if (known) continue;
-		SubProg sub;
-		stage_program(pl, sets[si], outs[si], sub, ps.dev->device);
-		sub.p.numerics = keeps_q8_1(p->numerics, p->prefer, be, ps.dev->device) ? (p->numerics == SK_NUMERICS_AUTO ? SK_NUMERICS_MIXED : p->numerics) : SK_NUMERICS_EXACT;
-		if (be->b.flags & SK_BACKEND_CONST_PARAMS) { sub.p.params = sub.params.data(); sub.p.param_paths = sub.param_paths.data(); sub.p.param_offsets = sub.param_offsets.data(); }
-		if (be->b.flags & SK_BACKEND_STATIC_SHAPES)   /* at the typical sizes, as decomp_costs() asks of the whole program */
-			for (size_t k = 0; k < sub.steps.size(); k++) {
-				sk_step &x = sub.steps[k];
-				const int32_t src = sub.step_src[k];
-				bool known = src >= 0 && x.ndim > 0 && x.ndim <= SK_MAX_NDIM;
-				for (int a = 0; known && a < x.ndim; a++) known = dtyp[(size_t)src * SK_MAX_NDIM + a] >= 0;
-				if (known) for (int a = 0; a < x.ndim; a++) sub.dims[k][a] = dtyp[(size_t)src * SK_MAX_NDIM + a];
-			}
-		std::vector<uint64_t> one(sub.p.nsteps), sc(sub.p.nsteps, 0);
-		uint64_t gb = 0, ms = 0;
-		if (be->b.step_workspace(be->b.state, &sub.p, ps.dev->device, one.data(), sc.data(), &gb, nullptr) != SK_OK || !gb) continue;
-		for (uint64_t v : sc) if (v > ms) ms = v;
-		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s: its program laid out in %" PRIu64 " bytes (+ %" PRIu64 " scratch), estimated %" PRIu64 "\n", si, ps.dev->name, gb, ms, ps.acts);
-		pl_stage_extra *e = nullptr;
-		for (pl_stage_extra &x : pl->stage_extra) if (!x.measured && x.dev == d && x.first == ps.first && x.last == ps.last_step) e = &x;
-		if (e && e->bytes == gb + ms) continue;   /* (this plan already has it) */
-		if (!e) { pl->stage_extra.push_back({ d, ps.first, ps.last_step, 0, false }); e = &pl->stage_extra.back(); }
-		e->bytes = gb + ms;
-		raised = true;
+		if (d == ac.devs.size() || !lays_out(be)) continue;
+		if (known(d, ps.first, ps.last_step, true)) continue;   /* (memory round) a stage a run measured keeps its measure */
+		const uint64_t bytes = stage_dry_run(pl, ps.dev, sets[si], outs[si], si, dtyp, &typ);
+		if (getenv("SKEIN_PLACE_DEBUG") && bytes) fprintf(stderr, "placement: stage %u on %s: laid out in %" PRIu64 " bytes%s, the walk's estimate %" PRIu64 "\n", si, ps.dev->name, bytes, typ ? " at its typical sizes (a lower bound)" : "", ps.acts);
+		raised |= entry(d, ps.first, ps.last_step, bytes, typ);
+	}
+	/* (decision 45) the whole program on each device the plan did not give all of it: laid out there as it would be compiled. The planner's
+	 * figure for that block is its walk of the values bounded by a check translation of the operations (graph_bytes, decomp_costs()): the cheap
+	 * first filter, and one that cut or moved a model that fits (a UNet whose plan holds 90.2 MB against 97.5 by the filter: its convolutions
+	 * on the CPU; a graph of 3 MB of working memory run on the CPU under a budget 4 MB above what its plan holds on the card). Asked only of a
+	 * device the planner estimates faster for the whole program than the plan it made (pl_plan_out.alone_s: only its memory kept it out; a
+	 * model that fits its GPU is not laid out on the CPU listed beside it), not of one whose cap the program's weights alone exceed, nor of
+	 * one a check says cannot run it all (graph_bytes 0) */
+	if (!getenv("SKEIN_PLACE_DRY_RUN_UNFUSED")) {
+		std::vector<int32_t> one_stage(p->nsteps, -1), last1;
+		std::vector<std::vector<int32_t>> set1, out1;
+		bool any = false;
+		const pl_target *only = nullptr;   /* (the device that has the whole program in this plan) */
+		for (uint32_t si = 0; si < out.n; si++) if (!out.st[si].host_take && out.st[si].dev) only = placed == 1 ? out.st[si].dev : nullptr;
+		for (uint32_t i = 0; i < p->nsteps; i++) if (out.step_stage[i] >= 0) { one_stage[i] = 0; any = true; }
+		if (any) stage_sets(p, one_stage.data(), 1, set1, out1, last1);
+		uint64_t weights = 0;
+		for (const DLManagedTensorVersioned *t : pl->params) weights += dl_bytes(t);
+		for (uint32_t d = 0; any && out.n && !set1[0].empty() && d < ac.devs.size(); d++) {
+			BackendRec *be = (BackendRec *)ac.devs[d]->user;
+			const uint32_t first = out.st[0].first, last_step = out.st[out.n - 1].last_step;   /* (the planner's block of every operation) */
+			if (ac.devs[d] == only || !lays_out(be) || known(d, first, last_step, false) || d >= pl->dc_graph.size() || !pl->dc_graph[d]) continue;
+			if (d < caps.size() && caps[d] && weights > caps[d]) continue;
+			if (d >= 32 || !(out.alone_s[d] > 0) || out.alone_s[d] >= out.time_s) continue;   /* (no faster there than the plan made: its memory did not keep it out) */
+			const uint64_t bytes = stage_dry_run(pl, ac.devs[d], set1[0], out1[0], 0, dtyp, &typ);
+			if (getenv("SKEIN_PLACE_DEBUG") && bytes) fprintf(stderr, "placement: the whole program on %s: laid out in %" PRIu64 " bytes as it would be compiled, %" PRIu64 " in a check of its operations\n", ac.devs[d]->name, bytes, pl->dc_graph[d]);
+			raised |= entry(d, first, last_step, bytes, typ);
+		}
 	}
 	return raised;
 }
@@ -1977,7 +2140,10 @@ static void measure_stages(PPlan *pl, bool after_run)
 		if (ps.host_take || !sg->plan || (ps.measured && !after_run) || !has_kinds(sg->be) || sg->be->b.plan_memory_kinds(sg->be->b.state, sg->plan, &k) != SK_OK) continue;
 		pl->measured[std::string(ps.dev->name) + "|" + std::to_string(ps.first) + "|" + std::to_string(ps.last_step) + "|" + std::to_string(extent_bucket(pl->planned_extent))] = k.working;
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s measured%s: working %.1f MB (guess %.1f MB)\n", i, ps.dev->name, after_run ? " after its first run" : " at its compile", k.working / 1048576.0, ps.acts / 1048576.0);
-		if (!ps.measured) ps.acts_guess = ps.acts;
+		if (!ps.measured) {
+			ps.acts_guess = ps.acts;
+			if (ps.laid) pl->laid[std::string(ps.dev->name) + "|" + std::to_string(ps.first) + "|" + std::to_string(ps.last_step) + "|" + std::to_string(extent_bucket(pl->planned_extent))] = ps.acts;
+		}
 		ps.measured = true;
 		ps.acts = k.working;
 	}
@@ -2023,6 +2189,7 @@ sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 	sk_status st;
 	bool replan = pl->placed;
 	uint64_t was = pl->planned_extent;
+	struct Making { Making() { tl_making_placement++; } ~Making() { tl_making_placement--; } } making;
 	if (tl_run_graph) for (auto &x : pl->targets) if (!x->host && !x->unified) x->mem_seen = project_seen_free(tl_run_graph, x->phys);   /* (memory round) per project and device, as the project last saw it */
 	/* (archs round 9) out of memory on a device after every attempt: the program does not fit the devices as they are now, a refusal with the
 	 * backend's numbers (DoesNotFitException), not a run-time error. gpt-oss-120b's second graph failed so on the full 3090 */
@@ -2102,6 +2269,7 @@ sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		}
 		clear_error();
 	}
+	pl->prepared.clear();   /* (decision 45: the candidates the plan did not keep) */
 	measure_stages(pl, false);   /* (memory round) what the compiled stages hold now: again after the first run, when the backend has laid them out for it */
 	if (!pl->warned && pl->out.cpu_ops && !pl->project_caps) {   /* (a project's caps: its explain() says why a model runs on the CPU) */
 		bool gpu = false;

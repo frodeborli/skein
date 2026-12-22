@@ -1221,6 +1221,8 @@ struct Plan {
 	std::vector<uint8_t> shost;
 	std::map<const ggml_tensor *, size_t> spooled;   /* a pooled leaf: its offset in the buffer */
 	ggml_backend_buffer_t wbuf = nullptr, ibuf = nullptr;
+	bool begun = false;                         /* (decision 45) compile_begin()'s: laid out, nothing on the device yet (compile_finish()) */
+	std::chrono::steady_clock::time_point tc[4];   /* (compile's timing: before and after the translation, before and after the memory plan) */
 	size_t compute_bytes = 0;                   /* what this graph's values take in the device's graph memory (ggml_gallocr_reserve_n_size) */
 	uint64_t temp_fixed = 0;                    /* (issue #7) the part of temp_bytes that does not grow with the tokens of a run */
 	uint64_t temp_bytes = 0;                    /* (ternary round 12) on ggml-cuda: the products' temporaries at most (temp_bound()), held in the device's pools */
@@ -9422,17 +9424,15 @@ uint64_t temp_bound(ggml_cgraph *gf, uint64_t *fixed = nullptr)
 }
 std::map<int, uint64_t> temp_high;   /* (ternary round 12) per device: the largest temp_bytes of a plan let compile there (g_mu) */
 
-sk_status g_compile(void *, const sk_program *p, const char *const *options, size_t n, void **plan_out)
+/* (compiler round 8, decision 45) compile() in two halves. The first makes the plan and lays its graph out without taking any memory on the
+ * device: the translation with the plan's options, the backend's reordering, the order taken for memory (compute_bytes). The second gives the
+ * weights and the values their memory. A placement asks for the first half of each stage it considers (compile_begin()) and reads what the plan
+ * will hold (plan_memory_kinds()), so that the figure it fits a budget with is the compiled plan's own; the stages it keeps are finished
+ * (compile_finish()), the others freed. (g_mu and the device's lock held) */
+static sk_status compile_front(const sk_program *p, const char *const *options, size_t n, int dev, std::unique_ptr<Plan> &pl)
 {
-	free_stale = false;
 	char why[400] = "";
-	int dev = option_device(options, n);
-	if (dev == -2) return SK_E_DEVICE;
-	if (dev < 0) { std::lock_guard<std::recursive_mutex> lk(g_mu); dev = device_for(p, why, sizeof why); }   /* no device option: the first preferred device that runs it */
-	if (dev < 0) return fail(SK_E_DEVICE, "ggml: no device");
-	DevLock dl(dev);
-	std::lock_guard<std::recursive_mutex> lk(g_mu);
-	std::unique_ptr<Plan> pl(new Plan());
+	pl.reset(new Plan());
 	pl->dev = dev;
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "threads=", 8)) pl->threads = atoi(options[i] + 8);
 	for (size_t i = 0; i < n; i++) if (!strcmp(options[i], "host_results=true") || !strcmp(options[i], "host_results=1")) pl->host_results = true;
@@ -9606,9 +9606,9 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	pl->be = backend_of(pl->dev);
 	pl->host_mem = ggml_backend_buft_is_host(ggml_backend_get_default_buffer_type(pl->be));
 	pl->p = p;
-	auto t0 = std::chrono::steady_clock::now();
+	pl->tc[0] = std::chrono::steady_clock::now();
 	if (!translate(pl.get(), p, false, why, sizeof why)) return fail(SK_E_UNSUPPORTED, "ggml: %s", why);
-	auto t1 = std::chrono::steady_clock::now();
+	pl->tc[1] = std::chrono::steady_clock::now();
 	/* the backend's own reordering (what ggml_backend_sched does before every compute): it puts independent nodes together, so ggml-vulkan needs
 	 * fewer barriers (Llama 3.2 1B: 321 -> 354 tok/s), and keeps the fusions it knows next to each other. Not public API: ggml-backend-impl.h of the
 	 * pinned ggml tree; a tree without the member is a compile error here, not a silent loss. The translation also expands some nodes in the order
@@ -9639,6 +9639,40 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 			pl->wkey.erase(t);
 		}
 		pl->wparams.erase(std::remove_if(pl->wparams.begin(), pl->wparams.end(), [](const std::pair<int32_t, ggml_tensor *> &w) { return w.second->data == lazy_mark; }), pl->wparams.end());
+	}
+	pl->tc[2] = std::chrono::steady_clock::now();
+	{   /* what the graph's values take (ggml's allocator measures it without allocating), before anything is allocated: a plan that does not
+		 * fit says how much it needs (plan_memory, and the error's detail) */
+		/* (decision 45) measured with an allocator of the plan's own: the device's (compile_back()) holds the layout of the plan that ran last,
+		 * which a measure writes over (a plan begun for a placement's fit check and a running plan's next run: its values at another
+		 * graph's addresses) */
+		pl->alloc = std::make_shared<SharedAlloc>();
+		pl->alloc->ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(pl->be));
+		BoundMark bm(pl.get());
+		if (!order_for_memory(pl.get())) {
+			char detail[80];
+			snprintf(detail, sizeof detail, "{\"split\":%u}", p->nsteps);
+			host->fail_detail(SK_E_BACKEND, "ggml: the program's graph has more values than ggml's memory planner can lay out at once (it keeps track of 256 free "
+				"blocks per buffer); placement runs it as several smaller graphs on the same device", detail);
+			return SK_E_BACKEND;
+		}
+	}
+	pl->tc[3] = std::chrono::steady_clock::now();
+	return SK_OK;
+}
+
+static sk_status compile_back(std::unique_ptr<Plan> &pl)
+{
+	const sk_program *p = pl->p;
+	const int dev = pl->dev;
+	{   /* the device's graph memory, shared by its plans */
+		std::weak_ptr<SharedAlloc> &wa = shared_allocs[pl->dev];
+		pl->alloc = wa.lock();
+		if (!pl->alloc) {
+			pl->alloc = std::make_shared<SharedAlloc>();
+			pl->alloc->ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(pl->be));
+			wa = pl->alloc;
+		}
 	}
 	/* weights: the captured tensors and the ones made here, uploaded once */
 	std::set<ggml_tensor *> shared;   /* the weights another plan has on the device already: used where they are */
@@ -9675,26 +9709,6 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 		for (ggml_tensor *t = ggml_get_first_tensor(pl->wctx); t; t = ggml_get_next_tensor(pl->wctx, t)) if (t->data != lazy_mark) (shared.count(t) ? by[ggml_type_name(t->type)].second : by[ggml_type_name(t->type)].first) += ggml_nbytes(t);
 		for (auto &kv : by) fprintf(stderr, "weights %-6s %9.1f MiB own %9.1f MiB shared\n", kv.first.c_str(), kv.second.first / 1048576.0, kv.second.second / 1048576.0);
 	}
-	auto t_mem = std::chrono::steady_clock::now();
-	{   /* what the graph's values take (ggml's allocator measures it without allocating), before anything is allocated: a plan that does not
-		 * fit says how much it needs (plan_memory, and the error's detail) */
-		std::weak_ptr<SharedAlloc> &wa = shared_allocs[pl->dev];
-		pl->alloc = wa.lock();
-		if (!pl->alloc) {
-			pl->alloc = std::make_shared<SharedAlloc>();
-			pl->alloc->ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(pl->be));
-			wa = pl->alloc;
-		}
-		BoundMark bm(pl.get());
-		if (!order_for_memory(pl.get())) {
-			char detail[80];
-			snprintf(detail, sizeof detail, "{\"split\":%u}", p->nsteps);
-			host->fail_detail(SK_E_BACKEND, "ggml: the program's graph has more values than ggml's memory planner can lay out at once (it keeps track of 256 free "
-				"blocks per buffer); placement runs it as several smaller graphs on the same device", detail);
-			return SK_E_BACKEND;
-		}
-	}
-	auto t_up = std::chrono::steady_clock::now();
 	/* (archs round 8) on a device in host memory (ggml-cpu), a weight uploaded as it is from a captured tensor in host memory (a mapped model file)
 	 * is read where it is, as a host input is: no copy next to the mapping. gpt-oss-120b's ggml-cpu stage held its 39.75 GB of weights twice
 	 * (the file's pages and an anonymous copy) and the process was killed at its 40 GB limit while the stages were made; gpt-oss-20b with 5.9 GB
@@ -9870,7 +9884,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	if (getenv("SKEIN_TIMING")) {
 		auto D = [](std::chrono::steady_clock::time_point x, std::chrono::steady_clock::time_point y) { return std::chrono::duration<double>(y - x).count(); };
 		fprintf(stderr, "[timing] ggml: translation (the host-made weights included) %.2f s, ordering %.2f s, the memory plan %.2f s, weights to the device %.2f s (%.1f MiB written, %.1f MiB shared with other plans)\n",
-			D(t0, t1), D(t1, t_mem), D(t_mem, t_up), D(t_up, std::chrono::steady_clock::now()), pl->w_uploaded / 1048576.0, pl->w_shared / 1048576.0);
+			D(pl->tc[0], pl->tc[1]), D(pl->tc[1], pl->tc[2]), D(pl->tc[2], pl->tc[3]), D(pl->tc[3], std::chrono::steady_clock::now()), pl->w_uploaded / 1048576.0, pl->w_shared / 1048576.0);
 	}
 	pl->ibuf = ggml_backend_alloc_ctx_tensors(pl->ictx, pl->be);
 	if (!pl->ibuf && ggml_backend_alloc_ctx_tensors_from_buft_size(pl->ictx, ggml_backend_get_default_buffer_type(pl->be)) > 0) return oom(pl.get(), "its inputs");   /* (NULL too where every one has no elements) */
@@ -9940,8 +9954,56 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 				(long long)kv.first->ne[0], (long long)kv.first->ne[1], (long long)kv.first->ne[2], (long long)kv.first->ne[3], kv.first->name, (kv.first->flags & GGML_TENSOR_FLAG_OUTPUT) ? " (output)" : "",
 				kv.first->src[0] ? ggml_op_desc(kv.first->src[0]) : "-", kv.first->src[1] ? ggml_op_desc(kv.first->src[1]) : "-");
 	}
+	return SK_OK;
+}
+
+sk_status g_compile(void *, const sk_program *p, const char *const *options, size_t n, void **plan_out)
+{
+	free_stale = false;
+	char why[400] = "";
+	int dev = option_device(options, n);
+	if (dev == -2) return SK_E_DEVICE;
+	if (dev < 0) { std::lock_guard<std::recursive_mutex> lk(g_mu); dev = device_for(p, why, sizeof why); }   /* no device option: the first preferred device that runs it */
+	if (dev < 0) return fail(SK_E_DEVICE, "ggml: no device");
+	DevLock dl(dev);
+	std::lock_guard<std::recursive_mutex> lk(g_mu);
+	std::unique_ptr<Plan> pl;
+	if (sk_status r = compile_front(p, options, n, dev, pl)) return r;
+	if (sk_status r = compile_back(pl)) return r;
 	*plan_out = pl.release();
 	return SK_OK;
+}
+
+/* sk_backend.compile_begin, compile_finish (decision 45): see compile_front() */
+sk_status g_compile_begin(void *, const sk_program *p, const char *const *options, size_t n, void **plan_out)
+{
+	free_stale = false;
+	char why[400] = "";
+	int dev = option_device(options, n);
+	if (dev == -2) return SK_E_DEVICE;
+	if (dev < 0) { std::lock_guard<std::recursive_mutex> lk(g_mu); dev = device_for(p, why, sizeof why); }   /* no device option: the first preferred device that runs it */
+	if (dev < 0) return fail(SK_E_DEVICE, "ggml: no device");
+	DevLock dl(dev);
+	std::lock_guard<std::recursive_mutex> lk(g_mu);
+	std::unique_ptr<Plan> pl;
+	if (sk_status r = compile_front(p, options, n, dev, pl)) return r;
+	pl->begun = true;
+	*plan_out = pl.release();
+	return SK_OK;
+}
+
+sk_status g_compile_finish(void *, void *plan)
+{
+	Plan *raw = (Plan *)plan;
+	if (!raw->begun) return SK_OK;
+	free_stale = false;
+	DevLock dl(raw->dev);
+	std::lock_guard<std::recursive_mutex> lk(g_mu);
+	std::unique_ptr<Plan> pl(raw);
+	sk_status r = compile_back(pl);
+	pl.release();   /* (the caller's, finished or not: free_plan()) */
+	if (r == SK_OK) raw->begun = false;
+	return r;
 }
 
 /* stats()' "backend_info" of a plan: its graph's nodes, the nodes the plugin runs itself (own_op) and the parts ggml computes between them */
@@ -10319,6 +10381,10 @@ uint64_t plan_need(const Plan *pl)
 			 * a context out (the placement rounds each weight so since round 12; the memory gate's RNN forward on ggml-cuda, 1 KB of small weights,
 			 * held 0.487 of its estimate counting the bare bytes) */
 			if (t->buffer) b += GGML_PAD(ggml_backend_buffer_get_alloc_size(t->buffer, t), ggml_backend_buffer_get_alignment(t->buffer));
+			else if (pl->begun && pl->be && !t->view_src) {   /* (decision 45: a plan begun, its tensors in no buffer yet: as the device's buffer will hold them) */
+				ggml_backend_buffer_type_t bt = ggml_backend_get_default_buffer_type(pl->be);
+				b += GGML_PAD(ggml_backend_buft_get_alloc_size(bt, t), ggml_backend_buft_get_alignment(bt));
+			}
 			else b += ggml_nbytes(t);
 		}
 	return b;
@@ -10830,6 +10896,8 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	b.devices = g_devices;
 	b.supports = g_supports;
 	b.compile = g_compile;
+	b.compile_begin = g_compile_begin;
+	b.compile_finish = g_compile_finish;
 	b.free_plan = g_free;
 	b.run = g_run;
 	b.run_async = g_run_async;

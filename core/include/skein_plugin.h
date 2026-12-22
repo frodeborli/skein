@@ -442,6 +442,14 @@ typedef struct sk_backend {
 	 * backend, which would then compute the rest step by step (a decode step of 16 rows lost a third of its speed that way). Without the
 	 * function fusion takes every step it can. */
 	uint32_t (*own_steps)(void *state, const sk_program *program, uint8_t *taken);
+	/* Optional (compiler round 8; both or neither): compile() in two halves, for a placement that fits memory budgets with the plan's own figures
+	 * and not with an estimate of them. compile_begin() makes the plan and lays it out as compile() would, with the same options, and takes no
+	 * memory on the device for it: plan_memory_kinds() of that plan says what the finished plan will hold (its weights, and its working memory
+	 * as the backend's allocator lays it out), and nothing else may be asked of it. compile_finish() completes it (the plan is then compile()'s);
+	 * free_plan() drops it, begun or finished. The program (and its params, for a backend of SK_BACKEND_CONST_PARAMS) must be the same and alive
+	 * at both calls. Errors as compile()'s. */
+	sk_status (*compile_begin)(void *state, const sk_program *program, const char *const *options, size_t noptions, void **plan);
+	sk_status (*compile_finish)(void *state, void *plan);
 } sk_backend;
 
 typedef struct sk_plan_memory {

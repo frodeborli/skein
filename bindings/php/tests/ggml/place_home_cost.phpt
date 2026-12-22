@@ -1,6 +1,6 @@
 --TEST--
 placement (widen round 11): moving a value that lives on another device costs what moving it costs. An AdamW step whose weights and moments live
-in the card's memory, with the card too small to hold them all (a 1 GB cap): the plan keeps the update on the CPU, and its estimate now counts
+in the card's memory, with the card too small to hold them all (a 960 MB cap): the plan keeps the update on the CPU, and its estimate now counts
 the state going to the host and back every step (round 10: Qwen3-0.6B's step kept 7.5 GB of state on a CPU stage of 2 operations, 1.56 s a
 run of hand-overs the estimate did not see). The same state in host memory costs no such move (only the input x's). SKEIN_PLACE_NO_HOME_COST=1: as before
 --SKIPIF--
@@ -30,7 +30,9 @@ $card = array_map(fn($v) => $v->to(new Skein\ggml\Device('ggml-cuda:0')), array_
 $s = [];
 foreach (['card' => $card, 'host' => $host] as $where => $in) foreach ([0, 1] as $off) {
     putenv($off ? 'SKEIN_PLACE_NO_HOME_COST=1' : 'SKEIN_PLACE_NO_HOME_COST');
-    $p = (new Project(backend: 'auto', options: ['devices' => ['ggml:ggml-cuda:0' => '1G', 'ggml:ggml-cpu:0']]))->placement($g, $in);
+    // (compiler round 8, decision 45: the cap was 1G, which the plan's own figures fit whole: its values are laid out in 187 MB where the
+    // estimate's walk counted 306 for the products alone; the update is kept on the CPU up to about 900M)
+    $p = (new Project(backend: 'auto', options: ['devices' => ['ggml:ggml-cuda:0' => '960M', 'ggml:ggml-cpu:0']]))->placement($g, $in);
     $s[$where][$off] = $p['seconds'];
     if (!$off) echo "state in the $where's memory: the update ", $p['kept_apart'] ? 'kept on ' . $p['kept_apart'][0]['target'] : 'with the rest', "\n";
 }
