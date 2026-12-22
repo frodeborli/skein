@@ -406,6 +406,7 @@ struct Gen {
 	 * thread) are written over `it`, the thread's it-th element; the reads go to a prologue as they are met (hoist_load), kept per operand
 	 * and index. SKEIN_KERNEL_NO_HOIST=1: as before (measuring). */
 	bool hoist_on = false, in_dom = false;
+	int guarded = 0;   /* inside a branch of a concatenation or a padding */
 	int64_t dom_C = 0, dom_stride = 0, dom_P = 0;
 	size_t pro_at = 0;
 	int nreg = 0;
@@ -617,7 +618,7 @@ struct Gen {
 			}
 			if (x->op == SKOP_INPUT && !top_level_leaf(x)) { no("an input of a scan's body it does not know"); return "0"; }
 			int k = leaf(x, dt);
-			if (in_dom && binds.empty() && why.empty()) { std::string h = hoist_load(k, x, I); if (!h.empty()) return h; }
+			if (in_dom && !guarded && binds.empty() && why.empty()) { std::string h = hoist_load(k, x, I); if (!h.empty()) return h; }
 			return "LD_" + std::to_string(k) + "(" + leaf_at(k, x, I) + ")";
 		}
 		auto O = [&](uint32_t k, int want) { return opnd(x, k, bc(I, x, x->in[k]), want); };
@@ -672,6 +673,9 @@ struct Gen {
 			return opnd(x, 0, J, odt);
 		}
 		case SKOP_CONCAT: case SKOP_PAD: {
+			/* (what is read inside is read only where its branch is taken: the index is outside the operand elsewhere, so those reads
+			 * stay in their branch and are not moved to the kernel's start) */
+			struct Guard { int &g; Guard(int &x) : g(x) { g++; } ~Guard() { g--; } } guard(guarded);
 			std::string r = "v" + std::to_string(++nv);
 			line(std::string(ctname(odt)) + " " + r + ";");
 			if (x->op == SKOP_CONCAT) {
