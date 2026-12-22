@@ -5,6 +5,7 @@ ggml: a result of a generated kernel of several results is read whatever view it
 $c = false; foreach (Skein\backends()['ggml'] as $d) if (str_starts_with($d, 'ggml-cuda')) $c = true; if (!$c) die('skip needs ggml-cuda'); ?>
 --ENV--
 SKEIN_FUSE_MEASURE=0
+SKEIN_FUSE=1
 SKEIN_VULKAN_KERNELS=1
 SKEIN_PROFILE=none
 --FILE--
