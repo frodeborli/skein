@@ -177,6 +177,28 @@ t('Trainer: activation checkpointing (checkpointLayers): the same losses on and 
     check(!$roomy->model->checkpointLayers && str_contains($ex, 'Activation checkpointing is off: the step fits the devices'), $ex);
 });
 
+t('Trainer (compiler round 9): a checkpointed step with the CPU listed beside a GPU runs on the GPU alone where its plan fits there. The whole step was never laid out on the card when the backend\'s check of its operations gave no figure (a loop it decomposes: the checkpointed layers\' scan), so the first filter\'s figure put the embedding\'s AdamW on the CPU: qwen3-0.6b at 2048 tokens, 4.9 s a step against 0.47 s', function () {
+    $dir = getenv('SMOL_DIR') ?: '';
+    $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));
+    if ($dir === '' || !is_dir($dir) || !$gpu || !in_array('ggml-cpu:0', Skein\backends()['ggml'], true)) { echo "     (skipped: it needs SMOL_DIR (smollm2-135m), a GPU and the CPU of the ggml plugin)\n"; return; }
+    $row = []; for ($i = 0; $i <= 256; $i++) $row[] = ($i * 7 + 3) % 100;
+    $batch = next_token_batch($row);
+    // what the step's plan holds on the card alone, before any run measured it: state, the plan's own layout, the backend's workspace
+    $one = new Trainer(load($dir), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-4), devices: ["ggml:$gpu[0]"], checkpointLayers: true, project: P());
+    $l1 = $one->step($batch);
+    $st = $one->placement()['stages'];
+    check(count($st) === 1, 'one stage on the card alone: ' . count($st));
+    $need = $st[0]['state'] + $st[0]['temporary_guess'] + $st[0]['workspace'];
+    unset($one);
+    // the same step with the CPU listed and a budget on the card a little above that: all of it on the card, the same loss
+    $two = new Trainer(load($dir), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-4), devices: ["ggml:$gpu[0]" => (string)($need + (64 << 20)), 'ggml:ggml-cpu:0' => '32G'], checkpointLayers: true, project: P());
+    $l2 = $two->step($batch);
+    $p = $two->placement();
+    $cpu = array_values(array_filter($p['stages'], fn($s) => $s['target'] !== "ggml:$gpu[0]"));
+    check(!$cpu, 'stages off the card: ' . json_encode(array_map(fn($s) => [$s['target'], $s['operations']], $cpu)) . '; ' . implode(' ', array_slice($p['explain'], 0, 1)));
+    close([$l2], [$l1], 1e-3, 'the loss with the CPU listed');
+});
+
 t('Trainer on one GPU (widen round 5): the Parameters and the optimizer\'s state stay in its memory between steps (in host memory they went to the device and back with every step), with the losses of the reference backend', function () {
     $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));
     if (!$gpu) { echo "     (skipped: no GPU of the ggml plugin)\n"; return; }

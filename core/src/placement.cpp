@@ -1913,11 +1913,16 @@ static bool stage_fit(PPlan *pl, const AllowCtx &ac, const pl_plan_out &out, con
 		for (uint32_t d = 0; any && out.n && !set1[0].empty() && d < ac.devs.size(); d++) {
 			BackendRec *be = (BackendRec *)ac.devs[d]->user;
 			const uint32_t first = out.st[0].first, last_step = out.st[out.n - 1].last_step;   /* (the planner's block of every operation) */
-			if (ac.devs[d] == only || !lays_out(be) || known(d, first, last_step, false) || d >= pl->dc_graph.size() || !pl->dc_graph[d]) continue;
+			/* (round 9) a device whose compile is in halves is asked whatever its check said: the figure is its own plan's (stage_dry_run
+			 * begins the compile; a program it cannot compile gives 0 and nothing changes). The check says 0 for a program with a
+			 * loop it decomposes (a checkpointed training step's scan), and that kept the whole step from ever being laid out on the
+			 * card: with the CPU listed beside it, the embedding's AdamW ran there (qwen3-0.6b, 2048 tokens: 4.9 s a step measured
+			 * against 0.47 s for the card alone) */
+			if (ac.devs[d] == only || !lays_out(be) || known(d, first, last_step, false) || d >= pl->dc_graph.size() || (!pl->dc_graph[d] && (!compiles_in_halves(be) || getenv("SKEIN_PLACE_WHOLE_NEEDS_CHECK")))) continue;
 			if (d < caps.size() && caps[d] && weights > caps[d]) continue;
 			if (d >= 32 || !(out.alone_s[d] > 0) || out.alone_s[d] >= out.time_s) continue;   /* (no faster there than the plan made: its memory did not keep it out) */
 			const uint64_t bytes = stage_dry_run(pl, ac.devs[d], set1[0], out1[0], 0, dtyp, &typ, counted_all);
-			if (getenv("SKEIN_PLACE_DEBUG") && bytes) fprintf(stderr, "placement: the whole program on %s: laid out in %" PRIu64 " bytes as it would be compiled, %" PRIu64 " in a check of its operations\n", ac.devs[d]->name, bytes, pl->dc_graph[d]);
+			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: the whole program on %s: laid out in %" PRIu64 " bytes as it would be compiled, %" PRIu64 " in a check of its operations\n", ac.devs[d]->name, bytes, pl->dc_graph[d]);
 			raised |= entry(d, first, last_step, bytes, typ);
 		}
 	}
