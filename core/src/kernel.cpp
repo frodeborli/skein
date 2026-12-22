@@ -1937,6 +1937,31 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 		return t;
 	};
 	auto symbolic = [](const Type &t) { for (int a = 0; a < t.ndim; a++) if (t.dims[a] < 0) return true; return false; };
+	/* (compiler round 6) the bytes alive at each position of that order, unfused, and their peak: what a group may add where the plan
+	 * holds less (the memory rule below). Made at the first group that asks; a formed group's change is added */
+	std::vector<double> alive;
+	double alive_peak = 0;
+	auto value_bytes = [&](const sk_expr *x) -> double {
+		Type t = sized(x);
+		double n = 1;
+		for (int a = 0; a < t.ndim; a++) n *= t.dims[a] > 0 ? (double)t.dims[a] : 1.0;
+		return n * (double)((desc(t.dtype).bits + 7) / 8);
+	};
+	auto alive_made = [&]() {
+		if (!alive.empty()) return;
+		alive.assign(order.size() + 1, 0.0);
+		for (size_t i = 0; i < order.size(); i++) {
+			const sk_expr *x = order[i];
+			if (leaf_op(x) || x->op == SKOP_RESHAPE || x->op == SKOP_CAST) continue;   /* (what may be a view counts nothing toward the peak: see the rule) */
+			size_t last = rootset.count(x) ? order.size() : i;
+			for (const sk_expr *u : users[x]) last = std::max(last, pos[u]);
+			double b = value_bytes(x);
+			alive[i] += b;   /* (a difference per value, summed below: a training graph's values live across it) */
+			if (last + 1 < alive.size()) alive[last + 1] -= b;
+		}
+		for (size_t q = 1; q < alive.size(); q++) alive[q] += alive[q - 1];
+		for (double a : alive) alive_peak = std::max(alive_peak, a);
+	};
 	std::function<void(std::vector<size_t>, int)> try_group = [&](std::vector<size_t> mem, int depth) {
 		std::set<const sk_expr *> reg0;
 		int cost = 0;
@@ -1950,21 +1975,21 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 			if (out) outs0.push_back(x);
 		}
 		std::sort(outs0.begin(), outs0.end(), [](const sk_expr *a, const sk_expr *b) { return a->serial < b->serial; });
-		/* a kernel's results are one node, alive until the last reader of any of them: a result read soon shares its life with one read far later
-		 * (a layer's output kept for the backward pass, and the value the next operation reads at once): a checkpointed training step of
-		 * SmolLM2-135M at 4096 tokens held 7.5 GB fused, 3.8 GB not. The group is formed if its memory over time (bytes x positions in the order
-		 * the nodes were made) is no more than the same nodes' unfused: its results held from the kernel's place to the last reader of any,
-		 * against each result to its own last reader and the internal values the kernel no longer makes to their last reader in the group;
-		 * else split, as one that does not form. (The aim is the peak of the liveness walk; this is its local measure) */
+		/* (compiler round 6) a kernel's results are values of their own, each alive from the kernel's place to its own last reader (the backend
+		 * that runs the kernel holds them so: skein_plugin.h). The group is formed if its memory over time (bytes x positions in the order the
+		 * nodes were made) is no more than the same nodes' unfused: each result from the kernel's place, not its member's, to its last reader,
+		 * against each member from its own place to its last reader, the internal values the kernel no longer makes included; and the operands
+		 * the kernel holds longer than the members did (below). Else split, as one that does not form. (The aim is the peak of the liveness
+		 * walk; this is its local measure. Until round 6 the results were one node alive until the last reader of any: a residual sum and its
+		 * norm in one kernel held the normed value for a whole layer, and every such group of a decode step or a prompt's run was refused) */
 		std::string w0;
+		/* (position, the bytes the group formed adds there, or takes): between the group's first member and the kernel's place; after it
+		 * nothing changes but for a result that was a view unfused (copies: from, to, bytes) */
+		std::vector<std::pair<size_t, double>> delta;
+		std::vector<std::tuple<size_t, size_t, double>> copies;
 		{
-			auto bytes = [&](const sk_expr *x) -> double {
-				Type t = sized(x);
-				double n = 1;
-				for (int a = 0; a < t.ndim; a++) n *= t.dims[a] > 0 ? (double)t.dims[a] : 1.0;
-				return n * (double)((desc(t.dtype).bits + 7) / 8);
-			};
-			size_t place = 0, hi = 0;   /* (the kernel runs after its last member; its results live until the last reader of any) */
+			auto &bytes = value_bytes;
+			size_t place = 0;   /* (the kernel runs after its last member) */
 			std::unordered_map<const sk_expr *, size_t> lastuse;
 			for (size_t m : mem) place = std::max(place, m);
 			for (size_t m : mem) {
@@ -1972,7 +1997,6 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 				size_t last = rootset.count(x) ? order.size() : 0, inner = 0;
 				for (const sk_expr *u : users[x]) { if (reg0.count(u)) inner = std::max(inner, pos[u]); else last = std::max(last, pos[u]); }
 				lastuse[x] = last ? last : inner;
-				hi = std::max(hi, last);
 			}
 			double fused = 0, unfused = 0;
 			for (size_t m : mem) {
@@ -1980,8 +2004,18 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 				bool out = false;
 				for (const sk_expr *o : outs0) if (o == x) out = true;
 				double b = bytes(x);
-				if (out) { fused += b * (double)(hi - place); unfused += b * (double)(lastuse[x] - m); }
-				else unfused += b * (double)(lastuse[x] - m);
+				/* (compiler round 6) a reshape or a cast of a value from outside the group is counted as a view unfused (no bytes): a
+				 * reshape is one, and a cast is where the backend holds both dtypes alike (ggml: a BFloat16 product is held in Float32,
+				 * and its cast to Float32 is the product itself); as a kernel's result it is a copy. (A gradient's group with the
+				 * product's cast among its results copied it, 8 MB a layer of tests/ggml/fusion_checkpoint_memory.phpt) */
+				bool view = false;
+				for (const sk_expr *y = x; (y->op == SKOP_RESHAPE || y->op == SKOP_CAST) && y->n == 1; y = y->in[0]) if (!reg0.count(y->in[0])) { view = true; break; }
+				if (out) { fused += b * (double)(lastuse[x] > place ? lastuse[x] - place : 0); if (!view) unfused += b * (double)(lastuse[x] - m); }
+				else if (!view) unfused += b * (double)(lastuse[x] - m);
+				/* (the positions: unfused alive from m to its last reader; fused a result from the kernel's place, the rest never) */
+				const bool counted = x->op != SKOP_RESHAPE && x->op != SKOP_CAST;   /* (as alive_made counts them) */
+				if (counted) for (size_t q = m; q <= std::max(m, lastuse[x]) && (out ? q < place : q <= place); q++) delta.push_back({ q, -b });
+				if (out && !counted) copies.push_back(std::make_tuple(place, std::max(place, lastuse[x]), b));
 			}
 			/* the operands outside the group: read at the members' places unfused, all at the kernel's place fused (a sum of the gradients of
 			 * eight layers keeps all eight until the last is made); only where no other reader of the operand is as late */
@@ -1998,9 +2032,26 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 				bool later = rootset.count(o) > 0;
 				for (const sk_expr *u : users[o]) if (!reg0.count(u) && pos[u] >= place) later = true;
 				if (!later && place > kv.second) fused += bytes(o) * (double)(place - kv.second);
+				if (!later) {   /* (held from its last reader to the kernel's place; a view holds what it is a view of: counted as that) */
+					size_t lo = pos.count(o) ? pos[o] : 0;
+					for (const sk_expr *u : users[o]) if (pos[u] < place) lo = std::max(lo, pos[u]);
+					for (size_t q = lo + 1; q <= place; q++) delta.push_back({ q, bytes(o) });
+				}
 			}
 			static const bool rule_off = getenv("SKEIN_FUSE_MEMORY_RULE") && !atoi(getenv("SKEIN_FUSE_MEMORY_RULE"));   /* (a measuring switch: SKEIN_FUSE_MEMORY_RULE=0 forms the groups the rule declines) */
-			if (fused > unfused && !rule_off) w0 = "its memory over time would exceed the unfused nodes: results read far apart (one node holds them until the last reader), or operands held until the kernel";
+			/* (compiler round 6) more memory over time, but nowhere above what the plan holds at its peak: formed. The measure above is
+			 * local; what it protects is the plan's peak. A residual add and the norm that reads it hold the add's two operands one
+			 * position longer (4 values of a row's width alive where the unfused nodes have 3) in a plan whose peak is the MLP's
+			 * products, three times as wide: every such group of a decode step of one row was refused, 165 launches of 760 a token */
+			bool over = fused > unfused;
+			if (over && !rule_off && copies.empty()) {
+				alive_made();
+				std::map<size_t, double> at;
+				for (auto &d : delta) at[d.first] += d.second;
+				over = false;
+				for (auto &kv : at) if (kv.second > 0 && kv.first < alive.size() && alive[kv.first] + kv.second > alive_peak) over = true;
+			}
+			if (over && !rule_off) w0 = "it would hold more than the unfused nodes where the plan is at its peak: operands held until the kernel";
 		}
 		/* at a run's sizes: the group made again over stand-ins of its operands whose sizes the graph knows only when it runs, every node of
 		 * the sizes the run gives it (the kernel is made for them; its operands are the graph's nodes: real) */
@@ -2064,6 +2115,10 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 		}
 		for (sk_expr *m : made) release(m);   /* (what the kernel's decomposition needs, it holds) */
 		if (ok) {
+			if (!alive.empty()) {   /* (the peak stays the unfused plan's) */
+				for (auto &d : delta) if (d.first < alive.size()) alive[d.first] += d.second;
+				for (auto &c : copies) for (size_t q = std::get<0>(c); q <= std::get<1>(c) && q < alive.size(); q++) alive[q] += std::get<2>(c);
+			}
 			for (size_t j = 0; j < outs.size(); j++) replace[outs0[j]] = res[j];   /* (res: the kernel's results, references taken over) */
 			if (formed && !res.empty() && res[0]->op == SKOP_RESULT && res[0]->n == 1 && res[0]->in[0]->ext) (*formed)[res[0]->in[0]->ext.get()].assign(reg0.begin(), reg0.end());
 			notes.push_back(w);

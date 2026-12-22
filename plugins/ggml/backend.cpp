@@ -1188,6 +1188,7 @@ struct Plan {
 	                                         * the default from the 3090's (docs/design/marlin-q4k.md, round 34): at 1 and 2 rows ggml's MMVQ is as fast
 	                                         * and the step keeps ggml-cuda's fused gate+up+GLU and one graph; above 32 rows MMQ's int8 mma wins */
 	bool own_ops = false;                   /* the graph has nodes the plugin runs itself (own_op) */
+	int gen_result_nodes = 0;               /* (compiler round 6) the nodes that hold one result each of the generated kernels of several results */
 	int gen_split = 0;                      /* of them, those that spread a row over several groups (elements independent: no reductions) */
 	int gen_fused = 0;                      /* (compiler round 2) of them, those fusion formed from a graph's operations (the rest: a lowered loop's) */
 	int gen_kernels = 0;                    /* (compiler round 1) generated kernels in the graph (own nodes: libskein's "skein.kernel" steps, gen_kernels.cu) */
@@ -1499,6 +1500,14 @@ std::mutex g_gen_mu;
 std::map<std::string, std::unique_ptr<GenKernel>> g_gen;
 std::set<const void *> g_gen_set;
 bool gen_kernel_op(const void *ud) { std::lock_guard<std::mutex> lk(g_gen_mu); return g_gen_set.count(ud) > 0; }
+/* (compiler round 6) a generated kernel of several results: each result is an own node of this userdata that computes nothing and holds
+ * that result's memory (its type and size its own), freed after its own last reader; the kernel's node (userdata the GenKernel, one element)
+ * comes after them and writes them. Sources: a holder's are the kernel's operands and the holder before it, the kernel's its operands and
+ * the last holder, so every holder is made, and no operand freed, before the launch. A result is read through a view of its holder that
+ * names the kernel's node as a second source: its readers come after the launch in any order of the graph (as the empty views that keep a
+ * fused kernel's operands, optimize_graph()). Until round 6 the results were views of ONE node, alive until the last reader of any: a
+ * residual sum and its norm in one kernel kept the normed value for a whole layer */
+const int gen_holder_own = 0;
 /* (compiler round 2) the rows generated kernel s runs at a run's sizes: res_n per result, op_n per operand their elements (-1: not known). 0:
  * not known yet; -1: the sizes are not those the kernel was made for (why) */
 int64_t gen_rows(const sk_step &s, const std::vector<int64_t> &res_n, const std::vector<int64_t> &op_n, std::string &why);
@@ -4916,9 +4925,11 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		if (s.noperands >= GGML_MAX_SRC) NOC("a generated kernel of %u operands runs as its decomposition (an own node takes %d)", s.noperands, GGML_MAX_SRC - 1);   /* (ggml_custom_4d: n_args < GGML_MAX_SRC) */
 		const sk_attr *od = attr(s, "out_dtypes");
 		if (!od || od->kind != SK_ATTR_INTS) NOC("a generated kernel without its results' dtypes");
-		for (size_t k = 0; k < od->u.ints.count; k++) {   /* (Tr::gen_kernel: the results views of one node, of one element size) */
-			ggml_type a0 = gtype(od->u.ints.data[0] == SK_BOOL ? SK_FLOAT32 : held((int)od->u.ints.data[0])), ak = gtype(od->u.ints.data[k] == SK_BOOL ? SK_FLOAT32 : held((int)od->u.ints.data[k]));
-			if (ggml_blck_size(ak) != 1 || ggml_type_size(ak) != ggml_type_size(a0)) NOC("a generated kernel whose results are held in ggml types of two element sizes");
+		/* (compiler round 6) several results: the kernel's node also reads the last result's holder (gen_holder_own) */
+		if (od->u.ints.count > 1 && s.noperands + 1 >= GGML_MAX_SRC) NOC("a generated kernel of %u operands and %zu results runs as its decomposition (an own node takes %d sources)", s.noperands, (size_t)od->u.ints.count, GGML_MAX_SRC - 1);
+		for (size_t k = 0; k < od->u.ints.count; k++) {   /* (Tr::gen_kernel: each result a node of its own type) */
+			ggml_type ak = gtype(od->u.ints.data[k] == SK_BOOL ? SK_FLOAT32 : held((int)od->u.ints.data[k]));
+			if (ggml_blck_size(ak) != 1) NOC("a generated kernel with a result held in blocks");
 		}
 		std::vector<int32_t> hv;
 		for (uint32_t j = 0; j < s.noperands; j++) {   /* (an operand held in blocks (a widened block-quantised weight): Tr::gen_kernel reads none) */
@@ -5425,22 +5436,22 @@ bool Tr::gen_kernel(uint32_t i, const sk_step &s)
 		args.push_back(t);
 		hv.push_back(h);
 	}
-	ggml_type ot = GGML_TYPE_COUNT;
 	std::vector<int> odt;
-	std::vector<ggml_type> rt;   /* (each result's ggml type: of one element size, each result a view of the node read as its own type) */
+	std::vector<ggml_type> rt;   /* (each result's ggml type) */
 	for (size_t k = 0; k < od->u.ints.count; k++) {
 		int dt = (int)od->u.ints.data[k], h = dt == SK_BOOL ? SK_FLOAT32 : held(dt);
 		ggml_type gt = gtype(h);
-		if (ggml_blck_size(gt) != 1 || (ot != GGML_TYPE_COUNT && ggml_type_size(gt) != ggml_type_size(ot))) return no("a generated kernel whose results are held in ggml types of two element sizes");
-		if (ot == GGML_TYPE_COUNT) ot = gt;
+		if (ggml_blck_size(gt) != 1) return no("a generated kernel with a result held in blocks");
 		rt.push_back(gt);
 		odt.push_back(dt == SK_BOOL ? SK_BOOL : h);
 		hv.push_back(h);
 	}
-	if (ot == GGML_TYPE_COUNT) return no("a generated kernel without results");
+	if (rt.empty()) return no("a generated kernel without results");
+	if (rt.size() > 1 && s.noperands + 1 >= GGML_MAX_SRC) return no("a generated kernel of %u operands and %zu results (an own node takes %d sources)", s.noperands, rt.size(), GGML_MAX_SRC - 1);
 	std::string w;
 	GenKernel *k = gen_kernel_get(s, pl->dev, hv, w);
 	if (!k) return no("a generated kernel: %s", w.c_str());
+	if (k->row_elems.size() != rt.size()) return no("a generated kernel whose results and their sizes do not agree");
 	/* (compiler round 2) the rows: the run's (the results' sizes), checked against the operands' */
 	std::vector<int64_t> rn(k->row_elems.size(), -1), on;
 	for (ggml_tensor *t : args) on.push_back(ggml_nelements(t));
@@ -5453,23 +5464,38 @@ bool Tr::gen_kernel(uint32_t i, const sk_step &s)
 	if (rows == 0 && check) rows = 1;   /* (supports(): a program of sizes not known yet; the plan of a run knows them) */
 	if (rows <= 0) return no("%s", rows ? w.c_str() : "a generated kernel whose rows are not known");
 	if (k->vulkan && (uint64_t)rows * (uint64_t)k->splits > k->max_groups) return no("a generated kernel of %lld groups, %s takes %u", (long long)(rows * k->splits), devs[pl->dev].name.c_str(), k->max_groups);
-	ggml_tensor *node = ggml_custom_4d(g, ot, rows * k->row_total, 1, 1, 1, args.data(), (int)args.size(), own_op_cpu, 1, k);
+	/* one result: the kernel's node holds it. Several (compiler round 6): a holder each, then the kernel's node (gen_holder_own) */
+	const size_t nr = k->row_elems.size();
+	std::vector<ggml_tensor *> hold;
+	ggml_tensor *node = nullptr;
+	if (nr == 1) node = ggml_custom_4d(g, rt[0], rows * k->row_elems[0], 1, 1, 1, args.data(), (int)args.size(), own_op_cpu, 1, k);
+	else {
+		std::vector<ggml_tensor *> srcs = args;
+		srcs.push_back(nullptr);
+		for (size_t q = 0; q < nr; q++) {
+			hold.push_back(ggml_custom_4d(g, rt[q], rows * k->row_elems[q], 1, 1, 1, srcs.data(), (int)srcs.size() - (q ? 0 : 1), own_op_cpu, 1, const_cast<int *>(&gen_holder_own)));
+			srcs.back() = hold.back();
+		}
+		pl->gen_result_nodes += (int)nr;
+		node = ggml_custom_4d(g, GGML_TYPE_F32, 1, 1, 1, 1, srcs.data(), (int)srcs.size(), own_op_cpu, 1, k);
+	}
 	pl->own_ops = true;
 	pl->gen_kernels++;
 	if (k->splits > 1) pl->gen_split++;
 	if (const sk_attr *lb = attr(s, "label"); lb && lb->kind == SK_ATTR_STRING && lb->u.s && strstr(lb->u.s, "fused from")) pl->gen_fused++;
 	std::vector<Val> r;
-	int64_t off = 0;
-	for (size_t q = 0; q < k->row_elems.size(); q++) {
-		ggml_tensor *vw = ggml_view_1d(g, node, rows * k->row_elems[q], (size_t)off * ggml_type_size(ot));
-		vw->type = rt[q];   /* (the same element size: its strides hold) */
+	for (size_t q = 0; q < nr; q++) {
+		ggml_tensor *vw = node;
+		if (nr > 1) {
+			vw = ggml_view_1d(g, hold[q], rows * k->row_elems[q], 0);
+			vw->src[1] = node;
+		}
 		for (uint32_t j = i + 1; j < p->nsteps; j++) {
 			const sk_step &rs = p->steps[j];
 			int64_t ne[4];
 			if (rs.kind == SK_STEP_OP && rs.op == SKOP_RESULT && rs.operands[0] == (int32_t)i && rs.iv[0] == (int64_t)q && ne_of(rs, ne)) { vw = ggml_reshape_4d(g, vw, ne[0], ne[1], ne[2], ne[3]); break; }
 		}
 		r.push_back({ vw, odt[q] });
-		off += rows * k->row_elems[q];
 	}
 	res[i] = r;
 	return true;
@@ -7848,17 +7874,34 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 #endif
 			}
 		}
+		if (custom_params(t).userdata == &gen_holder_own) continue;   /* (compiler round 6) a result of a generated kernel: its kernel's node writes it */
 		if (gen_kernel_op(custom_params(t).userdata)) {   /* (compiler round 1) a generated kernel */
 			const GenKernel *gk = (const GenKernel *)custom_params(t).userdata;
-			[[maybe_unused]] int64_t rows = ggml_nelements(t) / gk->row_total;   /* (the node holds rows * row_total elements: gen_kernel) */
+			/* its results: the node itself, or (several) the holders behind its last source, the first result's last in that chain */
+			ggml_tensor *rts[32] = { t };
+			const size_t nres = gk->row_elems.size();
+			int nops = 0;
+			while (nops < GGML_MAX_SRC && t->src[nops]) nops++;
+			if (nres < 1 || nres > 32) return GGML_STATUS_FAILED;
+			if (nres == 1) rts[0] = t;
+			else {
+				ggml_tensor *h = nops ? t->src[--nops] : nullptr;
+				for (size_t q = nres; q-- > 0;) {
+					if (!h || !own_op(h) || custom_params(h).userdata != &gen_holder_own) return GGML_STATUS_FAILED;
+					rts[q] = h;
+					int hn = 0;
+					while (hn < GGML_MAX_SRC && h->src[hn]) hn++;
+					h = q && hn ? h->src[hn - 1] : nullptr;
+				}
+			}
+			[[maybe_unused]] int64_t rows = ggml_nelements(rts[0]) / gk->row_elems[0];   /* (a result holds rows * its elements a row: gen_kernel) */
 			if (gk->vulkan) {   /* (vulkan round 1) its operands' and results' buffers' addresses, on ggml-vulkan's queue */
 #ifdef SKEIN_GGML_VULKAN_KERNELS
 				ggml_tensor *ts[GGML_MAX_SRC + 32];
 				size_t offs[GGML_MAX_SRC + 32];
 				int np = 0;
-				for (int j = 0; j < GGML_MAX_SRC && t->src[j]; j++) { ts[np] = t->src[j]; offs[np++] = 0; }
-				int64_t off = 0;
-				for (int64_t e : gk->row_elems) { ts[np] = t; offs[np++] = (size_t)off * ggml_type_size(t->type); off += rows * e; }
+				for (int j = 0; j < nops; j++) { ts[np] = t->src[j]; offs[np++] = 0; }
+				for (size_t q = 0; q < nres; q++) { ts[np] = rts[q]; offs[np++] = 0; }
 				char err[300] = "";
 				if (skein_genvk_launch(pl->be, gk->fn, (unsigned)(rows * gk->splits), ts, offs, np, err, sizeof err) != 0) { fprintf(stderr, "ggml plugin: %s\n", err); return GGML_STATUS_FAILED; }
 				continue;
@@ -7869,11 +7912,10 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 #ifdef SKEIN_GGML_CUDA_KERNELS
 			void *ptrs[GGML_MAX_SRC + 32];
 			int np = 0;
-			for (int j = 0; j < GGML_MAX_SRC && t->src[j]; j++) ptrs[np++] = t->src[j]->data;
-			int64_t off = 0;
-			for (int64_t e : gk->row_elems) { ptrs[np++] = (char *)t->data + (size_t)off * ggml_type_size(t->type); off += rows * e; }
+			for (int j = 0; j < nops; j++) ptrs[np++] = t->src[j]->data;
+			for (size_t q = 0; q < nres; q++) ptrs[np++] = rts[q]->data;
 			int strides[GGML_MAX_SRC], ns = 0;   /* (compiler round 5) the row strides of the operands that take one: one row, the stride is not used */
-			for (int j = 0; j < GGML_MAX_SRC && t->src[j] && (size_t)j < gk->row_stride.size(); j++) if (gk->row_stride[(size_t)j]) {
+			for (int j = 0; j < nops && (size_t)j < gk->row_stride.size(); j++) if (gk->row_stride[(size_t)j]) {
 				int64_t rs = gen_row_stride(t->src[j], gk->row_stride[(size_t)j]);
 				if (rs < 0 && ggml_is_contiguous(t->src[j])) rs = gk->row_stride[(size_t)j];   /* (a contiguous value of other axes: its rows follow each other) */
 				if (rs < 0) return GGML_STATUS_FAILED;
@@ -9898,8 +9940,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 		if (!o && !no_op(t) && !in) parts++;
 		if (o) in = false; else if (!no_op(t)) in = true;
 	}
-	snprintf(buf, n, "{\"nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"temp_bytes\":%" PRIu64 ",\"temp_fixed_bytes\":%" PRIu64 ",\"held_bytes\":%" PRIu64 ",\"run_graph_exec_bytes\":%" PRIu64 ",\"run_graph_held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_graph_fails\":%lld,\"run_graph_skips\":%lld,\"run_graph_lets\":%lld,\"run_memory_reads\":%lld,\"run_ggml_graphs_off\":%s,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"gen_kernels\":%d,\"gen_fused\":%d,\"gen_split\":%d}", nodes, concats, view_copies, own, parts, pl->compute_bytes, vis_scratch(pl), pl->temp_bytes, pl->temp_fixed, plan_need(pl) - pl->compute_bytes - vis_scratch(pl), devs[pl->dev].cuda ? graph_bytes(pl) : (uint64_t)0, graph_held(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
-		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->rg_fails, (long long)pl->graph_skips, (long long)pl->graph_lets, (long long)pl->mem_reads, pl->ggml_graphs_off || pl->ggml_short ? "true" : "false", (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->gen_kernels, pl->gen_fused, pl->gen_split);
+	snprintf(buf, n, "{\"nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"temp_bytes\":%" PRIu64 ",\"temp_fixed_bytes\":%" PRIu64 ",\"held_bytes\":%" PRIu64 ",\"run_graph_exec_bytes\":%" PRIu64 ",\"run_graph_held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_graph_fails\":%lld,\"run_graph_skips\":%lld,\"run_graph_lets\":%lld,\"run_memory_reads\":%lld,\"run_ggml_graphs_off\":%s,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"gen_kernels\":%d,\"gen_fused\":%d,\"gen_split\":%d,\"gen_result_nodes\":%d}", nodes, concats, view_copies, own, parts, pl->compute_bytes, vis_scratch(pl), pl->temp_bytes, pl->temp_fixed, plan_need(pl) - pl->compute_bytes - vis_scratch(pl), devs[pl->dev].cuda ? graph_bytes(pl) : (uint64_t)0, graph_held(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
+		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->rg_fails, (long long)pl->graph_skips, (long long)pl->graph_lets, (long long)pl->mem_reads, pl->ggml_graphs_off || pl->ggml_short ? "true" : "false", (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->gen_kernels, pl->gen_fused, pl->gen_split, pl->gen_result_nodes);
 	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
 	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */
 	std::string k = "\"kernels\":{\"mmq_from\":{";

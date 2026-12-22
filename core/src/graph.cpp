@@ -535,7 +535,7 @@ static sk_expr *rebuild_placed(sk_context *ctx, const sk_expr *x, std::vector<sk
 	sk_expr *r = rebuild(ctx, x, ops);
 	if (r && r->serial > before) {
 		uint64_t m = x->made;
-		for (sk_expr *o : ops) m = std::max(m, o->made);
+		for (sk_expr *o : ops) if (o->op != SKOP_CONSTANT) m = std::max(m, o->made);   /* (a constant is not computed: no place to come after; see the kernels' places in for_backend) */
 		r->made = m;
 	}
 	return r;
@@ -1480,8 +1480,12 @@ Bound *bound_fused(sk_context *ctx, Bound *b, const std::map<const sk_expr *, st
 	for (auto &kv : repl) {
 		sk_expr *y = kv.second, *k = y->op == SKOP_RESULT ? y->in[0] : nullptr;
 		if (!k) continue;
+		/* (compiler round 6) the operands that are computed: a constant the kernel's making wrote (the 1 of a sigmoid's gradient) is made
+		 * after every node of the graph, and a kernel placed by it, and with it everything that reads it, came after all that was written
+		 * before: in a checkpointed training step every layer's gradients after every layer's recomputation (762 MB held where the
+		 * unfused step holds 247; tests/ggml/fusion_checkpoint_memory.phpt) */
 		uint64_t m = 0;
-		for (uint32_t i = 0; i < k->n; i++) m = std::max(m, k->in[i]->made);
+		for (uint32_t i = 0; i < k->n; i++) if (k->in[i]->op != SKOP_CONSTANT) m = std::max(m, k->in[i]->made);
 		k->made = m;
 		y->made = std::max(kv.first->made, m);
 	}
@@ -1704,7 +1708,9 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 		for (uint32_t k = 0; k < ns; k++) pos[at[k]] = k;
 		for (uint32_t i = 0; i < ns; i++) for (uint32_t j = 0; j < st[i].noperands; j++) last[st[i].operands[j]] = std::max(last[st[i].operands[j]], pos[i]);
 		for (uint32_t k = 0; ok && k < d->prog->p.noutputs; k++) last[d->prog->p.outputs[k]] = ns - 1;   /* (its results too: a stacking copy makes them while its rows are alive) */
-		std::vector<uint64_t> kbytes(ns, 0);   /* (a generated kernel: its results' bytes, one node alive until its results' last reader) */
+		/* (a generated kernel: its results are values of their own, each alive from the kernel to its own last reader; compiler round 6:
+		 * until then one node of all of them, alive until the last reader of any) */
+		std::vector<std::vector<std::pair<uint64_t, uint32_t>>> kres(ns);   /* per kernel, per result read: its bytes and its last reader's position */
 		std::vector<char> kernel(ns, 0);
 		for (uint32_t i = 0; ok && i < ns; i++) {
 			const sk_step &q = st[i];
@@ -1715,8 +1721,7 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 			if (q.kind != SK_STEP_OP || q.op != SKOP_RESULT || q.noperands < 1 || !kernel[q.operands[0]] || q.dtype < 0 || q.ndim < 0) continue;
 			uint64_t n = 1;
 			for (int a = 0; a < q.ndim; a++) n *= q.dims[a] > 0 ? (uint64_t)q.dims[a] : 1;
-			kbytes[q.operands[0]] += (n * desc(q.dtype).bits + 7) / 8;
-			last[q.operands[0]] = std::max(last[q.operands[0]], last[at[k]]);
+			kres[q.operands[0]].push_back({ (n * desc(q.dtype).bits + 7) / 8, last[at[k]] });
 		}
 		std::vector<uint64_t> freed(ns + 1, 0), sz(ns, 0);   /* sz: the bytes a step's value takes (0: a view, an input) */
 		std::vector<bool> is_result(ns, false);
@@ -1768,13 +1773,15 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 			uint32_t i = at[k];
 			const sk_step &s = st[i];
 			uint64_t n = 1;
-			if (kernel[i]) {   /* (compiler round 2) a generated kernel: its results are one node of their bytes together, written by the kernel, not in place */
+			if (kernel[i]) {   /* (compiler round 2) a generated kernel: its results are written by the kernel, not in place; (round 6) each a value of its own */
 				(*ops)++;
-				n = kbytes[i];
-				*bytes += n;
-				if (align > 1) n = (n + align - 1) / align * align;
-				largest = std::max(largest, n);
-				live += n; freed[std::max(last[i], k)] += n; sz[i] = n;
+				for (const auto &kr : kres[i]) {
+					n = kr.first;
+					*bytes += n;
+					if (align > 1) n = (n + align - 1) / align * align;
+					largest = std::max(largest, n);
+					live += n; freed[std::max(kr.second, k)] += n; sz[i] += n;
+				}
 			} else if (s.kind == SK_STEP_OP && s.op != SKOP_CONSTANT && s.op != SKOP_RESULT) {
 				(*ops)++;
 				if (s.dtype >= 0 && s.ndim >= 0) {
@@ -1906,7 +1913,7 @@ bool backend_runs_kernels(BackendRec *be, const char *device)
  * measured it. No list of operations and no device's figures are written here: what is slower on the device at hand is not formed there.
  * SKEIN_FUSE_MEASURE=0: every group the backend claims is a kernel, unmeasured (tests of the kernels themselves; tracing a difference). */
 namespace {
-struct KCost { double k = 0, d = 0; };   /* us a run: the kernel, its operations (0: could not be measured: the kernel is kept) */
+struct KCost { double k = 0, d = 0, r = -1; };   /* us a run: the kernel, its operations (0: could not be measured: the kernel is kept); r: what the measurement tells apart (-1: not measured) */
 std::mutex g_kcost_mu;
 std::map<std::string, KCost> g_kcost;
 thread_local int tl_kcost_measuring = 0;   /* inside a measurement: its own programs are compiled as they are */
@@ -1921,9 +1928,13 @@ const sk_attr *kstep_attr(const sk_step &s, const char *name)
 double kcost_least(const std::vector<double> &v) { return v.empty() ? 0 : *std::min_element(v.begin(), v.end()); }
 
 /* formed: the kernel faster than its operations by more than the measurement tells apart. A run of either small program is mostly the cost of
- * a run (some 50 us on a GPU, the same for both), and two measurements of one kernel differ by a microsecond or two: a twentieth of the
- * operations' time is that margin. Within it the operations stay (they are what the backend's own patterns and memory plan know) */
-bool kcost_faster(const KCost &c) { return c.k > 0 && c.k < 0.95 * c.d; }
+ * a run (some 50 us on a GPU, the same for both). (compiler round 6) What the measurement tells apart is measured: the kernel's program is
+ * timed twice among the others, and the two differ by r; the kernel is formed where it is faster by more than twice that. Until then the
+ * margin was a twentieth of the operations' time, which stood for "a microsecond or two" but is 3 us of the 57 a run of one row costs: a
+ * residual add and its norm in one kernel (one launch for three, 3.3 us less) was inside it, and formed or not by the noise of one
+ * measurement, kept on disk. Within the margin the operations stay (they are what the backend's own patterns and memory plan know).
+ * (r < 0, a test's figures: the twentieth) */
+bool kcost_faster(const KCost &c) { return c.k > 0 && (c.r >= 0 ? c.k + 2 * c.r < c.d : c.k < 0.95 * c.d); }
 
 /* the kernel of step i (node x) and its operations, each timed alone on be's `device` at the step's sizes */
 /* the least time of a run of each of n programs (bounds as be runs them, of inputs of the same names and sizes) on the device, in us:
@@ -2072,8 +2083,9 @@ KCost kernel_measure(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
 		eb[1] = for_backend(ctx, bd.get(), be, false, pol, nullptr, false);
 		ok = eb[0] && eb[1] && fused_kernels_in(eb[0]) == 1 && fused_kernels_in(eb[1]) == 0;
 		if (!ok) fail_at = std::string("the two programs for the backend: ") + (last_error()->message ? last_error()->message : "");
-		double least[2] = { 0, 0 };
-		if (ok && time_bounds(be, pol, device, eb, 2, least, fail_at)) { c.k = least[0]; c.d = least[1]; }
+		double least[3] = { 0, 0, 0 };
+		Bound *three[3] = { eb[0], eb[1], eb[0] };   /* (the kernel's twice: what the measurement tells apart) */
+		if (ok && time_bounds(be, pol, device, three, 3, least, fail_at)) { c.k = std::min(least[0], least[2]); c.d = least[1]; c.r = std::max(least[0], least[2]) - c.k; }
 	}
 	tl_kcost_measuring--;
 	bk.reset(); bd.reset();
@@ -2299,7 +2311,7 @@ bool kernel_cost_declines(BackendRec *be, const sk_program *p, uint32_t i, const
 	const bool disk = !getenv("SKEIN_KERNEL_NOCACHE");
 	if (!known && disk) {
 		if (FILE *f = fopen(path.c_str(), "rb")) {
-			if (fscanf(f, "%lf %lf", &c.k, &c.d) == 2 && c.k > 0 && c.d > 0) known = true; else c = KCost();
+			if (fscanf(f, "%lf %lf %lf", &c.k, &c.d, &c.r) == 3 && c.k > 0 && c.d > 0 && c.r >= 0) known = true; else c = KCost();
 			fclose(f);
 		}
 	}
@@ -2309,14 +2321,14 @@ bool kernel_cost_declines(BackendRec *be, const sk_program *p, uint32_t i, const
 		std::string fail_at;
 		c = kernel_measure(be, p, i, x, device, fail_at);
 		if (getenv("SKEIN_TIMING") || getenv("SKEIN_FUSE_DEBUG"))
-			fprintf(stderr, "fusion: kernel %s at %" PRId64 " rows on %s measured in %.1f ms: %.1f us, its operations %.1f us%s\n", kgen::kernel_id(s).c_str(), rows, device.c_str(),
-				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), c.k, c.d, c.k <= 0 ? (" (not measured, kept: " + fail_at + ")").c_str() : kcost_faster(c) ? "" : ": not formed");
+			fprintf(stderr, "fusion: kernel %s at %" PRId64 " rows on %s measured in %.1f ms: %.1f us (twice, %.1f us apart), its operations %.1f us%s\n", kgen::kernel_id(s).c_str(), rows, device.c_str(),
+				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), c.k, c.r, c.d, c.k <= 0 ? (" (not measured, kept: " + fail_at + ")").c_str() : kcost_faster(c) ? "" : ": not formed");
 		if (c.k > 0 && disk) {   /* (written whole, then renamed) */
 			mkdir(std::string(host_cache_dir()).c_str(), 0777);
 			mkdir(dir.c_str(), 0777);
 			std::string tmp = path + ".tmp" + std::to_string(getpid());
 			if (FILE *f = fopen(tmp.c_str(), "wb")) {
-				bool ok = fprintf(f, "%.3f %.3f\n", c.k, c.d) > 0;
+				bool ok = fprintf(f, "%.3f %.3f %.3f\n", c.k, c.d, c.r) > 0;
 				ok = fclose(f) == 0 && ok;
 				if (!ok || rename(tmp.c_str(), path.c_str()) != 0) unlink(tmp.c_str());
 			}

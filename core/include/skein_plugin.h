@@ -471,6 +471,8 @@ typedef struct sk_plan_memory {
  *   out_elems (ints) the elements of each result; out_dtypes (ints) the dtype of each result
  *   label    (string) what it is, for explain() ("8 rows, 256 threads a row, from file.skein:3:9: 2 reductions, 0 scans, 4 operands")
  * Operands: the step's operands, contiguous and row-major (dense, in the dtype the backend holds each in); results: the RESULT steps, contiguous.
+ * Each result is a value of its own: the backend frees it after its own last reader, not the last reader of any of them (libskein's rule
+ * for the memory a group may take, and its estimate of a plan's memory, count them so).
  * The kernel's parameters are pointers, in that order: the operands, then the results. */
 typedef struct sk_kernel_target {
 	uint32_t struct_size;

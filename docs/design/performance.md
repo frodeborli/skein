@@ -29,7 +29,9 @@ Fastest is the default; deterministic sums stay opt-in.
 - CSE on bound graphs. Generated kernels take the row count at run time, so one kernel serves every prompt length.
 - The cost model of fusion (2026-12-21, order item 1's first form): a fusion group is a kernel only where the kernel is measured faster
   than its operations on the device. The kernel and its decomposition are compiled as two small programs at the plan's sizes and timed in
-  turn on the device (the least of 16 to 96 runs each); the kernel stays if it is faster by more than a twentieth of the operations' time.
+  turn on the device (the least of 16 to 96 runs each); the kernel stays if it is faster by more than the measurement tells apart: the
+  kernel's program is timed twice among the others, and the margin is twice what the two differ by (2026-12-22; until then a twentieth of
+  the operations' time, 3 us of the 57 a run of one row costs, as much as one launch for three saves).
   Kept per kernel source, backend, device, build and rows by powers of two, in the process and beside the compiled kernels
   (`<cache>/kernels/<hash>.cost`). A kernel the code asked for (a SkeinLang loop lowered with kernels) is not measured: it runs as written.
   `SKEIN_FUSE_MEASURE=0` forms every claimed group (the tests of the kernels themselves). What it cannot see is what a kernel does to its
@@ -52,6 +54,10 @@ Fastest is the default; deterministic sums stay opt-in.
 - The backend's own operations stay whole: `sk_backend.own_steps` names the steps a backend computes inside an operation of its own that
   spans several (ggml: skein-std's Argmax, with the head's product before it on CUDA), and fusion leaves them. A kernel over two steps of
   such an operation hid it from the backend: a decode step of 16 rows of Qwen3-0.6B took 6.3 ms, 4.2 without fusion.
+- A kernel's results are values of their own (2026-12-22): on ggml a node each, written by the kernel's node, freed after its own last
+  reader, of its own element size. The memory rule counts them so, and lets a group take memory where the plan is below its peak (the
+  bytes alive at each position of the written order, unfused). A decode step of one row of Qwen3-0.6B forms its 110 add + norm kernels:
+  about 430 tokens/s against 375 without fusion. Test: `fusion_results_own_memory.phpt`.
 - Fusion's cache: the kernels a plan kept are the groups tried for the next plan of the same program and shape class (the inputs' sizes by
   powers of two); a class that kept none forms none.
 - What did not become a kernel is in the plan: `Project::stats()` has `kernels_declined` per plan (`[what and why, how many]`), and
