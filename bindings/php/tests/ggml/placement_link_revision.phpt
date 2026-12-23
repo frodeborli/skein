@@ -27,12 +27,12 @@ $child = fn() => (float)json_decode((string)shell_exec('env SKEIN_PROFILE=none S
 $file = "$dir/placement-learned.json";
 $first = $child();                                          // an empty cache: everything measured
 $doc = json_decode((string)file_get_contents($file), true);
-$up = array_values(array_filter(array_keys($doc), fn($k) => str_contains($k, "|$target|") && preg_match('/\|link_up_mbps@[1-9]\d*$/', $k)));
-$down = array_values(array_filter(array_keys($doc), fn($k) => str_contains($k, "|$target|") && preg_match('/\|link_down_mbps@[1-9]\d*$/', $k)));
+$up = array_values(array_filter(array_keys($doc), fn($k) => str_contains($k, "|$target|") && preg_match('/\|link_up_mbps@[1-9]\d*p\d+$/', $k)));
+$down = array_values(array_filter(array_keys($doc), fn($k) => str_contains($k, "|$target|") && preg_match('/\|link_down_mbps@[1-9]\d*p\d+$/', $k)));
 echo 'remembered per direction under a revision: ', count($up) === 1 && count($down) === 1 && $doc[$up[0]] > 100 && $doc[$down[0]] > 100 ? 'yes' : 'NO ' . json_encode(array_keys($doc)), "\n";
 // the cache as a build before the revision left it: the speeds, and ONE link number, 0.1 GB/s
 $old = $doc; unset($old[$up[0]], $old[$down[0]]);
-$old[preg_replace('/link_up_mbps@\d+$/', 'link_mbps', $up[0])] = 100;
+$old[preg_replace('/link_up_mbps@\d+p\d+$/', 'link_mbps', $up[0])] = 100;
 file_put_contents($file, json_encode($old));
 $again = $child();
 $doc2 = json_decode((string)file_get_contents($file), true);

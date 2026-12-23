@@ -579,12 +579,20 @@ skj *load_profile(const skj *given)
 	return doc;
 }
 
-/* the link of a GPU target: a few 32 MB copies and the latency of a small one (once, when the profile has no entry for it). Float32: a
- * backend may hold other dtypes converted (ggml holds UInt8 as Float32), and that conversion measured the link 100 times too slow */
+/* the link of a GPU target: copies of 32 MB and of 160 MB each way and the latency of a small one (once, when the profile has no entry
+ * for it). Float32: a backend may hold other dtypes converted (ggml holds UInt8 as Float32), and that conversion measured the link 100
+ * times too slow.
+ * (compiler round 13) The rate of a direction is the MARGINAL one between the two sizes, the least time of two copies each: the
+ * planner's hand-over is its latency + bytes / rate, and what a rate must get right is the large ones. Before, it was the mean of
+ * three 32 MB copies: ggml reads a tensor of under 64 MiB from the card as one piece (nothing overlaps) at 3.9-5 GB/s where 256 MB
+ * and more run 6.3-6.4, so a hand-over of 512 MB was planned 29 ms slow of its 78, and more with size. Measured on an RTX 3090:
+ * card -> host is 1.5 ms + bytes / 6.67 GB/s from 32 MB up. A card with less than 2 GB, or times that give no sane marginal rate:
+ * the rate of the larger copy that was timed */
+#define SK_LINK_PROBE 2   /* (the probe's own revision: a remembered rate of another one is measured again) */
 void probe_link(void *, pl_target *t)
 {
-	const size_t nb = (size_t)32 << 20;
-	std::vector<float> host(nb / 4, 1.0f), small(4, 1.0f);
+	const size_t nb = (size_t)32 << 20, nbig = t->mem_total >= ((uint64_t)2 << 30) ? (size_t)160 << 20 : 0;
+	std::vector<float> host(std::max(nb, nbig) / 4, 1.0f), small(4, 1.0f);
 	int64_t shape[1] = { (int64_t)(nb / 4) }, sshape[1] = { 4 };
 	DLManagedTensorVersioned h{}, s{};
 	auto mk = [](DLManagedTensorVersioned &m, void *data, int64_t *shape) {
@@ -595,27 +603,50 @@ void probe_link(void *, pl_target *t)
 	mk(s, small.data(), sshape);
 	auto now = [] { return std::chrono::steady_clock::now(); };
 	auto secs = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
-	DLManagedTensorVersioned *d = nullptr, *back = nullptr;
-	if (sk_transfer(nullptr, &h, t->device, &d) != SK_OK) { clear_error(); return; }
-	if (sk_transfer(nullptr, d, "cpu", &back) != SK_OK) { clear_error(); d->deleter(d); return; }
-	back->deleter(back);
-	d->deleter(d); d = nullptr;
-	auto a = now();
-	for (int i = 0; i < 3; i++) { if (sk_transfer(nullptr, &h, t->device, &d) != SK_OK) { clear_error(); return; } if (i < 2) { d->deleter(d); d = nullptr; } }
-	double up = 3.0 * (double)nb / secs(a, now()) / 1e9;
-	a = now();
-	for (int i = 0; i < 3; i++) { if (sk_transfer(nullptr, d, "cpu", &back) != SK_OK) { clear_error(); d->deleter(d); return; } back->deleter(back); }
-	double down = 3.0 * (double)nb / secs(a, now()) / 1e9;
-	d->deleter(d);
-	a = now();
+	/* the least time of two copies of `bytes` each way, after one of each untimed; false: a copy failed */
+	auto timed = [&](size_t bytes, double &up_s, double &down_s) {
+		shape[0] = (int64_t)(bytes / 4);
+		up_s = down_s = 0;
+		for (int i = 0; i < 3; i++) {
+			DLManagedTensorVersioned *d = nullptr, *back = nullptr;
+			auto a = now();
+			if (sk_transfer(nullptr, &h, t->device, &d) != SK_OK) { clear_error(); return false; }
+			const double u = secs(a, now());
+			a = now();
+			if (sk_transfer(nullptr, d, "cpu", &back) != SK_OK) { clear_error(); d->deleter(d); return false; }
+			const double dn = secs(a, now());
+			back->deleter(back);
+			d->deleter(d);
+			if (i && (up_s <= 0 || u < up_s)) up_s = u;
+			if (i && (down_s <= 0 || dn < down_s)) down_s = dn;
+		}
+		return up_s > 0 && down_s > 0;
+	};
+	double u1, d1, u2 = 0, d2 = 0;
+	if (!timed(nb, u1, d1)) return;
+	const bool big = nbig && timed(nbig, u2, d2);
+	/* the marginal rate, where it lies between the smaller copy's rate and four times it; else the larger copy's own */
+	auto rate = [&](double t1, double t2) {
+		if (!big) return (double)nb / t1 / 1e9;
+		const double r1 = (double)nb / t1 / 1e9, r2 = (double)nbig / t2 / 1e9, m = t2 > t1 ? (double)(nbig - nb) / (t2 - t1) / 1e9 : 0;
+		return m >= std::min(r1, r2) && m <= 4 * std::max(r1, r2) ? m : r2;
+	};
+	const double up = rate(u1, u2), down = rate(d1, d2);
+	/* (the latency of a hand-over: the least of 20 small round trips, halved. It was their mean: measured while other processes used
+	 * the card it came out 232 us for ggml-vulkan:0 where a quiet probe gives 50, and a remembered 232 us turns a plan of two GPUs
+	 * into one stage on the slower one) */
+	double hop = 0;
 	for (int i = 0; i < 20; i++) {
 		DLManagedTensorVersioned *x = nullptr, *y = nullptr;
+		auto a = now();
 		if (sk_transfer(nullptr, &s, t->device, &x) != SK_OK) { clear_error(); return; }
 		if (sk_transfer(nullptr, x, "cpu", &y) == SK_OK) y->deleter(y); else clear_error();
+		const double rt = secs(a, now());
 		x->deleter(x);
+		if (hop <= 0 || rt < hop) hop = rt;
 	}
-	if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: link of %s: up %.2f GB/s, down %.2f GB/s\n", t->name, up, down);
-	if (up > 0 && down > 0) { t->link_up_gbps = up; t->link_down_gbps = down; t->link_gbps = 2.0 / (1.0 / up + 1.0 / down); t->probe_hop_s = secs(a, now()) / 40.0; }
+	if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: link of %s: up %.2f GB/s, down %.2f GB/s (32 MB in %.2f / %.2f ms, %zu MB in %.2f / %.2f ms)\n", t->name, up, down, u1 * 1e3, d1 * 1e3, nbig >> 20, u2 * 1e3, d2 * 1e3);
+	if (up > 0 && down > 0) { t->link_up_gbps = up; t->link_down_gbps = down; t->link_gbps = 2.0 / (1.0 / up + 1.0 / down); t->probe_hop_s = hop / 2.0; }
 }
 
 void probe_target(void *, pl_target *t);
@@ -2103,7 +2134,7 @@ void probe_target(void *ctx, pl_target *t)
 	 * without a revision keeps the old key */
 	const BackendRec *lbe = t->simulated ? nullptr : (const BackendRec *)t->user;
 	const uint32_t lrev = lbe && lbe->b.struct_size >= offsetof(sk_backend, transfer_revision) + sizeof lbe->b.transfer_revision ? lbe->b.transfer_revision : 0;
-	const std::string kup = k + "link_up_mbps@" + std::to_string(lrev), kdown = k + "link_down_mbps@" + std::to_string(lrev);
+	const std::string kup = k + "link_up_mbps@" + std::to_string(lrev) + "p" + std::to_string(SK_LINK_PROBE), kdown = k + "link_down_mbps@" + std::to_string(lrev) + "p" + std::to_string(SK_LINK_PROBE);   /* (and of the probe's: round 13) */
 	uint64_t lup = lrev ? learned_load(kup) : 0, ldown = lrev ? learned_load(kdown) : 0;
 	uint64_t link = lrev ? (lup > 1 && ldown > 1 ? (uint64_t)(2.0 / (1.0 / (double)lup + 1.0 / (double)ldown)) : 0) : learned_load(k + "link_mbps");
 	auto link_store = [&] {

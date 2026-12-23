@@ -188,11 +188,30 @@ function measure(array $t, bool $thorough): array
 
     // the link to the host
     if ($dev && !$t['unified']) {
-        $nb = 1 << 25;   // Float32, as libskein's own link probe: a backend may hold other dtypes converted (ggml holds Int8 as Int32, converted on
-        $host = filled(DType::Float32, [$nb / 4]);   // the host value by value), and Int8 measured ggml's link 20 times too slow (0.1 GB/s)
+        // Float32, as libskein's own link probe: a backend may hold other dtypes converted (ggml holds Int8 as Int32, converted on
+        // the host value by value), and Int8 measured ggml's link 20 times too slow (0.1 GB/s).
+        // The rate of a direction is the marginal one between 32 MB and 160 MB, as libskein's probe takes it (placement.cpp
+        // probe_link): a copy of under 64 MiB from the card is one piece and slower than a large hand-over runs
+        $nb = 1 << 25; $nbig = $t['memory'] >= (2 << 30) ? 160 << 20 : 0;
+        $host = filled(DType::Float32, [$nb / 4]);
         $up = timeit(fn() => $host->to($dev), 2, 5);
         $d = $host->to($dev);
         $down = timeit(fn() => $d->to(CpuDevice::get()), 2, 5);
+        unset($d);
+        if ($nbig && $up && $down) {
+            $hostb = filled(DType::Float32, [$nbig / 4]);
+            $upb = timeit(fn() => $hostb->to($dev), 1, 3);
+            $d = $hostb->to($dev);
+            $downb = timeit(fn() => $d->to(CpuDevice::get()), 1, 3);
+            unset($d, $hostb);
+            // (as seconds for $nb bytes at the marginal rate, where that lies between the smaller copy's rate and four times it; else at the larger copy's own)
+            $marg = function ($t1, $t2) use ($nb, $nbig) {
+                if (!$t2) return $t1;
+                $r1 = $nb / $t1; $r2 = $nbig / $t2; $m = $t2 > $t1 ? ($nbig - $nb) / ($t2 - $t1) : 0;
+                return $nb / ($m >= min($r1, $r2) && $m <= 4 * max($r1, $r2) ? $m : $r2);
+            };
+            $up = $marg($up, $upb); $down = $marg($down, $downb);
+        }
         $small = filled(DType::Float32, [4]);
         $sm = timeit(function () use ($small, $dev) { $small->to($dev)->to(CpuDevice::get()); }, 5, 41);
         $r['link_gbps'] = $up && $down ? round(2 / (1 / ($nb / $up / 1e9) + 1 / ($nb / $down / 1e9)), 2) : null;
