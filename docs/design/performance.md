@@ -65,8 +65,9 @@ Fastest is the default; deterministic sums stay opt-in.
   memory than the device gives one), or one measured slower than its operations, with both times. An implementation of the standard
   library that attention's measurement had no kernel for is listed there too, with why (2026-12-23): it is timed as a row of small
   kernels, or not at all, and loses.
-- The arrays a kernel keeps in its group's memory are reused across sizes (2026-12-23): a value takes a free array of up to twice its
-  size, or a smaller free one made larger. A loop over tiles whose last tile is shorter needs no memory beyond the full tiles'
+- The arrays a kernel keeps in its group's memory are shared across sizes (2026-12-23): which values share an array is decided
+  when the whole kernel is written, the largest value first, each into an array no value alive at the same time has. A loop over
+  tiles whose last tile is shorter needs no memory beyond the full tiles'
   (flashAttention at 126, 127 or 191 tokens was 512 bytes over the 48 KiB of a CUDA group, and ran as 21 kernels).
 - Attention chooses its implementation by measurement (2026-12-21): for an attention of one batch without mask, sinks or soft cap, in
   Float32, of sizes known when the graph is built, the candidates are the attention as the backend runs it (its own kernel, or the

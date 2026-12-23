@@ -27,6 +27,7 @@
 #include "kernel.h"
 #include "graph.h"
 #include <algorithm>
+#include <climits>
 #include <chrono>
 #include <cinttypes>
 #include <cmath>
@@ -944,33 +945,66 @@ struct Gen {
 		mat.insert(m);
 		return why.empty();
 	}
-	/* (round 3) the arrays of the group's memory, reused: one whose value is no longer read (the first step of a loop, written before the loop,
-	 * once the loop's state is set; a step's own values after the loop) serves a later value of the same type and size. Without it FlashAttention
-	 * in tiles of 32 x 32 of dimension 64 held its first step's products twice and passed the 48 KiB a group has on CUDA */
-	struct ShArr { std::string name, ct; int64_t n; const sk_expr *node; bool free; };
+	/* (round 3) the arrays of the group's memory, shared: one whose value is no longer read (the first step of a loop, written before the loop,
+	 * once the loop's state is set; a step's own values after the loop) serves a later value of the same type. Without it FlashAttention
+	 * in tiles of 32 x 32 of dimension 64 held its first step's products twice and passed the 48 KiB a group has on CUDA.
+	 * (round 13) Which values share an array is decided when the whole kernel is written (sh_layout), from when each value is made and
+	 * when it is last read: before, a value took a free array as it was made, and only one of exactly its size. A loop over tiles
+	 * whose last tile is shorter runs its steps twice, the short tile's values of 31 x 32 after the full tiles' of 32 x 32: lengths
+	 * ending in a tile of 30 or 31 (126, 127, 191 tokens) passed the 48 KiB by 512 bytes and were no kernel, where 124 tokens were */
+	struct ShArr { std::string name, ct; int64_t n, bytes; const sk_expr *node; bool free; int born, died; };
 	std::vector<ShArr> sharr;
-	std::string sh_alloc(const std::string &name, const char *ct, int64_t n, const sk_expr *node, int64_t bytes)
+	int sh_clock = 0;
+	std::string sh_alloc(const std::string &name0, const char *ct, int64_t n, const sk_expr *node, int64_t bytes)
 	{
-		/* (round 13) of other sizes too: the smallest free one that holds it and is at most twice its size (a value of 32 elements does
-		 * not take the array the next product of 4096 needs), else the largest smaller free one, made as large as this value. A loop
-		 * over tiles whose last tile is shorter runs its steps twice, the short tile's values of 31 x 32 after the full tiles' of
-		 * 32 x 32: with arrays reused only at the same size, lengths ending in a tile of 30 or 31 (126, 127, 191 tokens) passed the
-		 * 48 KiB a group has on CUDA by 512 bytes and were no kernel, where 124 tokens were */
-		ShArr *best = nullptr;
-		for (ShArr &a : sharr) if (a.free && a.ct == ct && (a.n < n || a.n <= 2 * n) && (!best || (a.n >= n ? best->n < n || a.n < best->n : best->n < n && a.n > best->n))) best = &a;
-		if (best) {
-			if (best->n < n) {
-				const std::string was = "groupshared " + best->ct + " " + best->name + "[" + std::to_string(best->n) + "];\n";
-				const size_t at = globals.find(was);
-				if (at == std::string::npos) best = nullptr;
-				else { globals.replace(at, was.size(), "groupshared " + best->ct + " " + best->name + "[" + std::to_string(n) + "];\n"); shared_bytes += (n - best->n) * bytes; best->n = n; }
-			}
-			if (best) { best->free = false; best->node = node; return best->name; }
-		}
+		std::string name = name0;
+		for (const ShArr &a : sharr) if (a.name == name) { name = name0 + "_" + std::to_string(sharr.size()); break; }
 		globals += "groupshared " + std::string(ct) + " " + name + "[" + std::to_string(n) + "];\n";
 		shared_bytes += n * bytes;
-		sharr.push_back({ name, ct, n, node, false });
+		sharr.push_back({ name, ct, n, bytes, node, false, ++sh_clock, INT_MAX });
 		return name;
+	}
+	void sh_free(ShArr &a, int at) { a.free = true; a.died = at; }
+	/* the values' arrays: the largest value first, each into an array of its type that no value alive at the same time has (every
+	 * array there is at least as large), else its own. The code names the arrays the values share */
+	void sh_layout()
+	{
+		if (sharr.size() < 2) return;
+		std::vector<size_t> by(sharr.size());
+		for (size_t k = 0; k < by.size(); k++) by[k] = k;
+		std::stable_sort(by.begin(), by.end(), [&](size_t x, size_t y) { return sharr[x].n > sharr[y].n; });
+		std::vector<std::vector<size_t>> slots;
+		std::map<std::string, std::string> nm;
+		for (size_t k : by) {
+			const ShArr &a = sharr[k];
+			size_t to = slots.size();
+			for (size_t q = 0; q < slots.size(); q++) {
+				bool fits = sharr[slots[q][0]].ct == a.ct;
+				for (size_t m = 0; fits && m < slots[q].size(); m++) { const ShArr &o = sharr[slots[q][m]]; if (a.born < o.died && o.born < a.died) fits = false; }
+				if (fits) to = q;   /* (the smallest of them: the last) */
+			}
+			if (to == slots.size()) { slots.push_back({ k }); continue; }
+			const std::string decl = "groupshared " + a.ct + " " + a.name + "[" + std::to_string(a.n) + "];\n";
+			const size_t at = globals.find(decl);
+			if (at == std::string::npos) { slots.push_back({ k }); continue; }
+			globals.erase(at, decl.size());
+			shared_bytes -= a.n * a.bytes;
+			nm[a.name] = sharr[slots[to][0]].name;
+			slots[to].push_back(k);
+		}
+		if (nm.empty()) return;
+		std::string r;
+		for (size_t p0 = 0; p0 < body.size(); ) {
+			const unsigned char c = (unsigned char)body[p0];
+			if (!(isalpha(c) || c == '_')) { r += body[p0++]; continue; }
+			size_t e = p0;
+			while (e < body.size() && (isalnum((unsigned char)body[e]) || body[e] == '_')) e++;
+			const std::string id = body.substr(p0, e - p0);
+			auto it = nm.find(id);
+			r += it == nm.end() ? id : it->second;
+			p0 = e;
+		}
+		body = r;
 	}
 	/* the arrays whose values nothing read after scan `sn`'s state is set: free */
 	void sh_release_before(const sk_expr *sn)
@@ -987,7 +1021,8 @@ struct Gen {
 			if (x == sn) { for (uint32_t k = s.nc; k < x->n; k++) st.push_back(x->in[k]); continue; }   /* (its starting state is set; the rest is read at every step) */
 			for (uint32_t k = 0; k < x->n; k++) st.push_back(x->in[k]);
 		}
-		for (ShArr &a : sharr) if (!a.free && !live.count(a.node)) a.free = true;
+		const int at = ++sh_clock;
+		for (ShArr &a : sharr) if (!a.free && !live.count(a.node)) sh_free(a, at);
 	}
 
 	/* (round 3) a value kept in the group's memory: its elements of a row, each computed by one thread */
@@ -1407,7 +1442,7 @@ struct Gen {
 		pop(); ind--;
 		line("}");
 		nscans++;
-		for (ShArr &a : sharr) if (!a.free && body_nodes.count(a.node)) a.free = true;   /* (a step's own values: not read after the loop) */
+		{ const int at = ++sh_clock; for (ShArr &a : sharr) if (!a.free && body_nodes.count(a.node)) sh_free(a, at); }   /* (a step's own values: not read after the loop) */
 		for (const sk_expr *r : results_of_scan[sn]) {
 			uint32_t k = (uint32_t)r->iv[0];
 			mat.insert(r); mat_count[r] = M[k]; mat_name[r] = M[k] == 1 ? cur[k] + "[0]" : cur[k];
@@ -1627,6 +1662,7 @@ struct Gen {
 		}
 		if (!why.empty()) return false;
 		if (leaves.size() + outs.size() > 32) return no("more than 32 operands and results");
+		sh_layout();
 		return true;
 	}
 

@@ -47,6 +47,21 @@ foreach (Skein\backends()['ggml'] as $dev) {
     $said = 'NOT SAID: ' . json_encode($declined);
     foreach ($declined as $w) if (preg_match("/^attention on ggml: the standard library's flashAttention had no kernel of its own when this attention's implementations were measured: generated kernel \\w+ \\(.*\\) on ggml: a generated kernel: it needs \\d+ bytes of shared memory a group, \\S+ has \\d+$/", $w)) $said = 'the plan names flashAttention as without a kernel of its own, for the shared memory its group needs';
     $out .= "heads of 320, measured here: $as, $said, $values\n";
+    // the library's function with key tiles of 48 at 116 tokens: the last tile of 20 keys is under half a full one, and takes the full tiles' arrays all the same
+    $dt = DType::Float32;
+    $in = ['q' => $rnd([4, 116, 128], 1.0, $dt), 'k' => $rnd([2, 116, 128], 2.0, $dt), 'v' => $rnd([2, 116, 128], 3.0, $dt)];
+    $ins = ['q' => new Input('q', $dt, [4, 116, 128]), 'k' => new Input('k', $dt, [2, 116, 128]), 'v' => new Input('v', $dt, [2, 116, 128])];
+    $b = Skein\lang\build('<test>', $ins, "skein 1;\n(q: f32[hq, t, d], k: f32[hk, s, d], v: f32[hk, s, dv]) => flashAttention(q, k, v, causal: true, qtile: 32, ktile: 48)\n", ['kernels' => true]);
+    $g = new Graph(['o' => is_array($b['outputs']) ? array_values($b['outputs'])[0] : $b['outputs']]);
+    $p = new Project(backend: 'ggml', options: ['device' => $dev]);
+    $got = array_merge(...array_merge(...$p->compute($g, $in)[0]->to(CpuDevice::get())->jsonSerialize()));
+    $kernels = 0; $mem = [];
+    foreach ($p->stats($g)['plans'] ?? [] as $pl) { $kernels += $pl['backend_info']['gen_kernels'] ?? 0; foreach ($pl['kernels_declined'] ?? [] as [$text]) if (str_contains($text, 'shared memory')) $mem[] = $text; }
+    $r4 = fn($x) => (new Skein\Reshape($x, [1, ...$x->shape]))->compute();
+    $ga = new Graph(['o' => new Attention(new Input('q', $dt, [1, 4, 116, 128]), new Input('k', $dt, [1, 2, 116, 128]), new Input('v', $dt, [1, 2, 116, 128]), causal: true)]);
+    $ref = $host((new Project(backend: 'reference'))->compute($ga, ['q' => $r4($in['q']), 'k' => $r4($in['k']), 'v' => $r4($in['v'])])[0]);
+    $m = 0.0; foreach ($got as $i => $x) $m = max($m, is_nan($x) ? INF : abs($x - $ref[$i]));
+    $out .= 'key tiles of 48, causal 116 over 116: ' . ($kernels === 1 ? 'one kernel' : "$kernels kernels") . ', ' . ($mem ? 'REFUSED: ' . implode('; ', $mem) : 'none refused for its memory') . ', ' . ($m <= 1e-3 ? "the attention's values" : "$m from the attention") . "\n";
     $blocks[$out][] = $dev;
 }
 // (every device with generated kernels the same: printed once; where they differ, each with its devices)
@@ -59,3 +74,4 @@ tiles of 32, causal 127 over 127: flashAttention, one kernel, none refused for i
 tiles of 32, causal 191 over 191: flashAttention, one kernel, none refused for its memory, the attention's values
 tiles of 32, 95 over 127: flashAttention, one kernel, none refused for its memory, the attention's values
 heads of 320, measured here: the backend's attention, the plan names flashAttention as without a kernel of its own, for the shared memory its group needs, the attention's values
+key tiles of 48, causal 116 over 116: one kernel, none refused for its memory, the attention's values
