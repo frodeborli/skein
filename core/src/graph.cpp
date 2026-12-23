@@ -2229,7 +2229,7 @@ int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
 	auto bucket = [](int64_t v) { int64_t b = 1; while (b < v) b <<= 1; return b; };
 	char shape[200];
 	const sk_attr *ca = kstep_attr(s, "causal");
-	snprintf(shape, sizeof shape, "attention %" PRId64 " %" PRId64 " %" PRId64 " %" PRId64 " %" PRId64 " %" PRId64 " %d %d", d[0][1], d[1][1], bucket(d[0][2]), bucket(d[1][2]), d[0][3], d[2][3], (int)s.dtype, ca && (ca->kind == SK_ATTR_BOOL ? (int)ca->u.b : (int)(ca->u.i != 0)) ? 1 : 0);
+	snprintf(shape, sizeof shape, "attention %" PRId64 " %" PRId64 " %" PRId64 " %" PRId64 " %" PRId64 " %" PRId64 " %d %d %d %d", d[0][1], d[1][1], bucket(d[0][2]), bucket(d[1][2]), d[0][3], d[2][3], (int)s.dtype, ca && (ca->kind == SK_ATTR_BOOL ? (int)ca->u.b : (int)(ca->u.i != 0)) ? 1 : 0, (int)p->steps[s.operands[1]].dtype, (int)p->steps[s.operands[2]].dtype);   /* (the keys' and values' types: compiler round 12) */
 	std::string key = be->name + "\n" + device + "\n" + skein_build() + "\n" + plugin_build(be) + "\n" + shape;
 	ACost c;
 	bool known = false;

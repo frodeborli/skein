@@ -1199,7 +1199,8 @@ sk_status apply_named(sk_context *ctx, int op, sk_expr *const *ops, uint32_t n, 
 /* (compiler round 4, item 3) attention as one of the standard library's implementations, where the graph's compiler chose one for a node by
  * measurement (graph.cpp: attention_choice): the node's decomposition is then that function of skeinlang/std.skein, lowered with its
  * loops as generated kernels, on the node's own operands. impl 1: flashAttention, 2: flashDecoding (one query a head).
- * attention_std_fits(): the attentions the two are written for: one batch, no mask, sinks or soft cap, the default scale, Float32,
+ * attention_std_fits(): the attentions the two are written for: one batch, no mask, sinks or soft cap, the default scale, Float32, Float16 or
+ * BFloat16 operands (compiler round 12: q, k and v each of its own type; the result of q's, as the library returns it),
  * queries and keys of sizes known when building. Tiles of at most 32 (the library's default): the largest that divides the length, or 32
  * with a shorter last tile where none of at least 8 does (decision 42: the library takes any length) */
 thread_local const std::map<const sk_expr *, int> *tl_attention_impl = nullptr;
@@ -1223,7 +1224,9 @@ bool attention_std_fits(const sk_expr *x)
 	const AttrList &at = x->ext->attrs;
 	const Type &q = x->in[0]->t, &k = x->in[1]->t, &v = x->in[2]->t;
 	if (q.ndim != 4 || k.ndim != 4 || v.ndim != 4 || q.dims[0] != 1 || k.dims[0] != 1 || v.dims[0] != 1) return false;
-	if (q.dtype != SK_FLOAT32 || k.dtype != SK_FLOAT32 || v.dtype != SK_FLOAT32) return false;
+	/* (compiler round 12) Float32, Float16 or BFloat16 operands, each its own (the library converts what it reads and returns q's type) */
+	for (const Type *t : { &q, &k, &v }) if (t->dtype != SK_FLOAT32 && t->dtype != SK_FLOAT16 && t->dtype != SK_BFLOAT16) return false;
+	if (x->t.dtype != q.dtype) return false;
 	if (q.dims[1] <= 0 || k.dims[1] <= 0 || q.dims[3] <= 0 || v.dims[3] <= 0) return false;
 	if (q.dims[2] <= 0 || k.dims[2] <= 0) return false;   /* (sizes known when building) */
 	double sc = attr_f(at, "scale"), cap = attr_f(at, "softcap");
@@ -1234,7 +1237,8 @@ static Ref attention_std(Dec &b, const std::vector<Ref> &o, const AttrList &at, 
 {
 	Items qd = b.dims(o[0]), kd = b.dims(o[1]), vd = b.dims(o[2]);
 	Ref q = b.reshape(o[0], { qd[1], qd[2], qd[3] }), k = b.reshape(o[1], { kd[1], kd[2], kd[3] }), v = b.reshape(o[2], { vd[1], vd[2], vd[3] });
-	std::string src = "skein 1;\n(q: f32[hq, t, d], k: f32[hk, s, d], v: f32[hk, s, dv]) => ";
+	auto tn = [&](const Ref &r) { int dt = dtype(r); return dt == SK_FLOAT16 ? "f16" : dt == SK_BFLOAT16 ? "bf16" : "f32"; };
+	std::string src = std::string("skein 1;\n(q: ") + tn(q) + "[hq, t, d], k: " + tn(k) + "[hk, s, d], v: " + tn(v) + "[hk, s, dv]) => ";
 	if (!qd[2].is_int || !kd[2].is_int) raise(SK_E_VALUE, "the standard library's attention: sizes not known when building");
 	const int tpp = impl >> 8;   /* (flashDecoding: the tiles a part, as measured; 0: not measured, four) */
 	impl &= 0xff;
