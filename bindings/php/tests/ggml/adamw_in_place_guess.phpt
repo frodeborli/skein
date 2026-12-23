@@ -35,12 +35,15 @@ foreach (Skein\backends()['ggml'] as $dev) {
     $vals = fn($in) => array_map(fn($k) => $in[$k]->to(CpuDevice::get())->buffer->toString(), ['w', 'm', 'v']);   // (the bytes: the moments of sines hold NaN)
     $same = function ($a, $b) { foreach ([0, 1, 2] as $k) if ($a[$k] !== $b[$k]) return false; return true; };
     $res = [];
-    foreach (['in place', 'after an estimate', 'asked with its destinations'] as $case) {
+    // (the estimate first in the process, compiler round 15: the stage it prepared is then one the run's plan would take as it is, begun
+    // without the destinations. It is dropped when the run names them. After another plan of the step in the process the estimate's
+    // stage is prepared again anyway, and that case alone did not fail with the stage kept: guess 4.16 weights, measured 1.66)
+    foreach (['after an estimate, the first plan', 'in place', 'after an estimate', 'asked with its destinations'] as $case) {
         $g = $step(); $in = $ins();
         $p = new Project(backend: 'auto', options: ['devices' => ["ggml:$dev"]]);
         $loss = $z([], 0);
         $into = ['loss' => $loss, 'w' => $in['w'], 'm' => $in['m'], 'v' => $in['v']];
-        if ($case === 'after an estimate') $p->placement($g, $in);
+        if (str_starts_with($case, 'after an estimate')) $p->placement($g, $in);
         $asked = $case === 'asked with its destinations' ? $p->placement($g, $in, $into)['stages'][0] : null;   // (as the Trainer asks whether a step fits)
         $p->computeInto($g, $into, $in);
         $s = $p->placement($g)['stages'][0];
@@ -67,7 +70,8 @@ foreach (Skein\backends()['ggml'] as $dev) {
 }
 ?>
 --EXPECTREGEX--
-(ggml-(cuda|vulkan):0, in place: measured; the guess before the run is the measure: true; under two weights: true
+(ggml-(cuda|vulkan):0, after an estimate, the first plan: measured; the guess before the run is the measure: true; under two weights: true
+ggml-\2:0, in place: measured; the guess before the run is the measure: true; under two weights: true
 ggml-\2:0, after an estimate: measured; the guess before the run is the measure: true; under two weights: true
 ggml-\2:0, asked with its destinations: measured; the guess before the run is the measure: true; under two weights: true
 ggml-\2:0, declared and run elsewhere: the same values: true; the plan's memory as without the declaration: true

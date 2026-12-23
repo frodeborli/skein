@@ -607,11 +607,19 @@ void probe_link(void *, pl_target *t)
 	mk(s, small.data(), sshape);
 	auto now = [] { return std::chrono::steady_clock::now(); };
 	auto secs = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
-	/* the least time of two copies of `bytes` each way, after one of each untimed; false: a copy failed */
+	/* the least time of copies of `bytes` each way, after one of each untimed; false: a copy failed. (compiler round 15) As many copies as
+	 * it takes for the two least times of each direction to agree within 5%, at most eight; on a quiet host that is two, as before. It
+	 * was the least of two whatever they were, and the rate is remembered: probed beside a process that used the host's memory, 9 of 20
+	 * probes came out 0.4 to 1.4 times what 256 MB then ran at (3.4 GB/s to a card that takes 7.1) */
 	auto timed = [&](size_t bytes, double &up_s, double &down_s) {
 		shape[0] = (int64_t)(bytes / 4);
 		up_s = down_s = 0;
-		for (int i = 0; i < 3; i++) {
+		double up2 = 0, down2 = 0;   /* (the second least) */
+		auto take = [](double v, double &least, double &second) {
+			if (least <= 0 || v < least) { second = least; least = v; }
+			else if (second <= 0 || v < second) second = v;
+		};
+		for (int i = 0; i < 9; i++) {
 			DLManagedTensorVersioned *d = nullptr, *back = nullptr;
 			auto a = now();
 			if (sk_transfer(nullptr, &h, t->device, &d) != SK_OK) { clear_error(); return false; }
@@ -621,8 +629,10 @@ void probe_link(void *, pl_target *t)
 			const double dn = secs(a, now());
 			back->deleter(back);
 			d->deleter(d);
-			if (i && (up_s <= 0 || u < up_s)) up_s = u;
-			if (i && (down_s <= 0 || dn < down_s)) down_s = dn;
+			if (!i) continue;
+			take(u, up_s, up2);
+			take(dn, down_s, down2);
+			if (i >= 2 && up2 <= 1.05 * up_s && down2 <= 1.05 * down_s) break;
 		}
 		return up_s > 0 && down_s > 0;
 	};
