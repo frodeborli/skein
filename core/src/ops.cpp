@@ -1201,8 +1201,8 @@ sk_status apply_named(sk_context *ctx, int op, sk_expr *const *ops, uint32_t n, 
  * loops as generated kernels, on the node's own operands. impl 1: flashAttention, 2: flashDecoding (one query a head).
  * attention_std_fits(): the attentions the two are written for: one batch, no mask, sinks or soft cap, the default scale, Float32, Float16 or
  * BFloat16 operands (compiler round 12: q, k and v each of its own type; the result of q's, as the library returns it),
- * queries and keys of sizes known when building. Tiles of at most 32 (the library's default): the largest that divides the length, or 32
- * with a shorter last tile where none of at least 8 does (decision 42: the library takes any length) */
+ * queries and keys of sizes known when building. flashDecoding's tiles of at most 32 (the library's default): the largest that divides
+ * the length, or 32 with a shorter last tile where none of at least 8 does (decision 42: the library takes any length) */
 thread_local const std::map<const sk_expr *, int> *tl_attention_impl = nullptr;
 /* the largest tile of at most 32 that divides n, when it is of at least 8 (or n itself); else 32, the last tile shorter */
 static int64_t attention_tile(int64_t n)
@@ -1217,6 +1217,10 @@ int64_t attention_std_chunks(int64_t s, int tpp)
 {
 	const int64_t kt = attention_tile(s), tiles = (s + kt - 1) / kt, per = tpp > 0 ? tpp : 4;
 	return std::max<int64_t>(1, (tiles + per - 1) / per);
+}
+bool attention_std_tiles_differ(int64_t t, int64_t s)
+{
+	return (t >= 64 && attention_tile(t) != 32) || (s >= 64 && attention_tile(s) != 32);
 }
 bool attention_std_fits(const sk_expr *x)
 {
@@ -1243,6 +1247,10 @@ static Ref attention_std(Dec &b, const std::vector<Ref> &o, const AttrList &at, 
 	const int tpp = impl >> 8;   /* (flashDecoding: the tiles a part, as measured; 0: not measured, four) */
 	impl &= 0xff;
 	int64_t qt = attention_tile(qd[2].v), kt = attention_tile(kd[2].v);
+	/* (compiler round 12) flashAttention, `tpp` 1: the library's own tiles of 32 from 64 queries / keys on, the last tile shorter, where
+	 * the measurement found them faster than the tile that divides the length (graph.cpp attention_measure: 25 for 500 or 1000 was
+	 * 16 to 22% slower on CUDA, up to 12% on Vulkan; some lengths are no single kernel with a short tile, and keep the dividing one) */
+	if (impl != 2 && tpp == 1) { if (qd[2].v >= 64) qt = 32; if (kd[2].v >= 64) kt = 32; }
 	const int64_t chunks = attention_std_chunks(kd[2].v, tpp);
 	if (impl == 2) src += "flashDecoding(q, k, v, chunks: " + std::to_string(chunks) + ", ktile: " + std::to_string(kt) + ")";
 	else src += std::string("flashAttention(q, k, v") + (attr_i(at, "causal") ? ", causal: true" : "") + ", qtile: " + std::to_string(qt) + ", ktile: " + std::to_string(kt) + ")";

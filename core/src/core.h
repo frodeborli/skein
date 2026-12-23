@@ -199,6 +199,7 @@ bool grad_seeds(sk_context *ctx, const std::vector<std::pair<sk_expr *, sk_expr 
 sk_status apply_named(sk_context *ctx, int op, sk_expr *const *ops, uint32_t n, const sk_attr *attrs, size_t nattrs, sk_expr **out, size_t nout);
 int64_t attention_std_chunks(int64_t s, int tpp);   /* (compiler round 10) flashDecoding's parts for s keys at tpp tiles a part: ops.cpp */
 extern thread_local const std::map<const sk_expr *, int> *tl_attention_impl;   /* (compiler round 4) attention nodes decomposed as the standard library's flashAttention (1) or flashDecoding (2, + its tiles a part << 8): ops.cpp */
+bool attention_std_tiles_differ(int64_t t, int64_t s);   /* (compiler round 12) flashAttention's dividing tiles are not the library's 32 */
 bool attention_std_fits(const sk_expr *x);
 bool decompose_named(sk_context *ctx, const sk_expr *x, const std::vector<sk_expr *> &ops, std::vector<sk_expr *> &outs);   /* new references */
 /* while one lives (one expansion of a graph's named operations: substitute()), rope's decompositions share their tables (ops.cpp) */
