@@ -1465,7 +1465,10 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::v
 			/* (compiler round 4, item 3) an attention whose implementation in the standard library measures faster on the stage's device */
 			if (s.op == SKOP_ATTENTION) {
 				char aw[300];
-				if (int impl = attention_choice(st->be, &cp_prog->p, i, cur->prog->step_expr[i], aw, sizeof aw)) {
+				std::vector<std::string> ad;   /* (compiler round 13: what the measurement timed without its kernel, in the stage's report) */
+				const int impl = attention_choice(st->be, &cp_prog->p, i, cur->prog->step_expr[i], aw, sizeof aw, &ad);
+				for (const std::string &w : ad) if (std::find(st->named.begin(), st->named.end(), w) == st->named.end()) st->named.push_back(w);
+				if (impl) {
 					attn[cur->prog->step_expr[i]] = impl;
 					more.insert(cur->prog->step_expr[i]);
 					st->named.push_back(std::string("attention: ") + aw);

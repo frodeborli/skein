@@ -62,7 +62,12 @@ Fastest is the default; deterministic sums stay opt-in.
   powers of two); a class that kept none forms none.
 - What did not become a kernel is in the plan: `Project::stats()` has `kernels_declined` per plan (`[what and why, how many]`), and
   `explain()` lists them, each with the id `SKEIN_KERNEL_DECLINE` takes: a group the backend does not run (its group of threads needs more
-  memory than the device gives one), or one measured slower than its operations, with both times.
+  memory than the device gives one), or one measured slower than its operations, with both times. An implementation of the standard
+  library that attention's measurement had no kernel for is listed there too, with why (2026-12-23): it is timed as a row of small
+  kernels, or not at all, and loses.
+- The arrays a kernel keeps in its group's memory are reused across sizes (2026-12-23): a value takes a free array of up to twice its
+  size, or a smaller free one made larger. A loop over tiles whose last tile is shorter needs no memory beyond the full tiles'
+  (flashAttention at 126, 127 or 191 tokens was 512 bytes over the 48 KiB of a CUDA group, and ran as 21 kernels).
 - Attention chooses its implementation by measurement (2026-12-21): for an attention of one batch without mask, sinks or soft cap, in
   Float32, of sizes known when the graph is built, the candidates are the attention as the backend runs it (its own kernel, or the
   decomposition where it has none), the standard library's `flashAttention` and, for one query a head, its `flashDecoding`, lowered as

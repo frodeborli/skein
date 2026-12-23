@@ -951,7 +951,22 @@ struct Gen {
 	std::vector<ShArr> sharr;
 	std::string sh_alloc(const std::string &name, const char *ct, int64_t n, const sk_expr *node, int64_t bytes)
 	{
-		for (ShArr &a : sharr) if (a.free && a.ct == ct && a.n == n) { a.free = false; a.node = node; return a.name; }
+		/* (round 13) of other sizes too: the smallest free one that holds it and is at most twice its size (a value of 32 elements does
+		 * not take the array the next product of 4096 needs), else the largest smaller free one, made as large as this value. A loop
+		 * over tiles whose last tile is shorter runs its steps twice, the short tile's values of 31 x 32 after the full tiles' of
+		 * 32 x 32: with arrays reused only at the same size, lengths ending in a tile of 30 or 31 (126, 127, 191 tokens) passed the
+		 * 48 KiB a group has on CUDA by 512 bytes and were no kernel, where 124 tokens were */
+		ShArr *best = nullptr;
+		for (ShArr &a : sharr) if (a.free && a.ct == ct && (a.n < n || a.n <= 2 * n) && (!best || (a.n >= n ? best->n < n || a.n < best->n : best->n < n && a.n > best->n))) best = &a;
+		if (best) {
+			if (best->n < n) {
+				const std::string was = "groupshared " + best->ct + " " + best->name + "[" + std::to_string(best->n) + "];\n";
+				const size_t at = globals.find(was);
+				if (at == std::string::npos) best = nullptr;
+				else { globals.replace(at, was.size(), "groupshared " + best->ct + " " + best->name + "[" + std::to_string(n) + "];\n"); shared_bytes += (n - best->n) * bytes; best->n = n; }
+			}
+			if (best) { best->free = false; best->node = node; return best->name; }
+		}
 		globals += "groupshared " + std::string(ct) + " " + name + "[" + std::to_string(n) + "];\n";
 		shared_bytes += n * bytes;
 		sharr.push_back({ name, ct, n, node, false });

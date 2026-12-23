@@ -2102,6 +2102,10 @@ KCost kernel_measure(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
 }
 } // namespace
 
+/* (compiler round 13) ACost::note: the library's implementations that were timed without a kernel their code asked for (the backend
+ * did not take it: its group needs more memory than the device gives one), each with why; lines "<implementation>: <kernel and why>".
+ * The plan names them among its "kernels_declined": such a candidate is timed as a row of small kernels and loses, or is not timed
+ * at all, and nothing said so */
 /* (compiler round 4, item 3) attention chooses its implementation by measurement on the target. For the attention of step i, which be
  * runs (x its node): the attention as the backend runs it, the standard library's flashAttention and, for one query a head, its flashDecoding
  * (skeinlang/std.skein, lowered with their loops as generated kernels: ops.cpp attention_std), each a small program at the plan's sizes
@@ -2111,7 +2115,7 @@ KCost kernel_measure(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
  * process and in <cache>/kernels/<hash>.cost. SKEIN_ATTENTION_MEASURE=0: the backend's, unmeasured.
  * (tests) SKEIN_TEST_ATTENTION_COST="<backend us> <flashAttention us> <flashDecoding us> [<tiles a part> <1: tiles of 32>]": every measurement's answer */
 namespace {
-struct ACost { double t[3] = { 0, 0, 0 }; int tpp = 0, ft = 0; };   /* (tpp: flashDecoding's tiles a part of the fastest measured; 0: none. ft: flashAttention's tiles, 1: the library's 32 measured faster than the dividing tile) */
+struct ACost { double t[3] = { 0, 0, 0 }; int tpp = 0, ft = 0; std::string note; };   /* (tpp: flashDecoding's tiles a part of the fastest measured; 0: none. ft: flashAttention's tiles, 1: the library's 32 measured faster than the dividing tile) */
 std::mutex g_acost_mu;
 std::map<std::string, ACost> g_acost;
 int acost_best(const ACost &c)
@@ -2175,6 +2179,10 @@ ACost attention_measure(BackendRec *be, const sk_program *p, const sk_expr *x, c
 		/* (the library's: its loop a generated kernel be runs, one the code asked for, not that kernel's decomposition) */
 		bool loop_kernel = false;
 		if (e) for (const sk_step &q : e->prog->steps) if (q.kind == SK_STEP_OP && q.op == SKOP_EXTERNAL && q.name && !strcmp(q.name, kgen::KERNEL_NAME)) { const char *lb = kernel_label(q); if (lb && !strstr(lb, "fused from")) loop_kernel = true; }
+		if (e && w) for (const std::string &dw : e->kernels_declined) if (dw.find("fused from") == std::string::npos) {
+			const std::string ln = std::string(w == 2 ? "flashDecoding" : cands[(size_t)ci].tpp ? "flashAttention in tiles of 32" : "flashAttention") + ": " + dw + "\n";
+			if (c.note.find(ln) == std::string::npos && c.note.size() < 2000) c.note += ln;
+		}
 		if (!e || (w && !loop_kernel)) { if (!w) { fail_at = "the attention as the backend runs it"; break; } continue; }
 		eb[n] = e; which[n++] = ci;
 	}
@@ -2196,7 +2204,7 @@ ACost attention_measure(BackendRec *be, const sk_program *p, const sk_expr *x, c
 }
 } // namespace
 
-int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_expr *x, char *why, size_t whylen)
+int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_expr *x, char *why, size_t whylen, std::vector<std::string> *declined)
 {
 	const sk_step &s = p->steps[i];
 	if (tl_kcost_measuring || !x || s.kind != SK_STEP_OP || s.op != SKOP_ATTENTION || s.noperands != 3 || !attention_std_fits(x)) return 0;
@@ -2246,6 +2254,8 @@ int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
 	if (!known && disk) {
 		if (FILE *f = fopen(path.c_str(), "rb")) {
 			if (fscanf(f, "%lf %lf %lf %d %d", &c.t[0], &c.t[1], &c.t[2], &c.tpp, &c.ft) >= 3 && c.t[0] > 0 && c.tpp >= 0 && c.tpp <= 64 && (c.ft == 0 || c.ft == 1)) known = true; else c = ACost();
+			char ln[1200];   /* (then the note's lines) */
+			if (known && fgets(ln, sizeof ln, f)) while (fgets(ln, sizeof ln, f)) if (strchr(ln, '\n')) c.note += ln;
 			fclose(f);
 		}
 	}
@@ -2258,12 +2268,13 @@ int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
 			fprintf(stderr, "attention: %" PRId64 " heads over %" PRId64 ", %" PRId64 " queries over %" PRId64 " keys on %s measured in %.1f ms: the backend's %.1f us, flashAttention %.1f us, flashDecoding %.1f us%s\n",
 				d[0][1], d[1][1], d[0][2], d[1][2], device.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), c.t[0], c.t[1], c.t[2],
 				c.t[0] <= 0 ? (" (not measured, the backend's kept: " + fail_at + ")").c_str() : (std::string(": ") + names[acost_best(c)]).c_str());
+		if (getenv("SKEIN_TIMING") || getenv("SKEIN_FUSE_DEBUG")) for (size_t a = 0, e; (e = c.note.find('\n', a)) != std::string::npos; a = e + 1) fprintf(stderr, "attention: measured without its kernel: %s\n", c.note.substr(a, e - a).c_str());
 		if (c.t[0] > 0 && disk) {   /* (written whole, then renamed) */
 			mkdir(std::string(host_cache_dir()).c_str(), 0777);
 			mkdir(dir.c_str(), 0777);
 			std::string tmp = path + ".tmp" + std::to_string(getpid());
 			if (FILE *f = fopen(tmp.c_str(), "wb")) {
-				bool ok = fprintf(f, "%.3f %.3f %.3f %d %d\n", c.t[0], c.t[1], c.t[2], c.tpp, c.ft) > 0;
+				bool ok = fprintf(f, "%.3f %.3f %.3f %d %d\n%s", c.t[0], c.t[1], c.t[2], c.tpp, c.ft, c.note.c_str()) > 0;
 				ok = fclose(f) == 0 && ok;
 				if (!ok || rename(tmp.c_str(), path.c_str()) != 0) unlink(tmp.c_str());
 			}
@@ -2271,6 +2282,11 @@ int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
 		std::lock_guard<std::mutex> lk(g_acost_mu);
 		if (g_acost.size() >= 4096) g_acost.clear();
 		g_acost[key] = c;
+	}
+	if (declined) for (size_t a = 0, e; (e = c.note.find('\n', a)) != std::string::npos; a = e + 1) {
+		const std::string ln = c.note.substr(a, e - a);   /* (the kernel is the measurement's: of the first sizes seen of the shape class) */
+		const size_t colon = ln.find(": ");
+		declined->push_back("attention on " + be->name + ": the standard library's " + ln.substr(0, colon) + " had no kernel of its own when this attention's implementations were measured: " + ln.substr(colon == std::string::npos ? 0 : colon + 2));
 	}
 	int w = acost_best(c);
 	return w ? say(c, w) : 0;
@@ -2421,6 +2437,7 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 		cur = slot.get();
 	}
 	/* the steps be does not claim decomposed, again on the result until it claims every one left */
+	std::vector<std::string> attn_declined;   /* (compiler round 13: what an attention's measurement timed without its kernel) */
 	auto settle = [&](Bound *cur) -> Bound * {
 	for (int round = 0; round < 16 && cur->has_named; round++) {
 		std::set<const sk_expr *> nodes;
@@ -2451,7 +2468,10 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 			 * be runs it (its own kernel, or the decomposition where it has none for this attention): that one */
 			if (s.op == SKOP_ATTENTION) {
 				char aw[300];
-				if (int impl = attention_choice(be, p, i, cur->prog->step_expr[i], aw, sizeof aw)) {
+				std::vector<std::string> ad;
+				const int impl = attention_choice(be, p, i, cur->prog->step_expr[i], aw, sizeof aw, &ad);
+				for (const std::string &w : ad) if (std::find(attn_declined.begin(), attn_declined.end(), w) == attn_declined.end()) attn_declined.push_back(w);
+				if (impl) {
 					attn[cur->prog->step_expr[i]] = impl;
 					nodes.insert(cur->prog->step_expr[i]);
 					why_all.push_back(std::string("attention on ") + be->name + ": " + aw);
@@ -2499,6 +2519,7 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 	std::vector<std::string> lowered_declined = b->kernels_declined;
 	for (size_t k = b->kernels_declined.empty() ? 0 : std::min(b->decomposed.size(), cur->decomposed.size()); k < cur->decomposed.size(); k++)
 		if (!cur->decomposed[k].compare(0, 17, "generated kernel ")) lowered_declined.push_back(cur->decomposed[k]);
+	for (const std::string &w : attn_declined) if (std::find(lowered_declined.begin(), lowered_declined.end(), w) == lowered_declined.end()) lowered_declined.push_back(w);
 	if (!lowered_declined.empty() && cur->kernels_declined.empty()) cur->kernels_declined = lowered_declined;
 	/* (compiler round 2) the element-wise and row-wise operations left fused into generated kernels, where be launches them (those it does not
 	 * claim decomposed again: the operations they were) */

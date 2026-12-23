@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// generated kernels (compiler round 13): a group's array serves a later, larger value. Each tile of four queries runs two loops in turn,
+// over tiles of 2 keys and then over tiles of 8: the second loop's products of 4 x 8 take the array the first loop's 4 x 2 left free,
+// made as large as they need (and a loop whose last tile is shorter takes the full tiles' arrays as they are). One kernel
+//! input q = rng.standard_normal((8, 8)).astype(np.float32)
+//! input a = rng.standard_normal((6, 8)).astype(np.float32)
+//! input b = rng.standard_normal((20, 8)).astype(np.float32)
+//! expect = (np.exp(0.1 * (q.astype(np.float64) @ a.astype(np.float64).T)).sum(axis=1, keepdims=True) + np.exp(0.1 * (q.astype(np.float64) @ b.astype(np.float64).T)).sum(axis=1, keepdims=True)).astype(np.float32)
+//! tol 1e-5 1e-6
+//! kernels 1
+skein 1;
+(q: f32[t, d], a: f32[s, d], b: f32[u, d]) => foreach (q.tiles(4) as qt) concat {
+    let acc = zeros([4, 1], f32);
+    foreach sequential (a.tiles(2) as kt) { acc = acc + sum(exp(0.1 * (qt @ kt.transpose())), axis: 1, keepdims: true); }
+    foreach sequential (b.tiles(8) as kt) { acc = acc + sum(exp(0.1 * (qt @ kt.transpose())), axis: 1, keepdims: true); }
+    yield acc;
+}
