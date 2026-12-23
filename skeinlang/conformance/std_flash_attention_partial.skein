@@ -14,7 +14,7 @@
 //! expect plainB = gqa_attention(qb, kb, vb, False)
 //! expect causalB = gqa_attention(qb, kb, vb, True)
 //! tol 1e-5 1e-6
-//! kernels 8
+//! kernels 4
 skein 1;
 (qa: f32[hq, ta, d], ka: f32[hk, sa, d], va: f32[hk, sa, dv], qb: f32[hq, tb, d], kb: f32[hk, sb, d], vb: f32[hk, sb, dv]) => {
     plainA: flashAttention(qa, ka, va, qtile: 4, ktile: 4), causalA: flashAttention(qa, ka, va, causal: true, qtile: 4, ktile: 4),

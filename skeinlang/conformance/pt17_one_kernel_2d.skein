@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// two tiled axes that both end in a shorter tile: tiles of four shapes, in two groups of tile rows. Lowered with kernels the loop is ONE
+// generated kernel (compiler round 10, design step 5): the code of each run of same-shaped tiles one after another, a group of threads
+// running the run its number falls in, and each run storing its rows where they lie in the joined value
+//! input x = rng.standard_normal((7, 10, 5)).astype(np.float32)
+//! expect = np.concatenate([np.concatenate([(lambda t: np.exp(t - t.max(axis=0)).sum(axis=0) * (1 + (r // 3) * 3 + c // 4))(x[r:r + 3, c:c + 4].astype(np.float64)) for c in (0, 4, 8)]) for r in (0, 3, 6)]).astype(np.float32)
+//! tol 1e-5 1e-6
+//! kernels 1
+skein 1;
+(x: f32[a, b, d]) => foreach (x.tiles(3, 4) as i => t) concat {
+    let m = max(t, axis: 0);
+    yield sum(exp(t - m), axis: 0) * f32(1 + i);
+}

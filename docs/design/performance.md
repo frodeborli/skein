@@ -68,7 +68,14 @@ Fastest is the default; deterministic sums stay opt-in.
   decomposition where it has none), the standard library's `flashAttention` and, for one query a head, its `flashDecoding`, lowered as
   written with their loops as generated kernels on the node's own operands (tiles of at most 32 that divide the sizes). Each is a small
   program at the plan's sizes timed on the device; one faster than the backend's by more than a twentieth runs, and the plan says so
-  (`Project::stats()`: `attention_choices`). Kept like the fusion costs. On the 3090: ggml's flash attention wins where it exists (6 heads
+  (`Project::stats()`: `attention_choices`). Kept like the fusion costs. Since 2026-12-23 any length (a shorter last tile, the
+  loop's tiles of every shape in ONE kernel) and `flashDecoding` measured in parts of two, four and eight tiles, the fastest kept.
+  Measured on the 3090 at 16 query heads over 8 of dimension 128, Float32, one element of the result fetched (us, the backend's
+  attention / the library's): one query a head over 499, 997, 4001, 16001 keys: CUDA 81 / 89, 111 / 102, 279 / 187, 858 / 640;
+  Vulkan 221 / 142, 257 / 154, 510 / 230, 1448 / 497. A prompt's attention
+  (as many queries as keys, causal) is NOT won: at 100, 500 and 1000 tokens CUDA 78 / 239, 181 / 2523, 478 / 8565 and Vulkan
+  222 / 343, 480 / 2772, 1079 / 8976: ggml's attention is 5 to 18 times faster there (matrix units; the library's Float32 tile
+  product is one thread a result). The measurement keeps the backend's in those cases. On the 3090: ggml's flash attention wins where it exists (6 heads
   over 3, 32 x 48, d 64: 64 us against 90); where it does not (a head dimension of 16) the library's kernel wins (45 us against 82 for the
   fused decomposition). `SKEIN_ATTENTION_MEASURE=0`: the backend's. Not covered: `attention_kv` and the pooled caches (other
   operations), batches, masks, sizes known only when running. Any length known when building is covered (decision 42, 2026-12-22: the

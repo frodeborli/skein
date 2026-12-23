@@ -261,7 +261,10 @@ compiler forms and one written by hand in SkeinLang.
   one value made when building is `full()`; a loop position divided by a built-time integer (`(i \ perHead) \ group`: the head of a
   tile) is known for every element, so indexing with it needs no check when it runs; the scalar constants of a kernel with a loop are
   written into it (ggml takes 9 operands a node). Partial tiles (decision 42, 2026-12-22): `x.tiles(t)` of any length, the last
-  tile shorter; a loop over them is built once per tile shape (a generated kernel each: the full tiles' and the short ones'), a
+  tile shorter; a loop over them is built once per tile shape and, since 2026-12-23, is ONE generated kernel (the code of each shape's tiles one
+  after another, a group of threads running the shape its number falls in, each storing its rows where they lie in the joined
+  value; the tiles are read through their views from the tensor itself, the positions of a shape's tiles written into the code:
+  `pt17`; a backend that does not take the joined kernel runs a kernel per shape, as before), a
   tile's key its position among them all (a table of positions known when building where the tiles of one shape are not consecutive:
   indexing with it is one take), and `foreach (…) concat { … }` joins the yields. flashAttention and flashDecoding take any length
   (`pt01` .. `pt16`, `std_flash_attention_partial`, `std_flash_decoding_partial`), and attention's measured choice covers them. For
@@ -272,6 +275,9 @@ compiler forms and one written by hand in SkeinLang.
   1.1x its time on CUDA (0.8x on Vulkan), 256 x 256 2.1x (1.4x), 512 x 512 causal 3.3x (3.5x), 16 heads 1024 x 1024 causal 6.3x (5.6x);
   decode (24 heads over 4, dimension 256) 2.7x at 256 keys, 2.3x at 2k, 1.3x at 8k in 32 parts (Vulkan 2.1x, 1.6x, 1.0x). Correct
   everywhere; the distance at the large sizes is the scalar products' memory access and the causal tiles computed and masked.
+  Those figures include the copy of the whole result to the host, which hides most of the distance at prefill sizes: measured with
+  one element fetched (2026-12-23, 16 heads over 8 of dimension 128) a causal prompt of 1000 tokens is 478 us in ggml's attention
+  and 8565 us here on CUDA; one query over 4001 keys is 279 us against 187 us here (`docs/design/performance.md`).
 - **Shared subexpressions** (round 2, on by default; `SKEIN_NO_CSE=1` off): when a graph is bound, equal primitive operations of equal
   operands are one node (hash-consing in creation order: a recipe's per-layer `cast(positions)` is one cast). Only values: not the
   graph's inputs, constants, callbacks, external nodes, named operations (random bits, slot pools, loops), scatters and slice updates (a

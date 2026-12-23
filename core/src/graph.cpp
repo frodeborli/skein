@@ -2111,7 +2111,7 @@ KCost kernel_measure(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
  * process and in <cache>/kernels/<hash>.cost. SKEIN_ATTENTION_MEASURE=0: the backend's, unmeasured.
  * (tests) SKEIN_TEST_ATTENTION_COST="<backend us> <flashAttention us> <flashDecoding us>": every measurement's answer */
 namespace {
-struct ACost { double t[3] = { 0, 0, 0 }; };
+struct ACost { double t[3] = { 0, 0, 0 }; int tpp = 0; };   /* (tpp: flashDecoding's tiles a part of the fastest measured; 0: none) */
 std::mutex g_acost_mu;
 std::map<std::string, ACost> g_acost;
 int acost_best(const ACost &c)
@@ -2145,32 +2145,45 @@ ACost attention_measure(BackendRec *be, const sk_program *p, const sk_expr *x, c
 	}
 	if (!root) fail_at = std::string("the attention's node: ") + (last_error()->message ? last_error()->message : "");
 	tl_kcost_measuring++;
-	std::unique_ptr<Bound> b[3];
-	Bound *eb[3] = { nullptr, nullptr, nullptr };
-	int which[3], n = 0;
+	/* (compiler round 10) flashDecoding in parts of 2, 4 and 8 tiles (where those are different numbers of parts): the fastest is its time */
+	struct Cand { int w, tpp; };
+	std::vector<Cand> cands{ { 0, 0 }, { 1, 0 } };
+	if (qd[2] == 1) for (int tpp : { 2, 4, 8 }) {
+		bool dup = false;
+		for (const Cand &o : cands) if (o.w == 2 && attention_std_chunks(kd[2], o.tpp) == attention_std_chunks(kd[2], tpp)) dup = true;
+		if (!dup) cands.push_back({ 2, tpp });
+	}
+	std::unique_ptr<Bound> b[5];
+	Bound *eb[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
+	int which[5], n = 0;
 	Policy pol;
 	pol.prio = p->prefer; pol.prec = p->matmul_precision; pol.det = p->deterministic; pol.fused = p->fused_kernels; pol.num = p->numerics; pol.device = p->device ? p->device : "";
-	for (int w = 0; root && w < 3; w++) {
-		if (w == 2 && qd[2] != 1) continue;
+	for (int ci = 0; root && ci < (int)cands.size(); ci++) {
+		const int w = cands[(size_t)ci].w;
 		if (!w) b[0].reset(bound_build({ root }, {}));
 		else if (b[0]) {
-			std::map<const sk_expr *, int> impl{ { y, w } };
+			std::map<const sk_expr *, int> impl{ { y, w | (cands[(size_t)ci].tpp << 8) } };
 			std::set<const sk_expr *> nodes{ y };
 			tl_attention_impl = &impl;
-			b[w].reset(bound_expand(ctx, b[0].get(), nodes));
+			b[ci].reset(bound_expand(ctx, b[0].get(), nodes));
 			tl_attention_impl = nullptr;
 		}
 		/* (as a plan has them: fusion on. While measuring, fusion's own cost model is off: every claimed group a kernel) */
-		Bound *e = b[w] ? for_backend(ctx, b[w].get(), be, false, pol, nullptr, true) : nullptr;
+		Bound *e = b[ci] ? for_backend(ctx, b[ci].get(), be, false, pol, nullptr, true) : nullptr;
 		clear_error();
 		/* (the library's: its loop a generated kernel be runs, one the code asked for, not that kernel's decomposition) */
 		bool loop_kernel = false;
 		if (e) for (const sk_step &q : e->prog->steps) if (q.kind == SK_STEP_OP && q.op == SKOP_EXTERNAL && q.name && !strcmp(q.name, kgen::KERNEL_NAME)) { const char *lb = kernel_label(q); if (lb && !strstr(lb, "fused from")) loop_kernel = true; }
 		if (!e || (w && !loop_kernel)) { if (!w) { fail_at = "the attention as the backend runs it"; break; } continue; }
-		eb[n] = e; which[n++] = w;
+		eb[n] = e; which[n++] = ci;
 	}
-	double least[3] = { 0, 0, 0 };
-	if (n >= 2 && which[0] == 0 && time_bounds(be, pol, device, eb, n, least, fail_at)) for (int k = 0; k < n; k++) c.t[which[k]] = least[k];
+	double least[5] = { 0, 0, 0, 0, 0 };
+	if (n >= 2 && which[0] == 0 && time_bounds(be, pol, device, eb, n, least, fail_at)) for (int k = 0; k < n; k++) {
+		const Cand &cd = cands[(size_t)which[k]];
+		if (cd.w == 2 && c.t[2] > 0 && c.t[2] <= least[k]) continue;
+		c.t[cd.w] = least[k];
+		if (cd.w == 2) c.tpp = cd.tpp;
+	}
 	else if (n == 1 && fail_at.empty()) fail_at = "no implementation of the standard library runs as a generated kernel here";
 	tl_kcost_measuring--;
 	for (auto &u : b) u.reset();
@@ -2204,7 +2217,7 @@ int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
 	static const char *const names[3] = { "the attention as the backend runs it", "flashAttention", "flashDecoding" };
 	auto say = [&](const ACost &c, int w) {
 		if (why && whylen) snprintf(why, whylen, "the standard library's %s measured faster than the attention as the backend runs it on %s at %" PRId64 " queries over %" PRId64 " keys: %.1f us against %.1f us", names[w], device.c_str(), d[0][2], d[1][2], c.t[w], c.t[0]);
-		return w;
+		return w == 2 ? w | (c.tpp << 8) : w;
 	};
 	if (const char *e = getenv("SKEIN_TEST_ATTENTION_COST"); e && *e) {
 		ACost t;
@@ -2231,7 +2244,7 @@ int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
 	const bool disk = !getenv("SKEIN_KERNEL_NOCACHE");
 	if (!known && disk) {
 		if (FILE *f = fopen(path.c_str(), "rb")) {
-			if (fscanf(f, "%lf %lf %lf", &c.t[0], &c.t[1], &c.t[2]) == 3 && c.t[0] > 0) known = true; else c = ACost();
+			if (fscanf(f, "%lf %lf %lf %d", &c.t[0], &c.t[1], &c.t[2], &c.tpp) >= 3 && c.t[0] > 0 && c.tpp >= 0 && c.tpp <= 64) known = true; else c = ACost();
 			fclose(f);
 		}
 	}
@@ -2249,7 +2262,7 @@ int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
 			mkdir(dir.c_str(), 0777);
 			std::string tmp = path + ".tmp" + std::to_string(getpid());
 			if (FILE *f = fopen(tmp.c_str(), "wb")) {
-				bool ok = fprintf(f, "%.3f %.3f %.3f\n", c.t[0], c.t[1], c.t[2]) > 0;
+				bool ok = fprintf(f, "%.3f %.3f %.3f %d\n", c.t[0], c.t[1], c.t[2], c.tpp) > 0;
 				ok = fclose(f) == 0 && ok;
 				if (!ok || rename(tmp.c_str(), path.c_str()) != 0) unlink(tmp.c_str());
 			}

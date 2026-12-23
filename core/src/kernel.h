@@ -17,6 +17,17 @@ namespace kgen {
  * taken over) and true, note saying what it is. false: it is not a kernel of the shape the generator knows; note says why, outs unchanged. */
 bool form_rows(sk_context *ctx, uint64_t start, std::vector<sk_expr *> &outs, int64_t rows, const std::string &origin, std::string &note);
 
+/* (compiler round 10) The runs of one parallel foreach over tiles of several shapes (decision 42: a shorter last tile) as ONE generated
+ * kernel. A part: the nodes made since `start` that compute `out` [rows, ...], as form_rows takes them. `joined`: the value the parts'
+ * outs were joined into by reshapes and concatenations made after node serial join_start; a row of a part lies in it at element
+ * base + (row / cols) * stride + (row % cols) * (out's elements a row). True: joined replaced by the kernel node's result (the reference
+ * taken over), and the node's decomposition is `apart` (the same value over the same operands, made with a kernel per part: what a
+ * backend that does not take the joined node runs). false: note says why; nothing changed (the caller keeps `apart`).
+ * src_start: the node serial before the loop's source was built: the views made since (the runs' tiles: blocks of the source,
+ * reshaped) are read through, the tensor under them the operand (UINT64_MAX: none) */
+struct JoinPart { uint64_t start; sk_expr *out; int64_t rows, cols, base, stride; };
+bool form_joined(sk_context *ctx, const std::vector<JoinPart> &parts, uint64_t src_start, uint64_t join_start, sk_expr *&joined, sk_expr *apart, const std::string &origin, std::string &note);
+
 /* (compiler round 2) fusion: the element-wise and row-wise operations among the trees of roots in groups (no cycle through a node outside a
  * group), each group of two or more operations that would be kernels of their own formed into one generated kernel. replace: per value a group
  * computes that is read outside it (or a root), the kernel's result (a reference the caller releases). notes: per group, what was formed or why not */

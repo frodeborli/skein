@@ -7,7 +7,7 @@
 //! input v = rng.standard_normal((2, 14, 6)).astype(np.float32)
 //! expect = gqa_attention(q, k, v, True)
 //! tol 1e-5 1e-6
-//! kernels 2
+//! kernels 1
 skein 1;
 
 rescale(old, cur) => cur == -inf ? 0.0 : exp(old - cur);

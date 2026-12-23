@@ -1209,6 +1209,14 @@ static int64_t attention_tile(int64_t n)
 	for (int64_t d = n < 32 ? n : 32; d >= 1; d--) if (n % d == 0) return d >= 8 || d == n ? d : 32;
 	return 32;
 }
+/* (compiler round 10) flashDecoding's parts for s keys: parts of about `tpp` tiles (0: four), whatever the tiles divide into (a part
+ * may end in a shorter tile, and the last part be shorter: one kernel all the same). The choice among tpp is the measurement's
+ * (graph.cpp attention_measure): on an RTX 3090, CUDA and Vulkan, 4000 keys took 1775 us in one part, 544 in four, 207 in 32 */
+int64_t attention_std_chunks(int64_t s, int tpp)
+{
+	const int64_t kt = attention_tile(s), tiles = (s + kt - 1) / kt, per = tpp > 0 ? tpp : 4;
+	return std::max<int64_t>(1, (tiles + per - 1) / per);
+}
 bool attention_std_fits(const sk_expr *x)
 {
 	if (x->op != SKOP_ATTENTION || x->n != 3 || !x->ext) return false;
@@ -1228,11 +1236,10 @@ static Ref attention_std(Dec &b, const std::vector<Ref> &o, const AttrList &at, 
 	Ref q = b.reshape(o[0], { qd[1], qd[2], qd[3] }), k = b.reshape(o[1], { kd[1], kd[2], kd[3] }), v = b.reshape(o[2], { vd[1], vd[2], vd[3] });
 	std::string src = "skein 1;\n(q: f32[hq, t, d], k: f32[hk, s, d], v: f32[hk, s, dv]) => ";
 	if (!qd[2].is_int || !kd[2].is_int) raise(SK_E_VALUE, "the standard library's attention: sizes not known when building");
-	int64_t qt = attention_tile(qd[2].v), kt = attention_tile(kd[2].v), parts = (kd[2].v + kt - 1) / kt;
-	/* the keys in 4 parts, or 2, of whole tiles where the tiles divide so; keys that end in a shorter tile: in as many parts when
-	 * there are that many tiles (the parts then end in a shorter one) */
-	int64_t chunks = parts % 4 == 0 ? 4 : parts % 2 == 0 ? 2 : 1;
-	if (kd[2].v % kt) chunks = parts >= 4 ? 4 : parts >= 2 ? 2 : 1;
+	const int tpp = impl >> 8;   /* (flashDecoding: the tiles a part, as measured; 0: not measured, four) */
+	impl &= 0xff;
+	int64_t qt = attention_tile(qd[2].v), kt = attention_tile(kd[2].v);
+	const int64_t chunks = attention_std_chunks(kd[2].v, tpp);
 	if (impl == 2) src += "flashDecoding(q, k, v, chunks: " + std::to_string(chunks) + ", ktile: " + std::to_string(kt) + ")";
 	else src += std::string("flashAttention(q, k, v") + (attr_i(at, "causal") ? ", causal: true" : "") + ", qtile: " + std::to_string(qt) + ", ktile: " + std::to_string(kt) + ")";
 	src += "\n";

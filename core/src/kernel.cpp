@@ -36,6 +36,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <sys/stat.h>
@@ -145,6 +146,15 @@ struct Gen {
 	int64_t shared_bytes = 0;
 	int nreductions = 0, nscans = 0;
 	bool uses_erf = false, uses_sub0 = false;
+	/* (compiler round 10) a part of a joined kernel (form_joined): the threads a group the parts agreed on (0: its own), and where a row's
+	 * elements lie in the joined result: jbase + (row / jcols) * jstride + (row % jcols) * its elements a row (jbase < 0: row * elements).
+	 * join_groups: on the joined kernel's own Gen, the groups of all its parts (the node then says one row, split over them) */
+	int forceT = 0;
+	int64_t jbase = -1, jcols = 1, jstride = 0, join_groups = 0;
+	/* (round 10) views made before the part (the tiles of a run: a block of the loop's source, reshaped) that the part reads THROUGH:
+	 * their positions are computed and the tensor under them is the operand, where the view itself as an operand is a copy of the
+	 * block whenever its rows do not lie evenly (a block that leaves the short tiles out) */
+	const std::set<const sk_expr *> *through = nullptr;
 	/* the code */
 	std::string body, globals;
 	int ind = 1, nv = 0;
@@ -605,10 +615,31 @@ struct Gen {
 		memo.back()[key] = r;
 		return r;
 	}
+	/* (compiler round 10) a small Int64 tensor made when building (the positions of a loop's tiles, the head of each) in a kernel with a
+	 * loop: written into the code as its values, as the scalar constants of such a kernel are (round 3), not an operand of the node.
+	 * The name of its table; "" where it stays an operand (more than 4096 positions, not in host memory). SKEIN_KERNEL_NO_TABLES=1:
+	 * always an operand (measuring) */
+	bool tables_on = false;   /* (a part of a joined kernel: its tables written whether it has a loop or not) */
+	std::vector<std::pair<const sk_expr *, std::string>> tables;   /* (in the order met: the names are by position, so the source is the same for the same program) */
+	std::string table_of(const sk_expr *x)
+	{
+		for (size_t k = 0; k < tables.size(); k++) if (tables[k].first == x) return "skt" + std::to_string(k);
+		if (x->t.dtype != SK_INT64 || x->t.ndim < 1 || !x->tensor || getenv("SKEIN_KERNEL_NO_TABLES")) return "";
+		const DLTensor &d = x->tensor->dl_tensor;
+		int64_t n = 1;
+		for (int a = 0; a < x->t.ndim; a++) { if (x->t.dims[a] < 0) return ""; n *= x->t.dims[a]; }
+		if (n < 1 || n > 4096 || d.device.device_type != kDLCPU || !d.data || d.strides || d.dtype.code != kDLInt || d.dtype.bits != 64) return "";
+		const int64_t *v = (const int64_t *)((const char *)d.data + d.byte_offset);
+		const std::string name = "skt" + std::to_string(tables.size());
+		std::string decl = "static const int64_t " + name + "[" + std::to_string(n) + "] = { ";
+		for (int64_t q = 0; q < n; q++) decl += (q ? ", " : "") + (v[q] == INT64_MIN ? ilit(v[q], SK_INT64) : std::to_string(v[q]) + "ll");
+		tables.push_back({ x, decl + " };\n" });
+		return name;
+	}
 	std::string compute(const sk_expr *x, const Idx &I, int dt)
 	{
 		const int odt = x->t.dtype;
-		if (leaf_op(x) || !in_part(x)) {
+		if ((leaf_op(x) || !in_part(x)) && !(through && through->count(x))) {
 			if (x->op == SKOP_CONSTANT && (lit_consts || (!binds.empty() && !top_level_leaf(x)))) {   /* a scan body's constants: fixed values of the body;
 				                                                                                   * (round 3) and those of a kernel with a loop: the loop's first step is written before it, the same code */
 				int d = odt >= 0 ? odt : dt;
@@ -617,6 +648,7 @@ struct Gen {
 				return ilit(x->iv[0], d);
 			}
 			if (x->op == SKOP_INPUT && !top_level_leaf(x)) { no("an input of a scan's body it does not know"); return "0"; }
+			if (x->op == OP_TENSOR && (lit_consts || tables_on)) { std::string t = table_of(x); if (!t.empty()) return t + "[" + lin(I, x->t) + "]"; }
 			int k = leaf(x, dt);
 			if (in_dom && !guarded && binds.empty() && why.empty()) { std::string h = hoist_load(k, x, I); if (!h.empty()) return h; }
 			return "LD_" + std::to_string(k) + "(" + leaf_at(k, x, I) + ")";
@@ -1442,6 +1474,7 @@ struct Gen {
 			lit_consts = loop;
 		}
 		for (const sk_expr *x : order) for (uint32_t k = 0; k < x->n; k++) if (!inside(x->in[k])) top_leaves.insert(x->in[k]);
+		if (through) for (const sk_expr *v : *through) for (uint32_t k = 0; k < v->n; k++) top_leaves.insert(v->in[k]);
 		/* the row axes */
 		if (N != 1) {
 			for (size_t j = 0; j < outs.size(); j++) if (!set_ax(outs[j], oax[j], inside)) return false;
@@ -1464,6 +1497,7 @@ struct Gen {
 		max_row_work = W;
 		T = 32;
 		while (T < 256 && (int64_t)T * 4 < W) T *= 2;
+		if (forceT) T = forceT;
 		/* the code: the reductions and scans in order, then the outputs */
 		{
 			bool tiled = false;
@@ -1499,7 +1533,9 @@ struct Gen {
 			if (C < 0) return no("an output whose elements per row are known only when it runs");
 			loop_open(C, (int64_t)T * S);
 			Idx I = delin("e", o->t, oax[j], "row");
-			line("ST_" + std::to_string(j) + "(row * " + std::to_string(C) + " + e, " + val(o, I, o->t.dtype) + ");");
+			std::string at = "row * " + std::to_string(C);
+			if (jbase >= 0) at = std::to_string(jbase) + (jcols == 1 ? " + row * " + std::to_string(jstride) : " + (row / " + std::to_string(jcols) + ") * " + std::to_string(jstride) + " + (row % " + std::to_string(jcols) + ") * " + std::to_string(C));
+			line("ST_" + std::to_string(j) + "(" + at + " + e, " + val(o, I, o->t.dtype) + ");");
 			loop_close();
 		}
 		pop();
@@ -1559,6 +1595,7 @@ struct Gen {
 				s += std::string(t) + " sk_shfl(" + t + " x, int l) { __target_switch { case cuda: __intrinsic_asm \"__shfl_sync(0xffffffffu, $0, $1)\"; default: return WaveReadLaneAt(x, l); } }\n";
 		if (uses_sub0) s += "float sk_sub0(float x) { __target_switch { case cuda: __intrinsic_asm \"($0 - $0)\"; } }\n";
 		if (uses_erf) s += "float sk_erf(float x) { __target_switch { case cuda: __intrinsic_asm \"erff($0)\"; } }\n";
+		for (auto &t : tables) s += t.second;
 		if (uses_coop) {
 			/* The group's arrays with the matrices in use: each a multiple of 16 elements, a value alone followed by 15 more. Measured on
 			 * NVIDIA's driver 580 (RTX 3090): a cooperative matrix loaded from or stored to the group's memory hangs the device when the
@@ -1646,10 +1683,11 @@ std::string kernel_id(const sk_step &s)
 namespace {
 /* the node of a formed kernel (g), its results replacing outs */
 /* real: (fusion at a run's sizes) the graph's nodes the part's stand-ins of known sizes stand for: the node's operands */
-bool node_of(sk_context *ctx, Gen &g, std::vector<sk_expr *> &outs, const char *lb, std::string &note, const std::map<const sk_expr *, sk_expr *> *real = nullptr)
+/* dec_out: (a joined kernel) what the node decomposes into in place of outs[0]: the same value from the same operands */
+bool node_of(sk_context *ctx, Gen &g, std::vector<sk_expr *> &outs, const char *lb, std::string &note, const std::map<const sk_expr *, sk_expr *> *real = nullptr, sk_expr *dec_out = nullptr)
 {
 	auto real_of = [&](const sk_expr *x) -> sk_expr * { if (real) { auto it = real->find(x); if (it != real->end()) return it->second; } return const_cast<sk_expr *>(x); };
-	const int64_t rows = g.N;
+	const int64_t rows = g.join_groups ? 1 : g.N;   /* (a joined kernel: one row, the whole result, over the groups of its parts) */
 	std::string src = g.source(lb);
 	std::string key = hex(fnv(src));
 	/* the node: operands (weak scalars as constants of the dtype the kernel reads them in), results of the outputs' types */
@@ -1673,7 +1711,9 @@ bool node_of(sk_context *ctx, Gen &g, std::vector<sk_expr *> &outs, const char *
 			st.pop_back();
 			if (!seen.insert(x).second) continue;
 			if (!g.in_part(x)) {
-				if (!have.count(x) && x->op != SKOP_SCAN && x->op != SKOP_CONSTANT) {   /* (round 3: a constant written into the kernel stays a constant of the decomposition) */
+				bool written = false;   /* (round 10: a table of positions written into the code likewise) */
+				for (auto &t : g.tables) if (t.first == x) written = true;
+				if (!have.count(x) && x->op != SKOP_SCAN && x->op != SKOP_CONSTANT && !written) {   /* (round 3: a constant written into the kernel stays a constant of the decomposition) */
 					int dt = x->t.dtype >= 0 ? x->t.dtype : default_dtype(x->t.weak);
 					if (ctype(dt) < 0 && x->t.dtype >= 0) { delete dec; for (sk_expr *o : ops) release(o); note = std::string("an operand of ") + dtname(x->t.dtype); return false; }
 					sk_expr *y = x->t.dtype < 0 ? typed_constant(ctx, x, dt) : retain(real_of(x));
@@ -1687,7 +1727,7 @@ bool node_of(sk_context *ctx, Gen &g, std::vector<sk_expr *> &outs, const char *
 		}
 	}
 	if (ops.size() + outs.size() > 32) { delete dec; for (sk_expr *o : ops) release(o); note = "more than 32 operands and results"; return false; }
-	for (sk_expr *o : outs) dec->outs.push_back(retain(o));
+	for (sk_expr *o : outs) dec->outs.push_back(retain(dec_out ? dec_out : o));
 	/* the source names every operand the decomposition has: those after the kernel's own leaves are declared but not read */
 	if (ops.size() > g.leaves.size()) {
 		std::string extra;
@@ -1699,7 +1739,7 @@ bool node_of(sk_context *ctx, Gen &g, std::vector<sk_expr *> &outs, const char *
 	/* (round 2) sizes for the launch: per result its elements a row; per operand the number of rows its elements are a multiple of (in_mult, 0:
 	 * not read along the rows) and that multiple (in_static): a run whose sizes differ is not launched (its sizes known only when it runs) */
 	std::vector<int64_t> oel, odts, imult, istat;
-	for (size_t j = 0; j < outs.size(); j++) { oel.push_back(g.row_elems(j)); odts.push_back(outs[j]->t.dtype); }
+	for (size_t j = 0; j < outs.size(); j++) { oel.push_back(g.join_groups ? numel(outs[j]->t) : g.row_elems(j)); odts.push_back(outs[j]->t.dtype); }
 	for (size_t i = 0; i < ops.size(); i++) {
 		const sk_expr *x = dec->from[i];
 		int sym = -1;
@@ -1724,7 +1764,7 @@ bool node_of(sk_context *ctx, Gen &g, std::vector<sk_expr *> &outs, const char *
 	at[6].name = "row_elems"; at[6].kind = SK_ATTR_INTS; at[6].u.ints.data = oel.data(); at[6].u.ints.count = oel.size();
 	at[7].name = "out_dtypes"; at[7].kind = SK_ATTR_INTS; at[7].u.ints.data = odts.data(); at[7].u.ints.count = odts.size();
 	at[8].name = "in_mult"; at[8].kind = SK_ATTR_INTS; at[8].u.ints.data = imult.data(); at[8].u.ints.count = imult.size();
-	at[10].name = "splits"; at[10].kind = SK_ATTR_INT; at[10].u.i = g.S;
+	at[10].name = "splits"; at[10].kind = SK_ATTR_INT; at[10].u.i = g.join_groups ? g.join_groups : g.S;
 	at[11].name = "shared_units"; at[11].kind = SK_ATTR_INT; at[11].u.i = g.coop_bytes ? g.coop_bytes + g.coop_pad : 0;   /* (more of the group's memory where the target's matrix units are used: the operands' copies and the arrays' rounding) */
 	at[9].name = "in_static"; at[9].kind = SK_ATTR_INTS; at[9].u.ints.data = istat.data(); at[9].u.ints.count = istat.size();
 	at[12].name = "in_rowstride"; at[12].kind = SK_ATTR_INTS; at[12].u.ints.data = irs.data(); at[12].u.ints.count = irs.size();
@@ -1770,6 +1810,169 @@ bool form_rows(sk_context *ctx, uint64_t start, std::vector<sk_expr *> &outs, in
 	return node_of(ctx, g, outs, lb, note);
 }
 
+/* (compiler round 10, decision 42 step 5) the runs of one loop over tiles of several shapes as ONE kernel. Each part is formed as the
+ * kernel it would be alone (its own rows, its own code), over one list of operands; the kernel's code is the parts' one after another,
+ * a group running the part its number falls in, and each part stores its rows where they lie in the joined value. The group's arrays
+ * are the parts' in common: the parts are the same code at other sizes, so their arrays pair off, each as large as its largest use.
+ * The node says one row (the whole joined value) split over the groups of all the parts. Its decomposition is `apart`: the same value
+ * as the caller makes it with a kernel per part, so a backend that does not take the joined node runs what it ran before. */
+bool form_joined(sk_context *ctx, const std::vector<JoinPart> &parts, uint64_t src_start, uint64_t join_start, sk_expr *&joined, sk_expr *apart, const std::string &origin, std::string &note)
+{
+	if (parts.size() < 2) { note = "one part"; return false; }
+	for (int a = 0; a < joined->t.ndim; a++) if (joined->t.dims[a] < 0) { note = "a joined value of a size known only when it runs"; return false; }
+	/* the views each part reads through: from its nodes down, the slices, reshapes and permutations made since src_start (the loop's
+	 * source: its tiles) */
+	std::vector<std::set<const sk_expr *>> views(parts.size());
+	for (size_t k = 0; k < parts.size(); k++) {
+		std::vector<const sk_expr *> st{ parts[k].out };
+		std::set<const sk_expr *> seen;
+		while (!st.empty()) {
+			const sk_expr *x = st.back();
+			st.pop_back();
+			if (leaf_op(x) || !seen.insert(x).second) continue;
+			if (x->serial <= parts[k].start) {
+				if (x->serial <= src_start || (x->op != SKOP_SLICE && x->op != SKOP_RESHAPE && x->op != SKOP_PERMUTE_DIMS && x->op != SKOP_CONTIGUOUS)) continue;
+				views[k].insert(x);
+			}
+			for (uint32_t q = 0; q < x->n; q++) st.push_back(x->in[q]);
+		}
+	}
+	std::vector<std::unique_ptr<Gen>> gs;
+	auto form_all = [&](bool through) {
+		int T = 0;
+		for (int round = 0; round < 2; round++) {
+			gs.clear();
+			int Tm = 0;
+			bool same = true;
+			for (size_t k = 0; k < parts.size(); k++) {
+				const JoinPart &p = parts[k];
+				std::unique_ptr<Gen> g(new Gen());
+				g->ctx = ctx; g->start = p.start; g->N = p.rows; g->forceT = T; g->tables_on = true;
+				g->jbase = p.base; g->jcols = p.cols; g->jstride = p.stride;
+				if (through && !views[k].empty()) g->through = &views[k];
+				if (!gs.empty()) { g->leaves = gs.back()->leaves; g->leaf_ix = gs.back()->leaf_ix; g->rs_use = gs.back()->rs_use; g->tables = gs.back()->tables; }
+				std::vector<sk_expr *> o{ p.out };
+				if (p.rows < 1) { note = "a part of no rows"; return false; }
+				if (!g->form(o)) { note = g->why; return false; }
+				if (g->S != 1) { note = "a part whose rows are split over groups"; return false; }
+				if (p.out->t.dtype != joined->t.dtype) { note = "parts of other dtypes than the joined value"; return false; }
+				if (Tm && g->T != Tm) same = false;
+				Tm = std::max(Tm, g->T);
+				gs.push_back(std::move(g));
+			}
+			if (same) return true;
+			T = Tm;
+		}
+		note = "parts of different threads a group";
+		return false;
+	};
+	bool through = !getenv("SKEIN_KERNEL_NO_THROUGH");   /* (SKEIN_KERNEL_NO_THROUGH=1: the tiles' views as operands; measuring) */
+	if (through) { through = false; for (auto &v : views) if (!v.empty()) through = true; }
+	if (through && !form_all(true)) through = false;
+	if (!through && !form_all(false)) return false;
+	Gen &f = *gs.back();
+	/* the group's arrays: each part's, largest first within a kind (its type, an array or one value, of the matrix units or not), take
+	 * the joined kernel's arrays of that kind in order, each as large as its largest use; the parts' code names them anew */
+	struct Slot { std::string kind; int64_t n; };
+	std::vector<Slot> slots;
+	std::vector<std::map<std::string, std::string>> names(gs.size());
+	for (size_t k = 0; k < gs.size(); k++) {
+		std::map<std::string, std::vector<std::pair<int64_t, std::string>>> mine;
+		bool units = false;
+		for (size_t p0 = 0; p0 < gs[k]->globals.size(); ) {
+			size_t e = gs[k]->globals.find('\n', p0);
+			std::string l = gs[k]->globals.substr(p0, e - p0);
+			p0 = e + 1;
+			if (!l.compare(0, 6, "#ifdef")) { units = true; continue; }
+			if (!l.compare(0, 6, "#endif")) { units = false; continue; }
+			size_t t1 = l.find(' ', 12), a0 = l.find('['), end = l.find(';');
+			if (l.compare(0, 12, "groupshared ") || t1 == std::string::npos || end == std::string::npos) { note = "a part's group memory the join does not know: " + l; return false; }
+			const std::string type = l.substr(12, t1 - 12), name = l.substr(t1 + 1, (a0 == std::string::npos ? end : a0) - t1 - 1);
+			mine[std::string(units ? "u " : "g ") + (a0 == std::string::npos ? "1 " : "n ") + type].push_back({ a0 == std::string::npos ? 1 : atoll(l.c_str() + a0 + 1), name });
+		}
+		for (auto &kv : mine) {
+			std::stable_sort(kv.second.begin(), kv.second.end(), [](const std::pair<int64_t, std::string> &a, const std::pair<int64_t, std::string> &b) { return a.first > b.first; });
+			size_t q = 0;
+			for (auto &an : kv.second) {
+				while (q < slots.size() && slots[q].kind != kv.first) q++;
+				if (q == slots.size()) slots.push_back({ kv.first, 0 });
+				slots[q].n = std::max(slots[q].n, an.first);
+				names[k][an.second] = "sg" + std::to_string(q++);
+			}
+		}
+	}
+	std::string globals;
+	int64_t shared = 0, groups = 0, coop = 0;
+	for (int units = 0; units < 2; units++) {
+		bool any = false;
+		for (size_t q = 0; q < slots.size(); q++) {
+			const Slot &sl = slots[q];
+			if ((sl.kind[0] == 'u') != (units == 1)) continue;
+			if (units && !any) globals += "#ifdef SK_COOP\n";
+			any = true;
+			const std::string type = sl.kind.substr(4);
+			globals += "groupshared " + type + " sg" + std::to_string(q) + (sl.kind[2] == 'n' ? "[" + std::to_string(sl.n) + "]" : "") + ";\n";
+			if (!units) shared += sl.kind[2] == 'n' ? sl.n * (type == "int64_t" ? 8 : 4) : 8;
+		}
+		if (units && any) globals += "#endif\n";
+	}
+	auto renamed = [](const std::string &code, const std::map<std::string, std::string> &nm) {
+		std::string r;
+		for (size_t p0 = 0; p0 < code.size(); ) {
+			const unsigned char c = (unsigned char)code[p0];
+			if (!(isalpha(c) || c == '_')) { r += code[p0++]; continue; }
+			size_t e = p0;
+			while (e < code.size() && (isalnum((unsigned char)code[e]) || code[e] == '_')) e++;
+			const std::string id = code.substr(p0, e - p0);
+			auto it = nm.find(id);
+			r += it == nm.end() ? id : it->second;
+			p0 = e;
+		}
+		return r;
+	};
+	std::string body;
+	int reductions = 0, nscans = 0;
+	for (size_t k = 0; k < gs.size(); k++) {
+		body += k ? "\telse " : "\t";
+		if (k + 1 < gs.size()) body += "if (row < " + std::to_string(groups + gs[k]->N) + ") ";
+		body += "{\n";
+		if (groups) body += "\trow -= " + std::to_string(groups) + ";\n";
+		body += renamed(gs[k]->body, names[k]) + "\t}\n";
+		groups += gs[k]->N;
+		coop = std::max(coop, gs[k]->coop_bytes);
+		reductions += gs[k]->nreductions; nscans += gs[k]->nscans;
+		f.uses_erf |= gs[k]->uses_erf; f.uses_sub0 |= gs[k]->uses_sub0; f.uses_mma |= gs[k]->uses_mma; f.uses_coop |= gs[k]->uses_coop;
+	}
+	if (groups >= ((int64_t)1 << 30)) { note = "2^30 groups or more"; return false; }
+	f.body = body; f.globals = globals; f.shared_bytes = shared; f.coop_bytes = coop; f.join_groups = groups; f.S = 1;
+	for (int &u : f.rs_use) if (u & 1) u = 3;   /* (no row stride from the launch: the parts' rows are not the node's) */
+	/* what the node computes: the parts and the nodes that join them (reshapes and concatenations made after the parts) */
+	std::set<const sk_expr *> reg;
+	for (size_t k = 0; k < gs.size(); k++) {
+		const uint64_t st = parts[k].start;
+		std::vector<sk_expr *> o{ parts[k].out };
+		for (const sk_expr *x : gs[k]->collect(o, [&](const sk_expr *e) { return !leaf_op(e) && (e->serial > st || (through && views[k].count(e))); })) reg.insert(x);
+	}
+	{
+		std::vector<const sk_expr *> st{ joined };
+		std::set<const sk_expr *> seen;
+		while (!st.empty()) {
+			const sk_expr *x = st.back();
+			st.pop_back();
+			if (reg.count(x) || !seen.insert(x).second) continue;
+			if (x->serial <= join_start || (x->op != SKOP_RESHAPE && x->op != SKOP_CONCAT)) { note = std::string("the parts' values joined through ") + op_names[x->op]; return false; }
+			for (uint32_t q = 0; q < x->n; q++) st.push_back(x->in[q]);
+		}
+		reg.insert(seen.begin(), seen.end());
+	}
+	f.regset = &reg; f.start = UINT64_MAX;
+	char lb[300];
+	snprintf(lb, sizeof lb, "%" PRId64 " rows in %zu parts, %d threads a row, from %s: %d reductions, %d scans, %zu operands", groups, gs.size(), f.T, origin.c_str(), reductions, nscans, f.leaves.size());
+	std::vector<sk_expr *> outs{ joined };
+	if (!node_of(ctx, f, outs, lb, note, nullptr, apart)) return false;
+	joined = outs[0];
+	return true;
+}
 
 /* ---- (round 2) fusion: the element-wise and row-wise operations of a graph in groups, each group one generated kernel ---- */
 namespace {

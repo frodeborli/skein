@@ -11,7 +11,7 @@
 //! expect b = gqa_attention(q, kb, vb, False)
 //! expect c = gqa_attention(q, ka[:, :9], va[:, :9], False)
 //! tol 1e-5 1e-6
-//! kernels 4
+//! kernels 2
 skein 1;
 (q: f32[hq, t, d], ka: f32[hk, sa, d], va: f32[hk, sa, dv], kb: f32[hk, sb, d], vb: f32[hk, sb, dv]) => {
     a: flashDecoding(q, ka, va, chunks: 3, ktile: 4),

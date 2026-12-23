@@ -41,8 +41,9 @@ foreach ([
         '127 queries (32 x 3 + 31) over 97 keys (32 x 3 + 1)' => [6, 3, 127, 97, 64, false, false],
         'causal, 97 queries over 127 keys' => [6, 3, 97, 127, 64, true, false],
         'causal, 67 queries over 67 keys (two tiles and 3)' => [6, 3, 67, 67, 64, true, false],
-        'one query over 383 keys (4 parts of 96, the last 95: its tiles 32, 32, 31)' => [6, 2, 1, 383, 64, false, false],
-        'one query over 257 keys (4 parts of 65, the last 62: tiles 32, 32, 1)' => [6, 2, 1, 257, 64, false, false],
+        'one query over 383 keys (12 tiles, the last of 31: three parts of four tiles)' => [6, 2, 1, 383, 64, false, false],
+        'one query over 257 keys (9 tiles, the last of one key: three parts of 86, 86 and 85)' => [6, 2, 1, 257, 64, false, false],
+        'one query over 992 keys (31 tiles: parts of four tiles, the last of three)' => [6, 2, 1, 992, 64, false, false],
     ] as $case => $a) {
         [$n, $as, $vals] = $run(...$a);
         echo "  $case: $as", $as !== "the backend's attention" && !$n ? ' (but no generated kernel ran)' : '', ", $vals\n";
@@ -57,12 +58,14 @@ flashAttention measured fastest:
   127 queries (32 x 3 + 31) over 97 keys (32 x 3 + 1): flashAttention, the attention's values
   causal, 97 queries over 127 keys: flashAttention, the attention's values
   causal, 67 queries over 67 keys (two tiles and 3): flashAttention, the attention's values
-  one query over 383 keys (4 parts of 96, the last 95: its tiles 32, 32, 31): flashAttention, the attention's values
-  one query over 257 keys (4 parts of 65, the last 62: tiles 32, 32, 1): flashAttention, the attention's values
+  one query over 383 keys (12 tiles, the last of 31: three parts of four tiles): flashAttention, the attention's values
+  one query over 257 keys (9 tiles, the last of one key: three parts of 86, 86 and 85): flashAttention, the attention's values
+  one query over 992 keys (31 tiles: parts of four tiles, the last of three): flashAttention, the attention's values
 flashDecoding measured fastest:
   127 queries (32 x 3 + 31) over 97 keys (32 x 3 + 1): flashAttention, the attention's values
   causal, 97 queries over 127 keys: flashAttention, the attention's values
   causal, 67 queries over 67 keys (two tiles and 3): flashAttention, the attention's values
-  one query over 383 keys (4 parts of 96, the last 95: its tiles 32, 32, 31): flashDecoding, the attention's values
-  one query over 257 keys (4 parts of 65, the last 62: tiles 32, 32, 1): flashDecoding, the attention's values
+  one query over 383 keys (12 tiles, the last of 31: three parts of four tiles): flashDecoding, the attention's values
+  one query over 257 keys (9 tiles, the last of one key: three parts of 86, 86 and 85): flashDecoding, the attention's values
+  one query over 992 keys (31 tiles: parts of four tiles, the last of three): flashDecoding, the attention's values
 measured here: the attention's values

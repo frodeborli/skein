@@ -3058,6 +3058,7 @@ struct Interp {
 		Place rp;
 		Value srcv, off;
 		bool by_offsets = false;
+		const uint64_t src0 = given || n->ref ? UINT64_MAX : expr_serial_now();   /* (the source built here: its tiles are views made after this) */
 		if (n->ref) {
 			Node *top = place_of(orig, rp);
 			Value root = place_value(n, env, rp);
@@ -3115,6 +3116,12 @@ struct Interp {
 			}
 		}
 		std::vector<Value> results;
+		/* (compiler round 10, design step 5) the runs' kernels are not formed one by one: when every run is a kernel, they are formed
+		 * as ONE over the joined value (kgen::form_joined); where that is not possible, each as before */
+		std::vector<KDefer> deferred, *outer_defer = defer_kernels;
+		std::vector<size_t> ndef;
+		defer_kernels = pieces.size() > 1 ? &deferred : nullptr;
+		struct Undefer { Interp *s; std::vector<KDefer> *o; ~Undefer() { s->defer_kernels = o; } } undefer{ this, outer_defer };
 		for (Piece &pc : pieces) {
 			Ten ref_off, ref_root;
 			Value sv = pc.v;
@@ -3127,12 +3134,18 @@ struct Interp {
 			catch (...) { if (outer) run_keys[n] = outer; else run_keys.erase(n); throw; }
 			if (outer) run_keys[n] = outer; else run_keys.erase(n);
 			results.push_back(r);
+			ndef.push_back(deferred.size());
 		}
+		defer_kernels = outer_defer;
 		if (n->passes || n->yields == 0) return Value();
-		/* the yields in the tiles' order: a group's runs lie side by side in its tile rows (joined along the row), the groups one after another */
+		/* the yields in the tiles' order: a group's runs lie side by side in its tile rows (joined along the row), the groups one after another.
+		 * jp: per piece, where its rows lie in the joined value (elements; kernel.h JoinPart) */
+		auto join = [&](const std::vector<Value> &results, std::vector<kgen::JoinPart> *jp) -> Value {
 		std::vector<Value> rows;
 		std::vector<Value> parts;
 		Value first;
+		int64_t group0 = 0, across = 0;
+		size_t gfirst = 0;
 		for (size_t k = 0; k < pieces.size(); k++) {
 			Value r = results[k];
 			if (r.t != Value::Tensor) fail("build", n, std::string("a foreach over tiles with a shorter last tile that yields ") + kind_name(r) + ": its yields must be tensors");
@@ -3150,17 +3163,53 @@ struct Interp {
 			std::vector<int64_t> sh{ pieces[k].run.rows, pieces[k].run.cols * r.ten.shape[1] };
 			sh.insert(sh.end(), r.ten.shape.begin() + 2, r.ten.shape.end());
 			parts.push_back(reshaped(n, r, sh));
+			int64_t inner = 1;
+			for (size_t d = 2; d < r.ten.shape.size(); d++) inner *= r.ten.shape[d];
+			if (jp) jp->push_back({ 0, nullptr, cnt, pieces[k].run.cols, across * inner, 0 });   /* (base: within the group for now) */
+			across += pieces[k].run.cols * r.ten.shape[1];
 			if (k + 1 == pieces.size() || pieces[k + 1].run.group != pieces[k].run.group) {
 				Value row = parts.size() == 1 ? parts[0] : joined(n, parts, 1);
 				std::vector<int64_t> fl{ row.ten.shape[0] * row.ten.shape[1] };
 				fl.insert(fl.end(), row.ten.shape.begin() + 2, row.ten.shape.end());
 				rows.push_back(reshaped(n, row, fl));
 				parts.clear();
+				if (jp) for (size_t q = gfirst; q <= k; q++) { (*jp)[q].base += group0; (*jp)[q].stride = across * inner; }
+				group0 += pieces[k].run.rows * across * inner;
+				across = 0;
+				gfirst = k + 1;
 			}
 		}
 		if (rows.empty()) return stack_yields(n, {}, srcv);
 		return rows.size() == 1 ? rows[0] : joined(n, rows, 0);
+		};
+		bool all = pieces.size() > 1;
+		for (size_t k = 0; k < pieces.size(); k++) if (ndef[k] != k + 1) all = false;   /* (every run a kernel-to-be, one each) */
+		if (all) {
+			std::string at = (n->file ? n->file->path : std::string("<input>")) + ":" + std::to_string(n->line) + ":" + std::to_string(n->col), w;
+			auto note = [&](const std::string &m) { kernel_notes.push_back("the foreach at " + at + ": " + m); if (getenv("SKEIN_KERNEL_DEBUG")) fprintf(stderr, "kernel note: the foreach at %s: %s\n", at.c_str(), m.c_str()); };
+			/* the value with a kernel per run (what a backend runs where it does not take the joined kernel: its decomposition), and the
+			 * runs as one kernel over the same value joined from the runs as they were lowered */
+			std::vector<Value> raw = results;
+			const uint64_t js = expr_serial_now();
+			std::vector<kgen::JoinPart> jp;
+			Value j = getenv("SKEIN_KERNEL_NO_JOIN") ? Value() : join(raw, &jp);   /* (SKEIN_KERNEL_NO_JOIN=1: a kernel per run, as before; measuring) */
+			const size_t notes0 = kernel_notes.size();
+			for (size_t k = 0; k < pieces.size(); k++) kernel_make(n, results[k], deferred[k].made0, deferred[k].N);
+			Value apart = join(results, nullptr);
+			if (j.t == Value::Tensor && j.ten.sym && !j.ten.mask && j.ten.batch.empty() && jp.size() == pieces.size() && apart.t == Value::Tensor && apart.ten.sym) {
+				for (size_t k = 0; k < jp.size(); k++) { jp[k].start = deferred[k].made0; jp[k].out = raw[k].ten.sym.p; }
+				sk_expr *e = j.ten.sym.p;
+				sk_expr_retain(e);
+				if (kgen::form_joined(ctx, jp, src0, js, e, apart.ten.sym.p, at, w)) { j.ten.sym = Ref(e); kernel_notes.resize(notes0); note(w); return j; }   /* (the runs' own kernels: its decomposition only) */
+				sk_expr_release(e);
+				note("not one kernel for its " + std::to_string(pieces.size()) + " runs of tiles: " + w);
+			}
+			return apart;
+		} else for (size_t q = 0; q < pieces.size(); q++) if (ndef[q] == (q ? ndef[q - 1] : 0) + 1) kernel_make(n, results[q], deferred[ndef[q] - 1].made0, deferred[ndef[q] - 1].N);
+		return join(results, nullptr);
 	}
+	struct KDefer { uint64_t made0; int64_t N; };
+	std::vector<KDefer> *defer_kernels = nullptr;
 	static int64_t pc_count(const TileRuns::Run &r) { return (int64_t)r.keys.size(); }
 	Value reshaped(Node *at, const Value &v, const std::vector<int64_t> &shape)
 	{
@@ -3322,6 +3371,13 @@ struct Interp {
 		if (!n->state.empty() || n->ref || n->passes || n->yields != 1) return note("not a kernel: it has state, & or passes its yields on");
 		if (checks.size() != nchecks) return note("not a kernel: its positions are checked when it runs");
 		if (r.t != Value::Tensor || !r.ten.sym || r.ten.mask || !r.ten.batch.empty() || r.ten.shape.empty() || r.ten.shape[0] != N) return note("not a kernel: its value is not one tensor of a row per element");
+		if (defer_kernels) { defer_kernels->push_back({ made0, N }); return; }   /* (a run of tiles: foreach_in forms it, with the other runs) */
+		kernel_make(n, r, made0, N);
+	}
+	void kernel_make(Node *n, Value &r, uint64_t made0, int64_t N)
+	{
+		std::string at = (n->file ? n->file->path : std::string("<input>")) + ":" + std::to_string(n->line) + ":" + std::to_string(n->col);
+		auto note = [&](const std::string &w) { kernel_notes.push_back("the foreach at " + at + ": " + w); if (getenv("SKEIN_KERNEL_DEBUG")) fprintf(stderr, "kernel note: the foreach at %s: %s\n", at.c_str(), w.c_str()); };
 		std::vector<sk_expr *> outs{ r.ten.sym.p };
 		sk_expr_retain(outs[0]);
 		std::string w;
