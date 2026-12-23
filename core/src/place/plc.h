@@ -63,7 +63,8 @@ typedef struct pl_target {
 	uint64_t mem_total;         /* bytes, 0 unknown */
 	bool unified;               /* shares the host's memory */
 	bool host;                  /* host memory: no transfer into it */
-	double link_gbps;           /* measured link (0: not measured) */
+	double link_gbps;           /* measured link (0: not measured): the harmonic mean of the two directions */
+	double link_up_gbps, link_down_gbps;   /* host -> device and device -> host as measured (0: not measured) */
 	double probe_hop_s;
 	/* measured on first use when the profile has no entry for it (probe; remembered in the cache directory): memory bandwidth B/s, Float32 and
 	 * Float16 product op/s, the cost of one run in seconds (0: not measured) */

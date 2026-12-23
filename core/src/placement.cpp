@@ -615,7 +615,7 @@ void probe_link(void *, pl_target *t)
 		x->deleter(x);
 	}
 	if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: link of %s: up %.2f GB/s, down %.2f GB/s\n", t->name, up, down);
-	if (up > 0 && down > 0) { t->link_gbps = 2.0 / (1.0 / up + 1.0 / down); t->probe_hop_s = secs(a, now()) / 40.0; }
+	if (up > 0 && down > 0) { t->link_up_gbps = up; t->link_down_gbps = down; t->link_gbps = 2.0 / (1.0 / up + 1.0 / down); t->probe_hop_s = secs(a, now()) / 40.0; }
 }
 
 void probe_target(void *, pl_target *t);
@@ -2092,8 +2092,23 @@ void probe_target(void *ctx, pl_target *t)
 	t->probed = true;
 	snprintf(key, sizeof key, "speed|%s|%s|%" PRIu64 "|", t->name, t->phys, t->mem_total >> 20);
 	std::string k = key;
-	uint64_t bw = learned_load(k + "bw"), f32 = learned_load(k + "f32"), f16 = learned_load(k + "f16"), ovh = learned_load(k + "run_ns"), link = learned_load(k + "link_mbps"), hop = learned_load(k + "hop_ns"), mv = learned_load(k + "rowmv");
+	uint64_t bw = learned_load(k + "bw"), f32 = learned_load(k + "f32"), f16 = learned_load(k + "f16"), ovh = learned_load(k + "run_ns"), hop = learned_load(k + "hop_ns"), mv = learned_load(k + "rowmv");
 	bool gpu = !t->unified && !t->host && t->kind != PL_CPU;
+	/* (compiler round 11) the link is remembered per direction, under the revision of the backend's copy path (sk_backend.transfer_revision):
+	 * a rate measured with another path is not read. ggml's read to the host went from 1.2 to 6.3 GB/s, and the one number remembered
+	 * before (link_mbps, the two directions' harmonic mean) made every hand-over look 2.5 times slower than it had become. A backend
+	 * without a revision keeps the old key */
+	const BackendRec *lbe = t->simulated ? nullptr : (const BackendRec *)t->user;
+	const uint32_t lrev = lbe && lbe->b.struct_size >= offsetof(sk_backend, transfer_revision) + sizeof lbe->b.transfer_revision ? lbe->b.transfer_revision : 0;
+	const std::string kup = k + "link_up_mbps@" + std::to_string(lrev), kdown = k + "link_down_mbps@" + std::to_string(lrev);
+	uint64_t lup = lrev ? learned_load(kup) : 0, ldown = lrev ? learned_load(kdown) : 0;
+	uint64_t link = lrev ? (lup > 1 && ldown > 1 ? (uint64_t)(2.0 / (1.0 / (double)lup + 1.0 / (double)ldown)) : 0) : learned_load(k + "link_mbps");
+	auto link_store = [&] {
+		if (!(t->link_gbps > 0)) return;
+		if (lrev) { learned_store(kup, std::max<uint64_t>(2, (uint64_t)(t->link_up_gbps * 1e3))); learned_store(kdown, std::max<uint64_t>(2, (uint64_t)(t->link_down_gbps * 1e3))); }
+		else learned_store(k + "link_mbps", (uint64_t)(t->link_gbps * 1e3));
+		learned_store(k + "hop_ns", t->probe_hop_s > 0 ? (uint64_t)(t->probe_hop_s * 1e9) : 1);
+	};
 	if (!bw) {
 		const int64_t nb = gpu ? (int64_t)16 << 20 : (int64_t)4 << 20, nm = gpu ? 2048 : 512;
 		double s;
@@ -2107,9 +2122,9 @@ void probe_target(void *ctx, pl_target *t)
 		}
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: measured %s: %.0f GB/s, Float32 products %.0f Gop/s, Float16 %.0f Gop/s, a run %.0f us, link %.1f GB/s\n", t->name, bw / 1e9, f32 / 1e9, f16 / 1e9, ovh / 1e3, link / 1e3);
 		if (bw) { learned_store(k + "bw", bw); learned_store(k + "f32", f32 ? f32 : 1); learned_store(k + "f16", f16 ? f16 : 1); learned_store(k + "run_ns", ovh ? ovh : 1); }
-		if (gpu && link) { learned_store(k + "link_mbps", link); learned_store(k + "hop_ns", hop ? hop : 1); }
-	} else if (gpu && link > 1) { t->link_gbps = link / 1e3; t->probe_hop_s = hop > 1 ? hop / 1e9 : 0; }
-	else if (gpu && !link) probe_link(ctx, t);
+		if (gpu && link) link_store();
+	} else if (gpu && link > 1) { t->link_gbps = link / 1e3; t->link_up_gbps = lup / 1e3; t->link_down_gbps = ldown / 1e3; t->probe_hop_s = hop > 1 ? hop / 1e9 : 0; }
+	else if (gpu && !link) { probe_link(ctx, t); link_store(); }   /* (the rest remembered, the link not, or under another revision: measured and kept) */
 	static std::map<std::string, uint64_t> mv_seen;   /* (once a process, failures too: a profile that is not kept (SKEIN_PROFILE=none) measured it again for every project; the reference backend runs a 4096-square product in seconds) */
 	if (!mv) { auto it = mv_seen.find(k); if (it != mv_seen.end()) mv = it->second; }
 	if (!mv && !t->simulated && bw > 0 && !mv_seen.count(k)) {   /* (archs round 13) a product of a matrix by a vector reads the matrix once: the rate of the products of a decode step, apart from an addition's */

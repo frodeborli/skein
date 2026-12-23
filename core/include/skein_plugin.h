@@ -450,6 +450,10 @@ typedef struct sk_backend {
 	 * at both calls. Errors as compile()'s. */
 	sk_status (*compile_begin)(void *state, const sk_program *program, const char *const *options, size_t noptions, void **plan);
 	sk_status (*compile_finish)(void *state, void *plan);
+	/* Optional (compiler round 11): the revision of the backend's copies between host and device memory (transfer()), raised whenever that
+	 * path changes speed. The rates libskein measures over it and remembers (a placement's link, up and down) are kept under this number,
+	 * so a rate measured with another path is not read: it is measured again. 0 or absent: unversioned (remembered as before). */
+	uint32_t transfer_revision;
 } sk_backend;
 
 typedef struct sk_plan_memory {

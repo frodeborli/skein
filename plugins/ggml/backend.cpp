@@ -10975,6 +10975,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	b.supports = g_supports;
 	b.compile = g_compile;
 	b.compile_begin = g_compile_begin;
+	b.transfer_revision = 2;   /* (2: compiler round 11, a device tensor is read to the host through the pinned slots: staged_get()) */
 	b.compile_finish = g_compile_finish;
 	b.free_plan = g_free;
 	b.run = g_run;
