@@ -2115,7 +2115,7 @@ KCost kernel_measure(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
  * process and in <cache>/kernels/<hash>.cost. SKEIN_ATTENTION_MEASURE=0: the backend's, unmeasured.
  * (tests) SKEIN_TEST_ATTENTION_COST="<backend us> <flashAttention us> <flashDecoding us> [<tiles a part> <1: tiles of 32>]": every measurement's answer */
 namespace {
-struct ACost { double t[3] = { 0, 0, 0 }; int tpp = 0, ft = 0; std::string note; };   /* (tpp: flashDecoding's tiles a part of the fastest measured; 0: none. ft: flashAttention's tiles, 1: the library's 32 measured faster than the dividing tile) */
+struct ACost { double t[3] = { 0, 0, 0 }; int tpp = 0, ft = 0; std::string note; bool none = false; };   /* (none, compiler round 14: no implementation of the library had a kernel here, nothing was timed: an answer too, remembered as one) */   /* (tpp: flashDecoding's tiles a part of the fastest measured; 0: none. ft: flashAttention's tiles, 1: the library's 32 measured faster than the dividing tile) */
 std::mutex g_acost_mu;
 std::map<std::string, ACost> g_acost;
 int acost_best(const ACost &c)
@@ -2163,6 +2163,7 @@ ACost attention_measure(BackendRec *be, const sk_program *p, const sk_expr *x, c
 	int which[6], n = 0;
 	Policy pol;
 	pol.prio = p->prefer; pol.prec = p->matmul_precision; pol.det = p->deterministic; pol.fused = p->fused_kernels; pol.num = p->numerics; pol.device = p->device ? p->device : "";
+	bool unformed = false;
 	for (int ci = 0; root && ci < (int)cands.size(); ci++) {
 		const int w = cands[(size_t)ci].w;
 		if (!w) b[0].reset(bound_build({ root }, {}));
@@ -2183,6 +2184,7 @@ ACost attention_measure(BackendRec *be, const sk_program *p, const sk_expr *x, c
 			const std::string ln = std::string(w == 2 ? "flashDecoding" : cands[(size_t)ci].tpp ? "flashAttention in tiles of 32" : "flashAttention") + ": " + dw + "\n";
 			if (c.note.find(ln) == std::string::npos && c.note.size() < 2000) c.note += ln;
 		}
+		if (w && !e) unformed = true;   /* (not lowered at all: an error, perhaps of the moment; not an answer to remember) */
 		if (!e || (w && !loop_kernel)) { if (!w) { fail_at = "the attention as the backend runs it"; break; } continue; }
 		eb[n] = e; which[n++] = ci;
 	}
@@ -2193,7 +2195,7 @@ ACost attention_measure(BackendRec *be, const sk_program *p, const sk_expr *x, c
 		c.t[cd.w] = least[k];
 		if (cd.w == 2) c.tpp = cd.tpp; else if (cd.w == 1) c.ft = cd.tpp;
 	}
-	else if (n == 1 && fail_at.empty()) fail_at = "no implementation of the standard library runs as a generated kernel here";
+	else if (n == 1 && fail_at.empty()) { fail_at = "no implementation of the standard library runs as a generated kernel here"; c.none = !unformed; }
 	tl_kcost_measuring--;
 	for (auto &u : b) u.reset();
 	if (root) release(root);
@@ -2253,9 +2255,14 @@ int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
 	const bool disk = !getenv("SKEIN_KERNEL_NOCACHE");
 	if (!known && disk) {
 		if (FILE *f = fopen(path.c_str(), "rb")) {
-			if (fscanf(f, "%lf %lf %lf %d %d", &c.t[0], &c.t[1], &c.t[2], &c.tpp, &c.ft) >= 3 && c.t[0] > 0 && c.tpp >= 0 && c.tpp <= 64 && (c.ft == 0 || c.ft == 1)) known = true; else c = ACost();
-			char ln[1200];   /* (then the note's lines) */
-			if (known && fgets(ln, sizeof ln, f)) while (fgets(ln, sizeof ln, f)) if (strchr(ln, '\n')) c.note += ln;
+			/* (compiler round 14) "none" after the numbers: no implementation of the library had a kernel at these sizes, so nothing was timed. It
+			 * was not written, and every process formed the candidates again to learn it (2.4 s for heads of 320) */
+			char ln[1200];   /* (the rest of the first line, then the note's lines) */
+			const int got = fscanf(f, "%lf %lf %lf %d %d", &c.t[0], &c.t[1], &c.t[2], &c.tpp, &c.ft);
+			const bool rest = got >= 3 && fgets(ln, sizeof ln, f);
+			const bool none = rest && c.t[0] == 0 && !strncmp(ln, " none", 5);
+			if (got >= 3 && (c.t[0] > 0 || none) && c.tpp >= 0 && c.tpp <= 64 && (c.ft == 0 || c.ft == 1)) { known = true; c.none = none; } else c = ACost();
+			if (known && rest) while (fgets(ln, sizeof ln, f)) if (strchr(ln, '\n')) c.note += ln;
 			fclose(f);
 		}
 	}
@@ -2269,12 +2276,12 @@ int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
 				d[0][1], d[1][1], d[0][2], d[1][2], device.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), c.t[0], c.t[1], c.t[2],
 				c.t[0] <= 0 ? (" (not measured, the backend's kept: " + fail_at + ")").c_str() : (std::string(": ") + names[acost_best(c)]).c_str());
 		if (getenv("SKEIN_TIMING") || getenv("SKEIN_FUSE_DEBUG")) for (size_t a = 0, e; (e = c.note.find('\n', a)) != std::string::npos; a = e + 1) fprintf(stderr, "attention: measured without its kernel: %s\n", c.note.substr(a, e - a).c_str());
-		if (c.t[0] > 0 && disk) {   /* (written whole, then renamed) */
+		if ((c.t[0] > 0 || c.none) && disk) {   /* (written whole, then renamed) */
 			mkdir(std::string(host_cache_dir()).c_str(), 0777);
 			mkdir(dir.c_str(), 0777);
 			std::string tmp = path + ".tmp" + std::to_string(getpid());
 			if (FILE *f = fopen(tmp.c_str(), "wb")) {
-				bool ok = fprintf(f, "%.3f %.3f %.3f %d %d\n%s", c.t[0], c.t[1], c.t[2], c.tpp, c.ft, c.note.c_str()) > 0;
+				bool ok = fprintf(f, "%.3f %.3f %.3f %d %d%s\n%s", c.t[0], c.t[1], c.t[2], c.tpp, c.ft, c.none ? " none" : "", c.note.c_str()) > 0;
 				ok = fclose(f) == 0 && ok;
 				if (!ok || rename(tmp.c_str(), path.c_str()) != 0) unlink(tmp.c_str());
 			}
