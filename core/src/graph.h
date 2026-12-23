@@ -241,6 +241,7 @@ struct sk_graph {
 	std::vector<uint32_t> last_req;            /* the outputs the last run computed (placement() reports that run's plan) */
 	std::vector<char> last_in_place;           /* (widen round 10) per output of that run's program: written into the memory of one of its inputs */
 	std::set<std::string> last_in_place_on;    /* (the devices of that memory, device_name_of()) */
+	std::vector<std::pair<int32_t, std::string>> last_in_place_at;   /* (compiler round 14) per such output: the program input whose memory it is, and that memory's device */
 	std::vector<std::tuple<const char *, int32_t, int32_t>> in_place_key;   /* (ternary round 6) the inputs' and destinations' memory that last_in_place was found from */
 	std::shared_ptr<sk::Compiled> last_placed; /* the placement of the last run when it is made per shape (placement_specialises()), and its input names */
 	std::vector<std::string> last_placed_names;
@@ -376,9 +377,10 @@ extern BackendRec placer_rec;
 bool placement_requested(const std::vector<std::string> &options);
 bool placement_specialises(const std::vector<std::string> &options);
 std::string placement_backend(const std::vector<std::string> &options);
-/* in_place, on (optional): per output of the program, a result the run writes into the memory of one of its inputs, and that memory's devices */
+/* in_place, on (optional): per output of the program, a result the run writes into the memory of one of its inputs, and that memory's devices;
+ * at (compiler round 14): per such output, the program input it is written into and the device of its memory */
 sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inputs, const std::vector<std::string> &names, std::string &json,
-	const std::vector<char> *in_place = nullptr, const std::set<std::string> *on = nullptr);
+	const std::vector<char> *in_place = nullptr, const std::set<std::string> *on = nullptr, const std::vector<std::pair<int32_t, std::string>> *at = nullptr);
 std::string profile_fingerprint();
 /* round 67 (placement.cpp): a program's tables only looked up in, kept in host memory for a backend whose device is not (a front: the program
  * without those lookups, and the rows each run reads); NULL when there is none or the options say lookup_tables: "device" */

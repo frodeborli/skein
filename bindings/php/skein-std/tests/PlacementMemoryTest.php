@@ -280,6 +280,25 @@ t('placement memory (memory limits are guidance): a cap is for what stays (weigh
     check($got === $want, 'room for what stays only: ' . json_encode($got) . ' want ' . json_encode($want));
 });
 
+t('placement memory (compiler round 14): a training step\'s temporary memory as the plan has it before the first run is what its backend measured after it (the new weights and moments an AdamW stage writes into the tensors they came from were laid out as values of the graph until the first run: Qwen3-0.6B 9.7 GB guessed for 3.7 held); a second Trainer of the same model in the process too (its estimate\'s prepared stage, begun without the destinations, was taken by the run\'s plan)', function () {
+    $ggml = Skein\backends()['ggml'] ?? [];
+    $gpu = array_values(array_filter($ggml, fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));
+    if (!in_array('ggml-cpu:0', $ggml, true) || !$gpu) { echo "     (skipped: it needs a GPU and the CPU of the ggml plugin)\n"; return; }
+    $row = []; for ($i = 0; $i <= 16; $i++) $row[] = ($i * 7 + 3) % 100;
+    foreach (['llama-tiny', 'qwen3_5-tiny'] as $name) foreach (['first', 'second'] as $which) foreach ([["ggml:$gpu[0]"], ["ggml:$gpu[0]", 'ggml:ggml-cpu:0']] as $devs) {
+        $t = new Trainer(load(__DIR__ . "/data/$name"), loss: fn($o, $b) => new CrossEntropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-3), devices: $devs, project: P());   // (P(): prefer 'accuracy', no precision measured here for the tests that check when it is)
+        $t->step(next_token_batch($row));
+        $state = 0;
+        foreach ($t->placement()['stages'] as $s) {
+            if (!empty($s['host_in_place'])) continue;
+            $state += $s['state'];
+            check($s['temporary_source'] === 'measured' && abs($s['temporary_guess'] - $s['temporary']) <= max(4096, 0.01 * $s['temporary']),
+                "$name, the $which Trainer on " . count($devs) . " devices, $s[target]: guess $s[temporary_guess], $s[temporary_source] $s[temporary]");
+        }
+        check($state > 0, "$name: the step has state");
+    }
+});
+
 t('placement() with $into (widen round 15): a result a run writes into its input\'s tensor counts as that memory, before any run has shown it; the Trainer\'s automatic checkpointing asks the plan of the step as it runs', function () {
     if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: it needs the CPU of the ggml plugin)\n"; return; }
     $n = 1 << 18;

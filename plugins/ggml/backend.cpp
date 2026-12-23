@@ -1286,6 +1286,14 @@ struct Plan {
 	std::unordered_map<ggml_tensor *, std::vector<ggml_tensor *>> views_of;
 	int views_nodes = -1;
 	std::vector<StatePair> state_pairs;
+	/* (compiler round 14) option in_place="<output>:<input>,...": the results the caller will give the memory of an input as their destination
+	 * (a placement knows them from its first run's destinations, before the stage is compiled). The pairs are made when the plan is (declare_pairs()),
+	 * and until the first run binds its results the graph's memory is measured and reserved with declared_bound marked as having memory of
+	 * their own (BoundMark; second: a copy made nothing), as that run will have them: an AdamW step's new weights and moments were laid out as
+	 * values of the graph until the first run (Qwen3-0.6B: 6 GB over what the step holds, reserved on the device and given back) */
+	std::vector<std::pair<int, int>> declared;
+	std::vector<std::pair<ggml_tensor *, bool>> declared_bound;
+	std::vector<ggml_tensor *> declared_order;   /* the graph's nodes in their order before the declared pairs: a first run that binds other results has it again */
 	std::vector<Aux> aux;
 	std::vector<SlotView> slot_views;
 	std::vector<LenView> len_views;
@@ -7178,9 +7186,9 @@ void squeeze(const sk_program *src, Squeezed &q)
 
 /* builds the graph of p into pl (check: only whether it can) */
 struct BoundMark {
-	std::vector<ggml_tensor *> marked;
+	std::vector<ggml_tensor *> marked, copies;
 	explicit BoundMark(Plan *pl);
-	~BoundMark() { for (ggml_tensor *t : marked) t->data = nullptr; }
+	~BoundMark() { for (ggml_tensor *t : marked) t->data = nullptr; for (ggml_tensor *t : copies) t->op = GGML_OP_CONT; }
 };
 void g_units(void *, const sk_program *p, int32_t *unit_of);   /* (below; step_workspace's walk) */
 bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_t whylen)
@@ -7722,6 +7730,112 @@ void writes_after_reads(ggml_cgraph *gf, std::vector<Plan::StatePair> *pairs)
 	}
 	for (int k = 0; k < n; k++) gf->nodes[k] = order[k];
 }
+
+/* the plan's state pairs set (a run's binding found others than it has, or the plan is made knowing them: declare_pairs()): each result's node
+ * after every read of its input, and a state made by a contiguous copy turned into ggml's copy into the input's memory */
+static void set_state_pairs(Plan *pl, const std::vector<Plan::StatePair> &want)
+{
+	for (OutSpec &o : pl->outs) if (o.into && o.t->src[1] == o.into) { o.t->op = GGML_OP_CONT; o.t->src[1] = nullptr; o.t->flags = o.into_flags; }
+	if ((int)pl->declared_order.size() == ggml_graph_n_nodes(pl->gf)) for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) pl->gf->nodes[k] = pl->declared_order[k];   /* (compiler round 14: the order the declared pairs changed) */
+	pl->declared_order.clear();
+	pl->state_pairs = want;
+	writes_after_reads(pl->gf, &pl->state_pairs);
+	/* (round 84) a state computed in place by a contiguous copy: ggml's copy into a view of the input's memory, the same work, the
+	 * form a backend fuses into the node that makes the state (ggml-cuda's gated_delta_net writes it there itself; the copy was a 1 MB
+	 * memcpy per layer of Qwen3.5-0.8B, 18 of them per token). Its view follows the node's memory at every run */
+	if (!pl->own_ops) for (const Plan::StatePair &sp : pl->state_pairs) {
+		if (!sp.ok || sp.copy || sp.out->op != GGML_OP_CONT || !ggml_is_contiguous(sp.out)) continue;
+		ggml_tensor *src = sp.out->src[0], *prod = src->view_src ? src->view_src : src;
+		bool conv = false;
+		for (OutSpec &o : pl->outs) {
+			if (o.t != sp.out || o.no_into) continue;
+			conv = true;
+			if (!o.into) {
+				if (!pl->xctx) { ggml_init_params xp = { pl->outs.size() * ggml_tensor_overhead(), nullptr, true }; pl->xctx = ggml_init(xp); }
+				const int64_t *ne = o.t->ne;
+				o.into = ggml_view_3d(pl->xctx, sp.in, ne[0] * ne[1] * ne[2], ne[3], 1, ggml_row_size(o.t->type, ne[0] * ne[1] * ne[2]), ggml_nbytes(o.t), 0);
+			}
+			o.t->op = GGML_OP_CPY;
+			o.t->src[1] = o.into;
+			o.into_flags = o.t->flags;   /* (not a result in the graph's memory: in the destination's, which the graph does not lay out; a
+			                                result is the graph's output, and ggml-cuda fuses only a copy that is not) */
+			o.t->flags &= ~GGML_TENSOR_FLAG_OUTPUT;
+		}
+		if (!conv) continue;
+		/* next to the node it copies: nothing between them reads the input's memory, so the write may come that early; a
+		 * backend fuses only a copy that follows its producer */
+		const int n = ggml_graph_n_nodes(pl->gf);
+		int w = -1, at = -1;
+		for (int k = 0; k < n; k++) { if (gf_node(pl, k) == sp.out) w = k; if (gf_node(pl, k) == prod) at = k; }
+		if (w < 0 || at < 0 || at + 1 >= w) continue;
+		bool reads = false;   /* (or writes: an in-place op on the producer's memory after it, another write into the input's) */
+		for (int k = at + 1; k < w && !reads; k++) {
+			ggml_tensor *t = gf_node(pl, k);
+			reads = !no_op(t) && (t->view_src == prod || t->view_src == sp.in || t->view_src == sp.out);
+			for (int j = 0; j < GGML_MAX_SRC && !reads; j++) reads = t->src[j] && (t->src[j] == sp.in || t->src[j]->view_src == sp.in || t->src[j] == sp.out || t->src[j]->view_src == sp.out);
+		}
+		if (reads) continue;
+		for (int k = w; k > at + 1; k--) pl->gf->nodes[k] = pl->gf->nodes[k - 1];
+		pl->gf->nodes[at + 1] = sp.out;
+	}
+	pl->allocated = false;
+}
+
+/* (round 84) per input, whether a result is it or a view of it; per result, whether another result is its node */
+static void view_flags(Plan *pl)
+{
+	if (pl->in_viewed.size() != pl->ins.size() || pl->out_twice.size() != pl->outs.size()) {   /* (once: a result that is a view of the old state is copied out after the
+		 * run, when the state holds the new value. round 103: also for a plan without inputs, whose out_twice was never made: a destination on the device read past it) */
+		pl->in_viewed.assign(pl->ins.size(), 0);
+		for (size_t q = 0; q < pl->ins.size(); q++) for (const OutSpec &o2 : pl->outs) pl->in_viewed[q] |= pl->ins[q].leaf && (o2.t == pl->ins[q].leaf || o2.t->view_src == pl->ins[q].leaf);
+		pl->out_twice.assign(pl->outs.size(), 0);
+		for (size_t k = 0; k < pl->outs.size(); k++) for (size_t j = 0; j < pl->outs.size(); j++) pl->out_twice[k] |= j != k && pl->outs[j].t == pl->outs[k].t;
+	}
+}
+
+/* (compiler round 14) the state pairs of the plan's option in_place, made as a run's binding makes them from a destination that is an input's
+ * memory (run(): the same conditions, the destination taken to be the input as it is); and the results that run will then compute there */
+static void declare_pairs(Plan *pl)
+{
+	view_flags(pl);
+	std::sort(pl->declared.begin(), pl->declared.end());
+	std::vector<Plan::StatePair> want;
+	auto fits = [&](const OutSpec &o, ggml_tensor *b) { return o.alias_input < 0 && !(o.t->view_src && !b) && o.t->op != GGML_OP_NONE && ggml_is_contiguous(o.t); };
+	for (auto &d : pl->declared) {
+		if (d.first < 0 || (size_t)d.first >= pl->outs.size()) continue;
+		OutSpec &o = pl->outs[d.first];
+		ggml_tensor *b = copy_root(o.t);
+		if (!fits(o, b)) continue;
+		for (size_t q = 0; q < pl->ins.size(); q++) {
+			const InSpec &is = pl->ins[q];
+			if (is.index != d.second || is.alias_target || !is.leaf || ggml_nbytes(is.leaf) != ggml_nbytes(o.t) || is.leaf->type != o.t->type || is.layout != o.layout || pl->in_viewed[q]) continue;
+			if (b && copy_of(b, is.leaf) && !getenv("SKEIN_GGML_NO_COPY_IN_PLACE")) want.push_back({ b, is.leaf, false, true });
+			else if (!o.t->view_src) want.push_back({ o.t, is.leaf, false });
+		}
+	}
+	if (want.empty()) return;
+	std::vector<ggml_tensor *> order(pl->gf->nodes, pl->gf->nodes + ggml_graph_n_nodes(pl->gf));
+	set_state_pairs(pl, want);
+	pl->declared_order = std::move(order);
+	std::map<int, int> times;   /* an input given as the destination of two results: copied after the run */
+	for (auto &d : pl->declared) times[d.second]++;
+	for (auto &d : pl->declared) {
+		if (d.first < 0 || (size_t)d.first >= pl->outs.size() || pl->out_twice[d.first] || times[d.second] > 1) continue;
+		OutSpec &o = pl->outs[d.first];
+		ggml_tensor *b = copy_root(o.t);
+		const Plan::StatePair *cp = nullptr, *in = nullptr;
+		if (b) for (const Plan::StatePair &sp : pl->state_pairs) if (sp.ok && sp.copy && sp.out == b) cp = &sp;
+		if (!fits(o, cp ? b : nullptr)) continue;
+		for (const Plan::StatePair &sp : pl->state_pairs) if (sp.ok && sp.out == (cp ? cp->out : o.t)) for (const InSpec &is : pl->ins) if (is.index == d.second && sp.in == is.leaf) in = &sp;
+		if (!in) continue;
+		ggml_tensor *t = cp ? cp->out : o.t;
+		bool had = false;
+		for (auto &x : pl->declared_bound) had |= x.first == t;
+		if (!had) pl->declared_bound.push_back({ t, cp != nullptr });
+	}
+}
+
+
 
 /* (compiler round 7) the results of a generated kernel of several results directly after their kernel's node, in their order (see
  * gen_holder_own): they read the kernel's node and its operands only, so that is an order of the graph wherever they were */
@@ -8588,13 +8702,7 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 	 * its own destination). The pairs of this run's binding; when they change (once, for a Generator), the result's node is put after every read of
 	 * that input (writes_after_reads()) and the graph's memory laid out again. Only the pairs the binding makes: a pair of every result and input
 	 * of the same size (another layer's state) reordered the whole graph and lost ggml-cuda's fusions */
-	if (pl->in_viewed.size() != pl->ins.size() || pl->out_twice.size() != pl->outs.size()) {   /* (once: a result that is a view of the old state is copied out after the
-		 * run, when the state holds the new value. round 103: also for a plan without inputs, whose out_twice was never made: a destination on the device read past it) */
-		pl->in_viewed.assign(pl->ins.size(), 0);
-		for (size_t q = 0; q < pl->ins.size(); q++) for (const OutSpec &o2 : pl->outs) pl->in_viewed[q] |= pl->ins[q].leaf && (o2.t == pl->ins[q].leaf || o2.t->view_src == pl->ins[q].leaf);
-		pl->out_twice.assign(pl->outs.size(), 0);
-		for (size_t k = 0; k < pl->outs.size(); k++) for (size_t j = 0; j < pl->outs.size(); j++) pl->out_twice[k] |= j != k && pl->outs[j].t == pl->outs[k].t;
-	}
+	view_flags(pl);
 	std::vector<GT *> in_gt(pl->ins.size()), out_gt(pl->outs.size());   /* (each input's and destination's device tensor, looked up once) */
 	for (size_t q = 0; q < pl->ins.size(); q++) in_gt[q] = gt_of(inputs[pl->ins[q].index]);
 	for (size_t k = 0; k < pl->outs.size(); k++) out_gt[k] = pl->outs[k].alias_input < 0 ? gt_of(outputs[k]) : nullptr;
@@ -8620,48 +8728,7 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 		for (size_t q = 0; q < want.size() && same_pairs; q++) same_pairs = want[q].out == pl->state_pairs[q].out && want[q].in == pl->state_pairs[q].in;
 		if (!same_pairs) {
 			pairs_changed = true;
-			for (OutSpec &o : pl->outs) if (o.into && o.t->src[1] == o.into) { o.t->op = GGML_OP_CONT; o.t->src[1] = nullptr; o.t->flags = o.into_flags; }
-			pl->state_pairs = want;
-			writes_after_reads(pl->gf, &pl->state_pairs);
-			/* (round 84) a state computed in place by a contiguous copy: ggml's copy into a view of the input's memory, the same work, the
-			 * form a backend fuses into the node that makes the state (ggml-cuda's gated_delta_net writes it there itself; the copy was a 1 MB
-			 * memcpy per layer of Qwen3.5-0.8B, 18 of them per token). Its view follows the node's memory at every run */
-			if (!pl->own_ops) for (const Plan::StatePair &sp : pl->state_pairs) {
-				if (!sp.ok || sp.copy || sp.out->op != GGML_OP_CONT || !ggml_is_contiguous(sp.out)) continue;
-				ggml_tensor *src = sp.out->src[0], *prod = src->view_src ? src->view_src : src;
-				bool conv = false;
-				for (OutSpec &o : pl->outs) {
-					if (o.t != sp.out || o.no_into) continue;
-					conv = true;
-					if (!o.into) {
-						if (!pl->xctx) { ggml_init_params xp = { pl->outs.size() * ggml_tensor_overhead(), nullptr, true }; pl->xctx = ggml_init(xp); }
-						const int64_t *ne = o.t->ne;
-						o.into = ggml_view_3d(pl->xctx, sp.in, ne[0] * ne[1] * ne[2], ne[3], 1, ggml_row_size(o.t->type, ne[0] * ne[1] * ne[2]), ggml_nbytes(o.t), 0);
-					}
-					o.t->op = GGML_OP_CPY;
-					o.t->src[1] = o.into;
-					o.into_flags = o.t->flags;   /* (not a result in the graph's memory: in the destination's, which the graph does not lay out; a
-					                                result is the graph's output, and ggml-cuda fuses only a copy that is not) */
-					o.t->flags &= ~GGML_TENSOR_FLAG_OUTPUT;
-				}
-				if (!conv) continue;
-				/* next to the node it copies: nothing between them reads the input's memory, so the write may come that early; a
-				 * backend fuses only a copy that follows its producer */
-				const int n = ggml_graph_n_nodes(pl->gf);
-				int w = -1, at = -1;
-				for (int k = 0; k < n; k++) { if (gf_node(pl, k) == sp.out) w = k; if (gf_node(pl, k) == prod) at = k; }
-				if (w < 0 || at < 0 || at + 1 >= w) continue;
-				bool reads = false;   /* (or writes: an in-place op on the producer's memory after it, another write into the input's) */
-				for (int k = at + 1; k < w && !reads; k++) {
-					ggml_tensor *t = gf_node(pl, k);
-					reads = !no_op(t) && (t->view_src == prod || t->view_src == sp.in || t->view_src == sp.out);
-					for (int j = 0; j < GGML_MAX_SRC && !reads; j++) reads = t->src[j] && (t->src[j] == sp.in || t->src[j]->view_src == sp.in || t->src[j] == sp.out || t->src[j]->view_src == sp.out);
-				}
-				if (reads) continue;
-				for (int k = w; k > at + 1; k--) pl->gf->nodes[k] = pl->gf->nodes[k - 1];
-				pl->gf->nodes[at + 1] = sp.out;
-			}
-			pl->allocated = false;
+			set_state_pairs(pl, want);
 		}
 	}
 	/* results into their destinations in our memory: the node computes there (no copy after the run) */
@@ -8773,6 +8840,20 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 	 * memory was laid out without them bound (compile() reserves before any run) and ggml's allocator never gives memory back. When this layout
 	 * needs much less than the buffer holds, the allocator is made again (as when another plan grows it: the plans sharing it lay out again at
 	 * their next run). SKEIN_GGML_NO_SHRINK=1: off */
+	if (!pl->declared_bound.empty()) {   /* (compiler round 14) the first run: the results declared to be computed in their inputs' memory are, or the
+		 * figure measured with them so is not this plan's: measured again as this run binds it */
+		bool all = true;
+		for (auto &d : pl->declared_bound) { bool is = false; for (auto &r : restore) is |= r.first == d.first; all &= is; }
+		pl->declared_bound.clear();
+		if (!pairs_changed) pl->declared_order.clear();   /* (the pairs are the run's: the order is the plan's from now on) */
+		size_t need = 0;
+		if (!all) {
+			ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(pl->be));
+			if (ga && measure_values(ga, pl->gf, nullptr, nullptr, &need)) pl->compute_bytes = need;
+			if (ga) ggml_gallocr_free(ga);
+			if (getenv("SKEIN_PLACE_DEBUG") || getenv("SKEIN_GGML_MEMDUMP")) fprintf(stderr, "ggml: results declared to be computed in their inputs' memory were given other destinations: the graph's values laid out again in %.1f MiB\n", need / 1048576.0);
+		}
+	}
 	if (!same && pairs_changed && !copied.empty() && !getenv("SKEIN_GGML_NO_SHRINK")) {   /* (only for copies made nothing: the allocator is the device's
 		 * plans'; made again for a generator's state in place it laid the other plans out again on each turn, and a project's eviction test counted more) */
 		size_t have = ggml_gallocr_get_buffer_size(pl->alloc->ga, 0), need = 0;
@@ -9511,6 +9592,16 @@ static sk_status compile_front(const sk_program *p, const char *const *options, 
 	pl->dev = dev;
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "threads=", 8)) pl->threads = atoi(options[i] + 8);
 	for (size_t i = 0; i < n; i++) if (!strcmp(options[i], "host_results=true") || !strcmp(options[i], "host_results=1")) pl->host_results = true;
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "in_place=", 9))   /* (compiler round 14) "<output>:<input>,..." of the program: Plan::declared */
+		for (const char *c = options[i] + 9; *c;) {
+			char *e = nullptr;
+			if (*c < '0' || *c > '9') { c++; continue; }
+			long o = strtol(c, &e, 10);
+			if (*e != ':' || e[1] < '0' || e[1] > '9') { c = e; continue; }
+			long q = strtol(e + 1, &e, 10);
+			pl->declared.push_back({ (int)o, (int)q });
+			c = e;
+		}
 #ifdef SKEIN_GGML_CUDA_KERNELS
 	pl->map_lookups = devs[dev].cuda && !devs[dev].unified;   /* (round 96) lookup-only tables read in host memory (Tr::lookup), unless the option says "device" */
 	for (size_t i = 0; i < n; i++) if (!strcmp(options[i], "lookup_tables=\"device\"") || !strcmp(options[i], "lookup_tables=device")) pl->map_lookups = false;
@@ -9730,6 +9821,20 @@ static sk_status compile_front(const sk_program *p, const char *const *options, 
 			host->fail_detail(SK_E_BACKEND, "ggml: the program's graph has more values than ggml's memory planner can lay out at once (it keeps track of 256 free "
 				"blocks per buffer); placement runs it as several smaller graphs on the same device", detail);
 			return SK_E_BACKEND;
+		}
+	}
+	if (!pl->declared.empty() && !getenv("SKEIN_GGML_NO_DECLARED_IN_PLACE")) {   /* (compiler round 14) the results the caller's run computes in its inputs'
+		 * memory: the pairs a first run would find, made now (the order above is the one a run keeps: the pairs came after it before too), and the
+		 * values measured again without those results. A layout that does not measure so keeps the figure above */
+		declare_pairs(pl.get());
+		size_t b = 0;
+		if (!pl->declared_bound.empty()) {
+			BoundMark bm(pl.get());
+			if (measure_values(pl->alloc->ga, pl->gf, nullptr, nullptr, &b)) {
+				if (getenv("SKEIN_PLACE_DEBUG") || getenv("SKEIN_GGML_MEMDUMP")) fprintf(stderr, "ggml: %zu results declared to be computed in their inputs' memory: the graph's values laid out in %.1f MiB, %.1f MiB with them as values\n", pl->declared_bound.size(), b / 1048576.0, pl->compute_bytes / 1048576.0);
+				pl->compute_bytes = b;
+			}
+			else pl->declared_bound.clear();
 		}
 	}
 	pl->tc[3] = std::chrono::steady_clock::now();
@@ -10431,6 +10536,11 @@ BoundMark::BoundMark(Plan *pl)
 {
 	for (ggml_context *c : { pl->wctx, pl->ictx, pl->lctx })   /* (weights and inputs: memory of their own, made after the measure) */
 		for (ggml_tensor *t = c ? ggml_get_first_tensor(c) : nullptr; t; t = ggml_get_next_tensor(c, t)) if (!t->data && !t->view_src) { t->data = lazy_mark; marked.push_back(t); }
+	for (auto &d : pl->declared_bound) {   /* (compiler round 14) results the first run computes in an input's memory: no value of the graph's */
+		if (d.first->data) continue;
+		d.first->data = lazy_mark; marked.push_back(d.first);
+		if (d.second && d.first->op == GGML_OP_CONT) { d.first->op = GGML_OP_NONE; copies.push_back(d.first); }
+	}
 }
 
 

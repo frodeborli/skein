@@ -4121,6 +4121,7 @@ SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, 
 	std::vector<uint32_t> req;
 	std::vector<char> ip;   /* (widen round 15) with destinations: which of them are the memory of an input, on which devices */
 	std::set<std::string> ip_on;
+	std::vector<std::pair<int32_t, std::string>> ip_at;   /* (compiler round 14) and of which input (here: the binding's index, the program's input below) */
 	if (ninto) {
 		auto tensor_of = [](const sk_binding &x) -> const DLManagedTensorVersioned * {   /* (a binding's tensor, also as an expression: ps_bindings()) */
 			if (x.value.kind == SK_OPERAND_TENSOR) return x.value.u.tensor;
@@ -4134,13 +4135,16 @@ SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, 
 			if (!o) return fail(SK_E_VALUE, "placement(): the destination of '%s' is not a tensor", into[i].name);
 			req.push_back(k);
 			char same = 0;
+			int32_t of = -1;
 			for (size_t j = 0; j < n && !same && o->dl_tensor.data; j++) {
 				const DLManagedTensorVersioned *t = tensor_of(inputs[j]);
 				same = t && t->dl_tensor.data && (const char *)t->dl_tensor.data + t->dl_tensor.byte_offset == (const char *)o->dl_tensor.data + o->dl_tensor.byte_offset
 					&& t->dl_tensor.device.device_type == o->dl_tensor.device.device_type && t->dl_tensor.device.device_id == o->dl_tensor.device.device_id;
+				if (same) of = (int32_t)j;
 			}
 			ip.push_back(same);
 			if (same) ip_on.insert(device_name_of(o->dl_tensor.device));
+			ip_at.emplace_back(of, same ? device_name_of(o->dl_tensor.device) : std::string());
 		}
 	} else {
 		for (uint32_t i = 0; i < g->outs.size(); i++) req.push_back(i);
@@ -4175,9 +4179,14 @@ SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, 
 			else if (inputs[k].value.kind == SK_OPERAND_EXPR && inputs[k].value.u.expr && inputs[k].value.u.expr->op == OP_TENSOR) ins[i] = inputs[k].value.u.expr->tensor;   /* (a binding's tensor as an expression: its sizes) */
 		}
 	}
+	for (auto &a : ip_at) {   /* (the binding's index -> the program's input of that name) */
+		int32_t of = -1;
+		for (size_t i = 0; a.first >= 0 && i < b->names.size(); i++) if (inputs[a.first].name && b->names[i] == inputs[a.first].name) of = (int32_t)i;
+		a.first = of;
+	}
 	std::string json;
-	sk_status st = ninto ? placement_json(c->plan, n ? ins.data() : nullptr, b->names, json, &ip, &ip_on)
-		: placement_json(c->plan, n ? ins.data() : nullptr, b->names, json, req == g->last_req ? &g->last_in_place : nullptr, &g->last_in_place_on);
+	sk_status st = ninto ? placement_json(c->plan, n ? ins.data() : nullptr, b->names, json, &ip, &ip_on, &ip_at)
+		: placement_json(c->plan, n ? ins.data() : nullptr, b->names, json, req == g->last_req ? &g->last_in_place : nullptr, &g->last_in_place_on, &g->last_in_place_at);
 	if (st == SK_OK && !json.empty() && json[0] == '{') json = "{\"metadata\":" + metadata_json(g) + ",\"policy\":" + (c->policy.empty() ? "null" : c->policy) + "," + json.substr(1);   /* (what describes the plan: the model's numerics, the resolved policy) */
 	if (st != SK_OK) return st;
 	project_placed(g, c);

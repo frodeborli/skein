@@ -2091,20 +2091,26 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			if (g->last_in_place.size() != nc || key != g->in_place_key) {
 				g->last_in_place.assign(nc, 0);
 				g->last_in_place_on.clear();
+				g->last_in_place_at.assign(nc, { -1, std::string() });
 				/* the inputs by address, sorted: each destination looked up, not compared with every input (129 x 131 a call of the 27B's) */
-				std::vector<At> at(key.begin(), key.begin() + (long)j->rp.ins.size());
+				std::vector<std::pair<At, int32_t>> at;   /* (and which input: compiler round 14) */
+				for (size_t q = 0; q < j->rp.ins.size(); q++) at.emplace_back(key[q], (int32_t)q);
 				std::sort(at.begin(), at.end());
 				int32_t named_type = -1, named_id = -1;
+				std::string named;
 				for (uint32_t k = 0; k < nc; k++) {
 					const DLManagedTensorVersioned *o = j->dst[k];
 					if (!o || !o->dl_tensor.data) continue;
 					const At &ok = key[j->rp.ins.size() + 1 + k];
-					if (!std::binary_search(at.begin(), at.end(), ok)) continue;
+					auto it = std::lower_bound(at.begin(), at.end(), std::make_pair(ok, (int32_t)-1));
+					if (it == at.end() || it->first != ok) continue;
 					g->last_in_place[k] = 1;
 					if (std::get<1>(ok) != named_type || std::get<2>(ok) != named_id) {   /* (a device's name once, not once per output: 128 strings made and inserted) */
-						g->last_in_place_on.insert(device_name_of(o->dl_tensor.device));
+						named = device_name_of(o->dl_tensor.device);
+						g->last_in_place_on.insert(named);
 						named_type = std::get<1>(ok); named_id = std::get<2>(ok);
 					}
+					g->last_in_place_at[k] = { it->second, named };
 				}
 				g->in_place_key.swap(key);
 			}

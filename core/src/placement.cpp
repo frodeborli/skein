@@ -387,6 +387,10 @@ struct PPlan {
 	 * destination); in_place_on: the devices of that memory (device_name_of(): "cpu" for host memory); per target, made by plan_placement() */
 	std::unique_ptr<bool[]> in_place, in_place_dev;
 	std::set<std::string> in_place_on;
+	/* (compiler round 14) per such result (its step): the input (its step) whose memory it is written into, and that memory's device. A stage
+	 * that makes the result from that input on that device is compiled knowing it (stage_options(): in_place), so that its plan is laid out
+	 * before the first run as the run will bind it */
+	std::map<int32_t, std::pair<int32_t, std::string>> in_place_in;
 	/* (widen round 10) per step, a result whose destination at the first run was in a GPU's memory; per input and per target, made by plan_placement() */
 	std::unique_ptr<bool[]> out_away, input_away, host_dev;
 	/* (widen round 11) per program output step: the device of its destination at the first run ("" host memory); per input and per output step:
@@ -1695,6 +1699,18 @@ static std::vector<std::string> stage_options(PPlan *pl, const Stage *st)
 	if (st->be->name == pl->deflt) opts = pl->rest;
 	if (pl->stage_opts.count(st->be->name)) for (const std::string &o : pl->stage_opts[st->be->name]) opts.push_back(o);
 	opts.push_back(std::string("device=\"") + st->t->device + "\"");
+	/* (compiler round 14) the stage's results that the run writes into the memory of one of the stage's inputs on its device (a state updated in
+	 * place: an optimizer's weights and moments), as "<output>:<input>" of the stage's program. Its backend may lay the plan out with them
+	 * bound, as the first run will bind them: AdamW's stage of Qwen3-0.6B was laid out 6 GB larger before its first run than it ever held */
+	if (!pl->in_place_in.empty() && !getenv("SKEIN_PLACE_NO_IN_PLACE")) {
+		std::string v;
+		for (size_t k = 0; k < st->sub.out_slot.size(); k++) {
+			auto it = pl->in_place_in.find(st->sub.out_slot[k]);
+			if (it == pl->in_place_in.end() || it->second.second != st->t->device) continue;
+			for (size_t q = 0; q < st->sub.in_src.size(); q++) if (st->sub.in_src[q] == it->second.first) { v += (v.empty() ? "" : ",") + std::to_string(k) + ":" + std::to_string(q); break; }
+		}
+		if (!v.empty()) opts.push_back("in_place=\"" + v + "\"");
+	}
 	return opts;
 }
 
@@ -2743,8 +2759,11 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 			const sk_program *pp = pl->prog;
 			std::unique_ptr<bool[]> ip;
 			std::set<std::string> on;
+			std::map<int32_t, std::pair<int32_t, std::string>> pairs;
 			if (outputs) {
 				std::unordered_map<const void *, uint32_t> at;
+				std::vector<int32_t> in_step(pp->ninputs, -1);
+				for (uint32_t i = 0; i < pp->nsteps; i++) if (pp->steps[i].kind == SK_STEP_INPUT && pp->steps[i].index >= 0 && (uint32_t)pp->steps[i].index < pp->ninputs) in_step[pp->steps[i].index] = (int32_t)i;
 				for (uint32_t j = 0; j < pp->ninputs; j++) if (inputs && inputs[j] && inputs[j]->dl_tensor.data) at.emplace((const char *)inputs[j]->dl_tensor.data + inputs[j]->dl_tensor.byte_offset, j);
 				for (uint32_t k = 0; k < pp->noutputs && !at.empty(); k++) {
 					const DLManagedTensorVersioned *o = outputs[k];
@@ -2756,6 +2775,7 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 					if (!ip) ip.reset(new bool[pp->nsteps + 1]());
 					ip[pp->outputs[k]] = true;
 					on.insert(device_name_of(b));
+					pairs[(int32_t)pp->outputs[k]] = { in_step[it->second], device_name_of(b) };
 				}
 			}
 			if (getenv("SKEIN_PLACE_DEBUG") && !pl->placed) { uint32_t nd = 0; for (uint32_t k = 0; outputs && k < pp->noutputs; k++) nd += outputs[k] != nullptr; fprintf(stderr, "placement: first run, %u of %u results with destinations\n", nd, pp->noutputs); }
@@ -2775,11 +2795,12 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 				}
 				if (anyw) pl->out_away = std::move(aw);
 			}
-			bool same = !ip == !pl->in_place && on == pl->in_place_on;
+			bool same = !ip == !pl->in_place && on == pl->in_place_on && pairs == pl->in_place_in;
 			for (uint32_t i = 0; same && ip && i < pp->nsteps; i++) same = ip[i] == pl->in_place[i];
 			if (!same) {
 				if (getenv("SKEIN_PLACE_DEBUG")) { std::string w; for (const std::string &d : on) w += " " + d; fprintf(stderr, "placement: results written into inputs' memory: %s%s%s\n", ip ? "on" : "none", w.c_str(), pl->placed ? " (placed again)" : ""); }
-				pl->in_place = std::move(ip); pl->in_place_on = on;
+				pl->in_place = std::move(ip); pl->in_place_on = on; pl->in_place_in = std::move(pairs);
+				pl->prepared.clear();   /* (the stages an estimate prepared were begun without these results: stage_options()) */
 				need = true;
 			}
 		}
@@ -3146,7 +3167,7 @@ std::string placement_backend(const std::vector<std::string> &options)
 
 /* placement(): the plan for these inputs (by program input; entries may be NULL) as JSON */
 sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inputs, const std::vector<std::string> &names, std::string &json,
-	const std::vector<char> *in_place, const std::set<std::string> *on)
+	const std::vector<char> *in_place, const std::set<std::string> *on, const std::vector<std::pair<int32_t, std::string>> *at)
 {
 	PPlan *pl = (PPlan *)plan;
 	std::lock_guard<std::recursive_mutex> g(pl->mu);
@@ -3158,6 +3179,17 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 		for (uint32_t k = 0; k < pl->prog->noutputs; k++) if ((*in_place)[k]) ip[pl->prog->outputs[k]] = any = true;
 		pl->in_place = any ? std::move(ip) : nullptr;
 		pl->in_place_on = any ? *on : std::set<std::string>();
+		std::map<int32_t, std::pair<int32_t, std::string>> pairs;   /* (compiler round 14) and into which input each: stage_options() */
+		if (any && at && at->size() == pl->prog->noutputs) {
+			const sk_program *pp = pl->prog;
+			std::vector<int32_t> in_step(pp->ninputs, -1);
+			for (uint32_t i = 0; i < pp->nsteps; i++) if (pp->steps[i].kind == SK_STEP_INPUT && pp->steps[i].index >= 0 && (uint32_t)pp->steps[i].index < pp->ninputs) in_step[pp->steps[i].index] = (int32_t)i;
+			for (uint32_t k = 0; k < pp->noutputs; k++) {
+				const int32_t q = (*in_place)[k] ? (*at)[k].first : -1;
+				if (q >= 0 && (uint32_t)q < pp->ninputs && in_step[q] >= 0) pairs[(int32_t)pp->outputs[k]] = { in_step[q], (*at)[k].second };
+			}
+		}
+		if (pairs != pl->in_place_in) { pl->in_place_in = std::move(pairs); pl->prepared.clear(); }   /* (stages prepared for other pairs: begun with other options) */
 	}
 	AllowCtx ac;
 	pl_place_in in;
