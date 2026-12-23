@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// generated kernels (compiler round 11): the products of a loop over tiles computed a block of 4 x 4 results a thread, where the block
+// ends past the product's edge: flashAttention in tiles of 6 queries and 7 keys of dimension 10 (6 x 7 results over 10, then 6 x 9 over 7)
+//! input q = rng.standard_normal((2, 12, 10)).astype(np.float32)
+//! input k = rng.standard_normal((1, 21, 10)).astype(np.float32)
+//! input v = rng.standard_normal((1, 21, 9)).astype(np.float32)
+//! expect = np.stack([attention(q[h], k[0], v[0]) for h in range(2)])
+//! tol 1e-5 1e-6
+//! kernels 1
+skein 1;
+(q: f32[hq, t, d], k: f32[hk, s, d], v: f32[hk, s, dv]) => flashAttention(q, k, v, qtile: 6, ktile: 7)

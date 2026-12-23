@@ -976,7 +976,7 @@ struct Gen {
 	}
 
 	/* (round 3) a value kept in the group's memory: its elements of a row, each computed by one thread */
-	bool keep_shared(const sk_expr *x, const std::string &name0, const std::function<std::string(const Idx &)> &value, const std::function<void(const std::string &)> &units = nullptr, const std::function<void(const std::string &)> &coop = nullptr)
+	bool keep_shared(const sk_expr *x, const std::string &name0, const std::function<std::string(const Idx &)> &value, const std::function<void(const std::string &)> &units = nullptr, const std::function<void(const std::string &)> &coop = nullptr, const std::function<void(const std::string &)> &blocks = nullptr)
 	{
 		int a = ax.count(x) ? ax[x] : -1;
 		if (a >= 0 && mult.count(x) && mult[x] != 1) { std::string sh; for (int q = 0; q < x->t.ndim; q++) sh += (q ? ", " : "") + std::to_string(x->t.dims[q]); return no(std::string("a value kept per row whose rows a reshape joined (") + op_names[x->op] + " [" + sh + "], rows on axis " + std::to_string(a) + " x " + std::to_string(mult[x]) + ")"); }
@@ -988,12 +988,15 @@ struct Gen {
 		if (units) { line("#if defined(SK_MMA)"); units(name); }   /* (the target's matrix units where it has them: product()) */
 		if (units && coop) { line("#elif defined(SK_COOP)"); coop(name); }
 		if (units) line("#else");
-		line("for (int o = lane; o < " + std::to_string(M) + "; o += " + std::to_string(T) + ") {");
-		ind++; push();
-		std::string v = value(delin("o", x->t, a));
-		line(name + "[o] = " + v + ";");
-		pop(); ind--;
-		line("}");
+		if (blocks) blocks(name);   /* (a product: a block of results a thread, product()) */
+		else {
+			line("for (int o = lane; o < " + std::to_string(M) + "; o += " + std::to_string(T) + ") {");
+			ind++; push();
+			std::string v = value(delin("o", x->t, a));
+			line(name + "[o] = " + v + ";");
+			pop(); ind--;
+			line("}");
+		}
 		if (units) line("#endif");
 		line("GroupMemoryBarrierWithGroupSync();");
 		mat_name[x] = M == 1 ? name + "[0]" : name;
@@ -1143,6 +1146,69 @@ struct Gen {
 					line("for (int o = lane; o < " + std::to_string(all) + "; o += " + std::to_string(T) + ") " + name + "[o] = " + sc + "[((o / " + std::to_string(R * C) + ") * " + std::to_string(Rp) + " + (o / " + std::to_string(C) + ") % " + std::to_string(R) + ") * " + std::to_string(Cp) + " + o % " + std::to_string(C) + "];");
 				}
 			};
+		/* (compiler round 11) the arithmetic loop, a BLOCK of results a thread: br x bc results of neighbouring rows and columns computed
+		 * together, so that an element of a's row serves bc results and one of b's column br of them (br + bc reads for br * bc products
+		 * each step of the inner dimension, where a result a thread read two for one). Each result is still the sum over the inner
+		 * dimension in order, in Float32: the same bits as before. The block is 4 x 4 where the product has four rows and four columns
+		 * (measured on CUDA and Vulkan: flashAttention's tiles of 32 x 32 over 128 run 3.3 to 5.4 times faster at 500 to 1000 tokens,
+		 * and faster also with two groups, where three of four threads are left without a block); a narrower product (a decode step's
+		 * one or two queries a group) takes the largest block that leaves every thread of the group one, which there measures as a
+		 * result a thread did (a forced 2 x 4: 15 to 35% slower). SKEIN_KERNEL_BLOCK=<rows>x<columns> | fit: measuring. A block past
+		 * the product's edge computes the edge again and does not store it */
+		std::function<void(const std::string &)> blocks;
+		if (R > 0 && C > 0 && all > 0 && a < nd - 2 && A->t.ndim >= 2 && B->t.ndim >= 2) {
+			int64_t BR = 1, BC = 1;
+			const int64_t L = all / (R * C);
+			auto count = [&](int64_t r, int64_t c) { return L * ((R + r - 1) / r) * ((C + c - 1) / c); };
+			for (;;) {   /* (the wider side first: the block stays about as the product is) */
+				const bool row_first = (R + BR - 1) / BR >= (C + BC - 1) / BC;
+				bool grew = false;
+				for (int side = 0; side < 2 && !grew; side++) {
+					const bool rows = (side == 0) == row_first;
+					const int64_t r2 = rows ? BR * 2 : BR, c2 = rows ? BC : BC * 2;
+					if (r2 <= 4 && c2 <= 4 && r2 <= R && c2 <= C && count(r2, c2) >= T) { BR = r2; BC = c2; grew = true; }
+				}
+				if (!grew) break;
+			}
+			const char *env = getenv("SKEIN_KERNEL_BLOCK");
+			if (R >= 4 && C >= 4 && !(env && !strcmp(env, "fit"))) BR = BC = 4;
+			if (env) { int r = 0, c = 0; if (sscanf(env, "%dx%d", &r, &c) == 2 && r >= 1 && c >= 1 && r <= 8 && c <= 8) { BR = std::min<int64_t>(r, R); BC = std::min<int64_t>(c, C); } }
+			if (BR * BC > 1) blocks = [&, a, R, C, BR, BC, L](const std::string &name) {
+				const int64_t nbr = (R + BR - 1) / BR, nbc = (C + BC - 1) / BC;
+				const std::string sR = std::to_string(R), sC = std::to_string(C);
+				line("for (int blk = lane; blk < " + std::to_string(L * nbr * nbc) + "; blk += " + std::to_string(T) + ") {");
+				ind++; push();
+				line("int bc = blk % " + std::to_string(nbc) + ", br = (blk / " + std::to_string(nbc) + ") % " + std::to_string(nbr) + ", ld = blk / " + std::to_string(nbc * nbr) + ";");
+				std::vector<Idx> IA, IB;
+				for (int64_t u = 0; u < BR; u++) {
+					const std::string oa = "oa" + std::to_string(u);
+					line("int " + oa + " = (ld * " + sR + " + " + (R % BR ? "min(br * " + std::to_string(BR) + " + " + std::to_string(u) + ", " + std::to_string(R - 1) + ")" : "br * " + std::to_string(BR) + " + " + std::to_string(u)) + ") * " + sC + ";");
+					IA.push_back(delin(oa, m->t, a));
+				}
+				for (int64_t w = 0; w < BC; w++) {
+					const std::string ob = "ob" + std::to_string(w);
+					line("int " + ob + " = ld * " + std::to_string(R * C) + " + " + (C % BC ? "min(bc * " + std::to_string(BC) + " + " + std::to_string(w) + ", " + std::to_string(C - 1) + ")" : "bc * " + std::to_string(BC) + " + " + std::to_string(w)) + ";");
+					IB.push_back(delin(ob, m->t, a));
+				}
+				for (int64_t u = 0; u < BR; u++) for (int64_t w = 0; w < BC; w++) line("float c" + std::to_string(u) + "_" + std::to_string(w) + " = 0.0f;");
+				line("for (int e = 0; e < " + std::to_string(K) + "; e++) {");
+				ind++; push();
+				Idx JA, JB;
+				for (int64_t u = 0; u < BR; u++) { operands(IA[(size_t)u], "e", JA, JB); line("float fa" + std::to_string(u) + " = " + opnd(m, 0, JA, SK_FLOAT32) + ";"); }
+				for (int64_t w = 0; w < BC; w++) { operands(IB[(size_t)w], "e", JA, JB); line("float fb" + std::to_string(w) + " = " + opnd(m, 1, JB, SK_FLOAT32) + ";"); }
+				for (int64_t u = 0; u < BR; u++) for (int64_t w = 0; w < BC; w++) line("c" + std::to_string(u) + "_" + std::to_string(w) + " += fa" + std::to_string(u) + " * fb" + std::to_string(w) + ";");
+				pop(); ind--;
+				line("}");
+				for (int64_t u = 0; u < BR; u++) for (int64_t w = 0; w < BC; w++) {
+					std::string cond;
+					if (R % BR && u) cond = "br * " + std::to_string(BR) + " + " + std::to_string(u) + " < " + sR;
+					if (C % BC && w) cond += std::string(cond.empty() ? "" : " && ") + "bc * " + std::to_string(BC) + " + " + std::to_string(w) + " < " + sC;
+					line((cond.empty() ? "" : "if (" + cond + ") ") + name + "[oa" + std::to_string(u) + " + bc * " + std::to_string(BC) + " + " + std::to_string(w) + "] = " + rnd(dt, "c" + std::to_string(u) + "_" + std::to_string(w)) + ";");
+				}
+				pop(); ind--;
+				line("}");
+			};
+		}
 		return keep_shared(m, "pr" + std::to_string(nreductions++), [&](const Idx &MI) {
 			line("float acc = 0.0f;");
 			line("for (int e = 0; e < " + std::to_string(K) + "; e++) {");
@@ -1153,7 +1219,7 @@ struct Gen {
 			pop(); ind--;
 			line("}");
 			return rnd(dt, "acc");
-		}, units, coop);
+		}, units, coop, blocks);
 	}
 	/* (round 3) the values among `nodes` (in the order they were made) to compute once per row and keep in the group's memory, where the code has
 	 * products or a loop the group runs: a value read at least twice per element by what follows (a product reads each element of an operand once
