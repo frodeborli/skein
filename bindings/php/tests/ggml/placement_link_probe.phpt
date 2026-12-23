@@ -24,7 +24,8 @@ for ($i = 1; $i < count($args) && !str_ends_with($args[$i], '.php'); $i++) if ($
 foreach (Skein\devices() as $d) {
     if ($d['backend'] !== 'ggml' || $d['host_accessible'] || $d['memory_bytes'] < (4 << 30)) continue;
     $target = 'ggml:' . $d['name'];
-    // what a large hand-over runs at here: 256 MB each way, the median of five
+    // what a large hand-over runs at here: 256 MB each way, the fastest of five (as the probe takes its least time: the median of five read
+    // 3.6 GB/s once in a gate, compiler round 14, where every other run reads 6.3; a busy host at that moment, not the link)
     $n = 64 << 20;
     $dev = new Skein\ggml\Device($d['name']);
     $h = Buffer::fromString(str_repeat(pack('g', 1.5), $n))->view(DType::Float32, [$n]);
@@ -36,7 +37,7 @@ foreach (Skein\devices() as $d) {
     }
     unset($x, $h);
     sort($up); sort($down);
-    $real = ['up' => 4 * $n / $up[2] / 1e6, 'down' => 4 * $n / $down[2] / 1e6];
+    $real = ['up' => 4 * $n / $up[0] / 1e6, 'down' => 4 * $n / $down[0] / 1e6];
     // what the planner measures and remembers, an empty cache
     $dir = sys_get_temp_dir() . '/skein-linkp-' . getmypid(); @mkdir($dir);
     shell_exec('env SKEIN_PROFILE=none SKEIN_CACHE_DIR=' . escapeshellarg($dir) . ' SKEIN_TEST_LINK_CHILD=' . escapeshellarg($target) . ' ' . escapeshellarg(PHP_BINARY) . ' ' . implode(' ', $php) . ' ' . escapeshellarg(__FILE__) . ' 2>/dev/null');
