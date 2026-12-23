@@ -510,6 +510,41 @@ struct Upload {
 	}
 };
 
+/* (compiler round 11) a device tensor's bytes into host memory through the same pinned slots: each 64 MiB piece is copied to a slot by an
+ * asynchronous copy on the uploader's backend while the piece before it is copied out of its slot into `dst` by the host's threads. Before: one
+ * synchronous copy into pageable (and mostly untouched) memory, which the driver bounces and faults in on one thread: 1.2 GB/s from an RTX 3090
+ * against 6.8 GB/s to it; every result fetched and every hand-over of a split plan paid it. False: not done (no pinned staging on the device, or
+ * fewer bytes than STAGED_GET_MIN, where the direct copy is as fast: measured on ggml-cuda and ggml-vulkan at 0.25 to 622 MB) */
+static constexpr size_t STAGED_GET_MIN = (size_t)1 << 20;
+static bool staged_get(int d, const ggml_tensor *t, void *dst, size_t off, size_t n)
+{
+	if (n < STAGED_GET_MIN || getenv("SKEIN_GGML_DIRECT_DOWNLOAD")) return false;   /* (the old path, for comparison) */
+	Uploader *u = d >= 0 ? uploader_of(d) : nullptr;
+	if (!u) return false;
+	std::lock_guard<std::mutex> lk(u->mu);
+	const size_t off0 = off;
+	uint8_t *to[Uploader::SLOTS] = {};
+	size_t len[Uploader::SLOTS] = {};
+	auto out = [&](int s) {
+		ggml_backend_event_synchronize(u->ev[s]);
+		const uint8_t *from = u->base + (size_t)s * Uploader::SLOT;
+		uint8_t *o = to[s];
+		par_for((int64_t)len[s], (int64_t)1 << 20, [&](int64_t lo, int64_t hi) { memcpy(o + lo, from + lo, (size_t)(hi - lo)); });
+		to[s] = nullptr;
+	};
+	int s = 0;
+	for (size_t k; n; n -= k, dst = (uint8_t *)dst + k, off += k, s = (s + 1) % Uploader::SLOTS) {
+		k = std::min(n, Uploader::SLOT);
+		if (to[s]) out(s);
+		ggml_backend_tensor_get_async(u->be, t, u->base + (size_t)s * Uploader::SLOT, off, k);
+		ggml_backend_event_record(u->ev[s], u->be);
+		to[s] = (uint8_t *)dst; len[s] = k;
+	}
+	for (int i = 0; i < Uploader::SLOTS; i++, s = (s + 1) % Uploader::SLOTS) if (to[s]) out(s);
+	if (getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] ggml: %zu bytes read from %s through pinned staging\n", off - off0, devs[d].name.c_str());
+	return true;
+}
+
 /* the same on the host: m matrices of d x d values of es bytes (Float32; round 93: Float16 states too) */
 void heads_transpose_host(void *x, int64_t d, int64_t m, size_t es)
 {
@@ -857,11 +892,11 @@ void set_held(ggml_tensor *t, int dt, const void *src, int64_t row)
 	to_held(dt, src, b.data(), ggml_nelements(t), row);
 	ggml_backend_tensor_set(t, b.data(), 0, b.size());
 }
-void get_held(ggml_tensor *t, int dt, void *dst, int64_t row)
+void get_held(ggml_tensor *t, int dt, void *dst, int64_t row, int dev = -1)   /* dev: the tensor's device where the caller knows it (the pinned staging), or -1 */
 {
-	if (held(dt) == dt) { ggml_backend_tensor_get(t, dst, 0, ggml_nbytes(t)); return; }
+	if (held(dt) == dt) { if (!staged_get(dev, t, dst, 0, ggml_nbytes(t))) ggml_backend_tensor_get(t, dst, 0, ggml_nbytes(t)); return; }
 	std::vector<uint8_t> b(ggml_nbytes(t));
-	ggml_backend_tensor_get(t, b.data(), 0, b.size());
+	if (!staged_get(dev, t, b.data(), 0, b.size())) ggml_backend_tensor_get(t, b.data(), 0, b.size());
 	from_held(dt, b.data(), dst, ggml_nelements(t), row);
 }
 int64_t last_dim(const DLTensor &t) { return t.ndim ? t.shape[t.ndim - 1] : 1; }
@@ -5309,7 +5344,7 @@ const uint8_t *param_bytes(const sk_program *p, int32_t slot)
 		gt_wait_w(g);
 		if (g->layout != LAYOUT_PLAIN) { gt_wait(g); heads_transpose(g->t, g->dev); g->layout = LAYOUT_PLAIN; }   /* (its meaning, in its own order) */
 		auto h = std::make_shared<std::vector<uint8_t>>((size_t)sk_dtype_bytes((sk_dtype)g->dt, numel(t->dl_tensor)) + 1);
-		get_held(g->t, g->dt, h->data(), last_dim(t->dl_tensor));
+		get_held(g->t, g->dt, h->data(), last_dim(t->dl_tensor), g->dev);
 		g->host = h;
 	}
 	return g->host->data();
@@ -10227,7 +10262,7 @@ sk_status g_transfer(void *, const DLManagedTensorVersioned *src, const char *ds
 		const int64_t n = numel(sd);
 		const size_t gs = ggml_type_size(vg->t->type), es = (size_t)sd.dtype.bits / 8;
 		std::vector<uint8_t> b((size_t)n * gs);
-		if (n) ggml_backend_tensor_get(vg->t, b.data(), (size_t)first * gs, b.size());
+		if (n && !staged_get(vg->dev, vg->t, b.data(), (size_t)first * gs, b.size())) ggml_backend_tensor_get(vg->t, b.data(), (size_t)first * gs, b.size());
 		HostT *h = new HostT();
 		h->mem = malloc(n ? (size_t)n * es : 1);
 		if (held(vg->dt) == vg->dt) memcpy(h->mem, b.data(), b.size());
@@ -10253,7 +10288,7 @@ sk_status g_transfer(void *, const DLManagedTensorVersioned *src, const char *ds
 	const size_t laid = (size_t)packed_strides(sg->dt, src->dl_tensor.ndim, src->dl_tensor.shape, h->strides);
 	size_t bytes = held(sg->dt) == sg->dt ? ggml_nbytes(sg->t) : laid;
 	h->mem = calloc(1, bytes ? bytes : 1);   /* (zeroed: a packed row's padding is 0, as the reference backend's) */
-	get_held(sg->t, sg->dt, h->mem, last_dim(src->dl_tensor));
+	get_held(sg->t, sg->dt, h->mem, last_dim(src->dl_tensor), sg->dev);
 	h->m = sg->m;
 	h->m.dl_tensor.ndim = src->dl_tensor.ndim;
 	h->m.dl_tensor.dtype = src->dl_tensor.dtype;
@@ -10287,7 +10322,7 @@ sk_status g_copy(void *, DLManagedTensorVersioned *dst, const DLManagedTensorVer
 	if (h->dl_tensor.device.device_type != kDLCPU || !contiguous(h->dl_tensor)) return SK_E_UNSUPPORTED;
 	uint8_t *hp = (uint8_t *)h->dl_tensor.data + h->dl_tensor.byte_offset;
 	if (dg) set_held(dg->t, gt->dt, hp, last_dim(h->dl_tensor));
-	else get_held(sg->t, gt->dt, hp, last_dim(h->dl_tensor));
+	else get_held(sg->t, gt->dt, hp, last_dim(h->dl_tensor), sg->dev);
 	return SK_OK;
 }
 
