@@ -28,6 +28,8 @@ case $M in
 		local s=$1; shift
 		flock $LOCK systemd-run --user --scope -q -p MemoryMax=40G -p MemorySwapMax=0 setsid -w timeout -k 10 $s numactl --cpunodebind=0 --membind=0 "$@"; }
 	ALLOWED="/home-lvm/frode/skein/third_party/ggml-build-rpc/bin /home-lvm/frode/skein/build/ggml-cpu-only/bin"
+	SKEIN_DEVICE=ggml-cuda:0
+	DECODE_DEFAULT="llama31-8b-q4km:$MODELS/llama31-8b-gguf/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf:llama31-8b qwen3-8b-q4km:$MODELS/qwen3-8b-gguf/Qwen3-8B-Q4_K_M.gguf:qwen3-8b llama31-8b-bf16:$MODELS/llama31-8b-bf16:llama31-8b"
 	;;
 black)
 	MODELS=$HOME/skein-bench/models; BUILD=${BUILD:-$HOME/skein-bench/build}; CACHE=$HOME/skein-bench/cache; OUT=${OUT:-$HOME/skein-bench/out/$RUN}; PHPBIN=php8.4
@@ -36,15 +38,19 @@ black)
 	MAINHEAD=${MAINHEAD:-$COMMIT}
 	PHPX="-n -d memory_limit=-1 -d extension=ctype -d extension=iconv"
 	launch() { local s=$1; shift; ~/skein-rpc/run-guarded.sh $s "$@"; }
-	ALLOWED="$HOME/skein-bench/ggml-bin /usr/local/cuda/lib64 /usr/local/cuda-13/lib64"
+	ALLOWED="$HOME/skein-rpc/lcpp/build/bin /usr/local/cuda/lib64 /usr/local/cuda-13/lib64 /usr/local/cuda-13.1/lib64 /usr/lib/x86_64-linux-gnu"
+	SKEIN_DEVICE=ggml-cuda:0
+	DECODE_DEFAULT="llama31-8b-q4km:$MODELS/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf:llama31-8b qwen3-8b-q4km:$MODELS/Qwen3-8B-Q4_K_M.gguf:qwen3-8b qwen38-27b-q4km:$HOME/skein-rpc/models/Qwen3.8-27B-Q4_K_M.gguf:qwen38-27b"
 	;;
 mac)
-	MODELS=$HOME/skein-mac/bench/models; BUILD=${BUILD:-$HOME/skein-mac/bench/build}; CACHE=$HOME/skein-mac/bench/cache; OUT=${OUT:-$HOME/skein-mac/bench/out/$RUN}; PHPBIN=/opt/homebrew/opt/php/bin/php
+	MODELS=$HOME/skein-mac/bench/models; export PATH=/opt/homebrew/bin:$PATH; BUILD=${BUILD:-$HOME/skein-mac/bench/build}; CACHE=$HOME/skein-mac/bench/cache; OUT=${OUT:-$HOME/skein-mac/bench/out/$RUN}; PHPBIN=/opt/homebrew/opt/php/bin/php
 	LLAMA=$HOME/skein-mac/llama.cpp/build-metal/bin
 	DEVICE="Apple M4 (ggml-metal)"; DRIVER="macOS $(sw_vers -productVersion)"; MAINHEAD=${MAINHEAD:-$COMMIT}
 	PHPX="-n -d memory_limit=-1"
 	launch() { local s=$1; shift; perl -e 'alarm shift; exec @ARGV' "$s" "$@"; }
-	ALLOWED=""
+	ALLOWED="$HOME/skein-mac/llama-1.0/build-metal/bin /usr/lib /System /opt/homebrew"
+	SKEIN_DEVICE=ggml-metal:0
+	DECODE_DEFAULT="llama32-1b-q4km:$HOME/skein-mac/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf:llama31-8b"
 	;;
 *) die "unknown machine $M";;
 esac
@@ -62,7 +68,7 @@ read -r BC BDIRTY < "$BUILD/SOURCE" || die "$BUILD has no SOURCE record: not bui
 [ "$BDIRTY" = 0 ] || die "the build $BUILD was made with $BDIRTY changed files"
 export BENCH_COMMIT=$COMMIT BENCH_DIRTY=$BDIRTY
 SKEIN_STD=$W/bindings/php/skein-std
-export SKEIN_STD SKEIN_PROFILE=none SKEIN_PLUGIN_PATH=$BUILD/cmake/plugins/ggml/libskein-backend-ggml.so
+export SKEIN_DEVICE SKEIN_STD SKEIN_PROFILE=none SKEIN_PLUGIN_PATH=$BUILD/cmake/plugins/ggml/libskein-backend-ggml.so
 export SKEIN_CACHE_DIR=$CACHE/core SKEIN_STD_CACHE_DIR=$CACHE/std SKEIN_IREE_CACHE_DIR=$CACHE/iree
 EXT="-d extension=$BUILD/buffers/modules/buffers.so -d extension=$BUILD/php/modules/skein.so -d auto_prepend_file=$HERE/maps.php"
 LIBS=""
@@ -110,7 +116,7 @@ fi
 # ---- decode and prefill ----
 GEN=$HERE/general/skein.php; PROMPTS=$BD/prompts
 if want decode; then
-	for spec in ${DECODE_MODELS:-"llama31-8b-q4km:$MODELS/llama31-8b-gguf/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf:llama31-8b" "qwen3-8b-q4km:$MODELS/qwen3-8b-gguf/Qwen3-8B-Q4_K_M.gguf:qwen3-8b" "llama31-8b-bf16:$MODELS/llama31-8b-bf16:llama31-8b"}; do
+	for spec in ${DECODE_MODELS:-$DECODE_DEFAULT}; do
 		IFS=: read -r name path pr <<< "$spec"; [ -e "$path" ] || { echo "suite: $name: $path missing, skipped" | tee -a "$OUT/log"; continue; }
 		for r in $(seq $REPS); do
 			t0=$(date +%s); S 1500 "$OUT/$name.batch.$r" $GEN batch $path $PROMPTS/$pr.json ${BATCHES:-1,8,32} && rep $name batch "$OUT/$name.batch.$r"
@@ -121,10 +127,12 @@ if want decode; then
 fi
 
 # ---- training ----
+TB=4; TT=1024; [ $M = mac ] && TT=256
 TR=$HERE/training
 if want train; then
 	for r in $(seq $REPS); do
-		[ -d $MODELS/smollm2-135m ] && S 900 "$OUT/smollm2-bf16.$r" $TR/lm.php $MODELS/smollm2-135m 4 1024 BFloat16 off 10 full && rep smollm2-135m-bf16-b4t1024 train-lm "$OUT/smollm2-bf16.$r"
+		[ -d $MODELS/smollm2-135m ] && DEV=$SKEIN_DEVICE S 900 "$OUT/smollm2-bf16.$r" $TR/lm.php $MODELS/smollm2-135m $TB $TT BFloat16 off 10 full && rep smollm2-135m-bf16-b${TB}t${TT} train-lm "$OUT/smollm2-bf16.$r"
+		[ $M = mac ] && continue
 		for v in resnet50 vitb16; do S 900 "$OUT/$v.$r" $TR/vision.php $v 32 10 && rep $v-b32 train-vision "$OUT/$v.$r"; done
 	done
 fi
@@ -149,4 +157,5 @@ if want attention; then
 	done
 fi
 
+if [ -n "${RAW_ONLY:-}" ]; then env | grep '^BENCH_' > "$OUT/meta.env"; echo "suite $M run $RUN done (raw only): $(wc -l < "$RAW") figures, $OUT" | tee -a "$OUT/log"; exit 0; fi
 $PHPBIN $HERE/suite.php append "$RAW" && echo "suite $M run $RUN done: $(wc -l < "$RAW") raw figures, $OUT" | tee -a "$OUT/log"

@@ -72,6 +72,14 @@ if ($cmd === 'rebase') {   // rebase <raw.jsonl> <competitor> <machine> <reason>
     $j['environment'][$argv[4]]['driver'] = $argv[6]; $j['remeasured'][] = ['date' => date('c'), 'competitor' => $argv[3], 'machine' => $argv[4], 'why' => $argv[5]];
     file_put_contents($f, json_encode($j, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES)); exit(0);
 }
+if ($cmd === 'addbase') {   // addbase <raw.jsonl> <competitor> <machine> <version> <setup> <source>: stored figures (medians of the raw lines' values) of a server or framework measured with this suite's harness
+    $f = "$dir/baselines.json"; $j = json_decode(file_get_contents($f), true);
+    foreach (file($argv[2], FILE_IGNORE_NEW_LINES) as $l) if (($r = json_decode($l, true)) && isset($r['metric'])) {
+        $j['baselines'] = array_values(array_filter($j['baselines'], fn($b) => !($b['competitor'] === $argv[3] && ($b['machine'] ?? '') === $argv[4] && $b['benchmark'] === $r['benchmark'] && $b['metric'] === $r['metric'])));
+        $j['baselines'][] = ['competitor' => $argv[3], 'benchmark' => $r['benchmark'], 'metric' => $r['metric'], 'value' => $r['value'], 'unit' => $r['unit'], 'machine' => $argv[4], 'version' => $argv[5], 'setup' => $argv[6], 'source' => $argv[7], 'measured' => date('Y-m-d')];
+    }
+    file_put_contents($f, json_encode($j, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES)); exit(0);
+}
 $hist = "$dir/history.jsonl";
 $readHist = fn() => is_file($hist) ? array_values(array_filter(array_map(fn($l) => json_decode($l, true), file($hist, FILE_IGNORE_NEW_LINES)))) : [];
 
