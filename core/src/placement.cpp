@@ -1658,7 +1658,12 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::v
 		}
 	}
 	for (size_t k = 0; k < cur->amap.size(); k++) {
-		if (cur->amap[k].kind != ALIAS_COMPUTED) return pfail(SK_E_INTERNAL, "placement: an output of stage %u is not computed by it after the decompositions", si);
+		if (cur->amap[k].kind != ALIAS_COMPUTED) {
+			std::string ops;
+			for (uint32_t i = 0; i < bp->p.nsteps && ops.size() < 400; i++) { const sk_expr *xe = i < bp->step_expr.size() ? bp->step_expr[i] : nullptr; ops += (xe && bp->steps[i].kind == SK_STEP_OP) ? std::string(op_names[xe->op]) + " " : std::string(bp->steps[i].kind == SK_STEP_INPUT ? "in " : "p "); }
+			fprintf(stderr, "placement: stage %u program (%u steps): %s\n", si, bp->p.nsteps, ops.c_str());
+		}
+		if (cur->amap[k].kind != ALIAS_COMPUTED) return pfail(SK_E_INTERNAL, "placement: output %zu of stage %u is not computed by it after the decompositions (an alias of %s %d)", k, si, cur->amap[k].kind == ALIAS_INPUT ? "input" : "param", cur->amap[k].idx);
 		n.outputs.push_back(bp->p.outputs[cur->amap[k].idx]);
 		n.out_slot.push_back(sb.out_slot[k]);
 	}

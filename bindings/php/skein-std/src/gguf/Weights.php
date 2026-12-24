@@ -18,7 +18,7 @@ final class Weights extends \Skein\safetensors\Weights
     private const DENSE = ['F32' => DType::Float32, 'F16' => DType::Float16, 'BF16' => DType::BFloat16, 'F64' => DType::Float64,
         'I8' => DType::Int8, 'I16' => DType::Int16, 'I32' => DType::Int32, 'I64' => DType::Int64];
     private const QUANT = ['Q4_0' => 'q4_0', 'Q4_1' => 'q4_1', 'Q5_0' => 'q5_0', 'Q8_0' => 'q8_0', 'Q4_K' => 'q4_k', 'Q5_K' => 'q5_k', 'Q6_K' => 'q6_k',
-        'Q2_0' => 'q2_0', 'Q1_0' => 'q1_0', 'IQ4_NL' => 'iq4_nl', 'MXFP4' => 'mxfp4', 'NVFP4' => 'nvfp4'];
+        'Q2_0' => 'q2_0', 'Q1_0' => 'q1_0', 'IQ4_NL' => 'iq4_nl', 'IQ4_XS' => 'iq4_xs', 'IQ3_S' => 'iq3_s', 'MXFP4' => 'mxfp4', 'NVFP4' => 'nvfp4'];
     /** GGUF tensor names (after blk.N.) => Hugging Face names (after model.layers.N.), for the Llama and Qwen2/Qwen3 architectures */
     private const LAYER = [
         'attn_norm' => 'input_layernorm', 'ffn_norm' => 'post_attention_layernorm',
@@ -26,7 +26,7 @@ final class Weights extends \Skein\safetensors\Weights
         'attn_q_norm' => 'self_attn.q_norm', 'attn_k_norm' => 'self_attn.k_norm',
         'ffn_gate' => 'mlp.gate_proj', 'ffn_up' => 'mlp.up_proj', 'ffn_down' => 'mlp.down_proj',
     ];
-    private const GLOBAL = ['token_embd' => 'model.embed_tokens', 'output_norm' => 'model.norm', 'output' => 'lm_head', 'rope_freqs' => 'model.rope_freqs', 'per_layer_token_embd' => 'model.embed_tokens_per_layer', 'per_layer_model_proj' => 'model.per_layer_model_projection', 'per_layer_proj_norm' => 'model.per_layer_projection_norm', 'rope_factors_short' => 'model.rope_factors_short', 'rope_factors_long' => 'model.rope_factors_long'];
+    private const GLOBAL = ['token_embd' => 'model.embed_tokens', 'output_norm' => 'model.norm', 'output' => 'lm_head', 'rope_freqs' => 'model.rope_freqs', 'per_layer_token_embd' => 'model.embed_tokens_per_layer', 'per_layer_model_proj' => 'model.per_layer_model_projection', 'per_layer_proj_norm' => 'model.per_layer_projection_norm', 'output_hc_norm' => 'model.hc_head.norm', 'output_hc_down' => 'model.hc_head.down', 'output_hc_up' => 'model.hc_head.up', 'rope_factors_short' => 'model.rope_factors_short', 'rope_factors_long' => 'model.rope_factors_long'];
 
     /** (archs round 11) whether the architecture has no mapping here and the file is read under its own tensor names (the $own argument) */
     public readonly bool $own;
@@ -46,12 +46,27 @@ final class Weights extends \Skein\safetensors\Weights
         }
         $entries = [];
         $blocks = $this->blocks();
-        foreach ($this->file->tensors as $name => $t) {
+        // (archs round 2) a split GGUF (llama-gguf-split: split.count files named -0000k-of-0000n.gguf; the first holds the metadata, every file its own tensors)
+        $parts = [$path => $this->file];
+        $n = (int)($this->file->metadata['split.count'] ?? 1);
+        if ($n > 1) {
+            if (!preg_match('/^(.*-)\d{5}(-of-\d{5}\.gguf)$/', $path, $mm)) throw new \RuntimeException("$path: split.count $n, but the file name is not <name>-0000k-of-0000n.gguf");
+            for ($k = 1; $k <= $n; $k++) {
+                $sib = sprintf('%s%05d%s', $mm[1], $k, $mm[2]);
+                if ($sib !== $path) $parts[$sib] = new GgufFile($sib);
+            }
+        }
+        $all = [];
+        foreach ($parts as $pp => $gf) foreach ($gf->tensors as $name => $t) {
+            if (isset($all[$name])) throw new \RuntimeException("$path: the tensor '$name' is in two of the split files");
+            $all[$name] = [$pp, $t];
+        }
+        foreach ($all as $name => [$pp, $t]) {
             // (round 98) the blocks after the model's (Qwen3.5/3.6 files with the multi-token-prediction block, nextn_predict_layers: its
             // blk.<n>.nextn.*): kept under their GGUF names, read by nothing yet
             $hf = $this->own ? $name : (in_array($this->arch, self::ENCODERS, true) ? $name : null) ?? ($this->arch === 'clip' ? self::visionName($name) : null) ?? self::hfName($name, $this->family, isset($this->file->metadata["{$this->arch}.expert_count"])) ?? (str_starts_with($name, 'v.') || str_starts_with($name, 'mm.') ? "vision.gguf.$name" : null) ?? (preg_match('/^blk\.(\d+)\./', $name, $mm) && (int)$mm[1] >= $blocks ? "mtp.gguf.$name"
                 : throw new \RuntimeException("$path: no mapping for the tensor '$name'"));
-            $e = ['file' => $path, 'shape' => $t['shape'], 'offset' => $t['offset'], 'length' => $t['length'], 'dtypeName' => $t['typeName'], 'dtype' => self::DENSE[$t['typeName']] ?? null];
+            $e = ['file' => $pp, 'shape' => $t['shape'], 'offset' => $t['offset'], 'length' => $t['length'], 'dtypeName' => $t['typeName'], 'dtype' => self::DENSE[$t['typeName']] ?? null];
             if (isset(self::QUANT[$t['typeName']])) {
                 $e['quant'] = self::QUANT[$t['typeName']];
             } elseif ($e['dtype'] === null) {
@@ -135,7 +150,7 @@ final class Weights extends \Skein\safetensors\Weights
 
     /** the embedding encoders (Skein\models\Encoder) read their tensors under the GGUF names */
     private const ENCODERS = ['bert', 'nomic-bert'];
-    private const ARCHS = ['llama', 'qwen2', 'qwen3', 'gemma', 'gemma2', 'gemma3', 'gemma4', 'lfm3', 'nemotron_h', 'nemotron_h_moe', 'phi3', 'qwen3moe', 'qwen35', 'qwen35moe', 'bert', 'nomic-bert', 'qwen25vl', 'qwen3vl', 'qwen3vlmoe', 'granitemoe', 'gpt-oss', 'clip'];
+    private const ARCHS = ['llama', 'qwen2', 'qwen3', 'gemma', 'gemma2', 'gemma3', 'gemma4', 'lfm3', 'nemotron_h', 'nemotron_h_moe', 'phi3', 'qwen3moe', 'qwen35', 'qwen35moe', 'qwen4exp', 'bert', 'nomic-bert', 'qwen25vl', 'qwen3vl', 'qwen3vlmoe', 'granitemoe', 'gpt-oss', 'clip'];
     private const ALIAS = ['gpt-oss' => 'gpt_oss', 'nemotron_h_moe' => 'nemotron_h', 'qwen25vl' => 'qwen2', 'qwen3vl' => 'qwen3', 'qwen3vlmoe' => 'qwen3moe'];
     /** per architecture, where its names differ (Gemma: a norm before and after the attention and the MLP) */
     private const GEMMA_LAYER = ['ffn_norm' => 'pre_feedforward_layernorm', 'post_attention_norm' => 'post_attention_layernorm', 'post_ffw_norm' => 'post_feedforward_layernorm'];
@@ -156,7 +171,14 @@ final class Weights extends \Skein\safetensors\Weights
             'ssm_out' => 'linear_attn.out_proj', 'ssm_dt.bias' => 'linear_attn.dt_bias', 'ssm_a' => 'linear_attn.A'],   // (Phi-3: the products fused, as in its checkpoints)
         /* Qwen3.5/3.6-MoE (35B-A3B): Qwen3.5's layers with routed experts and a shared expert (its gate one row, held [hidden]) for the MLP */
         'qwen35moe' => self::MOE + ['ffn_gate_shexp' => 'mlp.shared_expert.gate_proj', 'ffn_up_shexp' => 'mlp.shared_expert.up_proj', 'ffn_down_shexp' => 'mlp.shared_expert.down_proj',
-            'ffn_gate_inp_shexp' => 'mlp.shared_expert_gate']];
+            'ffn_gate_inp_shexp' => 'mlp.shared_expert_gate'],
+        /* Qwen4 (qwen4exp: 35B-A3B, Flash-Next): Qwen3.5-MoE's layers inside hyper-connections (hc_*: no layer norms), a sigmoid gate in the gated delta rule's norm, a sparse-attention
+         * indexer on the full attention layers, and in one layer the n-gram embedding (ple_*). The projections the converter merged keep their merged names (Qwen4Exp splits their products) */
+        'qwen4exp' => ['attn_qkv_gate' => 'linear_attn.in_proj_qkv_gate', 'ssm_beta_alpha' => 'linear_attn.in_proj_ba',
+            'hc_attn_norm' => 'hc_attn.norm', 'hc_attn_down_inject' => 'hc_attn.down_inject', 'hc_attn_up' => 'hc_attn.up',
+            'hc_ffn_norm' => 'hc_ffn.norm', 'hc_ffn_down_inject' => 'hc_ffn.down_inject', 'hc_ffn_up' => 'hc_ffn.up',
+            'indexer.q_proj.weight' => 'self_attn.indexer.q_proj.weight', 'indexer.k_proj.weight' => 'self_attn.indexer.k_proj.weight', 'indexer.q_norm.weight' => 'self_attn.indexer.q_norm.weight', 'indexer.k_norm.weight' => 'self_attn.indexer.k_norm.weight',
+            'ple_key' => 'ple.key', 'ple_value' => 'ple.value', 'ple_norm_key' => 'ple.norm_key', 'ple_norm_query' => 'ple.norm_query', 'ple_norm_conv' => 'ple.norm_conv', 'ple_conv1d' => 'ple.conv1d']];
     private const MOE = ['ffn_gate_inp' => 'mlp.gate', 'ffn_gate_exps' => 'mlp.experts.gate_proj', 'ffn_up_exps' => 'mlp.experts.up_proj', 'ffn_down_exps' => 'mlp.experts.down_proj'];
 
     /**
@@ -183,7 +205,7 @@ final class Weights extends \Skein\safetensors\Weights
 
     private static function hfName(string $g, string $arch = 'llama', bool $experts = false): ?string
     {
-        $map = (self::LAYER_ARCH[$arch] ?? []) + ($experts ? self::MOE : []) + ($arch === 'qwen35moe' ? self::LAYER_ARCH['qwen35'] : []) + self::LAYER;
+        $map = (self::LAYER_ARCH[$arch] ?? []) + ($experts ? self::MOE : []) + ($arch === 'qwen35moe' || $arch === 'qwen4exp' ? self::LAYER_ARCH['qwen35'] : []) + ($arch === 'qwen4exp' ? self::LAYER_ARCH['qwen35moe'] : []) + self::LAYER;
         if (preg_match('/^blk\.(\d+)\.(.+)$/', $g, $m) && isset($map[$m[2]])) {   // (a whole name: ssm_a, ssm_dt.bias)
             return "model.layers.{$m[1]}." . $map[$m[2]];
         }
@@ -261,7 +283,7 @@ final class Weights extends \Skein\safetensors\Weights
             'num_experts' => (int)$m["$a.expert_count"], 'num_experts_per_tok' => (int)$m["$a.expert_used_count"],
             'moe_intermediate_size' => (int)($m["$a.expert_feed_forward_length"] ?? 0), 'norm_topk_prob' => true,
             'shared_expert_intermediate_size' => (int)($m["$a.expert_shared_feed_forward_length"] ?? 0),
-        ] : []) + ($f === 'qwen35' || $f === 'qwen35moe' ? [
+        ] : []) + (in_array($f, ['qwen35', 'qwen35moe', 'qwen4exp'], true) ? [
             'attn_output_gate' => true, 'norm_offset' => false, 'linear_value_order' => 'tiled',
             // (the recurrent layers as the file lists them, or every full_attention_interval-th layer full attention: files without the list)
             'layer_types' => isset($m["$a.attention.recurrent_layers"])
@@ -273,7 +295,16 @@ final class Weights extends \Skein\safetensors\Weights
             'partial_rotary_factor' => (int)$m["$a.rope.dimension_count"] / (int)($m["$a.attention.key_length"] ?? intdiv($hidden, $heads)),
         ] + (isset($m["$a.rope.dimension_sections"]) ? [   // (widen round 1) M-RoPE's sections, interleaved (llama.cpp's IMROPE for these archs): Qwen3_5::mropeDecoder()
             'rope_parameters' => ['mrope_section' => array_slice(array_map('intval', $m["$a.rope.dimension_sections"]), 0, 3), 'mrope_interleaved' => true],
-        ] : []) : []) + ($f === 'granitemoe' ? [   /* Granite: scalers of the embeddings, every block's output, the attention scores and the logits */
+        ] : []) : []) + ($f === 'qwen4exp' ? [   /* the hyper-connections, the indexer and the n-gram embedding of Qwen4 (llama.cpp: qwen4exp) */
+            'hc_count' => (int)$m["$a.hyper_connection.count"], 'hc_low_rank' => (int)$m["$a.hyper_connection.low_rank"],
+            'indexer_heads' => (int)$m["$a.attention.indexer.head_count"], 'indexer_head_dim' => (int)$m["$a.attention.indexer.key_length"], 'indexer_top_k' => (int)$m["$a.attention.indexer.top_k"],
+            'compress_ratios' => array_slice(array_map('intval', (array)$m["$a.attention.compress_ratios"]), 0, $this->blocks()),
+            'rope_interleaved' => false,
+        ] + (isset($m["$a.ple.layers"]) ? ['ple' => [
+            'layers' => array_map('intval', $m["$a.ple.layers"]), 'ngram' => (int)$m["$a.ple.ngram_size"], 'heads_per_ngram' => (int)$m["$a.ple.heads_per_ngram"], 'conv_kernel' => (int)$m["$a.ple.conv_kernel"],
+            'multipliers' => array_map('intval', $m["$a.ple.layer_multipliers"]), 'head_offsets' => array_map('intval', $m["$a.ple.head_offsets"]), 'head_vocab_sizes' => array_map('intval', $m["$a.ple.head_vocab_sizes"]),
+            'eos_token_id' => (int)$m["$a.ple.eos_token_id"], 'head_dim' => (int)$m["$a.embedding_length_per_layer_input"],
+        ]] : []) : []) + ($f === 'granitemoe' ? [   /* Granite: scalers of the embeddings, every block's output, the attention scores and the logits */
             'embedding_multiplier' => (float)($m["$a.embedding_scale"] ?? 1.0), 'residual_multiplier' => (float)($m["$a.residual_scale"] ?? 1.0),
             'attention_multiplier' => (float)$m["$a.attention.scale"], 'logits_scaling' => (float)($m["$a.logit_scale"] ?? 1.0),
         ] : []) + [

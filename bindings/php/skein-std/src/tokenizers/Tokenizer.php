@@ -160,8 +160,9 @@ final class Tokenizer
         if ($pre === 'pixtral') $pre = 'tekken';   // (Nemotron-H 30B: llama.cpp's tekken, which also takes a word that is a token whole as that token)
         /* llama.cpp: a BOS is added when the file says so (tokenizer.ggml.add_bos_token); without that key only the Llama 3 pre-tokenizer family gets one, the other byte-level BPE vocabularies none */
         $addBos = $meta['tokenizer.ggml.add_bos_token'] ?? in_array($meta['tokenizer.ggml.pre'] ?? 'default', ['llama3', 'llama-v3', 'llama-bpe', 'falcon3', 'falcon-h1', 'pixtral', 'midm-2.0', 'lfm2'], true);
-        $ignoreMerges = $pre === 'lfm2' || $pre === 'tekken';   // (llama.cpp: Llama 3's pre-tokenizer, a word that is a token whole is that token)
+        $ignoreMerges = $pre === 'lfm2' || $pre === 'tekken' || $pre === 'qwen4';   // (llama.cpp: Llama 3's pre-tokenizer, a word that is a token whole is that token)
         if ($pre === 'lfm2') $pre = 'llama-bpe';
+        if ($pre === 'qwen4') $pre = 'qwen35';   // (llama.cpp: Qwen 3.5's split pattern, a word that is a token whole is that token)
         $tokens = $meta['tokenizer.ggml.tokens'];
         $types = $meta['tokenizer.ggml.token_type'] ?? [];
         $added = [];

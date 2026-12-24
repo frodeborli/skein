@@ -15,7 +15,7 @@ use Skein\{AddRmsNorm, Arange, Argmax, Attention, AttentionKv, Cast, CausalConv1
  * The multimodal rotary embedding (M-RoPE) has three position components (time, row, column); for text all three are the position of the token, which is the ordinary rotary embedding:
  * decoder() takes the position. mropeDecoder() takes the three components of every token instead (rope_positions), for a prompt with images (QwenVision::prompt()).
  */
-final class Qwen3_5 extends CausalLM
+class Qwen3_5 extends CausalLM
 {
     use RoutedExperts;
 
@@ -100,7 +100,7 @@ final class Qwen3_5 extends CausalLM
      * Float16 state is read into Float32, advanced in Float32 and stored rounded to Float16 after each run (the rule's arithmetic is Float32 either
      * way): stateDtype(). The Generator chooses Float16 for slot pools on ggml-cuda unless the numerics are 'exact' or its option gdn_state is 'f32' (Generator).
      */
-    private DType $stateDtype = DType::Float32;
+    protected DType $stateDtype = DType::Float32;
 
     /** the dtype of the recurrent states (Float32 unless withStateDtype() made this copy) */
     public function stateDtype(): DType
@@ -128,7 +128,7 @@ final class Qwen3_5 extends CausalLM
         return $this->config['layer_types'];
     }
 
-    private function dims(): array
+    protected function dims(): array
     {
         $c = $this->config;
         return [
@@ -138,7 +138,7 @@ final class Qwen3_5 extends CausalLM
     }
 
     /** @return array{int, int, float} head dimension, rotary dimension, theta */
-    private function rope(): array
+    protected function rope(): array
     {
         $c = $this->config;
         $rp = $c['rope_parameters'] ?? [];
@@ -166,7 +166,7 @@ final class Qwen3_5 extends CausalLM
     }
 
     /** RMSNorm of Qwen3.5: statistics and the product with (1 + weight) in Float32, rounded once */
-    private function norm(Expression|Tensor $x, string $name): Expression
+    protected function norm(Expression|Tensor $x, string $name): Expression
     {
         return new RmsNorm($x, $this->weights->converted($this->prefix . $name, DType::Float32), (float)($this->config['rms_norm_eps'] ?? 1e-6), offset: $this->config['norm_offset'] ?? true);
     }
@@ -179,26 +179,39 @@ final class Qwen3_5 extends CausalLM
     }
 
     /** the batch form of decoder() while it is built (slot pools): the number of rows (dim(tokens, 0)) and the slots input; 1 and null otherwise */
-    private int|Expression $rows = 1;
-    private ?Input $slotsIn = null;
-    private ?Input $positionsIn = null;
+    protected int|Expression $rows = 1;
+    protected ?Input $slotsIn = null;
+    protected ?Input $positionsIn = null;
 
     /** a recurrent state of a layer: the slots' rows of its pool in the batch form, zero for a row at position 0 (a new sequence starts from nothing) */
-    private function stateOf(array $state, string $name): Expression|Tensor
+    protected function stateOf(array $state, string $name): Expression|Tensor
     {
         if ($this->slotsIn === null) return $state[$name];
         $fresh = new Reshape(new Equal($this->positionsIn, 0), [$this->rows, ...array_fill(0, $state[$name]->ndim - 1, 1)]);
-        return new Where($fresh, 0.0, new Take($state[$name], $this->slotsIn, 0));
+        return new Where($fresh, $state[$name]->dtype === DType::Int64 ? new Full([], 0, DType::Int64) : 0.0, new Take($state[$name], $this->slotsIn, 0));   // (an integer state: Qwen4Exp's token history)
     }
 
     /** a new recurrent state: written into the slots of its pool in the batch form */
-    private function writeState(array $state, string $name, Expression $value): Expression
+    protected function writeState(array $state, string $name, Expression $value): Expression
     {
         return $this->slotsIn !== null ? new SetRows($state[$name], $this->slotsIn, $value) : $value;
     }
 
+    /** the products of the gated delta rule layer's input: the qkv rows, z, beta's b and the decay's a (Qwen4Exp: from the merged products of its files) */
+    protected function gdnInputs(Expression|Tensor $x, string $p, int|Expression $nb, int|Expression $t, int $hv, int $dv): array
+    {
+        return [$this->linear($x, $p . 'in_proj_qkv'), new Reshape($this->linear($x, $p . 'in_proj_z'), [$nb, $t, $hv, $dv]),
+            new Reshape($this->linear($x, $p . 'in_proj_b'), [$nb, $t, $hv]), new Reshape($this->linear($x, $p . 'in_proj_a'), [$nb, $t, $hv])];
+    }
+
+    /** the activation of the output gate of the gated RMSNorm: silu (Qwen3.5), sigmoid (Qwen4Exp) */
+    protected function gdnGate(Expression $z): Expression
+    {
+        return new Silu($z);
+    }
+
     /** the gated delta rule layer for $t tokens ($x [B, T, hidden]). @return array{Expression, array<string, Expression>} the output and the new states */
-    private function linearAttention(int $l, Expression|Tensor $x, array $state, int|Expression $t, ?array &$defer = null): array
+    protected function linearAttention(int $l, Expression|Tensor $x, array $state, int|Expression $t, ?array &$defer = null): array
     {
         $nb = $this->rows;
         ['hv' => $hv, 'hk' => $hk, 'dk' => $dk, 'dv' => $dv, 'ck' => $ck] = $this->dims();
@@ -208,10 +221,7 @@ final class Qwen3_5 extends CausalLM
         $convDim = 2 * $keyDim + $valueDim;
         $f = DType::Float32;
         $eps = (float)($this->config['rms_norm_eps'] ?? 1e-6);
-        $mixed = $this->linear($x, $p . 'in_proj_qkv');                                   // [1,T,convDim]
-        $z = new Reshape($this->linear($x, $p . 'in_proj_z'), [$nb, $t, $hv, $dv]);
-        $b = new Reshape($this->linear($x, $p . 'in_proj_b'), [$nb, $t, $hv]);
-        $a = new Reshape($this->linear($x, $p . 'in_proj_a'), [$nb, $t, $hv]);
+        [$mixed, $z, $b, $a] = $this->gdnInputs($x, $p, $nb, $t, $hv, $dv);                // [1,T,convDim], [1,T,hv,dv], [1,T,hv], [1,T,hv]
         // the short causal convolution over the last K tokens (the state holds K-1 of them), through silu
         $conv = new CausalConv1d($mixed, $this->stateOf($state, "conv.$l"), new Reshape($this->w($p . 'conv1d.weight'), [$convDim, $ck]), true);   // [1,T,convDim]
         $newConv = $conv->state;
@@ -233,13 +243,13 @@ final class Qwen3_5 extends CausalLM
         $core = new GatedDeltaRule($q, $k, $v, $g, $beta, $this->stateOf($state, "ssm.$l"));          // the key heads grouped over the value heads
         $s = $core->state;
         // gated RMSNorm: normalise over dv, scale by the weight (plain, not 1 + w), gate with silu(z), rounded once to the model's dtype
-        $core = new Cast(new RmsNorm($core, $this->weights->converted($this->prefix . $p . 'norm.weight', $f), $eps) * new Silu(new Cast($z, $f)), $this->dtype);
+        $core = new Cast(new RmsNorm($core, $this->weights->converted($this->prefix . $p . 'norm.weight', $f), $eps) * $this->gdnGate(new Cast($z, $f)), $this->dtype);
         $core = new Reshape($core, [$nb, $t, $valueDim]);
         return [$this->linear($core, $p . 'out_proj'), ["conv.$l" => $this->writeState($state, "conv.$l", $newConv), "ssm.$l" => $this->writeState($state, "ssm.$l", $s)]];
     }
 
     /** the full attention layer for $t tokens. @return array{Expression, array<string, Expression>} */
-    private function fullAttention(int $l, Expression|Tensor $x, array $state, $positions, $position, int|Expression $t, ?string $p = null, ?string $cacheKey = null): array
+    protected function fullAttention(int $l, Expression|Tensor $x, array $state, $positions, $position, int|Expression $t, ?string $p = null, ?string $cacheKey = null): array
     {
         $c = $this->config;
         $p ??= "layers.$l.self_attn.";

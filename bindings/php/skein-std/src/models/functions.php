@@ -72,6 +72,7 @@ function load(string $dir, ?DType $dtype = null, string $numerics = 'auto', ?Wei
             'gemma', 'gemma2', 'gemma3' => new Gemma3($weights, $weights->config(), $compute, ...['cacheDtype' => $cache(true)] + $rt),
             'gpt_oss' => new GptOss($weights, $weights->config(), $compute, ...['cacheDtype' => $cache()] + $rt),
             'qwen3moe' => new Qwen3Moe($weights, $weights->config(), $compute, ...['cacheDtype' => $cache()] + $rt),
+            'qwen4exp' => new Qwen4Exp($weights, $weights->config(), $compute, 'model.', ...['cacheDtype' => $cache(true)] + $rt),
             'qwen35', 'qwen35moe' => new Qwen3_5($weights, $weights->config(), $compute, 'model.', ...['cacheDtype' => $cache(true)] + $rt),
             default => isset($weights->file->metadata["{$weights->arch}.expert_count"]) ? new Qwen3Moe($weights, $weights->config(), $compute, ...['cacheDtype' => $cache()] + $rt)   // (Mixtral: the llama architecture with experts)
                 : new Llama($weights, $weights->config(), $compute, ...['cacheDtype' => $cache()] + $rt),
