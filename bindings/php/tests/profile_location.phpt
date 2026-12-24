@@ -29,6 +29,11 @@ file_put_contents("$cache/profile.json", $stale);
 $place(2);
 unlink("$cache/profile.json"); unlink("$old/profile.json");
 ?>
+--CLEAN--
+<?php   /* (compiler round 19) the test's cache directory and home (a GPU driver writes its own caches there) were left in /tmp */
+$rm = function (string $d) use (&$rm) { foreach (array_diff(@scandir($d) ?: [], ['.', '..']) as $e) { is_dir("$d/$e") && !is_link("$d/$e") ? $rm("$d/$e") : @unlink("$d/$e"); } @rmdir($d); };
+$rm('/tmp/skein-profile-location-cache'); $rm('/tmp/skein-profile-location-home');
+?>
 --EXPECTF--
 only the old file and $BUFFERS_PROFILE:
 the cache directory's:
