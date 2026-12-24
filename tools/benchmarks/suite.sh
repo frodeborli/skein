@@ -11,7 +11,7 @@ HERE=$(cd "$(dirname "$0")" && pwd); W=$(cd "$HERE/../.." && pwd)
 M=${1:?machine: 3090|black|mac}; shift
 [ "${1:-}" = only ] && { shift; ONLY=" $* "; } || ONLY=""
 REPS=${REPS:-3}; RUN=${RUN:-$(date +%Y%m%dT%H%M%S)}
-BD=/home-lvm/frode/skein/runs/bench
+BD=${BENCH_DIR:-/home-lvm/frode/skein/runs/bench}
 die() { echo "suite: $*" >&2; exit 1; }
 want() { [ -z "$ONLY" ] || [[ "$ONLY" == *" $1 "* ]]; }
 
@@ -142,7 +142,7 @@ if want attention; then
 		kind=${dev%%:*}; kind=${kind#ggml-}
 		for qk in 100:100 500:500 1000:1000 1:4001; do
 			for r in $(seq $REPS); do
-				SKEIN_TIMING=1 SKEIN_KERNEL_NOCACHE=1 S 300 "$OUT/attn-$kind-$qk.$r" $HERE/attention.php $dev ${qk%:*} ${qk#*:} 
+				SKEIN_VULKAN_KERNELS=1 SKEIN_TIMING=1 SKEIN_KERNEL_NOCACHE=1 S 300 "$OUT/attn-$kind-$qk.$r" $HERE/attention.php $dev ${qk%:*} ${qk#*:} 
 				cat "$OUT/attn-$kind-$qk.$r.err" > "$OUT/attn-$kind-$qk.$r.txt"; rep attention-$kind attention "$OUT/attn-$kind-$qk.$r.txt"
 			done
 		done
