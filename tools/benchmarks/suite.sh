@@ -157,5 +157,5 @@ if want attention; then
 	done
 fi
 
-if [ -n "${RAW_ONLY:-}" ]; then env | grep '^BENCH_' > "$OUT/meta.env"; echo "suite $M run $RUN done (raw only): $(wc -l < "$RAW") figures, $OUT" | tee -a "$OUT/log"; exit 0; fi
+if [ -n "${RAW_ONLY:-}" ]; then for v in $(compgen -v BENCH_); do printf 'export %s=%q\n' $v "${!v}"; done > "$OUT/meta.env"; echo "suite $M run $RUN done (raw only): $(wc -l < "$RAW") figures, $OUT" | tee -a "$OUT/log"; exit 0; fi
 $PHPBIN $HERE/suite.php append "$RAW" && echo "suite $M run $RUN done: $(wc -l < "$RAW") raw figures, $OUT" | tee -a "$OUT/log"

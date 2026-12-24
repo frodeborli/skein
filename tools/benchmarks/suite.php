@@ -27,7 +27,7 @@ if ($cmd === 'parse') {
             case 'train-lm': if (preg_match('/first step ([\d.]+) s .*?([\d.]+) s\/step, ([\d.]+) tokens\/s/', $l, $m)) { $add('train_tok_s', $m[3], 'tok/s'); $add('train_first_step_s', $m[1], 's'); } break;
             case 'train-vision': if (preg_match('/first step ([\d.]+) s .*?([\d.]+) s\/step, ([\d.]+) images\/s/', $l, $m)) { $add('train_img_s', $m[3], 'img/s'); $add('train_first_step_s', $m[1], 's'); } break;
             case 'llama-batched': if (preg_match('/^\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*\d+\s*\|\s*[\d.]+\s*\|\s*[\d.]+\s*\|\s*[\d.]+\s*\|\s*[\d.]+\s*\|\s*[\d.]+\s*\|\s*([\d.]+)\s*\|/', $l, $m) && in_array((int)$m[3], [1, 8, 32])) $add("decode_B{$m[3]}_tok_s", $m[4], 'tok/s'); break;
-            case 'llama-bench': if ($j && isset($j['n_prompt']) && $j['n_prompt'] > 0) $add("prefill_{$j['n_prompt']}_tok_s", $j['avg_ts'], 'tok/s'); break;
+            case 'llama-bench': if ($j && isset($j['n_prompt'])) { if ($j['n_prompt'] > 0) $add("prefill_{$j['n_prompt']}_tok_s", $j['avg_ts'], 'tok/s'); elseif (($j['n_gen'] ?? 0) > 0) $add('decode_B1_tok_s', $j['avg_ts'], 'tok/s'); } break;
         }
     }
     if ($kind === 'ck') {
@@ -74,7 +74,10 @@ if ($cmd === 'rebase') {   // rebase <raw.jsonl> <competitor> <machine> <reason>
 }
 if ($cmd === 'addbase') {   // addbase <raw.jsonl> <competitor> <machine> <version> <setup> <source>: stored figures (medians of the raw lines' values) of a server or framework measured with this suite's harness
     $f = "$dir/baselines.json"; $j = json_decode(file_get_contents($f), true);
-    foreach (file($argv[2], FILE_IGNORE_NEW_LINES) as $l) if (($r = json_decode($l, true)) && isset($r['metric'])) {
+    $grp = [];
+    foreach (file($argv[2], FILE_IGNORE_NEW_LINES) as $l) if (($r = json_decode($l, true)) && isset($r['metric'])) { $k = $r['benchmark'] . "\t" . $r['metric']; $grp[$k]['r'] = $r; $grp[$k]['v'][] = $r['value']; }
+    foreach ($grp as $g) {
+        $r = $g['r']; sort($g['v']); $r['value'] = round($g['v'][intdiv(count($g['v']), 2)], 4);
         $j['baselines'] = array_values(array_filter($j['baselines'], fn($b) => !($b['competitor'] === $argv[3] && ($b['machine'] ?? '') === $argv[4] && $b['benchmark'] === $r['benchmark'] && $b['metric'] === $r['metric'])));
         $j['baselines'][] = ['competitor' => $argv[3], 'benchmark' => $r['benchmark'], 'metric' => $r['metric'], 'value' => $r['value'], 'unit' => $r['unit'], 'machine' => $argv[4], 'version' => $argv[5], 'setup' => $argv[6], 'source' => $argv[7], 'measured' => date('Y-m-d')];
     }
