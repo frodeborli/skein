@@ -22,10 +22,13 @@ $W = []; for ($l = 0; $l < $L; $l++) $W[] = Buffer::fromString(str_repeat(pack('
 $E = Buffer::fromString(pack('g*', ...array_map(fn($i) => cos($i * 0.013), range(0, $V * $K - 1))))->view(DType::Float32, [$V, $K]);
 $mk = function (int $n) use ($W, $E) { $h = new Take($E, new Input('t', DType::Int64, [$n])); foreach ($W as $w) $h = new Tanh(new MatMul($h, new Permute($w, [1, 0]))); return new Graph(['y' => $h]); };
 $t = fn(int $n) => Buffer::fromString(pack('q*', ...array_map(fn($i) => ($i * 37) % 1000, range(0, $n - 1))))->view(DType::Int64, [$n]);
-$probe = new Project(backend: 'auto', options: ['devices' => ["ggml:$g0", "ggml:$g1"]]);
-$ws = max(array_map(fn($s) => $s['workspace'] ?? 0, $probe->placement($mk(1), ['t' => $t(1)])['stages']));
-$cap = $ws + 30 * 1048576;   // 7 of the 12 layers a device: the model needs both
-$p = new Project(backend: 'auto', options: ['devices' => ["ggml:$g0" => $cap, "ggml:$g1" => $cap]]);
+/* (compiler round 17) each device's cap from its OWN workspace, asked of a plan on that device alone. It was the larger of the workspaces of
+ * one plan over both, for both: that plan has a stage on one device only, so the other device (whose workspace is smaller, or none) was
+ * given the first's workspace as room for weights, and held all twelve layers ("1 stages with weights"). The test passed in the gates
+ * through what earlier runs had left in the shared cache directory, and failed with an empty one */
+$ws = fn(string $d) => max(array_map(fn($s) => $s['workspace'] ?? 0, (new Project(backend: 'auto', options: ['devices' => ["ggml:$d"]]))->placement($mk(1), ['t' => $t(1)])['stages']));
+$room = 36 * 1048576;   // 9 of the 12 layers a device: the model needs both, and the second graph has room beside the first's weights
+$p = new Project(backend: 'auto', options: ['devices' => ["ggml:$g0" => $ws($g0) + $room, "ggml:$g1" => $ws($g1) + $room]]);
 $ref = new Project(backend: 'reference');
 $same = function ($a, $b) { foreach ($a as $r => $row) foreach ($row as $c => $v) if (abs($v - $b[$r][$c]) > 1e-3) return false; return true; };
 $gpuStages = fn(array $pl) => array_values(array_filter($pl['stages'], fn($s) => ($s['weights'] ?? 0) > 0));
@@ -36,11 +39,12 @@ $gb = $mk(1);   // another program of the same weights (the first stays: its wei
 [$yb] = array_values(@$p->compute($gb, ['t' => $t(1)]));
 $pb = $gpuStages($p->placement($gb, ['t' => $t(1)]));
 $new = array_sum(array_map(fn($s) => ($s['weights'] ?? 0) - ($s['weights_held'] ?? 0), $pb));
-printf("first: %d stages with weights, results %s\n", count($pa), $same($ya->toArray(), $ref->compute($ga, ['t' => $t(64)])[0]->toArray()) ? 'equal the reference' : 'differ');
+/* (how many stages the first graph gets on the two devices, 2 or 3, follows the measured speeds: not what is tested) */
+printf("first: weights on %d devices, results %s\n", count(array_unique(array_column($pa, 'target'))), $same($ya->toArray(), $ref->compute($ga, ['t' => $t(64)])[0]->toArray()) ? 'equal the reference' : 'differ');
 printf("second: the first's split: %s; weights new on the GPUs: %s; results %s\n",
     array_column($pa, 'target') === array_column($pb, 'target') ? 'yes' : json_encode(array_column($pb, 'target')),
     $new < 1048576 ? 'none' : sprintf('%.1f MB', $new / 1048576), $same($yb->toArray(), $ref->compute($gb, ['t' => $t(1)])[0]->toArray()) ? 'equal the reference' : 'differ');
 ?>
 --EXPECT--
-first: 2 stages with weights, results equal the reference
+first: weights on 2 devices, results equal the reference
 second: the first's split: yes; weights new on the GPUs: none; results equal the reference

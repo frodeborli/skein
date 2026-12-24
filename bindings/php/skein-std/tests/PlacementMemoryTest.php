@@ -350,7 +350,10 @@ t('training over two devices (compiler round 16): the optimizer\'s state lives w
     $row = []; for ($i = 0; $i <= 64; $i++) $row[] = ($i * 7 + 3) % 100;
     $mk = fn(array $devices, array $options) => new Trainer(load($dir), loss: fn($o, $b) => new CrossEntropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-3), precision: DType::Float32, devices: $devices, options: $options, checkpointLayers: false);
     $one = $mk(["ggml:$gpu[0]"], []);
-    $two = $mk(["ggml:$gpu[0]", 'ggml:ggml-cpu:0'], ['pins' => ['adamw' => 'ggml:ggml-cpu:0']]);
+    /* (compiler round 17) the products pinned to the GPU as the updates are to the CPU: with only the updates pinned, whether the plan used the
+     * GPU at all was the planner's estimate for a model this small (16.2 ms on the CPU alone against 15.3 ms split, by the speeds an empty
+     * cache directory measures: "picked one device", and the test failed where the gates' shared cache made it pass) */
+    $two = $mk(["ggml:$gpu[0]", 'ggml:ggml-cpu:0'], ['pins' => ['adamw' => 'ggml:ggml-cpu:0', 'matmul' => "ggml:$gpu[0]"]]);
     $b = next_token_batch($row);
     for ($s = 0; $s < 3; $s++) {
         [$l1, $l2] = [$one->step($b), $two->step($b)];
