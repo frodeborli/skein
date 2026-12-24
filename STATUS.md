@@ -1189,7 +1189,9 @@ ggml phpt, skein-std, diffops), and the install tests in clean CUDA and Vulkan c
 - Batching: a decode step's one-row calls are padded to the next power of two (`SKEIN_BATCH_BUCKET=0` turns it off); clamp is batchable.
 - skein-node: a program checked without weight bytes, refusals instead of exits on shapes ggml asserts on, claims cached by a program hash.
 - Placement: a host target plans against the process's memory limit (cgroup v2, else the machine's RAM), the same on every run; what is
-  left (the process's own footprint) only refuses. It applies to this process's CPU targets, not a node's. A program specialised per shape
+  left (the process's own footprint) only refuses. It applies to this process's CPU targets, not a node's. A process bound to some of the
+  machine's memory nodes (numactl --membind, a cpuset) plans against those nodes' memory (compiler round 16; Linux). The report of the plan
+  that runs is never refused for the host memory that plan holds. A program specialised per shape
   keeps its steps' expressions (a mixed-backend plan could fail with "needs decompositions, but its program has no expressions").
 - Numerics: Tanh to Float32's accuracy where ggml's isn't (CUDA 13's fast-math tanh, ggml-vulkan near zero); mul_mat_exact of values
   above 2^100.

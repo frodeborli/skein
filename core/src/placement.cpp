@@ -31,6 +31,9 @@
 #endif
 #include <set>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <condition_variable>
 
 namespace sk {
@@ -111,7 +114,10 @@ std::string opt_val_of(const std::string &o) { size_t e = o.find('='); return e 
  * system's MemAvailable): skein-std's ProjectTest 'step 8' rows were refused inside the whole suite ("ggml-cpu 1.63 GB") and passed alone.
  * Before round 10 a host target was the machine's whole memory (64.7 GB here) while the process ran under a 40 GB limit: a training step's
  * CPU stage of 33 GB (estimated) was killed at the limit (runs/widen/r10/q-split4.out).
- *   the limit: the process's cgroup v2 limit (the smallest memory.max of its cgroup and its parents), else the machine's memory;
+ *   the limit: the process's cgroup v2 limit (the smallest memory.max of its cgroup and its parents), else the machine's memory; and
+ *   (compiler round 16, Linux) the memory of the nodes the process is bound to, when its memory policy binds it to fewer than the machine's
+ *   (numactl --membind, set_mempolicy(MPOL_BIND), a cpuset's mems): bound_nodes_total(). A training step's CPU stage of 37 GB was accepted
+ *   under a cgroup limit of 40 GiB in a process bound to a node of 32 GB, and the kernel killed it there (constraint MEMORY_POLICY);
  *   what it holds: under a cgroup limit the cgroup's memory less its file pages (the page cache of the files read, which the kernel reclaims
  *   at the limit), else the process's own (Linux: its anonymous and shared resident memory; macOS: its physical footprint), after the
  *   allocator's free memory went back (malloc_trim). Free memory elsewhere on the machine is no limit, nor others' use of it.
@@ -181,13 +187,70 @@ static std::vector<std::pair<uint64_t, uint64_t>> cgroup_limits()
 #endif
 	return r;
 }
+/* what the process itself holds (Linux: its anonymous and shared resident memory; macOS: its physical footprint) */
+static uint64_t own_held()
+{
+	uint64_t held = 0;
+#if defined(__APPLE__)
+	task_vm_info_data_t vi;
+	mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+	if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) == KERN_SUCCESS) held = vi.phys_footprint;
+#elif defined(__linux__)
+	if (FILE *f = fopen("/proc/self/status", "r")) {   /* RssAnon + RssShmem (kB) */
+		char l[256];
+		while (fgets(l, sizeof l, f))
+			if (!strncmp(l, "RssAnon:", 8)) held += strtoull(l + 8, nullptr, 10) * 1024;
+			else if (!strncmp(l, "RssShmem:", 9)) held += strtoull(l + 9, nullptr, 10) * 1024;
+		fclose(f);
+	}
+#endif
+	return held;
+}
+/* (compiler round 16) the memory of the nodes this thread may allocate on, when that is not every node: the nodes its cpuset allows, and of
+ * these the ones its memory policy binds it to (MPOL_BIND; a preferred or interleaved policy falls back to the other nodes and is no limit).
+ * UINT64_MAX: every node, not Linux, or not known. The policy is the thread's that asks first (the threads it starts inherit it) */
+static uint64_t read_bound_nodes_total()
+{
+#ifdef __linux__
+	enum { BITS = 1024, WORDS = BITS / (8 * sizeof(unsigned long)) };
+	unsigned long allowed[WORDS] = {}, bound[WORDS] = {};
+	int mode = 0;
+	if (syscall(SYS_get_mempolicy, nullptr, allowed, (unsigned long)BITS, nullptr, 4UL /* MPOL_F_MEMS_ALLOWED */) != 0) return UINT64_MAX;
+	if (syscall(SYS_get_mempolicy, &mode, bound, (unsigned long)BITS, nullptr, 0UL) == 0 && (mode & 0xff) == 2 /* MPOL_BIND */)
+		for (size_t w = 0; w < WORDS; w++) allowed[w] &= bound[w];
+	uint64_t sum = 0, all = 0;
+	for (int n = 0; n < BITS; n++) {
+		char fn[64], l[256];
+		snprintf(fn, sizeof fn, "/sys/devices/system/node/node%d/meminfo", n);
+		FILE *f = fopen(fn, "r");
+		if (!f) { if (n > 64 && !all) break; continue; }   /* (node numbers may have gaps) */
+		while (fgets(l, sizeof l, f)) {
+			const char *q = strstr(l, "MemTotal:");
+			if (!q) continue;
+			const uint64_t b = strtoull(q + 9, nullptr, 10) * 1024;
+			all += b;
+			if (allowed[n / (8 * sizeof(unsigned long))] >> (n % (8 * sizeof(unsigned long))) & 1) sum += b;
+			break;
+		}
+		fclose(f);
+	}
+	if (sum && sum < all) return sum;
+#endif
+	return UINT64_MAX;
+}
+static uint64_t bound_nodes_total()
+{
+	if (getenv("SKEIN_TEST_CGROUP")) return UINT64_MAX;   /* (that hook's directory is the only level) */
+	static const uint64_t v = read_bound_nodes_total();   /* (read once, as the limit is: it walks the nodes' files, and every plan with a host stage asks) */
+	return v;
+}
 static uint64_t host_memory_cap()
 {
 	if (getenv("SKEIN_TEST_HOST_LEFT")) return UINT64_MAX;   /* (the test hook: only what is left) */
 	auto find = [] {
 		uint64_t cap = UINT64_MAX;
 		for (const auto &l : cgroup_limits()) cap = std::min(cap, l.first);
-		return cap != UINT64_MAX ? cap : host_total();
+		return std::min(cap != UINT64_MAX ? cap : host_total(), bound_nodes_total());
 	};
 	if (getenv("SKEIN_TEST_CGROUP")) return find();
 	static const uint64_t cap = find();   /* (the limit of the process: read once) */
@@ -206,6 +269,8 @@ static uint64_t host_memory_left(bool trim)
 #endif
 	const char *held_t = getenv("SKEIN_TEST_HOST_HELD");
 	auto lims = cgroup_limits();
+	const uint64_t nodes = bound_nodes_total();   /* (the nodes the process is bound to hold its own memory, whatever its cgroup holds) */
+	if (nodes != UINT64_MAX) lims.push_back({ nodes, own_held() });
 	if (!lims.empty()) {
 		uint64_t left = UINT64_MAX;
 		for (const auto &l : lims) {
@@ -216,23 +281,7 @@ static uint64_t host_memory_left(bool trim)
 	}
 	const uint64_t total = host_total();
 	if (total == UINT64_MAX) return UINT64_MAX;
-	uint64_t held = 0;
-	if (held_t) held = strtoull(held_t, nullptr, 10);
-	else {
-#if defined(__APPLE__)
-		task_vm_info_data_t vi;
-		mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
-		if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) == KERN_SUCCESS) held = vi.phys_footprint;
-#elif defined(__linux__)
-		if (FILE *f = fopen("/proc/self/status", "r")) {   /* RssAnon + RssShmem (kB) */
-			char l[256];
-			while (fgets(l, sizeof l, f))
-				if (!strncmp(l, "RssAnon:", 8)) held += strtoull(l + 8, nullptr, 10) * 1024;
-				else if (!strncmp(l, "RssShmem:", 9)) held += strtoull(l + 9, nullptr, 10) * 1024;
-			fclose(f);
-		}
-#endif
-	}
+	const uint64_t held = held_t ? strtoull(held_t, nullptr, 10) : own_held();
 	return total > held ? total - held : 0;
 }
 
@@ -1133,6 +1182,7 @@ static bool gpu_memory(const PPlan *pl, const DLDevice &d)
 static bool stage_fit(PPlan *pl, const AllowCtx &ac, const pl_plan_out &out, const std::vector<int64_t> &dtyp, const std::vector<uint64_t> &caps);
 static uint64_t extent_bucket(uint64_t e) { uint64_t b = 1; while (b < e) b <<= 1; return b; }   /* (memory round) the size bucket measured temporary memory is kept for */
 
+extern thread_local int tl_making_placement;
 sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, pl_plan_out &out, AllowCtx &ac, pl_place_in &in, std::vector<uint64_t> &caps, int mode,
 	std::vector<int64_t> &dmax, std::vector<int64_t> &dtyp)
 {
@@ -1363,7 +1413,11 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 	free(detail0);
 	bool have_left = false, trimmed = false;   /* (one reading per plan, whatever the number of host stages) */
 	uint64_t left = UINT64_MAX;
-	if (host_limit) for (size_t d = 0; d < ac.devs.size(); d++) {   /* (widen round 11) the host stages against what the process still has */
+	/* (compiler round 16) asked about the plan that runs (placement_json(): its stages compiled under these limits at these sizes), nothing is
+	 * allocated, and what the process holds is that plan's own memory: counted as held AND as needed, the report of a training step whose CPU
+	 * stage needs 37 GB was refused after its first step ("the process may still take 24.47 GB"), in a process that goes on running it */
+	const bool runs_already = !tl_making_placement && pl->placed && !pl->stages.empty() && caps == pl->made_caps && in.extent == pl->planned_extent;
+	if (host_limit && !runs_already) for (size_t d = 0; d < ac.devs.size(); d++) {   /* (widen round 11) the host stages against what the process still has */
 		if (!local_host(ac.devs[d])) continue;
 		uint64_t need = 0;
 		for (uint32_t k = 0; k < out.n; k++) if (out.st[k].dev == ac.devs[d]) need += out.st[k].weights + out.st[k].state + out.st[k].acts;
@@ -1372,7 +1426,7 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		if (left != UINT64_MAX && need > left + host_in[d] && !trimmed) { left = host_memory_left(true); trimmed = true; host_trims++; }   /* (only when it would refuse) */
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: %s needs %.2f GB of host memory; the process may still take %.2f GB (and its inputs there, %.2f GB)\n", ac.devs[d]->name, need / 1e9, left == UINT64_MAX ? -1.0 : left / 1e9, host_in[d] / 1e9);
 		if (left == UINT64_MAX || need <= left + host_in[d]) continue;
-		snprintf(err, sizeof err, "The program does not fit: its stages on %s need %.2f GB of host memory, and the process may still take %.2f GB (its cgroup's limit less what it holds) beside its inputs there (%.2f GB)",
+		snprintf(err, sizeof err, "The program does not fit: its stages on %s need %.2f GB of host memory, and the process may still take %.2f GB (the limit of its cgroup, or of the memory nodes it is bound to, less what it holds) beside its inputs there (%.2f GB)",
 			ac.devs[d]->name, need / 1e9, left / 1e9, host_in[d] / 1e9);
 		fail_detail(SK_E_DOES_NOT_FIT, err, nullptr);
 		pl_place_free(&out);
