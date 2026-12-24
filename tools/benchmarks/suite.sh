@@ -148,14 +148,11 @@ if want attention; then
 	devs=$($PHPBIN $PHPX $EXT -r 'foreach (Skein\backends()["ggml"] ?? [] as $d) echo $d, "\n";' 2>/dev/null | grep -E '^ggml-(cuda|vulkan|metal)' | awk -F: '!s[$1]++')
 	for dev in $devs; do
 		kind=${dev%%:*}; kind=${kind#ggml-}
-		for qk in 100:100 500:500 1000:1000 1:4001; do
-			for r in $(seq $REPS); do
-				SKEIN_VULKAN_KERNELS=1 SKEIN_TIMING=1 SKEIN_KERNEL_NOCACHE=1 S 300 "$OUT/attn-$kind-$qk.$r" $HERE/attention.php $dev ${qk%:*} ${qk#*:} 
-				cat "$OUT/attn-$kind-$qk.$r.err" > "$OUT/attn-$kind-$qk.$r.txt"; rep attention-$kind attention "$OUT/attn-$kind-$qk.$r.txt"
-			done
+		for r in $(seq $REPS); do
+			SKEIN_VULKAN_KERNELS=1 SKEIN_TIMING=1 SKEIN_KERNEL_NOCACHE=1 S 600 "$OUT/attn-$kind.$r" $HERE/attention.php $dev 100:100,500:500,1000:1000,1:4001
+			cp "$OUT/attn-$kind.$r.err" "$OUT/attn-$kind.$r.txt"; rep attention-$kind attention "$OUT/attn-$kind.$r.txt"
 		done
 	done
 fi
 
-if [ -n "${RAW_ONLY:-}" ]; then for v in $(compgen -v BENCH_); do printf 'export %s=%q\n' $v "${!v}"; done > "$OUT/meta.env"; echo "suite $M run $RUN done (raw only): $(wc -l < "$RAW") figures, $OUT" | tee -a "$OUT/log"; exit 0; fi
 $PHPBIN $HERE/suite.php append "$RAW" && echo "suite $M run $RUN done: $(wc -l < "$RAW") raw figures, $OUT" | tee -a "$OUT/log"
