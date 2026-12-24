@@ -287,6 +287,7 @@ static uint64_t host_memory_left(bool trim)
 
 /* (archs round 10) what the process may still take (sk_host_api.host_memory_left: host_memory_left_api()) */
 uint64_t host_left_now() { return host_memory_left(false); }
+uint64_t host_cap_now() { return host_memory_cap(); }
 
 int kind_of(const sk_backend_device *d, const std::string &dev, bool host)
 {
@@ -397,6 +398,9 @@ struct Stage {
 	pl_target *t = nullptr;
 	BackendRec *be = nullptr;
 	SubProg sub;
+	struct Alias { int32_t out, kind, src; };
+	std::vector<Alias> alias;                  /* (compiler round 20) decompose_stage(): results the stage would hand on that are no computation on its device (out: the
+	                                            * program's step; an input of the stage itself, src: the program's step it comes from, or a captured tensor, src: its param) */
 	std::unique_ptr<Bound> bound;              /* the stage with the named operations its backend does not claim decomposed (sub.p is its program) */
 	std::vector<std::shared_ptr<Prog>> specs;  /* (archs round 10) its decompositions' programs at its inputs' sizes (sub.p points into the last) */
 	std::vector<std::string> named;            /* per named operation of the stage: "op: kernel" or "op: decomposed (reason)" */
@@ -469,6 +473,12 @@ struct PPlan {
 	std::vector<std::unique_ptr<Stage>> stages;
 	std::vector<std::vector<std::unique_ptr<Stage>>> retired;   /* stages of earlier placements: a run may still use them */
 	std::vector<int32_t> last_use;             /* per step: the last stage that reads it (program outputs: past the end) */
+	/* (compiler round 20) steps of no stage: a step that is no computation on the device the plan gave it (a Q8_1 activation's cast pair where the
+	 * numerics resolve to exact: its operand itself) is computed again by the stages that read it, on their devices, from its operands (as a Bool
+	 * is, recomputed()), and a stage left with nothing to hand on is no stage. out_alias: a result of the program that is such a step: the step it
+	 * is (ALIAS_INPUT) or the captured tensor (ALIAS_PARAM) */
+	std::set<int32_t> nostage;
+	std::map<int32_t, std::pair<int, int32_t>> out_alias;
 	std::map<std::pair<BackendRec *, uint32_t>, bool> allow_cache;
 	BackendRec *refused_be = nullptr;          /* build_stages(): the backend that refused a stage it was given (supports()), and the stage's steps */
 	std::vector<int32_t> refused_steps;
@@ -1657,14 +1667,15 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::v
 			else { n.scalar_src[s.index] = -1 - (int32_t)n.fixed.size(); n.fixed.push_back(cur->scalars[s.index]); }
 		}
 	}
+	st->alias.clear();
+	for (size_t k = 0; k < cur->amap.size(); k++) {   /* (compiler round 20) results that are an input or a captured tensor as it is: build_stages() gives them to their readers */
+		const auto &al = cur->amap[k];
+		if (al.kind == ALIAS_INPUT) st->alias.push_back({ sb.out_slot[k], ALIAS_INPUT, n.in_src[al.idx] });
+		else if (al.kind == ALIAS_PARAM && n.param_src[al.idx] >= 0) st->alias.push_back({ sb.out_slot[k], ALIAS_PARAM, n.param_src[al.idx] });
+		else if (al.kind != ALIAS_COMPUTED) return pfail(SK_E_INTERNAL, "placement: an output of stage %u is not computed by it after the decompositions", si);
+	}
+	if (!st->alias.empty()) return pfail(SK_E_VALUE, "placement: an output of stage %u is not computed by it after the decompositions", si);
 	for (size_t k = 0; k < cur->amap.size(); k++) {
-		if (cur->amap[k].kind != ALIAS_COMPUTED && getenv("SKEIN_PLACE_DEBUG")) {
-			std::string ops;
-			for (uint32_t i = 0; i < bp->p.nsteps && ops.size() < 400; i++) { const sk_expr *xe = i < bp->step_expr.size() ? bp->step_expr[i] : nullptr; ops += (xe && bp->steps[i].kind == SK_STEP_OP) ? std::string(op_names[xe->op]) + " " : std::string(bp->steps[i].kind == SK_STEP_INPUT ? "in " : "p "); }
-			fprintf(stderr, "placement: stage %u program (%u steps): %s\n", si, bp->p.nsteps, ops.c_str());
-			for (sk_expr *rx : cur->roots) { std::string d = std::string(op_names[rx->op]); for (uint32_t q = 0; q < rx->n && q < 3; q++) d += std::string(" <- ") + op_names[rx->in[q]->op] + (rx->in[q]->name ? std::string("(") + rx->in[q]->name + ")" : std::string()); fprintf(stderr, "placement: stage %u root: %s\n", si, d.c_str()); }
-		}
-		if (cur->amap[k].kind != ALIAS_COMPUTED) return pfail(SK_E_INTERNAL, "placement: output %zu of stage %u is not computed by it after the decompositions (an alias of %s %d)", k, si, cur->amap[k].kind == ALIAS_INPUT ? "input" : "param", cur->amap[k].idx);
 		n.outputs.push_back(bp->p.outputs[cur->amap[k].idx]);
 		n.out_slot.push_back(sb.out_slot[k]);
 	}
@@ -1686,12 +1697,17 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::v
 /* per stage of a placement (step_stage: each program step's stage, nst stages): its op steps in program order (with the values of earlier stages it
  * computes again, recomputed()) and the steps it hands on; last: per step, the last stage that reads it (nst: a result of the program). Shared by
  * build_stages() and the fit check (stage_fit()) */
-static void stage_sets(const sk_program *p, const int32_t *step_stage, uint32_t nst, std::vector<std::vector<int32_t>> &sets, std::vector<std::vector<int32_t>> &outs, std::vector<int32_t> &last)
+static void stage_sets(const sk_program *p, const int32_t *step_stage, uint32_t nst, std::vector<std::vector<int32_t>> &sets, std::vector<std::vector<int32_t>> &outs, std::vector<int32_t> &last, const PPlan *pl = nullptr)
 {
 	std::vector<bool> is_out(p->nsteps, false);
+	std::vector<int32_t> results;   /* the steps the program's results are (compiler round 20: PPlan::out_alias; -1: an input or a captured tensor itself) */
 
 	last.assign(p->nsteps, -1);
-	for (uint32_t k = 0; k < p->noutputs; k++) is_out[p->outputs[k]] = true;
+	for (uint32_t k = 0; k < p->noutputs; k++) {
+		int32_t o = p->outputs[k];
+		while (pl && o >= 0) { auto it = pl->out_alias.find(o); if (it == pl->out_alias.end()) break; o = it->second.first == ALIAS_INPUT ? it->second.second : -1; }
+		if (o >= 0) { is_out[o] = true; results.push_back(o); }
+	}
 	/* per stage: the values of earlier stages it computes again (recomputed()), with what they are made of that is such a value too */
 	std::vector<std::set<int32_t>> again(nst);
 	for (uint32_t i = 0; i < p->nsteps; i++) {
@@ -1702,7 +1718,8 @@ static void stage_sets(const sk_program *p, const int32_t *step_stage, uint32_t 
 			int32_t o = todo.back();
 			todo.pop_back();
 			int32_t so = step_stage[o];
-			if (so < 0 || so >= si || !recomputed(p, (uint32_t)o) || !again[si].insert(o).second) continue;
+			if (!(pl && pl->nostage.count(o)) && (so < 0 || so >= si || !recomputed(p, (uint32_t)o))) continue;   /* (a step of no stage: computed where it is read) */
+			if (!again[si].insert(o).second) continue;
 			todo.insert(todo.end(), p->steps[o].operands, p->steps[o].operands + p->steps[o].noperands);
 		}
 	}
@@ -1715,7 +1732,7 @@ static void stage_sets(const sk_program *p, const int32_t *step_stage, uint32_t 
 	for (uint32_t si = 0; si < nst; si++)   /* (what the values computed again read: handed over) */
 		for (int32_t i : again[si])
 			for (uint32_t j = 0; j < p->steps[i].noperands; j++) { int32_t o = p->steps[i].operands[j]; if (!again[si].count(o) && last[o] < (int32_t)si) last[o] = (int32_t)si; }
-	for (uint32_t k = 0; k < p->noutputs; k++) last[p->outputs[k]] = (int32_t)nst;
+	for (int32_t o : results) last[o] = (int32_t)nst;
 	sets.assign(nst, {}); outs.assign(nst, {});
 	for (uint32_t si = 0; si < nst; si++) {
 		for (uint32_t i = 0; i < p->nsteps; i++) {
@@ -1813,9 +1830,61 @@ sk_status build_stages(PPlan *pl)
 	std::vector<int32_t> last;
 	std::vector<std::vector<int32_t>> sets, outss;
 
-	stage_sets(p, pl->out.step_stage, pl->out.n, sets, outss, last);
+	/* (compiler round 20) the stages are made first, all of them, and compiled after: a stage that would hand on a value it does not compute (its
+	 * operations are none on its device: decompose_stage()'s alias) gives those steps to the stages that read them (PPlan::nostage), a result of the
+	 * program that is such a step is the value it is (PPlan::out_alias), and a stage left with nothing to hand on is taken out of the plan; then the
+	 * stages are made again. It was an error ("an output of stage N is not computed by it after the decompositions": Qwen4-35B-A3B over ggml-cuda
+	 * and the reference backend, a quantised activation's two casts alone in a stage of the reference backend) */
+	std::vector<std::unique_ptr<Stage>> pre;
+	for (bool again = true; again;) {
+		again = false;
+		pre.clear();
+		stage_sets(p, pl->out.step_stage, pl->out.n, sets, outss, last, pl);
+		for (uint32_t si = 0; si < pl->out.n; ) {   /* stages with nothing to hand on (and no node that is run for what it does) */
+			bool external = false;
+			for (int32_t i : sets[si]) external |= p->steps[i].op == SKOP_EXTERNAL;
+			if (!outss[si].empty() || external || pl->nostage.empty()) { si++; continue; }
+			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s computes nothing there: taken out of the plan\n", si, pl->out.st[si].dev ? pl->out.st[si].dev->name : "host");
+			for (uint32_t q = 0; q < p->nsteps; q++) {
+				if (pl->out.step_stage[q] == (int32_t)si) { pl->out.step_stage[q] = -1; if (p->steps[q].kind == SK_STEP_OP) pl->nostage.insert((int32_t)q); }
+				else if (pl->out.step_stage[q] > (int32_t)si) pl->out.step_stage[q]--;
+			}
+			for (uint32_t j = si + 1; j < pl->out.n; j++) pl->out.st[j - 1] = pl->out.st[j];
+			pl->out.n--;
+			stage_sets(p, pl->out.step_stage, pl->out.n, sets, outss, last, pl);
+		}
+		for (uint32_t si = 0; si < pl->out.n && !again; si++) {
+			std::unique_ptr<Stage> st(new Stage());
+			const pl_stage &ps = pl->out.st[si];
+			if (!ps.host_take) {
+				st->t = ps.dev;
+				st->be = (BackendRec *)st->t->user;
+				if (!st->be) return pfail(SK_E_VALUE, "The simulated device '%s' cannot run a graph (it is for placement() only)", st->t->name);
+				/* the named operations its backend does not claim: their decompositions, for this stage only, and its kernels (decision 45: the stage
+				 * the fit check made and laid out, where it made this one) */
+				auto it = pl->prepared.find(stage_key(st->t, sets[si], outss[si]));
+				if (it != pl->prepared.end() && !it->second->as_planned) { st = std::move(it->second); pl->prepared.erase(it); }
+				else if (sk_status dst = prepare_stage(pl, st.get(), sets[si], outss[si], si, nullptr)) {
+					if (st->alias.empty()) return dst;
+					clear_error();
+					for (const Stage::Alias &a : st->alias) {
+						bool result = false;
+						for (uint32_t k = 0; k < p->noutputs; k++) result |= p->outputs[k] == a.out;
+						for (const auto &oa : pl->out_alias) result |= oa.second.first == ALIAS_INPUT && oa.second.second == a.out;
+						if (result) pl->out_alias[a.out] = { a.kind, a.src };
+						else if (a.kind != ALIAS_INPUT) return pfail(SK_E_INTERNAL, "placement: an output of stage %u is not computed by it after the decompositions", si);
+						if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: step %d of stage %u on %s is no computation there (%s %d as it is): given to its readers\n", a.out, si, st->t->name, a.kind == ALIAS_INPUT ? "step" : "captured tensor", a.src);
+						pl->nostage.insert(a.out);
+						pl->out.step_stage[a.out] = -1;
+					}
+					again = true;
+				}
+			}
+			pre.push_back(std::move(st));
+		}
+	}
 	for (uint32_t si = 0; si < pl->out.n; si++) {
-		std::unique_ptr<Stage> st(new Stage());
+		std::unique_ptr<Stage> st = std::move(pre[si]);
 		pl_stage &ps = pl->out.st[si];
 		const std::vector<int32_t> &set = sets[si], &outs = outss[si];
 
@@ -1837,11 +1906,7 @@ sk_status build_stages(PPlan *pl)
 			stages.push_back(std::move(st));
 			continue;
 		}
-		{   /* the named operations its backend does not claim: their decompositions, for this stage only, and its kernels (decision 45: the stage
-			 * the fit check made and laid out, where it made this one) */
-			auto it = pl->prepared.find(stage_key(st->t, set, outs));
-			if (it != pl->prepared.end() && !it->second->as_planned) { st = std::move(it->second); pl->prepared.erase(it); }
-			else if (sk_status dst = prepare_stage(pl, st.get(), set, outs, si, nullptr)) return dst;
+		{
 			/* (ternary round 8) the stage's weights: its own tensors (folded values, a decomposition's constants) held besides the program's
 			 * params, less the params the folding replaced (read no more) */
 			ps.weights = ps.weights + st->w_own > st->w_gone ? ps.weights + st->w_own - st->w_gone : 0;
@@ -2373,6 +2438,7 @@ sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		if ((st = plan_placement(pl, inputs, scalars, out, ac, in, caps, pl->mode == PL_PLACE_REPLICATE ? PL_PLACE_SINGLE : pl->mode, dmax, dtyp)) != SK_OK) return st;
 		pl_place_free(&pl->out);
 		pl->out = out;
+		pl->nostage.clear(); pl->out_alias.clear();
 		pl->made_caps = caps;
 		pl->planned_extent = in.extent;
 		pl->placed = true;
@@ -2987,9 +3053,22 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 	}
 	{
 		std::map<int32_t, std::vector<DLManagedTensorVersioned *>> shared;   /* a value returned as several outputs: views that share it */
+		std::vector<int32_t> oslot(p->outputs, p->outputs + p->noutputs);   /* (compiler round 20) the step each result is (PPlan::out_alias); -1: an input or a captured tensor as it is (as_is) */
+		std::vector<const DLManagedTensorVersioned *> as_is(p->noutputs, nullptr);
+		for (uint32_t k = 0; k < p->noutputs; k++)
+			for (auto it = pl->out_alias.find(oslot[k]); it != pl->out_alias.end() && !as_is[k]; it = pl->out_alias.find(oslot[k])) {
+				if (it->second.first == ALIAS_PARAM) as_is[k] = params[it->second.second];
+				else if (p->steps[oslot[k] = it->second.second].kind == SK_STEP_INPUT) as_is[k] = inputs[p->steps[oslot[k]].index];
+				if (as_is[k]) oslot[k] = -1;
+			}
 		for (uint32_t k = 0; k < p->noutputs; k++) {
 			if (done_out[k]) continue;   /* written in place by its stage */
-			int32_t slot = p->outputs[k];
+			if (as_is[k]) {   /* (the caller's own tensor: copied into a destination, else a view of it, as a plan of one backend returns it) */
+				if (!outputs[k]) outputs[k] = view_of(as_is[k], [](void *) {}, nullptr);
+				else if ((st = copy_any(nullptr, outputs[k], as_is[k], "output")) != SK_OK) return st;
+				continue;
+			}
+			int32_t slot = oslot[k];
 			DLManagedTensorVersioned *v = env.v[slot];
 			if (!v && !shared.count(slot)) return pfail(SK_E_INTERNAL, "placement: output %u of the program was not produced", k);
 			if (outputs[k]) {
@@ -3000,7 +3079,7 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 			}
 			if (!shared.count(slot)) {
 				int uses = 0;
-				for (uint32_t j = 0; j < p->noutputs; j++) if (p->outputs[j] == slot && !outputs[j]) uses++;
+				for (uint32_t j = 0; j < p->noutputs; j++) if (oslot[j] == slot && !outputs[j]) uses++;
 				shared_view(v, uses, shared[slot]);
 				env.v[slot] = nullptr;
 			}
@@ -3927,5 +4006,6 @@ std::string lookup_kept_words(const sk_program *p, const DLManagedTensorVersione
 
 /* (archs round 10) sk_host_api.host_memory_left */
 uint64_t host_memory_left_api(void) { return host_left_now(); }
+uint64_t host_memory_cap_api(void) { return host_cap_now(); }   /* (compiler round 20: sk_devices()) what the process may hold of host memory in all */
 
 } // namespace sk
