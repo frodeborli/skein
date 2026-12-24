@@ -42,10 +42,24 @@ class Parameters extends Weights
         $keep = $this->master ?? $dtype;
         if (!isset($this->inputs[$name])) {
             foreach ($names as $n) if (isset($this->inputs[$n])) throw new \LogicException("The parameter '$n' is used alone and stacked: read it one way in the model (converted() or stacked()), the training graph has one input for it");
-            $this->values[$name] = ($this->project ?? \Skein\Project::default())->compute(new Contiguous(parent::stacked($names, $keep)));
+            $this->values[$name] = $this->made(parent::stacked($names, $keep));
             $this->inputs[$name] = new Input($name, $keep, $this->values[$name]->shape->toArray());
         }
         return $keep === $dtype ? $this->inputs[$name] : new Cast($this->inputs[$name], $dtype);
+    }
+
+    /**
+     * A parameter's first value: $e (the checkpoint's tensor, converted) as a tensor of its own where the project computes. Computed as a named
+     * model of the project that goes at once, so that its plan goes with it: the plan holds the checkpoint's tensor on the device, and kept for
+     * the request (an Expression's recipe, or the plans a context keeps for graphs that are gone) a trainable Qwen3-0.6B left 2.4 GB of them
+     * on the card beside its 3.0 GB of values.
+     */
+    private function made(Tensor|Expression $e): Tensor
+    {
+        $project = $this->project ?? \Skein\Project::default();
+        $g = new \Skein\Graph(['value' => new Contiguous($e)]);
+        $project->add($g, name: 'a parameter\'s first value');
+        return $project->compute($g)[0];
     }
 
     public function converted(string $name, DType $dtype): Tensor|Expression
@@ -57,7 +71,7 @@ class Parameters extends Weights
         if (isset($this->inputs[$name])) {
             if ($this->inputs[$name]->dtype !== $keep) throw new \LogicException("The parameter '$name' is used as {$this->inputs[$name]->dtype->name} and as {$keep->name}: read it in one dtype (cast() its value where another is needed)");
         } else {
-            $this->values[$name] = ($this->project ?? \Skein\Project::default())->compute(new Contiguous(new Cast($this->get($name), $keep)));
+            $this->values[$name] = $this->made(new Cast($this->get($name), $keep));
             $this->inputs[$name] = new Input($name, $keep, $this->shape($name));
         }
         return $keep === $dtype ? $this->inputs[$name] : new Cast($this->inputs[$name], $dtype);

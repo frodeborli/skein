@@ -2638,6 +2638,20 @@ static bool has_symbolic(const sk_program &p)   /* (an input of unknown type or 
 
 /* the plan of b's program specialised to the shapes of rp's inputs (and the scalars that shape values were computed from), or b's own plan when
  * nothing about the program changes with them */
+/* the key of b's plan for inputs of these shapes (and the scalars sr marks as read for sizes): Bound::spec */
+static std::string spec_signature(const Bound *b, const std::vector<const DLManagedTensorVersioned *> &ins, const std::vector<bool> &sr)
+{
+	std::string sig = "\x01shapes";
+	for (const DLManagedTensorVersioned *t : ins) {
+		char buf[32];
+		snprintf(buf, sizeof buf, ";%d:", t->dl_tensor.ndim);
+		sig += buf;
+		for (int a = 0; a < t->dl_tensor.ndim; a++) { snprintf(buf, sizeof buf, "%" PRId64 ",", t->dl_tensor.shape[a]); sig += buf; }
+	}
+	for (size_t k = 0; k < sr.size(); k++) if (sr[k]) { char buf[48]; snprintf(buf, sizeof buf, ";s%zu=%" PRId64, k, b->scalars[k].i); sig += buf; }
+	return sig;
+}
+
 static std::shared_ptr<Compiled> specialised(sk_graph *g, Bound *b, BackendRec *be, RunPrep &rp)
 {
 	const sk_program *p = &b->prog->p;
@@ -2645,17 +2659,7 @@ static std::shared_ptr<Compiled> specialised(sk_graph *g, Bound *b, BackendRec *
 	std::vector<std::vector<int64_t>> ivs;
 	std::vector<bool> sread;
 	Err perr;
-	auto signature = [&](const std::vector<bool> &sr) {
-		std::string sig = "\x01shapes";
-		for (const DLManagedTensorVersioned *t : rp.ins) {
-			char buf[32];
-			snprintf(buf, sizeof buf, ";%d:", t->dl_tensor.ndim);
-			sig += buf;
-			for (int a = 0; a < t->dl_tensor.ndim; a++) { snprintf(buf, sizeof buf, "%" PRId64 ",", t->dl_tensor.shape[a]); sig += buf; }
-		}
-		for (size_t k = 0; k < sr.size(); k++) if (sr[k]) { char buf[48]; snprintf(buf, sizeof buf, ";s%zu=%" PRId64, k, b->scalars[k].i); sig += buf; }
-		return sig;
-	};
+	auto signature = [&](const std::vector<bool> &sr) { return spec_signature(b, rp.ins, sr); };
 
 	if (b->spec_sread_known) {   /* the plan of a signature seen before: found without going through the program again (a run of a decode step) */
 		auto it = b->spec.find(signature(b->spec_sread));
@@ -4182,8 +4186,6 @@ SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, 
 	std::vector<std::string> opts = graph_options(g);
 	opts.push_back("__backend=\"" + g->backend + "\"");
 	if (!one.empty()) opts.push_back("devices=[\"" + g->backend + ":" + one + "\"]");
-	std::shared_ptr<Compiled> c = plan_for(g->ctx, b, &placer_rec, g->opt_key + g->backend, opts);
-	if (!c) return last_status();
 	std::vector<const DLManagedTensorVersioned *> ins(b->names.size(), nullptr);
 	for (size_t k = 0; k < n; k++) {
 		for (size_t i = 0; i < b->names.size(); i++) {
@@ -4192,6 +4194,16 @@ SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, 
 			else if (inputs[k].value.kind == SK_OPERAND_EXPR && inputs[k].value.u.expr && inputs[k].value.u.expr->op == OP_TENSOR) ins[i] = inputs[k].value.u.expr->tensor;   /* (a binding's tensor as an expression: its sizes) */
 		}
 	}
+	/* (compiler round 17) a graph placed for each shape, asked with inputs of a shape it has run with: that run's plan, with what its stages
+	 * measured. The report was of the program with its sizes unknown, a plan no run uses: its memory a guess, no runs, and under a host
+	 * limit it was refused for the memory the running plan itself holds */
+	std::shared_ptr<Compiled> c;
+	if (n && !ninto && b->spec_sread_known && std::find(ins.begin(), ins.end(), nullptr) == ins.end()) {
+		auto it = b->spec.find(spec_signature(b, ins, b->spec_sread));
+		if (it != b->spec.end() && it->second->be == &placer_rec) c = it->second;
+	}
+	if (!c) c = plan_for(g->ctx, b, &placer_rec, g->opt_key + g->backend, opts);
+	if (!c) return last_status();
 	for (auto &a : ip_at) {   /* (the binding's index -> the program's input of that name) */
 		int32_t of = -1;
 		for (size_t i = 0; a.first >= 0 && i < b->names.size(); i++) if (inputs[a.first].name && b->names[i] == inputs[a.first].name) of = (int32_t)i;

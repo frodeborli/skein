@@ -2319,6 +2319,8 @@ static void release_over_cap(PPlan *pl)
 		k.struct_size = sizeof k;
 		if (ps.host_take || !sg->plan || ps.usable == UINT64_MAX || !ps.usable || !has_kinds(sg->be) || sg->be->b.plan_memory_kinds(sg->be->b.state, sg->plan, &k) != SK_OK) continue;
 		held[ps.dev] += k.weights + ps.pstate + k.working;
+		for (const auto *kept : { &sg->keep_in, &sg->keep_out })   /* (compiler round 17) and the stage's own copies of what it takes from and hands to other stages, in its device's memory */
+			for (const DLManagedTensorVersioned *t : *kept) if (t && !device_is_host(t->dl_tensor.device)) held[ps.dev] += dl_bytes(t);
 	}
 	for (uint32_t i = 0; i < pl->out.n && i < pl->stages.size(); i++) {
 		Stage *sg = pl->stages[i].get();
@@ -2644,6 +2646,27 @@ DLManagedTensorVersioned *borrowed(DLManagedTensorVersioned *t)
 	return r;
 }
 
+/* (compiler round 17) host memory for a stage's result of step s (its dtype and sizes; the same memory every run: Stage::keep_out), or NULL
+ * where the sizes are not known or the dtype is not whole bytes an element */
+static DLManagedTensorVersioned *host_result(const sk_step &s)
+{
+	struct HostOut { DLManagedTensorVersioned m; int64_t shape[SK_MAX_NDIM]; };
+	sk_dtype_info di;
+	if (s.ndim < 0 || s.ndim > SK_MAX_NDIM || sk_dtype_describe((sk_dtype)s.dtype, &di) != SK_OK || !di.size || di.block_elems) return nullptr;
+	uint64_t n = 1;
+	for (int a = 0; a < s.ndim; a++) { if (s.dims[a] < 0) return nullptr; n *= (uint64_t)s.dims[a]; }
+	HostOut *h = new HostOut();
+	memset(&h->m, 0, sizeof h->m);
+	if (!(h->m.dl_tensor.data = malloc((size_t)std::max<uint64_t>(n * di.size, 1)))) { delete h; return nullptr; }
+	for (int a = 0; a < s.ndim; a++) h->shape[a] = s.dims[a];
+	h->m.version.major = DLPACK_MAJOR_VERSION; h->m.version.minor = DLPACK_MINOR_VERSION;
+	h->m.dl_tensor.device = { kDLCPU, 0 }; h->m.dl_tensor.ndim = s.ndim; h->m.dl_tensor.shape = h->shape;
+	sk_dtype_to_dlpack((sk_dtype)s.dtype, &h->m.dl_tensor.dtype);
+	h->m.manager_ctx = h;
+	h->m.deleter = [](DLManagedTensorVersioned *m) { free(m->dl_tensor.data); delete (HostOut *)m->manager_ctx; };
+	return &h->m;
+}
+
 sk_status run_stage(PPlan *pl, const std::vector<Stage *> &stages, uint32_t si, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars,
 	DLManagedTensorVersioned **outputs, std::vector<bool> &done_out, Env &env)
 {
@@ -2709,13 +2732,25 @@ sk_status run_stage(PPlan *pl, const std::vector<Stage *> &stages, uint32_t si, 
 		for (int a = 0; a < os.ndim; a++) if (os.dims[a] < 0) known = false;
 		for (uint32_t j = 0; j < p->noutputs && known; j++) if (p->outputs[j] == sp.out_slot[k] && !outputs[j]) known = false;   /* handed to the caller: its own */
 		keep[k] = known;
+		/* (compiler round 17) a result that only stages on other devices read is computed into host memory, where they take it from (a later
+		 * GPU stage uploads it as any host input): kept in this device's memory it was held there between runs beside the stage's working
+		 * memory, which no plan counted (a capped Qwen3-0.6B training step whose updates run on the CPU: 1.5 GB of gradients on a card planned
+		 * to hold 9.5 GB), and each run copied it once more on the device before it went down */
+		bool away = known && !st->keep_out[k], read = false;
+		for (uint32_t j = si + 1; j < stages.size() && away; j++)
+			for (int32_t src : stages[j]->sub.in_src) if (src == sp.out_slot[k]) { read = true; if (stages[j]->t == st->t) away = false; }
+		for (uint32_t j = 0; j < p->noutputs && away; j++) if (p->outputs[j] == sp.out_slot[k] && !device_is_host(outputs[j]->dl_tensor.device)) away = false;   /* (copied to a destination on a device: from the device's memory) */
+		if (away && read) st->keep_out[k] = host_result(os);
 		if (known && st->keep_out[k]) outs[k] = st->keep_out[k];
 		if (getenv("SKEIN_PLACE_DEBUG") && pl->runs == 1 && !known) fprintf(stderr, "placement: stage %u output %zu (%s, %d dims) is not kept\n", si, k, os.op_name ? os.op_name : "?", os.ndim);
 	}
 	if (rs == SK_OK) {
 		if (st->t->kind != PL_CPU) {   /* host memory a GPU stage takes (its backend uploads it) and results it hands to host memory */
 			for (const DLManagedTensorVersioned *t : ins) if (device_is_host(t->dl_tensor.device)) pl->hd_bytes += dl_bytes(t);
-			for (size_t k = 0; k < outs.size(); k++) if (outs[k] && device_is_host(outs[k]->dl_tensor.device)) pl->hd_bytes += dl_bytes(outs[k]);
+			for (size_t k = 0; k < outs.size(); k++) if (outs[k] && device_is_host(outs[k]->dl_tensor.device)) {
+				pl->hd_bytes += dl_bytes(outs[k]);
+				if (direct[k] < 0 && outs[k] == st->keep_out[k]) { pl->moves++; pl->moved_bytes += dl_bytes(outs[k]); }   /* (a hand-over, made by the stage's run: its time is the stage's) */
+			}
 		}
 		clear_error();
 		rs = st->be->b.run(st->be->b.state, st->plan, ps.data(), ins.data(), sc.data(), outs.data());

@@ -314,6 +314,34 @@ t('placement() with $into (widen round 15): a result a run writes into its input
     try { $p->placement($g, ['x' => $x], ['z' => $x]); check(false, 'an unknown output: no error'); } catch (Throwable $e) { check(str_contains($e->getMessage(), "Unknown output 'z'"), get_class($e) . ': ' . $e->getMessage()); }
 });
 
+t('trainable parameters leave only their values on the device (compiler round 17). Each first value was computed by a one-off recipe whose plan held the checkpoint\'s tensor on the device, and the plan stayed for the request: a trainable Qwen3-0.6B left 2.4 GB of them on the card beside its 3.0 GB of values, on a card capped at 12.31 GB for the training step', function () {
+    $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => str_starts_with($d, 'ggml-cuda')));
+    $held = function () { foreach (explode("\n", (string)@shell_exec('nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>/dev/null')) as $l) { $f = array_map('trim', explode(',', $l)); if (count($f) == 2 && (int)$f[0] === getmypid()) return (int)$f[1] * 1048576; } return 0; };
+    if (!$gpu) { echo "     (skipped: needs ggml-cuda)\n"; return; }
+    $project = new Skein\Project(["ggml:$gpu[0]"]);
+    $project->compute(new Skein\Tanh(Buffers\Buffer::fromString(pack('g*', 1, 2))->view(DType::Float32, [2])));   // (the device's context is made)
+    $before = $held();
+    if (!$before) { echo "     (skipped: nvidia-smi does not list this process)\n"; return; }
+    $dir = sys_get_temp_dir() . '/skein-params-' . getmypid();
+    @mkdir($dir);
+    $N = 1 << 23;   // 32 MB a tensor in Float32
+    $w = [];
+    foreach (['a', 'b', 'c'] as $i => $n) $w[$n] = Buffers\Buffer::fromString(str_repeat(pack('g*', 0.5 + $i, -1.0), $N >> 1))->view(DType::Float32, [$N >> 10, 1 << 10]);
+    Skein\safetensors\save($w, "$dir/model.safetensors");
+    try {
+        $p = new Skein\train\Parameters($dir);
+        $p->project = $project;
+        foreach ($w as $n => $_) $p->converted($n, DType::Float32);
+        $values = array_sum(array_map(fn($v) => $v->buffer->byteLength, $p->values));
+        $used = $held() - $before;
+        check(count($p->values) === 3 && !$p->values['b']->buffer->device->hostAccessible, 'three values on the device');
+        check(abs($p->values['c'][5][0] - 2.5) < 1e-6 && abs($p->values['c'][5][1] + 1.0) < 1e-6, 'the checkpoint\'s numbers');
+        check($used <= 1.25 * $values + (16 << 20), sprintf('the card holds %.0f MiB for %.0f MiB of values', $used / 1048576, $values / 1048576));
+    } finally {
+        @unlink("$dir/model.safetensors"); @rmdir($dir);
+    }
+});
+
 t('training over two devices (compiler round 16): the optimizer\'s state lives where the plan reads it. Made beside its value on the first GPU, the moments of an update the plan gave to the CPU stayed on the card: a capped Qwen3-0.6B step moved 8.5 GB through the host every step (14.2 s; 6.7 s with the moments on the CPU) and the card held 5 GB more than the plan counted. A 12-layer llama with its updates pinned to the CPU: after the first step every moment is on the CPU, a step hands over no more than the values and their gradients, and the losses are those of one device', function () {
     $ggml = Skein\backends()['ggml'] ?? [];
     $gpu = array_values(array_filter($ggml, fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));
