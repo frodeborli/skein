@@ -67,7 +67,8 @@ git -C "$W" diff --quiet "$COMMIT" HEAD -- . ':(exclude)tools/benchmarks' ':(exc
 read -r BC BDIRTY < "$BUILD/SOURCE" || die "$BUILD has no SOURCE record: not built by the suite's build"
 [ "$BC" = "$COMMIT" ] || die "the build $BUILD is from $BC, not $COMMIT"
 [ "$BDIRTY" = 0 ] || die "the build $BUILD was made with $BDIRTY changed files"
-export BENCH_COMMIT=$COMMIT BENCH_DIRTY=$BDIRTY
+GGMLPIN=$(sed -n 's/^GGML_COMMIT=\([0-9a-f]\{9\}\).*/\1/p' "$W/tools/pie/native.sh"); [ -n "$GGMLPIN" ] || die "no GGML_COMMIT in tools/pie/native.sh"
+export BENCH_COMMIT=$COMMIT BENCH_DIRTY=$BDIRTY BENCH_GGML=$GGMLPIN
 SKEIN_STD=$W/bindings/php/skein-std
 export SKEIN_DEVICE SKEIN_STD SKEIN_PROFILE=none SKEIN_PLUGIN_PATH=$BUILD/cmake/plugins/ggml/libskein-backend-ggml.so
 export SKEIN_CACHE_DIR=$CACHE/core SKEIN_STD_CACHE_DIR=$CACHE/std SKEIN_IREE_CACHE_DIR=$CACHE/iree
@@ -78,6 +79,9 @@ sk() {   # sk <secs> <log> <php args...>: one Skein process, then the check that
 	BENCH_MAPS=$maps launch $s $PHPBIN $PHPX $EXT "$@" > "$log" 2> "$log.err"; local rc=$?
 	[ -f "$maps" ] || { echo "suite: $log: no library record (rc $rc)" >&2; return 1; }
 	LIBS=$($PHPBIN $HERE/suite.php maps "$maps" "$BUILD" $ALLOWED) || die "FRESHNESS CHECK FAILED in $log: not the build under test"
+	# the ggml the tree pins (tools/pie/native.sh GGML_COMMIT): the loaded libggml-base must carry that commit
+	local gb; gb=$(printf '%s\n' $LIBS | grep -m1 'libggml-base')
+	[ -n "$gb" ] && grep -aq "$GGMLPIN" "$gb" || die "FRESHNESS CHECK FAILED in $log: the ggml loaded ($gb) is not the tree's pin ${GGMLPIN}"
 	return $rc
 }
 BENCH_LIBS=""

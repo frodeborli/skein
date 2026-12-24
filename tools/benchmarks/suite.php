@@ -95,7 +95,7 @@ if ($cmd === 'append') {
         $v = array_column($rs, 'value'); sort($v); $c = count($v);
         $med = $c % 2 ? $v[intdiv($c, 2)] : ($v[$c / 2 - 1] + $v[$c / 2]) / 2;
         $spread = $med != 0 ? ($v[$c - 1] - $v[0]) / abs($med) : 0;
-        $line = ['commit' => $e('COMMIT'), 'dirty' => (int)$e('DIRTY', '0'), 'machine' => $e('MACHINE'), 'device' => $e('DEVICE'), 'driver' => $e('DRIVER'), 'libs' => $e('LIBS'),
+        $line = ['commit' => $e('COMMIT'), 'dirty' => (int)$e('DIRTY', '0'), 'machine' => $e('MACHINE'), 'device' => $e('DEVICE'), 'driver' => $e('DRIVER'), 'libs' => $e('LIBS'), 'ggml' => $e('GGML'),
             'benchmark' => $rs[0]['benchmark'], 'metric' => $rs[0]['metric'], 'value' => round($med, 4), 'unit' => $rs[0]['unit'], 'repetitions' => $c, 'spread' => round($spread, 4),
             'values' => array_column($rs, 'value'), 'date' => date('c'), 'run' => $e('RUN')];
         $prev = null;
