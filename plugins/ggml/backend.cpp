@@ -624,6 +624,8 @@ ggml_type gtype(int dt)
 	case SK_Q1_0: return GGML_TYPE_Q1_0;
 #endif
 	case SK_IQ4_NL: return GGML_TYPE_IQ4_NL;
+	case SK_IQ4_XS: return GGML_TYPE_IQ4_XS;
+	case SK_IQ3_S: return GGML_TYPE_IQ3_S;
 	}
 	return GGML_TYPE_COUNT;
 }

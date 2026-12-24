@@ -116,12 +116,14 @@ typedef enum sk_dtype {
  * Q2_0, Q1_0 and IQ4_NL are ggml's too (ggml 1.0 and later): Q2_0 blocks of 64 with one Float16 scale d and 2 bits a value (element j in bits
  * 2 (j % 4) of byte j / 4), the value (q - 1) d, q 0..3, so -d, 0, d, 2d: ternary weights (-1, 0, +1) are q 0..2. Q1_0 blocks of 128 with d and
  * one bit a value (bit j % 8 of byte j / 8): +d or -d. IQ4_NL blocks of 32 with d and nibbles laid out as Q4_0's, the value
- * kvalues_iq4nl[q] d (a fixed table of 16 int8). */
-	SK_Q4_0, SK_Q4_1, SK_Q5_0, SK_Q8_0, SK_Q4_K, SK_Q5_K, SK_Q6_K, SK_Q8_1, SK_MXFP4, SK_NVFP4, SK_Q2_0, SK_Q1_0, SK_IQ4_NL,
+ * kvalues_iq4nl[q] d (a fixed table of 16 int8).
+ * IQ4_XS and IQ3_S are ggml's blocks of 256: IQ4_XS d, 16 bits of high scale bits, 4 bytes of low scale nibbles and 128 bytes of nibbles (136 bytes; 8 sub-blocks of 32
+ * with a 6-bit scale, (ls - 32) d kvalues_iq4nl[q]); IQ3_S d, 64 bytes qs, 8 qh, 32 signs and 4 scale bytes (110 bytes; 3-bit magnitudes from a codebook of 512 entries of 4, signs in bits). */
+	SK_Q4_0, SK_Q4_1, SK_Q5_0, SK_Q8_0, SK_Q4_K, SK_Q5_K, SK_Q6_K, SK_Q8_1, SK_MXFP4, SK_NVFP4, SK_Q2_0, SK_Q1_0, SK_IQ4_NL, SK_IQ4_XS, SK_IQ3_S,
 	SK_DTYPE_COUNT
 } sk_dtype;
 #define SK_DLPACK_QUANT 0xC0
-#define SK_DTYPE_IS_QUANT(t) ((t) >= SK_Q4_0 && (t) <= SK_IQ4_NL)
+#define SK_DTYPE_IS_QUANT(t) ((t) >= SK_Q4_0 && (t) <= SK_IQ3_S)
 
 SK_API const char *sk_dtype_name(sk_dtype t);                       /* "float8_e4m3fn" */
 SK_API sk_status sk_dtype_from_dlpack(DLDataType d, sk_dtype *out);

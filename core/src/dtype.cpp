@@ -4,6 +4,7 @@
  * A loop with a switch per element: simple and exact, not fast. */
 #include "dtype.h"
 #include "codec.h"
+#include "iq3s_grid.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -57,6 +58,8 @@ const DTypeDesc dtypes[SK_DTYPE_COUNT] = {
 	{ "Q2_0", "q2_0", K_FLOAT, 2, 0, SK_DLPACK_QUANT + 10, 64, 18 },
 	{ "Q1_0", "q1_0", K_FLOAT, 1, 0, SK_DLPACK_QUANT + 11, 128, 18 },
 	{ "IQ4_NL", "iq4_nl", K_FLOAT, 4, 0, SK_DLPACK_QUANT + 12, 32, 18 },
+	{ "IQ4_XS", "iq4_xs", K_FLOAT, 4, 0, SK_DLPACK_QUANT + 13, 256, 136 },
+	{ "IQ3_S", "iq3_s", K_FLOAT, 3, 0, SK_DLPACK_QUANT + 14, 256, 110 },
 };
 
 static const double E2M1[16] = { 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6 };
@@ -104,6 +107,21 @@ static double quant_get(int dt, const uint8_t *base, int64_t i)
 		static const int8_t kv[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
 		int q = j < 16 ? (b[2 + j] & 15) : (b[2 + j - 16] >> 4);
 		return (float)(kv[q] * h(0));
+	}
+	case SK_IQ4_XS: {   /* d, scales_h (16 bits), scales_l (4 bytes), 128 bytes: sub-block ib of 32 (low nibbles the first 16): (ls - 32) d kvalues[q], ls 6 bits */
+		static const int8_t kv[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+		int ib = (int)(j / 32), r = (int)(j % 32);
+		int ls = ((b[4 + ib / 2] >> (4 * (ib % 2))) & 0xf) | ((((b[2] | b[3] << 8) >> (2 * ib)) & 3) << 4);
+		int q = r < 16 ? (b[8 + ib * 16 + r] & 15) : (b[8 + ib * 16 + r - 16] >> 4);
+		return (float)(h(0) * (ls - 32) * kv[q]);
+	}
+	case SK_IQ3_S: {   /* d, qs (64), qh (8), signs (32), scales (4): pairs of sub-blocks of 32 share a scale byte (low nibble the first): d (1 + 2 s), grid(qs | qh bit) * sign */
+		int ib = (int)(j / 32), p = ib / 2, hf = ib % 2, r = (int)(j % 32), l = r / 8, e = r % 8, k = e / 4, jj = e % 4;
+		const uint8_t *qs = b + 2, *qh = b + 66, *sg = b + 74, *sc = b + 106;
+		int hi = k == 0 ? ((qh[ib] << (8 - 2 * l)) & 256) : ((qh[ib] << (7 - 2 * l)) & 256);
+		uint32_t g = iq3s_grid[qs[p * 16 + hf * 8 + 2 * l + k] | hi];
+		float db = h(0) * (1 + 2 * (hf ? sc[p] >> 4 : sc[p] & 0xf));
+		return (float)(db * (float)((g >> (8 * jj)) & 255) * ((sg[ib * 4 + l] >> e) & 1 ? -1.f : 1.f));
 	}
 	case SK_Q4_K: {   /* d, dmin, 12 bytes of 6-bit scales and mins for 8 sub-blocks of 32, 128 bytes: chunks of 64 elements, the low nibbles the first 32 */
 		const uint8_t *sc = b + 4, *qs = b + 16;
@@ -224,7 +242,7 @@ void load(int dt, const uint8_t *p, int64_t i, wide *w)
 	case SK_BCOMPLEX32: w->cls = K_COMPLEX; w->re = buf_dec_BFLOAT16(ld<uint16_t>(p + i * 4)); w->im = buf_dec_BFLOAT16(ld<uint16_t>(p + i * 4 + 2)); return;
 	case SK_COMPLEX64: w->cls = K_COMPLEX; w->re = ld<float>(p + i * 8); w->im = ld<float>(p + i * 8 + 4); return;
 	case SK_COMPLEX128: w->cls = K_COMPLEX; w->re = ld<double>(p + i * 16); w->im = ld<double>(p + i * 16 + 8); return;
-	case SK_Q4_0: case SK_Q4_1: case SK_Q5_0: case SK_Q8_0: case SK_Q4_K: case SK_Q5_K: case SK_Q6_K: case SK_Q8_1: case SK_MXFP4: case SK_NVFP4: case SK_Q2_0: case SK_Q1_0: case SK_IQ4_NL: w->cls = K_FLOAT; w->re = quant_get(dt, p, i); return;
+	case SK_Q4_0: case SK_Q4_1: case SK_Q5_0: case SK_Q8_0: case SK_Q4_K: case SK_Q5_K: case SK_Q6_K: case SK_Q8_1: case SK_MXFP4: case SK_NVFP4: case SK_Q2_0: case SK_Q1_0: case SK_IQ4_NL: case SK_IQ4_XS: case SK_IQ3_S: w->cls = K_FLOAT; w->re = quant_get(dt, p, i); return;
 	}
 }
 

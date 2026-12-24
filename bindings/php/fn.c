@@ -2181,7 +2181,9 @@ static void dequantize_blocks_impl(zend_object *t, zend_string *fmt, HashTable *
 	else if (zend_string_equals_literal(fmt, "q2_0")) dt = SK_Q2_0;
 	else if (zend_string_equals_literal(fmt, "q1_0")) dt = SK_Q1_0;
 	else if (zend_string_equals_literal(fmt, "iq4_nl")) dt = SK_IQ4_NL;
-	else { zend_argument_value_error(2, "must be one of q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k, mxfp4, nvfp4, q2_0, q1_0, iq4_nl"); RETURN_THROWS(); }
+	else if (zend_string_equals_literal(fmt, "iq4_xs")) dt = SK_IQ4_XS;
+	else if (zend_string_equals_literal(fmt, "iq3_s")) dt = SK_IQ3_S;
+	else { zend_argument_value_error(2, "must be one of q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k, mxfp4, nvfp4, q2_0, q1_0, iq4_nl, iq4_xs, iq3_s"); RETURN_THROWS(); }
 	ZEND_HASH_FOREACH_VAL(shape, z) {
 		if (nd == SK_MAX_NDIM || Z_TYPE_P(z) != IS_LONG || Z_LVAL_P(z) < 0) { zend_argument_value_error(3, "must be a list of at most %d sizes", SK_MAX_NDIM); RETURN_THROWS(); }
 		dims[nd++] = Z_LVAL_P(z);
@@ -2242,7 +2244,9 @@ ZEND_FUNCTION(Skein_quantized)
 	else if (zend_string_equals_literal(fmt, "q2_0")) dt = SK_Q2_0;
 	else if (zend_string_equals_literal(fmt, "q1_0")) dt = SK_Q1_0;
 	else if (zend_string_equals_literal(fmt, "iq4_nl")) dt = SK_IQ4_NL;
-	else { zend_argument_value_error(2, "must be one of q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k, mxfp4, nvfp4, q2_0, q1_0, iq4_nl"); RETURN_THROWS(); }
+	else if (zend_string_equals_literal(fmt, "iq4_xs")) dt = SK_IQ4_XS;
+	else if (zend_string_equals_literal(fmt, "iq3_s")) dt = SK_IQ3_S;
+	else { zend_argument_value_error(2, "must be one of q4_0, q4_1, q5_0, q8_0, q4_k, q5_k, q6_k, mxfp4, nvfp4, q2_0, q1_0, iq4_nl, iq4_xs, iq3_s"); RETURN_THROWS(); }
 	ZEND_HASH_FOREACH_VAL(shape, z) {
 		if (nd == SK_MAX_NDIM || Z_TYPE_P(z) != IS_LONG || Z_LVAL_P(z) < 0) { zend_argument_value_error(3, "must be a list of at most %d sizes", SK_MAX_NDIM); RETURN_THROWS(); }
 		dims[nd++] = Z_LVAL_P(z);
