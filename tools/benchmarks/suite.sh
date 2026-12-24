@@ -67,7 +67,7 @@ git -C "$W" diff --quiet "$COMMIT" HEAD -- . ':(exclude)tools/benchmarks' ':(exc
 read -r BC BDIRTY < "$BUILD/SOURCE" || die "$BUILD has no SOURCE record: not built by the suite's build"
 [ "$BC" = "$COMMIT" ] || die "the build $BUILD is from $BC, not $COMMIT"
 [ "$BDIRTY" = 0 ] || die "the build $BUILD was made with $BDIRTY changed files"
-GGMLPIN=$(sed -n 's/^GGML_COMMIT=\([0-9a-f]\{9\}\).*/\1/p' "$W/tools/pie/native.sh"); [ -n "$GGMLPIN" ] || die "no GGML_COMMIT in tools/pie/native.sh"
+GGMLPIN=$(sed -n 's/^GGML_COMMIT=\([0-9a-f]\{7\}\).*/\1/p' "$W/tools/pie/native.sh"); [ -n "$GGMLPIN" ] || die "no GGML_COMMIT in tools/pie/native.sh"
 export BENCH_COMMIT=$COMMIT BENCH_DIRTY=$BDIRTY BENCH_GGML=$GGMLPIN
 SKEIN_STD=$W/bindings/php/skein-std
 export SKEIN_DEVICE SKEIN_STD SKEIN_PROFILE=none SKEIN_PLUGIN_PATH=$BUILD/cmake/plugins/ggml/libskein-backend-ggml.so
