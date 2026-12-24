@@ -10357,9 +10357,22 @@ sk_status g_transfer(void *, const DLManagedTensorVersioned *src, const char *ds
 		if (sk_dtype_from_dlpack(src->dl_tensor.dtype, &sd) != SK_OK) return fail(SK_E_UNSUPPORTED, "ggml: a tensor of a DLPack dtype it does not know");
 		dt = sd;
 		if (gtype(dt) == GGML_TYPE_COUNT) return fail(SK_E_UNSUPPORTED, "ggml: no ggml type for dtype %d", dt);
-		if (src->dl_tensor.ndim > SK_MAX_NDIM || !contiguous(src->dl_tensor)) return fail(SK_E_UNSUPPORTED, "ggml: a tensor with gaps");
+		/* (compiler round 20, issue #24) a host tensor of one element repeated (a broadcast view: every stride 0) is written in the device's memory a piece
+		 * at a time: zeroed state made on its device, never whole in host memory (32 slots of a 27B's state, 26 GB, were) */
+		bool repeated = !sg && src->dl_tensor.device.device_type == kDLCPU && src->dl_tensor.strides && src->dl_tensor.ndim <= SK_MAX_NDIM && src->dl_tensor.dtype.bits % 8 == 0;
+		for (int i = 0; repeated && i < src->dl_tensor.ndim; i++) if (src->dl_tensor.shape[i] > 1 && src->dl_tensor.strides[i] != 0) repeated = false;
+		if (src->dl_tensor.ndim > SK_MAX_NDIM || (!repeated && !contiguous(src->dl_tensor))) return fail(SK_E_UNSUPPORTED, "ggml: a tensor with gaps");
 		GT *n = gt_new(d, dt, src->dl_tensor.ndim, src->dl_tensor.shape);
 		if (!n) return fail(SK_E_OUT_OF_MEMORY, "ggml: no memory on %s", dst_device);
+		if (repeated) {
+			const size_t es = ggml_type_size(n->t->type), total = ggml_nbytes(n->t);   /* (the element as the plugin holds it: an Int64 as Int32) */
+			const uint8_t *e = (const uint8_t *)src->dl_tensor.data + src->dl_tensor.byte_offset;
+			if (total != (size_t)numel(src->dl_tensor) * es || (held(dt) == dt && es != (size_t)src->dl_tensor.dtype.bits / 8 * src->dl_tensor.dtype.lanes)) { n->m.deleter(&n->m); return fail(SK_E_UNSUPPORTED, "ggml: a tensor with gaps"); }
+			std::vector<uint8_t> piece(std::min<size_t>(total, std::max<size_t>(es, ((size_t)16 << 20) / es * es)));
+			if (held(dt) == dt) memcpy(piece.data(), e, es); else convert_rows(dt, e, held(dt), piece.data(), 1, 1);
+			for (size_t o = es; o < piece.size(); o += es) memcpy(piece.data() + o, piece.data(), es);
+			for (size_t o = 0; o < total; o += piece.size()) ggml_backend_tensor_set(n->t, piece.data(), o, std::min(piece.size(), total - o));
+		} else
 		if (sg) { ggml_backend_tensor_copy(sg->t, n->t); n->layout = sg->layout; }
 		else if (src->dl_tensor.device.device_type == kDLCPU) {
 			set_held(n->t, dt, (const uint8_t *)src->dl_tensor.data + src->dl_tensor.byte_offset, last_dim(src->dl_tensor));

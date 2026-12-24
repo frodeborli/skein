@@ -185,3 +185,25 @@ t('generator: without a pause target the pass times are not read while others de
     }
     check($read === ['none' => false, 'target' => true], 'the pass times read: ' . json_encode($read));
 });
+
+/* (compiler round 20, issue #24) a Generator's state is made where it lives: on a device as zeros written there (CausalLM::newState()'s $on), never as
+ * host Buffers that are moved. Every slot's pools were in host memory at once while a model loaded: 32 slots of Qwen3.8-27B (context 10240), 26 GB,
+ * killed under MemoryMax=20G. Here the tiny model with 16 slots of 16384 tokens on a GPU: the most the process held (VmHWM) grows by a fraction of
+ * the pools' size, and the tokens are those of the model on ggml-cpu */
+t('generator: slot pools are made on their device, not in host memory first (issue #24)', function () {
+    $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-cpu')))[0] ?? null;
+    $hwm = fn() => (int)preg_replace('/\D/', '', explode("\n", (string)strstr((string)@file_get_contents('/proc/self/status'), 'VmHWM'))[0]) >> 10;
+    if (!$gpu || !$hwm()) { echo "     (skipped: needs a ggml GPU device and /proc)\n"; return; }
+    $tokens = fn($g) => iterator_to_array($g->generate([7, 8, 9, 10], 6), false);
+    $m = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', project: new Skein\Project([$gpu], backend: 'ggml'), slots: 32);
+    $tokens(new Skein\models\Generator($m, 64, ['backend' => 'ggml', 'device' => $gpu]));   // (the device's context and its libraries: held before the measurement)
+    $before = $hwm();
+    $g = new Skein\models\Generator($m, 32768, ['backend' => 'ggml', 'device' => $gpu]);
+    $grew = $hwm() - $before;
+    $bytes = 0;
+    foreach ((new ReflectionProperty($g, 'state'))->getValue($g) as $t) $bytes += array_product($t->shape->toArray()) * $t->dtype->byteSize();
+    check($bytes >= 256 << 20, sprintf('the pools are large enough to tell: %d MB', $bytes >> 20));
+    check($grew < ($bytes >> 20) / 4, sprintf('host memory grew by %d MB for %d MB of pools', $grew, $bytes >> 20));
+    $cpu = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', project: new Skein\Project(['ggml-cpu:0'], backend: 'ggml'), slots: 2);
+    check($tokens($g) === $tokens(new Skein\models\Generator($cpu, 256, ['backend' => 'ggml', 'device' => 'ggml-cpu:0'])), 'the tokens are those of the model on ggml-cpu');
+});

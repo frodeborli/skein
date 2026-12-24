@@ -262,8 +262,11 @@ final class Generator
         if (isset($opts['devices'])) {
             // placement: every state lives on the device of the stage that reads it and is updated in place there (no state crosses between host and device per step)
             $this->graph = $this->made(static fn(CausalLM $m, self $g) => $m->decoder($g->cacheLen, $g->embedInGraph, $g->sampleK), $options['backend'] ?? 'auto', $opts);
-            $this->state = $model->newState($this->cacheLen);   // the plan for the tensors the runs will take
-            $planInputs = ['position' => self::scalar(0)] + $this->state + ($this->embedInGraph ? ['tokens' => self::scalar(0)] : []);
+            // the plan for the tensors the runs will take (only their sizes count: views of one buffer as large as the largest state)
+            $spec = $model->stateSpec($this->cacheLen);
+            $buf = new Buffer(max(array_map(fn(array $s) => max(1, (int)array_product($s[1])) * $s[0]->byteSize(), $spec)));
+            $planInputs = ['position' => self::scalar(0)] + array_map(fn(array $s) => $buf->view($s[0], $s[1]), $spec) + ($this->embedInGraph ? ['tokens' => self::scalar(0)] : []);
+            unset($buf);
             $plan = $this->project->placement($this->graph, $planInputs);
             $at = fn(array $i) => self::deviceOf($i['backend'], $i['device']);
             foreach (array_keys($model->newState(1)) as $k) {
@@ -274,14 +277,10 @@ final class Generator
         } else {
             $this->graph = $this->made(static fn(CausalLM $m, self $g) => $m->decoder($g->cacheLen, $g->embedInGraph, $g->sampleK), $backend, $opts);
         }
-        $this->state ??= $model->newState($this->cacheLen);
-        foreach ($this->state as $k => $t) {
-            $d = array_key_exists($k, $stateDev) ? $stateDev[$k] : $this->device;
-            if ($d) {
-                $this->state[$k] = $t->to($d);
-            }
-            $stateDev[$k] = $d;
+        foreach (array_keys($model->stateSpec($this->cacheLen)) as $k) {
+            $stateDev[$k] = array_key_exists($k, $stateDev) ? $stateDev[$k] : $this->device;
         }
+        $this->state = $model->newState($this->cacheLen, null, $stateDev);   // (each made where it lives: CausalLM::newState())
         $this->io = null;
         $dev = fn(Tensor $t) => $this->io ? $t->to($this->io) : $t;
         $this->tokenT = self::scalar(0);   // (host memory: a table only looked up in stays there, and libskein looks the rows up on the host before the run; a table on the device gets the 8 bytes uploaded with the run)
@@ -338,7 +337,7 @@ final class Generator
         $this->graph = $this->made(static fn(CausalLM $m, self $g) => $m->speculative($g->cacheLen, $k, $g->mtpDraft), $backend, $opts);
         $spec = $this->model->speculativeStateSpec($this->cacheLen);
         $dev = fn(Tensor $t) => $this->device ? $t->to($this->device) : $t;
-        $this->state = array_map($dev, $this->model->newState($this->cacheLen, $spec));
+        $this->state = $this->model->newState($this->cacheLen, $spec, array_fill_keys(array_keys($spec), $this->device));
         $this->tokenT = $dev(self::scalar(0, $k + 1));
         $this->positionT = $dev(self::scalar(0));
         $this->fixedT = $dev(self::scalar(0));
@@ -700,11 +699,8 @@ final class Generator
             $plan = $this->project->placement($this->graph, $this->slotPlanInputs($slots));
             foreach (array_keys($spec) as $k) $stateDev[$k] = isset($plan['inputs'][$k]) ? self::deviceOf($plan['inputs'][$k]['backend'], $plan['inputs'][$k]['device']) : null;
         }
-        $this->state = [];
-        foreach ($this->model->newState($this->cacheLen, $spec) as $k => $t) {
-            $d = array_key_exists($k, $stateDev) ? $stateDev[$k] : $this->device;
-            $this->state[$k] = $d ? $t->to($d) : $t;
-        }
+        foreach (array_keys($spec) as $k) $stateDev[$k] = array_key_exists($k, $stateDev) ? $stateDev[$k] : $this->device;
+        $this->state = $this->model->newState($this->cacheLen, $spec, $stateDev);   // (each pool made where it lives: CausalLM::newState())
         $this->bucketed = $backend === 'pjrt';
     }
 

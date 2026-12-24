@@ -130,6 +130,7 @@ void complete_from_host(sk_completion *c, sk_status status, const char *message)
 void host_value_ranges(const sk_program *p, int64_t bound, int32_t *has, int64_t *lo, int64_t *hi);
 
 uint64_t host_memory_left_api(void);   /* (placement.cpp) */
+uint64_t host_memory_cap_api(void);   /* (placement.cpp: what the process may hold of host memory in all; UINT64_MAX: unknown) */
 uint64_t device_memory_left_api(const char *backend, const char *device);   /* (project.cpp) */
 const sk_host_api host_api = {
 	sizeof(sk_host_api), SKEIN_PLUGIN_ABI_VERSION,
@@ -300,6 +301,12 @@ SK_API sk_status sk_devices(sk_context *ctx, const sk_device_info **out, size_t 
 			d.host_accessible = ds[k].host_accessible;
 			d.kind = ds[k].kind == SK_DEVICE_KIND_GPU ? "gpu" : ds[k].kind == SK_DEVICE_KIND_CPU ? "cpu" : "";
 			d.free_memory_bytes = ds[k].free_memory;
+			if (ds[k].kind == SK_DEVICE_KIND_CPU) {   /* (compiler round 20, issue #24) a device of host memory has what the process may take: its cgroup's limit and the memory nodes
+				                                       * it is bound to, less what it holds (the placement's own figures). Under MemoryMax=5G it reported the machine's 67 GB */
+				const uint64_t cap = host_memory_cap_api(), left = host_memory_left_api();
+				if (cap != UINT64_MAX && (!d.memory_bytes || cap < d.memory_bytes)) d.memory_bytes = cap;
+				if (left != UINT64_MAX && (!d.free_memory_bytes || left < d.free_memory_bytes)) d.free_memory_bytes = left;
+			}
 			ctx->devinfo.push_back(d);
 		}
 	}

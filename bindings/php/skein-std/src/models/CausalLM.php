@@ -534,12 +534,27 @@ abstract class CausalLM
         return array_intersect_key($this->weights->inputs, $this->parameters());
     }
 
-    /** zeroed state tensors for a context of $maxLen tokens (host memory; move them with ->to($device)) */
-    public function newState(int $maxLen, ?array $spec = null): array
+    /** zeroed state tensors for a context of $maxLen tokens ($spec: other names, dtypes and shapes than stateSpec()'s). $on: per state the device it is made on (absent or null: host memory) */
+    public function newState(int $maxLen, ?array $spec = null, array $on = []): array
     {
         $out = [];
         foreach ($spec ?? $this->stateSpec($maxLen) as $name => [$dt, $shape]) {
-            $out[$name] = (new Buffer(max(1, (int)array_product($shape)) * $dt->byteSize()))->view($dt, $shape);
+            $n = max(1, (int)array_product($shape));
+            $d = $on[$name] ?? null;
+            if ($d && $n > 1) {
+                // (issue #24) a state for a device is made there: one zero repeated (a broadcast view of one element), which the device's backend writes in
+                // its own memory. Made as a host Buffer and moved, every slot's state was in host memory at once while a model loaded: 32 slots of the
+                // 27B, 26 GB, killed under MemoryMax=20G
+                try {
+                    $out[$name] = (new Buffer($dt->byteSize()))->view($dt, array_fill(0, count($shape), 1))->broadcastTo($shape)->to($d);
+                    continue;
+                } catch (\Throwable) {
+                    // (a backend that takes whole tensors only: through host memory, one state at a time)
+                }
+            }
+            $t = (new Buffer($n * $dt->byteSize()))->view($dt, $shape);
+            $out[$name] = $d ? $t->to($d) : $t;
+            unset($t);
         }
         return $out;
     }
