@@ -19,37 +19,6 @@
 #include <stdarg.h>
 #include <math.h>
 
-/* (archs2) the values the front can compute on the host before it gathers: integers and booleans that are a function of program inputs (at least one),
- * constants and captured integer tensors in host memory alone, by operations the reference backend runs (no loop, no callback, no named operation,
- * no node of several results). dv[i] is set for such a step: a lookup at those indices is a lookup the front serves (the hashed n-gram rows of Qwen4: Int64
- * products, xor and remainders of the tokens, which no float-computing device may do exactly), and the device never sees the integer operations */
-static bool *derived_ints(const sk_program *p, const DLManagedTensorVersioned *const *params)
-{
-	bool *d = ecalloc(p->nsteps + 1, 1), *has_in = ecalloc(p->nsteps + 1, 1), *ok = ecalloc(p->nsteps + 1, 1);
-
-	for (uint32_t i = 0; i < p->nsteps; i++) {
-		const sk_step *s = &p->steps[i];
-		sk_dtype_info di;
-
-		if (s->dtype < 0 || s->dtype >= SK_DTYPE_COUNT || sk_dtype_describe((sk_dtype)s->dtype, &di) != SK_OK || (di.kind != SK_KIND_INT && di.kind != SK_KIND_UINT && di.kind != SK_KIND_BOOL) || di.size == 0) continue;
-		if (s->kind == SK_STEP_INPUT) { d[i] = has_in[i] = 1; continue; }
-		if (s->kind == SK_STEP_PARAM) { d[i] = s->index >= 0 && (uint32_t)s->index < p->nparams && params && params[s->index] && param_on_host(params[s->index]); continue; }
-		if (s->kind != SK_STEP_OP || s->op == SKOP_RESULT || s->op == SKOP_SCAN || s->op == SKOP_WHILE_LOOP || s->op == SKOP_COND || s->op == SKOP_CALLBACK || SKOP_IS_NAMED(s->op)) continue;
-		if (s->op == SKOP_CONSTANT || s->op == SKOP_FULL || s->op == SKOP_ARANGE) {   /* (values of their attributes alone; an arange or full may also read operands: a size) */
-			bool all = true;
-			for (uint32_t j = 0; all && j < s->noperands; j++) all = d[s->operands[j]];
-			d[i] = all;
-			continue;
-		}
-		bool all = s->noperands > 0, in = false;
-		for (uint32_t j = 0; all && j < s->noperands; j++) { all = d[s->operands[j]]; in = in || has_in[s->operands[j]]; }
-		d[i] = all;
-		has_in[i] = all && in;
-	}
-	for (uint32_t i = 0; i < p->nsteps; i++) ok[i] = d[i] && has_in[i] && p->steps[i].kind == SK_STEP_OP;
-	efree(d); efree(has_in);
-	return ok;
-}
 
 uint32_t pl_lookup_only(const sk_program *p, const DLManagedTensorVersioned *const *params, bool front, bool *take);
 
@@ -1335,6 +1304,38 @@ static bool indexed_product_take(const sk_program *p, uint32_t take)
 		if (!read) ok = false;
 	}
 	efree(chain);
+	return ok;
+}
+
+/* (archs2) the values the front can compute on the host before it gathers: integers and booleans that are a function of program inputs (at least one),
+ * constants and captured integer tensors in host memory alone, by operations the reference backend runs (no loop, no callback, no named operation,
+ * no node of several results). dv[i] is set for such a step: a lookup at those indices is a lookup the front serves (the hashed n-gram rows of Qwen4: Int64
+ * products, xor and remainders of the tokens, which no float-computing device may do exactly), and the device never sees the integer operations */
+static bool *derived_ints(const sk_program *p, const DLManagedTensorVersioned *const *params)
+{
+	bool *d = ecalloc(p->nsteps + 1, 1), *has_in = ecalloc(p->nsteps + 1, 1), *ok = ecalloc(p->nsteps + 1, 1);
+
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		const sk_step *s = &p->steps[i];
+		sk_dtype_info di;
+
+		if (s->dtype < 0 || s->dtype >= SK_DTYPE_COUNT || sk_dtype_describe((sk_dtype)s->dtype, &di) != SK_OK || (di.kind != SK_KIND_INT && di.kind != SK_KIND_UINT && di.kind != SK_KIND_BOOL) || di.size == 0) continue;
+		if (s->kind == SK_STEP_INPUT) { d[i] = has_in[i] = 1; continue; }
+		if (s->kind == SK_STEP_PARAM) { d[i] = s->index >= 0 && (uint32_t)s->index < p->nparams && params && params[s->index] && param_on_host(params[s->index]); continue; }
+		if (s->kind != SK_STEP_OP || s->op == SKOP_RESULT || s->op == SKOP_SCAN || s->op == SKOP_WHILE_LOOP || s->op == SKOP_COND || s->op == SKOP_CALLBACK || SKOP_IS_NAMED(s->op)) continue;
+		if (s->op == SKOP_CONSTANT || s->op == SKOP_FULL || s->op == SKOP_ARANGE) {   /* (values of their attributes alone; an arange or full may also read operands: a size) */
+			bool all = true;
+			for (uint32_t j = 0; all && j < s->noperands; j++) all = d[s->operands[j]];
+			d[i] = all;
+			continue;
+		}
+		bool all = s->noperands > 0, in = false;
+		for (uint32_t j = 0; all && j < s->noperands; j++) { all = d[s->operands[j]]; in = in || has_in[s->operands[j]]; }
+		d[i] = all;
+		has_in[i] = all && in;
+	}
+	for (uint32_t i = 0; i < p->nsteps; i++) ok[i] = d[i] && has_in[i] && p->steps[i].kind == SK_STEP_OP;
+	efree(d); efree(has_in);
 	return ok;
 }
 
