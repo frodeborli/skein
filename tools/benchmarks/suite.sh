@@ -39,7 +39,7 @@ black)
 	MAINHEAD=${MAINHEAD:-$COMMIT}
 	PHPX="-n -d memory_limit=-1 -d extension=ctype -d extension=iconv"
 	launch() { local s=$1; shift; ~/skein-rpc/run-guarded.sh $s "$@"; }
-	ALLOWED="$HOME/skein-rpc/lcpp/build/bin /usr/local/cuda/lib64 /usr/local/cuda-13/lib64 /usr/local/cuda-13.1/lib64 /usr/lib/x86_64-linux-gnu"
+	ALLOWED="$HOME/skein-bench/ggml-pin/build/bin /usr/local/cuda/lib64 /usr/local/cuda-13/lib64 /usr/local/cuda-13.1/lib64 /usr/lib/x86_64-linux-gnu"
 	SKEIN_DEVICE=ggml-cuda:0
 	DECODE_DEFAULT="llama31-8b-q4km:$MODELS/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf:llama31-8b qwen3-8b-q4km:$MODELS/Qwen3-8B-Q4_K_M.gguf:qwen3-8b qwen38-27b-q4km:$HOME/skein-rpc/models/Qwen3.8-27B-Q4_K_M.gguf:qwen38-27b"
 	;;
@@ -49,7 +49,7 @@ mac)
 	DEVICE="Apple M4 (ggml-metal)"; DRIVER="macOS $(sw_vers -productVersion)"; MAINHEAD=${MAINHEAD:-$COMMIT}
 	PHPX="-n -d memory_limit=-1"
 	launch() { local s=$1; shift; perl -e 'alarm shift; exec @ARGV' "$s" "$@"; }
-	ALLOWED="$HOME/skein-mac/llama-1.0/build-metal/bin /usr/lib /System /opt/homebrew"
+	ALLOWED="$HOME/skein-mac/bench/ggml-pin/build/bin /usr/lib /System /opt/homebrew"
 	SKEIN_DEVICE=ggml-metal:0
 	DECODE_DEFAULT="llama32-1b-q4km:$HOME/skein-mac/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf:llama31-8b"
 	;;
