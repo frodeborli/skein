@@ -76,51 +76,26 @@ Driver macOS 27.0.1. Previous run: 20261224T-mac2.
 | smollm2-135m-bf16-b4t256 | train_tok_s | 112 | tok/s | 0.0% | 112 | +0.0% |  |  |
 | smollm2-135m-bf16-b4t256 | train_first_step_s | 9.86 | s | 0.6% | 9.87 | +0.1% |  |  |
 
-## black: NVIDIA RTX PRO 6000 Blackwell (ggml-cuda:0), run 20261224T-black-r2, commit 00da62e5
+## black: NVIDIA RTX PRO 6000 Blackwell (SkeinApp 7618c6e serving, ggml-cuda:0), run 20261224T-black-sapp-r2, commit 00da62e5
 
-Driver NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  595.112.07  Release Build  (dvs-builder@U22-I3-AL23-31-2)  Tue Oct 20 09:16:38 UTC 2026. Previous run: 20261224T-black-sapp.
+Driver 595.112.07. Previous run: 20261224T-black-r2.
 
 | benchmark | metric | value | unit | spread | previous | change | flag | competitors (stored) |
 |---|---|---|---|---|---|---|---|---|
-| llama31-8b-q4km | decode_B1_tok_s | 248.8 | tok/s | 1.2% | 249 | -0.1% |  | llama.cpp 261.56 (95% of it) |
-| llama31-8b-q4km | decode_B8_tok_s | 1603.6 | tok/s | 4.3% | 1597.5 | +0.4% |  | llama.cpp 1744.5 (92% of it) |
-| llama31-8b-q4km | decode_B32_tok_s | 3594.9 | tok/s | 5.9% | 3490.1 | +3.0% |  | llama.cpp 4010.44 (90% of it) |
-| llama31-8b-q4km | first_process_wall_s | 15 | s | 0.0% | 15 | +0.0% |  |  |
-| llama31-8b-q4km | prefill_512_tok_s | 15146.4 | tok/s | 1.5% | 14960.8 | +1.2% |  | WIN: llama.cpp 14196.841 (WIN) |
-| llama31-8b-q4km | prefill_512_first_run_s | 1.708 | s | 80.9% | 1.683 | -1.5% |  |  |
-| llama31-8b-q4km | prefill_4096_tok_s | 13902.7 | tok/s | 1.5% | 13703.7 | +1.5% |  | llama.cpp 14189.8141 (98% of it) |
-| llama31-8b-q4km | prefill_4096_first_run_s | 1.936 | s | 60.5% | 2.073 | +6.6% |  |  |
-| qwen3-8b-q4km | decode_B1_tok_s | 236 | tok/s | 1.0% | 235.6 | +0.2% |  | llama.cpp 251.23 (94% of it) |
-| qwen3-8b-q4km | decode_B8_tok_s | 1534.3 | tok/s | 4.0% | 1509.8 | +1.6% |  | llama.cpp 1663.22 (92% of it) |
-| qwen3-8b-q4km | decode_B32_tok_s | 3347 | tok/s | 6.7% | 3322.8 | +0.7% |  | llama.cpp 3698.52 (90% of it) |
-| qwen3-8b-q4km | first_process_wall_s | 16 | s | 0.0% | 15 | -6.7% | regression |  |
-| qwen3-8b-q4km | prefill_512_tok_s | 13772.7 | tok/s | 2.0% | 13893.8 | -0.9% |  | WIN: llama.cpp 13156.2147 (WIN) |
-| qwen3-8b-q4km | prefill_512_first_run_s | 0.636 | s | 212.7% | 1.723 | +63.1% |  |  |
-| qwen3-8b-q4km | prefill_4096_tok_s | 12566.1 | tok/s | 1.6% | 12565.2 | +0.0% |  | llama.cpp 13113.7604 (96% of it) |
-| qwen3-8b-q4km | prefill_4096_first_run_s | 2.145 | s | 29.6% | 1.972 | -8.8% |  |  |
-| qwen38-27b-q4km | decode_B1_tok_s | 59.8 | tok/s | 0.0% | 59.7 | +0.2% |  | llama.cpp 71.45 (84% of it) |
-| qwen38-27b-q4km | decode_B8_tok_s | 236.2 | tok/s | 1.1% | 235.7 | +0.2% |  | llama.cpp 493.69 (48% of it) |
-| qwen38-27b-q4km | decode_B32_tok_s | 305.8 | tok/s | 1.1% | 304.4 | +0.5% |  | llama.cpp 1183.08 (26% of it) |
-| qwen38-27b-q4km | first_process_wall_s | 46 | s | 0.0% | 51 | +9.8% | improvement |  |
-| qwen38-27b-q4km | prefill_512_tok_s | 4474.3 | tok/s | 0.3% | 4539.9 | -1.4% |  | WIN: llama.cpp 4463.0662 (WIN) |
-| qwen38-27b-q4km | prefill_512_first_run_s | 8.187 | s | 10.1% | 10.485 | +21.9% |  |  |
-| qwen38-27b-q4km | prefill_4096_tok_s | 4384.7 | tok/s | 0.1% | 4354.8 | +0.7% |  | llama.cpp 4465.6566 (98% of it) |
-| qwen38-27b-q4km | prefill_4096_first_run_s | 9.369 | s | 85.4% | 10.591 | +11.5% |  |  |
-| smollm2-135m-bf16-b4t1024 | train_tok_s | 45787 | tok/s | 0.2% | 46170 | -0.8% |  |  |
-| smollm2-135m-bf16-b4t1024 | train_first_step_s | 1.02 | s | 15.7% | 0.94 | -8.5% |  |  |
-| resnet50-b32 | train_img_s | 600.4 | img/s | 2.6% | 586.9 | +2.3% |  |  |
-| resnet50-b32 | train_first_step_s | 0.78 | s | 146.2% | 0.74 | -5.4% |  |  |
-| vitb16-b32 | train_img_s | 541.1 | img/s | 1.1% | 540.3 | +0.1% |  |  |
-| vitb16-b32 | train_first_step_s | 0.72 | s | 68.1% | 0.72 | +0.0% |  |  |
-| attention-cuda | attn_100x100_backend_us | 49.3 | us | 0.2% | 49.1 | -0.4% |  |  |
-| attention-cuda | attn_100x100_flashAttention_us | 78.7 | us | 0.6% | 78.7 | +0.0% |  |  |
-| attention-cuda | attn_500x500_backend_us | 103.6 | us | 1.1% | 103.2 | -0.4% |  |  |
-| attention-cuda | attn_500x500_flashAttention_us | 365.1 | us | 0.8% | 367.7 | +0.7% |  |  |
-| attention-cuda | attn_1000x1000_backend_us | 173.5 | us | 1.0% | 173.4 | -0.1% |  |  |
-| attention-cuda | attn_1000x1000_flashAttention_us | 815.1 | us | 1.8% | 820.9 | +0.7% |  |  |
-| attention-cuda | attn_1x4001_backend_us | 104.5 | us | 2.0% | 104.6 | +0.1% |  |  |
-| attention-cuda | attn_1x4001_flashAttention_us | 1178.2 | us | 0.3% | 1175.1 | -0.3% |  |  |
-| attention-cuda | attn_1x4001_flashDecoding_us | 116.3 | us | 1.2% | 116.2 | -0.1% |  |  |
+| qwen38-27b-awq-int4 | single_p128_ttft_s | 0.0878 | s | 0.0% | 0.0886 | +0.9% |  | WIN: llama.cpp llama-server 0.179 (WIN) |
+| qwen38-27b-awq-int4 | single_p128_decode_tok_s | 70.3605 | tok/s | 0.0% | 70.0484 | +0.4% |  | llama.cpp llama-server 70.8399 (99% of it) |
+| qwen38-27b-awq-int4 | single_p2048_ttft_s | 0.5825 | s | 0.0% | 0.5876 | +0.9% |  | WIN: llama.cpp llama-server 0.6321 (WIN) |
+| qwen38-27b-awq-int4 | single_p2048_decode_tok_s | 69.1032 | tok/s | 0.0% | 69.0691 | +0.1% |  | llama.cpp llama-server 70.7263 (98% of it) |
+| qwen38-27b-awq-int4 | single_p8192_ttft_s | 2.3057 | s | 0.0% | 2.268 | -1.7% |  | llama.cpp llama-server 1.7539 |
+| qwen38-27b-awq-int4 | single_p8192_decode_tok_s | 66.7832 | tok/s | 0.0% | 66.9041 | -0.2% |  | llama.cpp llama-server 69.151 (97% of it) |
+| qwen38-27b-awq-int4 | conc4_total_tok_s | 120.9774 | tok/s | 0.0% | 153.7511 | -21.3% | regression | llama.cpp llama-server 204.6098 (59% of it) |
+| qwen38-27b-awq-int4 | conc4_ttft_p95_s | 1.2795 | s | 0.0% | 0.3723 | -243.7% | regression | llama.cpp llama-server 0.516 |
+| qwen38-27b-awq-int4 | conc16_total_tok_s | 260.5619 | tok/s | 0.0% | 152.2106 | +71.2% | improvement | llama.cpp llama-server 433.6096 (60% of it) |
+| qwen38-27b-awq-int4 | conc16_ttft_p95_s | 1.3912 | s | 0.0% | 10.5023 | +86.8% | improvement | WIN: llama.cpp llama-server 1.9711 (WIN) |
+| qwen38-27b-awq-int4 | conc32_total_tok_s | 235.1224 | tok/s | 0.0% | 153.5035 | +53.2% | improvement | WIN: llama.cpp llama-server 209.197 (WIN) |
+| qwen38-27b-awq-int4 | conc32_ttft_p95_s | 11.4905 | s | 0.0% | 23.6916 | +51.5% | improvement | WIN: llama.cpp llama-server 15.2379 (WIN) |
+| qwen38-27b-awq-int4 | prefix_first_ttft_s | 1.2239 | s | 0.0% | 1.2279 | +0.3% |  | WIN: llama.cpp llama-server 2.1292 (WIN) |
+| qwen38-27b-awq-int4 | prefix_reused_ttft_s | 1.1556 | s | 0.0% | 1.16 | +0.4% |  | llama.cpp llama-server 1.1078 |
 
 ## Competitor baselines
 
@@ -270,3 +245,4 @@ Driver NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  595.112.07  Rele
 - Serving baselines (llama-server, ollama) are in the competitor table with their versions and settings. Qwen4 on the 3090: llama.cpp --fit on (the first run with -ngl 999 was invalid).
 - Serving setup rule from 2026-12-24 (Frode via the coordinator): SkeinApp runs on Skein's defaults, no --parallel or other tuning flag; only --ctx may be set where the harness needs it (8192-token prompts + 128 new tokens). llama.cpp gets -np 32 (a slot for the largest stream count) so neither side is capped by slots. The rows of run 20261224T-black-sapp (SkeinApp `--ctx 10240 --parallel 4`, llama.cpp `-np 4`) predate this rule: their total tok/s and p95 TTFT at 16 and 32 streams are capped by 4 slots on both sides. They are kept for the record and are to be replaced at the next "run <commit>". The prefix-reuse row (skein#5) stays in the table.
 - Run 00da62e5 (2026-12-24): SkeinApp: not measured, defaults OOM under MemoryMax=20G (bug reported). `skein serve cyankiwi/Qwen3.8-27B-AWQ-INT4 --ctx 10240` (no --parallel) plans 32 slots of 0.8 GB (about 62 GB of GPU) and its cgroup (run-guarded.sh, MemoryMax=20G) was OOM-killed 4 s after the start, three times (journalctl --user, 21:43:38); without --ctx it plans 8 slots of 8.7 GB and dies the same way. llama.cpp with the new setup (-np 32, -c 327680) is stored as the serving baseline for the same model (Q4_K_M GGUF).
+- SkeinApp 7618c6e (Skein 00da62e5) on black, Qwen3.8-27B AWQ, defaults + --ctx 10240, under run-guarded.sh (MemoryMax=20G): server log "context 10240 tokens, 23 slots of 0.8 GB ... limited by the host memory, 21.3 GB left to this process". 23 slots is fewer than the 32 streams of the harness: skein#24's host staging limits the c=32 figure (9 streams queue). Rows: run 20261224T-black-sapp-r2 (history.jsonl, benchmark qwen38-27b-awq-int4); replaces the not-measured note above. llama.cpp comparison file is the Q4_K_M GGUF with -np 32. SkeinApp: 70.4 / 69.1 / 66.8 tok/s single stream (p128/p2048/p8192), total 121 / 261 / 235 tok/s at 4 / 16 / 32 streams (llama.cpp 205 / 434 / 209, whose first 32-stream repetition read 520), prefix reuse 1.22 s first, 1.16 s later (none; llama.cpp 2.13 / 1.11 in this -np 32 setup, which also reused little).
