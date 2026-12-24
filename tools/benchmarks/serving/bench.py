@@ -9,7 +9,7 @@ OpenAI-compatible /v1/chat/completions, streaming, standard library only. One JS
                                                   the first request's time to first token, and the median of the other five (prompt-cache reuse)
 Time to first token: from sending the request to the first streamed delta with content or reasoning. Decode tokens/s: (completion tokens - 1) over the time
 from the first to the last delta. Token counts are the server's own (usage); a prompt's size is tuned to the usage's prompt_tokens (reported on stderr).
-Env: REPS (3), NEW (128), THINK=0 (chat_template_kwargs enable_thinking false: sent only when set), SKIP=<comma list of parts: single,conc,prefix>.
+A pass of every stream count runs first as a warm-up and is reported as <metric>_first_pass; the measured median is of REPS (3) passes after it. Env: REPS (3), NEW (128), THINK=0 (chat_template_kwargs enable_thinking false: sent only when set), SKIP=<comma list of parts: single,conc,prefix>.
 """
 import http.client, json, os, statistics, sys, threading, time, urllib.parse
 
@@ -77,22 +77,26 @@ if 'single' not in SKIP:
             tt.append(s["ttft"]); dt.append((s["tokens"] - 1) / s["dur"] if s["dur"] > 0 else 0)
         emit(f"single_p{n}_ttft_s", tt, "s"); emit(f"single_p{n}_decode_tok_s", dt, "tok/s")
 if 'conc' not in SKIP:
+    def conc_pass(C, r):   # one pass of C concurrent streams -> (generated tokens/s over the wall time, p95 TTFT) or None
+        res = [None] * C; errs = []
+        def one(i):
+            try: res[i] = stream(prompt_of(128, 2000 + r * 100 + i))
+            except Exception as e: errs.append(e)
+        th = [threading.Thread(target=one, args=(i,)) for i in range(C)]
+        t0 = time.perf_counter()
+        for t in th: t.start()
+        for t in th: t.join()
+        wall = time.perf_counter() - t0
+        if errs: print(f"# conc{C}: {len(errs)} failed: {errs[0]}", file=sys.stderr)
+        ok = [x for x in res if x]
+        return (sum(x["tokens"] for x in ok) / wall, p95([x["ttft"] for x in ok])) if ok else None
     for C in (4, 16, 32):
+        first = conc_pass(C, 90)   # a warm-up pass of its own (the server may compile or size batches on first use): reported apart, not in the median
+        if first: emit(f"conc{C}_total_tok_s_first_pass", [first[0]], "tok/s"); emit(f"conc{C}_ttft_p95_s_first_pass", [first[1]], "s")
         tot, p = [], []
         for r in range(REPS):
-            res = [None] * C; errs = []
-            def one(i):
-                try: res[i] = stream(prompt_of(128, 2000 + r * 100 + i))
-                except Exception as e: errs.append(e)
-            th = [threading.Thread(target=one, args=(i,)) for i in range(C)]
-            t0 = time.perf_counter()
-            for t in th: t.start()
-            for t in th: t.join()
-            wall = time.perf_counter() - t0
-            if errs: print(f"# conc{C}: {len(errs)} failed: {errs[0]}", file=sys.stderr)
-            ok = [x for x in res if x]
-            if not ok: continue
-            tot.append(sum(x["tokens"] for x in ok) / wall); p.append(p95([x["ttft"] for x in ok]))
+            x = conc_pass(C, r)
+            if x: tot.append(x[0]); p.append(x[1])
         if tot: emit(f"conc{C}_total_tok_s", tot, "tok/s"); emit(f"conc{C}_ttft_p95_s", p, "s")
 if 'prefix' not in SKIP:
     first, reused = [], []
