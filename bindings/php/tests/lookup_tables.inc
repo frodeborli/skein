@@ -2,11 +2,11 @@
 /* round 67 (Frode's rule): a captured tensor the graph only looks rows up in (every use a take along axis 0 with indices from the inputs)
  * stays in host memory on every backend whose device is not host memory; each run sends only the rows it reads. A hand-built graph, not a
  * language model: E1 is only looked up in (it moves), E2 is looked up in and read by a product (tied input and output embeddings: it stays),
- * E3 is looked up in at indices the graph computes (it stays). Per target: the results are bit for bit those with the option lookup_tables:
+ * E3 is looked up in at indices the graph computes from its values (it stays). Per target: the results are bit for bit those with the option lookup_tables:
  * "device" (the tables on the device), the device holds E1's bytes less, the measured counts are the rows the runs read, explain() says
  * where each table is and why. */
 use Buffers\{Buffer, DType};
-use Skein\{Graph, Input, Take, MatMul, Transpose, Project, Cast, Max, Reshape};
+use Skein\{Graph, Input, Take, MatMul, Transpose, Project, Cast, Max, Reshape, Argmax};
 
 function lt_table(int $rows, int $cols, float $seed): Buffers\Tensor
 {
@@ -21,7 +21,7 @@ function lt_run(string $backend, array $options, ?string $device): void
     $tok = new Input('tokens', DType::Int64, [4]);
     $pos = new Input('pos', DType::Int64, [2, 2]);
     $x = new Take($e1, $tok, 0) + new Reshape(new Take($e2, $pos, 0), [4, 64]);                 // (E2's indices a [2, 2] input: reshaped after the lookup)
-    $k = new Cast(new Max(new Reshape($pos, [4]), 0, true), DType::Int64);                      // (a computed index: E3 stays)
+    $k = new Argmax($x, 1);                                                                     // (indices computed from the graph's float values: E3 stays; indices of the inputs alone are computed on the host: lookup_derived.phpt)
     $x = $x + new Take($e3, $k, 0);
     $g = new Graph(['y' => new MatMul($x, new Transpose($e2, 0, 1)), 'h' => $x]);
     $in = ['tokens' => Buffer::fromString(pack('q*', 3, 999, 0, -1))->view(DType::Int64, [4]), 'pos' => Buffer::fromString(pack('q*', 0, 1, 2, 49))->view(DType::Int64, [2, 2])];

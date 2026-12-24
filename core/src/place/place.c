@@ -19,6 +19,38 @@
 #include <stdarg.h>
 #include <math.h>
 
+/* (archs2) the values the front can compute on the host before it gathers: integers and booleans that are a function of program inputs (at least one),
+ * constants and captured integer tensors in host memory alone, by operations the reference backend runs (no loop, no callback, no named operation,
+ * no node of several results). dv[i] is set for such a step: a lookup at those indices is a lookup the front serves (the hashed n-gram rows of Qwen4: Int64
+ * products, xor and remainders of the tokens, which no float-computing device may do exactly), and the device never sees the integer operations */
+static bool *derived_ints(const sk_program *p, const DLManagedTensorVersioned *const *params)
+{
+	bool *d = ecalloc(p->nsteps + 1, 1), *has_in = ecalloc(p->nsteps + 1, 1), *ok = ecalloc(p->nsteps + 1, 1);
+
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		const sk_step *s = &p->steps[i];
+		sk_dtype_info di;
+
+		if (s->dtype < 0 || s->dtype >= SK_DTYPE_COUNT || sk_dtype_describe((sk_dtype)s->dtype, &di) != SK_OK || (di.kind != SK_KIND_INT && di.kind != SK_KIND_UINT && di.kind != SK_KIND_BOOL) || di.size == 0) continue;
+		if (s->kind == SK_STEP_INPUT) { d[i] = has_in[i] = 1; continue; }
+		if (s->kind == SK_STEP_PARAM) { d[i] = s->index >= 0 && (uint32_t)s->index < p->nparams && params && params[s->index] && param_on_host(params[s->index]); continue; }
+		if (s->kind != SK_STEP_OP || s->op == SKOP_RESULT || s->op == SKOP_SCAN || s->op == SKOP_WHILE_LOOP || s->op == SKOP_COND || s->op == SKOP_CALLBACK || SKOP_IS_NAMED(s->op)) continue;
+		if (s->op == SKOP_CONSTANT || s->op == SKOP_FULL || s->op == SKOP_ARANGE) {   /* (values of their attributes alone; an arange or full may also read operands: a size) */
+			bool all = true;
+			for (uint32_t j = 0; all && j < s->noperands; j++) all = d[s->operands[j]];
+			d[i] = all;
+			continue;
+		}
+		bool all = s->noperands > 0, in = false;
+		for (uint32_t j = 0; all && j < s->noperands; j++) { all = d[s->operands[j]]; in = in || has_in[s->operands[j]]; }
+		d[i] = all;
+		has_in[i] = all && in;
+	}
+	for (uint32_t i = 0; i < p->nsteps; i++) ok[i] = d[i] && has_in[i] && p->steps[i].kind == SK_STEP_OP;
+	efree(d); efree(has_in);
+	return ok;
+}
+
 uint32_t pl_lookup_only(const sk_program *p, const DLManagedTensorVersioned *const *params, bool front, bool *take);
 
 /* the bytes of n elements (sub-byte dtypes such as int4 are packed) */
@@ -1264,7 +1296,7 @@ static int32_t lookup_input(const sk_program *p, int32_t i)
  * is), and the table may be read through a conversion, a cast that only such takes read (round 68: a block-quantised table, GGUF's, is
  * dequantised that way; the front converts the rows it copies). The planner takes inputs as they are and tables as they are (a reshape or a
  * cast would be a step of some device stage). Returns the number of such takes. */
-static bool lookup_take(const sk_program *p, const bool *is_out, uint32_t i, int32_t table, bool front)
+static bool lookup_take(const sk_program *p, const bool *is_out, const bool *dv, uint32_t i, int32_t table, bool front)
 {
 	const sk_step *s = &p->steps[i], *t = &p->steps[table];
 	int ax;
@@ -1272,7 +1304,7 @@ static bool lookup_take(const sk_program *p, const bool *is_out, uint32_t i, int
 	if (s->kind != SK_STEP_OP || s->op != SKOP_TAKE || s->noperands != 2 || s->operands[0] != table || s->operands[1] == table || s->niv < 1 || is_out[i] || t->ndim < 1) return false;
 	ax = (int)s->iv[0];
 	if (ax < 0) ax += t->ndim;
-	return ax == 0 && (front ? lookup_input(p, s->operands[1]) >= 0 : p->steps[s->operands[1]].kind == SK_STEP_INPUT);
+	return ax == 0 && (front ? lookup_input(p, s->operands[1]) >= 0 || (dv && dv[s->operands[1]]) : p->steps[s->operands[1]].kind == SK_STEP_INPUT);
 }
 
 /* (archs round 6) a take from a weight read only through casts, reshapes and permutes by products (and no output): an indexed product (ggml's mul_mat_id) reads the
@@ -1309,7 +1341,7 @@ static bool indexed_product_take(const sk_program *p, uint32_t take)
 uint32_t pl_lookup_only(const sk_program *p, const DLManagedTensorVersioned *const *params, bool front, bool *take)
 {
 	uint8_t *bad = ecalloc(p->nparams + 1, 1), *used = ecalloc(p->nparams + 1, 1), *direct = ecalloc(p->nparams + 1, 1), *cbad = ecalloc(p->nsteps + 1, 1), *cused = ecalloc(p->nsteps + 1, 1);
-	bool *is_out = ecalloc(p->nsteps + 1, 1);
+	bool *is_out = ecalloc(p->nsteps + 1, 1), *dv = front ? derived_ints(p, params) : NULL;
 	uint32_t n = 0;
 
 	for (uint32_t k = 0; k < p->noutputs; k++) is_out[p->outputs[k]] = true;
@@ -1320,7 +1352,7 @@ uint32_t pl_lookup_only(const sk_program *p, const DLManagedTensorVersioned *con
 			int32_t o = s->operands[j];
 			if (p->steps[o].kind != SK_STEP_OP || p->steps[o].op != SKOP_CAST) continue;
 			cused[o] = 1;
-			if (!(j == 0 && lookup_take(p, is_out, i, o, front))) cbad[o] = 1;
+			if (!(j == 0 && lookup_take(p, is_out, dv, i, o, front))) cbad[o] = 1;
 		}
 	}
 	for (uint32_t i = 0; i < p->nsteps; i++) {
@@ -1332,7 +1364,7 @@ uint32_t pl_lookup_only(const sk_program *p, const DLManagedTensorVersioned *con
 
 			if (o->kind != SK_STEP_PARAM || o->index < 0 || (uint32_t)o->index >= p->nparams) continue;
 			used[o->index] = 1;
-			if (j == 0 && lookup_take(p, is_out, i, s->operands[j], front)) { direct[o->index] = 1; continue; }
+			if (j == 0 && lookup_take(p, is_out, dv, i, s->operands[j], front)) { direct[o->index] = 1; continue; }
 			if (front && s->kind == SK_STEP_OP && s->op == SKOP_CAST && s->noperands == 1 && cused[i] && !cbad[i] && !is_out[i] && s->ndim == o->ndim) continue;
 			bad[o->index] = 1;
 		}
@@ -1360,10 +1392,10 @@ uint32_t pl_lookup_only(const sk_program *p, const DLManagedTensorVersioned *con
 		if (s->kind != SK_STEP_OP || s->op != SKOP_TAKE || s->noperands != 2) continue;
 		tb = s->operands[0];
 		if (front && p->steps[tb].kind == SK_STEP_OP && p->steps[tb].op == SKOP_CAST && cused[tb] && !cbad[tb] && p->steps[tb].noperands == 1) tb = p->steps[tb].operands[0];
-		else if (!lookup_take(p, is_out, i, tb, front)) continue;
+		else if (!lookup_take(p, is_out, dv, i, tb, front)) continue;
 		if (p->steps[tb].kind == SK_STEP_PARAM && !bad[p->steps[tb].index]) { take[i] = true; n++; }
 	}
-	efree(bad); efree(used); efree(direct); efree(cbad); efree(cused); efree(is_out);
+	efree(bad); efree(used); efree(direct); efree(cbad); efree(cused); efree(is_out); efree(dv);
 	return n;
 }
 

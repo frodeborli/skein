@@ -148,8 +148,8 @@ final class Qwen4Exp extends Qwen3_5
         $nb = $this->rows;
         [$idx, $new] = $this->pleIndices($tokens, $prev, $t);
         $name = $this->prefix . 'embed_tokens_per_layer.weight';
-        $table = new Take($this->weights->quantFormat($name) !== null ? $this->weights->quantized($name) : $this->weights->get($name), $idx, 0);   // [B, T, heads, head_dim]
-        $emb = new Reshape($this->cast($table, $this->dtype), [$nb, $t, (int)($ple['head_dim'] * count($ple['head_vocab_sizes']))]);
+        $table = new Take($this->weights->converted($name, $this->dtype), $idx, 0);   // [B, T, heads, head_dim]: the rows converted as they are read (a lookup the front serves from the mapped file)
+        $emb = new Reshape($table, [$nb, $t, (int)($ple['head_dim'] * count($ple['head_vocab_sizes']))]);
         return [$emb, $new];
     }
 

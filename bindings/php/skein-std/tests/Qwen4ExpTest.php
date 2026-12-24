@@ -70,8 +70,8 @@ function q4_tiny(string $path, int $seed = 3): void
         'tokenizer.ggml.tokens' => array_map(fn($i) => "t$i", range(0, $V - 1)), 'general.file_type' => 0]);
 }
 
-// (these cases pin the reference backend: the n-gram hash is Int64 arithmetic, which ggml refuses ("mul of integers not proven within 2^24"); the lookup front that
-// computes such indices on the host is the next piece)
+// (the first case pins the reference backend as the oracle; the n-gram hash is Int64 arithmetic, which ggml cannot do exactly ("mul of integers not proven within
+// 2^24"): the second case runs the same model on ggml with its default devices, where libskein's lookup front computes the hash on the host and gathers the rows)
 t('qwen4exp: a tiny file loads as Qwen4Exp; one token at a time, one chunk and the batch form give the same logits (reference)', function () {
     $f = sys_get_temp_dir() . '/q4tiny' . getmypid() . '.gguf';
     q4_tiny($f);
@@ -130,6 +130,26 @@ t('qwen4exp: the n-gram rows are those of the hash in PHP (the end-of-text token
         $m = load($f, DType::Float32, project: P());
         $rows = $m->pleRows($ids);   // [T, heads]
         check($rows === $want, 'rows ' . json_encode($rows) . ' want ' . json_encode($want));
+    } finally {
+        @unlink($f);
+    }
+});
+
+t('qwen4exp: on ggml with its default devices (the n-gram hash computed by the lookup front, on the host) the logits are the reference backend\'s', function () {
+    if (!isset(Skein\backends()['ggml'])) return;
+    $f = sys_get_temp_dir() . '/q4tinyg' . getmypid() . '.gguf';
+    q4_tiny($f, 7);
+    try {
+        $m = load($f, DType::Float32, project: P());
+        $ids = [7, 5, 12, 12, 33, 5, 5, 9, 40, 12, 7, 7];
+        $logits = function (array $opts) use ($m, $ids) {
+            $g = new Skein\models\Generator($m, 32, $opts);
+            $g->feed(array_slice($ids, 0, 7));
+            foreach (array_slice($ids, 7) as $i => $tk) { if ($i === count($ids) - 8) $g->step($tk, true); else $g->step($tk); }
+            return flat($g->logits());
+        };
+        $want = $logits(['backend' => 'reference']);
+        close($logits([]), $want, 2e-3, 'ggml, default devices');
     } finally {
         @unlink($f);
     }
