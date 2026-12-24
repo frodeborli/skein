@@ -4161,7 +4161,13 @@ SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, 
 	if (!slot) {
 		std::vector<sk_dim_range> ranges;
 		for (const DimBound &d : g->dims) ranges.push_back({ d.name.c_str(), d.min, d.typical, d.max });
-		slot.reset(bound_graph(g->outs, ranges));
+		/* (compiler round 16) the program of the outputs asked for, in the order asked, as a run makes it (prepare()): this slot is the run's
+		 * too. It was the program of every output in the graph's order: after placement() with destinations in another order,
+		 * computeInto() of the same destinations ran that program against them ("output 'update.bn1.running_mean' has shape [8, 1, 3, 3],
+		 * but the tensor to write it to has shape [8]"), and the in-place marks below were read against the wrong outputs */
+		std::vector<sk_expr *> roots;
+		for (uint32_t i : req) roots.push_back(g->outs[i]);
+		slot.reset(bound_graph(roots, ranges));
 		if (!slot) { g->cache.erase(req); return last_status(); }
 	}
 	Bound *b = bound_folded(g->ctx, slot.get());   /* (ternary round 5: placed as it runs, its parts of only weights and constants folded into weights) */

@@ -313,3 +313,27 @@ t('placement() with $into (widen round 15): a result a run writes into its input
     check($own >= 8 * $n && $in === $own - 4 * $n && $other === $own, "state: results of their own $own, written into x $in, into another tensor $other");
     try { $p->placement($g, ['x' => $x], ['z' => $x]); check(false, 'an unknown output: no error'); } catch (Throwable $e) { check(str_contains($e->getMessage(), "Unknown output 'z'"), get_class($e) . ': ' . $e->getMessage()); }
 });
+
+t('training over two devices (compiler round 16): the optimizer\'s state lives where the plan reads it. Made beside its value on the first GPU, the moments of an update the plan gave to the CPU stayed on the card: a capped Qwen3-0.6B step moved 8.5 GB through the host every step (14.2 s; 6.7 s with the moments on the CPU) and the card held 5 GB more than the plan counted. A 12-layer llama with its updates pinned to the CPU: after the first step every moment is on the CPU, a step hands over no more than the values and their gradients, and the losses are those of one device', function () {
+    $ggml = Skein\backends()['ggml'] ?? [];
+    $gpu = array_values(array_filter($ggml, fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));
+    if (!$gpu || !in_array('ggml-cpu:0', $ggml, true)) { echo "     (skipped: needs a GPU and ggml-cpu:0)\n"; return; }
+    $dir = deep_llama_dir();
+    $row = []; for ($i = 0; $i <= 64; $i++) $row[] = ($i * 7 + 3) % 100;
+    $mk = fn(array $devices, array $options) => new Trainer(load($dir), loss: fn($o, $b) => new CrossEntropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-3), precision: DType::Float32, devices: $devices, options: $options, checkpointLayers: false);
+    $one = $mk(["ggml:$gpu[0]"], []);
+    $two = $mk(["ggml:$gpu[0]", 'ggml:ggml-cpu:0'], ['pins' => ['adamw' => 'ggml:ggml-cpu:0']]);
+    $b = next_token_batch($row);
+    for ($s = 0; $s < 3; $s++) {
+        [$l1, $l2] = [$one->step($b), $two->step($b)];
+        check(abs($l1 - $l2) <= 2e-3 * max(1.0, abs($l1)), "step $s: the loss over two devices $l2, on one $l1");
+    }
+    $p = $two->placement();
+    check(count(array_unique(array_column($p['stages'], 'device'))) === 2, 'the pinned plan runs on ' . implode(', ', array_unique(array_column($p['stages'], 'device'))));
+    $state = (new ReflectionObject($two))->getProperty('state')->getValue($two);
+    $away = array_keys(array_filter($state, fn($t) => ($t->buffer->device->name ?? 'host') !== 'ggml-cpu:0'));
+    check(!$away, count($away) . ' of ' . count($state) . ' moments are not on ggml-cpu:0, where their update runs: ' . implode(', ', array_slice($away, 0, 3)));
+    $values = array_sum(array_map(fn($v) => $v->buffer->byteLength, $two->values()));
+    $moved = $p['handover']['bytes_per_run'];
+    check($moved <= 3.2 * $values, sprintf('a step hands %.2f MB over, the values are %.2f MB: more than the values down, their gradients down and the new values up', $moved / 1e6, $values / 1e6));
+});

@@ -1191,7 +1191,9 @@ ggml phpt, skein-std, diffops), and the install tests in clean CUDA and Vulkan c
 - Placement: a host target plans against the process's memory limit (cgroup v2, else the machine's RAM), the same on every run; what is
   left (the process's own footprint) only refuses. It applies to this process's CPU targets, not a node's. A process bound to some of the
   machine's memory nodes (numactl --membind, a cpuset) plans against those nodes' memory (compiler round 16; Linux). The report of the plan
-  that runs is never refused for the host memory that plan holds. A program specialised per shape
+  that runs is never refused for the host memory that plan holds. A Trainer over several devices moves its optimizer's state to the
+  device whose stage reads it first, before a graph's first step (a capped Qwen3-0.6B step: 14.2 -> 6.7 s); its values stay where they
+  were made. A program specialised per shape
   keeps its steps' expressions (a mixed-backend plan could fail with "needs decompositions, but its program has no expressions").
 - Numerics: Tanh to Float32's accuracy where ggml's isn't (CUDA 13's fast-math tanh, ggml-vulkan near zero); mul_mat_exact of values
   above 2^100.

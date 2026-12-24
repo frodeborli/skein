@@ -68,6 +68,8 @@ final class Trainer
     public readonly \Skein\Project $project;
     /** the inputs of the last step (placement() plans for them) */
     private array $lastInputs = [];
+    /** @var array<int, true> the graphs (by object id) whose optimizer state was put where their plan reads it: settle() */
+    private array $settled = [];
     /** per batch shape: why activation checkpointing is on or off (a line of placement()'s 'explain'), when it was decided by the plan */
     private array $checkpointWhy = [];
 
@@ -120,7 +122,8 @@ final class Trainer
                 trigger_error('Trainer: the Parameters ' . implode(', ', $lost) . ' reach the model\'s output only through a callback: gradients stop there, so they would never learn (build that part as a stage of the chain, $this->f() instead of $this->f(...))', E_USER_WARNING);
         }
         /* (widen round 5) a step on one device keeps the Parameters there: in host memory they went to the device and back with every step
-         * (the optimizer's state follows its value: Optimizer::state()). (widen round 10) A CausalLM's values are made on that device, and a
+         * (the optimizer's state follows its value: Optimizer::state(); over several devices it then goes where the plan reads it, at the
+         * first step: settle()). (widen round 10) A CausalLM's values are made on that device, and a
          * value on another device of the same backend is moved too: made by the default project they were on the first GPU, and only the
          * class of the device was compared, so a step given ggml-cpu alone kept them and the optimizer's state on ggml-cuda:0 ("no memory on
          * ggml-cuda:0") */
@@ -157,6 +160,7 @@ final class Trainer
         $all = $values + $this->state + $batch + $this->optimizer->inputs($t);
         try {
             $g = $this->graph($batch, $all);
+            if ($this->settle($g, $values, $all)) $all = $values + $this->state + $batch + $this->optimizer->inputs($t);
             $also = [];
             foreach ($this->buffers as $n => $p) if (isset($g->outputs["update.$n"])) $also["update.$n"] = $p->value;   /* (new values from the old: written over them) */
             $this->lastLoss = $this->optimizer->step($g, $values, $this->state, $t, array_intersect_key($batch, $g->inputs), $also);
@@ -169,6 +173,30 @@ final class Trainer
         $this->lastInputs = array_intersect_key($all, $g->inputs);
         $this->steps++;
         return $this->lastLoss;
+    }
+
+    /**
+     * (compiler round 16) Before a graph's first step over several devices: the optimizer's state goes where the plan reads it, as a
+     * Generator's states do. Made beside its value on the first GPU, the state of an update the plan gave to another device (the CPU, when
+     * the step does not fit the card) stayed on the card: the plan counted it on the other device, so the card held more than its limit, and
+     * every step moved it down and its new value back up. True when a tensor moved.
+     */
+    private function settle(Graph $g, array $values, array $all): bool
+    {
+        if (isset($this->settled[$id = spl_object_id($g)]) || $this->backend !== 'auto' || count($this->options['devices'] ?? []) < 2) return false;
+        $this->settled[$id] = true;
+        $also = [];
+        foreach ($this->buffers as $n => $p) if (isset($g->outputs["update.$n"])) $also["update.$n"] = $p->value;
+        $plan = $this->project->placement($g, array_intersect_key($all, $g->inputs), $this->optimizer->destinations($g, $values, $this->state, $also));
+        if (count(array_unique(array_column($plan['stages'], 'target'))) < 2) return false;
+        $moved = false;
+        foreach ($this->state as $k => $t) {
+            $at = $plan['inputs'][$k] ?? null;
+            if ($at === null || $at['backend'] !== 'ggml' || ($t->buffer->device->name ?? null) === $at['device']) continue;
+            $this->state[$k] = $t->to(new \Skein\ggml\Device($at['device']));
+            $moved = true;
+        }
+        return $moved;
     }
 
     /** whether a hole's shape is declared (its rank known) */
