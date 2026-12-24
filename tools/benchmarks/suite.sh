@@ -26,6 +26,7 @@ case $M in
 	PHPX="-n -d memory_limit=-1 -d extension=intl -d extension=mbstring"
 	launch() {   # launch <secs> <command...>: the GPU lock, 40G cap, a session of its own, NUMA node 0
 		local s=$1; shift
+		if [ -n "${LOCKED:-}" ]; then systemd-run --user --scope -q -p MemoryMax=40G -p MemorySwapMax=0 setsid -w timeout -k 10 $s numactl --cpunodebind=0 --membind=0 "$@"; return; fi
 		flock $LOCK systemd-run --user --scope -q -p MemoryMax=40G -p MemorySwapMax=0 setsid -w timeout -k 10 $s numactl --cpunodebind=0 --membind=0 "$@"; }
 	ALLOWED="/home-lvm/frode/skein/third_party/ggml-build-rpc/bin /home-lvm/frode/skein/build/ggml-cpu-only/bin"
 	SKEIN_DEVICE=ggml-cuda:0
@@ -146,6 +147,7 @@ fi
 # ---- the attention microbenchmark: ggml's attention against the standard library's flashAttention / flashDecoding, timed by the plan on the device ----
 if want attention; then
 	devs=$($PHPBIN $PHPX $EXT -r 'foreach (Skein\backends()["ggml"] ?? [] as $d) echo $d, "\n";' 2>/dev/null | grep -E '^ggml-(cuda|vulkan|metal)' | awk -F: '!s[$1]++')
+	[ $M = 3090 ] && { exec 8> $LOCK; flock 8; LOCKED=1; }   # (the whole microbenchmark under one hold of the lock: short runs, and the others' long queue would starve each of them)
 	for dev in $devs; do
 		kind=${dev%%:*}; kind=${kind#ggml-}
 		for r in $(seq $REPS); do
@@ -153,6 +155,7 @@ if want attention; then
 			cp "$OUT/attn-$kind.$r.err" "$OUT/attn-$kind.$r.txt"; rep attention-$kind attention "$OUT/attn-$kind.$r.txt"
 		done
 	done
+	[ $M = 3090 ] && { LOCKED=; flock -u 8; }
 fi
 
 $PHPBIN $HERE/suite.php append "$RAW" && echo "suite $M run $RUN done: $(wc -l < "$RAW") raw figures, $OUT" | tee -a "$OUT/log"
