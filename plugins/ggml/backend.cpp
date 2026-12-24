@@ -1327,6 +1327,9 @@ struct Plan {
 	/* (ternary round 9) per buffer of another plan's that it shares (WBuf::id): the bytes of the tensors it reads there. A plan is charged those,
 	 * not the whole buffer (a stage plan that found one 1 MiB mask in an unrelated plan's 1.9 GB of weights was charged the 1.9 GB) */
 	std::map<uint64_t, uint64_t> reads;
+	/* (compiler round 19) the tensors of weight memory this plan holds the source of (WBuf::readers): every tensor of the memory it made, and each
+	 * one of another plan's it found by the captured tensor it has too */
+	std::vector<std::pair<struct WBuf *, size_t>> vouch;
 	std::mutex run_mu;
 	~Plan()
 	{
@@ -1372,6 +1375,11 @@ struct WBuf {
 	/* per tensor: the bytes of the captured tensors it is, one after another (one, or a joined weight's), or none (recorded at compile: the
 	 * program's captured tensors are only given to compile(); they live as long as the compiled plan, which holds their expressions) */
 	std::vector<std::vector<std::pair<const uint8_t *, size_t>>> src;
+	/* (compiler round 19) per tensor: the live plans that read it. Each holds the captured tensor it was made from, at the address the weight
+	 * cache's key and src name. With none left that tensor may be freed, and another put at its address: the tensor's cache entries go, src is
+	 * forgotten, and it is neither saved nor written again when the memory moves (plan_gone()). The maker's captured tensors were read after it had
+	 * gone while another plan still used the memory (a crash), and a new tensor at a freed one's address was given the old one's values */
+	std::vector<uint32_t> readers;
 	std::string spill;                    /* SK_RESIDE_SPILL: the file the saved bytes are in (in order; per tensor saved_len of them) */
 	std::vector<uint64_t> saved_len;
 	uint64_t host_bytes() const { uint64_t n = 0; for (auto &v : saved) n += v.size(); return n; }
@@ -1415,7 +1423,7 @@ bool cpu_dot_q8(ggml_type t, const sk_program *p)
 }
 std::atomic<uint64_t> wbuf_serial{1};
 std::mutex wcache_mu;
-struct WEntry { std::weak_ptr<WBuf> owner; ggml_backend_buffer_t buffer; void *data; };   /* buffer: the weight's own (ggml splits a large allocation into several) */
+struct WEntry { std::weak_ptr<WBuf> owner; ggml_backend_buffer_t buffer; void *data; size_t ti = SIZE_MAX; };   /* ti: the tensor of owner it is (none: one read in place) */   /* buffer: the weight's own (ggml splits a large allocation into several) */
 std::map<std::string, WEntry> wcache;   /* key (device, source, transform) -> where the weight is */
 bool wbuf_restore(WBuf *h);
 
@@ -9880,7 +9888,10 @@ static sk_status compile_back(std::unique_ptr<Plan> &pl)
 			if (h->where) return oom(pl.get(), "the weights another plan holds (brought back to the device)");
 			kv.first->data = it->second.data;
 			kv.first->buffer = it->second.buffer;
-			if (shared.insert(kv.first).second) pl->reads[h->id] += ggml_nbytes(kv.first);
+			if (shared.insert(kv.first).second) {
+				pl->reads[h->id] += ggml_nbytes(kv.first);
+				if (it->second.ti < h->readers.size()) { h->readers[it->second.ti]++; pl->vouch.push_back({ h.get(), it->second.ti }); }
+			}
 			if (std::find(pl->held.begin(), pl->held.end(), h) == pl->held.end()) pl->held.push_back(h);
 		}
 	}
@@ -9993,6 +10004,8 @@ static sk_status compile_back(std::unique_ptr<Plan> &pl)
 		own->owner = pl.get();
 		own->tensors = own_t;
 		own->param_of.assign(own_t.size(), -1);
+		own->readers.assign(own_t.size(), 1);
+		for (size_t i = 0; i < own_t.size(); i++) pl->vouch.push_back({ own.get(), i });
 		{
 			std::map<ggml_tensor *, size_t> at;
 			for (size_t i = 0; i < own_t.size(); i++) at[own_t[i]] = i;
@@ -10016,6 +10029,7 @@ static sk_status compile_back(std::unique_ptr<Plan> &pl)
 		pl->held.push_back(own);
 		std::lock_guard<std::mutex> lk(wcache_mu);
 		for (auto &kv : pl->wkey) if (!shared.count(kv.first) && !in_place_w.count(kv.first)) { wcache[kv.second] = { own, kv.first->buffer, kv.first->data }; }   /* (one read in place: each plan maps it itself) */
+		for (auto &k : own->wkeys) wcache[k.first].ti = k.second;
 	}
 	for (auto &h : pl->held) h->users.insert(pl.get());
 	Upload up(pl->dev);   /* (widen round 4) through pinned staging memory where the device has it */
@@ -10731,7 +10745,7 @@ bool wbuf_evict(WBuf *h, int where, const char *spill_dir)
 	h->saved.assign(h->tensors.size(), {});
 	for (size_t i = 0; i < h->tensors.size(); i++) {
 		ggml_tensor *t = h->tensors[i];
-		if (where == SK_RESIDE_DROP && !h->src[i].empty()) continue;
+		if (!h->readers[i] || (where == SK_RESIDE_DROP && !h->src[i].empty())) continue;   /* (one no plan reads any more: its bytes are not kept) */
 		h->saved[i].resize(ggml_nbytes(t));
 		ggml_backend_tensor_get(t, h->saved[i].data(), 0, ggml_nbytes(t));
 	}
@@ -10808,6 +10822,24 @@ void plan_gone(Plan *pl)
 {
 	std::lock_guard<std::recursive_mutex> lk(g_mu);
 	bool kept = false;
+	/* (compiler round 19) the tensors it was the last reader of: nothing holds their captured tensors any more, so nothing may find or read them */
+	std::set<WBuf *> lost;
+	for (auto &v : pl->vouch) if (v.second < v.first->readers.size() && v.first->readers[v.second] && !--v.first->readers[v.second]) {
+		WBuf *h = v.first;
+		if (v.second < h->src.size()) h->src[v.second].clear();
+		if (v.second < h->saved.size()) std::vector<uint8_t>().swap(h->saved[v.second]);
+		lost.insert(h);
+	}
+	pl->vouch.clear();
+	for (WBuf *h : lost) {
+		std::lock_guard<std::mutex> wl(wcache_mu);
+		for (auto k = h->wkeys.begin(); k != h->wkeys.end();) {
+			if (h->readers[k->second]) { ++k; continue; }
+			auto it = wcache.find(k->first);
+			if (it != wcache.end() && it->second.owner.lock().get() == h) wcache.erase(it);
+			k = h->wkeys.erase(k);
+		}
+	}
 	for (auto &h : pl->held) {
 		h->users.erase(pl);
 		h->refs.erase(std::remove_if(h->refs.begin(), h->refs.end(), [pl](const WBuf::Ref &r) { return r.pl == pl; }), h->refs.end());
@@ -10819,6 +10851,7 @@ void plan_gone(Plan *pl)
 		h->param_of.clear();
 		h->saved.clear();
 		h->src.clear();
+		h->readers.clear();
 	}
 	if (kept) pl->wctx = nullptr;   /* (now the memory's) */
 }
