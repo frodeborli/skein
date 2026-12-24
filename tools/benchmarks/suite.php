@@ -141,6 +141,7 @@ if ($cmd === 'report') {
     }
     $md .= "\n## Competitor baselines\n\n| benchmark | metric | competitor | value | machine | version | setup | source | measured |\n|---|---|---|---|---|---|---|---|---|\n";
     foreach ($B as $b) $md .= "| {$b['benchmark']} | {$b['metric']} | {$b['competitor']} | {$b['value']} | " . ($b['machine'] ?? '') . " | {$b['version']} | {$b['setup']} | {$b['source']} | {$b['measured']} |\n";
+    if (is_file("$dir/notes.md")) $md .= "\n## Notes on the latest runs\n\n" . file_get_contents("$dir/notes.md");
     file_put_contents("$root/docs/benchmarks/history.md", $md);
     exit(0);
 }
