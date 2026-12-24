@@ -1662,6 +1662,7 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::v
 			std::string ops;
 			for (uint32_t i = 0; i < bp->p.nsteps && ops.size() < 400; i++) { const sk_expr *xe = i < bp->step_expr.size() ? bp->step_expr[i] : nullptr; ops += (xe && bp->steps[i].kind == SK_STEP_OP) ? std::string(op_names[xe->op]) + " " : std::string(bp->steps[i].kind == SK_STEP_INPUT ? "in " : "p "); }
 			fprintf(stderr, "placement: stage %u program (%u steps): %s\n", si, bp->p.nsteps, ops.c_str());
+			for (sk_expr *rx : cur->roots) { std::string d = std::string(op_names[rx->op]); for (uint32_t q = 0; q < rx->n && q < 3; q++) d += std::string(" <- ") + op_names[rx->in[q]->op] + (rx->in[q]->name ? std::string("(") + rx->in[q]->name + ")" : std::string()); fprintf(stderr, "placement: stage %u root: %s\n", si, d.c_str()); }
 		}
 		if (cur->amap[k].kind != ALIAS_COMPUTED) return pfail(SK_E_INTERNAL, "placement: output %zu of stage %u is not computed by it after the decompositions (an alias of %s %d)", k, si, cur->amap[k].kind == ALIAS_INPUT ? "input" : "param", cur->amap[k].idx);
 		n.outputs.push_back(bp->p.outputs[cur->amap[k].idx]);
@@ -1822,6 +1823,11 @@ sk_status build_stages(PPlan *pl)
 		st->host_take = ps.host_take;
 		st->be = (BackendRec *)st->t->user;
 		if (!st->be) return pfail(SK_E_VALUE, "The simulated device '%s' cannot run a graph (it is for placement() only)", st->t->name);
+		if (getenv("SKEIN_PLACE_DEBUG")) {
+			std::string d;
+			for (size_t q = 0; q < set.size() && q < 12; q++) { const sk_step &x = p->steps[set[q]]; d += std::to_string(x.kind) + "/" + std::to_string(x.kind == SK_STEP_OP ? x.op : -1) + " "; }
+			fprintf(stderr, "placement: build stage %u on %s: %zu steps (kind/op: %s), %zu outputs, host_take %d\n", si, st->t->name, set.size(), d.c_str(), outs.size(), (int)ps.host_take);
+		}
 		if (st->host_take) stage_program(pl, set, outs, st->sub, st->t->device);
 		if (st->host_take) {   /* a gather in place: libskein copies the rows itself (run_host_take) */
 			for (const sk_step &x : st->sub.steps) if (x.kind == SK_STEP_OP && x.op == SKOP_TAKE) {

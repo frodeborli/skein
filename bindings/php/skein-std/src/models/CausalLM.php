@@ -577,6 +577,15 @@ abstract class CausalLM
         return $this->widen($this->weights->converted($fullName, $this->weightDtype));
     }
 
+    /**
+     * $e in $dt: itself where it has that dtype. A cast to the dtype a value has is no operation, but in a placement over several devices a graph with such casts got a stage of
+     * its own for each of them, on a device that claims nothing, and a stage that computes only an alias of its input is an error (Qwen4Exp, round archs2)
+     */
+    protected function cast(Expression|Tensor $e, DType $dt): Expression|Tensor
+    {
+        return $e->dtype === $dt ? $e : new Cast($e, $dt);
+    }
+
     /** x (read from a held weight: a row of the embedding table) in the compute dtype */
     protected function widen(Tensor|Expression $x): Tensor|Expression
     {

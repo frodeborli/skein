@@ -149,7 +149,7 @@ final class Qwen4Exp extends Qwen3_5
         [$idx, $new] = $this->pleIndices($tokens, $prev, $t);
         $name = $this->prefix . 'embed_tokens_per_layer.weight';
         $table = new Take($this->weights->quantFormat($name) !== null ? $this->weights->quantized($name) : $this->weights->get($name), $idx, 0);   // [B, T, heads, head_dim]
-        $emb = new Reshape(new Cast($table, $this->dtype), [$nb, $t, (int)($ple['head_dim'] * count($ple['head_vocab_sizes']))]);
+        $emb = new Reshape($this->cast($table, $this->dtype), [$nb, $t, (int)($ple['head_dim'] * count($ple['head_vocab_sizes']))]);
         return [$emb, $new];
     }
 
@@ -253,7 +253,7 @@ final class Qwen4Exp extends Qwen3_5
         $r = new Sum($r * new Reshape(new Cast(new Equal(new Arange(0, $t), $t - 1), $this->dtype), [1, $t, 1, 1]), 1, true);
         [$x] = $this->hcMix($r, 'hc_head.', false);                                    // the output norm
         $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
-        $logits = \Skein\tap(new Cast(new Reshape(new MatMul($this->act($x, $headName), new Permute($this->held($headName), [1, 0])), [$nb, $this->vocabSize()]), DType::Float32), 'logits');
+        $logits = \Skein\tap($this->cast(new Reshape(new MatMul($this->act($x, $headName), new Permute($this->held($headName), [1, 0])), [$nb, $this->vocabSize()]), DType::Float32), 'logits');
         $extra = [];
         if ($sampleK > 0) {
             $extra = ['top.values' => $top = new Topk($logits, $sampleK, -1), 'top.indices' => $top->indices];

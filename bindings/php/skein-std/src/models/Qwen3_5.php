@@ -228,10 +228,10 @@ class Qwen3_5 extends CausalLM
         $q = new Reshape(new Slice($conv, [[null, null], [null, null], [0, $keyDim]]), [$nb, $t, $hk, $dk]);
         $k = new Reshape(new Slice($conv, [[null, null], [null, null], [$keyDim, 2 * $keyDim]]), [$nb, $t, $hk, $dk]);
         $v = new Reshape(new Slice($conv, [[null, null], [null, null], [2 * $keyDim, $convDim]]), [$nb, $t, $hv, $dv]);
-        $beta = new Cast(new Sigmoid($b), $f);                                                     // [1,T,hv]
+        $beta = $this->cast(new Sigmoid($b), $f);                                                     // [1,T,hv]
         $decay = $this->weights->has($this->prefix . $p . 'A') ? $this->weights->converted($this->prefix . $p . 'A', $f) : new Neg(new Exp($this->weights->converted($this->prefix . $p . 'A_log', $f)));
         $dtBias = $this->weights->converted($this->prefix . $p . 'dt_bias', $f);
-        $g = $decay * new Softplus(new Cast($a, $f) + $dtBias);                                    // [1,T,hv]
+        $g = $decay * new Softplus($this->cast($a, $f) + $dtBias);                                    // [1,T,hv]
         if (($this->config['linear_value_order'] ?? 'grouped') === 'tiled' && $hv !== $hk) {   // value head j reads key head j mod hk: the key heads repeated, one per value head
             $q = new Concat(array_fill(0, intdiv($hv, $hk), $q), 2);
             $k = new Concat(array_fill(0, intdiv($hv, $hk), $k), 2);
@@ -243,7 +243,7 @@ class Qwen3_5 extends CausalLM
         $core = new GatedDeltaRule($q, $k, $v, $g, $beta, $this->stateOf($state, "ssm.$l"));          // the key heads grouped over the value heads
         $s = $core->state;
         // gated RMSNorm: normalise over dv, scale by the weight (plain, not 1 + w), gate with silu(z), rounded once to the model's dtype
-        $core = new Cast(new RmsNorm($core, $this->weights->converted($this->prefix . $p . 'norm.weight', $f), $eps) * $this->gdnGate(new Cast($z, $f)), $this->dtype);
+        $core = $this->cast(new RmsNorm($core, $this->weights->converted($this->prefix . $p . 'norm.weight', $f), $eps) * $this->gdnGate($this->cast($z, $f)), $this->dtype);
         $core = new Reshape($core, [$nb, $t, $valueDim]);
         return [$this->linear($core, $p . 'out_proj'), ["conv.$l" => $this->writeState($state, "conv.$l", $newConv), "ssm.$l" => $this->writeState($state, "ssm.$l", $s)]];
     }
