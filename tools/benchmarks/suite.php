@@ -26,7 +26,7 @@ if ($cmd === 'parse') {
             case 'prefill': if ($j && isset($j['prefill'])) { $add("prefill_{$j['prefill']}_tok_s", $j['prompt_tok_s'], 'tok/s'); $add("prefill_{$j['prefill']}_first_run_s", $j['first_run_s'], 's'); } break;
             case 'train-lm': if (preg_match('/first step ([\d.]+) s .*?([\d.]+) s\/step, ([\d.]+) tokens\/s/', $l, $m)) { $add('train_tok_s', $m[3], 'tok/s'); $add('train_first_step_s', $m[1], 's'); } break;
             case 'train-vision': if (preg_match('/first step ([\d.]+) s .*?([\d.]+) s\/step, ([\d.]+) images\/s/', $l, $m)) { $add('train_img_s', $m[3], 'img/s'); $add('train_first_step_s', $m[1], 's'); } break;
-            case 'llama-batched': if (preg_match('/^\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*\d+\s*\|\s*[\d.]+\s*\|\s*[\d.]+\s*\|\s*[\d.]+\s*\|\s*[\d.]+\s*\|\s*[\d.]+\s*\|\s*([\d.]+)\s*\|/', $l, $m) && in_array((int)$m[3], [1, 8, 32])) $add("decode_B{$m[3]}_tok_s", $m[4], 'tok/s'); break;
+            case 'llama-batched': if (preg_match('/^\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*\d+\s*\|\s*[\d.]+\s*\|\s*[\d.]+\s*\|\s*[\d.]+\s*\|\s*([\d.]+)\s*\|/', $l, $m) && in_array((int)$m[3], [1, 8, 32])) $add("decode_B{$m[3]}_tok_s", $m[4], 'tok/s'); break;
             case 'llama-bench': if ($j && isset($j['n_prompt'])) { if ($j['n_prompt'] > 0) $add("prefill_{$j['n_prompt']}_tok_s", $j['avg_ts'], 'tok/s'); elseif (($j['n_gen'] ?? 0) > 0) $add('decode_B1_tok_s', $j['avg_ts'], 'tok/s'); } break;
         }
     }
@@ -130,9 +130,9 @@ if ($cmd === 'report') {
         foreach ($curRows as $h) {
             $comp = []; $win = false;
             foreach ($B as $b) if ($b['benchmark'] === $h['benchmark'] && $b['metric'] === $h['metric'] && ($b['machine'] ?? $mach) === $mach) {
-                $ahead = $better($h['unit']) * ($h['value'] - $b['value']) > 0; $win = $win || $ahead;
-                $comp[] = "{$b['competitor']} " . $b['value'] . ($ahead ? ' (WIN)' : sprintf(' (%.0f%% of it)', $b['value'] ? 100 * $h['value'] / $b['value'] * ($better($h['unit']) > 0 ? 1 : 0) : 0));
-                if ($better($h['unit']) < 0) $comp[count($comp) - 1] = "{$b['competitor']} {$b['value']}" . ($ahead ? ' (WIN)' : '');
+                $ahead = $better($h['unit']) * ($h['value'] - $b['value']) > 0; $old = str_contains($b['competitor'], '(old'); $win = $win || ($ahead && !$old);
+                $comp[] = "{$b['competitor']} " . $b['value'] . ($ahead ? ($old ? ' (ahead; old version, no win)' : ' (WIN)') : sprintf(' (%.0f%% of it)', $b['value'] ? 100 * $h['value'] / $b['value'] * ($better($h['unit']) > 0 ? 1 : 0) : 0));
+                if ($better($h['unit']) < 0) $comp[count($comp) - 1] = "{$b['competitor']} {$b['value']}" . ($ahead ? ($old ? ' (ahead; old)' : ' (WIN)') : '');
             }
             $pr = $h['prev'] ?? null;
             $md .= sprintf("| %s | %s | %s | %s | %.1f%% | %s | %s | %s | %s |\n", $h['benchmark'], $h['metric'], $h['value'], $h['unit'], 100 * $h['spread'], $pr ?? '', isset($h['change']) ? sprintf('%+.1f%%', 100 * $h['change']) : '',
