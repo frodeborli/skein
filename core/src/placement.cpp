@@ -1658,7 +1658,7 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::v
 		}
 	}
 	for (size_t k = 0; k < cur->amap.size(); k++) {
-		if (cur->amap[k].kind != ALIAS_COMPUTED) {
+		if (cur->amap[k].kind != ALIAS_COMPUTED && getenv("SKEIN_PLACE_DEBUG")) {
 			std::string ops;
 			for (uint32_t i = 0; i < bp->p.nsteps && ops.size() < 400; i++) { const sk_expr *xe = i < bp->step_expr.size() ? bp->step_expr[i] : nullptr; ops += (xe && bp->steps[i].kind == SK_STEP_OP) ? std::string(op_names[xe->op]) + " " : std::string(bp->steps[i].kind == SK_STEP_INPUT ? "in " : "p "); }
 			fprintf(stderr, "placement: stage %u program (%u steps): %s\n", si, bp->p.nsteps, ops.c_str());

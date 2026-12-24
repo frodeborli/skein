@@ -70,6 +70,8 @@ function q4_tiny(string $path, int $seed = 3): void
         'tokenizer.ggml.tokens' => array_map(fn($i) => "t$i", range(0, $V - 1)), 'general.file_type' => 0]);
 }
 
+// (these cases pin the reference backend: the n-gram hash is Int64 arithmetic, which ggml refuses ("mul of integers not proven within 2^24"); the lookup front that
+// computes such indices on the host is the next piece)
 t('qwen4exp: a tiny file loads as Qwen4Exp; one token at a time, one chunk and the batch form give the same logits (reference)', function () {
     $f = sys_get_temp_dir() . '/q4tiny' . getmypid() . '.gguf';
     q4_tiny($f);
