@@ -76,51 +76,26 @@ Driver macOS 27.0.1. Previous run: none.
 | smollm2-135m-bf16-b4t256 | train_tok_s | 112 | tok/s | 0.0% |  |  | new |  |
 | smollm2-135m-bf16-b4t256 | train_first_step_s | 9.87 | s | 0.4% |  |  | new |  |
 
-## black: NVIDIA RTX PRO 6000 Blackwell (ggml-cuda:0), run 20261224T-black2, commit d862f37f
+## black: NVIDIA RTX PRO 6000 Blackwell (SkeinApp 0.1.0 serving, ggml-cuda:0), run 20261224T-black-sapp, commit d862f37f
 
-Driver 595.112.07. Previous run: none.
+Driver 595.112.07. Previous run: 20261224T-black2.
 
 | benchmark | metric | value | unit | spread | previous | change | flag | competitors (stored) |
 |---|---|---|---|---|---|---|---|---|
-| llama31-8b-q4km | decode_B1_tok_s | 249 | tok/s | 0.9% |  |  | new | llama.cpp 261.56 (95% of it) |
-| llama31-8b-q4km | decode_B8_tok_s | 1597.5 | tok/s | 1.8% |  |  | new | llama.cpp 1744.5 (92% of it) |
-| llama31-8b-q4km | decode_B32_tok_s | 3490.1 | tok/s | 3.4% |  |  | new | llama.cpp 4010.44 (87% of it) |
-| llama31-8b-q4km | first_process_wall_s | 15 | s | 0.0% |  |  | new |  |
-| llama31-8b-q4km | prefill_512_tok_s | 14960.8 | tok/s | 1.8% |  |  | new | WIN: llama.cpp 14196.841 (WIN) |
-| llama31-8b-q4km | prefill_512_first_run_s | 1.683 | s | 132.5% |  |  | new |  |
-| llama31-8b-q4km | prefill_4096_tok_s | 13703.7 | tok/s | 0.8% |  |  | new | llama.cpp 14189.8141 (97% of it) |
-| llama31-8b-q4km | prefill_4096_first_run_s | 2.073 | s | 2.7% |  |  | new |  |
-| qwen3-8b-q4km | decode_B1_tok_s | 235.6 | tok/s | 3.4% |  |  | new | llama.cpp 251.23 (94% of it) |
-| qwen3-8b-q4km | decode_B8_tok_s | 1509.8 | tok/s | 2.4% |  |  | new | llama.cpp 1663.22 (91% of it) |
-| qwen3-8b-q4km | decode_B32_tok_s | 3322.8 | tok/s | 5.3% |  |  | new | llama.cpp 3698.52 (90% of it) |
-| qwen3-8b-q4km | first_process_wall_s | 15 | s | 0.0% |  |  | new |  |
-| qwen3-8b-q4km | prefill_512_tok_s | 13893.8 | tok/s | 3.5% |  |  | new | WIN: llama.cpp 13156.2147 (WIN) |
-| qwen3-8b-q4km | prefill_512_first_run_s | 1.723 | s | 64.6% |  |  | new |  |
-| qwen3-8b-q4km | prefill_4096_tok_s | 12565.2 | tok/s | 0.7% |  |  | new | llama.cpp 13113.7604 (96% of it) |
-| qwen3-8b-q4km | prefill_4096_first_run_s | 1.972 | s | 55.6% |  |  | new |  |
-| qwen38-27b-q4km | decode_B1_tok_s | 59.7 | tok/s | 0.3% |  |  | new | llama.cpp 71.45 (84% of it) |
-| qwen38-27b-q4km | decode_B8_tok_s | 235.7 | tok/s | 0.2% |  |  | new | llama.cpp 493.69 (48% of it) |
-| qwen38-27b-q4km | decode_B32_tok_s | 304.4 | tok/s | 0.3% |  |  | new | llama.cpp 1183.08 (26% of it) |
-| qwen38-27b-q4km | first_process_wall_s | 51 | s | 0.0% |  |  | new |  |
-| qwen38-27b-q4km | prefill_512_tok_s | 4539.9 | tok/s | 2.5% |  |  | new | WIN: llama.cpp 4463.0662 (WIN) |
-| qwen38-27b-q4km | prefill_512_first_run_s | 10.485 | s | 36.4% |  |  | new |  |
-| qwen38-27b-q4km | prefill_4096_tok_s | 4354.8 | tok/s | 1.1% |  |  | new | llama.cpp 4465.6566 (98% of it) |
-| qwen38-27b-q4km | prefill_4096_first_run_s | 10.591 | s | 17.3% |  |  | new |  |
-| smollm2-135m-bf16-b4t1024 | train_tok_s | 46170 | tok/s | 1.2% |  |  | new |  |
-| smollm2-135m-bf16-b4t1024 | train_first_step_s | 0.94 | s | 19.1% |  |  | new |  |
-| resnet50-b32 | train_img_s | 586.9 | img/s | 2.4% |  |  | new |  |
-| resnet50-b32 | train_first_step_s | 0.74 | s | 133.8% |  |  | new |  |
-| vitb16-b32 | train_img_s | 540.3 | img/s | 0.9% |  |  | new |  |
-| vitb16-b32 | train_first_step_s | 0.72 | s | 26.4% |  |  | new |  |
-| attention-cuda | attn_100x100_backend_us | 49.1 | us | 0.6% |  |  | new |  |
-| attention-cuda | attn_100x100_flashAttention_us | 78.7 | us | 0.9% |  |  | new |  |
-| attention-cuda | attn_500x500_backend_us | 103.2 | us | 1.3% |  |  | new |  |
-| attention-cuda | attn_500x500_flashAttention_us | 367.7 | us | 0.1% |  |  | new |  |
-| attention-cuda | attn_1000x1000_backend_us | 173.4 | us | 1.0% |  |  | new |  |
-| attention-cuda | attn_1000x1000_flashAttention_us | 820.9 | us | 2.9% |  |  | new |  |
-| attention-cuda | attn_1x4001_backend_us | 104.6 | us | 0.6% |  |  | new |  |
-| attention-cuda | attn_1x4001_flashAttention_us | 1175.1 | us | 0.2% |  |  | new |  |
-| attention-cuda | attn_1x4001_flashDecoding_us | 116.2 | us | 0.1% |  |  | new |  |
+| qwen38-27b-awq-int4 | single_p128_ttft_s | 0.0886 | s | 0.0% |  |  | new | WIN: llama.cpp llama-server 0.1564 (WIN) |
+| qwen38-27b-awq-int4 | single_p128_decode_tok_s | 70.0484 | tok/s | 0.0% |  |  | new | llama.cpp llama-server 70.3253 (100% of it) |
+| qwen38-27b-awq-int4 | single_p2048_ttft_s | 0.5876 | s | 0.0% |  |  | new | WIN: llama.cpp llama-server 0.6303 (WIN) |
+| qwen38-27b-awq-int4 | single_p2048_decode_tok_s | 69.0691 | tok/s | 0.0% |  |  | new | llama.cpp llama-server 69.1894 (100% of it) |
+| qwen38-27b-awq-int4 | single_p8192_ttft_s | 2.268 | s | 0.0% |  |  | new | llama.cpp llama-server 1.7778 |
+| qwen38-27b-awq-int4 | single_p8192_decode_tok_s | 66.9041 | tok/s | 0.0% |  |  | new | llama.cpp llama-server 67.8351 (99% of it) |
+| qwen38-27b-awq-int4 | conc4_total_tok_s | 153.7511 | tok/s | 0.0% |  |  | new | llama.cpp llama-server 193.373 (80% of it) |
+| qwen38-27b-awq-int4 | conc4_ttft_p95_s | 0.3723 | s | 0.0% |  |  | new | WIN: llama.cpp llama-server 0.6088 (WIN) |
+| qwen38-27b-awq-int4 | conc16_total_tok_s | 152.2106 | tok/s | 0.0% |  |  | new | llama.cpp llama-server 203.7036 (75% of it) |
+| qwen38-27b-awq-int4 | conc16_ttft_p95_s | 10.5023 | s | 0.0% |  |  | new | llama.cpp llama-server 8.052 |
+| qwen38-27b-awq-int4 | conc32_total_tok_s | 153.5035 | tok/s | 0.0% |  |  | new | llama.cpp llama-server 198.9697 (77% of it) |
+| qwen38-27b-awq-int4 | conc32_ttft_p95_s | 23.6916 | s | 0.0% |  |  | new | llama.cpp llama-server 18.5956 |
+| qwen38-27b-awq-int4 | prefix_first_ttft_s | 1.2279 | s | 0.0% |  |  | new | llama.cpp llama-server 1.197 |
+| qwen38-27b-awq-int4 | prefix_reused_ttft_s | 1.16 | s | 0.0% |  |  | new | llama.cpp llama-server 0.1287 |
 
 ## Competitor baselines
 
@@ -244,6 +219,20 @@ Driver 595.112.07. Previous run: none.
 | qwen4-35b-a3b-ud-q4km | conc32_ttft_p95_s | ollama | 17.9945 | black | 0.40.25 release binary (ollama-linux-amd64.tar.zst from github.com/ollama/ollama v0.40.25) run standalone as user frode on 127.0.0.1:11500 with its own store; the system service (0.32.14) was not touched; runner llamacpp, 100% GPU | model qwen4:35b-a3b-q4_K_M from the ollama library (ollama's own Q4_K_M, 23 GB on the card, not the unsloth UD-Q4_K_M file the other servers use); env OLLAMA_CONTEXT_LENGTH=40960 OLLAMA_NUM_PARALLEL=4 (ollama ps showed CONTEXT 262144); model thinks (reasoning tokens are counted as output); started under run-guarded.sh (llm-server stopped meanwhile); harness serving/bench.py REPS=3 | runs/bench/serve-qwen4-black-ollama.jsonl | 2026-12-24 |
 | qwen4-35b-a3b-ud-q4km | prefix_first_ttft_s | ollama | 0.3998 | black | 0.40.25 release binary (ollama-linux-amd64.tar.zst from github.com/ollama/ollama v0.40.25) run standalone as user frode on 127.0.0.1:11500 with its own store; the system service (0.32.14) was not touched; runner llamacpp, 100% GPU | model qwen4:35b-a3b-q4_K_M from the ollama library (ollama's own Q4_K_M, 23 GB on the card, not the unsloth UD-Q4_K_M file the other servers use); env OLLAMA_CONTEXT_LENGTH=40960 OLLAMA_NUM_PARALLEL=4 (ollama ps showed CONTEXT 262144); model thinks (reasoning tokens are counted as output); started under run-guarded.sh (llm-server stopped meanwhile); harness serving/bench.py REPS=3 | runs/bench/serve-qwen4-black-ollama.jsonl | 2026-12-24 |
 | qwen4-35b-a3b-ud-q4km | prefix_reused_ttft_s | ollama | 0.1939 | black | 0.40.25 release binary (ollama-linux-amd64.tar.zst from github.com/ollama/ollama v0.40.25) run standalone as user frode on 127.0.0.1:11500 with its own store; the system service (0.32.14) was not touched; runner llamacpp, 100% GPU | model qwen4:35b-a3b-q4_K_M from the ollama library (ollama's own Q4_K_M, 23 GB on the card, not the unsloth UD-Q4_K_M file the other servers use); env OLLAMA_CONTEXT_LENGTH=40960 OLLAMA_NUM_PARALLEL=4 (ollama ps showed CONTEXT 262144); model thinks (reasoning tokens are counted as output); started under run-guarded.sh (llm-server stopped meanwhile); harness serving/bench.py REPS=3 | runs/bench/serve-qwen4-black-ollama.jsonl | 2026-12-24 |
+| qwen38-27b-awq-int4 | single_p128_ttft_s | llama.cpp llama-server | 0.1564 | black | upstream master commit 29bf7a1 (1.2.0-dev), CUDA 13.1, driver 595.112.07, ~/skein-bench/llama-up | Qwen3.8-27B Q4_K_M GGUF (~/skein-rpc/models/Qwen3.8-27B-Q4_K_M.gguf; the nearest llama.cpp has to SkeinApp's cyankiwi/Qwen3.8-27B-AWQ-INT4, a different quantisation, so the benchmark name is shared); -c 40960 -np 4 (10240 a slot) -ngl 999 -fa on --jinja --cache-ram 8192 --ctx-checkpoints 16; run-guarded.sh; serving/bench.py REPS=3 | runs/bench/serve-q27-black-llama-server.jsonl | 2026-12-24 |
+| qwen38-27b-awq-int4 | single_p128_decode_tok_s | llama.cpp llama-server | 70.3253 | black | upstream master commit 29bf7a1 (1.2.0-dev), CUDA 13.1, driver 595.112.07, ~/skein-bench/llama-up | Qwen3.8-27B Q4_K_M GGUF (~/skein-rpc/models/Qwen3.8-27B-Q4_K_M.gguf; the nearest llama.cpp has to SkeinApp's cyankiwi/Qwen3.8-27B-AWQ-INT4, a different quantisation, so the benchmark name is shared); -c 40960 -np 4 (10240 a slot) -ngl 999 -fa on --jinja --cache-ram 8192 --ctx-checkpoints 16; run-guarded.sh; serving/bench.py REPS=3 | runs/bench/serve-q27-black-llama-server.jsonl | 2026-12-24 |
+| qwen38-27b-awq-int4 | single_p2048_ttft_s | llama.cpp llama-server | 0.6303 | black | upstream master commit 29bf7a1 (1.2.0-dev), CUDA 13.1, driver 595.112.07, ~/skein-bench/llama-up | Qwen3.8-27B Q4_K_M GGUF (~/skein-rpc/models/Qwen3.8-27B-Q4_K_M.gguf; the nearest llama.cpp has to SkeinApp's cyankiwi/Qwen3.8-27B-AWQ-INT4, a different quantisation, so the benchmark name is shared); -c 40960 -np 4 (10240 a slot) -ngl 999 -fa on --jinja --cache-ram 8192 --ctx-checkpoints 16; run-guarded.sh; serving/bench.py REPS=3 | runs/bench/serve-q27-black-llama-server.jsonl | 2026-12-24 |
+| qwen38-27b-awq-int4 | single_p2048_decode_tok_s | llama.cpp llama-server | 69.1894 | black | upstream master commit 29bf7a1 (1.2.0-dev), CUDA 13.1, driver 595.112.07, ~/skein-bench/llama-up | Qwen3.8-27B Q4_K_M GGUF (~/skein-rpc/models/Qwen3.8-27B-Q4_K_M.gguf; the nearest llama.cpp has to SkeinApp's cyankiwi/Qwen3.8-27B-AWQ-INT4, a different quantisation, so the benchmark name is shared); -c 40960 -np 4 (10240 a slot) -ngl 999 -fa on --jinja --cache-ram 8192 --ctx-checkpoints 16; run-guarded.sh; serving/bench.py REPS=3 | runs/bench/serve-q27-black-llama-server.jsonl | 2026-12-24 |
+| qwen38-27b-awq-int4 | single_p8192_ttft_s | llama.cpp llama-server | 1.7778 | black | upstream master commit 29bf7a1 (1.2.0-dev), CUDA 13.1, driver 595.112.07, ~/skein-bench/llama-up | Qwen3.8-27B Q4_K_M GGUF (~/skein-rpc/models/Qwen3.8-27B-Q4_K_M.gguf; the nearest llama.cpp has to SkeinApp's cyankiwi/Qwen3.8-27B-AWQ-INT4, a different quantisation, so the benchmark name is shared); -c 40960 -np 4 (10240 a slot) -ngl 999 -fa on --jinja --cache-ram 8192 --ctx-checkpoints 16; run-guarded.sh; serving/bench.py REPS=3 | runs/bench/serve-q27-black-llama-server.jsonl | 2026-12-24 |
+| qwen38-27b-awq-int4 | single_p8192_decode_tok_s | llama.cpp llama-server | 67.8351 | black | upstream master commit 29bf7a1 (1.2.0-dev), CUDA 13.1, driver 595.112.07, ~/skein-bench/llama-up | Qwen3.8-27B Q4_K_M GGUF (~/skein-rpc/models/Qwen3.8-27B-Q4_K_M.gguf; the nearest llama.cpp has to SkeinApp's cyankiwi/Qwen3.8-27B-AWQ-INT4, a different quantisation, so the benchmark name is shared); -c 40960 -np 4 (10240 a slot) -ngl 999 -fa on --jinja --cache-ram 8192 --ctx-checkpoints 16; run-guarded.sh; serving/bench.py REPS=3 | runs/bench/serve-q27-black-llama-server.jsonl | 2026-12-24 |
+| qwen38-27b-awq-int4 | conc4_total_tok_s | llama.cpp llama-server | 193.373 | black | upstream master commit 29bf7a1 (1.2.0-dev), CUDA 13.1, driver 595.112.07, ~/skein-bench/llama-up | Qwen3.8-27B Q4_K_M GGUF (~/skein-rpc/models/Qwen3.8-27B-Q4_K_M.gguf; the nearest llama.cpp has to SkeinApp's cyankiwi/Qwen3.8-27B-AWQ-INT4, a different quantisation, so the benchmark name is shared); -c 40960 -np 4 (10240 a slot) -ngl 999 -fa on --jinja --cache-ram 8192 --ctx-checkpoints 16; run-guarded.sh; serving/bench.py REPS=3 | runs/bench/serve-q27-black-llama-server.jsonl | 2026-12-24 |
+| qwen38-27b-awq-int4 | conc4_ttft_p95_s | llama.cpp llama-server | 0.6088 | black | upstream master commit 29bf7a1 (1.2.0-dev), CUDA 13.1, driver 595.112.07, ~/skein-bench/llama-up | Qwen3.8-27B Q4_K_M GGUF (~/skein-rpc/models/Qwen3.8-27B-Q4_K_M.gguf; the nearest llama.cpp has to SkeinApp's cyankiwi/Qwen3.8-27B-AWQ-INT4, a different quantisation, so the benchmark name is shared); -c 40960 -np 4 (10240 a slot) -ngl 999 -fa on --jinja --cache-ram 8192 --ctx-checkpoints 16; run-guarded.sh; serving/bench.py REPS=3 | runs/bench/serve-q27-black-llama-server.jsonl | 2026-12-24 |
+| qwen38-27b-awq-int4 | conc16_total_tok_s | llama.cpp llama-server | 203.7036 | black | upstream master commit 29bf7a1 (1.2.0-dev), CUDA 13.1, driver 595.112.07, ~/skein-bench/llama-up | Qwen3.8-27B Q4_K_M GGUF (~/skein-rpc/models/Qwen3.8-27B-Q4_K_M.gguf; the nearest llama.cpp has to SkeinApp's cyankiwi/Qwen3.8-27B-AWQ-INT4, a different quantisation, so the benchmark name is shared); -c 40960 -np 4 (10240 a slot) -ngl 999 -fa on --jinja --cache-ram 8192 --ctx-checkpoints 16; run-guarded.sh; serving/bench.py REPS=3 | runs/bench/serve-q27-black-llama-server.jsonl | 2026-12-24 |
+| qwen38-27b-awq-int4 | conc16_ttft_p95_s | llama.cpp llama-server | 8.052 | black | upstream master commit 29bf7a1 (1.2.0-dev), CUDA 13.1, driver 595.112.07, ~/skein-bench/llama-up | Qwen3.8-27B Q4_K_M GGUF (~/skein-rpc/models/Qwen3.8-27B-Q4_K_M.gguf; the nearest llama.cpp has to SkeinApp's cyankiwi/Qwen3.8-27B-AWQ-INT4, a different quantisation, so the benchmark name is shared); -c 40960 -np 4 (10240 a slot) -ngl 999 -fa on --jinja --cache-ram 8192 --ctx-checkpoints 16; run-guarded.sh; serving/bench.py REPS=3 | runs/bench/serve-q27-black-llama-server.jsonl | 2026-12-24 |
+| qwen38-27b-awq-int4 | conc32_total_tok_s | llama.cpp llama-server | 198.9697 | black | upstream master commit 29bf7a1 (1.2.0-dev), CUDA 13.1, driver 595.112.07, ~/skein-bench/llama-up | Qwen3.8-27B Q4_K_M GGUF (~/skein-rpc/models/Qwen3.8-27B-Q4_K_M.gguf; the nearest llama.cpp has to SkeinApp's cyankiwi/Qwen3.8-27B-AWQ-INT4, a different quantisation, so the benchmark name is shared); -c 40960 -np 4 (10240 a slot) -ngl 999 -fa on --jinja --cache-ram 8192 --ctx-checkpoints 16; run-guarded.sh; serving/bench.py REPS=3 | runs/bench/serve-q27-black-llama-server.jsonl | 2026-12-24 |
+| qwen38-27b-awq-int4 | conc32_ttft_p95_s | llama.cpp llama-server | 18.5956 | black | upstream master commit 29bf7a1 (1.2.0-dev), CUDA 13.1, driver 595.112.07, ~/skein-bench/llama-up | Qwen3.8-27B Q4_K_M GGUF (~/skein-rpc/models/Qwen3.8-27B-Q4_K_M.gguf; the nearest llama.cpp has to SkeinApp's cyankiwi/Qwen3.8-27B-AWQ-INT4, a different quantisation, so the benchmark name is shared); -c 40960 -np 4 (10240 a slot) -ngl 999 -fa on --jinja --cache-ram 8192 --ctx-checkpoints 16; run-guarded.sh; serving/bench.py REPS=3 | runs/bench/serve-q27-black-llama-server.jsonl | 2026-12-24 |
+| qwen38-27b-awq-int4 | prefix_first_ttft_s | llama.cpp llama-server | 1.197 | black | upstream master commit 29bf7a1 (1.2.0-dev), CUDA 13.1, driver 595.112.07, ~/skein-bench/llama-up | Qwen3.8-27B Q4_K_M GGUF (~/skein-rpc/models/Qwen3.8-27B-Q4_K_M.gguf; the nearest llama.cpp has to SkeinApp's cyankiwi/Qwen3.8-27B-AWQ-INT4, a different quantisation, so the benchmark name is shared); -c 40960 -np 4 (10240 a slot) -ngl 999 -fa on --jinja --cache-ram 8192 --ctx-checkpoints 16; run-guarded.sh; serving/bench.py REPS=3 | runs/bench/serve-q27-black-llama-server.jsonl | 2026-12-24 |
+| qwen38-27b-awq-int4 | prefix_reused_ttft_s | llama.cpp llama-server | 0.1287 | black | upstream master commit 29bf7a1 (1.2.0-dev), CUDA 13.1, driver 595.112.07, ~/skein-bench/llama-up | Qwen3.8-27B Q4_K_M GGUF (~/skein-rpc/models/Qwen3.8-27B-Q4_K_M.gguf; the nearest llama.cpp has to SkeinApp's cyankiwi/Qwen3.8-27B-AWQ-INT4, a different quantisation, so the benchmark name is shared); -c 40960 -np 4 (10240 a slot) -ngl 999 -fa on --jinja --cache-ram 8192 --ctx-checkpoints 16; run-guarded.sh; serving/bench.py REPS=3 | runs/bench/serve-q27-black-llama-server.jsonl | 2026-12-24 |
 
 ## Notes on the latest runs
 
