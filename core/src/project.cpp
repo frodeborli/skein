@@ -2992,13 +2992,7 @@ static sk_status open_into(sk_project *p, const std::string &dir, const std::str
 	/* other drivers, or other devices in use than it was measured with: its measurements are not trusted, they are made again here */
 	const skj *fp = skj_get(doc, "fingerprint");
 	if (fp && fp->kind == SKJ_STR) {
-		std::string now_fp = profile_fingerprint(), saved = fp->str;
-		bool stale = now_fp.substr(0, now_fp.find(';') + 1) != saved.substr(0, saved.find(';') + 1);   /* (the drivers) */
-		for (size_t a = now_fp.find(';') + 1, b; !stale && (b = now_fp.find(';', a)) != std::string::npos; a = b + 1) {
-			std::string seg = now_fp.substr(a, b - a + 1), t = seg.substr(0, seg.find('|'));
-			if (taken.count(t) && saved.find(seg) == std::string::npos) stale = true;   /* (a device in use that it was not measured with) */
-		}
-		if (stale) {
+		if (!fingerprint_lacks(fp->str, profile_fingerprint(), &taken).empty()) {   /* (the drivers, or a device in use that it was not measured with) */
 			bool moved = false;
 			for (const char *f : { "profile.json", "placement-learned.json", "tune.json" })
 				if (std::filesystem::exists(abs + "/" + f, ec)) {

@@ -406,15 +406,27 @@ std::string fingerprint_all()
 		const sk_backend_device *ds;
 		size_t n = 0;
 		if (!r->b.devices || backend_devices(r, &ds, &n) != SK_OK) continue;
-		for (size_t k = 0; k < n; k++) {
-			char t[400];
-			snprintf(t, sizeof t, "%s:%s|%s|%" PRIu64 ";", r->name.c_str(), ds[k].name, ds[k].physical_id ? ds[k].physical_id : "",
-			         (local_host_device(ds[k]) ? host_memory_machine() : ds[k].memory_bytes) >> 20);   /* (the hardware: a host device by the machine's memory, not the process's limit) */
-			s += t;
-		}
+		for (size_t k = 0; k < n; k++) s += device_identity(r->name + ":" + ds[k].name, ds[k].physical_id, local_host_device(ds[k]), ds[k].memory_bytes) + ";";
 	}
 	return s;
 }
+
+/* a fingerprint's identities, each with its device ("": the drivers). A host device's entry "<device>|host|<MiB>" is two: the device on the host and the
+ * host ("host|<MiB>"), which every host device names. So the host is matched once, by any host device of the saved fingerprint: one written before
+ * 12-25 has the reference device as "reference:cpu|host|0" (its plugin reported no memory) and the host in ggml-cpu's entry */
+static std::vector<std::pair<std::string, std::string>> identities(const std::string &fp)
+{
+	std::vector<std::pair<std::string, std::string>> v;
+	for (size_t a = 0, b; (b = fp.find(';', a)) != std::string::npos; a = b + 1) {
+		std::string e = fp.substr(a, b - a);
+		size_t h = e.find('|');
+		if (a == 0) v.push_back({ "", e });
+		else if (h != std::string::npos && e.compare(h, 6, "|host|") == 0) { v.push_back({ e.substr(0, h), e.substr(0, h + 5) }); v.push_back({ e.substr(0, h), e.substr(h + 1) }); }
+		else v.push_back({ e.substr(0, h), e });
+	}
+	return v;
+}
+
 
 skj *skj_copy(const skj *v)
 {
@@ -452,14 +464,9 @@ skj *load_profile(const skj *given)
 	skj *doc = skj_parse(buf.c_str());
 	if (!doc || doc->kind != SKJ_OBJ) { skj_free(doc); return nullptr; }
 	const skj *fp = skj_get(doc, "fingerprint");
-	bool stale = false;   /* a loaded device the profile was not measured with (other plugins may be loaded or not) */
-	std::string missing;   /* the first such entry of this machine's fingerprint */
-	if (fp && fp->kind == SKJ_STR) {
-		std::string all = fingerprint_all();
-		for (size_t a = 0, b; !stale && (b = all.find(';', a)) != std::string::npos; a = b + 1)
-			if (!strstr(fp->str, all.substr(a, b - a + 1).c_str())) { stale = true; missing = all.substr(a, b - a); }
-	}
-	if (!stale_said && stale) {
+	/* the first identity of this machine's fingerprint the profile lacks: other drivers, or a loaded device it was not measured with (other plugins may be loaded or not) */
+	std::string missing = fp && fp->kind == SKJ_STR ? fingerprint_lacks(fp->str, fingerprint_all(), nullptr) : "";
+	if (!stale_said && !missing.empty()) {
 		stale_said = true;
 		phint(SK_HINT_INFO, "The device profile %s was measured on other hardware or drivers (it has no '%s'); run bin/skein-profile to refresh it (it is used as it is)", path.c_str(), missing.c_str());
 	}
@@ -2090,13 +2097,11 @@ static double probe_rowproduct(pl_target *t, int64_t n, int reps)
 
 /* a target's speeds, the first time a placement uses it without a profile entry: memory bandwidth (an addition of two large vectors),
  * Float32 and Float16 products, the cost of one run (an addition of one element), and for a GPU the host link (probe_link). Remembered in the
- * cache directory per target, physical device and memory size; bin/skein-profile measures more (per-operation bandwidths, latencies) */
+ * cache directory per device identity (device_identity()); bin/skein-profile measures more (per-operation bandwidths, latencies) */
 void probe_target(void *ctx, pl_target *t)
 {
-	char key[400];
 	t->probed = true;
-	snprintf(key, sizeof key, "speed|%s|%s|%" PRIu64 "|", t->name, t->phys, (local_host(t) ? host_memory_machine() : t->mem_total) >> 20);   /* (the hardware's identity) */
-	std::string k = key;
+	std::string k = "speed|" + device_identity(t->name, t->phys, local_host(t), t->mem_total) + "|";
 	uint64_t bw = learned_load(k + "bw"), f32 = learned_load(k + "f32"), f16 = learned_load(k + "f16"), ovh = learned_load(k + "run_ns"), hop = learned_load(k + "hop_ns"), mv = learned_load(k + "rowmv");
 	bool gpu = !t->unified && !t->host && t->kind != PL_CPU;
 	/* (compiler round 11) the link is remembered per direction, under the revision of the backend's copy path (sk_backend.transfer_revision):
@@ -3361,6 +3366,19 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 }
 
 std::string profile_fingerprint() { return fingerprint_all(); }
+std::string device_identity(const std::string &name, const char *phys, bool local_host, uint64_t memory_bytes)
+{
+	return name + "|" + (local_host ? "host|" + std::to_string(host_memory_machine() >> 20) : std::string(phys ? phys : "") + "|" + std::to_string(memory_bytes >> 20));
+}
+
+std::string fingerprint_lacks(const std::string &saved, const std::string &now, const std::set<std::string> *devices)
+{
+	std::set<std::string> have;
+	for (auto &d : identities(saved)) have.insert(d.second);
+	for (auto &d : identities(now))
+		if ((d.first.empty() || !devices || devices->count(d.first)) && !have.count(d.second)) return d.second;
+	return "";
+}
 
 /* the stages of a placement for these inputs (by program input), for a pipeline (graph.cpp, pipeline_split): per step its stage (a gather in place on the
  * host goes with the stage after it), per stage its target's backend, device and compile options */

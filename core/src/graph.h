@@ -384,6 +384,13 @@ std::string placement_backend(const std::vector<std::string> &options);
 sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inputs, const std::vector<std::string> &names, std::string &json,
 	const std::vector<char> *in_place = nullptr, const std::set<std::string> *on = nullptr, const std::vector<std::pair<int32_t, std::string>> *at = nullptr);
 std::string profile_fingerprint();
+/* (placement.cpp, cleanup round 1) a device's identity, one owner: its name and its hardware, what its measured speeds belong to (an entry of the
+ * fingerprint, a probed speed's key). A device of this process's host memory is the host, the same for every such device: "<name>|host|<the
+ * machine's memory, MiB>" (not the process's limit, and not what its plugin reports); another device is "<name>|<physical id>|<memory, MiB>" */
+std::string device_identity(const std::string &name, const char *phys, bool local_host, uint64_t memory_bytes);
+/* the first identity of fingerprint now that fingerprint saved lacks ("": none), the drivers' and those of the devices named in devices (nullptr:
+ * every device). The one comparison of fingerprints: a device profile's (load_profile) and a saved project's (sk_project_load) */
+std::string fingerprint_lacks(const std::string &saved, const std::string &now, const std::set<std::string> *devices);
 /* round 67 (placement.cpp): a program's tables only looked up in, kept in host memory for a backend whose device is not (a front: the program
  * without those lookups, and the rows each run reads); NULL when there is none or the options say lookup_tables: "device" */
 struct FrontRun { std::vector<const DLManagedTensorVersioned *> params, ins; std::vector<sk_scalar> scalars; std::vector<DLManagedTensorVersioned *> rows; ~FrontRun(); };
