@@ -1543,7 +1543,11 @@ final class Generator
                 $made++;
                 $this->prewarmPlans++;
             }
-        } catch (\Throwable $e) {   // (a plan the device cannot hold, or a failed compile: the request that needs it reports it)
+        } catch (\Throwable $e) {
+            // (cleanup round 1, issue #25) a plan the device cannot hold ends prewarm: the request that needs it reports it. Anything else goes on to
+            // the caller, a cancellation of the fiber (thrown at the waiter) first: prewarmRun() has released the slot. It returned as if done, and a
+            // server that stopped prewarm to unload the model went on as if it had ended
+            if (!$e instanceof \Skein\DoesNotFitException && !self::halvingFits($e)) throw $e;
         }
         return $made;
     }

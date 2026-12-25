@@ -164,6 +164,35 @@ t('generator: prewarm is off with the option prewarm => false (ggml-cpu)', funct
     check($made === [0] && $off->prewarmPlans === 0 && !$off->stats()['plans'], 'no plan prepared: ' . json_encode($made));
 });
 
+/* (issue #25, regression) a cancelled prewarm(): the fiber that runs it is cancelled at its wait (Fiber::throw(), as phasync::cancel() does: at the
+ * wait and at every later one). prewarm() swallowed it with every other Throwable and returned as if it had ended; now it passes it on after the
+ * slot is released. Six cycles, cancelled at the 1st to the 6th wait: the cancellation reaches the caller, both slots are free, and the
+ * Generator is freed once its caller drops it */
+t('generator: a cancelled prewarm() passes the cancellation on and holds nothing (ggml-cpu)', function () use ($prewarmGen) {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
+    $seen = [];
+    for ($i = 1; $i <= 6; $i++) {
+        $g = $prewarmGen();
+        Skein\setup_async(fn($s) => Fiber::suspend($s));
+        $out = null;
+        $f = new Fiber(function () use ($g, &$out) { try { $out = $g->prewarm(); } catch (LogicException $e) { $out = $e->getMessage(); } });
+        $s = $f->start();
+        for ($n = 1; !$f->isTerminated(); $n++) {
+            if ($n >= $i) { $s = $f->throw(new LogicException('cancelled')); continue; }
+            $r = [$s]; $w = $e = null;
+            if (!stream_select($r, $w, $e, 60)) throw new RuntimeException('timeout');
+            $s = $f->resume();
+        }
+        Skein\reset_async();
+        $free = count((new ReflectionProperty($g, 'freeSlots'))->getValue($g));
+        $ref = WeakReference::create($g);
+        unset($g, $f, $s);
+        gc_collect_cycles();
+        $seen[] = [$out, $free, $ref->get() === null];
+    }
+    check($seen === array_fill(0, 6, ['cancelled', 2, true]), 'per cycle the outcome, the free slots, and whether the Generator was freed: ' . json_encode($seen));
+});
+
 /* (issue #7, regression) without a pause target (pauseMs 0, the default) a prompt that runs while others decode does not read the batcher's pass
  * times: turnPiece() read Project::stats(), a document of every plan, up to four times a second on the thread that runs every fiber, for a target
  * there was not (27B, 16 slots, c16, prewarm's 71 plans: 105-116 tok/s against 120 without prewarm). With a target it reads them */
