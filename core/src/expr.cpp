@@ -140,6 +140,8 @@ int scalar_info(const Operand &o, int64_t *i, double *d)
 	return 0;
 }
 
+thread_local bool tl_constant_sizes = false;
+
 sk_expr *build(sk_context *ctx, int op, const Operand *ops, uint32_t n, const int64_t *iv, uint32_t niv, double fv, int adt)
 {
 	Type tsbuf[4], out;
@@ -180,7 +182,20 @@ sk_expr *build(sk_context *ctx, int op, const Operand *ops, uint32_t n, const in
 			res[i] = retain(ops[i].e);
 		}
 	}
-	if (!infer(op, iv, niv, adt, ts, n, &out, &err)) {
+	/* (compiler round 4) under result_types() (tl_constant_sizes): a dimension read from an operand that is a known integer constant, inferred as
+	 * that size (the node keeps reading the operand). An operation of a kernel's decomposition rebuilt over the sizes of a run (specialize.cpp result_types(): its shape values given as
+	 * constants) has its result's sizes known, which a reshape to a dynamic token count left unknown */
+	std::vector<int64_t> ivk;
+	if (tl_constant_sizes && (op == SKOP_RESHAPE || op == SKOP_BROADCAST_TO) && iv)
+		for (uint32_t k = 0; k < niv; k++) {
+			if (iv[k] > -DYN) continue;
+			const int64_t j = -iv[k] - DYN;
+			const sk_expr *c0 = j >= 0 && j < (int64_t)n ? res[j] : nullptr;
+			if (!c0 || c0->op != SKOP_CONSTANT || c0->t.ndim != 0 || c0->iv.size() < 2 || c0->iv[1] != 1 || c0->iv[0] < 0) continue;
+			if (ivk.empty()) ivk.assign(iv, iv + niv);
+			ivk[k] = c0->iv[0];
+		}
+	if (!infer(op, ivk.empty() ? iv : ivk.data(), niv, adt, ts, n, &out, &err)) {
 		for (uint32_t i = 0; i < n; i++) release(res[i]);
 		fail_err(err);
 		return nullptr;

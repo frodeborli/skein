@@ -1976,7 +1976,7 @@ static void place_dst(sk_graph *g, sk_job *j)
 				/* (the DLPack dtype that names this dtype: one that names another first never matches, as type_of_tensor() found) */
 				bool named = os.dtype >= 0 && dtype_from_dlpack(desc(os.dtype).dlpack_code, desc(os.dtype).bits, 1) == os.dtype;
 				t.code = named ? desc(os.dtype).dlpack_code : 0xff; t.bits = named ? desc(os.dtype).bits : 0;
-				for (int a = 0; a < os.ndim && a < SK_MAX_NDIM; a++) t.dims[a] = os.dims[a];
+				for (int a = 0; a < os.ndim && a < SK_MAX_NDIM; a++) t.dims[a] = os.dim_class && os.dim_class[a] >= 0 ? -1 : os.dims[a];   /* (compiler round 4: a size of a plan for a bound is the run's) */
 			}
 		});
 		for (size_t i = 0; i < j->rp.b->amap.size(); i++) {

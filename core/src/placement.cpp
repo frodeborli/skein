@@ -171,7 +171,7 @@ void build_sub(const sk_program *p, const std::vector<int32_t> &set, const std::
 			n.kind = SK_STEP_INPUT;
 			n.op = SKOP_INPUT;
 			n.op_name = "input";
-			n.iv = nullptr; n.niv = 0;
+			n.iv = nullptr; n.niv = 0; n.iv_class = nullptr;
 			n.name = nullptr; n.attrs = nullptr; n.nattrs = 0; n.decomposable = false;
 			if (os.kind != SK_STEP_INPUT) n.dim_names = nullptr;
 			n.index = (int32_t)s.in_src.size();
@@ -217,6 +217,9 @@ void build_sub(const sk_program *p, const std::vector<int32_t> &set, const std::
 	s.p.outputs = s.outputs.data();
 	s.p.ndim_ranges = p->ndim_ranges;
 	s.p.dim_ranges = p->dim_ranges;
+	s.p.ndim_classes = p->ndim_classes;   /* (compiler round 4) a program made for a bound: its steps keep their classes */
+	s.p.dim_classes = p->dim_classes;
+	s.p.n_lo = p->n_lo; s.p.n_hi = p->n_hi;
 }
 
 struct Stage {
@@ -3523,7 +3526,7 @@ sk_status placement_split(void *plan, const DLManagedTensorVersioned *const *inp
 
 struct LookupFront {
 	SubProg sub;                               /* what the backend compiles */
-	struct Take { int32_t step, param, dtype = -1; std::vector<int32_t> inputs; std::vector<int64_t> shape; int32_t derived = -1; };   /* derived >= 0: the indices are an output of pre (the integer subgraph the front computes), not an input */   /* inputs: of its indices, concatenated along their first axis (tp round 2: a coalesced run's) */   /* dtype >= 0: the rows converted to it (a table read through a cast) */   /* per input of sub that is a lookup: the program's take, its table, the input of its indices */
+	struct Take { int32_t step, param, dtype = -1; std::vector<int32_t> inputs; std::vector<int64_t> shape; std::vector<int32_t> shape_cls; int32_t derived = -1; };   /* (compiler round 4) shape_cls: per axis of shape its class (-1 fixed) in a program made for a bound */   /* derived >= 0: the indices are an output of pre (the integer subgraph the front computes), not an input */   /* inputs: of its indices, concatenated along their first axis (tp round 2: a coalesced run's) */   /* dtype >= 0: the rows converted to it (a table read through a cast) */   /* per input of sub that is a lookup: the program's take, its table, the input of its indices */
 	std::vector<int32_t> in_take;              /* per input of sub: an index into takes, or -1 (a program input) */
 	std::vector<int32_t> in_index;             /* per input of sub: the program input (-1: a lookup) */
 	std::vector<Take> takes;
@@ -3539,7 +3542,12 @@ struct LookupFront {
 	SubProg pre;
 	std::vector<int32_t> pre_in;               /* per input of pre: the program's input */
 	void *pre_plan = nullptr;
-	~LookupFront() { if (pre_plan) reference_backend.free_plan(nullptr, pre_plan); }
+	/* (compiler round 4) a program made for a bound: the program (its token count from a run's inputs), and pre's plans per count (pre at the bound
+	 * is pre_plan; the reference backend runs the sizes of its program) */
+	const sk_program *full = nullptr;
+	std::mutex pre_mu;
+	std::map<int64_t, std::pair<sk_sized_program *, void *>> pre_at;
+	~LookupFront() { if (pre_plan) reference_backend.free_plan(nullptr, pre_plan); for (auto &kv : pre_at) { reference_backend.free_plan(nullptr, kv.second.second); sk_program_sized_free(kv.second.first); } }
 };
 
 FrontRun::~FrontRun() { for (DLManagedTensorVersioned *t : rows) if (t && t->deleter) t->deleter(t); }
@@ -3662,6 +3670,7 @@ LookupFront *lookup_front_make(BackendRec *be, const sk_program *p, const DLMana
 	std::unique_ptr<LookupFront> f(new LookupFront());
 	f->device = d->name;
 	build_sub(p, set, outs, f->sub);
+	if (p->ndim_classes) f->full = p;   /* (compiler round 4: the program made for a bound, alive while the plan is) */
 	if (f->sub.outputs.size() != p->noutputs) return nullptr;   /* (an output the front would not produce: none should be) */
 	SubProg &s = f->sub;
 	std::vector<int32_t> pre_out;               /* the program's steps that are the derived indices (deduplicated below) */
@@ -3701,6 +3710,7 @@ LookupFront *lookup_front_make(BackendRec *be, const sk_program *p, const DLMana
 		bool known = st.ndim >= 0;
 		for (int a = 0; known && a < st.ndim; a++) if (st.dims[a] < 0) known = false;
 		if (known) t.shape.assign(st.dims, st.dims + st.ndim);
+		if (known && st.dim_class) t.shape_cls.assign(st.dim_class, st.dim_class + st.ndim);
 		else if (reshaped) return nullptr;   /* (reshaped indices of sizes not known here: the take stays in the program) */
 		f->in_take.push_back((int32_t)f->takes.size());
 		f->in_index.push_back(-1);
@@ -3777,6 +3787,8 @@ sk_status lookup_front_prepare(LookupFront *f, const DLManagedTensorVersioned *c
 	for (int32_t sc : s.scalar_src) r->scalars.push_back(scalars[sc]);
 	std::vector<DLManagedTensorVersioned *> pre_vals;   /* the derived indices of this run */
 	struct FreeVals { std::vector<DLManagedTensorVersioned *> &v; ~FreeVals() { for (auto *m : v) if (m && m->deleter) m->deleter(m); } } free_vals{ pre_vals };
+	int64_t n_run = -1;   /* (compiler round 4) a program made for a bound: the run's token count */
+	if (f->full && f->full->ndim_classes) { if (sk_status cs = program_count(f->full, ins, &n_run); cs != SK_OK) return cs; }
 	if (f->pre_plan) {
 		const SubProg &q = f->pre;
 		std::vector<const DLManagedTensorVersioned *> pp(q.params.begin(), q.params.end()), pi;
@@ -3791,7 +3803,20 @@ sk_status lookup_front_prepare(LookupFront *f, const DLManagedTensorVersioned *c
 		}
 		for (int32_t k : q.scalar_src) sc.push_back(scalars[k]);
 		pre_vals.assign(q.outputs.size(), nullptr);
-		sk_status rs = reference_backend.run(nullptr, f->pre_plan, pp.data(), pi.data(), sc.data(), pre_vals.data());
+		void *plan = f->pre_plan;
+		if (n_run >= 0 && n_run != q.p.n_hi && q.p.ndim_classes) {   /* (compiler round 4) pre at this run's count: made once per count */
+			std::lock_guard<std::mutex> lk(f->pre_mu);
+			auto it = f->pre_at.find(n_run);
+			if (it == f->pre_at.end()) {
+				sk_sized_program *sz = nullptr;
+				void *pl = nullptr;
+				if (sk_program_sized(&q.p, pi.data(), nullptr, &sz) != SK_OK) return last_status();
+				if (reference_backend.compile(nullptr, &sz->p, nullptr, 0, &pl) != SK_OK) { sk_program_sized_free(sz); return last_status(); }
+				it = f->pre_at.emplace(n_run, std::make_pair(sz, pl)).first;
+			}
+			plan = it->second.second;
+		}
+		sk_status rs = reference_backend.run(nullptr, plan, pp.data(), pi.data(), sc.data(), pre_vals.data());
 		if (rs != SK_OK) return rs;
 	}
 	for (size_t k = 0; k < s.in_src.size(); k++) {
@@ -3809,7 +3834,9 @@ sk_status lookup_front_prepare(LookupFront *f, const DLManagedTensorVersioned *c
 			const DLManagedTensorVersioned *tab = params[tk.param];
 			advise_random((const uint8_t *)tab->dl_tensor.data + tab->dl_tensor.byte_offset, (size_t)dl_bytes(tab));
 		}
-		sk_status st = gather_rows(params[tk.param], parts, tk.shape.empty() ? nullptr : tk.shape.data(), (int)tk.shape.size(), &rows, &n, tk.dtype);
+		std::vector<int64_t> shape = tk.shape;   /* (compiler round 4: at the run's count) */
+		for (size_t a = 0; a < tk.shape_cls.size() && a < shape.size() && n_run >= 0; a++) if (tk.shape_cls[a] >= 0) shape[a] = class_at(f->full->dim_classes[tk.shape_cls[a]], n_run);
+		sk_status st = gather_rows(params[tk.param], parts, shape.empty() ? nullptr : shape.data(), (int)shape.size(), &rows, &n, tk.dtype);
 		if (st != SK_OK) return st;
 		r->rows.push_back(rows);
 		r->ins.push_back(rows);

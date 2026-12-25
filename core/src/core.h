@@ -170,6 +170,11 @@ bool type_of_tensor(const DLManagedTensorVersioned *t, Type *out);
 /* builds an operation node (scalars among ops get their dtype); ops are borrowed, scalars are given by kinds[] (0: a node) */
 struct Operand { sk_expr *e = nullptr; int kind = 0; int64_t i = 0; double d = 0; };
 sk_expr *build(sk_context *ctx, int op, const Operand *ops, uint32_t n, const int64_t *iv, uint32_t niv, double fv, int attr_dtype);   /* NULL after fail() */
+/* (compiler round 4) set while specialize.cpp's result_types() builds an operation again over the sizes of a run: build() then infers a reshape's or a
+ * broadcast's size read from an integer constant operand (the run's shape values, given as constants). Only there: in a model's graph as written such
+ * a size stays the operand's, and the fusion of a bounded plan was decided with it unknown (inferred everywhere, Qwen4-35B-A3B's bounded prefill plan
+ * formed 2 kernels in place of 62, and its decode in a slot pool ran 6% slower) */
+extern thread_local bool tl_constant_sizes;
 int scalar_info(const Operand &o, int64_t *i, double *d);   /* 0 if a tensor */
 
 /* ---- the named operations (ops.cpp) ---- */

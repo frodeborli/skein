@@ -652,7 +652,10 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	b.struct_size = sizeof b;
 	b.name = "node";
 	b.priority = 0;
-	b.flags = conn->backend_flags;
+	/* (compiler round 4) not a plan made for a bound: the wire (wire.h) carries no classes of sizes (sk_step.dim_class, sk_program.dim_classes), so the
+	 * node would get the program at its bound and runs of fewer tokens (the node's ggml read an input past what was sent:
+	 * tests/ggml/node_pipeline.phpt). Such a program is specialised per input shape for the node */
+	b.flags = conn->backend_flags & ~SK_BACKEND_BOUNDED_SHAPES;
 	b.devices = n_devices; b.supports = n_supports; b.compile = n_compile; b.free_plan = n_free_plan; b.plan_memory = n_plan_memory;
 	b.run = n_run; b.run_async = n_run_async; b.transfer = n_transfer; b.copy = n_copy; b.shutdown = n_shutdown;
 	b.claims = n_claims; b.units = n_units; b.plan_info = n_plan_info; b.plan_memory_shared = n_plan_memory_shared; b.plan_memory_kinds = n_plan_memory_kinds;

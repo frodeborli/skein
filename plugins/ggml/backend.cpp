@@ -1431,6 +1431,20 @@ struct Plan {
 	 * one of another plan's it found by the captured tensor it has too */
 	std::vector<std::pair<struct WBuf *, size_t>> vouch;
 	std::mutex run_mu;
+	/* (compiler round 4) a plan made for a bound (sk_program.ndim_classes: SK_BACKEND_BOUNDED_SHAPES): this is the plan at the bound (its memory
+	 * the bound's), and the plan of each other token count is made from its program the first time that count runs (instance()): the program
+	 * sized by sk_program_sized() and translated again, the weights and the device's graph memory shared, nothing compiled in libskein */
+	struct Bounded {
+		std::vector<std::string> opts;
+		std::vector<const DLManagedTensorVersioned *> params; std::vector<const char *> paths; std::vector<uint64_t> offs;
+		std::map<int64_t, std::unique_ptr<Plan>> at;
+		std::map<int64_t, sk_sized_program *> sized;
+		double made_ms = 0;   /* the time the plans of other counts took to make */
+		~Bounded() { at.clear(); for (auto &kv : sized) sk_program_sized_free(kv.second); }
+	};
+	std::unique_ptr<Bounded> bounded;
+	const Plan *from = nullptr;   /* (compiler round 4) a plan of a count made from a bound's plan: that plan (its node order and memory are the bound's) */
+	int order_pick = -1;          /* the node order order_for_memory() took: -1 as built, else its index */
 	~Plan()
 	{
 		plan_gone(this);
@@ -7494,6 +7508,7 @@ struct BoundMark {
 void g_units(void *, const sk_program *p, int32_t *unit_of);   /* (below; step_workspace's walk) */
 bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_t whylen)
 {
+	const auto t_start = std::chrono::steady_clock::now();
 	Squeezed sq;
 	squeeze(p0, sq);
 	const sk_program *p = &sq.p;
@@ -7598,6 +7613,7 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 	ggml_tensor *ws_cursor = nullptr;
 	if (pl->step_ws) { for (ggml_tensor *t = ggml_get_first_tensor(tr.g); t; t = ggml_get_next_tensor(tr.g, t)) ws_cursor = t; ws_scratch.assign(p->nsteps, 0); }
 	if (timing && !check) step_s["(join_products)"] = { std::chrono::duration<double>(std::chrono::steady_clock::now() - tj).count(), 1 };
+	if (timing && !check) step_s["(before the steps)"] = { std::chrono::duration<double>(tj - t_start).count(), 1 };
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		auto ts = timing && !check ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
 		const size_t vis_before = pl->vis_ops.size();
@@ -7639,9 +7655,9 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 			tr.why[0] = 0;
 		}
 	}
-	if (timing && !check) {   /* the operations that took 0.1 s or more over the plan, the slowest first */
+	if (timing && !check) {   /* the operations that took 0.1 s or more over the plan, the slowest first (a plan of a count made from a bound's: 2 ms) */
 		std::vector<std::pair<double, std::string>> v;
-		for (auto &e : step_s) if (e.second.first >= 0.1) v.push_back({ e.second.first, e.first + " (" + std::to_string(e.second.second) + ")" });
+		for (auto &e : step_s) if (e.second.first >= (pl->from ? 0.002 : 0.1)) v.push_back({ e.second.first, e.first + " (" + std::to_string(e.second.second) + ")" });
 		std::sort(v.rbegin(), v.rend());
 		for (auto &e : v) fprintf(stderr, "[timing] ggml: translation of %s %.2f s\n", e.second.c_str(), e.first);
 	}
@@ -8010,19 +8026,42 @@ void writes_after_reads(ggml_cgraph *gf, std::vector<Plan::StatePair> *pairs)
 		for (int j = 0; j < GGML_MAX_SRC; j++) if (t->src[j] && t->src[j] != t) { auto it = at.find(t->src[j]); if (it != at.end()) { next[it->second].push_back(k); need[k]++; } }
 	}
 	bool added = false;
+	/* (compiler round 4) the nodes that read each written memory, found once; and per write a walk downstream that ends when it has met them all.
+	 * Before, every write walked all of its downstream nodes and then looked at every node of the graph: 4-5 ms of the 8B's 15 ms plan of a
+	 * token count */
+	std::unordered_map<const ggml_tensor *, std::vector<int>> readers;
+	for (int k = 0; k < n; k++) {
+		ggml_tensor *t = ggml_graph_node(gf, k);
+		if (no_op(t)) continue;
+		for (int j = 0; j < GGML_MAX_SRC; j++) {
+			if (!t->src[j] || t->src[j] == t) continue;
+			auto it = writers.find(mem(t->src[j]));
+			if (it == writers.end()) continue;
+			std::vector<int> &r = readers[it->first];
+			if (r.empty() || r.back() != k) r.push_back(k);
+		}
+	}
+	std::vector<int> down(n, 0), rmark(n, 0);   /* (stamps: the write that marked them) */
+	int stamp = 0;
+	static const std::vector<int> none;
 	for (auto &[m, ws] : writers) for (int w : ws) {
-		std::vector<char> down(n, 0);   /* the nodes downstream of the write: they read what it wrote */
-		std::vector<int> stk{ w };
-		while (!stk.empty()) { int x = stk.back(); stk.pop_back(); for (int y : next[x]) if (!down[y]) { down[y] = 1; stk.push_back(y); } }
+		stamp++;
+		auto ri = readers.find(m);
+		const std::vector<int> &rs = ri == readers.end() ? none : ri->second;
+		size_t left = 0;
+		for (int r : rs) if (r != w && rmark[r] != stamp) { rmark[r] = stamp; left++; }
+		std::vector<int> stk{ w };   /* the nodes downstream of the write: they read what it wrote */
+		while (!stk.empty() && left) {
+			int x = stk.back(); stk.pop_back();
+			for (int y : next[x]) if (down[y] != stamp) { down[y] = stamp; stk.push_back(y); if (rmark[y] == stamp && !--left) break; }
+		}
 		Plan::StatePair *sp = nullptr;
 		if (pairs) for (Plan::StatePair &q : *pairs) if (q.ok && q.in == m && at.count(q.out) && (at[q.out] == w || (q.copy && writes_into(ggml_graph_node(gf, w), q.out)))) sp = &q;
-		for (int k = 0; k < n; k++) {
-			ggml_tensor *t = ggml_graph_node(gf, k);
-			if (k == w || no_op(t)) continue;
-			bool reads = false;
-			for (int j = 0; j < GGML_MAX_SRC && !reads; j++) reads = t->src[j] && t->src[j] != t && mem(t->src[j]) == m;
-			if (reads && down[k] && sp) sp->ok = false;   /* (the input read after the result is made, from it: not in place) */
-			if (reads && !down[k]) { next[k].push_back(w); need[w]++; added = true; }
+		for (int k : rs) {
+			if (k == w) continue;
+			const bool dn = down[k] == stamp;
+			if (dn && sp) sp->ok = false;   /* (the input read after the result is made, from it: not in place) */
+			if (!dn) { next[k].push_back(w); need[w]++; added = true; }
 		}
 	}
 	if (!added) return;
@@ -9865,7 +9904,18 @@ void optimize_graph(Plan *pl, ggml_cgraph *gf)
 bool order_for_memory(Plan *pl)
 {
 	ggml_cgraph *gf = pl->gf;
+	if (pl->from) {   /* (compiler round 4) a plan of a count below its bound: the bound's order (the same graph, fewer rows) and the bound's memory,
+		 * which holds it: no measure (llama.cpp reserves at the largest batch once and lays every smaller one out in it) */
+		pl->order_pick = pl->from->order_pick;
+		pl->compute_bytes = pl->from->compute_bytes;
+		if (pl->order_pick < 0) return true;
+	}
 	std::vector<ggml_tensor *> was(gf->nodes, gf->nodes + gf->n_nodes);
+	/* (compiler round 4) the nodes without the views that keep a fused kernel's operands (optimize_graph() makes them again for each order). The
+	 * orders were made of `was` with them, so none had the graph's node count: on a backend that fuses (ggml-cuda) no other order than the one as
+	 * built was ever measured */
+	std::vector<ggml_tensor *> nodes0;
+	for (ggml_tensor *t : was) if (!pl->keep_views.count(t)) nodes0.push_back(t);
 	auto rebuild = [&](const std::vector<ggml_tensor *> &order) {
 		ggml_graph_clear(gf);
 		for (ggml_tensor *t : order) ggml_build_forward_expand(gf, t);
@@ -9891,7 +9941,7 @@ bool order_for_memory(Plan *pl)
 	});
 	std::unordered_set<const ggml_tensor *> done;
 	std::vector<std::pair<ggml_tensor *, bool>> st;
-	for (ggml_tensor *sink : was) {
+	for (ggml_tensor *sink : nodes0) {
 		if (read.count(sink)) continue;
 		st.push_back({ sink, false });
 		while (!st.empty()) {
@@ -9906,10 +9956,128 @@ bool order_for_memory(Plan *pl)
 			for (ggml_tensor *o : ops) st.push_back({ o, false });   /* (the last pushed, the shortest chain, is made first) */
 		}
 	}
+	/* (compiler round 4) a fourth order: least peak memory first (PyTorch Inductor's topological_sort_lpmf, torch/_inductor/memory.py at af90e35,
+	 * after the paper it cites; the idea, no code). Of the nodes whose operands are made, the one that adds least memory: its own value less the
+	 * values it reads last, a node that would raise the peak taken last. Results and the graph's outputs are never freed. The three orders as built
+	 * all made Qwen4-35B-A3B's 30 copies of a layer's new state at the graph's end (they are listed after the logits), which kept every layer's
+	 * Gated DeltaNet result and convolution input alive to the end: 153 of the 174 MiB of its 64-token plan (2.4 MB a token). (A plan of a
+	 * count made from its bound's: only when the bound took it) */
+	if (!pl->from || pl->order_pick == 3) {
+		auto root = [](const ggml_tensor *t) { while (t->view_src) t = t->view_src; return t; };
+		auto own = [](const ggml_tensor *t) { return !t->view_src && !t->data && !t->buffer && !(t->flags & GGML_TENSOR_FLAG_INPUT); };
+		const std::vector<ggml_tensor *> &was = nodes0;
+		const size_t n = was.size();
+		std::unordered_map<const ggml_tensor *, int> idx;
+		for (size_t k = 0; k < n; k++) idx[was[k]] = (int)k;
+		std::unordered_set<const ggml_tensor *> kept;   /* (results: alive to the end) */
+		for (ggml_tensor *t : was) if (t->flags & GGML_TENSOR_FLAG_OUTPUT) kept.insert(root(t));
+		for (const OutSpec &o : pl->outs) if (o.t) kept.insert(root(o.t));
+		std::vector<std::vector<int>> succ(n);
+		std::vector<int> indeg(n, 0);
+		std::vector<std::vector<const ggml_tensor *>> reads(n);   /* the values (roots) each node reads */
+		std::unordered_map<const ggml_tensor *, int> readers;     /* per value, the nodes left to read it */
+		std::unordered_map<const ggml_tensor *, std::vector<int>> read_by;
+		std::vector<char> done(n, 0);
+		for (size_t k = 0; k < n; k++) {
+			ggml_tensor *t = was[k];
+			for (int j = 0; j < GGML_MAX_SRC; j++) {
+				if (!real(t, j)) continue;
+				auto it = idx.find(t->src[j]);
+				if (it != idx.end() && std::find(succ[it->second].begin(), succ[it->second].end(), (int)k) == succ[it->second].end()) { succ[it->second].push_back((int)k); indeg[k]++; }
+				const ggml_tensor *r = root(t->src[j]);
+				if (own(r) && idx.count(r) && std::find(reads[k].begin(), reads[k].end(), r) == reads[k].end()) { reads[k].push_back(r); readers[r]++; read_by[r].push_back((int)k); }
+			}
+		}
+		auto size = [&](size_t k) -> int64_t { return own(was[k]) ? (int64_t)ggml_nbytes(was[k]) : 0; };
+		std::vector<int64_t> frees(n, 0);   /* what a node frees if it runs now */
+		for (size_t k = 0; k < n; k++) {
+			for (const ggml_tensor *r : reads[k]) if (readers[r] == 1 && !kept.count(r)) frees[k] += ggml_nbytes(r);
+			if (own(was[k]) && !readers.count(was[k]) && !kept.count(was[k])) frees[k] += size(k);
+		}
+		std::vector<int> ready;
+		for (size_t k = 0; k < n; k++) if (!indeg[k]) ready.push_back((int)k);
+		int64_t live = 0, peak = 0;
+		std::vector<ggml_tensor *> lp;
+		lp.reserve(n);
+		while (!ready.empty()) {
+			size_t pick = 0;
+			std::tuple<int64_t, int64_t, int> best{ INT64_MAX, INT64_MAX, INT32_MAX };
+			for (size_t q = 0; q < ready.size(); q++) {
+				const int k = ready[q];
+				const int64_t sz = size(k);
+				std::tuple<int64_t, int64_t, int> key{ live + sz > peak ? sz : 0, sz - frees[k], k };
+				if (key < best) { best = key; pick = q; }
+			}
+			const int k = ready[pick];
+			ready[pick] = ready.back(); ready.pop_back();
+			lp.push_back(was[k]);
+			live += size(k); peak = std::max(peak, live); live -= frees[k];
+			done[k] = 1;
+			for (const ggml_tensor *r : reads[k]) {
+				if (--readers[r] != 1 || kept.count(r)) continue;
+				for (int y : read_by[r]) if (!done[y]) frees[y] += ggml_nbytes(r);   /* (the one left to read it frees it) */
+			}
+			for (int y : succ[k]) if (!--indeg[y]) ready.push_back(y);
+		}
+		if (lp.size() == n) orders.push_back(lp);
+	}
+	/* (compiler round 4) each order keeps the runs of the order as built that the backend fuses as neighbours: a run of up to 8 nodes whose every
+	 * node but the last is read only inside the run (an RMS norm and its product; the gate's and the up's products and their GLU; ggml-cuda's
+	 * fusions, ggml_cuda_can_fuse(), are of neighbours; a generated kernel's node is in none, ggml does not fuse it). The run is put where its last node is in the order: its other nodes are its last's
+	 * ancestors, so the order stays one its operands come first in. An order made without them lost those fusions: Qwen4-35B-A3B's decode step,
+	 * in the order from its outputs back (2 MiB less), computed in 10.36 ms where the order as built took 10.25 */
+	{
+		const size_t n = nodes0.size();
+		std::unordered_map<const ggml_tensor *, int> at;
+		for (size_t k = 0; k < n; k++) at[nodes0[k]] = (int)k;
+		std::vector<std::vector<int>> rd(n);   /* each node's readers, by their index as built */
+		for (size_t k = 0; k < n; k++) for (int j = 0; j < GGML_MAX_SRC; j++) {
+			if (!real(nodes0[k], j)) continue;
+			auto it = at.find(nodes0[k]->src[j]);
+			if (it != at.end() && std::find(rd[it->second].begin(), rd[it->second].end(), (int)k) == rd[it->second].end()) rd[it->second].push_back((int)k);
+		}
+		std::vector<int> run_end(n, -1);   /* per node that starts a run, its last node */
+		for (size_t k = 0; k < n;) {
+			int last = -1;
+			for (size_t m = k + 1; m < n && m < k + 8 && !own_op(nodes0[k]); m++) {
+				if (own_op(nodes0[m])) break;   /* (a generated kernel's node: ggml fuses none) */
+				bool ok = true;
+				for (size_t q = k; q < m && ok; q++) {
+					ok = !rd[q].empty() && !(nodes0[q]->flags & GGML_TENSOR_FLAG_OUTPUT);
+					for (int r : rd[q]) if (r > (int)m) ok = false;
+				}
+				if (ok) last = (int)m;
+			}
+			if (last < 0) { k++; continue; }
+			run_end[k] = last;
+			k = (size_t)last + 1;
+		}
+		std::vector<int> in_run(n, -1);   /* per node, the first of its run */
+		for (size_t k = 0; k < n; k++) if (run_end[k] >= 0) for (int q = (int)k; q <= run_end[k]; q++) in_run[q] = (int)k;
+		for (std::vector<ggml_tensor *> &o : orders) {
+			if (o.size() != n) continue;
+			std::vector<ggml_tensor *> r;
+			r.reserve(n);
+			for (ggml_tensor *t : o) {
+				auto it = at.find(t);
+				if (it == at.end()) { r.push_back(t); continue; }
+				const int k = it->second, h = in_run[k];
+				if (h < 0) r.push_back(t);
+				else if (run_end[h] == k) for (int q = h; q <= k; q++) r.push_back(nodes0[q]);   /* (its last: the run) */
+			}
+			o.swap(r);
+		}
+	}
 	/* (ternary round 12, issue #7) the order chosen for a graph of the same operations (another length of a prompt's run, another row count) is
 	 * taken again without measuring the others: four measures and three rebuilds were 0.8 s of the 1.0 s a new prompt length of the 27B took
 	 * to compile. Keyed by the device, the nodes' operations and types in their order as built, and the size class of the largest value (its
 	 * elements' power of two: a prompt's runs of 64 to 127 tokens share one, a decode step of one token has its own) */
+	if (pl->from) {   /* (the bound's order, taken without a measure) */
+		if (pl->order_pick < (int)orders.size() && orders[pl->order_pick].size() == nodes0.size()) rebuild(orders[pl->order_pick]);
+		else pl->order_pick = -1;
+		recount_uses(pl, gf);
+		return true;
+	}
 	uint64_t shape = 1469598103934665603ull ^ (uint64_t)pl->dev;
 	int64_t largest = 1;
 	for (ggml_tensor *t : was) { shape = (shape ^ ((uint64_t)t->op << 8 | (uint64_t)t->type)) * 1099511628211ull; largest = std::max<int64_t>(largest, ggml_nelements(t)); }
@@ -9925,10 +10093,12 @@ bool order_for_memory(Plan *pl)
 	int pick = -1, built = -1;   /* (built: the order the graph is in now) */
 	for (size_t k = 0; k < orders.size(); k++) {
 		size_t b = 0;
-		if (orders[k].size() != was.size() || (known != -2 && known != (int)k)) continue;
+		if (orders[k].size() != nodes0.size() || (known != -2 && known != (int)k)) continue;
 		rebuild(orders[k]);
 		built = (int)k;
-		bool m = gf->n_nodes == (int)was.size() && measure_values(pl->alloc->ga, gf, nullptr, nullptr, &b);
+		int same = 0;   /* (the nodes but the views that keep a fusion's operands: an order may fuse otherwise, and keep other operands) */
+		for (int j = 0; j < gf->n_nodes; j++) same += !pl->keep_views.count(gf->nodes[j]);
+		bool m = same == (int)nodes0.size() && measure_values(pl->alloc->ga, gf, nullptr, nullptr, &b);
 		if (getenv("SKEIN_GGML_MEMDUMP")) fprintf(stderr, "[memdump] order %zu: %s %.1f MiB (as built: %.1f MiB)\n", k, m ? "measured" : "failed", b / 1048576.0, best / 1048576.0);
 		if (m && (!ok || b < best)) { best = b; ok = true; pick = (int)k; }
 	}
@@ -9948,12 +10118,49 @@ bool order_for_memory(Plan *pl)
 		known = -2;
 	}
 	if (ok && known == -2) { std::lock_guard<std::mutex> lk(picks_mu); picks[shape] = pick; }
+	pl->order_pick = pick;
 	if (pick != built) {
 		if (pick < 0) as_built();
 		else rebuild(orders[pick]);
 	}
 	recount_uses(pl, gf);
 	pl->compute_bytes = best;
+	if (getenv("SKEIN_GGML_MEMDUMP")) {   /* (compiler round 4) the values alive at the graph's peak, in its order, each freed after its last reader (ggml's
+	                                        * allocator's rule, without its holes): what holds the plan's memory, grouped by operation, type and shape */
+		auto own = [](const ggml_tensor *t) { return t && !t->view_src && !t->data && !t->buffer && !(t->flags & GGML_TENSOR_FLAG_INPUT); };
+		const int n = ggml_graph_n_nodes(gf);
+		std::unordered_map<const ggml_tensor *, int> last;
+		for (int k = 0; k < n; k++) { ggml_tensor *t = ggml_graph_node(gf, k); for (int j = 0; j < GGML_MAX_SRC; j++) if (ggml_tensor *s = t->src[j]) last[s->view_src ? s->view_src : s] = k; }
+		std::unordered_set<const ggml_tensor *> outs;   /* (the memory of a result: kept to the end) */
+		for (int k = 0; k < n; k++) { ggml_tensor *t = ggml_graph_node(gf, k); if (t->flags & GGML_TENSOR_FLAG_OUTPUT) outs.insert(t->view_src ? t->view_src : t); }
+		for (const OutSpec &o : pl->outs) if (o.t) outs.insert(o.t->view_src ? o.t->view_src : o.t);
+		std::unordered_set<const ggml_tensor *> live;
+		size_t now = 0, peak = 0;
+		int peak_at = 0;
+		std::vector<const ggml_tensor *> at_peak;
+		for (int k = 0; k < n; k++) {
+			ggml_tensor *t = ggml_graph_node(gf, k);
+			if (own(t) && live.insert(t).second) now += ggml_nbytes(t);
+			if (now > peak) { peak = now; peak_at = k; at_peak.assign(live.begin(), live.end()); }
+			for (int j = 0; j < GGML_MAX_SRC; j++) {
+				ggml_tensor *s = t->src[j] ? (t->src[j]->view_src ? t->src[j]->view_src : t->src[j]) : nullptr;
+				if (s && last[s] == k && !(s->flags & GGML_TENSOR_FLAG_OUTPUT) && !outs.count(s) && live.erase(s)) now -= ggml_nbytes(s);
+			}
+		}
+		std::map<std::string, std::pair<int, size_t>> by;
+		for (const ggml_tensor *t : at_peak) {
+			char k[256];
+			auto li = last.find(t);
+			snprintf(k, sizeof k, "%s %s [%lld,%lld,%lld,%lld]%s%s", ggml_op_desc(t), ggml_type_name(t->type), (long long)t->ne[0], (long long)t->ne[1], (long long)t->ne[2], (long long)t->ne[3],
+				outs.count(t) ? " (a result's memory)" : "", li != last.end() ? (std::string(" last read by ") + ggml_op_desc(ggml_graph_node(gf, li->second)) + (ggml_graph_node(gf, li->second)->view_src ? " (a view's write)" : "")).c_str() : "");
+			by[k].first++; by[k].second += ggml_nbytes(t);
+		}
+		std::vector<std::pair<size_t, std::string>> v;
+		for (auto &e : by) v.push_back({ e.second.second, std::to_string(e.second.first) + " x " + e.first });
+		std::sort(v.rbegin(), v.rend());
+		fprintf(stderr, "[memdump] the values alive at the peak (node order, freed after the last read): %.1f MiB of the measured %.1f MiB, %zu values, at node %d of %d\n", peak / 1048576.0, best / 1048576.0, at_peak.size(), peak_at, n);
+		for (size_t k = 0; k < v.size() && k < 16; k++) fprintf(stderr, "[memdump]   %9.1f MiB %s\n", v[k].first / 1048576.0, v[k].second.c_str());
+	}
 	return ok;
 }
 /* while the graph's values are measured, before the weights and inputs have their memory: those marked as having memory of their own (they do
@@ -10052,11 +10259,12 @@ void temp_grew(Plan *pl, uint64_t before)
  * weights and the values their memory. A placement asks for the first half of each stage it considers (compile_begin()) and reads what the plan
  * will hold (plan_memory_kinds()), so that the figure it fits a budget with is the compiled plan's own; the stages it keeps are finished
  * (compile_finish()), the others freed. (g_mu and the device's lock held) */
-static sk_status compile_front(const sk_program *p, const char *const *options, size_t n, int dev, std::unique_ptr<Plan> &pl)
+static sk_status compile_front(const sk_program *p, const char *const *options, size_t n, int dev, std::unique_ptr<Plan> &pl, const Plan *from = nullptr)
 {
 	char why[400] = "";
 	pl.reset(new Plan());
 	pl->dev = dev;
+	pl->from = from;
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "threads=", 8)) pl->threads = atoi(options[i] + 8);
 	for (size_t i = 0; i < n; i++) if (!strcmp(options[i], "host_results=true") || !strcmp(options[i], "host_results=1")) pl->host_results = true;
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "in_place=", 9))   /* (compiler round 14) "<output>:<input>,..." of the program: Plan::declared */
@@ -10252,10 +10460,16 @@ static sk_status compile_front(const sk_program *p, const char *const *options, 
 	 * fewer barriers (Llama 3.2 1B: 321 -> 354 tok/s), and keeps the fusions it knows next to each other. Not public API: ggml-backend-impl.h of the
 	 * pinned ggml tree; a tree without the member is a compile error here, not a silent loss. The translation also expands some nodes in the order
 	 * the fusions want (a rope with its view and set_rows, the experts' weighting after their product, the residual add after their sum) */
+	auto to0 = std::chrono::steady_clock::now();
 	optimize_graph(pl.get(), pl->gf);
+	auto to1 = std::chrono::steady_clock::now();
 	if (pl->own_ops) group_own_ops(pl->gf);
+	auto to2 = std::chrono::steady_clock::now();
 	gen_results_adjacent(pl.get(), pl->gf);
 	writes_after_reads(pl->gf, &pl->state_pairs);
+	auto to3 = std::chrono::steady_clock::now();
+	if (pl->from && getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] ggml: ordering: the backend's %.1f ms, own nodes grouped %.1f ms, writes after reads %.1f ms\n",
+		std::chrono::duration<double, std::milli>(to1 - to0).count(), std::chrono::duration<double, std::milli>(to2 - to1).count(), std::chrono::duration<double, std::milli>(to3 - to2).count());
 
 
 	/* weights the graph does not read are not uploaded: a block-quantised weight replaced by its dequantisation
@@ -10301,7 +10515,7 @@ static sk_status compile_front(const sk_program *p, const char *const *options, 
 		 * values measured again without those results. A layout that does not measure so keeps the figure above */
 		declare_pairs(pl.get());
 		size_t b = 0;
-		if (!pl->declared_bound.empty()) {
+		if (!pl->declared_bound.empty() && !pl->from) {   /* (a plan of a count: the bound's figure) */
 			BoundMark bm(pl.get());
 			if (measure_values(pl->alloc->ga, pl->gf, nullptr, nullptr, &b)) {
 				if (getenv("SKEIN_PLACE_DEBUG") || getenv("SKEIN_GGML_MEMDUMP")) fprintf(stderr, "ggml: %zu results declared to be computed in their inputs' memory: the graph's values laid out in %.1f MiB, %.1f MiB with them as values\n", pl->declared_bound.size(), b / 1048576.0, pl->compute_bytes / 1048576.0);
@@ -10310,7 +10524,8 @@ static sk_status compile_front(const sk_program *p, const char *const *options, 
 			else pl->declared_bound.clear();
 		}
 	}
-	if (devs[pl->dev].cuda) pl->temp_bytes = temp_bound(pl.get(), &pl->temp_fixed);   /* (cleanup 3: a plan begun reports its temporaries too) */
+	if (pl->from) { pl->temp_bytes = pl->from->temp_bytes; pl->temp_fixed = pl->from->temp_fixed; }   /* (compiler round 4: the bound's, which hold a smaller count's) */
+	else if (devs[pl->dev].cuda) pl->temp_bytes = temp_bound(pl.get(), &pl->temp_fixed);   /* (cleanup 3: a plan begun reports its temporaries too) */
 	pl->tc[3] = std::chrono::steady_clock::now();
 	return SK_OK;
 }
@@ -10638,6 +10853,52 @@ static sk_status compile_back(std::unique_ptr<Plan> &pl)
 	return SK_OK;
 }
 
+/* (compiler round 4) what a plan made for a bound keeps to make the plans of other counts (Plan::Bounded) */
+static void keep_bounded(Plan *pl, const sk_program *p, const char *const *options, size_t n)
+{
+	if (!p->ndim_classes) return;
+	pl->bounded.reset(new Plan::Bounded());
+	for (size_t i = 0; i < n; i++) pl->bounded->opts.push_back(options[i]);
+	if (p->params) pl->bounded->params.assign(p->params, p->params + p->nparams);
+	if (p->param_paths) pl->bounded->paths.assign(p->param_paths, p->param_paths + p->nparams);
+	if (p->param_offsets) pl->bounded->offs.assign(p->param_offsets, p->param_offsets + p->nparams);
+}
+
+/* (compiler round 4) the plan of a run's token count: pl itself at the bound, else the plan made for that count (made now the first time) */
+static sk_status instance(Plan *pl, const DLManagedTensorVersioned *const *inputs, Plan **out)
+{
+	*out = pl;
+	if (!pl->bounded) return SK_OK;
+	int64_t n = -1;
+	if (sk_status st = sk_program_count(pl->p, inputs, &n); st != SK_OK) return fail(st, "ggml: %s", sk_last_error() && sk_last_error()->message ? sk_last_error()->message : "a run of no count of its plan's");
+	if (n == pl->p->n_hi) return SK_OK;
+	Plan::Bounded &b = *pl->bounded;
+	auto it = b.at.find(n);
+	if (it != b.at.end()) { *out = it->second.get(); return SK_OK; }
+	auto t0 = std::chrono::steady_clock::now();
+	sk_sized_program *sz = nullptr;
+	if (sk_status st = sk_program_sized(pl->p, inputs, nullptr, &sz); st != SK_OK) return fail(st, "ggml: %s", sk_last_error() && sk_last_error()->message ? sk_last_error()->message : "the plan's program at a run's count");
+	b.sized[n] = sz;
+	sz->p.params = b.params.empty() ? nullptr : b.params.data();
+	sz->p.param_paths = b.paths.empty() ? nullptr : b.paths.data();
+	sz->p.param_offsets = b.offs.empty() ? nullptr : b.offs.data();
+	std::vector<const char *> o;
+	for (const std::string &s : b.opts) o.push_back(s.c_str());
+	std::unique_ptr<Plan> ip;
+	sk_status st = compile_front(&sz->p, o.data(), o.size(), pl->dev, ip, pl);
+	if (st == SK_OK) st = compile_back(ip);
+	if (st != SK_OK) return st;
+	sz->p.params = nullptr; sz->p.param_paths = nullptr; sz->p.param_offsets = nullptr;
+	b.made_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+	if (getenv("SKEIN_TIMING")) {
+		auto D = [](std::chrono::steady_clock::time_point x, std::chrono::steady_clock::time_point y) { return std::chrono::duration<double, std::milli>(y - x).count(); };
+		fprintf(stderr, "[timing] ggml: the plan of %lld tokens made from the bound's (%lld) in %.1f ms (sized %.1f, translated %.1f, ordered %.1f, laid out %.1f, the rest %.1f)\n", (long long)n, (long long)pl->p->n_hi, D(t0, std::chrono::steady_clock::now()),
+			D(t0, ip->tc[0]), D(ip->tc[0], ip->tc[1]), D(ip->tc[1], ip->tc[2]), D(ip->tc[2], ip->tc[3]), D(ip->tc[3], std::chrono::steady_clock::now()));
+	}
+	*out = (b.at[n] = std::move(ip)).get();
+	return SK_OK;
+}
+
 sk_status g_compile(void *, const sk_program *p, const char *const *options, size_t n, void **plan_out)
 {
 	char why[400] = "";
@@ -10650,6 +10911,7 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 	std::unique_ptr<Plan> pl;
 	if (sk_status r = compile_front(p, options, n, dev, pl)) return r;
 	if (sk_status r = compile_back(pl)) return r;
+	keep_bounded(pl.get(), p, options, n);
 	*plan_out = pl.release();
 	return SK_OK;
 }
@@ -10666,6 +10928,7 @@ sk_status g_compile_begin(void *, const sk_program *p, const char *const *option
 	std::lock_guard<std::recursive_mutex> lk(g_mu);
 	std::unique_ptr<Plan> pl;
 	if (sk_status r = compile_front(p, options, n, dev, pl)) return r;
+	keep_bounded(pl.get(), p, options, n);
 	pl->begun = true;
 	*plan_out = pl.release();
 	return SK_OK;
@@ -10736,6 +10999,11 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 		for (size_t i = 0; i < v.size() && i < 14; i++) k += (i ? "," : "") + v[i].second;
 		k += "]";
 	}
+	if (pl->bounded) {   /* (compiler round 4) a plan made for a bound: its range. (Not the plans of other counts made from it, nor their time: plan_info is
+		                  * the plan's, the same in every process: tests/ggml/plan_same_twice.phpt) */
+		snprintf(b, sizeof b, ",\"bound\":{\"tokens\":[%lld,%lld]}", (long long)pl->p->n_lo, (long long)pl->p->n_hi);
+		k += b;
+	}
 	k += "}";
 	size_t len = strlen(buf);
 	if (len > 1 && len + k.size() + 1 < n) { buf[len - 1] = ','; memcpy(buf + len, k.c_str(), k.size() + 1); }
@@ -10760,13 +11028,17 @@ sk_status g_run(void *, void *plan, const DLManagedTensorVersioned *const *, con
 {
 	DevLock dl(((Plan *)plan)->dev);
 	std::lock_guard<std::recursive_mutex> lk(g_mu);
-	return run_plan((Plan *)plan, inputs, scalars, outputs);
+	Plan *ip = nullptr;
+	if (sk_status st = instance((Plan *)plan, inputs, &ip); st != SK_OK) return st;
+	return run_plan(ip, inputs, scalars, outputs);
 }
 sk_status g_run_deferred(void *, void *plan, const DLManagedTensorVersioned *const *, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs)
 {
 	DevLock dl(((Plan *)plan)->dev);
 	std::lock_guard<std::recursive_mutex> lk(g_mu);
-	return run_plan((Plan *)plan, inputs, scalars, outputs, true);
+	Plan *ip = nullptr;
+	if (sk_status st = instance((Plan *)plan, inputs, &ip); st != SK_OK) return st;
+	return run_plan(ip, inputs, scalars, outputs, true);
 }
 
 /* asynchronous runs: a worker thread per device runs that device's runs in order (a device runs one graph at a time; the devices compute at the same
@@ -10793,7 +11065,9 @@ void aq_worker(int dev)
 		{
 			DevLock dl(r.p->dev);
 			std::lock_guard<std::recursive_mutex> lk(g_mu);
-			st = run_plan(r.p, r.inputs, r.scalars, r.outputs);
+			Plan *ip = nullptr;
+			st = instance(r.p, r.inputs, &ip);
+			if (st == SK_OK) st = run_plan(ip, r.inputs, r.scalars, r.outputs);
 			if (st != SK_OK) for (uint32_t k = 0; k < r.nout; k++) if (!given[k] && r.outputs[k]) { if (r.outputs[k]->deleter) r.outputs[k]->deleter(r.outputs[k]); r.outputs[k] = nullptr; }
 		}
 		host->complete(r.done, st == SK_OK ? SK_OK : SK_E_UNSUPPORTED, nullptr);
@@ -11744,7 +12018,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	b.struct_size = sizeof b;
 	b.name = "ggml";
 	b.priority = 1;
-	b.flags = SK_BACKEND_STATIC_SHAPES | SK_BACKEND_CONST_PARAMS;
+	b.flags = SK_BACKEND_STATIC_SHAPES | SK_BACKEND_CONST_PARAMS | SK_BACKEND_BOUNDED_SHAPES;   /* (compiler round 4: bounded programs once, at the bound) */
 	b.devices = g_devices;
 	b.supports = g_supports;
 	b.compile = g_compile;

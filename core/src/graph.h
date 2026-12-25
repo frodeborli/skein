@@ -35,6 +35,11 @@ struct Prog {
 	std::vector<uint64_t> param_offsets;
 	std::shared_ptr<Prog> base;                /* a program specialised to input shapes: the one whose storage its steps still point into */
 	std::vector<std::vector<int64_t>> spec_ivs;
+	/* (compiler round 4) a program made for a bound (bounded_prog()): per step and axis its size's class (-1 fixed), per step its encoding's
+	 * entries' classes, the classes (sk_dim_class) */
+	std::vector<int32_t> dimcls;
+	std::vector<std::vector<int32_t>> ivcls;
+	std::vector<sk_dim_class> classes;
 };
 
 struct StateRef { const void *data; uint64_t bytes; DLDevice device; };   /* a tensor bound to a run, and where it is */
@@ -53,6 +58,8 @@ struct Compiled {
 	 * each with its own decomposed chain), the program held (the plan points into it) */
 	std::vector<std::pair<std::shared_ptr<Prog>, void *>> ref_plans;
 	double compile_ms = 0;                     /* the backend's compile() (sk_graph_stats) */
+	uint64_t made = next_made();               /* (compiler round 4) when it was made: sk_graph_stats lists a graph's plans in this order */
+	static uint64_t next_made() { static std::atomic<uint64_t> n{ 0 }; return ++n; }
 	std::string policy;                        /* the resolved policy, JSON (sk_graph_stats: "policy") */
 	std::string rkey;                          /* (round 99) the program's structure (and shapes), hashed: its entry in a recorded plan (sk_graph_plan_json) */
 	std::vector<std::string> opts;             /* (round 99) the options its backend compiled it with */
@@ -100,10 +107,14 @@ struct Bound {
 	std::vector<std::string> kernels_declined; /* (compiler round 4) the fusion groups formed for this bound that are not kernels in it: "<what the group is> on <backend>: <why>" (the backend did not claim it, or it was measured slower than its operations) */
 	std::map<std::string, std::shared_ptr<Compiled>> spec;   /* SK_BACKEND_STATIC_SHAPES: per input shape signature */
 	std::vector<bool> spec_sread; bool spec_sread_known = false;   /* the scalars that shape values are computed from (structural: found once) */
+	std::string unbounded_why;                 /* (compiler round 4) why no plan for its bound was made (the program is planned per shape) */
+	bool bounded_tried = false;                /* (compiler round 4) bounded_prog() asked of this bound (its answer: bounded_sp, or unbounded_why) */
+	std::shared_ptr<Prog> bounded_sp;
 	/* the last run's preparation (prepare_bound()): bindings of the same names in the same places, tensors of the same dtypes, shapes and devices,
 	 * the same policy: the same bound, backend and plan, found without going through the names, the backend's choice and the shapes again (a decode
 	 * step of a model with a hundred states: 0.5 ms a call) */
-	struct Memo { bool valid = false; size_t nb = 0; uint64_t gen = 0; std::vector<const char *> name_ptrs; std::vector<int> map; std::vector<int64_t> key; std::vector<const DLManagedTensorVersioned *> params; Bound *eb = nullptr; std::shared_ptr<Compiled> c; std::string pkey; } memo;
+	struct Memo { bool valid = false; size_t nb = 0; uint64_t gen = 0; std::vector<const char *> name_ptrs; std::vector<int> map; std::vector<int64_t> key; std::vector<const DLManagedTensorVersioned *> params; Bound *eb = nullptr; std::shared_ptr<Compiled> c; std::string pkey; } memo[2];
+	int memo_next = 0;   /* (compiler round 4) two: a prompt's runs (a plan for a bound) and the decode steps between them (the program at size 1) take turns */
 	~Bound();
 };
 
@@ -133,6 +144,10 @@ uint64_t fold_loads();         /* the parts read from the fold cache so far in t
 uint64_t fold_swept();         /* (ternary round 7) the fold cache's files this process removed (weights gone or changed, leftovers) */
 std::string skein_build();     /* the version of libskein and a hash of its shared object (graph.cpp) */
 Bound *folded_of(Bound *b);   /* b folded, when bound_folded() made it; else b */
+
+/* (compiler round 4) a program made for a bound: its token count in a run of these inputs (inputs[k] for INPUT step index k) */
+sk_status program_count(const sk_program *p, const DLManagedTensorVersioned *const *inputs, int64_t *n);
+inline int64_t class_at(const sk_dim_class &k, int64_t n) { return k.c0 + k.c1 * n + k.c2 * n * n; }
 
 /* the program of these roots; NULL after fail() */
 Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges);

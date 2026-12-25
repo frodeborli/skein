@@ -166,9 +166,19 @@ typedef struct sk_step {
 	 * operand computed elsewhere keeps the range of the step it comes from */
 	int32_t has_range;
 	int64_t lo, hi;
+	/* (compiler round 4) a program of a plan made for a bound (SK_BACKEND_BOUNDED_SHAPES): its sizes are those at the bound, and these say which
+	 * of them follow the program's token count N (sk_program.dim_classes): dim_class[a] the class of axis a's size (-1: fixed; ndim entries),
+	 * iv_class[k] that of the encoding's entry k (-1: fixed; niv entries). NULL: every size of the step is fixed. sk_program_sized() gives the
+	 * program at another N */
+	const int32_t *dim_class;
+	const int32_t *iv_class;
 } sk_step;
 
 typedef struct sk_dim_range { const char *name; int64_t min, typical, max; } sk_dim_range;
+
+/* (compiler round 4) a class of sizes of a plan made for a bound: every size of the class is c0 + c1 N + c2 N^2 for the run's token count N
+ * (the one named dimension of the program left free), lo .. hi over the runs the plan serves (N from the program's n_lo to n_hi) */
+typedef struct sk_dim_class { int64_t c0, c1, c2; int64_t lo, hi; } sk_dim_class;
 
 typedef struct sk_program {
 	uint32_t nsteps; const sk_step *steps;
@@ -180,6 +190,10 @@ typedef struct sk_program {
 	uint32_t ninputs, nscalars;
 	uint32_t noutputs; const int32_t *outputs;       /* steps whose values the run returns (operations only) */
 	uint32_t ndim_ranges; const sk_dim_range *dim_ranges;   /* sk_graph_with_dimensions() */
+	/* (compiler round 4) a plan made for a bound (SK_BACKEND_BOUNDED_SHAPES): the classes the steps' dim_class and iv_class name, and the token
+	 * count's range: the program is at n_hi (the bound); a run gives N in n_lo .. n_hi. 0 classes: a program of fixed sizes */
+	uint32_t ndim_classes; const sk_dim_class *dim_classes;
+	int64_t n_lo, n_hi;
 	const struct sk_scalar *scalar_values;           /* the body of a SCAN step: the values of its CONSTANT steps (fixed); else NULL */
 	/* compile(): the precision (sk_precision, 1 .. 3, resolved) of the Float32 products that do not say their own (MATMUL iv[0], a named operation's
 	 * attribute `precision`); a scan's body has the enclosing program's. A backend that cannot meet it for a product does not support (or claim) it. */
@@ -344,6 +358,12 @@ typedef struct sk_backend_device {
                                               code: no shape arithmetic and no values read back at run time; ggml) */
 #define SK_BACKEND_SPECIALIZE_SYMBOLIC 4u  /* as SK_BACKEND_STATIC_SHAPES, for programs with symbolic dimensions only (a fixed-shape program is compiled
                                               as it is): the backend runs dynamic shapes, but chooses its kernels by the shapes, so a model over T tokens gets a plan per T; the plans share the weights */
+#define SK_BACKEND_BOUNDED_SHAPES 8u        /* (compiler round 4) with SK_BACKEND_STATIC_SHAPES: a program whose one free symbolic dimension is named and bounded
+                                              (sk_graph_with_dimensions(); another named dimension of size 1 in a run is specialised) is compiled ONCE, at the
+                                              bound: compile() gets it with every size at the bound and the classes of the sizes that follow the token count
+                                              (sk_step.dim_class, iv_class); run() gets inputs of any count within the bounds, and the backend makes what it
+                                              needs for that count itself from sk_program_sized() (ggml: the graph built again, no compile). Its plan_memory
+                                              is the memory at the bound. Without the flag such a program is specialised per input shape signature */
 #define SK_BACKEND_CONST_PARAMS 1u         /* compile() may bake the values of read-only captured tensors into the plan: plans are then shared
                                               only by programs that capture the same memory, and the plan holds those tensors */
 
@@ -550,6 +570,15 @@ typedef sk_status (*skein_plugin_init_fn)(const sk_host_api *host, sk_register_b
  * param_offsets set (the weights it reads and the files they are views of), and scalar_values (its constants). A backend that cannot read
  * the tensor itself (a skein-node, another machine) sends the recipe instead, and sk_program_evaluate there computes the same value from its
  * own copy of the files: on the host, by the reference backend, bit for bit what libskein computed. *out: a host tensor, handed over. */
+/* (compiler round 4) a plan's program made for a bound (sk_program.ndim_classes > 0) at the token count of a run: the token count from the inputs'
+ * sizes (inputs[k] for INPUT step index k; their axes of a class), every size of a class evaluated at it, the integer ranges made again (those of
+ * CONSTANT steps kept). *n_out (may be NULL): that count. SK_E_VALUE: the inputs' sizes are no count of the program's range,
+ * or disagree. The result is valid until sk_program_sized_free(); it points into p for everything else (p must stay alive) */
+typedef struct sk_sized_program { sk_program p; void *internal; } sk_sized_program;
+SK_API sk_status sk_program_sized(const sk_program *p, const DLManagedTensorVersioned *const *inputs, int64_t *n_out, sk_sized_program **out);
+SK_API void sk_program_sized_free(sk_sized_program *sp);
+/* (compiler round 4) the token count of a run of such a program (as sk_program_sized() finds it), without making the program */
+SK_API sk_status sk_program_count(const sk_program *p, const DLManagedTensorVersioned *const *inputs, int64_t *n_out);
 SK_API const sk_program *sk_fold_recipe(const DLManagedTensorVersioned *t);
 SK_API sk_status sk_program_evaluate(const sk_program *p, const DLManagedTensorVersioned *const *params, DLManagedTensorVersioned **out);
 

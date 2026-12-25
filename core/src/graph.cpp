@@ -36,6 +36,15 @@ static void hint_follow(const sk_expr *x, const sk_expr *nv)
 struct ShapeCtx {
 	std::string sig;
 	std::function<const DLManagedTensorVersioned *(const std::string &)> input;   /* an input tensor by name */
+	/* (compiler round 4) a plan made once for a bound: the sizes above are the typical ones, asked of the backend's claims and measured by the cost
+	 * model, but the decompositions and fusion get no sizes (the program stays symbolic: its kernels take the rows when they run) */
+	bool bounded = false;
+	/* (compiler round 4) a bounded plan's inputs at other counts (the ends of the range and around the typical one): a size the same at every
+	 * one of them is known to the decompositions and the fusion, one that changes stays unknown (sized_steps()). Without them a step graph
+	 * whose rows are 1 in a run (a slot pool's prompt pass) kept its rows unknown in a reshape's result too, and fusion took no group of two
+	 * unknown dimensions: the 8B's prompt plan in a slot pool formed no generated kernel (71 per shape). (Two counts are not enough: a size
+	 * of ceil(N / 64) is the same at 200 and 201) */
+	std::vector<std::function<const DLManagedTensorVersioned *(const std::string &)>> others;
 };
 
 /* ---- depth first walk (iterative: a long chain of expressions must not exhaust the stack) ---- */
@@ -132,12 +141,13 @@ int bit_length(int64_t v) { int k = 0; for (uint64_t m = v < 0 ? (uint64_t)0 - (
  * CONSTANT (scalars: the values of this program's) by its sign and bit length, which the plan key of a backend that reads the ranges says
  * (constant_buckets(): those whose plans are of the captured memory, SK_BACKEND_CONST_PARAMS, ggml and the placement; others share one plan
  * for every value) */
-void value_ranges(sk_step *steps, uint32_t n, const sk_scalar *scalars)
+void value_ranges(sk_step *steps, uint32_t n, const sk_scalar *scalars, bool keep_constants = false)
 {
 	for (uint32_t i = 0; i < n; i++) {
 		sk_step &s = steps[i];
 		Rng d, r;
 		if (s.has_range && s.kind != SK_STEP_OP) continue;   /* (a stage's operand from elsewhere: as it was) */
+		if (keep_constants && s.has_range && s.op == SKOP_CONSTANT) continue;   /* (compiler round 4: a program sized again: its scalars' ranges as they were) */
 		s.has_range = 0;
 		bool weak_int = s.kind == SK_STEP_OP && s.op == SKOP_CONSTANT && s.dtype < 0 && s.niv >= 2 && s.iv[1] == 1;   /* (a weak integer scalar) */
 		if (weak_int) d = { INT64_MIN, INT64_MAX };
@@ -1078,7 +1088,7 @@ static void sized_steps(const Bound *cur, const ShapeCtx &sc, std::vector<int64_
 /* the backend that runs b: the named one, else by the device of the tensors, the default backend and priority, the first that supports
  * the program it would get (its bound: the named operations it does not claim decomposed). *eb: that bound. */
 static BackendRec *select_backend(sk_graph *g, Bound *b, const std::vector<const DLManagedTensorVersioned *> &params, const std::vector<const DLManagedTensorVersioned *> &ins, Bound **eb,
-	const ShapeCtx *sc = nullptr)
+	const ShapeCtx *sc = nullptr, const ShapeCtx *bsc = nullptr)
 {
 	sk_context *ctx = g->ctx;
 	const std::string &explicit_name = g->backend;
@@ -1092,7 +1102,8 @@ static BackendRec *select_backend(sk_graph *g, Bound *b, const std::vector<const
 		/* (compiler round 3, open) a bound of primitives only is not fused here, though it is when placed over this device alone: fusing it changes
 		 * what four tests of the plugin's own paths rely on (a take() out of range is refused by ggml, clamped in a kernel; the argmax head's 4-bit
 		 * copy, the select kernel and the gelu gradient's node count are matched on unfused primitives): runs/merge/compiler3/STATE.md */
-		Bound *x = b->has_named || b->has_q8_1 ? for_backend(ctx, b, r, require, pol, sc && specialises(r) && has_symbolic(b->prog->p) ? sc : nullptr) : b;
+		const ShapeCtx *use = bsc && (r->b.flags & SK_BACKEND_BOUNDED_SHAPES) ? bsc : sc && specialises(r) && has_symbolic(b->prog->p) ? sc : nullptr;   /* (compiler round 4: bounded, decided once) */
+		Bound *x = b->has_named || b->has_q8_1 ? for_backend(ctx, b, r, require, pol, use) : b;
 		if (!x) return nullptr;
 		*eb = x;
 		return &x->prog->p;
@@ -1711,9 +1722,15 @@ Bound *bound_fused(sk_context *ctx, Bound *b, const std::map<const sk_expr *, st
 		for (auto &kv : memo) release(kv.second);
 	}
 	for (auto &kv : repl) release(kv.second);
-	if (!ok) { for (sk_expr *r : res) release(r); clear_error(); return nullptr; }
+	if (!ok) {
+		if (getenv("SKEIN_FUSE_DEBUG")) fprintf(stderr, "fusion: the graph with its kernels was not made: %s\n", last_error() && last_error()->message ? last_error()->message : "a cycle");
+		for (sk_expr *r : res) release(r);
+		clear_error();
+		return nullptr;
+	}
 	Bound *nb = bound_build(res, b->prog->ranges);
 	for (sk_expr *r : res) release(r);
+	if (!nb && getenv("SKEIN_FUSE_DEBUG")) fprintf(stderr, "fusion: the program with its kernels was not made: %s\n", last_error() && last_error()->message ? last_error()->message : "?");
 	if (!nb) clear_error();
 	else nb->decomposed = b->decomposed;   /* (what b decomposed and why, as its expansions keep it: the plan's attention_choices) */
 	return nb;
@@ -2730,6 +2747,16 @@ static void sized_steps(const Bound *cur, const ShapeCtx &sc, std::vector<int64_
 			const DLManagedTensorVersioned *t = (size_t)s.index < cur->names.size() ? sc.input(cur->names[(size_t)s.index]) : nullptr;
 			return t && a < t->dl_tensor.ndim ? t->dl_tensor.shape[a] : -1;
 		}, sdims, &sivs);
+	std::vector<std::vector<int64_t>> dims2(sc.bounded ? sc.others.size() : 0);   /* (bounded: the sizes at the other counts) */
+	for (size_t q = 0; q < dims2.size(); q++) {
+		std::vector<std::vector<int64_t>> ivs2;
+		const auto &in2 = sc.others[q];
+		propagate(p, prm.empty() ? nullptr : prm.data(), cur->scalars.empty() ? nullptr : cur->scalars.data(),
+			[&](const sk_step &s, int a) -> int64_t {
+				const DLManagedTensorVersioned *t = (size_t)s.index < cur->names.size() ? in2(cur->names[(size_t)s.index]) : nullptr;
+				return t && a < t->dl_tensor.ndim ? t->dl_tensor.shape[a] : -1;
+			}, dims2[q], &ivs2);
+	}
 	ssteps.assign(p->steps, p->steps + p->nsteps);
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		sk_step &s = ssteps[i];
@@ -2737,7 +2764,13 @@ static void sized_steps(const Bound *cur, const ShapeCtx &sc, std::vector<int64_
 		for (int a = 0; a < s.ndim && a < SK_MAX_NDIM; a++) if (d[a] < 0) d[a] = s.dims[a];
 		if (s.ndim > 0) s.dims = d;
 		if (!sivs[i].empty()) { s.iv = sivs[i].data(); s.niv = (uint32_t)sivs[i].size(); }
-		if (i < cur->prog->step_expr.size() && cur->prog->step_expr[i]) hint[cur->prog->step_expr[i]] = std::vector<int64_t>(d, d + (s.ndim > 0 ? s.ndim : 0));
+		if (i >= cur->prog->step_expr.size() || !cur->prog->step_expr[i]) continue;
+		std::vector<int64_t> h(d, d + (s.ndim > 0 ? s.ndim : 0));
+		if (sc.bounded) for (int a = 0; a < (int)h.size(); a++) {
+			if (dims2.empty()) h[a] = -1;
+			for (const std::vector<int64_t> &d2 : dims2) if (d2.size() < (size_t)(i + 1) * SK_MAX_NDIM || d2[(size_t)i * SK_MAX_NDIM + a] != h[a]) h[a] = -1;
+		}
+		hint[cur->prog->step_expr[i]] = h;
 	}
 }
 
@@ -2783,6 +2816,22 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 			sp.steps = ssteps.data();
 			p = &sp;
 		}
+		/* (compiler round 4) a plan for a bound: the program at the other counts too, so that a step is claimed only where the backend runs it at
+		 * every count sampled (a generated kernel made at the typical count and launched at 64 tokens of Qwen4-35B-A3B's read past its operand) */
+		struct Alt { sk_program p; std::vector<sk_step> steps; std::vector<int64_t> dims; std::vector<std::vector<int64_t>> ivs; };
+		std::vector<Alt> alts(sc && sc->bounded ? sc->others.size() : 0);
+		for (size_t q = 0; q < alts.size(); q++) {
+			ShapeCtx one;
+			one.input = sc->others[q];
+			std::map<const sk_expr *, std::vector<int64_t>> h2;
+			sized_steps(cur, one, alts[q].dims, alts[q].ivs, alts[q].steps, h2);
+			alts[q].p = cur->prog->p;
+			alts[q].p.steps = alts[q].steps.data();
+		}
+		auto claimed_everywhere = [&](uint32_t i, char *why, size_t n) {
+			for (Alt &a : alts) if (!backend_claims(be, &a.p, i, why, n)) return false;
+			return true;
+		};
 
 		for (uint32_t i = 0; i < p->nsteps; i++) {
 			const sk_step &s = p->steps[i];
@@ -2804,7 +2853,7 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 					continue;
 				}
 			}
-			if (!kernel_cost_declines(be, p, i, cur->prog->step_expr[i], why, sizeof why, true) && backend_claims(be, p, i, why, sizeof why) && !kernel_cost_declines(be, p, i, cur->prog->step_expr[i], why, sizeof why, false)) continue;
+			if (!kernel_cost_declines(be, p, i, cur->prog->step_expr[i], why, sizeof why, true) && backend_claims(be, p, i, why, sizeof why) && claimed_everywhere(i, why, sizeof why) && !kernel_cost_declines(be, p, i, cur->prog->step_expr[i], why, sizeof why, false)) continue;
 			if (s.op == SKOP_CALLBACK) {   /* (no decomposition, whatever its operands: the graph runs in parts around it; round 58: one of no operands was copied, not
 				                         * refused, and the expansion repeated until memory ran out) */
 				tl_ctl_unclaimed = true;
@@ -2823,7 +2872,7 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 		if (getenv("SKEIN_PLACE_DEBUG")) for (const std::string &w : why_all) fprintf(stderr, "decomposed (round %d, policy %s): %s\n", round, rp.key().c_str(), w.c_str());
 		std::unique_ptr<Bound> &slot = cur->expanded[be->name + (sc ? sc->sig : std::string())];
 		if (!slot) {
-			bld::tl_dim_hint = sc ? &hint : nullptr;
+			bld::tl_dim_hint = sc && (!sc->bounded || !sc->others.empty()) ? &hint : nullptr;   /* (bounded: the sizes that do not follow the count) */
 			tl_attention_impl = attn.empty() ? nullptr : &attn;
 			slot.reset(bound_expand(ctx, cur, nodes));
 			tl_attention_impl = nullptr;
@@ -2899,10 +2948,10 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 					for (uint32_t k : g) { if (k < cur->prog->step_expr.size() && cur->prog->step_expr[k]) replay.back().push_back(cur->prog->step_expr[k]); else whole = false; }
 				}
 				std::map<const void *, std::vector<const sk_expr *>> again;
-				if (whole && (slot.reset(bound_fused(ctx, cur, sc ? &hint : nullptr, be, &sp, &replay, &again)), slot) && same_groups(replay, again)) slot->fused = true;
+				if (whole && (slot.reset(bound_fused(ctx, cur, sc && (!sc->bounded || !sc->others.empty()) ? &hint : nullptr, be, &sp, &replay, &again)), slot) && same_groups(replay, again)) slot->fused = true;
 				else { slot.reset(); known = false; declined.clear(); kept.clear(); }
 			}
-			if (!known) { if ((slot.reset(bound_fused(ctx, cur, sc ? &hint : nullptr, be, &sp, nullptr, &members)), slot)) slot->fused = true; }
+			if (!known) { if ((slot.reset(bound_fused(ctx, cur, sc && (!sc->bounded || !sc->others.empty()) ? &hint : nullptr, be, &sp, nullptr, &members)), slot)) slot->fused = true; }
 		}
 		auto ts = std::chrono::steady_clock::now();
 		if (slot) {
@@ -3085,6 +3134,282 @@ std::shared_ptr<Prog> prog_specialised(const Bound *b, const std::function<int64
 	return sp;
 }
 
+/* ---- (compiler round 4) one plan per program up to a bound ----
+ * A program whose one free symbolic dimension is a named dimension with a range (withDimensions: the token count N) is planned once, at the
+ * bound, for a backend with SK_BACKEND_BOUNDED_SHAPES. Every size of the program is then a class: a function of N that propagate() finds at a
+ * few counts of the range, fitted as c0 + c1 N + c2 N^2 with integer coefficients and checked at the other counts (8 in all: both ends, their
+ * neighbours and four inside, of every residue a rounding could show). A size that is no such function (one computed from a run's scalar, a
+ * rounding the fit does not hold at, unknown at the bound) and the program is not bounded: it is specialised per shape as before. The idea of
+ * named dimension classes with ranges is PyTorch's (symbolic_shapes.py: ShapeEnv, ValueRanges) and JAX's (shape_poly.py: a dimension expression
+ * as a polynomial of the dimension variables), taken without guards or a symbolic algebra: the sizes come from the one shape engine
+ * (propagate), evaluated at points, which also gives each class's size, which a union-find of equal unknowns would not. */
+
+/* the free named dimension of b's program: the one named dimension its inputs have an unknown axis of; "" (and why) when there is none, or more */
+static std::string free_dim(const Prog &pg, const sk_dim_range **range, std::string *why)
+{
+	std::string name;
+	*range = nullptr;
+	for (uint32_t i = 0; i < pg.p.nsteps; i++) {
+		const sk_step &s = pg.p.steps[i];
+		if (s.kind != SK_STEP_INPUT) continue;
+		if (s.dtype < 0 || s.ndim < 0) { if (why) *why = "an input of unknown type or rank"; return ""; }
+		for (int a = 0; a < s.ndim; a++) {
+			if (s.dims[a] >= 0) continue;
+			const char *n = s.dim_names ? s.dim_names[a] : nullptr;
+			if (!n) { if (why) *why = "an input's dimension without a name"; return ""; }
+			if (name.empty()) name = n;
+			else if (name != n) { if (why) *why = "two named dimensions free (" + name + ", " + n + ")"; return ""; }
+		}
+	}
+	if (name.empty()) { if (why) *why = "no free dimension"; return ""; }
+	for (const sk_dim_range &r : pg.ranges) if (name == r.name) *range = &r;
+	if (!*range || (*range)->max < 2) {
+		if (why) *why = "'" + name + "' has no bound (withDimensions)";
+		return "";
+	}
+	return name;
+}
+
+/* exact integer c0 + c1 x + c2 x^2 through three points, false when there is none with integer coefficients */
+static bool fit2(const int64_t *x, const int64_t *y, int64_t c[3])
+{
+	__int128 e1 = x[1] - x[0], e2 = x[2] - x[0], d1 = y[1] - y[0], d2 = y[2] - y[0], w = x[2] - x[1];
+	__int128 num = d2 * e1 - d1 * e2, den = e1 * e2 * w;
+	if (den == 0 || num % den) return false;
+	__int128 c2 = num / den, r = d1 - c2 * ((__int128)x[1] * x[1] - (__int128)x[0] * x[0]);
+	if (r % e1) return false;
+	__int128 c1 = r / e1, c0 = y[0] - c1 * x[0] - c2 * (__int128)x[0] * x[0];
+	if (c0 > INT64_MAX || c0 < INT64_MIN || c1 > INT64_MAX || c1 < INT64_MIN || c2 > INT64_MAX || c2 < INT64_MIN) return false;
+	c[0] = (int64_t)c0; c[1] = (int64_t)c1; c[2] = (int64_t)c2;
+	return true;
+}
+static int64_t at_n(const sk_dim_class &k, int64_t n) { return k.c0 + k.c1 * n + k.c2 * n * n; }
+
+/* the program of b at its bound, with the classes of its sizes (Prog::dimcls, ivcls, classes); nullptr (and why) when b is not bounded */
+std::shared_ptr<Prog> bounded_prog(const Bound *b, const std::vector<const DLManagedTensorVersioned *> &params, std::string &why)
+{
+	const Prog &pg = *b->prog;
+	const sk_program *p = &pg.p;
+	const sk_dim_range *rg = nullptr;
+	std::string name = free_dim(pg, &rg, &why);
+	if (name.empty()) return nullptr;
+	const int64_t hi = rg->max, lo = std::max<int64_t>(2, rg->min);   /* (a count of 1 has a plan of its own: the dimension specialised) */
+	if (lo > hi) { why = "'" + name + "' is never more than 1"; return nullptr; }
+	std::vector<int64_t> xs;
+	auto add = [&](int64_t v) { if (v >= lo && v <= hi && std::find(xs.begin(), xs.end(), v) == xs.end()) xs.push_back(v); };
+	add(hi); add(lo); add(lo + (hi - lo) / 5 * 2 + 1); add(hi - 1); add(lo + 1); add(lo + (hi - lo) / 3); add(lo + (hi - lo) / 2 + 3); add(lo + (hi - lo) * 4 / 5 + 2);
+	if (xs.size() < 3) { why = "'" + name + "' of fewer than 3 counts"; return nullptr; }
+	const size_t S = xs.size(), M = SK_MAX_NDIM;
+	std::vector<std::vector<int64_t>> dims(S);
+	std::vector<std::vector<std::vector<int64_t>>> ivs(S);
+	std::vector<std::vector<bool>> sread(S);
+	for (size_t k = 0; k < S; k++) {
+		Err e;
+		propagate(p, params.empty() ? nullptr : params.data(), b->scalars.empty() ? nullptr : b->scalars.data(),
+			[&](const sk_step &st, int a) -> int64_t { return a < st.ndim && st.dims[a] >= 0 ? st.dims[a] : xs[k]; }, dims[k], &ivs[k], &sread[k], &e);
+		if (e.st != SK_OK) { why = std::string("at ") + name + " = " + std::to_string(xs[k]) + ": " + e.msg; return nullptr; }
+		for (bool r : sread[k]) if (r) { why = "a size computed from a run's scalar"; return nullptr; }
+	}
+	auto sp = std::make_shared<Prog>();
+	std::map<std::tuple<int64_t, int64_t, int64_t>, int32_t> cls;
+	auto classify = [&](const std::vector<int64_t> &y) -> int32_t {   /* the class of the sizes y at xs; -1 fixed; -2 none */
+		bool same = true;
+		for (size_t k = 1; k < S; k++) if (y[k] != y[0]) same = false;
+		if (same) return -1;
+		int64_t c[3];
+		if (!fit2(xs.data(), y.data(), c)) return -2;
+		for (size_t k = 3; k < S; k++) if (c[0] + c[1] * xs[k] + c[2] * xs[k] * xs[k] != y[k]) return -2;
+		auto key = std::make_tuple(c[0], c[1], c[2]);
+		auto it = cls.find(key);
+		if (it != cls.end()) return it->second;
+		sk_dim_class dc{ c[0], c[1], c[2], INT64_MAX, INT64_MIN };
+		for (size_t k = 0; k < S; k++) { dc.lo = std::min(dc.lo, y[k]); dc.hi = std::max(dc.hi, y[k]); }
+		/* (the ends of the range: a size of a class is monotonic in N on it unless its vertex lies inside) */
+		dc.lo = std::min({ dc.lo, at_n(dc, lo), at_n(dc, hi) }); dc.hi = std::max({ dc.hi, at_n(dc, lo), at_n(dc, hi) });
+		if (dc.c2 != 0) { double v = -(double)dc.c1 / (2.0 * dc.c2); if (v > lo && v < hi) { int64_t n = (int64_t)v; dc.lo = std::min({ dc.lo, at_n(dc, n), at_n(dc, n + 1) }); dc.hi = std::max({ dc.hi, at_n(dc, n), at_n(dc, n + 1) }); } }
+		int32_t id = (int32_t)sp->classes.size();
+		sp->classes.push_back(dc);
+		cls[key] = id;
+		return id;
+	};
+	sp->dimcls.assign((size_t)p->nsteps * M, -1);
+	sp->ivcls.assign(p->nsteps, {});
+	std::vector<int64_t> y(S);
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		const sk_step &st = p->steps[i];
+		for (int a = 0; a < st.ndim && a < (int)M; a++) {
+			if (st.dims[a] >= 0) continue;
+			for (size_t k = 0; k < S; k++) { y[k] = dims[k][(size_t)i * M + a]; if (y[k] < 0) { why = std::string("the size of step ") + std::to_string(i) + " (" + (st.op_name ? st.op_name : "?") + ") is not known at " + name + " = " + std::to_string(xs[k]);
+				return nullptr; } }
+			int32_t c = classify(y);
+			if (c == -2) { why = std::string("the size of step ") + std::to_string(i) + " (" + (st.op_name ? st.op_name : "?") + ") axis " + std::to_string(a) + " is no polynomial of " + name; return nullptr; }
+			sp->dimcls[(size_t)i * M + a] = c;
+		}
+		const size_t n0 = ivs[0][i].size();
+		for (size_t k = 1; k < S; k++) if (ivs[k][i].size() != n0) { why = std::string("the shape operands of step ") + std::to_string(i) + " change form with " + name; return nullptr; }
+		if (!n0) continue;
+		std::vector<int32_t> &ic = sp->ivcls[i];
+		ic.assign(n0, -1);
+		bool any = false;
+		for (size_t q = 0; q < n0; q++) {
+			for (size_t k = 0; k < S; k++) y[k] = ivs[k][i][q];
+			int32_t c = classify(y);
+			if (c == -2) { why = std::string("a shape operand of step ") + std::to_string(i) + " (" + (st.op_name ? st.op_name : "?") + ") is no polynomial of " + name; return nullptr; }
+			ic[q] = c;
+			if (c >= 0) any = true;
+		}
+		if (!any) ic.clear();
+	}
+	/* the program at the bound (xs[0]), as specialised() makes it, with the classes */
+	sp->base = b->prog;
+	sp->p = *p;
+	sp->steps.assign(p->steps, p->steps + p->nsteps);
+	sp->dims = dims[0];
+	sp->spec_ivs = ivs[0];
+	sp->params = pg.params;
+	sp->param_paths = pg.param_paths;
+	sp->param_offsets = pg.param_offsets;
+	sp->step_expr = pg.step_expr;
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		sk_step &st = sp->steps[i];
+		bool anyc = false;
+		if (st.ndim > 0) {
+			int64_t *d = &sp->dims[(size_t)i * M];
+			for (int a = 0; a < st.ndim && a < (int)M; a++) { if (d[a] < 0) d[a] = st.dims[a]; if (sp->dimcls[(size_t)i * M + a] >= 0) anyc = true; }
+			st.dims = d;
+		}
+		st.dim_class = anyc ? &sp->dimcls[(size_t)i * M] : nullptr;
+		if (!sp->spec_ivs[i].empty()) { st.iv = sp->spec_ivs[i].data(); st.niv = (uint32_t)sp->spec_ivs[i].size(); }
+		st.iv_class = sp->ivcls[i].empty() ? nullptr : sp->ivcls[i].data();
+	}
+	value_ranges(sp->steps.data(), (uint32_t)sp->steps.size(), b->scalars.empty() ? nullptr : b->scalars.data());
+	sp->p.steps = sp->steps.data();
+	sp->p.ndim_classes = (uint32_t)sp->classes.size();
+	sp->p.dim_classes = sp->classes.data();
+	sp->p.n_lo = lo; sp->p.n_hi = hi;
+	if (sp->classes.empty()) { why = "no size follows '" + name + "'"; return nullptr; }
+	return sp;
+}
+
+} // namespace sk
+
+/* the program sized for a run's token count (skein_plugin.h) */
+struct SizedProg { sk_sized_program out; std::vector<sk_step> steps; std::vector<int64_t> dims; std::vector<std::vector<int64_t>> ivs; };
+
+/* (compiler round 4) the token count of a run of a program made for a bound, from its inputs' axes of a class */
+sk_status sk::program_count(const sk_program *p, const DLManagedTensorVersioned *const *inputs, int64_t *n_out)
+{
+	const size_t M = SK_MAX_NDIM;
+	int64_t n = -1;
+	for (uint32_t i = 0; i < p->nsteps; i++) {   /* the count: from the inputs' axes of a class */
+		const sk_step &s = p->steps[i];
+		if (s.kind != SK_STEP_INPUT || !s.dim_class) continue;
+		const DLManagedTensorVersioned *t = inputs ? inputs[s.index] : nullptr;
+		if (!t || t->dl_tensor.ndim != s.ndim) return fail(SK_E_VALUE, "sk_program_sized(): input %d is not of rank %d", s.index, s.ndim);
+		for (int a = 0; a < s.ndim && a < (int)M; a++) {
+			if (s.dim_class[a] < 0) continue;
+			const sk_dim_class &k = p->dim_classes[s.dim_class[a]];
+			int64_t v = t->dl_tensor.shape[a], m = -1;
+			if (k.c2 == 0 && k.c1 != 0 && (v - k.c0) % k.c1 == 0) m = (v - k.c0) / k.c1;
+			else if (k.c2 != 0) for (int64_t c = p->n_lo; c <= p->n_hi; c++) if (k.c0 + k.c1 * c + k.c2 * c * c == v) { m = c; break; }
+			if (m < 0) return fail(SK_E_VALUE, "sk_program_sized(): input %d has %" PRId64 " in axis %d, no count of the program's", s.index, v, a);
+			if (n >= 0 && m != n) return fail(SK_E_VALUE, "sk_program_sized(): the inputs give two counts (%" PRId64 " and %" PRId64 ")", n, m);
+			n = m;
+		}
+	}
+	if (n < 0) return fail(SK_E_VALUE, "sk_program_sized(): no input gives the count");
+	if (n < p->n_lo || n > p->n_hi) return fail(SK_E_VALUE, "sk_program_sized(): the count %" PRId64 " is outside the program's %" PRId64 " .. %" PRId64, n, p->n_lo, p->n_hi);
+	*n_out = n;
+	return SK_OK;
+}
+
+SK_API sk_status sk_program_sized(const sk_program *p, const DLManagedTensorVersioned *const *inputs, int64_t *n_out, sk_sized_program **out)
+{
+	using namespace sk;
+	if (!p || !out) return fail(SK_E_INVALID_ARGUMENT, "sk_program_sized(): NULL argument");
+	*out = nullptr;
+	if (!p->ndim_classes || !p->dim_classes) return fail(SK_E_VALUE, "sk_program_sized(): the program was not made for a bound");
+	const size_t M = SK_MAX_NDIM;
+	int64_t n = -1;
+	if (sk_status st = program_count(p, inputs, &n); st != SK_OK) return st;
+	auto *sp = new SizedProg();
+	sp->out.p = *p;
+	sp->out.internal = sp;
+	sp->steps.assign(p->steps, p->steps + p->nsteps);
+	sp->dims.assign((size_t)p->nsteps * M, 0);
+	sp->ivs.resize(p->nsteps);
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		sk_step &s = sp->steps[i];
+		if (s.dim_class && s.ndim > 0) {
+			int64_t *d = &sp->dims[(size_t)i * M];
+			for (int a = 0; a < s.ndim && a < (int)M; a++) d[a] = s.dim_class[a] >= 0 ? at_n(p->dim_classes[s.dim_class[a]], n) : s.dims[a];
+			s.dims = d;
+		}
+		if (s.iv_class && s.niv) {
+			std::vector<int64_t> &v = sp->ivs[i];
+			v.assign(s.iv, s.iv + s.niv);
+			for (uint32_t q = 0; q < s.niv; q++) if (s.iv_class[q] >= 0) v[q] = at_n(p->dim_classes[s.iv_class[q]], n);
+			s.iv = v.data();
+		}
+	}
+	value_ranges(sp->steps.data(), p->nsteps, nullptr, true);   /* (the integer ranges at this count: a size's value, T - 1, is one) */
+	sp->out.p.steps = sp->steps.data();
+	if (n_out) *n_out = n;
+	*out = &sp->out;
+	return SK_OK;
+}
+
+SK_API void sk_program_sized_free(sk_sized_program *p) { if (p) delete (SizedProg *)p->internal; }
+
+SK_API sk_status sk_program_count(const sk_program *p, const DLManagedTensorVersioned *const *inputs, int64_t *n_out)
+{
+	if (!p || !n_out) return sk::fail(SK_E_INVALID_ARGUMENT, "sk_program_count(): NULL argument");
+	if (!p->ndim_classes || !p->dim_classes) return sk::fail(SK_E_VALUE, "sk_program_count(): the program was not made for a bound");
+	return sk::program_count(p, inputs, n_out);
+}
+
+namespace sk {
+
+/* (compiler round 4) b with the named dimensions that are 1 in this run's inputs specialised to 1 (owned by b); b when there is none; nullptr after fail() */
+static Bound *ones_specialised(sk_context *ctx, Bound *b, const std::vector<const DLManagedTensorVersioned *> &ins)
+{
+	std::map<std::string, int> one;   /* per name: 1 while every axis of it is 1 in the run, 0 otherwise */
+	for (size_t i = 0; i < b->names.size(); i++) {
+		const sk_step &s = b->prog->p.steps[b->in_step[i]];
+		if (!s.dim_names || s.ndim < 0 || !ins[i] || ins[i]->dl_tensor.ndim != s.ndim) continue;
+		for (int a = 0; a < s.ndim; a++) if (s.dims[a] < 0 && s.dim_names[a]) { auto it = one.find(s.dim_names[a]); bool is1 = ins[i]->dl_tensor.shape[a] == 1; if (it == one.end()) one[s.dim_names[a]] = is1; else if (!is1) it->second = 0; }
+	}
+	std::string key = "\x03ones";
+	for (auto &kv : one) if (kv.second) key += ";" + kv.first;
+	if (key.size() == 5) return b;
+	auto it = b->expanded.find(key);
+	if (it != b->expanded.end()) return it->second.get();
+	std::map<const sk_expr *, sk_expr *> rep;
+	bool ok = true;
+	for (size_t i = 0; i < b->names.size() && ok; i++) {
+		const sk_step &s = b->prog->p.steps[b->in_step[i]];
+		if (!s.dim_names || s.ndim < 0) continue;
+		sk_dim d[SK_MAX_NDIM];
+		bool any = false;
+		for (int a = 0; a < s.ndim && a < SK_MAX_NDIM; a++) {
+			bool is1 = s.dims[a] < 0 && s.dim_names[a] && one[s.dim_names[a]];
+			d[a].value = is1 ? 1 : s.dims[a]; d[a].symbol = nullptr; d[a].name = s.dim_names[a];   /* (the name kept: the dimension the caller declared, its size 1 here) */
+			any |= is1;
+		}
+		if (!any) continue;
+		sk_expr *h = nullptr;
+		if (sk_input(ctx, b->names[i].c_str(), (sk_dtype)s.dtype, s.ndim, d, &h) != SK_OK) ok = false;
+		else rep[b->input_nodes[i]] = h;
+	}
+	std::vector<sk_expr *> res;
+	Bound *tb = ok && substitute(ctx, nullptr, 0, b->roots, res, nullptr, nullptr, &rep) ? bound_build(res, b->prog->ranges) : nullptr;
+	for (sk_expr *r : res) release(r);
+	for (auto &kv : rep) release(kv.second);
+	if (!tb) return nullptr;
+	tb->decomposed = b->decomposed;
+	return b->expanded.emplace(key, std::unique_ptr<Bound>(tb)).first->second.get();
+}
+
 /* an input's dtype, device and shape as integers (Bound::Memo) */
 static void memo_key(const std::vector<const DLManagedTensorVersioned *> &ins, std::vector<int64_t> &key)
 {
@@ -3108,7 +3433,7 @@ static bool memo_same(const std::vector<const DLManagedTensorVersioned *> &ins, 
 		if (key[at] != (((int64_t)d.dtype.code << 32) | ((int64_t)d.dtype.bits << 16) | d.dtype.lanes)
 			|| key[at + 1] != (((int64_t)d.device.device_type << 32) | (uint32_t)d.device.device_id) || key[at + 2] != d.ndim) return false;
 		at += 3;
-		for (int a = 0; a < d.ndim; a++) if (key[at++] != d.shape[a]) return false;
+		for (int a = 0; a < d.ndim; a++, at++) if (key[at] != d.shape[a] && (key[at] >= 0 || d.shape[a] < 2 || d.shape[a] > -1 - key[at])) return false;   /* (-1 - m: any count 2 .. m, a plan for a bound) */
 	}
 	return at == key.size();
 }
@@ -3129,8 +3454,9 @@ static std::string policy_key_of(sk_graph *g, bool *ok)   /* (g->mu held) */
 
 static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings, size_t nb, RunPrep &rp)
 {
-	Bound::Memo &m = b->memo;
-	if (m.valid && m.nb == nb && m.gen == sk::selection_gen.load()) {   /* as the last run: the same names in the same places, the same dtypes, devices and shapes, the same policy */
+	for (int q = 0; q < 2; q++) {
+	Bound::Memo &m = b->memo[q];
+	if (m.valid && m.nb == nb && m.gen == sk::selection_gen.load()) {   /* as a recent run: the same names in the same places, the same dtypes, devices and shapes, the same policy */
 		bool same = true;
 		rp.ins.assign(m.map.size(), nullptr);
 		for (size_t i = 0; i < m.map.size() && same; i++) {
@@ -3147,10 +3473,14 @@ static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings
 			rp.b = m.eb;
 			rp.ctx = g->ctx;
 			rp.c = m.c;
+			b->memo_next = q ^ 1;   /* (the other is replaced next) */
 			return SK_OK;
 		}
 		rp.ins.clear();
 	}
+	}
+	Bound::Memo &m = b->memo[b->memo_next];
+	b->memo_next ^= 1;
 	m.valid = false;
 	/* (ternary round 6) the dimensions' bounds checked here: a call as the memo's has the shapes of a call that passed them (7 us a call of the 27B's) */
 	if (!check_dims(g, bindings, nb)) return last_status();
@@ -3168,6 +3498,15 @@ static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings
 	m.pkey = policy_key_of(g, &ok);
 	if (!ok) { clear_error(); return st; }
 	memo_key(rp.ins, m.key);
+	if (rp.c->prog && rp.c->prog->p.ndim_classes) {   /* (compiler round 4) a plan for a bound: its inputs' axes of a class take any count up to it */
+		size_t at = 0;
+		for (size_t i = 0; i < rp.ins.size(); i++) {
+			const int nd = rp.ins[i]->dl_tensor.ndim;
+			const sk_step &st = rp.c->prog->p.steps[rp.b->in_step[i]];
+			for (int a = 0; a < nd && st.dim_class && a < st.ndim; a++) if (st.dim_class[a] >= 0) m.key[at + 3 + (size_t)a] = -1 - rp.c->prog->p.dim_classes[st.dim_class[a]].hi;
+			at += 3 + (size_t)std::max(nd, 0);
+		}
+	}
 	m.params = rp.params;
 	m.nb = nb;
 	m.eb = rp.b;
@@ -3191,6 +3530,7 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 {
 	sk_context *ctx = g->ctx;
 	BackendRec *be;
+	bool bounded = false;   /* (compiler round 4) the program is planned once for its bound (below) */
 
 	rp.ins.assign(b->names.size(), nullptr);
 	for (size_t i = 0; i < b->names.size(); i++) {
@@ -3286,8 +3626,17 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 		}
 	} else {
 		Bound *eb = b;
-		ShapeCtx sc;
+		ShapeCtx sc, bsc;
+		std::vector<std::vector<int64_t>> fshape;   /* (bsc's inputs: the run's shapes with the free dimension at its typical size) */
+		std::vector<DLManagedTensorVersioned> fake;
 		if (has_symbolic(b->prog->p)) {
+			/* (compiler round 4) a named dimension of size 1 in this run (a decode step's tokens, a prompt's one row): the program specialised to it,
+			 * once, as PyTorch specialises sizes 0 and 1 (broadcasting differs there, and a decode step is another regime than a prompt's) */
+			{
+				Bound *ob = ones_specialised(ctx, b, rp.ins);
+				if (!ob) return last_status();
+				if (ob != b) return prepare_bound_full(g, ob, bindings, nb, rp);
+			}
 			char buf[32];
 			for (size_t i = 0; i < b->names.size(); i++) {
 				sc.sig += ";" + b->names[i] + ":";
@@ -3297,9 +3646,59 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 				for (size_t k = 0; k < nb; k++) if (bindings[k].name && name == bindings[k].name && bindings[k].value.kind == SK_OPERAND_TENSOR) return bindings[k].value.u.tensor;
 				return nullptr;
 			};
+			/* (compiler round 4) the program bounded in one free named dimension: decided once for every count (bsc), at its typical size */
+			const sk_dim_range *rg = nullptr;
+			std::string fwhy;
+			if (!b->unbounded_why.empty()) {}   /* (known not to be bounded: per shape) */
+			else if (free_dim(*b->prog, &rg, &fwhy).empty()) { if (getenv("SKEIN_TIMING") && fwhy != "no free dimension") fprintf(stderr, "[timing] libskein: not one plan for a bound: %s\n", fwhy.c_str()); b->unbounded_why = fwhy; }
+			else {
+				const int64_t typ = std::max<int64_t>(2, rg->typical > 0 ? rg->typical : rg->max);
+				std::vector<int64_t> counts{ typ };   /* (the typical count first; then the others, where the range has them) */
+				for (int64_t c : { (int64_t)2, (int64_t)3, typ - 1, typ + 1, rg->max - 1, rg->max })
+					if (c >= std::max<int64_t>(2, rg->min) && c <= rg->max && std::find(counts.begin(), counts.end(), c) == counts.end()) counts.push_back(c);
+				const size_t nn = b->names.size();
+				fshape.resize(counts.size() * nn);
+				fake.resize(counts.size() * nn);
+				for (size_t j = 0; j < counts.size() * nn; j++) {
+					const size_t i = j % nn;
+					const sk_step &st = b->prog->p.steps[b->in_step[i]];
+					fshape[j].assign(rp.ins[i]->dl_tensor.shape, rp.ins[i]->dl_tensor.shape + rp.ins[i]->dl_tensor.ndim);
+					for (int a = 0; a < st.ndim && a < (int)fshape[j].size(); a++) if (st.dims[a] < 0) fshape[j][a] = counts[j / nn];
+					fake[j] = *rp.ins[i];
+					fake[j].dl_tensor.shape = fshape[j].data();
+					fake[j].dl_tensor.strides = nullptr;
+				}
+				bsc.bounded = true;
+				bsc.sig = std::string("\x04bounded:") + rg->name;
+				bsc.input = [&](const std::string &name) -> const DLManagedTensorVersioned * {
+					for (size_t k = 0; k < b->names.size(); k++) if (b->names[k] == name) return &fake[k];
+					return nullptr;
+				};
+				for (size_t q = 1; q < counts.size(); q++) bsc.others.push_back([&fake, b, q](const std::string &name) -> const DLManagedTensorVersioned * {
+					for (size_t k = 0; k < b->names.size(); k++) if (b->names[k] == name) return &fake[q * b->names.size() + k];
+					return nullptr;
+				});
+			}
 		}
-		if (!(be = select_backend(g, b, rp.params, rp.ins, &eb, sc.sig.empty() ? nullptr : &sc))) return last_status();
-		if (eb != b) { if (!sc.sig.empty()) tl_shape_keyed = true; return prepare_bound_full(g, eb, bindings, nb, rp); }   /* the named operations it does not claim, decomposed: inputs and params as that bound has them */
+		if (!(be = select_backend(g, b, rp.params, rp.ins, &eb, sc.sig.empty() ? nullptr : &sc, bsc.bounded ? &bsc : nullptr))) return last_status();
+		bounded = bsc.bounded && (be->b.flags & SK_BACKEND_BOUNDED_SHAPES);
+		if (bounded && eb != b) {   /* (compiler round 4) the program as the backend runs it (decomposed and fused for every count): is it one for its bound?
+			                         * If not, it is decomposed and fused again for this run's sizes (the per-shape plan), as before */
+			if (!eb->bounded_tried) {
+				eb->bounded_tried = true;
+				std::vector<const DLManagedTensorVersioned *> ep;
+				for (sk_expr *e : eb->params) ep.push_back(e->tensor);
+				eb->bounded_sp = bounded_prog(eb, ep, eb->unbounded_why);
+			}
+			if (!eb->bounded_sp) {
+				b->unbounded_why = eb->unbounded_why;
+				if (getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] libskein: a plan per shape: %s\n", b->unbounded_why.c_str());
+				bounded = false;
+				eb = b;
+				if (!(be = select_backend(g, b, rp.params, rp.ins, &eb, sc.sig.empty() ? nullptr : &sc, nullptr))) return last_status();
+			}
+		}
+		if (eb != b) { if (!sc.sig.empty() && !bounded) tl_shape_keyed = true; return prepare_bound_full(g, eb, bindings, nb, rp); }   /* the named operations it does not claim, decomposed: inputs and params as that bound has them (compiler 4, item 1+4: a bounded program's, decomposed for every count, is not per shape) */
 	}
 	std::string pkey;
 	bool det = false;
@@ -3339,6 +3738,26 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 	if (spec && be != &placer_rec && !(be->b.flags & SK_BACKEND_STATIC_SHAPES))
 		for (const DLManagedTensorVersioned *t : rp.ins) for (int a = 0; t && a < t->dl_tensor.ndim; a++) if (t->dl_tensor.shape[a] == 0) empty = true;
 	rp.any_shape = !spec && !tl_shape_keyed;
+	if (bounded) {   /* (compiler round 4) one plan for every count up to the bound, made the first time; or why the program is not bounded (then per shape) */
+		static const std::string BK = "\x04bounded";
+		auto it = b->spec.find(BK);
+		std::shared_ptr<Compiled> c;
+		if (it != b->spec.end()) c = it->second;
+		else {
+			std::string why;
+			std::shared_ptr<Prog> sp = b->bounded_tried ? b->bounded_sp : bounded_prog(b, rp.params, why);
+			if (b->bounded_tried) why = b->unbounded_why;
+			if (sp) {
+				std::vector<std::string> opts = graph_options(g);
+				if (!(c = plan_for(ctx, b, be, g->opt_key, opts, sp, BK))) return last_status();
+			} else {
+				b->unbounded_why = why;
+				if (getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] libskein: a plan per shape: %s\n", why.c_str());
+			}
+			b->spec[BK] = c;
+		}
+		if (c) { rp.c = c; rp.any_shape = !tl_shape_keyed; return SK_OK; }   /* (compiler 4, item 1+4: every count up to the bound: a hit for any size) */
+	}
 	if (spec && !empty) {   /* the program specialised to these input shapes, compiled once per shape signature */
 		std::shared_ptr<Compiled> c = specialised(g, b, be, rp);
 		if (!c) return last_status();
@@ -4497,6 +4916,9 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 		for (size_t i = 0; i < e.first.size(); i++) outs += (i ? "," : "") + std::string("\"") + g->out_names[e.first[i]] + "\"";
 		walk(e.second.get(), outs + "]");
 	}
+	/* (compiler round 4) in the order they were made: a run of a named dimension of size 1 has its plan in a bound of its own (ones_specialised()),
+	 * which the walk meets after the other shapes' plans */
+	std::stable_sort(seen.begin(), seen.end(), [](const std::pair<std::string, Compiled *> &a, const std::pair<std::string, Compiled *> &b) { return a.second->made < b.second->made; });
 	std::string s = "{\"metadata\":" + metadata_json(g) + ",";
 	s += "\"fold_evaluations\":" + std::to_string(fold_evaluations()) + ",";   /* (ternary round 5: of the process) */
 	s += "\"fold_loads\":" + std::to_string(fold_loads()) + ",";   /* (ternary round 6: parts mapped from the fold cache) */

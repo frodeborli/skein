@@ -202,12 +202,17 @@ struct Gen {
 		/* (round 2) a dimension known only when it runs: on the rows only (the axes found below; index arithmetic never needs its size) */
 		int nsym = 0;
 		for (int a = 0; a < x->t.ndim; a++) if (x->t.dims[a] < 0) nsym++;
-		if (nsym > 1) return no(std::string(op_names[x->op]) + " of two dimensions known only when it runs");
+		if (nsym > 1) {
+			std::string d;
+			for (int a = 0; a < x->t.ndim; a++) d += (a ? "," : "") + std::to_string(x->t.dims[a]);
+			return no(std::string(op_names[x->op]) + " of two dimensions known only when it runs ([" + d + "])");
+		}
 		if (!nsym && numel(x->t) >= ((int64_t)1 << 31)) return no(std::string(op_names[x->op]) + " of 2^31 elements or more");
 		if (!nsym && numel(x->t) == 0) return no(std::string(op_names[x->op]) + " of no elements (nothing to compute)");   /* (s65: index arithmetic over a dimension of 0) */
 		if (nsym && N >= 0) return no(std::string(op_names[x->op]) + " of a dimension known only when it runs (the rows are not)");
 		if (ctype(x->t.dtype) < 0 && !(x->op == SKOP_CONSTANT && x->t.dtype < 0))
 			return no(std::string(op_names[x->op]) + " of " + dtname(x->t.dtype) + " (the generator knows Float32, Float16, BFloat16, Int32, Int64 and Bool)");
+		if (x->op == SKOP_FLIP) for (int64_t a : x->iv) if (a >= 0 && a < x->t.ndim && x->t.dims[a] < 0) return no("a flip of a dimension known only when it runs");   /* (its index counts from the end) */
 		switch (x->op) {
 		case SKOP_RESHAPE: case SKOP_PERMUTE_DIMS: case SKOP_BROADCAST_TO: case SKOP_FLIP: case SKOP_CONTIGUOUS: case SKOP_CONCAT: case SKOP_TAKE: case SKOP_PAD:
 		case SKOP_NEG: case SKOP_EXP: case SKOP_LOG: case SKOP_SQRT: case SKOP_SIN: case SKOP_COS: case SKOP_TANH: case SKOP_SIGMOID: case SKOP_RECIPROCAL:
@@ -220,6 +225,12 @@ struct Gen {
 		case SKOP_DIV: case SKOP_POW: if (ctype(x->t.dtype) != C_F) return no(std::string(op_names[x->op]) + " of integers"); break;
 		case SKOP_SLICE:
 			for (uint32_t k = 0; k + 3 < x->iv.size(); k += 4) if ((x->iv[k + 3] >> 8) & 0xffff) return no("a slice at a position from the data");
+			/* (compiler round 4) along a dimension known only when it runs the first index is known only where it does not count from the
+			 * end: a start of none or of 0 or more, a step above 0 (slice_range() clamped a start to the size, -1, and the kernel of Qwen4-35B's
+			 * gate in a slot pool's prompt plan read the row before its own: tests/ggml/bounded_kernel_slice.phpt) */
+			for (uint32_t k = 0; k + 3 < x->iv.size() && (int)(k / 4) < x->in[0]->t.ndim; k += 4)
+				if (x->in[0]->t.dims[k / 4] < 0 && (x->iv[k + 2] <= 0 || (!(x->iv[k + 3] & 1) && x->iv[k] < 0)))
+					return no("a slice from the end of a dimension known only when it runs");
 			break;
 		case SKOP_MATMUL:   /* (round 3) a product of the row's own values: its elements computed by the group's threads (product()) */
 			if (x->in[0]->t.ndim < 2 || x->in[1]->t.ndim < 2) return no("a product of a vector");
@@ -324,6 +335,10 @@ struct Gen {
 			case SKOP_PERMUTE_DIMS: if (!set_ax(y->in[0], (int)y->iv[r], inside, c)) return false; break;
 			case SKOP_SLICE: case SKOP_FLIP: case SKOP_PAD:
 				if (y->in[0]->t.dims[r] != y->t.dims[r] || c != 1) return no(std::string(op_names[y->op]) + " along the rows");
+				if (y->op == SKOP_SLICE && y->t.dims[r] < 0 && (size_t)r * 4 + 3 < y->iv.size()) {   /* (rows known only when they run: all of them, in order) */
+					const int64_t *v = &y->iv[(size_t)r * 4];
+					if (!((v[3] & 1) || v[0] == 0) || v[2] != 1 || !(v[3] & 2)) return no("a slice of some of the rows, known only when it runs");
+				}
 				if (!set_ax(y->in[0], r, inside)) return false;
 				break;
 			case SKOP_RESHAPE: {
@@ -696,7 +711,8 @@ struct Gen {
 			Idx J = I;
 			for (size_t q = 0; q * 4 + 3 < x->iv.size() && (int)q < a->t.ndim; q++) {
 				int64_t first = 0, step = x->iv[q * 4 + 2];
-				slice_range(a->t.dims[q], x->iv[q * 4], x->iv[q * 4 + 1], step, (int)(x->iv[q * 4 + 3] & 3), &first);
+				if (a->t.dims[q] < 0) first = (x->iv[q * 4 + 3] & 1) ? 0 : x->iv[q * 4];   /* (supported(): from the start) */
+				else slice_range(a->t.dims[q], x->iv[q * 4], x->iv[q * 4 + 1], step, (int)(x->iv[q * 4 + 3] & 3), &first);
 				J[q] = ix(add(mul(I[q], step), std::to_string(first)));
 			}
 			return opnd(x, 0, J, odt);
@@ -2317,6 +2333,7 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 		 * walk; this is its local measure. Until round 6 the results were one node alive until the last reader of any: a residual sum and its
 		 * norm in one kernel held the normed value for a whole layer, and every such group of a decode step or a prompt's run was refused) */
 		std::string w0;
+		std::vector<size_t> late;   /* (the members that are results nothing reads, held to the end in the kernel: the group is tried without them) */
 		/* (position, the bytes the group formed adds there, or takes): between the group's first member and the kernel's place; after it
 		 * nothing changes but for a result that was a view unfused (copies: from, to, bytes) */
 		std::vector<std::pair<size_t, double>> delta;
@@ -2333,6 +2350,11 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 				lastuse[x] = last ? last : inner;
 			}
 			double fused = 0, unfused = 0;
+			bool held_to_end = false;   /* (a result nothing reads, made at the kernel's place: below) */
+			/* (where the kernel runs: after its last member, but before the first reader outside it of any member; a member made after that
+			 * reader is made earlier in the kernel: the Float16 copy of a norm, made last, in the kernel the norm's product reads) */
+			size_t runs_at = place;
+			for (size_t m : mem) for (const sk_expr *u : users[order[m]]) if (!reg0.count(u) && pos[u] > 0) runs_at = std::min(runs_at, pos[u] - 1);
 			for (size_t m : mem) {
 				const sk_expr *x = order[m];
 				bool out = false;
@@ -2344,6 +2366,15 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 				 * product's cast among its results copied it, 8 MB a layer of tests/ggml/fusion_checkpoint_memory.phpt) */
 				bool view = false;
 				for (const sk_expr *y = x; (y->op == SKOP_RESHAPE || y->op == SKOP_CAST) && y->n == 1; y = y->in[0]) if (!reg0.count(y->in[0])) { view = true; break; }
+				/* (compiler round 4) a result of the graph that nothing reads: unfused, the plan may make it last (its order is chosen by the memory
+				 * it holds: order_for_memory()); in a kernel it is made at the kernel's place and held from there to the end, through every peak
+				 * after it, those of what the backend holds too (the weights' copies it makes for its products, which this measure does not see):
+				 * the group is not formed so. A norm's Float16 copy in the kernel of the residual sum and the norm was held through the six products
+				 * after it, 32 KiB above the unfused plan's peak (tests/ggml/fusion_results_own_memory.phpt) */
+				if (rootset.count(x) && users[x].empty()) {
+					if (runs_at + 1 < order.size()) { held_to_end = true; late.push_back(m); }
+					continue;
+				}
 				if (out) { fused += b * (double)(lastuse[x] > place ? lastuse[x] - place : 0); if (!view) unfused += b * (double)(lastuse[x] - m); }
 				else if (!view) unfused += b * (double)(lastuse[x] - m);
 				/* (the positions: unfused alive from m to its last reader; fused a result from the kernel's place, the rest never) */
@@ -2386,6 +2417,7 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 				for (auto &kv : at) if (kv.second > 0 && kv.first < alive.size() && alive[kv.first] + kv.second > alive_peak) over = true;
 			}
 			if (over && !rule_off) w0 = "it would hold more than the unfused nodes where the plan is at its peak: operands held until the kernel";
+			if (held_to_end && !rule_off) w0 = "a result nothing reads would be made at the kernel's place and held to the end (unfused it is made last)";
 		}
 		/* at a run's sizes: the group made again over stand-ins of its operands whose sizes the graph knows only when it runs, every node of
 		 * the sizes the run gives it (the kernel is made for them; its operands are the graph's nodes: real) */
@@ -2458,6 +2490,13 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 			notes.push_back(w);
 		} else {
 			for (sk_expr *r : res) release(r);
+			if (!late.empty() && late.size() < mem.size() && depth < 8) {   /* (the group without the results nothing reads, made later) */
+				std::vector<size_t> rest;
+				for (size_t m : mem) if (std::find(late.begin(), late.end(), m) == late.end()) rest.push_back(m);
+				for (sk_expr *o : outs) release(o);
+				try_group(rest, depth + 1);
+				return;
+			}
 			if (mem.size() >= 4 && depth < 8) {
 				std::sort(mem.begin(), mem.end());   /* (positions in `order`: the order the nodes were made) */
 				size_t h = mem.size() / 2;
