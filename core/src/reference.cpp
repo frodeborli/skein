@@ -52,11 +52,12 @@ static rv *rv_new(int dt, int ndim, const int64_t *shape)
 		n *= shape[i];
 	}
 	r->n = n;
-	/* (more than the machine's memory: refused before it is allocated. Linux refuses such a calloc(); macOS gives it, lazily, and the run then
-	 * fills swap: round 56's huge broadcasts on the Mac) */
-	static const double phys = [] { long pg = sysconf(_SC_PHYS_PAGES), ps = sysconf(_SC_PAGESIZE); return pg > 0 && ps > 0 ? (double)pg * (double)ps : 0.0; }();
+	/* (more than the process may hold of host memory: refused before it is allocated. Linux refuses such a calloc() above the machine's memory;
+	 * macOS gives it, lazily, and the run then fills swap: round 56's huge broadcasts on the Mac. Cleanup round 1: the limit is the process's
+	 * (its cgroup's, the memory nodes it is bound to; memory.cpp), as the placement plans with, not the machine's) */
+	const double phys = (double)host_memory_total();
 	double bytes = (double)n * (double)wsz[r->cls];
-	if (phys > 0 && bytes > phys) { free(r); fail(SK_E_OUT_OF_MEMORY, "The reference backend cannot hold %" PRId64 " elements (%.3g GB, more than this machine's %.3g GB)", n, bytes / 1e9, phys / 1e9); return NULL; }
+	if (phys > 0 && bytes > phys) { free(r); fail(SK_E_OUT_OF_MEMORY, "The reference backend cannot hold %" PRId64 " elements (%.3g GB, more than the process may hold, %.3g GB)", n, bytes / 1e9, phys / 1e9); return NULL; }
 	r->data = calloc(n ? (size_t)n : 1, wsz[r->cls]);
 	if (!r->data) { free(r); fail(SK_E_OUT_OF_MEMORY, "The reference backend cannot allocate %" PRId64 " elements", n); return NULL; }
 	return r;

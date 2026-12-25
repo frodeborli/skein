@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 add_library(skein SHARED
   src/backend.cpp src/batch.cpp src/common.cpp src/context.cpp src/dtype.cpp src/expr.cpp src/fold.cpp src/graph.cpp src/infer.cpp
-  src/onnx.cpp src/ops.cpp src/grad.cpp src/onnxw/node.c src/onnxw/write.c src/place/place.c src/place/profile.c src/placement.cpp src/project.cpp src/specialize.cpp src/reference.cpp src/run.cpp src/scan.cpp src/control.cpp src/tp.cpp src/eager.cpp src/tensorfile.cpp src/serial.cpp src/zip.cpp src/kernel.cpp
+  src/onnx.cpp src/ops.cpp src/grad.cpp src/onnxw/node.c src/onnxw/write.c src/place/place.c src/place/profile.c src/placement.cpp src/memory.cpp src/project.cpp src/specialize.cpp src/reference.cpp src/run.cpp src/scan.cpp src/control.cpp src/tp.cpp src/eager.cpp src/tensorfile.cpp src/serial.cpp src/zip.cpp src/kernel.cpp
   src/lang/ast.cpp src/lang/check.cpp src/lang/interp.cpp src/lang/dims.cpp src/lang/api.cpp src/lang/skl.c)
 target_include_directories(skein PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include/skein>)
 # SkeinLang's standard library (skeinlang/std.skein), compiled in as a string

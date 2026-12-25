@@ -129,8 +129,7 @@ void hint(int level, const char *message) { host_log(level, message); }
 void complete_from_host(sk_completion *c, sk_status status, const char *message);
 void host_value_ranges(const sk_program *p, int64_t bound, int32_t *has, int64_t *lo, int64_t *hi);
 
-uint64_t host_memory_left_api(void);   /* (placement.cpp) */
-uint64_t host_memory_cap_api(void);   /* (placement.cpp: what the process may hold of host memory in all; UINT64_MAX: unknown) */
+uint64_t host_memory_left_api(void);   /* (memory.cpp) */
 uint64_t device_memory_left_api(const char *backend, const char *device);   /* (project.cpp) */
 const sk_host_api host_api = {
 	sizeof(sk_host_api), SKEIN_PLUGIN_ABI_VERSION,
@@ -175,16 +174,20 @@ sk_status backend_devices(BackendRec *be, const sk_backend_device **out, size_t 
 	if (!be->b.devices) return fail(SK_E_UNSUPPORTED, "The backend '%s' lists no devices", be->name.c_str());
 	sk_status st = be->b.devices(be->b.state, &ds, &n);
 	if (st != SK_OK) return st;
-	if (!n || !ds || ds[0].struct_size == sizeof(sk_backend_device)) { *out = ds; *count = n; return SK_OK; }
+	if (!n || !ds) { *out = ds; *count = n; return SK_OK; }
 	size_t sz = ds[0].struct_size;
 	if (sz < offsetof(sk_backend_device, flags) + sizeof(uint32_t))
 		return fail(SK_E_UNSUPPORTED, "The backend '%s' gives devices of %zu bytes (struct_size), fewer than libskein reads", be->name.c_str(), sz);
 	thread_local std::map<const BackendRec *, std::vector<sk_backend_device>> copies;
 	std::vector<sk_backend_device> &v = copies[be];
 	v.assign(n, sk_backend_device{});
+	const uint64_t host = host_memory_total();
 	for (size_t i = 0; i < n; i++) {
 		memcpy(&v[i], (const char *)ds + i * sz, std::min(sz, sizeof v[i]));
 		v[i].struct_size = sizeof v[i];
+		/* (cleanup round 1) a device of this process's host memory has what the process may hold (under MemoryMax=5G the plugin's ggml-cpu said
+		 * the machine's 67 GB): the placement's host target, a project's device, devices() all read it here */
+		if (local_host_device(v[i]) && host && (!v[i].memory_bytes || v[i].memory_bytes > host)) v[i].memory_bytes = host;
 	}
 	*out = v.data(); *count = n;
 	return SK_OK;
@@ -301,10 +304,9 @@ SK_API sk_status sk_devices(sk_context *ctx, const sk_device_info **out, size_t 
 			d.host_accessible = ds[k].host_accessible;
 			d.kind = ds[k].kind == SK_DEVICE_KIND_GPU ? "gpu" : ds[k].kind == SK_DEVICE_KIND_CPU ? "cpu" : "";
 			d.free_memory_bytes = ds[k].free_memory;
-			if (ds[k].kind == SK_DEVICE_KIND_CPU) {   /* (compiler round 20, issue #24) a device of host memory has what the process may take: its cgroup's limit and the memory nodes
-				                                       * it is bound to, less what it holds (the placement's own figures). Under MemoryMax=5G it reported the machine's 67 GB */
-				const uint64_t cap = host_memory_cap_api(), left = host_memory_left_api();
-				if (cap != UINT64_MAX && (!d.memory_bytes || cap < d.memory_bytes)) d.memory_bytes = cap;
+			if (local_host_device(ds[k])) {   /* (compiler round 20, issue #24) a device of this process's host memory (backend_devices(): its memory is the
+				                               * process's limit) has free what the process may still take */
+				const uint64_t left = host_memory_left(false);
 				if (left != UINT64_MAX && (!d.free_memory_bytes || left < d.free_memory_bytes)) d.free_memory_bytes = left;
 			}
 			ctx->devinfo.push_back(d);

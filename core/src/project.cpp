@@ -18,9 +18,6 @@
 #include <filesystem>
 #include <unistd.h>
 #include <sys/stat.h>
-#ifdef __APPLE__
-#include <sys/sysctl.h>
-#endif
 
 using namespace sk;
 
@@ -57,24 +54,12 @@ struct Holder {
 	bool fresh = false;
 };
 
-uint64_t host_ram()
-{
-#ifdef __APPLE__
-	uint64_t ram = 0; size_t len = sizeof ram;
-	if (sysctlbyname("hw.memsize", &ram, &len, nullptr, 0) == 0) return ram;
-	return 0;
-#else
-	long pages = sysconf(_SC_PHYS_PAGES), psz = sysconf(_SC_PAGE_SIZE);
-	return pages > 0 && psz > 0 ? (uint64_t)pages * (uint64_t)psz : 0;
-#endif
-}
-
 /* a device of a backend by its name (or "cuda:0" for "ggml-cuda:0"): its physical id and memory; false: none */
 bool find_device(BackendRec *be, const std::string &name, std::string *dev, std::string *phys, uint64_t *total)
 {
 	const sk_backend_device *ds = nullptr;
 	size_t n = 0;
-	if (name == "cpu" || name == "host") { *dev = "cpu"; *phys = "host"; *total = host_ram(); return true; }
+	if (name == "cpu" || name == "host") { *dev = "cpu"; *phys = "host"; *total = host_memory_total(); return true; }
 	if (!be->b.devices || backend_devices(be, &ds, &n) != SK_OK) return false;
 	for (int pass = 0; pass < 2; pass++)
 		for (size_t k = 0; k < n; k++) {
@@ -84,7 +69,7 @@ bool find_device(BackendRec *be, const std::string &name, std::string *dev, std:
 			*dev = dn;
 			*phys = ds[k].physical_id && *ds[k].physical_id ? ds[k].physical_id : dn;
 			*total = ds[k].memory_bytes;
-			if (ds[k].host_accessible && *phys == "host" && !*total) *total = host_ram();
+			if (ds[k].host_accessible && *phys == "host" && !*total) *total = host_memory_total();
 			return true;
 		}
 	return false;
@@ -157,7 +142,7 @@ void plan_rows(BackendRec *be, void *plan, const PlacedStage *ps, Rows &rows)
 	uint64_t total = 0;
 	if (ps) { target = ps->target; dev = ps->device; phys = ps->phys; total = ps->total; }
 	else {
-		if (!find_device(be, m.device ? m.device : "cpu", &dev, &phys, &total)) { dev = m.device ? m.device : "cpu"; phys = "host"; total = host_ram(); }
+		if (!find_device(be, m.device ? m.device : "cpu", &dev, &phys, &total)) { dev = m.device ? m.device : "cpu"; phys = "host"; total = host_memory_total(); }
 		target = be->name + ":" + dev;
 	}
 	Row &r = rows[target];
@@ -372,8 +357,7 @@ void default_device_off(const char *reason)
  * (not the most free memory), the first found on a tie; else as default_target() */
 static std::string default_target_stable();
 
-/* a device of another machine (ggml-rpc's server, a skein-node): never a default; a placement uses it where it is named or allowed */
-static bool remote_phys(const char *ph) { return ph && (!strncmp(ph, "rpc://", 6) || !strncmp(ph, "node:", 5)); }
+/* (a device of another machine, remote_phys(): never a default; a placement uses it where it is named or allowed) */
 
 static const std::pair<std::string, std::string> &default_target()
 {
@@ -1739,7 +1723,7 @@ SK_API sk_status sk_project_set_device(sk_project *p, const char *target, uint64
 	bool found = false;
 	size_t colon = t.find(':');
 	BackendRec *named = colon != std::string::npos ? backend_find(t.substr(0, colon).c_str()) : nullptr;
-	if (t == "cpu" || t == "host") { found = true; full = "cpu"; phys = "host"; total = host_ram(); }   /* (host memory, whichever backend uses it) */
+	if (t == "cpu" || t == "host") { found = true; full = "cpu"; phys = "host"; total = host_memory_total(); }   /* (host memory, whichever backend uses it) */
 	if (named && !found) found = find_device(named, t.substr(colon + 1), &dev, &phys, &total), full = named->name + ":" + dev;
 	for (size_t i = 0; i < backend_count() && !found; i++) {
 		BackendRec *be = backend_at(i);
@@ -2806,7 +2790,7 @@ std::vector<CurDev> current_devices()
 			std::string dn = ds[k].name;
 			d.target = be->name + ":" + dn;
 			d.phys = ds[k].physical_id && *ds[k].physical_id ? ds[k].physical_id : dn;
-			d.total = ds[k].memory_bytes ? ds[k].memory_bytes : (ds[k].host_accessible ? host_ram() : 0);
+			d.total = ds[k].memory_bytes ? ds[k].memory_bytes : (ds[k].host_accessible ? host_memory_total() : 0);
 			d.kind = ds[k].kind == SK_DEVICE_KIND_CPU || dn == "cpu" ? "cpu" : ds[k].host_accessible ? "unified" : "gpu";   /* (round 99: by its kind, not its name) */
 			out.push_back(d);
 		}
@@ -2981,7 +2965,7 @@ static sk_status open_into(sk_project *p, const std::string &dir, const std::str
 	/* devices: by name, else one of the same family (ggml-cuda), else of the same kind (a GPU, the CPU); budgets as they were (bytes at most the device's memory) */
 	auto cur = current_devices();
 	std::set<std::string> taken;
-	CurDev host_dev; host_dev.target = "cpu"; host_dev.phys = "host"; host_dev.kind = "cpu"; host_dev.total = host_ram();
+	CurDev host_dev; host_dev.target = "cpu"; host_dev.phys = "host"; host_dev.kind = "cpu"; host_dev.total = host_memory_total();
 	if ((v = skj_get(doc, "devices")) && v->kind == SKJ_ARR)
 		for (const skj *e = v->child; e; e = e->next) {
 			const skj *t = skj_get(e, "target"), *ph = skj_get(e, "physical"), *k = skj_get(e, "kind");

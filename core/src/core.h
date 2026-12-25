@@ -225,8 +225,22 @@ BackendRec *backend_find(const char *name);
  * (through host memory). Counted for explain() (the process's) */
 struct AutoCopies { std::atomic<uint64_t> to_host_for_reference{0}, to_host_for_reference_bytes{0}, between_devices{0}, between_devices_bytes{0}; };
 AutoCopies &auto_copies();
+/* (memory.cpp, cleanup round 1) host memory, one owner: what the process may hold in all (its cgroup's limit, the memory nodes it is bound to,
+ * else the machine's; UINT64_MAX: not known, or the test hook SKEIN_TEST_HOST_LEFT), what it may still take (trim: give the allocator's free
+ * memory back first), and the host's memory as a device has it (the limit, else the machine's; 0: not known) */
+/* a physical id of another machine's memory (a skein-node's device, an rpc server's): not this process's host memory */
+inline bool remote_phys(const char *ph) { return ph && (!strncmp(ph, "node:", 5) || !strncmp(ph, "rpc://", 6)); }
+/* a device of this process's host memory: kind cpu, not another machine's */
+inline bool local_host_device(const sk_backend_device &d) { return d.kind == SK_DEVICE_KIND_CPU && !remote_phys(d.physical_id); }
+uint64_t host_memory_cap();
+/* the machine's memory: a host device's identity (the device profile's fingerprint, a measured speed's key), not what the process may hold */
+uint64_t host_memory_machine();
+uint64_t host_memory_left(bool trim);
+uint64_t host_memory_total();
 /* be's devices in this libskein's layout of sk_backend_device (its devices() through struct_size: the fields a plugin built before them lacks
- * are 0); the array is the plugin's, or this thread's copy until the next call for be on this thread */
+ * are 0); the array is the plugin's, or this thread's copy until the next call for be on this thread. A device of host memory of this
+ * process (kind cpu, not a node's or an rpc server's) has at most host_memory_total() as its memory_bytes (cleanup round 1: the plugin
+ * reports the machine's) */
 sk_status backend_devices(BackendRec *be, const sk_backend_device **out, size_t *count);
 /* the device a policy or option names among be's devices (ds, n from backend_devices): empty is the first, else its name as the backend lists it or
  * qualified by the backend ("node:black/ggml-cuda:0" for the node backend's "black/ggml-cuda:0"); -1: none */
