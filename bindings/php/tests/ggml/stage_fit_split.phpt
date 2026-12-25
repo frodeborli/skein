@@ -19,7 +19,10 @@ $graph = new Graph(['y' => new Tanh(new MatMul(new Input('x', DType::Float32, [1
 $in = ['x' => Buffer::fromString(str_repeat("\0", $n * $I * 4))->view(DType::Float32, [1, $n, 1, $I]),
        'ids' => Buffer::fromString(pack('l*', ...array_map(fn($i) => ($i * 5 + 1) % $E, range(0, $n - 1))))->view(DType::Int32, [1, $n])];
 $p = new Project(backend: 'auto', options: ['devices' => ['ggml:ggml-cuda:0' => '1G', 'ggml:ggml-cpu:0'], 'placement' => 'pipeline',
-    'pins' => ['matmul' => 'ggml:ggml-cpu:0', 'tanh' => 'ggml:ggml-cuda:0']]);
+    'pins' => ['take' => 'ggml:ggml-cpu:0', 'cast' => 'ggml:ggml-cpu:0', 'matmul' => 'ggml:ggml-cpu:0', 'tanh' => 'ggml:ggml-cuda:0']]);   /* (cleanup 8b: the
+    * gather pinned with its product. ggml-cpu multiplies a mixture's Float16 experts by a Float32 activation as a gather and a product, not one
+    * ggml_mul_mat_id (mul_mat_id_of()); the plugin's units() said "one unit" all the same until 8b, which kept the gather with the product. Told
+    * the truth, the placement gathered on ggml-cuda (cheaper there) and sent the 100 MB copy to ggml-cpu: 3 stages, every one within its estimate) */
 $p->compute($graph, $in);
 $pl = $p->placement($graph, $in);
 echo count($pl['stages']), " stages\n";
