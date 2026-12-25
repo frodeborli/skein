@@ -22,7 +22,10 @@ for ($i = 0; $i < 3; $i++) $a = new Sigmoid(new Add(new MatMul($a, $m), 0.02));
 $g = new Graph(['y' => $a]);
 $plain = new Project(backend: 'ggml', options: ['device' => $cpu]);
 $two = new Project(backend: 'auto', options: ['async_min_ns' => 0, 'devices' => ["ggml:$d0", "ggml:$d1"], 'placement' => 'pipeline', 'pins' => ['tanh' => "ggml:$d0", 'sigmoid' => "ggml:$d1"],
-    'stage_options' => ['ggml' => ['pass_delay_us' => "$d0=5000;$d1=100000"]]]);
+    'stage_options' => ['ggml' => ['pass_delay_us' => "$d0=5000;$d1=100000", 'threads' => 1]]]);   /* (threads: ggml-cpu's computing in one thread, a
+    * few microseconds a row, so that the pass's cost is the hook's whatever the machine's load: with its 28 threads and every core busy (a gate's
+    * load), its barriers made a pass of 8 rows 470 ms against 204 ms for one, a measured 37 ms a row, and the rule rightly ran 5 rows without the
+    * 3 due next: {"3":1,"5":1,"8":1}, twice in 10 runs) */
 $host = fn($t) => $t->to(\Buffers\CpuDevice::get())->jsonSerialize();
 $row = fn(int $k) => F(array_map(fn($i) => cos($i * 0.1 + $k), range(0, $n - 1)), [1, $n]);
 for ($i = 0; $i < 3; $i++) $two->compute($g, ['x' => $row($i)]);   /* (one-row passes only: the slow stage measured at 1 row) */
