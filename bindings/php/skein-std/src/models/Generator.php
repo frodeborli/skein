@@ -2,7 +2,7 @@
 namespace Skein\models;
 
 use Buffers\{Buffer, DType, Tensor};
-use Skein\{Cast, Contiguous, Full, Graph, Reshape};
+use Skein\{Cast, Contiguous, Full, Graph, Input, Reshape, SetRows};
 
 /**
  * Runs a model over one graph, CausalLM::decoder(): the prompt goes through it a chunk at a time, then one token at a time. It owns the state tensors (key/value caches,
@@ -771,6 +771,36 @@ final class Generator
         return $got;
     }
 
+    private ?Graph $clearGraph = null;
+
+    /**
+     * The states of slots zeroed again, for those of a sequence that failed (a run whose results were not valid, a NaN: issue #28). The recurrent states start from
+     * nothing at position 0 whatever they held (Qwen3_5::stateOf()), but the key and value caches keep every row the sequence wrote: a row past the next
+     * sequence's length is masked, and a masked NaN is still NaN times zero in the product with the scores, so the next sequence in the slot would fail as well.
+     */
+    private function clearSlots(array $slots): void
+    {
+        if (!$slots || !$this->state) return;
+        try {
+            if ($this->clearGraph === null) {
+                $slot = new Input('slots', DType::Int64, [1]);
+                $out = [];
+                foreach ($this->state as $k => $t) {
+                    $shape = $t->shape->toArray();
+                    $row = $shape;
+                    $row[0] = 1;
+                    $out["out.$k"] = new SetRows(new Input($k, $t->dtype, $shape), $slot, new Full($row, 0, $t->dtype));
+                }
+                $this->clearGraph = $this->model->addTo(new Graph($out), $this->where);
+            }
+            $into = [];
+            foreach ($this->state as $k => $t) $into["out.$k"] = $t;
+            foreach ($slots as $n) $this->project->computeInto($this->clearGraph, $into, ['slots' => self::scalar($n)] + $this->state);
+        } catch (\Throwable $e) {   // (the failure that brought us here is the one to report)
+            trigger_error('Generator: the states of slot ' . implode(', ', $slots) . ' could not be cleared after a failed sequence: ' . $e->getMessage(), E_USER_WARNING);
+        }
+    }
+
     private function releaseSlots(array $slots): void
     {
         $this->freeSlots = array_merge($this->freeSlots, $slots);
@@ -859,12 +889,16 @@ final class Generator
                 if (in_array($next, $stop, true)) return;
                 $feed = $next;
             }
+        } catch (\Throwable $e) {
+            $failed = true;
+            throw $e;
         } finally {
             $this->active--;
             if ($decoding ?? false) $this->decoding--;
             // (round 104) the batcher stops expecting this sequence's caller back at once: unsaid, the others waited for it until its guard
             // (10 to 60 ms) each time a sequence ended
             if (isset($seq) && ($seq->batched ?? false)) $this->project->leave($this->graph);
+            if ($failed ?? false) $this->clearSlots([$slot]);
             $this->releaseSlots([$slot]);
         }
     }
@@ -1068,8 +1102,12 @@ final class Generator
                     }
                 }
             }
+        } catch (\Throwable $e) {
+            $failed = true;
+            throw $e;
         } finally {
             $this->active -= count($prompts);
+            if ($failed ?? false) $this->clearSlots($slots);
             $this->releaseSlots($slots);
         }
     }

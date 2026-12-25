@@ -185,3 +185,28 @@ t('qwen4exp: the model bounds the tokens of a run so that the gathered experts s
         @unlink($f);
     }
 });
+
+// (issue #28) a sequence that failed (a run whose results were not valid: NaN) leaves what it wrote in its slot; the next sequence in the slot must not see it
+t('qwen4exp: a slot of a sequence that failed (NaN in its states) gives the next sequence the logits of a fresh slot (issue #28)', function () {
+    $f = sys_get_temp_dir() . '/q4tinyslot' . getmypid() . '.gguf';
+    q4_tiny($f, 6);
+    try {
+        $m = load($f, DType::Float32, project: P(), slots: 1);
+        $ids = [7, 5, 12, 12, 33, 5, 5, 9];
+        foreach (isset(Skein\backends()['ggml']) ? [['backend' => 'reference'], []] : [['backend' => 'reference']] as $opts) {   // (ggml: its default devices)
+        $g = new Skein\models\Generator($m, 32, $opts);
+        $fresh = iterator_to_array($g->generate($ids, 4), false);
+        $first = $g->generate([3, 4, 8, 21, 9, 9, 14], 6);   // a sequence that is stopped by an error in its second token
+        $first->current();
+        $pool = (new ReflectionProperty($g, 'state'))->getValue($g);
+        foreach ($pool as $t) {   // the states of the failed run: NaN (the floating-point ones)
+            if ($t->dtype === DType::Int64) continue;
+            Skein\copy_into($t, (new Skein\Full($t->shape->toArray(), NAN, $t->dtype))->compute());
+        }
+        try { $first->throw(new ValueError('topk(): NaN in what it orders')); check(false, 'the error'); } catch (ValueError) {}
+        check(iterator_to_array($g->generate($ids, 4), false) === $fresh, 'the next sequence in the slot: ' . json_encode($fresh) . ' ' . json_encode($opts));
+        }
+    } finally {
+        @unlink($f);
+    }
+});
