@@ -36,6 +36,9 @@ target_include_directories(ggml_par_for PRIVATE ${PROJECT_SOURCE_DIR}/plugins/gg
 find_package(Threads REQUIRED)
 target_link_libraries(ggml_par_for Threads::Threads)
 add_test(NAME ggml_par_for COMMAND ggml_par_for)
+add_executable(callers_back core/callers_back.cpp)   # (cleanup round 1, issue #30) the batcher's callers back: their spacing measured within one pass
+target_include_directories(callers_back PRIVATE ${PROJECT_SOURCE_DIR}/core/src)
+add_test(NAME callers_back COMMAND callers_back)
 add_test(NAME asan_count COMMAND sh ${PROJECT_SOURCE_DIR}/tests/asan_count.sh)   # (round 84) the ASan gate's count of report lines naming skein code
 # SkeinLang: the reference interpreter's CLI (tools/skl) and the conformance suite (skeinlang/conformance)
 add_executable(skl ${PROJECT_SOURCE_DIR}/tools/skl/skl.cpp)
