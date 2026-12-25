@@ -44,12 +44,17 @@ $run = function (bool $say) use ($g, $row) {
     for ($i = 1; $i < count($t); $i++) $d[] = $t[$i] - $t[$i - 1];
     return $d;
 };
-foreach ([true, false] as $say) {
+$extraOf = function (bool $say) use ($run) {   /* the longest step over the median step (ms) */
     $d = array_slice($run($say), 1);   /* (the steps after the first: the first caller's first call runs alone, a step ahead of the others) */
     $sorted = $d;
     sort($sorted);
-    $median = $sorted[intdiv(count($sorted), 2)];
-    $extra = max($d) - $median;
+    return max($d) - $sorted[intdiv(count($sorted), 2)];
+};
+foreach ([true, false] as $say) {
+    $extra = $extraOf($say);
+    /* (compiler round 20) one stall of the machine is a longer step too (a gate under load: "a step 36.1 ms longer", once; 10 of 10 alone): a caller
+     * that is waited for costs its 10 ms or more in every run, a stall does not come back, so the said case is run again, twice at most */
+    for ($again = 0; $say && $extra >= 2 && $again < 2; $again++) $extra = min($extra, $extraOf(true));
     echo $say ? 'said: ' : 'unsaid: ', $say ? ($extra < 2 ? 'no step longer than the others' : sprintf('a step %.1f ms longer', $extra)) : ($extra > 5 ? 'a step waited for the caller that left' : sprintf('only %.1f ms longer', $extra)), "\n";
 }
 ?>
