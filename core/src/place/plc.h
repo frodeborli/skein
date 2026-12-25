@@ -78,6 +78,8 @@ typedef struct pl_target {
 	uint32_t value_alignment;   /* (widen round 12) each value's memory rounded up to this many bytes on the device (sk_backend_device; 0 not known) */
 	bool emulated_f32;          /* its Float32 products above 'medium' are emulated (SK_DEVICE_EMULATED_F32_PRODUCTS): their temporaries are estimated
 	                             * where its backend does not say them (answers) */
+	bool shares;                /* (cleanup 7) its backend's plans on the device lay their values out in one buffer they use in turn (sk_backend.plan_memory_shared):
+	                             * the device holds the largest of its stages' activations, not their sum */
 	bool answers;               /* (cleanup 4) its backend says what its lowering of each step makes beyond the program's values (sk_backend.step_workspace)
 	                             * and lays a plan out before it is compiled (compile_begin): the planner asks it, and its rules of what a backend makes
 	                             * (margins, BFloat16 staging, emulated products, convolutions' columns) are not counted for it */

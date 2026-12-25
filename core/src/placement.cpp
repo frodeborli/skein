@@ -599,6 +599,7 @@ sk_status make_target(PPlan *pl, const std::string &spec, std::unique_ptr<pl_tar
 		t->mem_total = found->memory_bytes;
 		t->emulated_f32 = (found->flags & SK_DEVICE_EMULATED_F32_PRODUCTS) != 0;
 		t->answers = be->b.struct_size >= offsetof(sk_backend, step_workspace) + sizeof be->b.step_workspace && be->b.step_workspace;   /* (cleanup 4) */
+		t->shares = be->b.struct_size >= offsetof(sk_backend, plan_memory_shared) + sizeof be->b.plan_memory_shared && be->b.plan_memory_shared;   /* (cleanup 7) */
 		t->value_alignment = found->value_alignment;
 		snprintf(t->phys, sizeof t->phys, "%s", found->physical_id && *found->physical_id ? found->physical_id : found->name);
 	} else {
@@ -636,6 +637,10 @@ sk_status sim_target(PPlan *pl, const std::string &name, const skj *d, std::uniq
 	if ((f = skj_get(d, "phys")) && f->kind == SKJ_STR) snprintf(t->phys, sizeof t->phys, "%s", f->str);
 	if ((f = skj_get(d, "memory")) && !(t->mem_total = pl_parse_cap(f))) return pfail(SK_E_VALUE, "The memory of the simulated device '%s' must be a number of bytes or a string like '20G'", name.c_str());
 	if ((f = skj_get(d, "unified"))) t->unified = skj_true(f);
+	{   /* (cleanup 7) as its backend's plans would: one buffer for the values of a device's stages */
+		const BackendRec *be = backend_find(t->backend);
+		t->shares = be && be->b.struct_size >= offsetof(sk_backend, plan_memory_shared) + sizeof be->b.plan_memory_shared && be->b.plan_memory_shared;
+	}
 	out = std::move(t);
 	return SK_OK;
 }
@@ -1711,6 +1716,26 @@ sk_status build_stages(PPlan *pl)
 			}
 			for (uint32_t j = si + 1; j < pl->out.n; j++) pl->out.st[j - 1] = pl->out.st[j];
 			pl->out.n--;
+			/* (cleanup 7) the stages it stood between, on one device: one stage (round 20's tanh | exp on ggml-cpu around the reference backend's
+			 * cast pair). What the device holds is as the two counted it (their sum; the largest activations where its stages share their values'
+			 * buffer), the weights both read counted twice (an upper bound); the merged program is laid out again (laid: no) */
+			if (si > 0 && si < pl->out.n && pl->out.st[si - 1].dev == pl->out.st[si].dev && !pl->out.st[si - 1].host_take && !pl->out.st[si].host_take) {
+				pl_stage &a = pl->out.st[si - 1];
+				const pl_stage &b = pl->out.st[si];
+				const bool sh = a.dev && a.dev->shares;
+				if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stages %u and %u on %s are neighbours now: one stage\n", si - 1, si, a.dev ? a.dev->name : "host");
+				a.last = b.last; a.last_step = b.last_step; a.nsteps += b.nsteps; a.nops += b.nops;
+				a.weights += b.weights; a.state += b.state; a.pstate += b.pstate; a.reused += b.reused;
+				a.acts = sh ? std::max(a.acts, b.acts) : a.acts + b.acts;
+				a.acts_guess = sh ? std::max(a.acts_guess, b.acts_guess) : a.acts_guess + b.acts_guess;
+				a.decomp = sh ? std::max(a.decomp, b.decomp) : a.decomp + b.decomp;
+				a.live = std::max(a.live, b.live); a.exec = std::max(a.exec, b.exec); a.largest = std::max(a.largest, b.largest); a.named = std::max(a.named, b.named);
+				a.workspace = std::max(a.workspace, b.workspace);
+				a.cross_out = b.cross_out; a.time += b.time; a.measured = a.measured && b.measured; a.laid = false;
+				for (uint32_t q = 0; q < p->nsteps; q++) if (pl->out.step_stage[q] >= (int32_t)si) pl->out.step_stage[q]--;
+				for (uint32_t j = si + 1; j < pl->out.n; j++) pl->out.st[j - 1] = pl->out.st[j];
+				pl->out.n--;
+			}
 			stage_sets(p, pl->out.step_stage, pl->out.n, sets, outss, last, pl);
 		}
 		for (uint32_t si = 0; si < pl->out.n && !again; si++) {
@@ -2330,7 +2355,14 @@ sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		if (st == SK_OK && grew) {   /* planned again only when a device now holds more than it may */
 			bool over = false;
 			std::map<pl_target *, uint64_t> used;
-			for (uint32_t i = 0; i < pl->out.n; i++) if (!pl->out.st[i].host_take) used[pl->out.st[i].dev] += pl->out.st[i].weights - pl->out.st[i].reused + pl->out.st[i].state + pl->out.st[i].acts;   /* (the weights held already: out of its usable memory) */
+			std::map<pl_target *, uint64_t> run;   /* (cleanup 7) a device whose stages share their values' buffer: the largest of their activations */
+			for (uint32_t i = 0; i < pl->out.n; i++) {
+				const pl_stage &ps = pl->out.st[i];
+				if (ps.host_take) continue;
+				used[ps.dev] += ps.weights - ps.reused + ps.state + (ps.dev->shares ? 0 : ps.acts);   /* (the weights held already: out of its usable memory) */
+				if (ps.dev->shares) run[ps.dev] = std::max(run[ps.dev], ps.acts);
+			}
+			for (auto &r : run) used[r.first] += r.second;
 			for (uint32_t i = 0; i < pl->out.n; i++) {
 				const pl_stage &ps = pl->out.st[i];
 				if (!ps.host_take && ps.usable != UINT64_MAX && more.count(ps.dev) && used[ps.dev] + more[ps.dev] > ps.usable) over = true;

@@ -1,5 +1,5 @@
 --TEST--
-placement (compiler round 20): a stage whose operations are none on its device hands its input on to the stages that read it and is no stage. A quantised activation's two casts (to Q8_1 and back) are the value itself where the numerics resolve to exact; alone in a stage of the reference backend (Qwen4-35B-A3B over ggml-cuda and the reference backend) the run failed with "an output of stage N is not computed by it after the decompositions"
+placement (compiler round 20): a stage whose operations are none on its device hands its input on to the stages that read it and is no stage. A quantised activation's two casts (to Q8_1 and back) are the value itself where the numerics resolve to exact; alone in a stage of the reference backend (Qwen4-35B-A3B over ggml-cuda and the reference backend) the run failed with "an output of stage N is not computed by it after the decompositions". The stages it stood between on one device are one stage (cleanup 7: they were two)
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip');
 if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [])) die('skip needs ggml-cpu:0'); ?>
@@ -43,8 +43,8 @@ $ok = true; foreach ($v as $j => $a) $ok = $ok && abs($dq[$j] - $a) < 1e-6 && ab
 echo "into destinations: ", $ok ? 'right' : 'WRONG', "\n";
 ?>
 --EXPECT--
-read by a later stage: right; stages: ggml-cpu:0 1 | ggml-cpu:0 1
-read by a later stage and a result: right; stages: ggml-cpu:0 1 | ggml-cpu:0 1
+read by a later stage: right; stages: ggml-cpu:0 2
+read by a later stage and a result: right; stages: ggml-cpu:0 2
 the last stage, a result: right; stages: ggml-cpu:0 1
 a result that is an input: right; stages: ggml-cpu:0 1
 into destinations: right

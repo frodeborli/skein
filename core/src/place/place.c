@@ -910,6 +910,7 @@ static double hop_time(const dpc *x, int a, int b, uint64_t bytes)
 {
 	double h = 0;
 
+	if (a == b) return 0;   /* (cleanup 7) a cut on one device: the value stays where it is */
 	if (a < (int)x->nd) h += x->pr[a].hop_lat + (x->pr[a].link > 0 ? (double)bytes / x->pr[a].link : 0);
 	if (b < (int)x->nd) h += x->pr[b].hop_lat + (x->pr[b].link > 0 ? (double)bytes / x->pr[b].link : 0);
 	return h;
@@ -1012,6 +1013,20 @@ static uint64_t blk_x(const dpc *x, int d, size_t i, size_t j)
 	return x->xmem && !(d >= 0 && d < (int)x->nd && x->relaxed[d]) ? x->xmem[((size_t)d * x->M + i) * x->M + j] : 0;
 }
 
+/* (cleanup 7) of blk_mem() + blk_x(), what only a run of the block holds: its activations as blk_mem() counts them (the figure of its layout, the
+ * walk's, bounded by a layout) and its decompositions' needs. A device whose stages lay their values out in one buffer (pl_target.shares)
+ * holds the largest of them, not the sum (chain_fits(), device_need()) */
+static uint64_t blk_run(const dpc *x, int d, size_t i, size_t j)
+{
+	const uint64_t v = blk_mem(x, d, i, j);
+	uint64_t a;
+	if (v == UINT64_MAX || d < 0 || d >= (int)x->nd || x->relaxed[d]) return 0;   /* (relaxed: blk_mem() has none of it) */
+	if (x->xfig && x->xfig[((size_t)d * x->M + i) * x->M + j] != UINT64_MAX) a = x->xfig[((size_t)d * x->M + i) * x->M + j];
+	else if (x->xcap && x->xcap[((size_t)d * x->M + i) * x->M + j] < x->macts[i * x->M + j]) a = x->xcap[((size_t)d * x->M + i) * x->M + j];
+	else a = x->macts[i * x->M + j];
+	return (a < v ? a : v) + blk_x(x, d, i, j);
+}
+
 /* (widen round 13) a block's workspace on device d beyond its rules (walk: the largest decomposition's values and scratch), before the fit check has
  * its own figure: the whole program's figure (graph_bytes, what its backend's allocator lays every value out in, with the block's scratch) bounds it
  * (a part's values are among the whole's): the figure less the block's activations by the rules (macts; its memory, mem, holds its weights too, and
@@ -1028,17 +1043,22 @@ static uint64_t part_ws(const dpc *x, const pl_place_in *in, uint32_t d, size_t 
 }
 
 
-/* the cheapest chain of blocks; usable: the memory each device may use in this attempt. monotone: a device appears at most once, in the order listed */
+/* the cheapest chain of blocks; usable: the memory each device may use in this attempt. monotone: a device appears at most once, in the order listed
+ * (cleanup 7: once as a run of blocks: a device may have several blocks in a row, a cut of its work on it, where its stages share their values'
+ * buffer (pl_target.shares). Such a run is held as one: the weights and state of all of it and the largest of its blocks' run memory, blk_run(),
+ * checked against the device's usable memory as the run grows (rs, rm: per state the run's first candidate and its largest run memory). Before,
+ * the only cut that bought memory was one to another device: round 20's 3/5/7/9 light operations of the 35B sent to reference:cpu) */
 static bool run_dp(const dpc *x, bool monotone, const uint64_t *usable, const double *weight, blk *out, uint32_t *nout, double *cost_out)
 {
 	size_t M = x->M, D = (size_t)x->nd + 1;
 	double *f = emalloc(M * D * sizeof(double));
-	int32_t *pi = emalloc(M * D * sizeof(int32_t)), *pd = emalloc(M * D * sizeof(int32_t));
+	int32_t *pi = emalloc(M * D * sizeof(int32_t)), *pd = emalloc(M * D * sizeof(int32_t)), *rs = emalloc(M * D * sizeof(int32_t));
+	uint64_t *rm = emalloc(M * D * sizeof(uint64_t));
 	bool ok = false;
 	double best = INFINITY;
 	int bd = -1;
 
-	for (size_t k = 0; k < M * D; k++) { f[k] = INFINITY; pi[k] = -1; pd[k] = -1; }
+	for (size_t k = 0; k < M * D; k++) { f[k] = INFINITY; pi[k] = -1; pd[k] = -1; rs[k] = 0; rm[k] = 0; }
 	for (uint32_t j = 1; j < M; j++) {
 		for (uint32_t i = 0; i < j; i++) {
 			uint64_t mm = x->mem[(size_t)i * M + j];
@@ -1046,23 +1066,43 @@ static bool run_dp(const dpc *x, bool monotone, const uint64_t *usable, const do
 			if (mm == UINT64_MAX) continue;
 			for (int d = 0; d < (int)D; d++) {
 				double bc;
+				const bool real = d < (int)x->nd, run_on = real && x->c->in->devs[d]->shares;
+				bool alone;
 
 				if (!block_allowed(x, d, i, j)) continue;
-				if (d < (int)x->nd && x->maxops[d] && x->cand[j] - x->cand[i] > x->maxops[d]) continue;
-				if (d < (int)x->nd && blk_mem(x, d, i, j) + blk_x(x, d, i, j) > usable[d]) continue;
-				bc = block_time(x, d, i, j) * (weight && d < (int)x->nd ? weight[d] : 1.0);
+				if (real && x->maxops[d] && x->cand[j] - x->cand[i] > x->maxops[d]) continue;
+				alone = !real || blk_mem(x, d, i, j) + blk_x(x, d, i, j) <= usable[d];
+				if (!alone && !run_on) continue;
+				bc = block_time(x, d, i, j) * (weight && real ? weight[d] : 1.0);
 				if (i == 0) {
-					if (bc < f[(size_t)j * D + d]) { f[(size_t)j * D + d] = bc; pi[(size_t)j * D + d] = -1; pd[(size_t)j * D + d] = -1; }
+					if (alone && bc < f[(size_t)j * D + d]) { f[(size_t)j * D + d] = bc; pi[(size_t)j * D + d] = -1; pd[(size_t)j * D + d] = -1; rs[(size_t)j * D + d] = 0; rm[(size_t)j * D + d] = run_on ? blk_run(x, d, i, j) : 0; }
 					continue;
 				}
 				for (int q = 0; q < (int)D; q++) {
 					double cost;
 					double fp = f[(size_t)i * D + q];
+					int32_t s0 = (int32_t)i;
+					uint64_t r = 0;
 
-					if ((q == d && !(d < (int)x->nd && x->maxops[d])) || fp == INFINITY) continue;   /* (one device twice in a row: only when its blocks are bounded) */
-					if (monotone && q < (int)x->nd && d < (int)x->nd && (x->rev ? q < d : q > d)) continue;
+					if (fp == INFINITY) continue;
+					if (q == d) {
+						if (run_on) {   /* the run of blocks on d grows: held as one */
+							const uint64_t mw = x->mem[(size_t)rs[(size_t)i * D + d] * M + j];
+							uint64_t part = blk_run(x, d, i, j), whole;
+							s0 = rs[(size_t)i * D + d];
+							if (mw == UINT64_MAX) continue;
+							whole = blk_mem(x, d, (size_t)s0, j) + blk_x(x, d, (size_t)s0, j);
+							r = rm[(size_t)i * D + d] > part ? rm[(size_t)i * D + d] : part;
+							whole -= blk_run(x, d, (size_t)s0, j) < whole ? blk_run(x, d, (size_t)s0, j) : whole;
+							if (whole + r > usable[d]) continue;
+						} else if (!(real && x->maxops[d]) || !alone) continue;   /* (one device twice in a row otherwise only when its blocks are bounded: the backend's "split") */
+					} else {
+						if (!alone) continue;
+						if (monotone && q < (int)x->nd && real && (x->rev ? q < d : q > d)) continue;
+						r = run_on ? blk_run(x, d, i, j) : 0;
+					}
 					cost = fp + bc + x->pen + hop_time(x, q, d, x->c->cross_typ[x->cand[i]]);
-					if (cost < f[(size_t)j * D + d]) { f[(size_t)j * D + d] = cost; pi[(size_t)j * D + d] = (int32_t)i; pd[(size_t)j * D + d] = q; }
+					if (cost < f[(size_t)j * D + d]) { f[(size_t)j * D + d] = cost; pi[(size_t)j * D + d] = (int32_t)i; pd[(size_t)j * D + d] = q; rs[(size_t)j * D + d] = s0; rm[(size_t)j * D + d] = r; }
 				}
 			}
 		}
@@ -1086,7 +1126,7 @@ static bool run_dp(const dpc *x, bool monotone, const uint64_t *usable, const do
 			*nout = nt; *cost_out = best; ok = true;
 		}
 	}
-	efree(f); efree(pi); efree(pd);
+	efree(f); efree(pi); efree(pd); efree(rs); efree(rm);
 	return ok;
 }
 
@@ -1099,12 +1139,16 @@ static bool chain_fits(const dpc *x, const limits *lim, const blk *out, uint32_t
 	uint64_t used[32] = {0}, gused[32] = {0};
 	bool fits = true;
 
+	uint64_t run[32] = {0};   /* (cleanup 7) per device whose stages share their values' buffer: the largest of its blocks' run memory */
 	for (uint32_t k = 0; k < nout; k++) {
-		if (out[k].dev >= (int)lim->nd) continue;
-		uint64_t xm = blk_x(x, out[k].dev, out[k].first, out[k].last);
-		used[out[k].dev] += blk_mem(x, out[k].dev, out[k].first, out[k].last) + xm;
-		gused[lim->group[out[k].dev]] += blk_mem(x, out[k].dev, out[k].first, out[k].last) + xm;
+		const int d = out[k].dev;
+		if (d >= (int)lim->nd) continue;
+		uint64_t m = blk_mem(x, d, out[k].first, out[k].last) + blk_x(x, d, out[k].first, out[k].last);
+		if (x->c->in->devs[d]->shares) { const uint64_t r = blk_run(x, d, out[k].first, out[k].last); m -= r; if (r > run[d]) run[d] = r; }
+		used[d] += m;
+		gused[lim->group[d]] += m;
 	}
+	for (uint32_t d = 0; d < lim->nd; d++) { used[d] += run[d]; gused[lim->group[d]] += run[d]; }
 	for (uint32_t d = 0; d < lim->nd; d++) {
 		bad[d] = used[d] > lim->usable[d] || gused[lim->group[d]] > lim->group_cap[lim->group[d]];
 		if (bad[d]) fits = false;
@@ -1917,8 +1961,10 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 					uint32_t nt = 0;
 					double cs;
 
+					bool bad1[33];
 					for (uint32_t k = 0; k < nd; k++) u1[k] = k == d ? usable[k] : 0;
-					if (!run_dp(&x, true, u1, NULL, tb, &nt, &cs)) {
+					/* (cleanup 7) its blocks together on it, now that one device may have several in a row: their weights add up */
+					if (!run_dp(&x, true, u1, NULL, tb, &nt, &cs) || !chain_fits(&x, &lim, tb, nt, bad1, false, "", 0)) {
 						/* (compiler round 8, decision 45) what the whole program would take on this device alone if its memory held it: the fit
 						 * check lays the program out there when that is faster than the plan made (alone_s), and only then */
 						u1[d] = UINT64_MAX;
@@ -2622,7 +2668,7 @@ void pl_place_report(const pl_place_in *in, const pl_plan_out *o, smart_str *s)
 {
 	const sk_program *p = in->p;
 	char b1[32], b2[32], b3[32], b4[32], b5[32], b6[32], tt[32];
-	uint64_t used[32] = {0};
+	uint64_t used[32] = {0}, run[32] = {0};
 	pl_target *dv[32];
 	uint32_t nd = 0;
 
@@ -2657,8 +2703,10 @@ void pl_place_report(const pl_place_in *in, const pl_plan_out *o, smart_str *s)
 		if (st->host_take) continue;
 		for (k = 0; k < nd; k++) if (dv[k] == st->dev) break;
 		if (k == nd) { dv[nd] = st->dev; nd++; }
-		used[k] += st->weights + st->state + st->acts;
+		used[k] += st->weights + st->state + (st->dev->shares ? 0 : st->acts);
+		if (st->dev->shares && st->acts > run[k]) run[k] = st->acts;   /* (cleanup 7: its stages' values in one buffer) */
 	}
+	for (uint32_t k = 0; k < nd; k++) used[k] += run[k];
 	for (uint32_t k = 0; k < nd; k++) {
 		char line[200];
 		uint64_t cap = 0, usable_k = 0;
