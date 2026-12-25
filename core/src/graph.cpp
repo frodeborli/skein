@@ -361,9 +361,13 @@ int quantised_level(const sk_graph *g)
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
 		level = std::max(level, v == "llama.cpp" ? 1 : v == "mixed" || v == "auto" ? 2 : 0);
 	};
-	for (const std::string &o : graph_options(g)) see(o);
+	/* (the settings graph_options() is made of, without a placed graph's budgets: asking project_caps() here arranged the project before the
+	 * graph's program was bound, and the arrangement kept that graph's estimate of nothing, project_arrange.phpt) */
+	for (const std::string &o : project_policy(g)) see(o);
+	for (const std::string &o : g->options) see(o);
 	{
 		std::lock_guard<std::mutex> l(g->config->mu);   /* (every stage's: a placed graph's stages each resolve their own) */
+		for (const std::string &o : g->config->kv) see(o);
 		for (auto &st : g->config->stage) for (const std::string &o : st.second) see(o);
 	}
 	if (gen) { const_cast<sk_graph *>(g)->q8l = level; const_cast<sk_graph *>(g)->q8_gen = gen; }   /* (g->mu held by every caller) */
