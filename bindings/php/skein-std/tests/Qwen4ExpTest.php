@@ -155,37 +155,6 @@ t('qwen4exp: on ggml with its default devices (the n-gram hash computed by the l
     }
 });
 
-// (issue #27) a mixture's products under the numerics 'exact' multiply a gathered copy of the chosen experts: T * k matrices of ff * hidden elements, which ggml-cuda
-// indexes with 32 bits (from 2^31 elements, NaN or an illegal memory access: Qwen4-35B-A3B went wrong from 256 tokens in one run). The model bounds a run's tokens
-t('qwen4exp: the model bounds the tokens of a run so that the gathered experts stay below 2^31 elements (issue #27); the Generator keeps within it', function () {
-    $f = sys_get_temp_dir() . '/q4tinycap' . getmypid() . '.gguf';
-    q4_tiny($f, 4);
-    try {
-        $m = load($f, DType::Float32, project: P());
-        check($m->runTokenCap() === intdiv(2147483647, 2 * 16 * 32), 'cap ' . var_export($m->runTokenCap(), true));   // k = 2 experts of 16 x 32 elements
-        check($m->setting('maxBatchTokens') === $m->runTokenCap() && $m->graphSettings()['maxBatchTokens'] === $m->runTokenCap(), 'the model\'s maxBatchTokens is the cap');
-        $capped = new class($m->weights, $m->weights->config(), DType::Float32, 'model.') extends Skein\models\Qwen4Exp {
-            public function runTokenCap(): ?int { return 5; }
-        };
-        $ids = [7, 5, 12, 12, 33, 5, 5, 9, 40, 12, 7, 7, 3, 4, 8, 21];
-        check($capped->setting('maxBatchTokens') === 5 && $capped->graphSettings()['maxBatchTokens'] === 5, 'cap in the settings');
-        $g = new Skein\models\Generator($capped, 32, ['backend' => 'reference']);
-        check($g->chunk === 5, 'a prompt chunk of ' . $g->chunk);
-        $g->feed(array_slice($ids, 0, -1));
-        $g->step(end($ids), true);
-        $want = new Skein\models\Generator($m, 32, ['backend' => 'reference']);
-        $want->feed(array_slice($ids, 0, -1));
-        $want->step(end($ids), true);
-        close(flat($g->logits()), flat($want->logits()), 2e-3, 'chunks of 5 against one chunk');
-        $b = new Skein\models\Generator(new class($m->weights, $m->weights->config(), DType::Float32, 'model.', slots: 2) extends Skein\models\Qwen4Exp {
-            public function runTokenCap(): ?int { return 5; }
-        }, 32, ['backend' => 'reference']);
-        check($b->chunk <= 5 && $b->maxBatchTokens <= 5, 'slot pool: chunk ' . $b->chunk . ', run ' . $b->maxBatchTokens);
-    } finally {
-        @unlink($f);
-    }
-});
-
 // (issue #28) a sequence that failed (a run whose results were not valid: NaN) leaves what it wrote in its slot; the next sequence in the slot must not see it
 t('qwen4exp: a slot of a sequence that failed (NaN in its states) gives the next sequence the logits of a fresh slot (issue #28)', function () {
     $f = sys_get_temp_dir() . '/q4tinyslot' . getmypid() . '.gguf';
@@ -209,4 +178,11 @@ t('qwen4exp: a slot of a sequence that failed (NaN in its states) gives the next
     } finally {
         @unlink($f);
     }
+});
+
+// (issue #27) the ggml plugin refuses a value of 2^31 elements or more (a mixture's gathered experts: T * k matrices) with a ValueError that says "32 bits": the Generator halves the chunk on it
+t('qwen4exp: a refusal for a value that ggml indexes with 32 bits halves the chunk (issue #27)', function () {
+    $h = new ReflectionMethod(Skein\models\Generator::class, 'halvingFits');
+    check($h->invoke(null, new ValueError("Backend 'ggml' cannot run this graph: step 3 (take): a value of 2155872256 elements (4 dimensions): ggml's kernels index a tensor's elements with 32 bits")), 'halved');
+    check(!$h->invoke(null, new ValueError('something else')), 'not halved');
 });

@@ -35,17 +35,4 @@ trait RoutedExperts
         $y = new MatMul($a($h, 'down_proj'), new Permute($e('down_proj'), [0, 1, 3, 2]));   // [B, T * k, 1, hid]
         return new Sum(new Reshape($y, [$b, $t, $k, $hid]) * new Reshape($this->cast($w, $this->dtype), [$b, $t, $k, 1]), 2);   // [B, T, hid]
     }
-
-    /**
-     * The experts' products form a gathered copy of the chosen experts' weights, [tokens * k, ff, hidden] elements, of which ggml-cuda's kernels index at most 2^31
-     * (see CausalLM::runTokenCap()); the products of the integer numerics ('llama.cpp', 'mixed') read the experts where they are. Applies to every numerics:
-     * a run's numerics can be resolved per device ('auto'), and the bound costs a smaller chunk only.
-     */
-    public function runTokenCap(): ?int
-    {
-        $c = $this->config;
-        $ff = (int)($c['moe_intermediate_size'] ?? 0);
-        if (!isset($c['num_experts']) || $ff < 1) return parent::runTokenCap();
-        return max(1, intdiv(2147483647, (int)$c['num_experts_per_tok'] * $ff * $this->hiddenSize()));
-    }
 }

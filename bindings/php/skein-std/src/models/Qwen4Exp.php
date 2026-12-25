@@ -24,7 +24,7 @@ use Skein\{Abs, Arange, Argmax, BitwiseXor, Cast, Concat, Equal, Expression, Ful
  * The sparse-attention indexer of the full attention layers is not computed: a text of at most top_k tokens (2048) selects every block, which is the dense attention
  * computed here (a text longer than that is a known gap, STATE.md of archs2).
  */
-class Qwen4Exp extends Qwen3_5
+final class Qwen4Exp extends Qwen3_5
 {
     private function hc(): int
     {

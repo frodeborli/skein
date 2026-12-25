@@ -1815,6 +1815,14 @@ struct Tr {
 		if (s.ndim < 0 || s.ndim > SK_MAX_NDIM) return no("a value of %d dimensions", s.ndim);
 		for (int i = 0; i < s.ndim; i++) { if (s.dims[i] < 0) return no("an unknown dimension"); if (s.ndim - 1 - i < 4) ne[s.ndim - 1 - i] = s.dims[i]; }
 		for (int i = 0; i < s.ndim - 4; i++) ne[3] *= s.dims[i];   /* (more than 4 dimensions: the outermost as one, five_ok()) */
+		/* (archs round, issue #27) a value an operation computes of 2^31 elements or more: ggml's kernels (copies, dequantisation, get_rows, the batched products) index their
+		 * elements with 32 bits, and ran such a value to NaN or an illegal memory access (Qwen4-35B-A3B: T * k expert matrices gathered and dequantised, from 256 tokens). Refused
+		 * here, for every operation that makes a value (views of a held one, and what is held, as a weight of any size, are not made) */
+		if (s.kind == SK_STEP_OP && s.op != SKOP_RESHAPE && s.op != SKOP_PERMUTE_DIMS && s.op != SKOP_SLICE) {
+			double n = 1;
+			for (int i = 0; i < s.ndim; i++) n *= (double)s.dims[i];
+			if (n >= 2147483648.0) return no("a value of %.0f elements (%d dimensions): ggml's kernels index a tensor's elements with 32 bits, which holds up to 2^31 - 1", n, s.ndim);
+		}
 		return true;
 	}
 	/* a value of more than 4 dimensions is held as 4, its outermost (all but the last 3) merged (the same memory): only steps that do not tell

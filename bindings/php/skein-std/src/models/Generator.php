@@ -242,7 +242,7 @@ final class Generator
         }
         if ($backend === 'ggml' && !isset($opts['q4k_mma_rows']) && ($mr = $model->tuned()[array_key_first($this->tuneAt)]['q4k_mma_rows'] ?? null)) $opts['q4k_mma_rows'] = $mr;
         $this->sampleK = (int)($options['sampleK'] ?? 0);
-        $this->chunkAsked = min((int)($options['prefillChunk'] ?? 512), $model->runTokenCap() ?? PHP_INT_MAX);   // (the model's bound of a run's tokens)
+        $this->chunkAsked = (int)($options['prefillChunk'] ?? 512);
         $this->pauseMs = (float)($options['pauseMs'] ?? $this->pauseMs);
         $this->prewarmOn = ($options['prewarm'] ?? true) && !getenv('SKEIN_NO_PREWARM');
         $this->chunk = max(1, min($maxLen, $this->chunkAsked));
@@ -295,7 +295,7 @@ final class Generator
             $h = $model->hiddenSize();
             $this->embedsT = $dev((new Buffer($h * $model->dtype->byteSize()))->view($model->dtype, [1, 1, $h]));
         }
-        $this->chunk = max(1, min($maxLen, $this->chunkAsked));
+        $this->chunk = max(1, min($maxLen, (int)($options['prefillChunk'] ?? 512)));
         $this->bucketed = $backend === 'pjrt';
         $this->settle = isset($opts['devices']) ? 3 : 0;
     }
@@ -848,7 +848,13 @@ final class Generator
             for ($i = 0; $i < $end;) {   // the prompt a piece at a time (no answer wanted)
                 $t = $this->piece($end - $i);
                 if ($maxNew > 0 && !$this->bucketed && $i + $t >= $nt) break;
-                $this->runInSlot($seq, array_slice($prompt, $i, $t), 'none');
+                try {
+                    $this->runInSlot($seq, array_slice($prompt, $i, $t), 'none');
+                } catch (\RuntimeException | \ValueError | \Skein\DoesNotFitException $e) {
+                    if ($t < 2 || !self::halvingFits($e)) throw $e;
+                    $this->chunk = $this->chunkAsked = intdiv($t, 2);   // (refused before it ran: nothing was written; the smaller chunk is kept, as feed()'s)
+                    continue;
+                }
                 $i += $t;
             }
             if ($maxNew <= 0) return;
@@ -1425,7 +1431,8 @@ final class Generator
      */
     private static function halvingFits(\Throwable $e): bool
     {
-        if (!$e instanceof \Skein\DoesNotFitException) return (bool)preg_match('/memory|does not fit|allocat/i', $e->getMessage());
+        // (issue #27: a value of 2^31 elements or more, which the ggml plugin refuses as ggml's kernels index with 32 bits: a gathered mixture's T * k expert matrices)
+        if (!$e instanceof \Skein\DoesNotFitException) return (bool)preg_match('/memory|does not fit|allocat|with 32 bits/i', $e->getMessage());
         $b = $e->breakdown;
         if (!isset($b['weights'], $b['state'], $b['activations'], $b['available'])) return false;
         $fixed = $b['weights'] + $b['state'];
@@ -1601,7 +1608,7 @@ final class Generator
             $t = $this->piece($n - $i);
             try {
                 $this->run(array_slice($tokens, $i, $t));
-            } catch (\RuntimeException | \Skein\DoesNotFitException $e) {
+            } catch (\RuntimeException | \ValueError | \Skein\DoesNotFitException $e) {
                 if ($t < 2 || !self::halvingFits($e)) throw $e;
                 $this->chunk = intdiv($t, 2);   // (the run failed before it wrote anything)
                 continue;
@@ -1653,7 +1660,7 @@ final class Generator
         $this->feed($prompt);
         try {
             $next = $this->nextFrom($tail, $sampler);
-        } catch (\RuntimeException | \Skein\DoesNotFitException $e) {   // (a chunk that does not fit, feed()'s halving: the tail but its last token fed, then that token alone)
+        } catch (\RuntimeException | \ValueError | \Skein\DoesNotFitException $e) {   // (a chunk that does not fit, feed()'s halving: the tail but its last token fed, then that token alone)
             if (count($tail) < 2 || !self::halvingFits($e)) throw $e;
             $last = array_pop($tail);
             $this->feed($tail);
