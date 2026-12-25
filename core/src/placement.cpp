@@ -3378,7 +3378,7 @@ std::string fingerprint_lacks(const std::string &saved, const std::string &now, 
 	std::set<std::string> have;
 	for (auto &d : identities(saved)) have.insert(d.second);
 	for (auto &d : identities(now))
-		if ((d.first.empty() || !devices || devices->count(d.first)) && !have.count(d.second)) return d.second;
+		if ((d.first.empty() || !devices || devices->count(d.first)) && !have.count(d.second)) return d.first.empty() ? d.second.substr(1) : d.second;   /* (the drivers' as written) */
 	return "";
 }
 
