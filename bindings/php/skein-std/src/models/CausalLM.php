@@ -163,13 +163,28 @@ abstract class CausalLM
     /** the settings of the model's graphs (the constructor's $settings: Project::add()'s named arguments) */
     public function graphSettings(): array
     {
-        return array_filter(array_intersect_key($this->settings->values, array_flip(self::GRAPH_KEYS)), fn($v) => $v !== null);
+        $g = array_filter(array_intersect_key($this->settings->values, array_flip(self::GRAPH_KEYS)), fn($v) => $v !== null);
+        if (($cap = $this->runTokenCap()) !== null) $g['maxBatchTokens'] = ($g['maxBatchTokens'] ?? 0) > 0 ? min($g['maxBatchTokens'], $cap) : $cap;
+        return $g;
     }
 
     /** a runtime setting as the constructor gave it (project, name, rank, slots, devices, or a graph setting; null: not set) */
     public function setting(string $key): mixed
     {
-        return $this->settings->values[$key] ?? null;
+        $v = $this->settings->values[$key] ?? null;
+        if ($key === 'maxBatchTokens' && ($cap = $this->runTokenCap()) !== null) return $v !== null && $v > 0 ? min($v, $cap) : $cap;
+        return $v;
+    }
+
+    /**
+     * The most tokens a run (all its rows together, and so a prompt's chunk) may have, null: no bound of the model's. A product the model forms from a
+     * gathered copy of weights (a mixture's chosen experts under the numerics 'exact': T * k matrices dequantised) is a tensor of that many elements
+     * that ggml-cuda's kernels index with 32 bits: from 2^31 elements the logits were NaN (issue #27) or the run failed with an illegal memory access;
+     * the Generator and the project keep a run within the bound (maxBatchTokens, prefillChunk).
+     */
+    public function runTokenCap(): ?int
+    {
+        return null;
     }
 
     /** the version of the model's tuning conclusions (a Generator applies them again when it changes) */

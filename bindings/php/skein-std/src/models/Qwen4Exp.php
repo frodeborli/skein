@@ -24,7 +24,7 @@ use Skein\{Abs, Arange, Argmax, BitwiseXor, Cast, Concat, Equal, Expression, Ful
  * The sparse-attention indexer of the full attention layers is not computed: a text of at most top_k tokens (2048) selects every block, which is the dense attention
  * computed here (a text longer than that is a known gap, STATE.md of archs2).
  */
-final class Qwen4Exp extends Qwen3_5
+class Qwen4Exp extends Qwen3_5
 {
     private function hc(): int
     {
@@ -245,9 +245,9 @@ final class Qwen4Exp extends Qwen3_5
             [$xa, $inj] = $this->hcMix($r, "layers.$l.hc_attn.", true);
             [$mix, $new] = $type === 'linear_attention' ? $this->linearAttention($l, $xa, $state, $t) : $this->fullAttention($l, $xa, $state, $positions, $position, $t);
             foreach ($new as $name => $e) $out["out.$name"] = $e;
-            $r = $r + new Reshape($mix, [$nb, $t, 1, $h]) * $inj;
+            $r = $r + new Reshape($this->label($mix, $l, 'attn'), [$nb, $t, 1, $h]) * $inj;
             [$xf, $inj] = $this->hcMix($r, "layers.$l.hc_ffn.", true);
-            $r = $r + new Reshape($this->mlp($xf, "layers.$l.mlp."), [$nb, $t, 1, $h]) * $inj;
+            $r = $this->label($r + new Reshape($this->label($this->mlp($xf, "layers.$l.mlp."), $l, 'mlp'), [$nb, $t, 1, $h]) * $inj, $l, 'out');
         }
         // the last token only: a sum with a one-hot row (a take of the last row is the whole of the input for one token: a stage of a placement that holds nothing else is an alias of its input, which the placement refuses)
         $r = new Sum($r * new Reshape(new Cast(new Equal(new Arange(0, $t), $t - 1), $this->dtype), [1, $t, 1, 1]), 1, true);

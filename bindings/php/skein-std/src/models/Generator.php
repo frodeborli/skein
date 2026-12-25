@@ -242,7 +242,7 @@ final class Generator
         }
         if ($backend === 'ggml' && !isset($opts['q4k_mma_rows']) && ($mr = $model->tuned()[array_key_first($this->tuneAt)]['q4k_mma_rows'] ?? null)) $opts['q4k_mma_rows'] = $mr;
         $this->sampleK = (int)($options['sampleK'] ?? 0);
-        $this->chunkAsked = (int)($options['prefillChunk'] ?? 512);
+        $this->chunkAsked = min((int)($options['prefillChunk'] ?? 512), $model->runTokenCap() ?? PHP_INT_MAX);   // (the model's bound of a run's tokens)
         $this->pauseMs = (float)($options['pauseMs'] ?? $this->pauseMs);
         $this->prewarmOn = ($options['prewarm'] ?? true) && !getenv('SKEIN_NO_PREWARM');
         $this->chunk = max(1, min($maxLen, $this->chunkAsked));
@@ -295,7 +295,7 @@ final class Generator
             $h = $model->hiddenSize();
             $this->embedsT = $dev((new Buffer($h * $model->dtype->byteSize()))->view($model->dtype, [1, 1, $h]));
         }
-        $this->chunk = max(1, min($maxLen, (int)($options['prefillChunk'] ?? 512)));
+        $this->chunk = max(1, min($maxLen, $this->chunkAsked));
         $this->bucketed = $backend === 'pjrt';
         $this->settle = isset($opts['devices']) ? 3 : 0;
     }

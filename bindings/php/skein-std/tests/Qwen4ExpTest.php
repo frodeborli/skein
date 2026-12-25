@@ -154,3 +154,34 @@ t('qwen4exp: on ggml with its default devices (the n-gram hash computed by the l
         @unlink($f);
     }
 });
+
+// (issue #27) a mixture's products under the numerics 'exact' multiply a gathered copy of the chosen experts: T * k matrices of ff * hidden elements, which ggml-cuda
+// indexes with 32 bits (from 2^31 elements, NaN or an illegal memory access: Qwen4-35B-A3B went wrong from 256 tokens in one run). The model bounds a run's tokens
+t('qwen4exp: the model bounds the tokens of a run so that the gathered experts stay below 2^31 elements (issue #27); the Generator keeps within it', function () {
+    $f = sys_get_temp_dir() . '/q4tinycap' . getmypid() . '.gguf';
+    q4_tiny($f, 4);
+    try {
+        $m = load($f, DType::Float32, project: P());
+        check($m->runTokenCap() === intdiv(2147483647, 2 * 16 * 32), 'cap ' . var_export($m->runTokenCap(), true));   // k = 2 experts of 16 x 32 elements
+        check($m->setting('maxBatchTokens') === $m->runTokenCap() && $m->graphSettings()['maxBatchTokens'] === $m->runTokenCap(), 'the model\'s maxBatchTokens is the cap');
+        $capped = new class($m->weights, $m->weights->config(), DType::Float32, 'model.') extends Skein\models\Qwen4Exp {
+            public function runTokenCap(): ?int { return 5; }
+        };
+        $ids = [7, 5, 12, 12, 33, 5, 5, 9, 40, 12, 7, 7, 3, 4, 8, 21];
+        check($capped->setting('maxBatchTokens') === 5 && $capped->graphSettings()['maxBatchTokens'] === 5, 'cap in the settings');
+        $g = new Skein\models\Generator($capped, 32, ['backend' => 'reference']);
+        check($g->chunk === 5, 'a prompt chunk of ' . $g->chunk);
+        $g->feed(array_slice($ids, 0, -1));
+        $g->step(end($ids), true);
+        $want = new Skein\models\Generator($m, 32, ['backend' => 'reference']);
+        $want->feed(array_slice($ids, 0, -1));
+        $want->step(end($ids), true);
+        close(flat($g->logits()), flat($want->logits()), 2e-3, 'chunks of 5 against one chunk');
+        $b = new Skein\models\Generator(new class($m->weights, $m->weights->config(), DType::Float32, 'model.', slots: 2) extends Skein\models\Qwen4Exp {
+            public function runTokenCap(): ?int { return 5; }
+        }, 32, ['backend' => 'reference']);
+        check($b->chunk <= 5 && $b->maxBatchTokens <= 5, 'slot pool: chunk ' . $b->chunk . ', run ' . $b->maxBatchTokens);
+    } finally {
+        @unlink($f);
+    }
+});
