@@ -388,8 +388,8 @@ The round's largest difference is 2.4e-3 (step 4); torch eager and compile diffe
 
 ## Fixed in round 11
 
-ResNet-50, batch 32, Float32 (TF32 products), 0.445 to 0.201 s a step. Each change has a switch that turns it off; back to back in one
-session (`runs/widen/r11/t/exp6.out`):
+ResNet-50, batch 32, Float32 (TF32 products), 0.445 to 0.201 s a step. Each change had a switch that turned it off (most were removed in
+cleanup round 1, 2026-12-25; the rows are the measurements as taken); back to back in one session (`runs/widen/r11/t/exp6.out`):
 
 | | images/s |
 |---|---|

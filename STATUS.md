@@ -97,7 +97,7 @@ Not supported: Go-language chat templates, vision towers other than Qwen3.5's, v
 ### Read-ahead, rotary scaling and a mixture placement (archs rounds 12 and 13, 2026-12-09)
 
 - Mapped weights that ggml-cpu reads in place are read ahead on a thread of its own (32 MB chunks, MADV_POPULATE_READ) that starts when the plan's first run is done:
-  gpt-oss-20b's first token with the file out of the page cache is 11.4 s (the synchronous prefault 34.5 s), steady decode 97 ms. `SKEIN_GGML_NO_READ_AHEAD=1` leaves it off.
+  gpt-oss-20b's first token with the file out of the page cache is 11.4 s (the synchronous prefault 34.5 s), steady decode 97 ms.
   A warm file still pays the thread's page-table work in the first ~20 steps (105-117 ms a step).
 - `rope()` frequency factors: std `ropeScaled(x, positions, freqFactors, theta, rotaryDim, attnFactor)`; `models/llm/llama.skein` covers llama3, linear and yarn
   rotary scaling (Llama 3.x: the greedy contract is kept for llama31-8b as a recipe and as the class), and refuses longrope.
@@ -773,7 +773,7 @@ Round 96 (2026-11-23), single-sequence decode speed (Qwen3.8-27B AWQ, B = 1, the
     the device loop, a fiber and step by step. Without top_k/top_p there is no sort: the probabilities as [R, 512], the row by the running sum
     of the row sums, then the place in the row (vector products with the upper triangle, Float32); with them the logits sorted whole (ggml's
     radix sort costs the same for 256 as for all of them). Every index is a sum of Bool casts whose range libskein proves, so nothing is read
-    back and the runs queue. The Generator samples on ggml-cuda with it (`SKEIN_HOST_SAMPLING=1`: the host Sampler); a greedy or sampled
+    back and the runs queue. The Generator samples on ggml-cuda with it; a greedy or sampled
     sequence alone takes the device loop. Test `skein-std/tests/DeviceSamplerTest.php` (fixed logits, five settings: no draw differs from
     the host's inverse CDF outside 1e-5 of a boundary, total variation under 0.06, no token outside the host's set).
   - Cost: about 180 us of GPU a token without top_k/top_p, 360 us with them (about 110 / 200 kernels of 1-2 us: the scalars' arithmetic;
@@ -1066,7 +1066,7 @@ Round 99 (2026-11-30), deterministic plans, a free-memory note, and a load-indep
   build: another build computes the part again and replaces the file (one file per part and weights, not per build). Ternary round 7: a process's first use of the cache removes the files whose weight files are gone or changed (each file lists its weight files' path, size and modification time; format SKFOLD2, so round 6's files go too), and temporary files left more than an hour ago (graph stats `fold_swept`). Qwen3.8-27B AWQ's 670 parts: 3.2 GB of files; a load that maps them: first run 39.5 -> 25.8 s, peak anonymous memory 4.4 -> 1.0 GB. Ternary round 8: the parts of weights that a placed graph's stages make by their own decompositions (an rms_norm's 1 + w) are folded too, one tensor per value (also on one device: each attention's identical mask was a tensor of its own), counted in the stage's weights in place of the params they replace; tables made from nothing (an attention's causal mask) are not folded in stages (round 6's attempt folded them: the stage's mask had the memory of another project's plan's mask, the plugin shares weight memory by buffer, and the stage plan held that plan's whole 1.9 GB buffer: qwen2.5-0.5b counted 3.70 GB of weights for 1.84).
 
 - **Memory estimate**: each placed stage has an estimate. The memory gate requires the memory actually held to be between 0.5 and 1 times the estimate, per model family, for the pipeline graphs, language models and checkpointed training. All rows passed in round 67 (`runs/r67/gates.out`, both precisions).
-- **Training steps' memory** (widen round 10, `runs/widen/round10.md`): a result written into the memory of an input (computeInto() with a state as its own destination: an optimizer's new weights and moments) is no state of its own (`SKEIN_PLACE_NO_IN_PLACE=1`: off); a host target (ggml-cpu) takes what is left under the process's cgroup limit and MemAvailable, not the machine's memory (`SKEIN_PLACE_NO_HOST_LIMIT=1`), and holds inputs from and results to a GPU twice; a checkpointed loop with decomposed named operations is estimated in the order the plugin runs it, with the Float32 copies of 16-bit operands (`SKEIN_PLACE_NO_LATE_ORDER=1`, `SKEIN_PLACE_NO_WIDENED=1`). Qwen3-0.6B's checkpointed step at 2048 tokens, killed at the 40 GB cap before, runs (card + a 2-operation CPU stage), and with the card capped at 12 GB is refused with DoesNotFitException.
+- **Training steps' memory** (widen round 10, `runs/widen/round10.md`): a result written into the memory of an input (computeInto() with a state as its own destination: an optimizer's new weights and moments) is no state of its own; a host target (ggml-cpu) takes what is left under the process's cgroup limit and MemAvailable, not the machine's memory, and holds inputs from and results to a GPU twice; a checkpointed loop with decomposed named operations is estimated in the order the plugin runs it, with the Float32 copies of 16-bit operands. Qwen3-0.6B's checkpointed step at 2048 tokens, killed at the 40 GB cap before, runs (card + a 2-operation CPU stage), and with the card capped at 12 GB is refused with DoesNotFitException.
 - **Split plans** (widen round 13): after the plan is chosen, each stage's own program is laid out by its backend's allocator
   (`step_workspace()`'s graph_bytes); a stage estimated below that is raised by the difference and the plan made again (the allocator's
   free blocks fragment: Float16 experts gathered on ggml-cpu took 160 MB where the walk of the values peaks at 128).
@@ -1186,7 +1186,7 @@ qwen3-8b and gemma3-12b against llama.cpp), the RTX PRO 6000 Blackwell (ggml php
 ggml phpt, skein-std, diffops), and the install tests in clean CUDA and Vulkan containers. What changed:
 - Models: gpt-oss (attention sinks as an operand of attention and attention_kv, MXFP4, YaRN, the o200k pre-tokenizer), LFM3, Nemotron-H,
   the text models of Qwen2.5-VL and Qwen3-VL, Mixtral; ternary bonsai-2 (Q2_0) decode level with or ahead of llama.cpp on both GPUs.
-- Batching: a decode step's one-row calls are padded to the next power of two (`SKEIN_BATCH_BUCKET=0` turns it off); clamp is batchable.
+- Batching: a decode step's one-row calls are padded to the next power of two; clamp is batchable.
 - skein-node: a program checked without weight bytes, refusals instead of exits on shapes ggml asserts on, claims cached by a program hash.
 - Placement: a host target plans against the process's memory limit (cgroup v2, else the machine's RAM), the same on every run; what is
   left (the process's own footprint) only refuses. It applies to this process's CPU targets, not a node's. A process bound to some of the

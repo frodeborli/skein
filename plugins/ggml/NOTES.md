@@ -977,8 +977,7 @@ Float32): the product itself is not what separates a Float16 product here from P
   that activation: 0.8-1.1% of the largest value off the definition (the product of the dequantised Q8_1 activation; the per-token MMVQ product is that to 1e-7),
   measured on Granite 3B's layer-0 and layer-5 experts (runs/archs/expt2.php). Given the dequantised Q8_1 values (as a dense product of many rows is) it is 0.1%.
   The grouped branch hands the dequantised values for Q4_K/Q5_K above 8 tokens: Granite 3B's contract is kept (404 equal positions, no arbiter), the top-logit
-  distance to llama.cpp over its 8 prompts is the same for both paths (0.22 per-token, 0.24 grouped with the source). On by default; SKEIN_GGML_NO_EXPERT_GROUP=1
-  gives the per-token products. Test: tests/ggml/experts_grouped.phpt.
+  distance to llama.cpp over its 8 prompts is the same for both paths (0.22 per-token, 0.24 grouped with the source). Test: tests/ggml/experts_grouped.phpt.
   ggml-cpu: the same products (Q4_0/Q5_0/Q8_0 experts) for the CPU too: Mixtral 8x7B Q4_0 on ggml-cpu fits (the per-token gather made 90 GB of rows).
 - `attention` and `attention_kv` have a `softcap` attribute (0: none): scores = cap * tanh(scores / cap) before the mask (Gemma 2: 50). ggml's
   flash attention takes it as `logit_softcap`; ggml-cuda has it for head dimensions 128, 256 and 512 only (the other instances are not compiled:

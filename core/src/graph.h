@@ -132,8 +132,8 @@ Bound *folded_of(Bound *b);   /* b folded, when bound_folded() made it; else b *
 
 /* the program of these roots; NULL after fail() */
 Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges);
-/* (compiler round 2) a graph as its caller built it, bound with equal values shared (bound_build of the graph with common subexpressions once;
- * SKEIN_NO_CSE=1: not). Only for the caller's graph: an expansion (a checkpointed loop unrolled computes its layers again on purpose) is not */
+/* (compiler round 2) a graph as its caller built it, bound with equal values shared (bound_build of the graph with common subexpressions once).
+ * Only for the caller's graph: an expansion (a checkpointed loop unrolled computes its layers again on purpose) is not */
 Bound *bound_graph(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges);
 Bound *bound_decomposed(sk_context *ctx, Bound *b);   /* every named operation (and decomposable external node) replaced by primitives (NULL after the error) */
 Bound *bound_expand(sk_context *ctx, Bound *b, const std::set<const sk_expr *> &nodes);

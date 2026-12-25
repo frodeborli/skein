@@ -437,7 +437,6 @@ static std::mutex ups_mu;
 /* the device's uploader, made at its first use (null: the device writes directly) */
 static Uploader *uploader_of(int d)
 {
-	if (getenv("SKEIN_GGML_DIRECT_UPLOAD")) return nullptr;   /* (the old path: one synchronous copy at a time, for comparison) */
 	std::lock_guard<std::mutex> lk(ups_mu);
 	auto it = ups.find(d);
 	if (it != ups.end()) return it->second->ok ? it->second.get() : nullptr;
@@ -518,7 +517,7 @@ struct Upload {
 static constexpr size_t STAGED_GET_MIN = (size_t)1 << 20;
 static bool staged_get(int d, const ggml_tensor *t, void *dst, size_t off, size_t n)
 {
-	if (n < STAGED_GET_MIN || getenv("SKEIN_GGML_DIRECT_DOWNLOAD")) return false;   /* (the old path, for comparison) */
+	if (n < STAGED_GET_MIN) return false;
 	Uploader *u = d >= 0 ? uploader_of(d) : nullptr;
 	if (!u) return false;
 	std::lock_guard<std::mutex> lk(u->mu);
@@ -2042,11 +2041,10 @@ struct Tr {
 	 * both first (a training step's dW = dy^T x and dx = dy W: 905 copies, 19 ms of SmolLM2's 225 ms step at 4,096 tokens). At 'high' a TF32 product
 	 * (ggml-cuda's own for Float32), Float32 where exact; at 'medium' (a training step's autocast) both operands rounded to BFloat16 in the graph,
 	 * each in the order its bytes lie in (a transposed view: its bytes converted as they are, the view taken again), Float32 sums. nullptr: not
-	 * such a product (a batch of matrices, small sizes, an operand that is not a strided matrix). SKEIN_GGML_NO_OWN_MATMUL=1:
-	 * ggml's product of copies, as before */
+	 * such a product (a batch of matrices, small sizes, an operand that is not a strided matrix) */
 	/* (widen round 14) the held tensors an optimizer step of this plan updates (adamw's first operand): a training step's weights. At 'medium' their
 	 * products are autocast's, BFloat16 (a copy made once a step, shared by the forward's and the backward's products); a model's other weights
-	 * (inference, frozen ones) keep their products. SKEIN_GGML_NO_BF16_WEIGHTS=1: the trained weights' products as a frozen one's */
+	 * (inference, frozen ones) keep their products */
 	std::vector<int32_t> trained_steps;   /* the steps of the held tensors adamw updates */
 	bool trained_made = false;
 	std::map<std::tuple<const ggml_tensor *, size_t, int64_t, int64_t, size_t>, ggml_tensor *> bf16_copy;   /* (the producer, offset, ne0, ne1, nb1) -> its BFloat16 copy */
@@ -2054,14 +2052,13 @@ struct Tr {
 	{
 		if (!trained_made) {
 			trained_made = true;
-			if (!getenv("SKEIN_GGML_NO_BF16_WEIGHTS"))
-				for (uint32_t k = 0; k < p->nsteps; k++) {
-					const sk_step &st_ = p->steps[k];
-					if (st_.kind != SK_STEP_OP || st_.op != SKOP_ADAMW || !st_.noperands) continue;
-					int32_t q = st_.operands[0];
-					while (q >= 0 && p->steps[q].kind == SK_STEP_OP && (p->steps[q].op == SKOP_RESHAPE || p->steps[q].op == SKOP_CONTIGUOUS)) q = p->steps[q].operands[0];
-					if (q >= 0) trained_steps.push_back(q);
-				}
+			for (uint32_t k = 0; k < p->nsteps; k++) {
+				const sk_step &st_ = p->steps[k];
+				if (st_.kind != SK_STEP_OP || st_.op != SKOP_ADAMW || !st_.noperands) continue;
+				int32_t q = st_.operands[0];
+				while (q >= 0 && p->steps[q].kind == SK_STEP_OP && (p->steps[q].op == SKOP_RESHAPE || p->steps[q].op == SKOP_CONTIGUOUS)) q = p->steps[q].operands[0];
+				if (q >= 0) trained_steps.push_back(q);
+			}
 		}
 		const ggml_tensor *r = t;
 		while (r->view_src) r = r->view_src;
@@ -2081,7 +2078,7 @@ struct Tr {
 	{
 		if (bf16 ? (prec > SK_PRECISION_MEDIUM || wt->type != GGML_TYPE_BF16 || x->type != GGML_TYPE_BF16 || getenv("SKEIN_GGML_NO_BF16_MATMUL"))
 		         : (wt->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32)) return nullptr;
-		if (!cuda || exact || getenv("SKEIN_GGML_NO_OWN_MATMUL") || prec > SK_PRECISION_HIGH) return nullptr;
+		if (!cuda || exact || prec > SK_PRECISION_HIGH) return nullptr;
 		/* (a model's own weight: its products as before at 'medium', TF32 (bf16_product's rule: inference keeps its weights' products), only the
 		 * copy of its transpose gone; a weight this plan's optimizer updates: autocast's, as an activation) */
 		bool weight = false, trained_w = false;
@@ -2489,22 +2486,20 @@ struct Tr {
 			return ggml_view_4d(g, one, ne[0], ne[1], ne[2], ne[3], 4 * (size_t)ne[0], 4 * (size_t)(ne[0] * ne[1]), 4 * (size_t)(ne[0] * ne[1] * ne[2]), 0);
 		}
 		/* (widen round 11) a small constant is made once per graph and shared: ResNet-50's step made 462 of at most 256 values, each an arange and
-		 * a scale (the program's full() constants, the optimizer's). Not the large ones: shared, they would stay alive between their uses.
-		 * SKEIN_GGML_NO_CONST_SHARE=1: each made where it is used, as before */
+		 * a scale (the program's full() constants, the optimizer's). Not the large ones: shared, they would stay alive between their uses */
 		uint32_t cb;
 		memcpy(&cb, &c, 4);
-		if (n <= 4096 && !no_const_share) {
+		if (n <= 4096) {
 			ggml_tensor *&k = small_consts[{ n, cb }];
 			if (!k) k = ggml_scale_bias_inplace(g, ggml_arange(g, 0.0f, (float)n, 1.0f), 0.0f, c);
 			return ggml_reshape_4d(g, k, ne[0], ne[1], ne[2], ne[3]);
 		}
 		ggml_tensor *r = ggml_reshape_4d(g, ggml_scale_bias_inplace(g, ggml_arange(g, 0.0f, (float)n, 1.0f), 0.0f, c), ne[0], ne[1], ne[2], ne[3]);
-		if (!no_const_share) large_consts[r] = c;
+		large_consts[r] = c;
 		return r;
 	}
 	std::map<std::pair<int64_t, uint32_t>, ggml_tensor *> small_consts;
 	std::map<const ggml_tensor *, float> large_consts;   /* (widen round 11) filled() results too large to share: their value, for select() to read as one */
-	const bool no_const_share = getenv("SKEIN_GGML_NO_CONST_SHARE") != nullptr;
 	const bool no_weight_cast_once = getenv("SKEIN_GGML_NO_WEIGHT_CAST_ONCE") != nullptr;
 	std::map<int64_t, ggml_tensor *> dim_consts;   /* (compiler round 7) the sizes the program asks for (SKOP_DIM), each a value of the plan */
 	/* take()'s indices (step k, held as t) of an axis of dim rows, flattened, as get_rows reads them: a negative index counts from the end (the
@@ -4298,7 +4293,7 @@ bool Tr::step(uint32_t i)
 							const sk_step &rs = p->steps[is.operands[0]];
 							int64_t last = rs.ndim >= 2 ? rs.dims[rs.ndim - 1] : 0, n = 1;
 							for (int d = 0; d < rs.ndim; d++) n *= rs.dims[d];
-							if (last > 0 && n == k && k % last == 0 && rows == k && !getenv("SKEIN_GGML_NO_EXPERT_GROUP")) n_used = last;
+							if (last > 0 && n == k && k % last == 0 && rows == k) n_used = last;
 						}
 					}
 					/* (archs round 8) ggml-metal's grouped product of 32 tokens or more maps the ids with kernel_mul_mm_id_map0_ne20_N, a kernel made for some
@@ -5250,13 +5245,11 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 	}
 	case SKOP_RMS_NORM_GRAD: case SKOP_SOFTMAX_GRAD: case SKOP_SILU_GRAD: {   /* ggml's RMS_NORM_BACK, SOFT_MAX_BACK, SILU_BACK: Float32 */
 		/* (widen round 9) BFloat16 and Float16 operands too, under fused kernels: widened, the kernel in Float32, the results rounded once to their
-		 * dtypes; the decomposition rounds every step (SmolLM2's BF16 step ran its SwiGLU's silu_grad as 9 passes of [4096, 1536]).
-		 * SKEIN_GGML_NO_NARROW_GRAD=1: Float32 only, as before (A/B) */
-		static const bool narrow_off = getenv("SKEIN_GGML_NO_NARROW_GRAD") != nullptr;
+		 * dtypes; the decomposition rounds every step (SmolLM2's BF16 step ran its SwiGLU's silu_grad as 9 passes of [4096, 1536]) */
 		for (uint32_t j = 0; j < s.noperands; j++) {
 			const int dt = p->steps[s.operands[j]].dtype;
 			if (dt == SK_FLOAT32) continue;
-			if ((dt != SK_BFLOAT16 && dt != SK_FLOAT16) || narrow_off) NOC("%s: Float32 only (ggml's backward kernels)", s.op_name);
+			if (dt != SK_BFLOAT16 && dt != SK_FLOAT16) NOC("%s: Float32 only (ggml's backward kernels)", s.op_name);
 			if (!p->fused_kernels) NOC("%s: %s operands with fused kernels only (the kernel sums in Float32, the decomposition rounds every step)", s.op_name, sk_dtype_name((sk_dtype)dt));
 		}
 		if (s.op == SKOP_SOFTMAX_GRAD) { int64_t ax = attr_i(s, "axis", -1), nd = p->steps[s.operands[1]].ndim; if (ax != -1 && ax != nd - 1) NOC("softmax_grad: the last axis only"); }
@@ -5269,10 +5262,9 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		if (ps.ndim != 1 || ps.dims[0] != x.dims[2]) NOC("rope_grad: positions [T] (the same for every sequence)");
 		if (x.dims[3] % 2) NOC("rope_grad: an odd feature dimension (ggml's kernels take pairs of features)");
 		for (int j = 0; j < 2; j++) {   /* (widen round 9: BFloat16 and Float16 under fused kernels, as rms_norm_grad's) */
-			static const bool narrow_off = getenv("SKEIN_GGML_NO_NARROW_GRAD") != nullptr;
 			const int dt = p->steps[s.operands[j]].dtype;
 			if (dt == SK_FLOAT32) continue;
-			if ((dt != SK_BFLOAT16 && dt != SK_FLOAT16) || narrow_off) NOC("rope_grad: Float32 only");
+			if (dt != SK_BFLOAT16 && dt != SK_FLOAT16) NOC("rope_grad: Float32 only");
 			if (!p->fused_kernels) NOC("rope_grad: %s operands with fused kernels only", sk_dtype_name((sk_dtype)dt));
 		}
 		return true;
@@ -5847,15 +5839,12 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			}
 			/* (widen round 11) a Float32 weight that is no captured tensor (a training step's: an input of the step) or one above 'medium': the staged
 			 * columns in Float32 and cuBLAS's product (TF32 where the device's Float32 products are, else Float32), written in conv2d's layout. ggml's
-			 * im2col and product made the result [O, Wo Ho N] and copied it into [Wo, Ho, O, N] (ResNet-50's step: a transpose per convolution).
-			 * SKEIN_GGML_NO_F32_CONV=1: ggml's, as before */
-			static const bool no_f32 = getenv("SKEIN_GGML_NO_F32_CONV") != nullptr;
+			 * im2col and product made the result [O, Wo Ho N] and copied it into [Wo, Ho, O, N] (ResNet-50's step: a transpose per convolution) */
 			/* (widen round 13) at 'medium' and below such a weight rounded to BFloat16 in the graph and the columns staged in BFloat16 (the precision's
 			 * contract: BFloat16 operands, Float32 sums, as the products of activations there): a training step's convolutions as autocast computes
-			 * them, its weights kept in Float32. SKEIN_GGML_NO_BF16_CONV=1: Float32 columns and TF32 products, as round 11 */
-			const bool no_bf16 = getenv("SKEIN_GGML_NO_BF16_CONV") != nullptr;
-			if (!w16 && !no_f32 && xs.dtype == SK_FLOAT32 && ws.dtype == SK_FLOAT32) {
-				if (prec <= SK_PRECISION_MEDIUM && !no_bf16) { w16 = ggml_cast(g, f32(cont(O(1).t)), GGML_TYPE_BF16); wtype = VIS_W_BF16; if (!check) pl->conv_bf16++; }
+			 * them, its weights kept in Float32 */
+			if (!w16 && xs.dtype == SK_FLOAT32 && ws.dtype == SK_FLOAT32) {
+				if (prec <= SK_PRECISION_MEDIUM) { w16 = ggml_cast(g, f32(cont(O(1).t)), GGML_TYPE_BF16); wtype = VIS_W_BF16; if (!check) pl->conv_bf16++; }
 				else { w16 = f32(cont(O(1).t)); wtype = VIS_W_F32; }
 				packed = false;
 				if (!check) pl->conv_staged++;
@@ -5976,8 +5965,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			VisOp op;
 			op.kind = VIS_CONV2D_GRAD; op.N = N; op.C = C; op.H = H; op.W = W; op.O = Oc; op.KH = KH; op.KW = KW; op.sh = sh; op.sw = sw; op.ph = ph; op.pw = pw; op.dh = dh; op.dw = dw;
 			op.Ho = Ho; op.Wo = Wo; op.exact = exact;
-			const bool no_bf16 = getenv("SKEIN_GGML_NO_BF16_CONV") != nullptr;   /* (widen round 13: conv2d's, above) */
-			op.half = sk_step_precision(p, &s) <= SK_PRECISION_MEDIUM && !no_bf16;
+			op.half = sk_step_precision(p, &s) <= SK_PRECISION_MEDIUM;   /* (widen round 13: conv2d's, above) */
 			if (op.half && !check) pl->conv_bf16++;
 			pl->vis_ops.push_back(op);
 			pl->own_ops = true;
@@ -8803,7 +8791,6 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 		for (auto &r : restore) follow(r.first);
 		for (ggml_tensor *t : pl->last_bound) follow(t);
 	}
-	if (getenv("SKEIN_GGML_BINDTRACE") && ggml_graph_n_nodes(pl->gf) > 500) { fprintf(stderr, "bind:"); for (auto &r : restore) fprintf(stderr, " %s=%p", r.first->name, r.first->data); fprintf(stderr, "\n"); }   /* TEMP */
 	auto tr1 = std::chrono::steady_clock::now();
 	/* the allocation of the graph's own memory stays from run to run while the same tensors are bound to memory of their own (an allocation walks
 	 * every node: about 0.1 ms a run for a few thousand) */
@@ -8857,7 +8844,7 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 	/* (widen round 11) results computed in their destinations from this run on (a state in place, an optimizer's copies made nothing): the graph's
 	 * memory was laid out without them bound (compile() reserves before any run) and ggml's allocator never gives memory back. When this layout
 	 * needs much less than the buffer holds, the allocator is made again (as when another plan grows it: the plans sharing it lay out again at
-	 * their next run). SKEIN_GGML_NO_SHRINK=1: off */
+	 * their next run) */
 	if (!pl->declared_bound.empty()) {   /* (compiler round 14) the first run: the results declared to be computed in their inputs' memory are, or the
 		 * figure measured with them so is not this plan's: measured again as this run binds it */
 		bool all = true;
@@ -8872,7 +8859,7 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 			if (getenv("SKEIN_PLACE_DEBUG") || getenv("SKEIN_GGML_MEMDUMP")) fprintf(stderr, "ggml: results declared to be computed in their inputs' memory were given other destinations: the graph's values laid out again in %.1f MiB\n", need / 1048576.0);
 		}
 	}
-	if (!same && pairs_changed && !copied.empty() && !getenv("SKEIN_GGML_NO_SHRINK")) {   /* (only for copies made nothing: the allocator is the device's
+	if (!same && pairs_changed && !copied.empty()) {   /* (only for copies made nothing: the allocator is the device's
 		 * plans'; made again for a generator's state in place it laid the other plans out again on each turn, and a project's eviction test counted more) */
 		size_t have = ggml_gallocr_get_buffer_size(pl->alloc->ga, 0), need = 0;
 		if (measure_values(pl->alloc->ga, pl->gf, nullptr, nullptr, &need) && have > need + std::max<size_t>(need / 4, (size_t)1 << 20)) {
@@ -9250,7 +9237,7 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 		pl->io_ns += std::chrono::duration_cast<std::chrono::nanoseconds>((tr1 - tr0) + (te - tr2)).count();
 		pl->all_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(te - tr0).count();
 		pl->nruns++;
-		if (pl->pf && !pl->pf_started && !getenv("SKEIN_GGML_NO_READ_AHEAD")) { pl->pf_started = true; read_ahead_async(pl->pf, pl->pf_maps); }   /* (archs round 12) after the first run: its own reads of the disk go first */
+		if (pl->pf && !pl->pf_started) { pl->pf_started = true; read_ahead_async(pl->pf, pl->pf_maps); }   /* (archs round 12) after the first run: its own reads of the disk go first */
 	}
 	if (tm) last_end = std::chrono::steady_clock::now();
 	if (tm) {
@@ -9841,7 +9828,7 @@ static sk_status compile_front(const sk_program *p, const char *const *options, 
 			return SK_E_BACKEND;
 		}
 	}
-	if (!pl->declared.empty() && !getenv("SKEIN_GGML_NO_DECLARED_IN_PLACE")) {   /* (compiler round 14) the results the caller's run computes in its inputs'
+	if (!pl->declared.empty()) {   /* (compiler round 14) the results the caller's run computes in its inputs'
 		 * memory: the pairs a first run would find, made now (the order above is the one a run keeps: the pairs came after it before too), and the
 		 * values measured again without those results. A layout that does not measure so keeps the figure above */
 		declare_pairs(pl.get());
@@ -9913,11 +9900,10 @@ static sk_status compile_back(std::unique_ptr<Plan> &pl)
 	/* (archs round 8) on a device in host memory (ggml-cpu), a weight uploaded as it is from a captured tensor in host memory (a mapped model file)
 	 * is read where it is, as a host input is: no copy next to the mapping. gpt-oss-120b's ggml-cpu stage held its 39.75 GB of weights twice
 	 * (the file's pages and an anonymous copy) and the process was killed at its 40 GB limit while the stages were made; gpt-oss-20b with 5.9 GB
-	 * on ggml-cpu peaked at 8.3 GB anonymous. SKEIN_GGML_COPY_WEIGHTS=1: copied, as before */
+	 * on ggml-cpu peaked at 8.3 GB anonymous */
 	std::set<ggml_tensor *> in_place_w;
 	std::shared_ptr<WBuf> mapped;
-	static const bool copy_weights = getenv("SKEIN_GGML_COPY_WEIGHTS") && atoi(getenv("SKEIN_GGML_COPY_WEIGHTS"));
-	if (pl->host_mem && !copy_weights && p->params) {
+	if (pl->host_mem && p->params) {
 		const size_t al = ggml_backend_buft_get_alignment(ggml_backend_get_default_buffer_type(pl->be));
 		for (auto &wp : pl->wparams) {
 			ggml_tensor *w = wp.second;

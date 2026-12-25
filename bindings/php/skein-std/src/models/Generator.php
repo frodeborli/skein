@@ -17,7 +17,7 @@ use Skein\{Cast, Contiguous, Full, Graph, Input, Reshape, SetRows};
  * model's recurrent states, Qwen3_5::withStateDtype(); default 'f16' for slot pools on ggml-cuda unless the model's numerics are 'exact', else 'f32'; round 93), pauseMs (slot pools: the longest, in ms, that
  * a prompt's piece may hold the sequences that decode: the piece's size is the largest whose measured pass is within it; default 0, no limit: the chunk always. A
  * target trades throughput for the decoding streams' inter-token gaps: on Qwen3.8-27B AWQ at 16 requests 300 ms cost 28% of the tokens a second, issue #7), prewarm (slot pools: false
- * turns prewarm() off, as does the environment variable SKEIN_NO_PREWARM), threads, and
+ * turns prewarm() off), threads, and
  * any other backend option (Project::add()'s options).
  * Chunks and steps run the same graph, so its weights are on the device once. A backend that compiles per shape (pjrt) sees few sizes:
  * the chunk, then the rest of the prompt in powers of two, then 1.
@@ -244,7 +244,7 @@ final class Generator
         $this->sampleK = (int)($options['sampleK'] ?? 0);
         $this->chunkAsked = (int)($options['prefillChunk'] ?? 512);
         $this->pauseMs = (float)($options['pauseMs'] ?? $this->pauseMs);
-        $this->prewarmOn = ($options['prewarm'] ?? true) && !getenv('SKEIN_NO_PREWARM');
+        $this->prewarmOn = (bool)($options['prewarm'] ?? true);
         $this->chunk = max(1, min($maxLen, $this->chunkAsked));
         if (($k = (int)($options['mtp'] ?? 0)) > 0) {
             $d = $options['mtpDraft'] ?? 'q4_k';
@@ -935,7 +935,7 @@ final class Generator
     /** (round 96) temperature, top-k, top-p and min-p on the device (samplerGraph()), its random numbers Philox of the sampler's seed and the position */
     private function samplesOnDevice(Sampler $sampler): bool
     {
-        return $this->sampleK === 0 && $this->onCuda() && !getenv('SKEIN_HOST_SAMPLING');
+        return $this->sampleK === 0 && $this->onCuda();
     }
 
     /** a token id on the device (Int64 [1]) */
@@ -1517,7 +1517,7 @@ final class Generator
      * plan holds and nothing else: the dummy pieces' inputs are freed after each. The sizes of the coalesced passes of several prompts and of decode
      * rows (2, 4, 8, 16) are not prepared.
      *
-     * Once for the Generator; turned off by the option prewarm => false or the environment variable SKEIN_NO_PREWARM. Without a fiber with a waiter it
+     * Once for the Generator; turned off by the option prewarm => false. Without a fiber with a waiter it
      * cannot yield and does nothing. @return int the plans prepared by this call
      */
     public function prewarm(): int
@@ -1619,8 +1619,8 @@ final class Generator
      * @param list<int>|MultimodalPrompt $prompt token ids, or a prompt with images (QwenVision::prompt(); its tokens up to the last image are prefilled through
      *     Qwen3_5::mropeDecoder(), not yet for slot pools or the option mtp)
      * @param array{temperature?: float, top_p?: float, top_k?: int, min_p?: float, seed?: int, stop?: list<int>} $sampling temperature 0 (default) is greedy
-     *     and stays on the device; otherwise the token is sampled (temperature, then top_k, top_p, min_p; Sampler) on a ggml-cuda device (round 96;
-     *     SKEIN_HOST_SAMPLING=1: in PHP), in PHP from the logits elsewhere. A seed gives the same tokens on every run (the random number is the
+     *     and stays on the device; otherwise the token is sampled (temperature, then top_k, top_p, min_p; Sampler) on a ggml-cuda device (round 96),
+     *     in PHP from the logits elsewhere. A seed gives the same tokens on every run (the random number is the
      *     position's: Sampler::uniform()). Generation stops after a token of `stop` (it is yielded) or after $maxNew tokens
      * @return \Generator<int, int> the new token ids
      */

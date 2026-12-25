@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /* The translation of a libskein program with static shapes to StableHLO (MLIR text), for the pjrt backend (XLA): hlo.c. What the backend
- * chooses (precision, excess precision, attention as cuDNN's fused kernels, donation, SPMD partitioning) is in hlo_opts. */
+ * chooses (precision, attention as cuDNN's fused kernels, donation, SPMD partitioning) is in hlo_opts. */
 #ifndef SKEIN_HLO_H
 #define SKEIN_HLO_H
 
@@ -57,7 +57,6 @@ static inline void hlo_convert(int sdt, const void *s, int64_t ss, int ddt, void
 
 
 typedef struct {
-	bool exact_half;       /* round Float16/BFloat16 results after every operation (the reference semantics) instead of carrying the unrounded value into the next operation */
 	bool unpack4;          /* 4-bit arguments passed as their bytes (UInt8 [..., n/2]) and unpacked in the module (XLA's host layout of 4-bit buffers is a byte per value) */
 	bool cudnn_attention;  /* attention and attention_grad steps (claimed by the backend) become XLA's cuDNN fused attention custom calls */
 	const int32_t *alias_output;  /* per slot of the program (NULL: none): result k + 1 of the module may reuse that argument's buffer (tf.aliasing_output; the

@@ -16,9 +16,8 @@
 
 #define ND SK_MAX_NDIM
 
-/* a value: the SSA name n of a tensor of dtype dt and dimensions d[nd]. w: for a Float16/BFloat16 result, the name of the same value in Float32
- * before it was rounded (excess precision, as XLA allows it: a chain of elementwise operations is not rounded in between; none with exact_half) */
-typedef struct { int dt, nd; int64_t d[ND]; char n[24]; char w[24]; } V;
+/* a value: the SSA name n of a tensor of dtype dt and dimensions d[nd] */
+typedef struct { int dt, nd; int64_t d[ND]; char n[24]; } V;
 
 /* the state of a translation (of the module's function, or of a loop's or a branch's region) */
 typedef struct {
@@ -234,15 +233,6 @@ static V convert(T *c, V x, int dt)
 	V r;
 
 	if (x.dt == dt) return x;
-	if (x.w[0] && (dt == SK_FLOAT32 || dt == SK_FLOAT64 || dt == SK_BOOL)) {   /* the unrounded value */
-		V wide = x;
-
-		wide.dt = SK_FLOAT32;
-		snprintf(wide.n, sizeof wide.n, "%s", x.w);
-		wide.w[0] = 0;
-		if (dt == SK_FLOAT32) return wide;
-		return convert(c, wide, dt);
-	}
 	if (dt == SK_BOOL) return cmp(c, "NE", x, fillv(c, &x, 0, 0));   /* nonzero (NaN too) is true */
 	if (is_float(x.dt) && is_int(dt)) {   /* PHP's (int) (ext-buffers' rule; XLA saturates): truncated, NaN and infinities 0, wrapped modulo 2^64, in Float64
 	                                       * (out of range only: exact there), then wrapped to the dtype by an integer convert */
@@ -277,17 +267,6 @@ static V convert(T *c, V x, int dt)
 	r = nvlike(c, &x, dt);
 	E(c, "    %s = stablehlo.convert %s : (%s) -> %s\n", r.n, x.n, TY(&x), TY(&r));
 	return r;
-}
-
-/* r is a Float32 result of an operation on Float16/BFloat16 values: the value of dtype dt, remembering r */
-static V round_wide(T *c, V r, int dt)
-{
-	V y;
-
-	if (!is_low(dt) || r.dt != SK_FLOAT32) return convert(c, r, dt);
-	y = convert(c, r, dt);
-	if (!c->o->exact_half) snprintf(y.w, sizeof y.w, "%s", r.n);
-	return y;
 }
 
 static V reshape_to(T *c, V x, int nd, const int64_t *d)
@@ -450,7 +429,7 @@ static V binary_step(T *c, const sk_step *s, V a, V b)
 		chk_all(c, cmp(c, "GE", ops[1], fillv(c, &ops[1], 0, 0)), SK_MSG_NEGATIVE_SHIFT);
 	r = num2(c, s->op, ops[0], ops[1]);
 	if (s->op == SKOP_LESS || s->op == SKOP_EQUAL) return r;
-	return round_wide(c, r, s->dtype);
+	return convert(c, r, s->dtype);
 }
 
 /* ---- reductions ---- */
@@ -496,7 +475,7 @@ static V reduce_step(T *c, const sk_step *s, V x)
 		for (int i = 0; i < nd; i++) kd[i] = mask[i] ? 1 : x.d[i];
 		r = reshape_to(c, r, nd, kd);
 	}
-	return s->op == SKOP_MAX ? convert(c, r, s->dtype) : round_wide(c, r, s->dtype);
+	return s->op == SKOP_MAX ? convert(c, r, s->dtype) : convert(c, r, s->dtype);
 }
 
 /* ---- matmul ---- */
@@ -548,7 +527,7 @@ static V matmul_step(T *c, const sk_step *s, V a, V b, int in)
 		for (int k = 0; k < r.nd; k++) if (!(a1 && k == r.nd - 2) && !(b1 && k == r.nd - 1)) d2[n2++] = r.d[k];
 		r = reshape_to(c, r, n2, d2);
 	}
-	return round_wide(c, r, out);
+	return convert(c, r, out);
 }
 
 static V reverse_v(T *c, V x, const char *dims)
@@ -1028,7 +1007,7 @@ static V unary_step(T *c, const sk_step *s, V x)
 	case SKOP_RECIPROCAL: r = bin(c, "divide", fillv(c, &xx, 1, 1.0), xx); break;
 	default: fail(c, "unary operation %d", s->op); return x;
 	}
-	return round_wide(c, r, out);
+	return convert(c, r, out);
 }
 
 /* ---- XLA's cuDNN fused attention (hlo_opts.cudnn_attention: a backend that claims attention and attention_grad for it) ----
@@ -1693,7 +1672,7 @@ static void step_op(T *c, int slot)
 		V ops[3] = { OPV(0), convert(c, OPV(1), wdt), convert(c, OPV(2), wdt) };
 
 		if (!align(c, ops, 3, s->ndim, s->dims)) return;
-		r = round_wide(c, sel(c, ops[0], ops[1], ops[2]), s->dtype);
+		r = convert(c, sel(c, ops[0], ops[1], ops[2]), s->dtype);
 		break;
 	}
 	case SKOP_CAST: r = convert(c, OPV(0), s->dtype); break;

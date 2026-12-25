@@ -43,8 +43,7 @@ Fastest is the default; deterministic sums stay opt-in.
   captured run (16 rows of 1024): 3.1 us a launch before, 1.5 after; the operations apart 3.1. Several reductions a row over a multiple
   of 32 elements (the q and k norms: 16 and 8 results of 128) are joined warp by warp instead of one thread a result reading its
   elements in turn. A value of another lane is exchanged with the whole warp named (`__shfl_sync` on CUDA): Slang's `WaveReadLaneAt`
-  keeps the mask of active lanes with a vote at every branch (7.1 us a launch against 2.3 in a loop). `SKEIN_KERNEL_NO_HOIST=1`: the
-  reads where the values are used, as before (measuring). Decode of 16 rows of Qwen3-0.6B: the step with every kernel formed 4.42 ->
+  keeps the mask of active lanes with a vote at every branch (7.1 us a launch against 2.3 in a loop). Decode of 16 rows of Qwen3-0.6B: the step with every kernel formed 4.42 ->
   4.12 ms, with the cost model choosing 4.07, without fusion 4.22.
 - An operand whose rows lie apart is read as it is (2026-12-21, CUDA): where every read of an operand takes the row itself as the index
   of its outermost axis, the operand's row stride is a parameter of the launch (the node's `in_rowstride`, the source's

@@ -228,7 +228,7 @@ DLManagedTensorVersioned *evaluate_moves(const sk_program *p, const DLManagedTen
 DLManagedTensorVersioned *evaluate(const sk_program *p, const DLManagedTensorVersioned *const *params, const sk_scalar *scalars)
 {
 	void *plan = nullptr;
-	if (p->noutputs == 1 && !getenv("SKEIN_FOLD_REFERENCE")) {
+	if (p->noutputs == 1) {
 		if (DLManagedTensorVersioned *m = evaluate_moves(p, params)) {
 			m->flags |= DLPACK_FLAG_BITMASK_READ_ONLY;
 			evaluations++;

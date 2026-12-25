@@ -322,13 +322,11 @@ static bool cse(const std::vector<sk_expr *> &roots, std::vector<sk_expr *> &res
 
 Bound *bound_graph(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges)
 {
-	if (!getenv("SKEIN_NO_CSE")) {   /* (compiler round 2) shared subexpressions once */
-		std::vector<sk_expr *> res;
-		if (cse(roots, res)) {
-			Bound *b = bound_build(res, ranges);
-			for (sk_expr *r : res) release(r);
-			return b;
-		}
+	std::vector<sk_expr *> res;   /* (compiler round 2) shared subexpressions once */
+	if (cse(roots, res)) {
+		Bound *b = bound_build(res, ranges);
+		for (sk_expr *r : res) release(r);
+		return b;
 	}
 	return bound_build(roots, ranges);
 }
@@ -1701,9 +1699,9 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 		 * computes in the order steps were made. In an unrolled checkpointed loop whose BFloat16 silu_grad, rms_norm_grad or rope_grad is
 		 * decomposed (prefer 'accuracy': no fused kernels) every layer's recomputation runs before the first gradient and is held until its
 		 * layer's gradient: SmolLM2-135M's step at 4096 tokens held 1.13 times its estimate on ggml-cuda (runs/widen/r9: 28 layers' gate and up
-		 * products alive at once). SKEIN_PLACE_NO_LATE_ORDER=1: the order they were made (as before) */
+		 * products alive at once) */
 		std::vector<char> late(ns, 0);
-		if (x->op == SKOP_SCAN && depth < 3 && !getenv("SKEIN_PLACE_NO_LATE_ORDER"))
+		if (x->op == SKOP_SCAN && depth < 3)
 			for (uint32_t i = 0; i < ns; i++) {   /* (the steps are in an order their operands come first) */
 				bool l = st[i].kind == SK_STEP_OP && SKOP_IS_NAMED(st[i].op) && st[i].decomposable && i < d->prog->step_expr.size() && d->prog->step_expr[i] && (!be || !claims_with(i));
 				for (uint32_t j = 0; j < st[i].noperands && !l; j++) l = (uint32_t)st[i].operands[j] < i && late[st[i].operands[j]];
@@ -1742,9 +1740,9 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 		 * ggml-cuda multiplies a BFloat16 copy: tests/ggml/estimate_decomposed_scan_alignment.phpt held 1.007 times its estimate), and the swap of axes 1 and 2 of 4 read by
 		 * one rope (ROPE of the source in its own layout). Counted as copies (widen round 14), the checkpointed 12-layer llama of PlacementMemoryTest's
 		 * round-43 case was estimated 18.9 MB of activations against 8.4 MB held on ggml-cpu (25.0 against 18.3 without checkpointing); with
-		 * these read in place 17.3 MB. SKEIN_PLACE_NO_READ_IN_PLACE=1: counted as copies */
+		 * these read in place 17.3 MB */
 		std::vector<char> read_in_place(ns, 0);
-		if (ok && !getenv("SKEIN_PLACE_NO_READ_IN_PLACE")) {
+		if (ok) {
 			std::vector<int> readers(ns, 0), fit(ns, 0);
 			for (uint32_t r = 0; r < ns; r++) {
 				const sk_step &q = st[r];
@@ -1804,8 +1802,8 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 					 * want their rows contiguous (ggml: permute() made contiguous), and a broadcast one where it is not read by a broadcasting
 					 * operation (ggml's REPEAT): values of their own, alive until their last reader. The memory gate's RNN step on ggml-cuda (its
 					 * scans decomposed: 105 such copies and 49 repeats of 24 to 96 bytes, each 128 there) held 1.015 times the estimate with the
-					 * values aligned. SKEIN_PLACE_VIEWS_FREE=1: counted as views (as before) */
-					if (view && (s.op == SKOP_PERMUTE_DIMS || s.op == SKOP_BROADCAST_TO) && !read_in_place[i] && !getenv("SKEIN_PLACE_VIEWS_FREE")) {
+					 * values aligned */
+					if (view && (s.op == SKOP_PERMUTE_DIMS || s.op == SKOP_BROADCAST_TO) && !read_in_place[i]) {
 						bool moves = s.op == SKOP_BROADCAST_TO;
 						if (!moves) {
 							const sk_step &o = st[s.operands[0]];
@@ -1819,10 +1817,8 @@ bool decomposition_stats(const sk_expr *x, const std::vector<Type> &in, uint32_t
 						}
 						if (moves) view = false;
 					}
-					if (!getenv("SKEIN_PLACE_NO_WIDENED")) {   /* (SKEIN_PLACE_NO_WIDENED=1: as before round 10) */
-						if (made_cont[i]) view = false;
-						if (widened[i] && !view && s.op != SKOP_MATMUL) n *= 3;   /* (its 16 bits and the 32 of its widened copy; a product's is held in Float32 already) */
-					}
+					if (made_cont[i]) view = false;
+					if (widened[i] && !view && s.op != SKOP_MATMUL) n *= 3;   /* (its 16 bits and the 32 of its widened copy; a product's is held in Float32 already) */
 					/* inside a loop's named operation (depth > 0): an elementwise step writes over an operand of its size that it reads last, as
 					 * ggml's allocator does (in place), so it adds nothing; at depth 0 every value its own (the estimate as it was) */
 					int32_t over = -1;
@@ -2623,7 +2619,7 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 /* whether a backend compiles programs specialised to the shapes of each run (a program with symbolic dimensions, at least) */
 static bool specialises(const BackendRec *be)
 {
-	return (be->b.flags & (SK_BACKEND_STATIC_SHAPES | SK_BACKEND_SPECIALIZE_SYMBOLIC)) || getenv("SKEIN_SPECIALIZE_ALL");
+	return (be->b.flags & (SK_BACKEND_STATIC_SHAPES | SK_BACKEND_SPECIALIZE_SYMBOLIC)) != 0;
 }
 
 /* whether a program has a dimension that is not known before it runs */
@@ -2974,7 +2970,7 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 	 * runs it, and its stages' backends need fixed shapes too ("No target of the placement can run the operation 'dim'": every static-shape
 	 * target refused the stage) */
 	bool spec = be == &placer_rec ? has_symbolic(b->prog->p) && (placement_specialises(g->options) || !batch_info(g).ok)   /* (a placement for each shape: its stages' backends see fixed shapes) */
-		: (be->b.flags & SK_BACKEND_STATIC_SHAPES) || ((be->b.flags & SK_BACKEND_SPECIALIZE_SYMBOLIC) && has_symbolic(b->prog->p)) || getenv("SKEIN_SPECIALIZE_ALL");
+		: (be->b.flags & SK_BACKEND_STATIC_SHAPES) || ((be->b.flags & SK_BACKEND_SPECIALIZE_SYMBOLIC) && has_symbolic(b->prog->p));
 	bool lazy = spec && has_symbolic(b->prog->p);
 	if (b->be != be || (!b->compiled && !lazy) || b->policy_key != pkey) {
 		std::shared_ptr<Compiled> c;
@@ -2994,9 +2990,9 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 	rp.ctx = ctx;
 	rp.c = b->compiled;
 	bool empty = false;   /* an input with a zero-length dimension: a backend that only specialises for speed runs its general plan (which passes such a run on) */
-	if (spec && be != &placer_rec && !(be->b.flags & SK_BACKEND_STATIC_SHAPES) && !getenv("SKEIN_SPECIALIZE_ALL"))
+	if (spec && be != &placer_rec && !(be->b.flags & SK_BACKEND_STATIC_SHAPES))
 		for (const DLManagedTensorVersioned *t : rp.ins) for (int a = 0; t && a < t->dl_tensor.ndim; a++) if (t->dl_tensor.shape[a] == 0) empty = true;
-	if (spec && !empty) {   /* the program specialised to these input shapes, compiled once per shape signature (SKEIN_SPECIALIZE_ALL: to test the specialisation on any backend) */
+	if (spec && !empty) {   /* the program specialised to these input shapes, compiled once per shape signature */
 		std::shared_ptr<Compiled> c = specialised(g, b, be, rp);
 		if (!c) return last_status();
 		rp.c = c;

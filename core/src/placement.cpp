@@ -1029,7 +1029,6 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 	graph.assign(nd, 0);
 	own.assign(nd, 0);
 	std::vector<char> have_ws(nd, 0);
-	if (!getenv("SKEIN_PLACE_NO_STEP_WORKSPACE"))
 		for (size_t d = 0; d < nd; d++) {
 			BackendRec *be = (BackendRec *)ac.devs[d]->user;
 			if (!be || be->b.struct_size < offsetof(sk_backend, step_workspace) + sizeof be->b.step_workspace || !be->b.step_workspace) continue;
@@ -1038,7 +1037,7 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 			if (be->b.step_workspace(be->b.state, be->b.flags & SK_BACKEND_STATIC_SHAPES ? &sp : p, ac.devs[d]->device, one.data(), sc.data(), &gb, &ob) != SK_OK) continue;
 			have_ws[d] = 1;
 			graph[d] = gb;
-			own[d] = getenv("SKEIN_PLACE_NO_OWN_TENSORS") ? 0 : ob;
+			own[d] = ob;
 			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: %s: the whole program's values laid out in %" PRIu64 " bytes\n", ac.devs[d]->name, gb);
 			for (uint32_t i = 0; i < p->nsteps; i++) { stepws[(size_t)i * nd + d] = one[i]; scratch[(size_t)i * nd + d] = sc[i]; }
 			if (getenv("SKEIN_PLACE_DEBUG"))
@@ -1118,9 +1117,9 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 			}
 		}
 		/* (widen round 11) ggml-cuda runs a Float32 conv2d with the plugin's own kernel too (vision.cu, staged in its own scratch: no columns in the
-		 * graph; SKEIN_GGML_NO_F32_CONV=1: im2col, as before); conv2d_grad elsewhere makes the columns of x and their gradient (two of conv2d's) */
+		 * graph); conv2d_grad elsewhere makes the columns of x and their gradient (two of conv2d's) */
 		bool own_cuda = conv_implicit;
-		if (!conv_implicit && s.op == SKOP_CONV2D && conv_extra && p->steps[s.operands[0]].dtype == SK_FLOAT32 && p->steps[s.operands[1]].dtype == SK_FLOAT32 && !getenv("SKEIN_GGML_NO_F32_CONV")) {
+		if (!conv_implicit && s.op == SKOP_CONV2D && conv_extra && p->steps[s.operands[0]].dtype == SK_FLOAT32 && p->steps[s.operands[1]].dtype == SK_FLOAT32) {
 			/* (a weight Parameter the plugin converts for its staged kernel, as round 10 counted, keeps the columns' count: backend.cpp's SKOP_CONV2D) */
 			int32_t wk = s.operands[1];
 			if (p->steps[wk].kind == SK_STEP_OP && p->steps[wk].op == SKOP_CAST && p->steps[p->steps[wk].operands[0]].kind == SK_STEP_PARAM) wk = p->steps[wk].operands[0];
@@ -1204,11 +1203,9 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 	if (ac.devs.empty()) return pfail(SK_E_DEVICE, "Every target of the placement failed at run time (%zu of them): there is nothing left to run on", pl->targets.size());
 	/* (widen round 10) a host target: what the process may take, and the program's inputs already in host memory (counted by the plan as the
 	 * stage's state). (widen round 11) The plan is made against the cgroup's limit, so that it is the same on every run of one program under one
-	 * cap; what the process still has (host_memory_left()) only refuses a plan whose host stages need more (below). SKEIN_PLACE_NO_HOST_LIMIT=1:
-	 * the machine's memory, as before round 10 */
-	const bool host_limit = !getenv("SKEIN_PLACE_NO_HOST_LIMIT");
+	 * cap; what the process still has (host_memory_left()) only refuses a plan whose host stages need more (below) */
 	std::vector<uint64_t> host_in(ac.devs.size(), 0);
-	if (host_limit) {
+	{
 		const uint64_t cap = host_memory_cap();
 		for (size_t d = 0; d < ac.devs.size(); d++) {
 			if (!local_host(ac.devs[d])) continue;
@@ -1292,7 +1289,7 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		in.dims_max = dmax.data();
 		in.dims_typ = dtyp.data();
 	}
-	if (!getenv("SKEIN_PLACE_NO_HOST_LIMIT")) {   /* (widen round 10) inputs and destinations in a GPU's memory, held twice by a stage on a host target */
+	{   /* (widen round 10) inputs and destinations in a GPU's memory, held twice by a stage on a host target */
 		pl->host_dev.reset(new bool[ac.devs.size() + 1]());
 		bool anyh = false;
 		for (size_t d = 0; d < ac.devs.size(); d++) anyh |= pl->host_dev[d] = local_host(ac.devs[d]);
@@ -1320,7 +1317,7 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 			in.out_home = pl->out_home.get();
 		}
 	}
-	if (pl->in_place && !getenv("SKEIN_PLACE_NO_IN_PLACE")) {   /* (SKEIN_PLACE_NO_IN_PLACE=1: such results counted as any other, as before round 10) */
+	if (pl->in_place) {
 		pl->in_place_dev.reset(new bool[ac.devs.size() + 1]());
 		for (size_t d = 0; d < ac.devs.size(); d++)
 			pl->in_place_dev[d] = pl->in_place_on.count(ac.devs[d]->device) || (ac.devs[d]->kind == PL_CPU && pl->in_place_on.count("cpu"));
@@ -1427,7 +1424,7 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 	 * allocated, and what the process holds is that plan's own memory: counted as held AND as needed, the report of a training step whose CPU
 	 * stage needs 37 GB was refused after its first step ("the process may still take 24.47 GB"), in a process that goes on running it */
 	const bool runs_already = !tl_making_placement && pl->placed && !pl->stages.empty() && caps == pl->made_caps && in.extent == pl->planned_extent;
-	if (host_limit && !runs_already) for (size_t d = 0; d < ac.devs.size(); d++) {   /* (widen round 11) the host stages against what the process still has */
+	if (!runs_already) for (size_t d = 0; d < ac.devs.size(); d++) {   /* (widen round 11) the host stages against what the process still has */
 		if (!local_host(ac.devs[d])) continue;
 		uint64_t need = 0;
 		for (uint32_t k = 0; k < out.n; k++) if (out.st[k].dev == ac.devs[d]) need += out.st[k].weights + out.st[k].state + out.st[k].acts;
@@ -1789,7 +1786,7 @@ static std::vector<std::string> stage_options(PPlan *pl, const Stage *st)
 	/* (compiler round 14) the stage's results that the run writes into the memory of one of the stage's inputs on its device (a state updated in
 	 * place: an optimizer's weights and moments), as "<output>:<input>" of the stage's program. Its backend may lay the plan out with them
 	 * bound, as the first run will bind them: AdamW's stage of Qwen3-0.6B was laid out 6 GB larger before its first run than it ever held */
-	if (!pl->in_place_in.empty() && !getenv("SKEIN_PLACE_NO_IN_PLACE")) {
+	if (!pl->in_place_in.empty()) {
 		std::string v;
 		for (size_t k = 0; k < st->sub.out_slot.size(); k++) {
 			auto it = pl->in_place_in.find(st->sub.out_slot[k]);
@@ -1963,7 +1960,7 @@ sk_status build_stages(PPlan *pl)
  * (compiler round 8, decision 45) The program laid out is the one that will be compiled: prepare_stage(), the decompositions made and the generated
  * kernels formed, kept for build_stages(), and every stage is laid out, a stage of the whole program too. Until then the dry run was of the
  * stage before fusion, the compiled plan another graph: a UNet's dry run said 97.5 MB where its plan held 90.2, and a card budget between the
- * two sent its convolutions to the CPU. SKEIN_PLACE_DRY_RUN_UNFUSED=1: the stage before its decompositions and fusion, as before.
+ * two sent its convolutions to the CPU.
  * True: an entry is new or changed (the plan is made again) */
 /* (decision 45) the weights a plan holds beyond those the placement counts for its stage: the tensors it makes of its own when it is made
  * (a mask, a table of positions, an optimizer's constants: 16 KB in a training step of qwen3_5-tiny, whose weights are state). They are
@@ -1983,15 +1980,14 @@ static uint64_t stage_dry_run(PPlan *pl, pl_target *t, const std::vector<int32_t
 		if (pl->prepared.size() >= 32) pl->prepared.clear();   /* (candidates no plan kept) */
 		std::unique_ptr<Stage> st(new Stage());
 		st->t = t; st->be = be;
-		const bool unfused = getenv("SKEIN_PLACE_DRY_RUN_UNFUSED") != nullptr;
 		/* a plan that is no run's (an estimate for a project's arrangement, made under its lock; placement()): the cost model's known answers,
 		 * nothing measured; a stage with an answer assumed is not the one a run compiles */
 		const bool known_only = !tl_making_placement;
 		if (known_only) { tl_cost_known_only++; tl_cost_assumed = false; }
-		sk_status pst = unfused ? SK_E_VALUE : prepare_stage(pl, st.get(), set, outs, si, &dtyp);
+		sk_status pst = prepare_stage(pl, st.get(), set, outs, si, &dtyp);
 		if (known_only) { tl_cost_known_only--; st->as_planned |= tl_cost_assumed; st->assumed = tl_cost_assumed; }
 		if (pst != SK_OK) {   /* (what build_stages() will refuse, it reports: the stage as the plan has it) */
-			if (!unfused && getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s could not be prepared for its dry run (%s): laid out without its decompositions\n", si, t->name, last_error() && last_error()->message ? last_error()->message : "?");
+			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s could not be prepared for its dry run (%s): laid out without its decompositions\n", si, t->name, last_error() && last_error()->message ? last_error()->message : "?");
 			clear_error();
 			st.reset(new Stage());
 			st->t = t; st->be = be;
@@ -2009,7 +2005,7 @@ static uint64_t stage_dry_run(PPlan *pl, pl_target *t, const std::vector<int32_t
 	 * device. Its working memory is the plan's own figure (what measure_stages() reads of the finished plan). A check translation
 	 * (step_workspace(), below) is another lowering: the ggml plugin makes none of its own CUDA operations in one and knows no option, and a
 	 * VAE's dry run said 10.0 MiB where its plan held 9.0 */
-	if (compiles_in_halves(be) && !getenv("SKEIN_PLACE_DRY_RUN_CHECK")) {
+	if (compiles_in_halves(be)) {
 		std::vector<std::string> opts = stage_options(pl, st);
 		std::vector<const char *> ov;
 		for (const std::string &o : opts) ov.push_back(o.c_str());
@@ -2047,7 +2043,6 @@ static uint64_t stage_dry_run(PPlan *pl, pl_target *t, const std::vector<int32_t
 static bool stage_fit(PPlan *pl, const AllowCtx &ac, const pl_plan_out &out, const std::vector<int64_t> &dtyp, const std::vector<uint64_t> &caps)
 {
 	const sk_program *p = pl->prog;
-	if (getenv("SKEIN_PLACE_NO_STEP_WORKSPACE")) return false;
 	std::vector<int32_t> last;
 	std::vector<std::vector<int32_t>> sets, outs;
 	bool raised = false;
@@ -2089,32 +2084,30 @@ static bool stage_fit(PPlan *pl, const AllowCtx &ac, const pl_plan_out &out, con
 	 * device the planner estimates faster for the whole program than the plan it made (pl_plan_out.alone_s: only its memory kept it out; a
 	 * model that fits its GPU is not laid out on the CPU listed beside it), not of one whose cap the program's weights alone exceed, nor of
 	 * one a check says cannot run it all (graph_bytes 0) */
-	if (!getenv("SKEIN_PLACE_DRY_RUN_UNFUSED")) {
-		std::vector<int32_t> one_stage(p->nsteps, -1), last1;
-		std::vector<std::vector<int32_t>> set1, out1;
-		bool any = false;
-		const pl_target *only = nullptr;   /* (the device that has the whole program in this plan) */
-		for (uint32_t si = 0; si < out.n; si++) if (!out.st[si].host_take && out.st[si].dev) only = placed == 1 ? out.st[si].dev : nullptr;
-		for (uint32_t i = 0; i < p->nsteps; i++) if (out.step_stage[i] >= 0) { one_stage[i] = 0; any = true; }
-		if (any) stage_sets(p, one_stage.data(), 1, set1, out1, last1);
-		uint64_t weights = 0, counted_all = 0;   /* (counted_all: the weights this plan counts, over its stages) */
-		for (const DLManagedTensorVersioned *t : pl->params) weights += dl_bytes(t);
-		for (uint32_t si = 0; si < out.n; si++) counted_all += out.st[si].weights;
-		for (uint32_t d = 0; any && out.n && !set1[0].empty() && d < ac.devs.size(); d++) {
-			BackendRec *be = (BackendRec *)ac.devs[d]->user;
-			const uint32_t first = out.st[0].first, last_step = out.st[out.n - 1].last_step;   /* (the planner's block of every operation) */
-			/* (round 9) a device whose compile is in halves is asked whatever its check said: the figure is its own plan's (stage_dry_run
-			 * begins the compile; a program it cannot compile gives 0 and nothing changes). The check says 0 for a program with a
-			 * loop it decomposes (a checkpointed training step's scan), and that kept the whole step from ever being laid out on the
-			 * card: with the CPU listed beside it, the embedding's AdamW ran there (qwen3-0.6b, 2048 tokens: 4.9 s a step measured
-			 * against 0.47 s for the card alone) */
-			if (ac.devs[d] == only || !lays_out(be) || known(d, first, last_step, false) || d >= pl->dc_graph.size() || (!pl->dc_graph[d] && (!compiles_in_halves(be) || getenv("SKEIN_PLACE_WHOLE_NEEDS_CHECK")))) continue;
-			if (d < caps.size() && caps[d] && weights > caps[d]) continue;
-			if (d >= 32 || !(out.alone_s[d] > 0) || out.alone_s[d] >= out.time_s) continue;   /* (no faster there than the plan made: its memory did not keep it out) */
-			const uint64_t bytes = stage_dry_run(pl, ac.devs[d], set1[0], out1[0], 0, dtyp, &typ, counted_all);
-			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: the whole program on %s: laid out in %" PRIu64 " bytes as it would be compiled, %" PRIu64 " in a check of its operations\n", ac.devs[d]->name, bytes, pl->dc_graph[d]);
-			raised |= entry(d, first, last_step, bytes, typ);
-		}
+	std::vector<int32_t> one_stage(p->nsteps, -1), last1;
+	std::vector<std::vector<int32_t>> set1, out1;
+	bool any = false;
+	const pl_target *only = nullptr;   /* (the device that has the whole program in this plan) */
+	for (uint32_t si = 0; si < out.n; si++) if (!out.st[si].host_take && out.st[si].dev) only = placed == 1 ? out.st[si].dev : nullptr;
+	for (uint32_t i = 0; i < p->nsteps; i++) if (out.step_stage[i] >= 0) { one_stage[i] = 0; any = true; }
+	if (any) stage_sets(p, one_stage.data(), 1, set1, out1, last1);
+	uint64_t weights = 0, counted_all = 0;   /* (counted_all: the weights this plan counts, over its stages) */
+	for (const DLManagedTensorVersioned *t : pl->params) weights += dl_bytes(t);
+	for (uint32_t si = 0; si < out.n; si++) counted_all += out.st[si].weights;
+	for (uint32_t d = 0; any && out.n && !set1[0].empty() && d < ac.devs.size(); d++) {
+		BackendRec *be = (BackendRec *)ac.devs[d]->user;
+		const uint32_t first = out.st[0].first, last_step = out.st[out.n - 1].last_step;   /* (the planner's block of every operation) */
+		/* (round 9) a device whose compile is in halves is asked whatever its check said: the figure is its own plan's (stage_dry_run
+		 * begins the compile; a program it cannot compile gives 0 and nothing changes). The check says 0 for a program with a
+		 * loop it decomposes (a checkpointed training step's scan), and that kept the whole step from ever being laid out on the
+		 * card: with the CPU listed beside it, the embedding's AdamW ran there (qwen3-0.6b, 2048 tokens: 4.9 s a step measured
+		 * against 0.47 s for the card alone) */
+		if (ac.devs[d] == only || !lays_out(be) || known(d, first, last_step, false) || d >= pl->dc_graph.size() || (!pl->dc_graph[d] && !compiles_in_halves(be))) continue;
+		if (d < caps.size() && caps[d] && weights > caps[d]) continue;
+		if (d >= 32 || !(out.alone_s[d] > 0) || out.alone_s[d] >= out.time_s) continue;   /* (no faster there than the plan made: its memory did not keep it out) */
+		const uint64_t bytes = stage_dry_run(pl, ac.devs[d], set1[0], out1[0], 0, dtyp, &typ, counted_all);
+		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: the whole program on %s: laid out in %" PRIu64 " bytes as it would be compiled, %" PRIu64 " in a check of its operations\n", ac.devs[d]->name, bytes, pl->dc_graph[d]);
+		raised |= entry(d, first, last_step, bytes, typ);
 	}
 	return raised;
 }

@@ -125,7 +125,7 @@ executable came from its disk cache, XLA's own time, the number of donating vari
 
 **Donation is not a numerics difference; XLA's GPU kernels are.** The full fine-tune (above) run twice with the same executable diverges
 from step 8 (max 5.3e-3 over 200 steps); the computeInto run (the donating executable) likewise from step 9. Without cuDNN's attention
-(SKEIN_PJRT_NO_FMHA=1) it diverges from step 2. With autotuning off (`--xla_gpu_autotune_level=0`) runs still diverge (from step 1-4):
+(measured with an off-switch since removed) it diverges from step 2. With autotuning off (`--xla_gpu_autotune_level=0`) runs still diverge (from step 1-4):
 not autotuning but operations that accumulate in a run-dependent order (atomics: the embedding's gradient is a scatter-add, and reductions
 XLA splits across blocks). Autotuning explains the other part: the plain and the donating executable are two compiles, and they differed at
 step 0 already (3.3750 against 3.3790) because each picked its own GEMM algorithms; with autotuning off both start at 3.3790.
@@ -147,7 +147,7 @@ stays XLA's flag (a numerics decision, not a default).
 **Casts are honoured by default.** XLA's `xla_allow_excess_precision` (on by default) lets a fusion carry Float32 through a cast to BFloat16
 or Float16; the backend now compiles with it off (the compile options' `env_option_overrides`), and the StableHLO emitter rounds every
 half-precision result (`exact_half`). A chain of BFloat16 multiplies, adds and exps over 4096 values: 0 differences from the reference
-definition, 4096 with XLA's default. SKEIN_PJRT_EXCESS_PRECISION=1 gives XLA's default back (for measurements). The cost and the curves
+definition, 4096 with XLA's default. The cost and the curves
 (200 steps; PyTorch: the runs above):
 
 | | tokens/s, casts honoured | tokens/s, excess precision | max \|loss - PyTorch\| (mean), honoured | the same, excess |
@@ -388,7 +388,7 @@ Float64 hyperparameter inputs had no ggml type (now held as Float32).
 during the training step. Every entry point that touches the plugin's state (compile, free_plan, run, transfer, copy, plan_info) holds one
 recursive lock, so a run on that thread and a call from the binding's thread take turns; the results' deleters only destroy PJRT buffers. A
 run that fails on that thread completes with SK_E_UNSUPPORTED and libskein makes it again synchronously, where the failure gets its message.
-SPMD plans (a mesh) stay synchronous; `SKEIN_PJRT_NO_ASYNC=1` turns it off. The inputs must not change until the job completes (libskein's
+SPMD plans (a mesh) stay synchronous. The inputs must not change until the job completes (libskein's
 contract): a loader writes the next batch into another buffer. `tests/pjrt/async.phpt`.
 
 ## The translation without the IREE debt (2026-11-14)

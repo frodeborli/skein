@@ -40,9 +40,9 @@ final class BatchNorm extends Expression
         $at = array_fill(0, count($shape), 1);
         $at[1] = $c;   /* (a per-channel value against x: [1, C, 1, ...]) */
         $axes = array_values(array_diff(range(0, count($shape) - 1), [1]));
-        if ($training && ($bias === null || $weight !== null) && !getenv('SKEIN_NO_BATCH_NORM_OP')) {
+        if ($training && ($bias === null || $weight !== null)) {
             /* (widen round 11) the named operation: a backend's kernels (two passes over x for the statistics, one for y; its gradient
-             * batch_norm_grad likewise), else its decomposition, which is what this wrote before (SKEIN_NO_BATCH_NORM_OP=1: that, as before) */
+             * batch_norm_grad likewise), else its decomposition */
             $bn = new \Skein\BatchNorm($x, $weight, $bias, $eps);
             $n = intdiv((int)array_product($shape), $c);
             parent::__construct($bn);

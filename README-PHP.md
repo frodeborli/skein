@@ -660,7 +660,7 @@ Gradients:
 | Cond | libskein drives it | the chosen branch's plan | `stablehlo.if` |
 | CustomVjp, StopGradient | its function | its function | its function |
 
-Where a backend does not compile the loop, libskein splits the graph around it and runs the parts, reading the 0-d predicate between them (one small device-to-host read per iteration). On ggml each part is a cached plan, so a loop of tiny bodies is bound by the per-run overhead (about 2 ms an iteration on ggml-cpu for the neural ODE below); XLA has none of it. `SKEIN_PJRT_NO_CONTROL=1` makes the pjrt backend leave them to libskein too.
+Where a backend does not compile the loop, libskein splits the graph around it and runs the parts, reading the 0-d predicate between them (one small device-to-host read per iteration). On ggml each part is a cached plan, so a loop of tiny bodies is bound by the per-run overhead (about 2 ms an iteration on ggml-cpu for the neural ODE below); XLA has none of it.
 
 ONNX: the importer maps `If` to `Cond` and `Loop` (its trip count, condition and carries) to `WhileLoop`; a `Loop` with scan outputs (results that grow per iteration) stays an opaque node, which no backend runs. `Skein\onnx\save()` writes `WhileLoop` as `Loop` and `Cond` as `If`, a gradient's loop with its stacks as further carries. `Skein\save()` (a model directory) writes loops and branches with their bodies; a gradient's graph, which reads a loop's saved states, is refused there (save the forward graph).
 

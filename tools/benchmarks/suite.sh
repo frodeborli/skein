@@ -71,7 +71,7 @@ GGMLPIN=$(sed -n 's/^GGML_COMMIT=\([0-9a-f]\{7\}\).*/\1/p' "$W/tools/pie/native.
 export BENCH_COMMIT=$COMMIT BENCH_DIRTY=$BDIRTY BENCH_GGML=$GGMLPIN
 SKEIN_STD=$W/bindings/php/skein-std
 export SKEIN_DEVICE SKEIN_STD SKEIN_PROFILE=none SKEIN_PLUGIN_PATH=$BUILD/cmake/plugins/ggml/libskein-backend-ggml.so
-export SKEIN_CACHE_DIR=$CACHE/core SKEIN_STD_CACHE_DIR=$CACHE/std SKEIN_IREE_CACHE_DIR=$CACHE/iree
+export SKEIN_CACHE_DIR=$CACHE/core SKEIN_STD_CACHE_DIR=$CACHE/std
 EXT="-d extension=$BUILD/buffers/modules/buffers.so -d extension=$BUILD/php/modules/skein.so -d auto_prepend_file=$HERE/maps.php"
 LIBS=""
 sk() {   # sk <secs> <log> <php args...>: one Skein process, then the check that it loaded the build's libraries and nothing else

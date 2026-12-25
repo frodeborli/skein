@@ -55,7 +55,6 @@ typedef struct {
 	bool in_place_on;                  /* (widen round 10) the results written into an input's memory (in->in_place) are not state: a stage on the device of that memory */
 	const bool *res_now;               /* (archs round 9) nparams: the captured tensors held on the stage's device already (in->resident's row), or NULL */
 	const bool *dq_now;                /* (archs round 10) nparams: the block-quantised ones the stage's device holds dequantised (in->dequant's row), or NULL */
-	bool in_place_held;                /* (widen round 11) such results counted among the activations unless SKEIN_PLACE_IN_PLACE_FREE=1 */
 } pctx;
 
 /* the size of dimension `ax` of `s`: its declared size, the named bound, or what the actual input had, or the assumed extent */
@@ -164,7 +163,6 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 
 	memset(c, 0, sizeof *c);
 	c->in = in;
-	c->in_place_held = getenv("SKEIN_PLACE_IN_PLACE_FREE") == NULL;   /* (widen round 11: counted, as round 10; the plugin remakes its graph memory without them when it can, not always: llama-tiny held 75 KB over its estimate without) */
 	/* the extent of unknown dimensions: the largest actual input dimension that is unknown at build time, and the largest bound */
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		const sk_step *s = &p->steps[i];
@@ -649,7 +647,7 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
 	/* (widen round 11) a result written into an input's memory on its device is computed there: the ggml plugin binds it before it lays out the
 	 * graph (an optimizer's copies of the weights and moments made nothing), so it is no value of the graph's either */
 	if (is_output[slot] && pool_write(c, s, c->bytes_max[q])) { a->pstate += c->bytes_max[q]; a->pool += c->bytes_max[q]; }   /* (the pool, counted once as the input: it stays) */
-	if ((is_output[slot] && !pool_write(c, s, c->bytes_max[q])) || c->to_off[slot]) { a->state += in_place_write(c, slot) ? 0 : c->bytes_max[q]; a->outs += in_place_write(c, slot) && !c->in_place_held ? 0 : c->bytes_max[q]; }
+	if ((is_output[slot] && !pool_write(c, s, c->bytes_max[q])) || c->to_off[slot]) { a->state += in_place_write(c, slot) ? 0 : c->bytes_max[q]; a->outs += c->bytes_max[q]; }   /* (widen round 11: a result written into an input's memory counted among the activations too: the plugin remakes its graph memory without them when it can, not always: llama-tiny held 75 KB over its estimate without) */
 	if (is_output[slot] && c->in->in_place && c->in->in_place[slot]) a->pstate += c->bytes_max[q];   /* (written into an input's memory, on this device or in a GPU's memory a host stage reads: stays) */
 	if (c->host_stage && c->in->out_away && is_output[slot] && c->in->out_away[slot]) a->state += c->bytes_max[q];
 	if (c->out_res) {
@@ -657,7 +655,7 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
 		a->state += c->out_res[slot] - ip;
 		if (c->in_place_res) a->pstate += c->in_place_res[slot];   /* (written into an input's memory: that input stays) */
 		if (c->host_stage && c->away_res) a->state += c->away_res[slot];
-		a->outs += c->out_res[slot] - (c->in_place_held ? 0 : ip);
+		a->outs += c->out_res[slot];
 	}
 	if (c->bytes_max[q] > a->maxstep) a->maxstep = c->bytes_max[q];
 	if (c->cross_max[q] + a->outs > a->peak) a->peak = c->cross_max[q] + a->outs;
@@ -1014,7 +1012,7 @@ static uint64_t blk_x(const dpc *x, int d, size_t i, size_t j)
 static uint64_t part_ws(const dpc *x, const pl_place_in *in, uint32_t d, size_t i, size_t j, uint64_t walk, uint64_t ms)
 {
 	if (in->own_bytes) walk += in->own_bytes[d];   /* (widen round 15) the backend's own tensors, alive while the block runs (in the figure already) */
-	if (!in->graph_bytes || !in->graph_bytes[d] || getenv("SKEIN_PLACE_NO_PART_BOUND")) return walk;
+	if (!in->graph_bytes || !in->graph_bytes[d]) return walk;
 	const uint64_t rules = x->macts[i * x->M + j], fig = in->graph_bytes[d] + ms, w = fig > rules ? fig - rules : 0;
 	return w < walk ? w : walk;
 }
@@ -2030,7 +2028,7 @@ done_dp:
 				if (fig) {   /* (its figure covers every value the lowering makes: it takes the place of the walk's, xm, not added to it) */
 					const uint64_t rules = st[s].acts - xm;
 					uint64_t w = fig > rules ? fig - rules : 0;
-					if (!own && (w > xm || getenv("SKEIN_PLACE_NO_PART_BOUND"))) w = xm;
+					if (!own && w > xm) w = xm;
 					st[s].acts = laid ? fig : rules + w;
 					st[s].laid = laid;   /* (decision 45: the stage's own program laid out as it will be compiled is its working memory; the walk only until then) */
 					st[s].decomp = w;

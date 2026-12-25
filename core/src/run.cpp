@@ -1105,11 +1105,10 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 	for (size_t k = taken.size(); k-- > 0;) b->q.erase(b->q.begin() + (long)taken[k]);
 	/* (archs round 6) rows padded up to the next power of two (at most the cap): a decode step's compositions of 1..8 calls compile (a node: 650 ms
 	 * each) one plan per power of two, not one per count. Calls of one row and one token each (a decode step); the padding is copies of the first
-	 * call, its outputs made and dropped, so that a pass of 3 calls and a padding row is the pass of 4 (a copy writes the slot the first writes, the same values: rows do not depend on each other). SKEIN_BATCH_BUCKET=0: none */
-	static const bool bucket_off = getenv("SKEIN_BATCH_BUCKET") && !strcmp(getenv("SKEIN_BATCH_BUCKET"), "0");
+	 * call, its outputs made and dropped, so that a pass of 3 calls and a padding row is the pass of 4 (a copy writes the slot the first writes, the same values: rows do not depend on each other) */
 	const size_t real = ms.size();
 	size_t padded = 0;
-	if (real > 1 && !bucket_off && total == (int64_t)real && tokens == total && batch_info(g).pad_ok) {
+	if (real > 1 && total == (int64_t)real && tokens == total && batch_info(g).pad_ok) {
 		int64_t bk = 1;
 		while (bk < total) bk *= 2;
 		if (bk <= b->max_rows) padded = (size_t)(bk - total);

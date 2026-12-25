@@ -36,7 +36,7 @@ constexpr int SCRATCH_SLOTS = VIS_SCRATCH_SLOTS;
 /* (widen round 14) attention_grad's pass 2: a block per 64 keys of a key head looped over its G query heads, one after another: SmolLM2's 9 query
  * heads on 3 key heads at 4 x 1024 tokens gave 192 blocks of 3 query heads each, 2 a multiprocessor, the longest (the first keys, seen by every
  * query) 3 times as long as the GPU's other work. Grouped heads now go a block per query head, the G partials summed after (scratch) */
-int ag_splits(const VisOp &o) { return o.Hk > 0 && o.Hq / o.Hk > 1 && !getenv("SKEIN_GGML_NO_ATTN_GRAD_SPLIT") ? (int)(o.Hq / o.Hk) : 1; }
+int ag_splits(const VisOp &o) { return o.Hk > 0 && o.Hq / o.Hk > 1 ? (int)(o.Hq / o.Hk) : 1; }
 void scratch_need(const VisOp &o, size_t need[SCRATCH_SLOTS])
 {
 	for (int k = 0; k < SCRATCH_SLOTS; k++) need[k] = 0;

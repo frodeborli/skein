@@ -278,7 +278,7 @@ compiler forms and one written by hand in SkeinLang.
   Those figures include the copy of the whole result to the host, which hides most of the distance at prefill sizes: measured with
   one element fetched (2026-12-23, 16 heads over 8 of dimension 128) a causal prompt of 1000 tokens is 478 us in ggml's attention
   and 8565 us here on CUDA; one query over 4001 keys is 279 us against 187 us here (`docs/design/performance.md`).
-- **Shared subexpressions** (round 2, on by default; `SKEIN_NO_CSE=1` off): when a graph is bound, equal primitive operations of equal
+- **Shared subexpressions** (round 2): when a graph is bound, equal primitive operations of equal
   operands are one node (hash-consing in creation order: a recipe's per-layer `cast(positions)` is one cast). Only values: not the
   graph's inputs, constants, callbacks, external nodes, named operations (random bits, slot pools, loops), scatters and slice updates (a
   backend may write those in place), labelled nodes, nor a result the graph names (equal results under two names stay two).

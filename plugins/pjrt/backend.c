@@ -401,8 +401,7 @@ static const char *cache_dir(void)
 /* the serialized CompileOptionsProto (xla/pjrt/proto/compile_options.proto): executable_build_options (3) { num_replicas (4), num_partitions (5) },
  * and env_option_overrides (7): map<string, OptionOverrideProto { bool_field (2) }>, XLA's debug options by name (these replace the flags' values,
  * not the rest of DebugOptions). xla_allow_excess_precision false: a cast to BFloat16 or Float16 rounds inside a fusion too, as the reference's
- * definition says (XLA's default lets fused elementwise chains keep Float32); SKEIN_PJRT_EXCESS_PRECISION=1 gives XLA's default back (measurement). */
-static bool excess_precision(void) { const char *e = getenv("SKEIN_PJRT_EXCESS_PRECISION"); return e && *e == '1'; }
+ * definition says (XLA's default lets fused elementwise chains keep Float32). */
 static size_t pb_varint(uint8_t *o, uint64_t v) { size_t n = 0; do { o[n++] = (uint8_t)((v & 0x7f) | (v > 0x7f ? 0x80 : 0)); v >>= 7; } while (v); return n; }
 /* an entry of env_option_overrides: key => OptionOverrideProto { string_field (1) | bool_field (2) | int_field (3) } */
 static size_t option_override(uint8_t *o, const char *key, int kind, const char *sv, int64_t iv)
@@ -436,7 +435,7 @@ static size_t compile_options(uint8_t *o, int64_t replicas, int64_t partitions, 
 	eb[e++] = 0x28; e += pb_varint(eb + e, (uint64_t)partitions);
 	if (spmd) { eb[e++] = 0x30; eb[e++] = 1; eb[e++] = 0x98; eb[e++] = 0x01; eb[e++] = 1; }   /* use_spmd_partitioning (6), use_shardy_partitioner (19) */
 	o[n++] = 0x1a; n += pb_varint(o + n, e); memcpy(o + n, eb, e); n += e;
-	if (!excess_precision()) n += option_override(o + n, "xla_allow_excess_precision", 2, NULL, 0);
+	n += option_override(o + n, "xla_allow_excess_precision", 2, NULL, 0);
 	if (strcmp(platform, "cuda") == 0 && autotune_dir()) n += option_override(o + n, "xla_gpu_per_fusion_autotune_cache_dir", 1, autotune_dir(), 0);
 	if (det) n += option_override(o + n, "xla_gpu_exclude_nondeterministic_ops", 2, NULL, 1);   /* (the policy's deterministic: XLA's deterministic algorithms, scatters without atomics) */
 	return n;
@@ -543,7 +542,6 @@ static bool translate(plan *pl, const int32_t *alias, bool checks_only, hlo_modu
 	for (uint32_t i = 0; i < p->nsteps; i++) if (p->steps[i].kind == SK_STEP_OP && p->steps[i].op != SKOP_CONSTANT) steps[n++] = (int32_t)i;
 	hlo_opts ho;
 	memset(&ho, 0, sizeof ho);
-	ho.exact_half = !excess_precision();   /* (the translation's own excess precision off too: every BFloat16/Float16 result rounded) */
 	ho.unpack4 = true;   /* (XLA's host layout of 4-bit buffers is a byte per value: the packed bytes are passed instead) */
 	ho.dot_precision = pl->precv;
 	ho.dot_algorithms = true;
@@ -847,7 +845,7 @@ static sk_status pj_run(void *state, void *plan_, const DLManagedTensorVersioned
 	int32_t *alias = NULL;
 	for (uint32_t i = 0; i < no && st == SK_OK; i++) {
 		PT *d = pt_of(outputs[i]);
-		if (!d || getenv("SKEIN_PJRT_NO_DONATION")) continue;
+		if (!d) continue;
 		for (uint32_t k = 0; k < na; k++) {
 			const sk_step *a = &pl->p->steps[pl->hm.arg_slot[k]];
 			if (a->kind != SK_STEP_INPUT || pt_of(inputs[a->index]) != d || own[k] || d->dev != pl->dev) continue;
@@ -951,7 +949,6 @@ static bool fmha_ok(const sk_program *p, const sk_step *s, char *why, size_t why
 static bool scan_ok(const sk_step *s, char *why, size_t whylen)
 {
 	const sk_program *bp = s->body;
-	if (getenv("SKEIN_PJRT_NO_SCAN")) { if (why && whylen) snprintf(why, whylen, "SKEIN_PJRT_NO_SCAN: the unrolled loop"); return false; }
 	if (!bp) { if (why && whylen) snprintf(why, whylen, "a scan without its body"); return false; }
 	for (uint32_t i = 0; i < bp->nsteps; i++) {
 		const sk_step *q = &bp->steps[i];
@@ -971,7 +968,6 @@ static bool ctl_ok(const sk_step *s, char *why, size_t whylen)
 {
 	const sk_program *bp = s->body;
 	const char *what = s->op == SKOP_WHILE_LOOP ? "while_loop" : "cond";
-	if (getenv("SKEIN_PJRT_NO_CONTROL")) { if (why && whylen) snprintf(why, whylen, "SKEIN_PJRT_NO_CONTROL: libskein drives it"); return false; }
 	if (!bp) { if (why && whylen) snprintf(why, whylen, "a %s without its body", what); return false; }
 	for (uint32_t i = 0; i < bp->nsteps; i++) {
 		const sk_step *q = &bp->steps[i];
@@ -1030,7 +1026,6 @@ static bool fmha_ok(const sk_program *p, const sk_step *s, char *why, size_t why
 	const sk_step *q = &p->steps[s->operands[0]], *k = &p->steps[s->operands[1]], *v = &p->steps[s->operands[2]];
 	bool causal = false;
 	if (strcmp(platform, "cuda")) NOF("XLA compiles the decomposition (and fuses it)");
-	if (getenv("SKEIN_PJRT_NO_FMHA")) NOF("SKEIN_PJRT_NO_FMHA: the decomposition");
 	{	/* XLA 0.12 fails at run time on the cuDNN attention backward under its deterministic flags
 		   ("No serialized cuDNN graph with fingerprint"), so those flags get the decomposition. */
 		const char *xf = getenv("XLA_FLAGS");
@@ -1190,7 +1185,7 @@ static sk_status pj_run_async(void *state, void *plan_, const DLManagedTensorVer
 {
 	(void)state;
 	plan *pl = plan_;
-	if (pl->nmesh || getenv("SKEIN_PJRT_NO_ASYNC")) return SK_E_UNSUPPORTED;
+	if (pl->nmesh) return SK_E_UNSUPPORTED;
 	arun *a = calloc(1, sizeof *a);
 	*a = (arun){ plan_, params, inputs, scalars, outputs, done, pl->hm.nout, calloc(pl->hm.nout + 1, sizeof(bool)) };
 	for (uint32_t i = 0; i < a->nout; i++) a->was_null[i] = outputs[i] == NULL;

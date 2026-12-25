@@ -154,17 +154,14 @@ t('generator: prewarm() yields to a request: it waits for the Generator to be id
     check($made === 65 && $g->prewarmPlans === $made, "and it went on when the Generator was idle again: $made plans in all");
 });
 
-t('generator: prewarm is off with the option prewarm => false and with SKEIN_NO_PREWARM (ggml-cpu)', function () use ($prewarmLoop, $prewarmGen) {
+t('generator: prewarm is off with the option prewarm => false (ggml-cpu)', function () use ($prewarmLoop, $prewarmGen) {
     if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
     $off = $prewarmGen(['prewarm' => false]);
-    putenv('SKEIN_NO_PREWARM=1');
-    $env = $prewarmGen();
-    putenv('SKEIN_NO_PREWARM');
     Skein\setup_async(fn($s) => Fiber::suspend($s));
     $made = [];
-    $prewarmLoop([new Fiber(function () use ($off, $env, &$made) { $made = [$off->prewarm(), $env->prewarm()]; })]);
+    $prewarmLoop([new Fiber(function () use ($off, &$made) { $made = [$off->prewarm()]; })]);
     Skein\reset_async();
-    check($made === [0, 0] && $off->prewarmPlans === 0 && !$off->stats()['plans'] && !$env->stats()['plans'], 'no plan prepared: ' . json_encode($made));
+    check($made === [0] && $off->prewarmPlans === 0 && !$off->stats()['plans'], 'no plan prepared: ' . json_encode($made));
 });
 
 /* (issue #7, regression) without a pause target (pauseMs 0, the default) a prompt that runs while others decode does not read the batcher's pass

@@ -415,7 +415,7 @@ struct Gen {
 	 * and their constants once an element: measured on an RTX 3090 inside a captured run, 3.1 us a launch against 1.5 with one read
 	 * (the operations apart: 3.1). The loops over a row that share their trip (the first such loop's count and step, at most 16 elements a
 	 * thread) are written over `it`, the thread's it-th element; the reads go to a prologue as they are met (hoist_load), kept per operand
-	 * and index. SKEIN_KERNEL_NO_HOIST=1: as before (measuring). */
+	 * and index. */
 	bool hoist_on = false, in_dom = false;
 	int guarded = 0;   /* inside a branch of a concatenation or a padding */
 	int64_t dom_C = 0, dom_stride = 0, dom_P = 0;
@@ -1326,7 +1326,7 @@ struct Gen {
 				if (r->op != SKOP_WHERE || r->n != 3 || base(r->in[2]) != s.params[k] || (c && base(r->in[0]) != c)) { all = false; break; }
 				c = base(r->in[0]);
 			}
-			if (all && c && !ps.count(c) && per_row(c->t, ax.count(c) ? ax[c] : -1) == 1 && !getenv("SKEIN_KERNEL_NO_SKIP")) {
+			if (all && c && !ps.count(c) && per_row(c->t, ax.count(c) ? ax[c] : -1) == 1) {
 				taken = c;
 				for (uint32_t k = 0; k < s.nc; k++) roots[k] = s.roots[k]->in[1];
 			}
@@ -1618,7 +1618,7 @@ struct Gen {
 		{
 			bool tiled = false;
 			for (const sk_expr *x : order) if (x->op == SKOP_MATMUL || x->op == SKOP_SCAN) tiled = true;
-			hoist_on = !tiled && !getenv("SKEIN_KERNEL_NO_HOIST");
+			hoist_on = !tiled;
 			pro_at = body.size();
 		}
 		push();
@@ -1639,7 +1639,7 @@ struct Gen {
 		}
 		/* a row with no reductions or scans has independent elements: split over groups of about 16 elements a thread (a [4, 1024, 576] sum was
 		 * 4 groups of 256 threads, 0.76 ms; a short row stays one group) */
-		if (split && !nreductions && !nscans && !shared_bytes && !getenv("SKEIN_FUSE_NO_SPLIT")) {   /* (SKEIN_FUSE_NO_SPLIT=1: one group a row, as before) */
+		if (split && !nreductions && !nscans && !shared_bytes) {
 			int64_t per = (int64_t)T * 16, S0 = (W + per - 1) / per;
 			S = (int)std::max<int64_t>(1, std::min<int64_t>(S0, ((int64_t)1 << 30) / std::max<int64_t>(1, N)));
 		}
@@ -1983,8 +1983,8 @@ bool form_joined(sk_context *ctx, const std::vector<JoinPart> &parts, uint64_t s
 		note = "parts of different threads a group";
 		return false;
 	};
-	bool through = !getenv("SKEIN_KERNEL_NO_THROUGH");   /* (SKEIN_KERNEL_NO_THROUGH=1: the tiles' views as operands; measuring) */
-	if (through) { through = false; for (auto &v : views) if (!v.empty()) through = true; }
+	bool through = false;
+	for (auto &v : views) if (!v.empty()) through = true;
 	if (through && !form_all(true)) through = false;
 	if (!through && !form_all(false)) return false;
 	Gen &f = *gs.back();

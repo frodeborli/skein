@@ -346,7 +346,7 @@ sk_status n_compile(void *, const sk_program *p, const char *const *options, siz
 			o.u8(1); o.str(path); o.u64(off); o.u64(size); o.str(sample); o.str(full);
 			return SK_OK;
 		}
-		if (const sk_program *rc = getenv("SKEIN_NODE_NO_RECIPES") ? nullptr : sk_fold_recipe(pt)) {   /* (ternary round 5) */
+		if (const sk_program *rc = sk_fold_recipe(pt)) {   /* (ternary round 5) */
 			if (getenv("SKEIN_NODE_DEBUG")) fprintf(stderr, "skein node: captured tensor %u sent as its recipe (%u steps over %u tensors)\n", k, rc->nsteps, rc->nparams);
 			o.u8(2);
 			put_program(o, rc, remote_device(rc));
