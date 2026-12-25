@@ -77,7 +77,12 @@ typedef struct pl_target {
 	                             * graph at once (ggml's memory planner), so the placement runs it as several stages on the device */
 	uint32_t value_alignment;   /* (widen round 12) each value's memory rounded up to this many bytes on the device (sk_backend_device; 0 not known) */
 	bool emulated_f32;          /* its Float32 products above 'medium' are emulated (SK_DEVICE_EMULATED_F32_PRODUCTS): their temporaries are estimated */
-	uint64_t mem_seen;          /* (memory round) the device's free memory when an allocation of this plan failed, nothing of the plan held: the most this plan may use there (0: not seen) */
+	/* (cleanup 4) the device's room for this plan, set before each plan (placement.cpp set_rooms(), from memory.cpp device_room()): room, what the
+	 * plan's stages there, its backend's fixed part and its temporaries may take together: what is free on it now and what this plan's own stages
+	 * hold there (they go before the new ones are made), with the fixed part and the temporaries it holds already; 0: the backend does not say
+	 * what is free, the device's memory (less what the project's other graphs hold there) is the room. fixed and temps: the backend's figures
+	 * (0: not known; the first run measures them), counted in the plan's sum once a device */
+	uint64_t room, fixed, temps;
 	uint64_t plan_extra;        /* what the compiled stages of this placement need on this device beyond the plan's estimate (the backend's plan_memory, or
 	                             * what a compile that ran out of memory said it needs): reserved when planning again (0: none) */
 	void *user;                 /* libskein's backend record (NULL when simulated) */
@@ -88,7 +93,6 @@ typedef struct {
 	double link;                       /* host <-> device, B/s; 0: shares the host's memory */
 	double op_lat, run_ovh, hop_lat;   /* seconds: per operation, per run, per transfer */
 	double tput[3];                    /* matmul op/s for f32, f16, i8 */
-	double workspace;                  /* bytes the backend keeps on the device for itself (the profile's workspace_mb, else a default by kind) */
 	double opbw[SKOP_COUNT];           /* effective B/s of operations that differ from the plain bandwidth, 0: bw */
 	bool measured;
 } pl_prof;

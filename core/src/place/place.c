@@ -700,17 +700,22 @@ typedef struct {
 } pdev;
 
 
-/* the memory the plan's tensors may use on a device: a cap is the device memory the placement may take in total, so the backend's own
- * memory (the workspace) comes out of it as it comes out of what the device has */
-static uint64_t device_usable_ws(const pl_target *d, uint64_t cap, uint64_t reserve)
+/* (cleanup 4) what the plan's tensors may use on a device: its room (pl_target.room: what is free there now and what this plan's stages give back,
+ * with what the device holds for its backend; else its memory, less held: what the project's other graphs hold there), at most a cap (the device
+ * memory the project's graphs may take there in total: a user's, the project's budget; what the other graphs hold comes out of it), less what the
+ * device holds for its backend and the corrections of the estimate (reserve: the device's fixed part and temporaries, and plan_extra) */
+static uint64_t device_usable_ws(const pl_target *d, uint64_t cap, uint64_t held, uint64_t reserve)
 {
-	uint64_t have = d->mem_total ? (uint64_t)((double)d->mem_total * 0.96) : UINT64_MAX;
+	uint64_t have = d->room ? d->room : d->mem_total ? (d->mem_total > held ? d->mem_total - held : 0) : UINT64_MAX;
 
-	if (cap && cap < have) have = cap;
-	if (d->mem_seen && d->mem_seen < have) have = d->mem_seen;
+	if (cap) { uint64_t c = cap > held ? cap - held : 0; if (c < have) have = c; }
 	if (have == UINT64_MAX) return have;
 	return have > reserve ? have - reserve : 0;
 }
+
+/* (cleanup 4) what a device holds for its backend besides the plan (its fixed part and temporaries: the backend's figures) and what the compiled
+ * stages needed beyond the estimate: counted in the plan's sum there */
+static uint64_t device_reserve(const pl_target *d) { return d->fixed + d->temps + d->plan_extra; }
 
 
 static void fmt_bytes(char *o, size_t n, uint64_t b)
@@ -1523,21 +1528,19 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 
 		devs[nd].dev = in->devs[i];
 		pl_profile_for(in->devs[i], profdoc, &pr[nd], in->probe, in->ctx);
-		{ uint64_t ws = (pr[nd].workspace > 0 ? (uint64_t)pr[nd].workspace : 0) + in->devs[i]->plan_extra;   /* the profile's or the default, and what the compiled stages needed beyond the estimate */
-		devs[nd].usable = device_usable_ws(in->devs[i], in->caps ? in->caps[i] : 0, ws);
-		if (in->resident && devs[nd].usable != UINT64_MAX && !in->devs[i]->mem_seen) {   /* (archs round 9) weights held there for another graph of the project: they cost this plan
-			                                                     * nothing, and they take their part of the device's memory (or of its cap) whether this plan reads them or not */
-			uint64_t held = 0;
+		{ uint64_t ws = device_reserve(in->devs[i]), held = 0;
+		if (in->resident) {   /* (archs round 9) weights held there for another graph of the project: they cost this plan nothing, and they take their part of
+			               * the device's memory (or of its cap) whether this plan reads them or not (cleanup 4: what is free there now is without them) */
 			if (!forms) { forms = emalloc((in->p->nparams + 1) * sizeof(uint64_t)); held_forms(&c, forms); }
 			for (uint32_t k = 0; k < in->p->nparams; k++) if (in->resident[(size_t)i * in->p->nparams + k]) held += forms[k];
-			devs[nd].usable = devs[nd].usable > held ? devs[nd].usable - held : 0;
 		}
+		devs[nd].usable = device_usable_ws(in->devs[i], in->caps ? in->caps[i] : 0, held, ws);
 		devs[nd].workspace = ws;
 		for (int q = 0; q < ngroups; q++) if (!strcmp(phys_seen[q], in->devs[i]->phys)) g = q;
 		if (g < 0) { g = ngroups; phys_seen[ngroups] = in->devs[i]->phys; group_cap[ngroups] = UINT64_MAX; group_ws[ngroups] = 0; ngroups++; }
 		/* one physical device, several targets (ggml-cuda:0 and ggml-vulkan:0 on one card): one memory, the smallest size any of them reports
 		 * (they differ), less what each backend keeps there for itself */
-		{ uint64_t have = device_usable_ws(in->devs[i], 0, 0); if (have < group_cap[g]) group_cap[g] = have; group_ws[g] += ws; } }
+		{ uint64_t have = device_usable_ws(in->devs[i], 0, 0, 0); if (have < group_cap[g]) group_cap[g] = have; group_ws[g] += ws; } }
 		devs[nd].group = g; group[nd] = g;
 		nd++;
 	}
@@ -2201,12 +2204,9 @@ static void fl_run(fl_net *f, int s, int t)
 /* the memory the plan may use on device d of the input, and what its backend keeps there */
 static uint64_t usable_of(const pl_place_in *in, uint32_t d, uint64_t *ws_out)
 {
-	pl_prof pf;
-	uint64_t ws;
-	pl_profile_for(in->devs[d], in->profile, &pf, NULL, NULL);
-	ws = (pf.workspace > 0 ? (uint64_t)pf.workspace : 0) + in->devs[d]->plan_extra;
+	uint64_t ws = device_reserve(in->devs[d]);
 	if (ws_out) *ws_out = ws;
-	return device_usable_ws(in->devs[d], in->caps ? in->caps[d] : 0, ws);
+	return device_usable_ws(in->devs[d], in->caps ? in->caps[d] : 0, 0, ws);
 }
 
 typedef struct {

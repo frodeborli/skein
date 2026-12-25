@@ -41,7 +41,9 @@ echo "the plan's figure before it was compiled is what it holds: ", $d === 0 ? "
 echo "and what placement() said before the run: ", $before[0]['temporary'] === $after[0]['temporary'] ? "yes" : "no: " . $before[0]['temporary'] . " against " . $after[0]['temporary'], "\n";
 
 // a budget of exactly what the stage holds (weights, state, working memory, and what the backend keeps for itself): the whole graph on the card
-$need = $after[0]['weights'] + $after[0]['state'] + $after[0]['activations'] + $after[0]['workspace'];
+// (cleanup 4) what the backend keeps is the device's fixed part and temporaries as they are now (the stage's "fixed" and "temporaries": the run
+// measured its temporaries, and the plan's "workspace" is the figure it was made with, before), as a new plan counts them
+$need = $after[0]['weights'] + $after[0]['state'] + $after[0]['activations'] + $after[0]['temporaries'] + $after[0]['fixed'];
 foreach ([0 => 'exactly what the plan holds', -(1 << 20) => '1 MiB less'] as $delta => $what) {
     $q = new Project(backend: 'auto', options: ['devices' => ["ggml:$cuda" => (string)($need + $delta), 'ggml:ggml-cpu:0']]);
     $out = $host($q->compute($g, $in)[0]);

@@ -21,8 +21,10 @@ $devices = ["ggml:$cuda", 'ggml:ggml-cpu:0'];
 // what the card holds of it without a budget, and a budget with room for one of the two weights
 $free = new Project(backend: 'auto', options: ['devices' => $devices]);
 $free->compute($g, $in);
+/* (cleanup 4) what the card holds for ggml beside the plans as it is after the run (the stage's "fixed" and "temporaries", measured: the run grew
+ * them; its "workspace" is the figure the plan was made with, before), which a budget counts */
 $st = array_values(array_filter($free->placement($g)['stages'], fn($s) => $s['target'] === "ggml:$cuda"));
-$whole = $st[0]['weights'] + $st[0]['state'] + $st[0]['activations'] + $st[0]['workspace'];
+$whole = $st[0]['weights'] + $st[0]['state'] + $st[0]['activations'] + $st[0]['temporaries'] + $st[0]['fixed'];
 echo "without a budget: ", count($free->placement($g)['stages']) === 1 && $st ? "all on the card" : "not all on the card", "\n";
 $p = new Project([$cuda => ['budget' => (string)($whole - 48 * 1048576)], 'ggml:ggml-cpu:0']);
 $p->add($g, name: 'm', rank: 'normal', backend: 'auto', options: ['devices' => $devices]);

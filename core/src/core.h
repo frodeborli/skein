@@ -237,6 +237,10 @@ uint64_t host_memory_cap();
 uint64_t host_memory_machine();
 uint64_t host_memory_left(bool trim);
 uint64_t host_memory_total();
+/* (memory.cpp, cleanup 4) a device's memory now, by its backend (sk_backend.device_memory): free_now 0 where not known or not asked (free_now:
+ * a driver call); temporaries and fixed 0 where the backend cannot say. The placement's room on a device is free_now and what its own stages there give back (placement.cpp set_rooms()) */
+struct DeviceRoom { uint64_t free_now = 0, temporaries = 0, fixed = 0; };
+DeviceRoom device_room(const BackendRec *be, const char *device, bool free_now);
 /* be's devices in this libskein's layout of sk_backend_device (its devices() through struct_size: the fields a plugin built before them lacks
  * are 0); the array is the plugin's, or this thread's copy until the next call for be on this thread. A device of host memory of this
  * process (kind cpu, not a node's or an rpc server's) has at most host_memory_total() as its memory_bytes (cleanup round 1: the plugin

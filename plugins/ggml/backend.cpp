@@ -233,6 +233,7 @@ static ggml_backend_t probe_backend(int d)
 	backend_of(d);
 	return devs[d].probe_be;
 }
+uint64_t dev_free(int d);
 ggml_backend_t backend_of(int d)
 {
 	std::lock_guard<std::mutex> g(mu);
@@ -8497,7 +8498,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 	return GGML_STATUS_SUCCESS;
 }
 
-sk_status oom(const Plan *pl, const char *what);
+sk_status oom(const Plan *pl, const char *what, uint64_t more = 0);
 /* (round 96) the value of a Tr::host_scalar() step at this run */
 int64_t read_i64(const DLManagedTensorVersioned *t);
 bool scalar_value(const sk_program *p, Plan *pl, int32_t k, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, int64_t &v, int depth = 0)
@@ -9362,12 +9363,12 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 	return st;
 }
 
-sk_status oom(const Plan *pl, const char *what);
+sk_status oom(const Plan *pl, const char *what, uint64_t more);
 
 /* (issue #6) a run whose device memory ran out inside ggml-cuda (its pool of temporary memory growing: cuMemCreate, cudaMalloc; its CUDA graphs) is
  * an out of memory error of the plan, not an abort of the process: ggml-cuda's CUDA_CHECK logs "CUDA error: out of memory" and aborts, and the abort
  * callback throws instead while a run is on the stack. The failed allocation left ggml's pool as it was. The caller sees DoesNotFitException (or
- * the program is placed again with what is free now: free_stale) */
+ * the program is placed again with what is free now: g_device_memory()) */
 sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs, bool may_defer = false)
 {
 	tl_running = true; tl_cuda_oom = false;
@@ -9390,16 +9391,8 @@ sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, cons
 
 /* ---- the backend ---- */
 
-std::atomic<bool> free_stale{false};   /* (memory round) set by oom(), cleared when the next compile begins */
-
 sk_status g_devices(void *, const sk_backend_device **out, size_t *count)
 {
-	if (free_stale) {   /* (memory round) a compile ran out of memory and the next has not begun: the free memory as it is now, which the placement plans again with (reading it costs a driver call: not every time) */
-		for (size_t i = 0; i < dev_list.size() && i < devs.size(); i++) {
-			size_t fr = 0, tot = 0;
-			if (devs[i].dev && !devs[i].unified) { ggml_backend_dev_memory(devs[i].dev, &fr, &tot); dev_list[i].free_memory = fr; }
-		}
-	}
 	*out = dev_list.data();
 	*count = dev_list.size();
 	return SK_OK;
@@ -9664,7 +9657,7 @@ bool order_for_memory(Plan *pl)
 uint64_t plan_need(const Plan *pl);
 static uint64_t vis_scratch(const Plan *pl);
 static uint64_t plan_values(const Plan *pl);
-sk_status oom(const Plan *pl, const char *what);
+sk_status oom(const Plan *pl, const char *what, uint64_t more);
 sk_status oom_temps(const Plan *pl, uint64_t more, uint64_t free);
 
 /* (ternary round 12, issue #7) What a graph's operations take on ggml-cuda besides its values, at most: memory taken during a run and kept.
@@ -10256,13 +10249,16 @@ static sk_status compile_back(std::unique_ptr<Plan> &pl)
 		if (!ggml_gallocr_reserve(pl->alloc->ga, pl->gf)) return oom(pl.get(), "the graph's values");
 	}
 	if (devs[dev].cuda) {   /* (ternary round 12) its temporaries: refused here, before a run, if the device has not the memory the pools would grow by */
-		/* (cleanup 3: the growth of the bound over the largest let compile, as before; what the device holds is reported by plan_temps(), and the
-		 * refusal against the device's room moves to the core, cleanup 4) */
+		/* (cleanup 3: the growth of the bound over the largest let compile; what the device holds is reported by plan_temps()) against what is
+		 * free there, within the project's budget (sk_host_api.device_memory_left; cleanup 4: the budget too). The refusal says what the plan needs
+		 * with that growth, so the placement plans again with it */
 		const uint64_t need = pl->temp_bytes > devs[dev].temp_high ? pl->temp_bytes - devs[dev].temp_high : 0;
-		size_t fr = 0, tot = 0;
-		ggml_backend_dev_memory(devs[dev].dev, &fr, &tot);
-		if (pl->temp_test > 0) fr = std::min<size_t>(fr, (size_t)pl->temp_test);
-		if (need && (uint64_t)fr < need) return oom_temps(pl.get(), need, fr);
+		if (need) {   /* (only then: most plans grow no temporaries) */
+			uint64_t fr = dev_free(dev);
+			if (host->struct_size >= offsetof(sk_host_api, device_memory_left) + sizeof host->device_memory_left && host->device_memory_left) fr = std::min(fr, host->device_memory_left("ggml", devs[dev].name.c_str()));
+			if (pl->temp_test > 0) fr = std::min<uint64_t>(fr, (uint64_t)pl->temp_test);
+			if (fr < need) return oom_temps(pl.get(), need, fr);
+		}
 		devs[dev].temp_high = std::max(devs[dev].temp_high, pl->temp_bytes);
 	}
 	if (getenv("SKEIN_GGML_MEMDUMP")) {   /* (debug) the graph's values alive at the peak of a walk in node order (views: their source's) */
@@ -10320,7 +10316,6 @@ static sk_status compile_back(std::unique_ptr<Plan> &pl)
 
 sk_status g_compile(void *, const sk_program *p, const char *const *options, size_t n, void **plan_out)
 {
-	free_stale = false;
 	char why[400] = "";
 	int dev = option_device(options, n);
 	if (dev == -2) return SK_E_DEVICE;
@@ -10338,7 +10333,6 @@ sk_status g_compile(void *, const sk_program *p, const char *const *options, siz
 /* sk_backend.compile_begin, compile_finish (decision 45): see compile_front() */
 sk_status g_compile_begin(void *, const sk_program *p, const char *const *options, size_t n, void **plan_out)
 {
-	free_stale = false;
 	char why[400] = "";
 	int dev = option_device(options, n);
 	if (dev == -2) return SK_E_DEVICE;
@@ -10357,7 +10351,6 @@ sk_status g_compile_finish(void *, void *plan)
 {
 	Plan *raw = (Plan *)plan;
 	if (!raw->begun) return SK_OK;
-	free_stale = false;
 	DevLock dl(raw->dev);
 	std::lock_guard<std::recursive_mutex> lk(g_mu);
 	std::unique_ptr<Plan> pl(raw);
@@ -11095,6 +11088,22 @@ sk_status g_plan_memory_kinds(void *, void *plan, sk_plan_memory *out)
 	return SK_OK;
 }
 
+/* (cleanup 4) sk_backend.device_memory: what is free on a device now (when asked: dev_free()), and the
+ * device's temporaries and fixed part as plan_memory_kinds() reports them (ggml-cuda measured, the others not known; ggml-cpu's fixed part none) */
+sk_status g_device_memory(void *, const char *device, uint64_t *free_now, uint64_t *temporaries, uint64_t *fixed)
+{
+	if (free_now) *free_now = 0;
+	*temporaries = *fixed = SK_MEMORY_UNKNOWN;
+	for (size_t i = 0; i < devs.size(); i++) {
+		if (!device || devs[i].name != device) continue;
+		if (free_now) *free_now = dev_free((int)i);
+		if (devs[i].cuda) *temporaries = dev_temps((int)i);
+		*fixed = devs[i].cpu ? 0 : devs[i].fixed;
+		return SK_OK;
+	}
+	return fail(SK_E_DEVICE, "ggml: no device '%s'", device ? device : "");
+}
+
 /* (archs round 10) sk_backend.weight_as_is: ggml-cpu multiplies a block type as it is where cpu_dot_q8() says so (its products of a Q8_1
  * activation; the others are dequantised to Float32 when the plan is made), the GPUs every block type they have a product for */
 int32_t g_weight_as_is(void *, const char *device, int32_t dtype, const sk_program *p)
@@ -11136,17 +11145,16 @@ sk_status g_release_working(void *, void *plan)
 /* the graph's values live in the device's one graph buffer, which each plan on the device uses in turn (SharedAlloc) */
 sk_status g_plan_memory_shared(void *, void *plan, uint64_t *bytes) { *bytes = plan_values((Plan *)plan); return SK_OK; }
 
-/* a plan that did not fit its device: out of memory, with what it needs as the error's detail ({"needs": bytes}: placement plans again with it) */
-sk_status oom(const Plan *pl, const char *what)
+/* a plan that did not fit its device: out of memory, with what it needs (and `more` it would grow its device's temporaries by) as the error's detail ({"needs": bytes}: placement plans again with it) */
+sk_status oom(const Plan *pl, const char *what, uint64_t more)
 {
 	char msg[300], detail[80];
-	uint64_t need = plan_need(pl);
+	uint64_t need = plan_need(pl) + more;
 	snprintf(msg, sizeof msg, "ggml: no memory on %s for %s (the program needs %.2f GB there, of which the values its graph computes take %.2f GB)", devs[pl->dev].name.c_str(), what,
 		need / 1073741824.0, pl->compute_bytes / 1073741824.0);
 	snprintf(detail, sizeof detail, "{\"needs\":%llu}", (unsigned long long)need);
 	if (getenv("SKEIN_GGML_TRACE")) fprintf(stderr, "ggml plugin: %s\n", msg);
 	host->fail_detail(SK_E_OUT_OF_MEMORY, msg, detail);
-	free_stale = true;
 	return SK_E_OUT_OF_MEMORY;
 }
 
@@ -11162,11 +11170,10 @@ sk_status oom_temps(const Plan *pl, uint64_t more, uint64_t free)
 		else snprintf(b[i], sizeof b[i], "%.0f MB", v[i] / 1048576.0);
 	snprintf(msg, sizeof msg, "ggml: no memory on %s for its operations' temporaries: they would grow the device's by %s (%s at most for this program), "
 		"%s is free (the program's weights and values take %s there besides)", devs[pl->dev].name.c_str(), b[0], b[1], b[2], b[3]);
-	snprintf(detail, sizeof detail, "{\"needs\":%llu,\"temporaries\":%llu,\"temporaries_growth\":%llu,\"free\":%llu}", (unsigned long long)need,
+	snprintf(detail, sizeof detail, "{\"needs\":%llu,\"temporaries\":%llu,\"temporaries_growth\":%llu,\"free\":%llu}", (unsigned long long)(need + more),   /* (what placement plans again with: the program and the growth) */
 		(unsigned long long)pl->temp_bytes, (unsigned long long)more, (unsigned long long)free);
 	if (getenv("SKEIN_GGML_TRACE")) fprintf(stderr, "ggml plugin: %s\n", msg);
 	host->fail_detail(SK_E_OUT_OF_MEMORY, msg, detail);
-	free_stale = true;
 	return SK_E_OUT_OF_MEMORY;
 }
 
@@ -11239,6 +11246,22 @@ uint64_t proc_used(int d)
 		return UINT64_MAX;
 	}
 	return UINT64_MAX;
+}
+
+/* (cleanup 4) what is free on device d now: NVML's count for a card it has (about 7 us), else ggml's (ggml-cuda: cudaMemGetInfo, about 1 ms once the
+ * context has run work: it waits for the device; 7 us idle, RTX 3090). The room of every run's plan reads it: grad_fd.phpt's 12919 plans took
+ * 14 s longer through cudaMemGetInfo. 0: not known (a unified device: its memory is the host's) */
+uint64_t dev_free(int d)
+{
+	struct Mem { unsigned long long total, free, used; };   /* (nvmlMemory_t) */
+	typedef int (*mem_fn)(void *, Mem *);
+	static mem_fn mem = [] { void *nvml = nvml_lib(); return nvml ? (mem_fn)dlsym(nvml, "nvmlDeviceGetMemoryInfo") : nullptr; }();
+	if (d < 0 || (size_t)d >= devs.size() || !devs[d].dev || devs[d].unified) return 0;
+	Mem m;
+	if (mem && devs[d].nvml && mem(devs[d].nvml, &m) == 0) return (uint64_t)m.free;
+	size_t fr = 0, tot = 0;
+	ggml_backend_dev_memory(devs[d].dev, &fr, &tot);
+	return fr;
 }
 
 std::string phys_of(const char *pci)
@@ -11338,6 +11361,10 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 		if (x.cuda && props.device_id) x.nvml = nvml_dev(props.device_id);
 		if (kind == "rpc") x.phys = std::string("rpc://") + (ggml_backend_dev_description(d) ? ggml_backend_dev_description(d) : "") + "#" + std::to_string(idx);   /* (its server: SKEIN_DEVICES names it rpc://host:port) */
 		devs.push_back(x);
+		/* (cleanup 4) ggml-cuda's fixed part from the start: ggml_backend_dev_memory() above made the device's CUDA context, which is most of it, so a
+		 * placement before the device's backend is made counts it (backend_of() measures it again then). Else a budget planned before the first
+		 * compile had the context's 300 MB in the plan's room, and the next plan, with it measured, did not */
+		if (devs.back().cuda) devs.back().fixed = proc_used((int)devs.size() - 1);
 	}
 	/* ggml's registry unloads its backend libraries at exit, under the threads that the GPU drivers keep running: the process then crashes on the
 	 * way out. Pin them (and the drivers) for the life of the process. */
@@ -11382,6 +11409,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	b.compile = g_compile;
 	b.compile_begin = g_compile_begin;
 	b.transfer_revision = 2;   /* (2: compiler round 11, a device tensor is read to the host through the pinned slots: staged_get()) */
+	b.device_memory = g_device_memory;
 	b.compile_finish = g_compile_finish;
 	b.free_plan = g_free;
 	b.run = g_run;

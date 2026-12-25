@@ -281,8 +281,9 @@ typedef struct sk_host_api {
 	uint64_t (*host_memory_left)(void);
 	/* (tp round 1) the bytes a plan being compiled on this thread may still allocate on a device (backend name, the backend's device name) under
 	 * the budget of the project it is compiled for: the budget of the device's physical device less what the project's graphs hold there;
-	 * UINT64_MAX: no budget. A backend checks the weights it is about to allocate against it before it allocates them: a budget is a limit
-	 * on what the process takes from the device (on a GPU shared with other processes, more than the budget may well be free) */
+	 * UINT64_MAX: no budget. A backend checks the weights and the temporaries it is about to allocate against it (and against what is free on
+	 * the device: its own reading) before it allocates them: a budget is a limit on what the process takes from the device (on a GPU shared with
+	 * other processes, more than the budget may well be free) */
 	uint64_t (*device_memory_left)(const char *backend, const char *device);
 } sk_host_api;
 
@@ -454,6 +455,12 @@ typedef struct sk_backend {
 	 * path changes speed. The rates libskein measures over it and remembers (a placement's link, up and down) are kept under this number,
 	 * so a rate measured with another path is not read: it is measured again. 0 or absent: unversioned (remembered as before). */
 	uint32_t transfer_revision;
+	/* Optional (cleanup 4): a device's memory as it is now, read when asked (a placement asks before a run's plan, not at every run): *free_now the
+	 * bytes free on it (0: not known; free_now NULL: not asked, reading it is a driver call: a backend reads it the cheapest way it has),
+	 * *temporaries and *fixed what it holds for the temporaries of its plans' runs and for the backend itself (sk_plan_memory's fields, the
+	 * device's figures, no plan needed; SK_MEMORY_UNKNOWN where the backend cannot say). libskein's room for a plan (memory.cpp device_room()) is
+	 * what is free and what the plan's own stages there give back; without the function, the device's memory */
+	sk_status (*device_memory)(void *state, const char *device, uint64_t *free_now, uint64_t *temporaries, uint64_t *fixed);
 } sk_backend;
 
 typedef struct sk_plan_memory {

@@ -26,7 +26,14 @@ $t = fn(int $n) => Buffer::fromString(pack('q*', ...array_map(fn($i) => ($i * 37
  * one plan over both, for both: that plan has a stage on one device only, so the other device (whose workspace is smaller, or none) was
  * given the first's workspace as room for weights, and held all twelve layers ("1 stages with weights"). The test passed in the gates
  * through what earlier runs had left in the shared cache directory, and failed with an empty one */
-$ws = fn(string $d) => max(array_map(fn($s) => $s['workspace'] ?? 0, (new Project(backend: 'auto', options: ['devices' => ["ggml:$d"]]))->placement($mk(1), ['t' => $t(1)])['stages']));
+/* (cleanup 4) asked after a run of the model on the device: a stage's workspace is what the card holds for ggml beside the plans, its fixed part
+ * and temporaries as measured (ggml-cuda's pools and cuBLAS's workspace grow at a plan's first runs), and a cap counts them; asked before any
+ * run, the temporaries the first graph's runs then took came out of the 36 MB of room */
+$ws = function (string $d) use ($mk, $t) {
+    $o = ['devices' => ["ggml:$d"]];
+    @(new Project(backend: 'auto', options: $o))->compute($mk(64), ['t' => $t(64)]);
+    return max(array_map(fn($s) => $s['workspace'] ?? 0, (new Project(backend: 'auto', options: $o))->placement($mk(1), ['t' => $t(1)])['stages']));
+};
 $room = 36 * 1048576;   // 9 of the 12 layers a device: the model needs both, and the second graph has room beside the first's weights
 $p = new Project(backend: 'auto', options: ['devices' => ["ggml:$g0" => $ws($g0) + $room, "ggml:$g1" => $ws($g1) + $room]]);
 $ref = new Project(backend: 'reference');

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /* The performance profile of the targets: what the placement uses to estimate time. A JSON document written by bin/skein-profile:
  * {"fingerprint": ..., "devices": {"<backend>:<device>": {"bw_gbps", "link_gbps", "op_latency_us", "run_overhead_us", "hop_latency_us",
- * "matmul_gflops": {"f32", "f16", "i8"}, "op_gbps": {...}, "workspace_mb"}}}. Profiles of earlier versions keyed devices by the device
+ * "matmul_gflops": {"f32", "f16", "i8"}, "op_gbps": {...}}}} (an earlier "workspace_mb" is not read: cleanup 4, what a device
+ * holds for its backend is the backend's measure, sk_backend.device_memory). Profiles of earlier versions keyed devices by the device
  * name alone ("reference" for the reference backend): that key is read too. A target without an entry is measured the first time a placement
  * uses it (memory bandwidth, Float32 and Float16 products, the cost of a run, the host link: placement.cpp's probe_target, remembered in the
  * cache directory); what that cannot measure keeps the defaults by kind. */
@@ -39,15 +40,6 @@ static void defaults(const pl_target *d, pl_prof *p)
 	}
 	if (d->link_gbps > 0) p->link = d->link_gbps * 1e9;
 	if (d->unified || d->host) p->link = 0;
-	/* what the backend keeps on the device for itself (context, arenas, workspaces) when the profile has no measurement (bin/skein-profile measures
-	 * it: measured earlier: CUDA about 540 MB, Vulkan about 480 MB on an RTX 3090); none for the host and for simulated devices */
-	switch (d->kind) {
-	case PL_CUDA: case PL_HIP: p->workspace = 544.0 * 1048576.0; break;
-	case PL_VULKAN: p->workspace = 480.0 * 1048576.0; break;
-	case PL_METAL: p->workspace = 256.0 * 1048576.0; break;
-	default: p->workspace = 0;
-	}
-	if (d->simulated || d->host) p->workspace = 0;
 }
 
 static void apply(const skj *e, pl_prof *p, bool graphs)
@@ -74,7 +66,6 @@ static void apply(const skj *e, pl_prof *p, bool graphs)
 			if (op >= 0 && v->kind == SKJ_NUM && v->num > 0) p->opbw[op] = v->num * 1e9;
 		}
 	}
-	if (skj_get(e, "workspace_mb")) p->workspace = num(e, "workspace_mb", 0) * 1048576.0;   /* measured, or given (0 included) */
 	p->measured = true;
 }
 

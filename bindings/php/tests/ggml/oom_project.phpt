@@ -1,6 +1,7 @@
 --TEST--
-out of memory (memory round): what a project's device has free, seen when one of its graphs ran out of memory there, is the most all the project's graphs plan
-with on that device: the project's other graphs do not run out of memory there again (before: the lowered cap was the failed plan's), until a graph of the project is released
+out of memory (memory round, cleanup 4): a project's graphs plan with what the card has free when each plan is made: with the card held by another
+allocation, none of them runs out of memory there (before cleanup 4: the first ran out once, and the project remembered the free memory it saw then
+as the most its graphs planned with, until a graph of the project was released), and a graph made after the card is free again goes there
 --SKIPIF--
 <?php require __DIR__ . '/oom.inc'; echo oom_skip(); if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [])) echo 'skip needs ggml-cpu:0'; ?>
 --INI--
@@ -41,4 +42,4 @@ first: 1024 on ggml:ggml-cpu:0
 second: 1024 on ggml:ggml-cpu:0
 third: 1024 on ggml:ggml-cpu:0
 released: 1024 on ggml:ggml-cuda:0
-ran out of memory on the card 1 time(s)
+ran out of memory on the card 0 time(s)

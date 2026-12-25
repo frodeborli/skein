@@ -576,8 +576,9 @@ SK_API void sk_free_string(char *s);
 
 /* Placement: a graph whose backend spec lists devices (spec->devices, or the option "devices": a list of targets, or a map of targets
  * to memory caps; a target is "<backend>:<device>", or a device of spec->backend) runs as stages, each on its target. A cap is the device memory
- * the placement may take in total: the backend's own memory (context, arenas: the profile's "workspace_mb", measured by bin/skein-profile, else
- * 544 MB for CUDA and HIP, 480 MB for Vulkan, 256 MB for Metal, none for the host) comes out of it. A state that a run writes into the memory it
+ * the placement may take in total: what the device holds for its backend (its fixed part, a CUDA context, and its temporaries: the backend's
+ * measures, sk_backend.device_memory; none where it cannot say) comes out of it. A run's plan takes at most what is free on the device when it is
+ * made and what its own earlier stages there give back. A state that a run writes into the memory it
  * read it from (a key/value cache given as the output of itself) is updated in place on its stage's device: keep it there (the "inputs" of the
  * plan say where each input is read), and a one-stage plan runs as its backend runs (in-place caches, CUDA graphs). Options:
  * "placement" (auto | pipeline | single | replicate), "dimensions" (name => [min, opt, max]), "pins" (operation => target),

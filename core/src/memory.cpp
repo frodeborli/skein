@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /* Memory: what the process may hold of host memory, and what it may still take. The one owner of these figures (cleanup round 1): the
  * placement plans a host target against host_memory_cap(), refuses a plan whose host stages need more than host_memory_left(), and the
- * device lists (backend_devices(), sk_devices()), a project's host device and the reference backend's size check read them here. */
+ * device lists (backend_devices(), sk_devices()), a project's host device and the reference backend's size check read them here.
+ * And a device's room for a plan (cleanup 4, device_room()): what is free on it now, read when a plan is made, and what the device holds for its
+ * backend besides the plans (temporaries, fixed part), the backend's figures. */
 #include "core.h"
 #include <algorithm>
 #include <atomic>
@@ -206,5 +208,20 @@ uint64_t host_memory_machine() { const uint64_t t = host_total(); return t == UI
 
 /* (archs round 10) sk_host_api.host_memory_left */
 uint64_t host_memory_left_api(void) { return host_memory_left(false); }
+
+/* (cleanup 4) device's memory as its backend has it now: free (0: not known: a backend without sk_backend.device_memory, a device of host memory;
+ * not read unless free_now: a driver call, made only for a run's plan), its temporaries and fixed part (0 where the backend cannot
+ * say: the first run measures them). One reader, asked before each plan */
+DeviceRoom device_room(const BackendRec *be, const char *device, bool free_now)
+{
+	DeviceRoom r;
+	uint64_t fr = 0, te = SK_MEMORY_UNKNOWN, fx = SK_MEMORY_UNKNOWN;
+	if (!be || !device || be->b.struct_size < offsetof(sk_backend, device_memory) + sizeof be->b.device_memory || !be->b.device_memory) return r;
+	if (be->b.device_memory(be->b.state, device, free_now ? &fr : nullptr, &te, &fx) != SK_OK) { clear_error(); return r; }
+	r.free_now = fr;
+	r.temporaries = te == SK_MEMORY_UNKNOWN ? 0 : te;
+	r.fixed = fx == SK_MEMORY_UNKNOWN ? 0 : fx;
+	return r;
+}
 
 } // namespace sk

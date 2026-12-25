@@ -1018,6 +1018,42 @@ static bool stage_fit(PPlan *pl, const AllowCtx &ac, const pl_plan_out &out, con
 static uint64_t extent_bucket(uint64_t e) { uint64_t b = 1; while (b < e) b <<= 1; return b; }   /* (memory round) the size bucket measured temporary memory is kept for */
 
 extern thread_local int tl_making_placement;
+/* (cleanup 4) the room of target t for a plan of pl (pl_target.room): on a device whose backend says what is free (sk_backend.device_memory), what is
+ * free on its card now (the most any target there says), what pl's stages there hold now (they are given back before the new ones are made:
+ * make_placement(); the weights other graphs hold too are not given back, ps.reused) and what the card holds for its backends (fixed parts and
+ * temporaries, measured: they are not free, and the plan's sum counts them). 0 elsewhere (host memory, a simulated device, a backend that does not
+ * say): the device's memory is the room. Read again before every plan of a run: one owner of "what this plan may use there", in place of a
+ * fraction of the device's memory and of a free figure remembered from an earlier failure */
+static uint64_t room_of(PPlan *pl, const pl_target *t)
+{
+	if (!t->user || t->simulated || t->host || t->unified) return 0;
+	uint64_t fr = 0, kept = 0, own = 0;
+	for (auto &x : pl->targets) {
+		if (!x->user || x->simulated || strcmp(x->phys, t->phys)) continue;
+		const DeviceRoom r = device_room((const BackendRec *)x->user, x->device, true);
+		fr = std::max(fr, r.free_now);
+		kept += r.fixed + r.temporaries;
+	}
+	if (!fr) return 0;
+	for (uint32_t i = 0; i < pl->out.n && i < pl->stages.size(); i++) {
+		Stage *sg = pl->stages[i].get();
+		const pl_stage &ps = pl->out.st[i];
+		uint64_t need = 0;
+		if (!sg || ps.host_take || !sg->plan || !ps.dev || strcmp(ps.dev->phys, t->phys) || !sg->be->b.plan_memory || sg->be->b.plan_memory(sg->be->b.state, sg->plan, &need) != SK_OK) { clear_error(); continue; }
+		own += need - std::min(need, ps.reused);
+	}
+	return fr + own + kept;
+}
+static void set_rooms(PPlan *pl, const std::vector<pl_target *> &devs, bool live)
+{
+	for (pl_target *t : devs) {
+		const DeviceRoom r = t->user && !t->simulated ? device_room((const BackendRec *)t->user, t->device, false) : DeviceRoom();
+		t->fixed = r.fixed;
+		t->temps = r.temporaries;
+		t->room = live ? room_of(pl, t) : 0;
+		if (t->room && getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: %s: room %" PRIu64 " bytes (fixed %" PRIu64 ", temporaries %" PRIu64 ")\n", t->name, t->room, t->fixed, t->temps);
+	}
+}
 sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, pl_plan_out &out, AllowCtx &ac, pl_place_in &in, std::vector<uint64_t> &caps, int mode,
 	std::vector<int64_t> &dmax, std::vector<int64_t> &dtyp)
 {
@@ -1027,6 +1063,7 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 	caps.clear();
 	for (size_t i = 0; i < pl->targets.size(); i++) if (!pl->targets[i]->failed) { ac.devs.push_back(pl->targets[i].get()); caps.push_back(pl->caps[i]); }
 	if (ac.devs.empty()) return pfail(SK_E_DEVICE, "Every target of the placement failed at run time (%zu of them): there is nothing left to run on", pl->targets.size());
+	set_rooms(pl, ac.devs, tl_making_placement > 0);   /* (cleanup 4: a run's plan, on what is free now; a report or an estimate, on the devices' memory) */
 	/* (widen round 10) a host target: what the process may take, and the program's inputs already in host memory (counted by the plan as the
 	 * stage's state). (widen round 11) The plan is made against the cgroup's limit, so that it is the same on every run of one program under one
 	 * cap; what the process still has (host_memory_left()) only refuses a plan whose host stages need more (below) */
@@ -2153,26 +2190,6 @@ void probe_target(void *ctx, pl_target *t)
 }
 
 
-/* (memory round) a compile that ran out of memory on a device: what the device has free now, with nothing of this plan on it, is the most the plan may
- * use there (other processes, other plans of the project hold the rest). Every target on that card. Returns how many targets it lowered (0: it was
- * known already, or the device is host memory, or its backend does not say) */
-static int lower_to_free(PPlan *pl, pl_target *t)
-{
-	if (!t->user || t->host || t->unified) return 0;
-	const sk_backend_device *ds = nullptr;
-	size_t n = 0;
-	if (backend_devices((BackendRec *)t->user, &ds, &n) != SK_OK) return 0;
-	uint64_t fr = 0;
-	for (size_t k = 0; k < n; k++) if (t->device == std::string(ds[k].name)) fr = ds[k].free_memory;
-	if (!fr) return 0;
-	int lowered = 0;
-	for (auto &x : pl->targets)
-		if (!x->host && !x->unified && !strcmp(x->phys, t->phys) && (!x->mem_seen || fr < x->mem_seen)) { x->mem_seen = fr; lowered++; }
-	if (tl_run_graph) project_note_free(tl_run_graph, t->phys, fr);   /* (the project's other graphs have the same card to share: they plan with it too) */
-	if (lowered && getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: out of memory on %s: it has %.2f GB free, the plan may use no more there\n", t->name, fr / 1e9);
-	return lowered;
-}
-
 /* (memory round) temporary memory MEASURED: what each compiled stage's backend holds besides the weights (its graph's values as its allocator laid them out, its
  * kernels' scratch, its small inputs: sk_plan_memory.working: what its allocator reports, the same in every process, not what the device's pools grew by). It is kept
  * per target, stage and size bucket, and a plan made again at that size counts it in place of the guess; this plan's own figures are the measured ones from here on (the
@@ -2240,7 +2257,6 @@ sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 	bool replan = pl->placed;
 	uint64_t was = pl->planned_extent;
 	struct Making { Making() { tl_making_placement++; } ~Making() { tl_making_placement--; } } making;
-	if (tl_run_graph) for (auto &x : pl->targets) if (!x->host && !x->unified) x->mem_seen = project_seen_free(tl_run_graph, x->phys);   /* (memory round) per project and device, as the project last saw it */
 	/* (archs round 9) out of memory on a device after every attempt: the program does not fit the devices as they are now, a refusal with the
 	 * backend's numbers (DoesNotFitException), not a run-time error. gpt-oss-120b's second graph failed so on the full 3090 */
 	auto give_up = [&](sk_status s) -> sk_status {
@@ -2292,7 +2308,11 @@ sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 			uint64_t need = nz && nz->kind == SKJ_NUM ? (uint64_t)nz->num + ps.state : 0;
 			skj_free(d);
 			if (need > ps.weights + ps.state + ps.acts) more[ps.dev] += need - (ps.weights + ps.state + ps.acts);
-			if (lower_to_free(pl, ps.dev) == 0 && more.empty()) return give_up(st);
+			/* (cleanup 4) planned again with what it said it needs, or with the room as it is now if that is less (another process took memory meanwhile:
+			 * the next plan reads it again); neither: it does not fit */
+			const uint64_t was_room = ps.dev->room, now = room_of(pl, ps.dev);
+			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: out of memory on %s: its room was %.2f GB, it is %.2f GB now\n", ps.dev->name, was_room / 1e9, now / 1e9);
+			if (!(now && was_room && now < was_room) && more.empty()) return give_up(st);
 		} else if (pl->failed_stage >= 0 && (uint32_t)pl->failed_stage < pl->out.n && last_error()->detail && strstr(last_error()->detail, "\"split\"")) {
 			/* the backend cannot lay out a graph that large at once: stages of at most half as many operations on that device */
 			pl_stage &ps = pl->out.st[pl->failed_stage];
@@ -3767,8 +3787,8 @@ std::string placement_record(void *plan, std::string *info, std::string *profile
 		pl_profile_for(pl->targets[i].get(), pl->profile_doc, &pf, nullptr, nullptr);   /* (as the placement used it: its entry, else what was measured, else the defaults) */
 		char e[512];
 		snprintf(e, sizeof e, "%s%s:{\"bw_gbps\":%.17g,\"link_gbps\":%.17g,\"op_latency_us\":%.17g,\"op_latency_graph_us\":%.17g,\"run_overhead_us\":%.17g,\"run_overhead_graph_us\":%.17g,"
-			"\"hop_latency_us\":%.17g,\"matmul_gflops\":{\"f32\":%.17g,\"f16\":%.17g,\"i8\":%.17g},\"workspace_mb\":%.17g", i ? "," : "", str(t->name).c_str(),
-			pf.bw / 1e9, pf.link / 1e9, pf.op_lat * 1e6, pf.op_lat * 1e6, pf.run_ovh * 1e6, pf.run_ovh * 1e6, pf.hop_lat * 1e6, pf.tput[0] / 1e9, pf.tput[1] / 1e9, pf.tput[2] / 1e9, pf.workspace / 1048576.0);
+			"\"hop_latency_us\":%.17g,\"matmul_gflops\":{\"f32\":%.17g,\"f16\":%.17g,\"i8\":%.17g}", i ? "," : "", str(t->name).c_str(),
+			pf.bw / 1e9, pf.link / 1e9, pf.op_lat * 1e6, pf.op_lat * 1e6, pf.run_ovh * 1e6, pf.run_ovh * 1e6, pf.hop_lat * 1e6, pf.tput[0] / 1e9, pf.tput[1] / 1e9, pf.tput[2] / 1e9);
 		pr += e;
 		std::string ob;
 		for (int op = 0; op < SKOP_COUNT; op++) if (pf.opbw[op] > 0) { snprintf(e, sizeof e, "%s\"%s\":%.17g", ob.empty() ? "" : ",", pl_op_name(op), pf.opbw[op] / 1e9); ob += e; }
