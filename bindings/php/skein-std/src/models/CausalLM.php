@@ -101,11 +101,12 @@ abstract class CausalLM
      * @param string $numerics "auto": per device, under prefer 'speed' llama.cpp's where the device has integer products of quantised
      *        activations (ggml-cuda, ggml-cpu), exact elsewhere and under the other values of prefer (resolved per device by libskein: the graph's setting
      *        'numerics', each pipeline stage its own); "exact": a product with a block-quantised weight multiplies the dequantised weight by the activation as it is; "llama.cpp":
-     *        the activation is quantised to Q8_1 first (new Cast($x, 'q8_1')) where llama.cpp's integer products do that and their arithmetic is the product of
-     *        the two dequantised operands: weights in Q8_0, Q4_K, Q5_K and Q6_K (ggml-cuda's MMVQ for every batch; its MMQ, for more than 8 rows, sums
-     *        the activation's unquantised values for the minimums of Q4_K and Q5_K: a backend runs those as the definition says, not as MMQ). Q4_0, Q4_1,
-     *        Q5_0 and Q5_1 keep the float activation: llama.cpp folds their offsets with the float sum of the activation, which is no product of
-     *        dequantised operands. Dense weights (F32, F16, BF16) keep it too, as in llama.cpp.
+     *        the activation of a product with a block-quantised weight (every format, and the quantised layouts) is quantised to Q8_1 first (new Cast($x, 'q8_1')),
+     *        as llama.cpp's integer products quantise it, and the product is that of the two dequantised operands. How a device computes it is its backend's
+     *        (the ggml plugin multiplies the blocks as they are with an integer product where that is the same product, else the dequantised weight; libskein
+     *        asks it, sk_backend.weight_as_is). (cleanup 8a) The formats were a list here (Q4_0, Q5_0, Q8_0, the K-quants, Q2_0, Q1_0, MXFP4): a weight in
+     *        another (IQ4_XS: Qwen4-35B-A3B's experts) kept the float activation, and ggml-cuda then gathered and dequantised its chosen experts per token (33 GB at
+     *        a chunk of 512 tokens, past 2^31 elements: issue #27's NaN, #29). Dense weights (F32, F16, BF16) keep the float activation, as in llama.cpp.
      */
     /**
      * The model's runtime is a project: $project (null: the default project) runs every graph of the model, under $name (in the
@@ -320,7 +321,7 @@ abstract class CausalLM
         // (round 100) a quantised layout that libskein converted to blocks (AutoAWQ, GPTQ: Q4_0, Q4_1, Q8_0; a block leaf has no Buffers dtype): the integer
         // products of its blocks as a GGUF file's (without, the weight was made dense when the plan was: 2 bytes a weight, not 0.6)
         $blocks = $this->weights->layout($n) !== null && $this->weights->quantized($n)->dtype === null;
-        if (!$blocks && !in_array($this->weights->quantFormat($n), ['q4_0', 'q5_0', 'q8_0', 'q4_k', 'q5_k', 'q6_k', 'q2_0', 'q1_0', 'mxfp4'], true)) return $x;
+        if (!$blocks && $this->weights->quantFormat($n) === null) return $x;   // (a dense weight)
         return $this->q8($x);
     }
 
