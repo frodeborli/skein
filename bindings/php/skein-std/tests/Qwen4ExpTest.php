@@ -194,12 +194,6 @@ t('qwen4exp: a slot of a sequence that failed (NaN in its states) gives the next
     }
 });
 
-// (issue #27) the ggml plugin refuses a value of 2^31 elements or more (a mixture's gathered experts: T * k matrices) with a ValueError that says "32 bits": the Generator halves the chunk on it
-t('qwen4exp: a refusal for a value that ggml indexes with 32 bits halves the chunk (issue #27)', function () {
-    $h = new ReflectionMethod(Skein\models\Generator::class, 'halvingFits');
-    check($h->invoke(null, new ValueError("Backend 'ggml' cannot run this graph: step 3 (take): a value of 2155872256 elements (4 dimensions): ggml's kernels index a tensor's elements with 32 bits")), 'halved');
-    check(!$h->invoke(null, new ValueError('something else')), 'not halved');
-});
 t('qwen4exp: Flash-Next\'s file layout (hc down and inject, attn_qkv and attn_gate, ssm_beta and ssm_alpha as tensors of their own) gives the logits of the merged layout of the same weights', function () {
     $a = sys_get_temp_dir() . '/q4tinya' . getmypid() . '.gguf';
     $b = sys_get_temp_dir() . '/q4tinyb' . getmypid() . '.gguf';

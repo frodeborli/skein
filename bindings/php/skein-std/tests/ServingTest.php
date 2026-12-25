@@ -1,14 +1,14 @@
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\DType;
 
-/* ternary round 12 (issue #7): a slot pool's default max_batch_tokens is measured once its first prompt piece has run (the backend's plans: their
- * values' memory, the weights held), within what the project allows on the device (Project::setBudget()). The estimate before it overstated the
- * weights of a quantised model and understated a token's values: Qwen3.8-27B AWQ at 16 slots got 64 tokens a run, its prompts in pieces of 64.
- * Here the tiny model under a 4 MB budget on ggml-cpu: the estimate (its own per-token rule, the budget for the device's memory) is above what
- * the measured values allow; after the first prompt the measured one is the cap and the chunk, and the tokens are those without a budget.
- * (compiler round 4, item 0) Qwen3.5 has a padded form: the chunk asked is 1,024 by default, and the measure is taken when the Generator is made (the
- * chunk's piece is compiled then: its plan is what is measured), so it is the cap before the first prompt already */
-t('generator: the default max_batch_tokens measured after the first prompt piece, within the project\'s budget (ggml-cpu)', function () {
+/* (cleanup 5; ternary round 12, issue #7) a slot pool's default max_batch_tokens is the placement's, when the Generator is made: per device the room
+ * the placement gives less the weights, the activations and the pools, over a token's activations (Generator::sizing()). A budget bounds the pools
+ * (what stays), not a run's tokens (memory limits are guidance: their activations are given back after the run). It was an estimate of its own (the
+ * budget for the device's memory, 4 x (8 hidden + 4 intermediate) bytes a token) measured again after the first prompt piece. Here the tiny model
+ * under budgets of 1 GB and 4 MB on ggml-cpu: the same tokens a run under both, the figure does not change when a prompt has run, the prompt's
+ * chunk follows it (compiler round 4, item 0: Qwen3.5 has a padded form, its chunk asked is 1,024, at most max_batch_tokens and maxLen), and the
+ * tokens are the same */
+t('generator: the default max_batch_tokens is the placement\'s from the start; a budget bounds the pools, not a run\'s tokens (ggml-cpu)', function () {
     if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
     $run = function (string $budget) {
         $p = new Skein\Project(['ggml-cpu:0'], backend: 'ggml');
@@ -17,15 +17,14 @@ t('generator: the default max_batch_tokens measured after the first prompt piece
         $g = new Skein\models\Generator($m, 256, ['backend' => 'ggml', 'device' => 'ggml-cpu:0']);
         $before = $g->maxBatchTokens;
         $tokens = iterator_to_array($g->generate(range(5, 104), 3), false);
-        return [$before, $g->maxBatchTokens, $g->chunk, $tokens];
+        return [$before, $g->maxBatchTokens, $g->chunk, $tokens, $g->memory()['sizing']];
     };
     [$b1, $a1, , $t1] = $run('1G');
-    [$b4, $a4, $c4, $t4] = $run('4M');
-    check($b1 === 1024 && $b4 <= $b1, "within the budget, at most the chunk asked: $b1 at 1 GB, $b4 at 4 MB");
-    check($a4 >= 64 && $a4 < 1024 && $b4 === $a4, "measured when the Generator was made: $a4 tokens a run (before the first prompt: $b4)");
-    check($c4 === min(256, $a4), "the prompt's chunk follows it: $c4");
-    check($a4 % 64 === 0, "the measured tokens a run are a multiple of 64 (a piece of the bounded set): $a4");
-    check($a1 === 1024, "with room: the chunk asked, 1,024 ($a1; a pass of several prompts' chunks takes memory the plan's values do not count)");
+    [$b4, $a4, $c4, $t4, $z4] = $run('4M');
+    check($b4 >= 64 && $b4 === $b1, "the same tokens a run under both budgets: $b4 at 4 MB, $b1 at 1 GB");
+    check($a1 === $b1 && $a4 === $b4, "the same after a prompt ran: $a1, $a4");
+    check($c4 === min(1024, 256, $a4), "the prompt's chunk follows it: $c4 (1,024 asked, maxLen 256)");
+    check(($z4['max_batch_tokens'] ?? null) === $b4 && ($z4['room'] ?? 0) > 0 && ($z4['token_bytes'] ?? 0) > 0, 'memory() says the sizing: ' . json_encode($z4));
     check($t4 === $t1, 'the same tokens');
 });
 
@@ -49,11 +48,11 @@ t('generator: prompts of 32 lengths run in pieces of 10 sizes, a plan each (ggml
     check($same === 3, "the first tokens of 69, 645 and 1041 tokens are those of the prompt in one run ($same of 3)");
 });
 
-/* (issue #7) the measured max_batch_tokens leaves out the part of a plan's temporaries that does not grow with the tokens (ggml-cuda: 128 MiB of
- * workspaces, a weight's copy). Counted per token over the 64 tokens of the first prompt piece it made 2 MiB a token: Qwen3.8-27B at 16 slots got 222
- * tokens a run (its prompts in pieces of 222: 441 tokens a second against 698 with 512). Here the tiny model under a 1 GB budget on ggml-cuda: the
- * room is a few hundred MB, the tokens' own values are kilobytes */
-t('generator: the measured max_batch_tokens does not scale a plan\'s fixed temporaries per token (ggml-cuda)', function () {
+/* (issue #7, cleanup 5) what the card holds for ggml beside the plans (its fixed part, the CUDA context, and its temporaries: pools, cuBLAS's workspaces)
+ * comes out of the room once, not per token: counted per token over the first prompt piece, the 27B at 16 slots got 222 tokens a run (its prompts in
+ * pieces of 222: 441 tokens a second against 698 with 512). Here the tiny model under a 1 GB budget on ggml-cuda: the room is a few hundred MB, the
+ * tokens' own values are kilobytes: at least the chunk asked, the same after a prompt */
+t('generator: the default max_batch_tokens counts the card\'s fixed part and temporaries once, not per token (ggml-cuda)', function () {
     $dev = null;
     foreach (Skein\backends()['ggml'] ?? [] as $d) if (str_starts_with($d, 'ggml-cuda')) { $dev = $d; break; }
     if ($dev === null) { echo "     (skipped: no ggml-cuda)\n"; return; }
@@ -61,8 +60,10 @@ t('generator: the measured max_batch_tokens does not scale a plan\'s fixed tempo
     $p->setBudget($dev, '1G');
     $m = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', project: $p, slots: 2);
     $g = new Skein\models\Generator($m, 256, ['backend' => 'ggml', 'device' => $dev]);
+    $before = $g->maxBatchTokens;
     $tokens = iterator_to_array($g->generate(range(5, 104), 3), false);
-    check($g->maxBatchTokens === 1024, "measured: {$g->maxBatchTokens} tokens a run (1,024 asked: the default of a model with a padded form)");
+    check($before >= 1024 && $g->maxBatchTokens === $before, "{$before} tokens a run (at least the 1,024 a model with a padded form asks), the same after the first prompt ({$g->maxBatchTokens})");
+    check($g->chunk === min(1024, 256), "the chunk: {$g->chunk} (1,024 asked, maxLen 256)");
     check(count($tokens) === 3, 'tokens');
 });
 

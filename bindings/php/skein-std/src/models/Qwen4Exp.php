@@ -26,7 +26,7 @@ use Skein\{Abs, Arange, Argmax, Attention, BitwiseXor, Cast, Concat, Equal, Expr
  * heads of relu(q . pooled) / sqrt(head dim) and attends to the top_k / ratio best blocks (2048 / 4 = 512) and the cells of its own incomplete block. A text of at most top_k
  * tokens selects every block, which is dense causal attention; the selection is only made (state ik.N, the raw indexer keys) when the generator's maxLen is above top_k and the model is the
  * single sequence form: the cells of the best blocks and of the tail are taken from the cache (Take, per token) and attended to with an Attention over them, a batch of tokens
- * a batch of rows (a long chunk needs memory in proportion to its length times top_k: the generator halves a chunk that does not fit).
+ * a batch of rows (a long chunk needs memory in proportion to its length times top_k: the generator's chunk is what the placement says fits, Generator::sizing()).
  */
 final class Qwen4Exp extends Qwen3_5
 {

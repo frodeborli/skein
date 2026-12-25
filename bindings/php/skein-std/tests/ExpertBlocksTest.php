@@ -97,3 +97,27 @@ t("under the numerics 'exact' the chosen experts of a chunk on ggml-cuda are gat
         @unlink($f);
     }
 });
+
+/* (issue #27, cleanup 5) under the numerics 'exact' ggml-cuda gathers and dequantises the chosen experts of every token: from 256 tokens a run (8 x
+ * 256 x 512 x 2048 = 2^31 elements) the ggml plugin refuses the value, as ggml's kernels index with 32 bits. The Generator plans max_batch_tokens
+ * below that from the placement (sizing(): a run of its tokens must stay where the one-token run is) instead of halving a prompt's chunk when a run
+ * failed; a prompt of 600 tokens then runs in chunks within it. Before cleanup 5 the slot pool's default was the chunk asked, 512, and only the
+ * failed run halved it */
+t('experts in IQ4_XS under the numerics exact on ggml-cuda: the slot pool\'s max_batch_tokens is planned under the 2^31-element gather (issue #27), and a prompt of 600 tokens runs within it', function () {
+    if (!in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) return;
+    $f = sys_get_temp_dir() . '/moeiq4x' . getmypid() . '.gguf';
+    moe_iq4($f);
+    try {
+        $m = load($f, DType::Float32, numerics: 'exact', project: new Skein\Project(['ggml-cuda:0'], backend: 'ggml'), slots: 1);
+        $g = new Skein\models\Generator($m, 1024, ['backend' => 'ggml', 'device' => 'ggml-cuda:0']);
+        check($g->maxBatchTokens > 0 && $g->maxBatchTokens < 256, "max_batch_tokens {$g->maxBatchTokens}, under 256 (8 x 256 x 512 x 2048 = 2^31 elements gathered)");
+        try {
+            $tokens = iterator_to_array($g->generate(array_map(fn($i) => ($i * 7 + 3) % 64, range(0, 599)), 2), false);
+        } catch (Skein\DoesNotFitException $e) {
+            throw new RuntimeException('the prompt did not fit at the planned figures: ' . json_encode($g->memory()['sizing']) . ': ' . $e->getMessage());
+        }
+        check(count($tokens) === 2 && min($tokens) >= 0 && max($tokens) < 64, 'two tokens of the vocabulary: ' . json_encode($tokens));
+    } finally {
+        @unlink($f);
+    }
+});

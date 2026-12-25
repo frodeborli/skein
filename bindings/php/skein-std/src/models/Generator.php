@@ -12,8 +12,8 @@ use Skein\{Cast, Contiguous, Full, Graph, Input, Reshape, SetRows};
  * Options: backend ('ggml' by default when the plugin is there, else 'reference'; 'pjrt'), device ('ggml-cuda:0', 'ggml-vulkan:0': the first ggml device by default), embedInGraph (deprecated since round 68:
  * false makes the Generator look the embedding rows up itself and give the graph `embeds`; libskein's lookup-table rule keeps every table the graph only looks
  * rows up in, block-quantised ones too, in host memory without it, with the same tokens. It still works, with an E_USER_DEPRECATED notice), sampleK (K > 0: the graph also picks the K highest logits on the device, and greedy and sampled decoding both use them: only K numbers
- * and K token ids come back per token; sampling is then limited to the K most likely tokens), prefillChunk (the tokens of the prompt per run, default 512 (slot pools of a model with a padded form: 1,024), at most maxLen: halved
- * when a chunk does not fit in the device's memory; 1 feeds the prompt token by token, which is never the default), gdn_state ('f16' or 'f32': the dtype of a gated delta rule
+ * and K token ids come back per token; sampling is then limited to the K most likely tokens), prefillChunk (the tokens of the prompt per run, default 512 (slot pools of a model with a padded form: 1,024), at most maxLen and
+ * what the placement says a run's activations may take next to the weights and the cache: memory(); 1 feeds the prompt token by token, which is never the default), gdn_state ('f16' or 'f32': the dtype of a gated delta rule
  * model's recurrent states, Qwen3_5::withStateDtype(); default 'f16' for slot pools on ggml-cuda unless the model's numerics are 'exact', else 'f32'; round 93), pauseMs (slot pools: the longest, in ms, that
  * a prompt's piece may hold the sequences that decode: the piece's size is the largest whose measured pass is within it; default 0, no limit: the chunk always. A
  * target trades throughput for the decoding streams' inter-token gaps: on Qwen3.8-27B AWQ at 16 requests 300 ms cost 28% of the tokens a second, issue #7), prewarm (slot pools: false
@@ -330,7 +330,10 @@ final class Generator
             $h = $model->hiddenSize();
             $this->embedsT = $dev((new Buffer($h * $model->dtype->byteSize()))->view($model->dtype, [1, 1, $h]));
         }
-        $this->chunk = max(1, min($maxLen, (int)($options['prefillChunk'] ?? 512)));
+        // (cleanup 5) a prompt's chunk at most what the devices hold of a run's activations next to the weights and the cache (sizing(): the placement's
+        // figures, at the plan; before, a chunk that did not fit was halved when its run failed)
+        $this->sizing = $this->sizing(null, $backend, $opts);
+        $this->chunk = max(1, min($maxLen, (int)($options['prefillChunk'] ?? 512), $this->sizing['max_batch_tokens']));
         $this->bucketed = $backend === 'pjrt';
         $this->settle = isset($opts['devices']) ? 3 : 0;
     }
@@ -554,69 +557,127 @@ final class Generator
         return $r + ['stages' => $stages, 'slots' => $this->source->setting('slots'), 'numerics' => $this->source->numerics];
     }
 
-    /** the bytes of one slot's states (every pool's row) */
-    private function slotBytes(): int
+    /**
+     * (cleanup 5) What the generator's memory is, as libskein's placement and its plans say it: 'sizing', what the pools and a run were sized by
+     * (per device the room the placement gave, the weights, the activations and the state of a one-token plan; the bytes a slot and a token take;
+     * the slots and max_batch_tokens chosen), and 'project', the rows of its project's Project::memory() (what the plans of its graphs hold now:
+     * weights, state, working memory, the device's temporaries and fixed part). A server reads this in place of a count of its own.
+     */
+    public function memory(): array
     {
-        $n = 0;
-        foreach ($this->model->stateSpec($this->cacheLen) as [$dt, $shape]) $n += (int)array_product($shape) * $dt->byteSize();
-        return $n;
+        $rows = [];
+        foreach ($this->project->memory()['graphs'] ?? [] as $g) foreach ($g['memory'] ?? [] as $r) $rows[] = $r;
+        return ['sizing' => $this->sizing, 'project' => $rows];
     }
 
-    /** slot pools: the tokens of a coalesced run at most (max_batch_tokens: the model's setting, else what the device's memory holds; 0: no cap), and the most of a prompt per run */
+    /** slot pools: the tokens of a coalesced run at most (max_batch_tokens: the model's setting, else what the placement says the devices hold; 0: no cap), and the most of a prompt per run */
     private int $maxBatchTokens = 0;
 
-    /** (ternary round 12) the default max_batch_tokens is an estimate until a prompt piece has run (measureBatchTokens()) */
-    private bool $measureTokens = false;
+    /** (cleanup 5) the sizing of the pools as the placement gave it (memory()): per device its room, and the bytes a slot and a token take */
+    private array $sizing = [];
 
     /**
-     * (ternary round 12, issue #7) The default max_batch_tokens of slot pools on one device, measured once the first prompt piece ($n tokens) has
-     * run: what the backend reports of its plans (ggml: graph_bytes and temp_bytes, the memory of a plan's values and its operations' temporaries;
-     * held_bytes, the weights it holds), the
-     * tokens whose values fit next to the weights and the pools in nine tenths of the device's memory. The estimate before it counts the
-     * weights as their tensors' bytes and 4 (8 hidden + 4 intermediate) bytes of values a token: Qwen3.8-27B AWQ at 16 slots of 2080 tokens,
-     * 21.0 GB of weights (16.7 GB on the device) and 0.42 MB a token (0.28 measured): no room, 64 tokens a run, prompts in pieces of 64
-     * (a 512-token prompt's first token 1.2 s against 0.85 s at 512 a run). At most the chunk asked (prefillChunk).
+     * (cleanup 5) The sizing of the pools and of a run, one path for one device and a pipeline (placement over several devices): the step graph's
+     * placement for one row, at one token and at a few, as the step graph will be planned (the project's devices and budgets, the model's numerics
+     * and graph settings: without them a GGUF model's quantised weights were counted dequantised to Float32, 100 GB for a 27B Q4_K_M). Each
+     * device's room is what the placement says is available there (the device's memory less its backend's fixed part and temporaries and what the
+     * project's other graphs hold: libskein's room, cleanup 4) less the weights and the activations it puts there; the slots fit within the caps
+     * and budgets, a run's tokens within the devices without them (memory limits are guidance: a run's activations are given back); a slot takes the stages' state
+     * (each stage holds the pools of its own layers; a sequence takes a slot in every stage), a token the activations between the two plans.
+     * Before: one device was sized by nine tenths of its memory less the weights' bytes and a rule of 4 x (8 hidden + 4 intermediate) bytes a
+     * token, measured again after the first prompt piece, and halved at a run that did not fit; a pipeline by the placement. $setting: the slots
+     * asked ('auto': as many as fit, at most 64; null: no pools, one sequence). Without a device to plan for (the reference backend): one slot,
+     * 4096 tokens. @return array{slots: int, max_batch_tokens: int, stages: int, room?: int, slot_bytes?: int, token_bytes?: int, devices?: array, devices_at_tokens?: array}
+     * (devices: per device the one-token plan's figures; devices_at_tokens: the last plan probed, of max_batch_tokens or of the tokens it was halved from)
      */
-    private function measureBatchTokens(int $n, ?Graph $of = null): void
+    private function sizing(int|string|null $setting, string $backend, array $opts): array
     {
-        $this->measureTokens = false;
-        $values = $held = $fixed = 0;
-        foreach ($this->project->stats($of ?? $this->graph)['plans'] ?? [] as $pl) {
-            $bi = $pl['backend_info'] ?? [];
-            if (!isset($bi['graph_bytes'], $bi['held_bytes'])) continue;
-            // (the largest: the piece's; the decode steps' are smaller. With its operations' temporaries, but not their fixed part (ggml-cuda: 128 MiB of
-            // workspaces and a weight's copy, which do not grow with the tokens: over the 64 tokens of the first piece they made 2 MiB a token, and the 27B
-            // at 16 slots 222 tokens a run, its prompts in pieces of 222: 441 tokens a second against 698 with 512)
-            $fix = (int)($bi['temp_fixed_bytes'] ?? 0);
-            $values = max($values, (int)$bi['graph_bytes'] + (int)($bi['temp_bytes'] ?? 0) - $fix + (int)($bi['scratch_bytes'] ?? 0));
-            $fixed = max($fixed, $fix);
-            $held = max($held, (int)$bi['held_bytes']);
+        if (!isset($opts['devices']) && $this->device === null) return ['slots' => $setting === null || $setting === 'auto' ? 1 : (int)$setting, 'max_batch_tokens' => 4096, 'stages' => 1];
+        // (one device: placed over it and the host, which takes what the device's backend does not run, as the step graph's own plan does; the
+        // device's figures alone count. A placement, so that the project's budget on the device is its cap)
+        $place = $opts;
+        $only = null;
+        if (!isset($place['devices'])) {
+            $only = $backend . ':' . $this->device->name;
+            $host = in_array('ggml-cpu:0', \Skein\backends()['ggml'] ?? [], true) ? 'ggml:ggml-cpu:0' : 'reference:cpu';
+            $place['devices'] = array_values(array_unique([$only, $host, 'reference:cpu']));   // (the reference backend last: what no plugin runs, an integer hash's product)
+            unset($place['device']);
         }
-        $mem = $this->deviceMemory($this->slotArgs[0]);
-        if ($values <= 0 || $held <= 0 || $mem <= 0) return;   // (a backend that does not say: the estimate stays)
-        // (at most a prompt's chunk: a pass of several prompts' chunks gains little once the device is busy with one, and takes memory the plan's
-        // values do not count (ggml's temporaries of its products): measured 5325 tokens for the 27B at 16 slots, the first pass of eight prompts'
-        // chunks wanted 994 MB more than the device had)
-        $tokens = (int)max(min(64, $this->chunkAsked), min($this->chunkAsked, 8192, intdiv(max(0, (int)($mem * 0.9) - $held - $fixed - $this->slots * $this->slotBytes()), max(1, intdiv($values, $n)))));
-        // (a multiple of PIECE, down: the chunk is a run's size, one of the bounded set of plan shapes, and the measure is a ceiling; the 27B's 318 was a
-        // plan of 318 tokens next to the multiples of 64)
-        if ($tokens > self::PIECE) $tokens -= $tokens % self::PIECE;
-        if ($tokens === ($this->defaults['max_batch_tokens'] ?? null)) return;
-        $this->defaults['max_batch_tokens'] = $tokens;
-        $this->seen = -1;   // (sync() applies it at the next call: the prompt's next pieces and the runs' cap)
-    }
-
-    /** the memory of the generator's device (0: unknown), at most what the project allows its recipes there (Project::setBudget()) */
-    private function deviceMemory(string $backend): int
-    {
-        $mem = 0;
-        foreach (\Skein\devices() as $d) {
-            if ($this->device && ($d['backend'] . ':' . $d['name'] === $backend . ':' . $this->device->name || $d['name'] === $this->device->name)) $mem = max($mem, (int)$d['memory_bytes']);
+        // (the project's own settings too: its prefer and precisions decide the numerics and the decompositions, so what each device runs)
+        $set = $this->project->settings();
+        $own = fn(string $k) => ($set[$k]['source'] ?? '') === 'new Project()' ? $set[$k]['value'] : null;
+        $mk = fn($devices, array $place) => new \Skein\Project($devices, prefer: $own('prefer'), matmulPrecision: $own('matmul_precision'), numerics: $own('numerics'),
+            deterministic: $own('deterministic'), fusedKernels: $own('fused_kernels'), backend: $backend, options: $place);
+        $tmp = $mk($set['devices']['value'] ?? [], $place);
+        // (memory limits are guidance: a cap or a budget is for what stays, the weights and the pools; a run's activations are given back after it,
+        // PlacementMemoryTest) the room for a run's tokens is the devices' without the caps
+        $free = $place;
+        if (isset($free['devices'])) $free['devices'] = array_map(fn($k, $v) => is_int($k) ? $v : $k, array_keys($free['devices']), $free['devices']);
+        $tmpFree = $mk(is_string($set['devices']['value'] ?? null) ? preg_replace('/=[^,]*/', '', $set['devices']['value']) : [], $free);
+        // (tp round 2) bounded to that one row: unbounded, its sequence was planned at the cache's length, and every stage was charged a whole-cache
+        // prompt's activations (1.53 GB each for Llama-3.1-8B over three L4s: no slots fitted 3 x 6 GB)
+        $probe = function (int $seq, ?\Skein\Project $in = null) use ($tmp) {
+            $in ??= $tmp;
+            $one = $this->model->decoder($this->cacheLen, $this->embedInGraph, $this->sampleK, 1)->withDimensions(['batch' => 1, 'seq' => $seq]);
+            $in->add($one, ...['numerics' => $this->model->numerics] + $this->model->graphSettings());
+            return $in->placement($one, $this->slotPlanInputs(1));
+        };
+        $per = function (array $plan) use ($only) {   // per device: its room, the weights, the largest of its stages' activations and temporaries, and its stages' state
+            $dev = [];
+            foreach ($plan['stages'] as $st) {
+                if (!empty($st['host_in_place']) || ($only !== null && $st['target'] !== $only)) continue;   // (a gather on the host: part of the pipeline stage after it)
+                $d = &$dev[$st['target']];
+                $d ??= ['available' => (int)$st['available'], 'weights' => 0, 'activations' => 0, 'temporaries' => 0, 'state' => 0, 'stages' => 0, 'operations' => 0];
+                $d['operations'] += (int)$st['operations'];
+                $d['weights'] += (int)$st['weights'];
+                $d['activations'] = max($d['activations'], (int)$st['activations']);
+                $d['temporaries'] = max($d['temporaries'], (int)($st['temporaries'] ?? 0));   // (the device's, shared by its plans: at least this plan's bound)
+                $d['state'] += (int)$st['state'];
+                $d['stages']++;
+                unset($d);
+            }
+            return $dev;
+        };
+        $one = $per($probe(1));
+        $freeOf = array_map(fn($d) => $d['available'], $per($probe(1, $tmpFree)));   // (per device: what it has for a plan without the caps)
+        $n = max(2, min(64, $this->cacheLen));
+        $many = $per($probe($n));
+        // (tp round 2) the room of the devices together, then shared evenly: this one-token plan packs the weights up to each device's limit (a device
+        // was left no room at all, and a run was capped at 64 tokens), and the step graph is placed again with its own activations
+        // A token takes the activations and the temporaries between the two plans (the ggml plugin's temporaries of a run grow with its tokens: the
+        // exact numerics' gathered and dequantised experts of a mixture, 23 GB at 255 tokens of ExpertBlocksTest's model; the device's temporaries
+        // now are out of "available" already)
+        $grow = fn(array $at, string $t, array $d) => ($at[$t]['activations'] ?? $d['activations']) + ($at[$t]['temporaries'] ?? $d['temporaries']) - $d['activations'] - $d['temporaries'];
+        $room = 0; $roomFree = 0; $slot = 0; $growN = 0; $nst = 0;
+        foreach ($one as $t => $d) {
+            $room += $d['available'] - $d['weights'] - $d['activations'];
+            $roomFree += max($freeOf[$t] ?? 0, $d['available']) - $d['weights'] - $d['activations'];
+            $slot += $d['state'];
+            $growN += max(0, $grow($many, $t, $d));
+            $nst += $d['stages'];
         }
-        if ($mem > 0 && $this->device) foreach ($this->project->memory()['devices'] ?? [] as $d) {
-            if (($d['target'] ?? '') === $backend . ':' . $this->device->name && ($d['allowed'] ?? 0) > 0) $mem = min($mem, (int)$d['allowed']);
+        $slot = max(1, $slot);
+        $token = max(1, intdiv($growN, $n - 1));
+        $slots = $setting === null ? 1 : ($setting === 'auto' ? (int)min(64, intdiv(max(0, $room), $slot)) : (int)$setting);
+        if ($slots < 1) {
+            throw new \Skein\DoesNotFitException(sprintf('Not one slot of %d tokens (%.1f MB of states) fits next to the weights (%.1f MB of room on the devices)', $this->maxLen, $slot / 1e6, max(0, $room) / 1e6));
         }
-        return $mem;
+        $tokens = (int)max(64, min(8192, intdiv(max(0, $roomFree - $slots * $slot), $token)));
+        // (issue #27, at the plan and not at a run) a run of that many tokens is planned where the one-token one is (every device runs as many of its
+        // operations): a step it makes too large for a device (the ggml plugin refuses a value of 2^31 elements or more: a mixture's chosen experts
+        // gathered for every token) moves to another device or fits none, and the tokens are halved until it does not. Before, the run failed and the prompt's chunk was halved then
+        // The same probe says whether that many tokens fit: their activations and temporaries beside the slots (they need not grow in step with the
+        // tokens), else halved too
+        $at = $many;
+        for ($t = min($tokens, $this->cacheLen); $t > 64; $t = $tokens = intdiv($t, 2)) {
+            try {
+                $at = $per($probe($t));
+                $need = 0;
+                foreach ($one as $k => $d) $need += max(0, $grow($at, $k, $d));
+                if (array_map(fn($d) => $d['operations'], $at) === array_map(fn($d) => $d['operations'], $one) && $need <= $roomFree - $slots * $slot) break;
+            } catch (\Skein\DoesNotFitException | \RuntimeException | \ValueError $e) {}
+        }
+        return ['slots' => $slots, 'max_batch_tokens' => $tokens, 'stages' => $nst, 'room' => $room, 'token_room' => $roomFree, 'slot_bytes' => $slot, 'token_bytes' => $token, 'devices' => $one, 'devices_at_tokens' => $at];
     }
 
     /** the setting slots the pools were made for, and the backend and options to make them again (the settings are the model's from its start) */
@@ -629,98 +690,26 @@ final class Generator
 
     private function initSlots(int|string $setting, string $backend, array $opts, bool $chunkGiven = true): void
     {
-        $c = $this->model->config;
-        $perToken = 4 * (8 * $this->model->hiddenSize() + 4 * (int)($c['intermediate_size'] ?? 4 * $this->model->hiddenSize()));   // (Float32 activations of a layer, a few alive at once)
         $stateDev = [];
-        $tokensFor = null;   // per stage (a pipeline): the tokens of a run its memory holds
-        if (isset($opts['devices'])) {
-            // a pipeline (placement over several devices): each stage holds the pools of its own layers on its device; a sequence takes a slot in every
-            // stage, so the slots are as many as the stage with the least room has (the per-stage count's minimum). The stages are planned for one row of
-            // one token (libskein plans a pipeline so), and so are they here: the plan says where each pool lives
-            // (round 103) planned as the step graph will be: the project's device budgets, the model's numerics and graph settings (without them a GGUF
-            // model's quantised weights were counted dequantised to Float32, 100 GB for a 27B Q4_K_M: a remote device with room for that took every
-            // layer, and the local GPU's stage was planned with no room for activations)
-            $tmp = new \Skein\Project($this->project->settings()['devices']['value'] ?? [], backend: $backend, options: $opts);
-            // (tp round 2) bounded to that one token: unbounded, its sequence was planned at the cache's length, and every stage was charged a
-            // whole-cache prompt's activations (1.53 GB each for Llama-3.1-8B over three L4s: no slots fitted 3 x 6 GB)
-            $probe = function (int $seq) use ($tmp) {
-                $one = $this->model->decoder($this->cacheLen, $this->embedInGraph, $this->sampleK, 1)->withDimensions(['batch' => 1, 'seq' => $seq]);
-                $tmp->add($one, ...['numerics' => $this->model->numerics] + $this->model->graphSettings());
-                return $tmp->placement($one, $this->slotPlanInputs(1));
-            };
-            $actsOf = function (array $plan) {   // (each device's activations: the largest of its stages')
-                $a = [];
-                foreach ($plan['stages'] as $st) if (empty($st['host_in_place'])) $a[$st['target']] = max($a[$st['target']] ?? 0, (int)$st['activations']);
-                return array_sum($a);
-            };
-            $plan = $probe(1);
-            // (tp round 2) the room of the devices together, then shared evenly: this one-token plan packs the weights up to each device's limit (a
-            // device was left no room at all, and a run was capped at 64 tokens), and the step graph is placed again with its own activations
-            $dev = []; $nst = 0;
-            foreach ($plan['stages'] as $st) {
-                if (!empty($st['host_in_place'])) continue;   // (a gather on the host: part of the pipeline stage after it)
-                $nst++;
-                $d = &$dev[$st['target']];
-                $d ??= ['available' => (int)$st['available'], 'weights' => 0, 'activations' => 0, 'state' => 0];
-                $d['weights'] += (int)$st['weights'];
-                $d['activations'] = max($d['activations'], (int)$st['activations']);   // (round 103: its activations are planned there too)
-                $d['state'] += (int)$st['state'];
-                unset($d);
-            }
-            $room = 0; $per = 0;
-            foreach ($dev as $d) { $room += (int)($d['available'] * 0.9) - $d['weights'] - $d['activations']; $per += $d['state']; }
-            $per = max(1, $per);
-            if ($setting === 'auto') $setting = (int)min(64, intdiv(max(0, $room), $per));
-            $slots = (int)$setting;
-            // (tp round 2) a token's activations on the devices together, as the planner counts them (a 64-token step against the one-token one), at
-            // least the rule of thumb: the rule alone (4 KB a token for a tiny Llama, the planner 23 KB) let a run hold more tokens than fitted
-            $n = max(2, min(64, $this->cacheLen));
-            $slope = intdiv(max(0, $actsOf($probe($n)) - $actsOf($plan)), $n - 1);
-            $tokens = (int)max(64, min(8192, intdiv(max(0, $room - $slots * $per), max($perToken, $slope))));
-            $tokensFor = array_fill(0, $nst, $tokens);
-        } else {
-            $slots = $setting;
-            if ($slots === 'auto') {   // as many as fit: the device's memory less the weights and a tenth, at most 64
-                $mem = $this->deviceMemory($backend);
-                $w = 0;
-                foreach ($this->model->weights->names() as $n) $w += $this->model->weights->byteLength($n);
-                $slots = $mem > 0 ? (int)min(64, max(0, intdiv((int)($mem * 0.9) - $w, max(1, $this->slotBytes())))) : 1;
-            }
-            $slots = (int)$slots;
-        }
-        if ($slots < 1) {
-            throw new \Skein\DoesNotFitException(sprintf('Not one slot of %d tokens (%.1f MB of states) fits next to the weights', $this->maxLen, $this->slotBytes() / 1e6));
-        }
+        $this->sizing = $z = $this->sizing($setting, $backend, $opts);
+        [$slots, $tokens, $nst] = [$z['slots'], $z['max_batch_tokens'], $z['stages']];
         // (compiler round 4, item 0) a model with a padded form on one device: prompts in chunks of 1,024 by default (pieces padded to a few compiled
-        // sizes: a larger chunk costs no plans per length; max_batch_tokens still bounds it); the padded graph is made with the step graph (paddedGraph())
-        $this->padMade = $tokensFor === null && $backend !== 'pjrt' && $this->embedInGraph ? [$this->model, $slots, $this->model->padded($this->cacheLen, true, $this->sampleK, $slots)] : null;
+        // sizes: a larger chunk costs no plans per length; max_batch_tokens, the sizing's, still bounds it); the padded graph is made with the step
+        // graph (paddedGraph())
+        $this->padMade = !isset($opts['devices']) && $backend !== 'pjrt' && $this->embedInGraph ? [$this->model, $slots, $this->model->padded($this->cacheLen, true, $this->sampleK, $slots)] : null;
         if (!$chunkGiven && ($this->padMade[2] ?? null) !== null) $this->chunkAsked = 1024;
         $this->slotsSetting = $setting;
         $this->slotArgs = [$backend, $opts];
         $this->slots = $slots;
         $this->freeSlots = range(0, $slots - 1);
-        // the tokens of a coalesced run (max_batch_tokens): the model's setting, or what the device's memory holds of activations next to the weights and the
-        // pools (the generator's default; a pipeline: per stage, what that stage's device holds); a prompt goes in chunks of at most that many tokens, so a
-        // run of several prompts is bounded too
+        // the tokens of a coalesced run (max_batch_tokens): the model's setting, or what the devices hold of activations next to the weights and the pools
+        // (the generator's default; per stage the same); a prompt goes in chunks of at most that many tokens, so a run of several prompts is bounded too
         unset($this->defaults['max_batch_tokens'], $this->defaults['stages']);
-        $this->measureTokens = false;
         if ($this->source->setting('maxBatchTokens') === null && !isset($opts['max_batch_tokens'])) {
-            if ($tokensFor !== null) {
-                foreach ($tokensFor as $i => $t) $this->defaults['stages'][$i]['max_batch_tokens'] = $t;
-                $this->defaults['max_batch_tokens'] = min($tokensFor);
-            } else {
-                $tokens = 4096;
-                if (($mem = $this->deviceMemory($backend)) > 0) {
-                    $w = 0;
-                    foreach ($this->model->weights->names() as $n) $w += $this->model->weights->byteLength($n);
-                    // (as measureBatchTokens() bounds it, at most the chunk asked: the measure then changes the setting, and so the graph, only
-                    // where the estimate was wrong; a chunk of 4 took the first piece's run on a graph of its own)
-                    $tokens = (int)max(min(64, $this->chunkAsked), min($this->chunkAsked, 8192, intdiv(max(0, (int)($mem * 0.9) - $w - $slots * $this->slotBytes()), $perToken)));
-                    $this->measureTokens = true;   // (an estimate until the first prompt piece has run: measureBatchTokens())
-                }
-                $this->defaults['max_batch_tokens'] = $tokens;
-            }
+            if (isset($opts['devices'])) for ($i = 0; $i < $nst; $i++) $this->defaults['stages'][$i]['max_batch_tokens'] = $tokens;
+            $this->defaults['max_batch_tokens'] = $tokens;
         }
+        $tokensFor = isset($opts['devices']) ? array_fill(0, $nst, $tokens) : null;
         // (round 103) its sizes bounded as its runs have them: at most a row per slot, and a prompt's chunk at most (the placement plans memory for
         // the bounds; unbounded, it took 64 x 64 tokens a run, 2 GB of activations for Qwen3.8-27B)
         // (tp round 2) a pipeline: a row's tokens bounded so that a run of every slot stays within max_batch_tokens, and a prompt's chunk with them. Each
@@ -887,13 +876,7 @@ final class Generator
             for ($i = 0; $i < $end;) {   // the prompt a piece at a time (no answer wanted)
                 $t = $this->piece($end - $i);
                 if ($maxNew > 0 && !$this->bucketed && $i + $t >= $nt) break;
-                try {
-                    $this->runInSlot($seq, array_slice($prompt, $i, $t), 'none');
-                } catch (\RuntimeException | \ValueError | \Skein\DoesNotFitException $e) {
-                    if ($t < 2 || !self::halvingFits($e)) throw $e;
-                    $this->chunk = $this->chunkAsked = intdiv($t, 2);   // (refused before it ran: nothing was written; the smaller chunk is kept, as feed()'s)
-                    continue;
-                }
+                $this->runInSlot($seq, array_slice($prompt, $i, $t), 'none');
                 $i += $t;
             }
             if ($maxNew <= 0) return;
@@ -1204,7 +1187,6 @@ final class Generator
                 if (!in_array($sz, $this->pieceSizes, true)) $this->pieceSizes[] = $sz;   // (the run compiled it: the chunk, after the graph was made again)
                 if ($alone) $this->pieceTimed($sz, $ms);
             }
-            if ($this->measureTokens && $sz >= min(self::PIECE, $this->chunkAsked)) $this->measureBatchTokens($sz, $this->pgraph);
             if ($want === 'logits') $seq->logitsT = $seq->logitsDev->buffer->device->hostAccessible ? $seq->logitsDev : $seq->logitsDev->to(\Buffers\CpuDevice::get());
             $seq->position += $n;
             return $want === 'next' ? (int)$seq->nextT[0] : 0;
@@ -1254,7 +1236,6 @@ final class Generator
             $seq->calls[$want]->run();
         } else {
             $this->project->computeInto($this->graph, $into, $inputs);
-            if ($this->measureTokens && $n >= min(self::PIECE, $this->chunkAsked)) $this->measureBatchTokens($n);   // (a piece of PIECE tokens at least: the temporaries' fixed part (ggml: 128 MiB) over a prompt of 3 tokens made 43 MB a token, 64 tokens a run under a 2 GB budget, and a graph of its own)
         }
         $seq->batched = true;   // (its caller is expected back with its next call: leave() when it ends)
         $seq->position += $n;
@@ -1493,22 +1474,6 @@ final class Generator
     }
 
     /**
-     * Whether a run that failed for memory may run as half the chunk: a backend's out-of-memory (RuntimeException), or (archs round 9) a refusal
-     * whose breakdown says the chunk's part is short: the weights and the state (the KV cache) fit what is available and half the activations
-     * would fit beside them. A refusal for the weights, or one without a breakdown (a project's: memory held by other models), is not halved: a
-     * smaller chunk cannot fix it, and each try may move other models' weights (PlacementMemoryTest round 103).
-     */
-    private static function halvingFits(\Throwable $e): bool
-    {
-        // (issue #27: a value of 2^31 elements or more, which the ggml plugin refuses as ggml's kernels index with 32 bits: a gathered mixture's T * k expert matrices)
-        if (!$e instanceof \Skein\DoesNotFitException) return (bool)preg_match('/memory|does not fit|allocat|with 32 bits/i', $e->getMessage());
-        $b = $e->breakdown;
-        if (!isset($b['weights'], $b['state'], $b['activations'], $b['available'])) return false;
-        $fixed = $b['weights'] + $b['state'];
-        return $fixed <= $b['available'] && $fixed + intdiv($b['activations'], 2) <= $b['available'];
-    }
-
-    /**
      * The tokens of the next run of a prompt with $left tokens to go: a whole chunk, else the most of them in multiples of PIECE, else all of them
      * (bucketed, a backend compiling per shape: the largest power of two). While other sequences of the pools decode, at most turnPiece()'s.
      */
@@ -1662,7 +1627,7 @@ final class Generator
                 if ($wait) $c->wait();
                 if (!$c->done()) continue;
             } catch (\Throwable $e) {
-                if (!$e instanceof \Skein\DoesNotFitException && !self::halvingFits($e)) { unset($this->pieceQueued[$sz]); throw $e; }
+                if (!$e instanceof \Skein\DoesNotFitException) { unset($this->pieceQueued[$sz]); throw $e; }
                 foreach ($this->pieceQueued as $q) $q->cancel();
                 $this->pieceQueued = [];
                 return $n;
@@ -1675,29 +1640,14 @@ final class Generator
 
     /**
      * (compiler round 4, item 0) When the Generator is made (and its pools again): the chunk's padded piece compiled, so a prompt's tail pads to it
-     * until smaller sizes are compiled; with the estimated max_batch_tokens, the compiled plan measures it (measureBatchTokens()), and the chunk it
-     * gives is compiled too. A chunk the device cannot hold is halved, as a run's would be.
+     * until smaller sizes are compiled. The chunk is at most max_batch_tokens, the sizing's (sizing(): the placement's figures for that many tokens
+     * a run, issue #27 at the plan), so it is not measured again or halved here: a chunk that does not fit is refused at its plan
      */
     private function compileChunk(): void
     {
         if ($this->paddedGraph() === null) return;
-        for (;;) {
-            try {
-                $c = $this->chunk;
-                $this->compileSize($c);
-                if ($this->measureTokens) {
-                    $this->measureBatchTokens($c, $this->pgraph);
-                    $this->sync();
-                    if ($this->paddedGraph() !== null && $this->chunk !== $c) $this->compileSize($this->chunk);
-                }
-                $this->queueSizes();
-                return;
-            } catch (\RuntimeException | \ValueError | \Skein\DoesNotFitException $e) {
-                if ($this->chunk < 4 || !self::halvingFits($e)) throw $e;
-                $this->chunk = $this->chunkAsked = intdiv($this->chunk, 2);
-                $this->paddedGraph();
-            }
-        }
+        $this->compileSize($this->chunk);
+        $this->queueSizes();
     }
 
     /**
@@ -1802,11 +1752,6 @@ final class Generator
         $this->prewarmed = true;
         $made = 0;
         try {
-            if ($this->measureTokens) {   // (the first piece of a prompt measures max_batch_tokens, and so the chunk: the set follows it)
-                if (!$this->prewarmRun(min(self::PIECE, $this->chunk))) return $made;
-                $made++;
-                $this->prewarmPlans++;
-            }
             $this->sync();
             $sizes = [];
             for ($t = intdiv($this->chunk, self::PIECE) * self::PIECE; $t >= self::PIECE; $t -= self::PIECE) $sizes[] = $t;
@@ -1823,7 +1768,7 @@ final class Generator
             // (cleanup round 1, issue #25) a plan the device cannot hold ends prewarm: the request that needs it reports it. Anything else goes on to
             // the caller, a cancellation of the fiber (thrown at the waiter) first: prewarmRun() has released the slot. It returned as if done, and a
             // server that stopped prewarm to unload the model went on as if it had ended
-            if (!$e instanceof \Skein\DoesNotFitException && !self::halvingFits($e)) throw $e;
+            if (!$e instanceof \Skein\DoesNotFitException) throw $e;
         }
         return $made;
     }
@@ -1874,7 +1819,7 @@ final class Generator
 
     /**
      * Feeds tokens without wanting an answer: through decoder() a chunk at a time, the rest in runs of piece()'s sizes (a multiple of PIECE, then the
-     * rest; a backend that compiles per shape: powers of two). A chunk that does not fit in the device's memory is halved, and the smaller chunk kept.
+     * rest; a backend that compiles per shape: powers of two). The chunk is what the placement said fits (sizing()), not halved at a run.
      */
     public function feed(array $tokens): void
     {
@@ -1882,13 +1827,7 @@ final class Generator
         $n = count($tokens);
         while ($i < $n) {
             $t = $this->piece($n - $i);
-            try {
-                $this->run(array_slice($tokens, $i, $t));
-            } catch (\RuntimeException | \ValueError | \Skein\DoesNotFitException $e) {
-                if ($t < 2 || !self::halvingFits($e)) throw $e;
-                $this->chunk = intdiv($t, 2);   // (the run failed before it wrote anything)
-                continue;
-            }
+            $this->run(array_slice($tokens, $i, $t));
             $i += $t;
         }
     }
@@ -1934,14 +1873,7 @@ final class Generator
         $n = count($prompt);
         $tail = array_splice($prompt, $this->bucketed ? $n - 1 : $n - $this->lastPiece($n));
         $this->feed($prompt);
-        try {
-            $next = $this->nextFrom($tail, $sampler);
-        } catch (\RuntimeException | \ValueError | \Skein\DoesNotFitException $e) {   // (a chunk that does not fit, feed()'s halving: the tail but its last token fed, then that token alone)
-            if (count($tail) < 2 || !self::halvingFits($e)) throw $e;
-            $last = array_pop($tail);
-            $this->feed($tail);
-            $next = $this->nextFrom($last, $sampler);
-        }
+        $next = $this->nextFrom($tail, $sampler);
         for ($i = 0; $i < $maxNew; $i++) {
             yield $next;
             if (in_array($next, $stop, true) || $i + 1 === $maxNew) {

@@ -47,7 +47,7 @@ settings:)` and `StableDiffusion($dir, $project)` take theirs the same way.
 A model is a recipe: `$model->decoder($maxLen)` returns **one** Graph over `T` tokens (`tokens` of shape `[seq]`, `T` symbolic and bounded by `$maxLen`) with the
 key/value caches and recurrent states as inputs and their new values as outputs (`out.<state>`), plus the `logits` of the last token and the greedy `next`. Prompt
 processing and decoding run the same graph: a backend that compiles per shape (pjrt, ggml) keeps one plan per `T` it sees, and the plans share one copy of
-the weights. `Generator` feeds a prompt in chunks (option `prefillChunk`, 512 by default, halved when a chunk does not fit; on pjrt the remainder
+the weights. `Generator` feeds a prompt in chunks (option `prefillChunk`, 512 by default, at most what the placement says a run's activations may take on the devices; on pjrt the remainder
 goes as powers of two, so the number of plans stays small) and decodes with `T = 1`.
 
 ### Memory, start-up and the cache directory
