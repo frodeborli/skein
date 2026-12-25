@@ -159,7 +159,6 @@ typedef struct {
 	const char *const *input_names;    /* optional, ninputs: the inputs' names (the explanation of the plan names them) */
 	bool no_apart;                     /* program-order stages only: nothing kept apart (the option keep_apart => false) */
 	bool units_asked;                  /* a target's backend answered units(): a gather of weights is folded out of the estimate only where it says a group (an indexed product) */
-	bool lookups_on_device;            /* the option lookup_tables: "device": tables only looked up in stay with the work (round 67; default: host memory) */
 	/* optional (widen round 10), nsteps: a result the run writes into the memory of one of its inputs (computeInto() with a state as its own
 	 * destination: an optimizer's new weights and moments), and ndev: the targets that memory is on. On such a target the result takes no memory
 	 * beyond the input's (the backend computes it there); elsewhere it is made and copied back. NULL: none */

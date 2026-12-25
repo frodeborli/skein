@@ -793,7 +793,6 @@ choose. One compute device other than the CPU pins the project's recipes to it; 
 | `stage_options` | backend => options |
 | `simulate` | plan for devices you don't have |
 | `keep_apart` | `false`: program-order stages only, nothing kept on a store device (default `true`) |
-| `lookup_tables` | `'host'` (the default: a table the graph only looks rows up in stays in host memory) or `'device'`; any graph, placed or not |
 
 ### Projects: several graphs on the same devices
 

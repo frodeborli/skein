@@ -2,9 +2,10 @@
 /* round 67 (Frode's rule): a captured tensor the graph only looks rows up in (every use a take along axis 0 with indices from the inputs)
  * stays in host memory on every backend whose device is not host memory; each run sends only the rows it reads. A hand-built graph, not a
  * language model: E1 is only looked up in (it moves), E2 is looked up in and read by a product (tied input and output embeddings: it stays),
- * E3 is looked up in at indices the graph computes from its values (it stays). Per target: the results are bit for bit those with the option lookup_tables:
- * "device" (the tables on the device), the device holds E1's bytes less, the measured counts are the rows the runs read, explain() says
- * where each table is and why. */
+ * E3 is looked up in at indices the graph computes from its values (it stays). Per target: the results are bit for bit those of the same graph
+ * with E1 already in device memory (it stays there: cleanup 6 deleted the option lookup_tables, which kept every table on the device), the
+ * device holds E1's bytes less, the measured counts are the rows the runs read, explain() says where each table is and why; the option is
+ * refused. */
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, Take, MatMul, Transpose, Project, Cast, Max, Reshape};
 
@@ -15,27 +16,36 @@ function lt_table(int $rows, int $cols, float $seed): Buffers\Tensor
     return Buffer::fromString(pack('g*', ...$v))->view(DType::Float32, [$rows, $cols]);
 }
 
+/* the device a backend's device name is, for a tensor put there */
+function lt_device(string $backend, string $device): object
+{
+    return str_starts_with($backend, 'ggml') ? new Skein\ggml\Device($device) : new Skein\pjrt\Device($device);
+}
+
 function lt_run(string $backend, array $options, ?string $device): void
 {
     $e1 = lt_table(1000, 64, 1.0); $e2 = lt_table(50, 64, 2.0); $e3 = lt_table(64, 64, 3.0);
     $tok = new Input('tokens', DType::Int64, [4]);
     $pos = new Input('pos', DType::Int64, [2, 2]);
-    $x = new Take($e1, $tok, 0) + new Reshape(new Take($e2, $pos, 0), [4, 64]);                 // (E2's indices a [2, 2] input: reshaped after the lookup)
-    $k = new Cast(new Max(new Cast(new Reshape($pos, [4]), DType::Float32), 0, true), DType::Int64);   // (indices through float values: E3 stays; integers of the inputs alone are computed on the host: lookup_derived.phpt)
-    $x = $x + new Take($e3, $k, 0);
-    $g = new Graph(['y' => new MatMul($x, new Transpose($e2, 0, 1)), 'h' => $x]);
+    $graph = function ($e1) use ($e2, $e3, $tok, $pos) {
+        $x = new Take($e1, $tok, 0) + new Reshape(new Take($e2, $pos, 0), [4, 64]);                 // (E2's indices a [2, 2] input: reshaped after the lookup)
+        $k = new Cast(new Max(new Cast(new Reshape($pos, [4]), DType::Float32), 0, true), DType::Int64);   // (indices through float values: E3 stays; integers of the inputs alone are computed on the host: lookup_derived.phpt)
+        $x = $x + new Take($e3, $k, 0);
+        return new Graph(['y' => new MatMul($x, new Transpose($e2, 0, 1)), 'h' => $x]);
+    };
+    $g = $graph($e1);
     $in = ['tokens' => Buffer::fromString(pack('q*', 3, 999, 0, -1))->view(DType::Int64, [4]), 'pos' => Buffer::fromString(pack('q*', 0, 1, 2, 49))->view(DType::Int64, [2, 2])];
     $host = fn($t) => $t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get());
     $res = [];
     $mem = [];
-    foreach (['host' => [], 'device' => ['lookup_tables' => 'device']] as $mode => $extra) {
-        $p = new Project(backend: $backend, options: $extra + $options);
-        for ($r = 0; $r < 3; $r++) $out = $p->compute($g, $in);
+    foreach (['host' => $g, 'device' => $graph($e1->to(lt_device($backend, $device)))] as $mode => $gm) {
+        $p = new Project(backend: $backend, options: $options);
+        for ($r = 0; $r < 3; $r++) $out = $p->compute($gm, $in);
         $res[$mode] = [$host($out[0])->buffer->toString(), $host($out[1])->buffer->toString()];
-        $m = $p->memory($g);
+        $m = $p->memory($gm);
         $mem[$mode] = array_sum(array_column($m, 'weights'));
-        $st = $p->stats($g)['plans'][0]['lookups'] ?? [];
-        $ex = $p->explain($g);
+        $st = $p->stats($gm)['plans'][0]['lookups'] ?? [];
+        $ex = $p->explain($gm);
         if ($mode === 'host') {
             /* (round 96) a device that reads the table where it is (ggml-cuda: mapped for it, the rows gathered there by the indices) has no front and
              * no counts: explain() says so instead. Either way the same line, so that every device prints the same */
@@ -47,12 +57,15 @@ function lt_run(string $backend, array $options, ?string $device): void
             echo str_contains($ex, '(50 x 64 Float32, 12.5 KB) is on ' . $device . ' with the work: the graph also reads it in a') ? "explain: E2 with the work (also read otherwise)\n" : "explain: E2 MISSING\n$ex\n";
             echo str_contains($ex, '(64 x 64 Float32, 16.0 KB) is on ' . $device . ' with the work: the indices of a lookup in it are computed in the graph') ? "explain: E3 with the work (computed indices)\n" : "explain: E3 MISSING\n$ex\n";
         } else {
-            echo count($st), " tables on the host with lookup_tables: \"device\"; ", str_contains($ex, '(1000 x 64 Float32, 250.0 KB) is on ' . $device . ' with the work: the option lookup_tables: "device" keeps it there') ? "explain says so\n" : "explain MISSING\n$ex\n";
+            echo count($st), " tables on the host with E1 in device memory; ", str_contains($ex, '(1000 x 64 Float32, 250.0 KB) is on ' . $device . ' with the work: it is already in device memory') ? "explain says so\n" : "explain MISSING\n$ex\n";
         }
     }
     echo $res['host'] === $res['device'] ? "results: identical bit for bit\n" : "results: DIFFER\n";
     if ($mem['device'] > 0) echo "weights on the device: ", $mem['device'] - $mem['host'], " bytes fewer (E1: 256000)\n";
     else echo "weights on the device: the backend does not say its plans' memory\n";
+    // (cleanup 6) the option that kept the tables on the device is gone: refused
+    try { (new Project(backend: $backend, options: ['lookup_tables' => 'device'] + $options))->compute($g, $in); echo "lookup_tables: accepted\n"; }
+    catch (Throwable $e) { echo 'lookup_tables: ', get_class($e), str_contains($e->getMessage(), 'lookup_tables') ? ' naming it' : ': ' . $e->getMessage(), "\n"; }
     // the indices in device memory: moved to the host for the lookup
     if ($device !== null && str_starts_with($backend, 'ggml')) {
         $p = new Project(backend: $backend, options: $options);
@@ -92,28 +105,16 @@ function lt_quant_run(string $backend, array $options, ?string $device, bool $qu
     $in = ['tokens' => Buffer::fromString(pack('q*', 3, 999, 0, -1))->view(DType::Int64, [4]), 'pos' => Buffer::fromString(pack('q*', 0, 1, 2, 49))->view(DType::Int64, [4])];
     $host = fn($t) => $t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get());
     $ref = (new Project(backend: 'reference'))->compute($g, $in)[0]->buffer->toString();
-    $res = $mem = [];
-    foreach (['host' => [], 'device' => ['lookup_tables' => 'device']] as $mode => $extra) {
-        $p = new Project(backend: $backend, options: $extra + $options);
-        try {
-            for ($r = 0; $r < 3; $r++) $out = $p->compute($g, $in);
-        } catch (Throwable $e) {
-            $res[$mode] = null;
-            echo "quantised, $mode: ", get_class($e), ' (', str_contains($e->getMessage(), 'Q8_0') ? 'the backend has no Q8_0' : $e->getMessage(), ")\n";
-            continue;
-        }
-        $res[$mode] = [$host($out[0])->buffer->toString(), $host($out[1])->buffer->toString()];
-        $mem[$mode] = array_sum(array_column($p->memory($g), 'weights'));
-        if ($mode === 'host') {
-            $st = $p->stats($g)['plans'][0]['lookups'] ?? [];
-            $ex = $p->explain($g);
-            echo 'quantised: ', count($st), " table on the host: {$st[0]['table']}, {$st[0]['bytes']} bytes, {$st[0]['rows_read']} rows read, {$st[0]['bytes_sent']} bytes sent (Float16 rows)\n";
-            echo str_contains($ex, '(50 x 64 ' . ($quantProducts ? 'Q8_0, 3.3 KB' : 'Float32, 12.5 KB') . ') is on ' . $device . ' with the work: the graph also reads it in a') ? "quantised: the table also read by a product stays with the work\n" : "explain MISSING\n$ex\n";
-            echo $res['host'][0] === $ref ? "quantised: as the reference bit for bit\n" : "quantised: DIFFERS from the reference\n";
-        }
+    $p = new Project(backend: $backend, options: $options);
+    try {
+        for ($r = 0; $r < 3; $r++) $out = $p->compute($g, $in);
+    } catch (Throwable $e) {
+        echo "quantised: ", get_class($e), ' (', str_contains($e->getMessage(), 'Q8_0') ? 'the backend has no Q8_0' : $e->getMessage(), ")\n";
+        return;
     }
-    if ($res['device'] !== null) {
-        echo $res['host'] === $res['device'] ? "quantised: identical bit for bit with lookup_tables: \"device\"\n" : "quantised: DIFFER with lookup_tables: \"device\"\n";
-        if ($mem['device'] > 0) echo 'quantised: weights on the device: ', $mem['device'] - $mem['host'], " bytes fewer (the table: 68000)\n";
-    }
+    $st = $p->stats($g)['plans'][0]['lookups'] ?? [];
+    $ex = $p->explain($g);
+    echo 'quantised: ', count($st), " table on the host: {$st[0]['table']}, {$st[0]['bytes']} bytes, {$st[0]['rows_read']} rows read, {$st[0]['bytes_sent']} bytes sent (Float16 rows)\n";
+    echo str_contains($ex, '(50 x 64 ' . ($quantProducts ? 'Q8_0, 3.3 KB' : 'Float32, 12.5 KB') . ') is on ' . $device . ' with the work: the graph also reads it in a') ? "quantised: the table also read by a product stays with the work\n" : "explain MISSING\n$ex\n";
+    echo $host($out[0])->buffer->toString() === $ref ? "quantised: as the reference bit for bit\n" : "quantised: DIFFERS from the reference\n";   /* (cleanup 6: the reference is the oracle; the option that kept the table on the device is gone) */
 }

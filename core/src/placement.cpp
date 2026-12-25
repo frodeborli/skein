@@ -50,7 +50,7 @@ static std::string lk_bytes(double b)
 static std::string lk_line(const std::string &what, uint64_t bytes, const std::string &device, uint64_t runs, uint64_t rows, uint64_t sent, int64_t first, int64_t last, uint64_t ns)
 {
 	std::string s = "A table only looked up in (" + what + ", " + lk_bytes((double)bytes) + ") stays in host memory and is looked up there; " + device
-		+ " gets only the rows each run reads (the graph uses the table for nothing else; the option lookup_tables: \"device\" keeps it on the device).";
+		+ " gets only the rows each run reads (the graph uses the table for nothing else).";
 	return s + lk_rate(runs, rows, sent, first, last, ns);
 }
 
@@ -89,7 +89,7 @@ static std::string tensor_what(const DLManagedTensorVersioned *t)
 	return w;
 }
 
-const char *const PLACE_KEYS[] = { "devices", "placement", "pins", "profile", "workload", "simulate", "dimensions", "stage_options", "keep_apart", "project_caps", "project_cache", "lookup_tables" };
+const char *const PLACE_KEYS[] = { "devices", "placement", "pins", "profile", "workload", "simulate", "dimensions", "stage_options", "keep_apart", "project_caps", "project_cache" };
 /* a project's own cache directory while a placement of it is resolved and planned (step 9): its profile and learned measurements there */
 thread_local std::string tl_cache_dir;
 struct CacheDirScope { std::string was; CacheDirScope(const std::string &d) : was(tl_cache_dir) { if (!d.empty()) tl_cache_dir = d; } ~CacheDirScope() { tl_cache_dir = was; } };
@@ -134,6 +134,7 @@ struct SubProg {
 	std::vector<const char *> param_paths;
 	std::vector<uint64_t> param_offsets;
 	std::vector<int32_t> param_src;            /* per param: the index of the full program's param; -1 - k: own_params[k] (a tensor of a decomposition) */
+	std::vector<uint8_t> mapped;               /* (cleanup 6) p.param_mapped: the tables its device reads where they are (mapped_params(), give_mapped()) */
 	std::vector<const DLManagedTensorVersioned *> own_params;
 	std::vector<int32_t> in_src;               /* per input: the full program's step (an INPUT step, or a value of an earlier stage) */
 	std::vector<int32_t> scalar_src;           /* per scalar: the full program's scalar; -1 - k: fixed[k] (a constant of a decomposition) */
@@ -312,7 +313,6 @@ struct PPlan {
 	std::string replay;                        /* (round 99) a recorded plan's stages (sk_graph_plan_json): the placement must give them again */
 	bool replan = false;                       /* (round 99) the policy key replan: a failed target left out (with a warning) even when deterministic */
 	bool keep_apart = true;                    /* option keep_apart: weights, tables and state may live on another device than the main work */
-	bool lookups_on_device = false;            /* option lookup_tables: "device" (round 67; default "host": tables only looked up in stay in host memory) */
 	std::vector<uint32_t> dc_ops;              /* the planner's costs of decompositions (decomp_costs) */
 	std::vector<uint64_t> dc_bytes, dc_peak, dc_scratch, dc_graph, dc_own;   /* (dc_graph, dc_own: per device, step_workspace()'s graph_bytes and own_bytes) */
 	std::vector<uint8_t> resident;            /* (archs round 9) targets x params: held on the target for another graph of the project (project_resident()) */
@@ -1084,7 +1084,6 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 	in.workload = pl->workload;
 	in.mode = mode;
 	in.no_apart = !pl->keep_apart;
-	in.lookups_on_device = pl->lookups_on_device;
 	in.allow = allow_step;
 	in.allow_ctx = &ac;
 	if (pl->unit_of.size() != pl->prog->nsteps) {   /* the groups that stay together: a Q8_1 quantisation with the casts that read it, and every target backend's units, merged */
@@ -1486,6 +1485,7 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::v
 	const Prog *bp = cp_prog;
 	SubProg n;
 	n.p = bp->p;
+	n.p.param_mapped = nullptr;   /* (give_mapped() says it for the program compiled) */
 	for (size_t k = 0; k < cur->names.size(); k++) {
 		const std::string &nm = cur->names[k];
 		if (nm.size() < 2 || nm[0] != '#') return pfail(SK_E_INTERNAL, "placement: stage %u reads '%s'", si, nm.c_str());
@@ -1611,6 +1611,14 @@ static void stage_program(PPlan *pl, const std::vector<int32_t> &set, const std:
 }
 
 thread_local int tl_making_placement = 0;   /* (compiler round 8) inside make_placement(): the plan of a run, whose stages may be measured (the cost model) */
+
+/* (cleanup 6) the stage's program as its backend compiles it says which tables its device reads where they are in host memory (libskein's decision:
+ * the ggml plugin had its own copy of the rule, and of the option that turned it off) */
+static void give_mapped(Stage *st)
+{
+	st->sub.mapped = st->be && st->t ? mapped_params(&st->sub.p, st->sub.params.data(), backend_device(st->be, { std::string("device=\"") + st->t->device + "\"" })) : std::vector<uint8_t>();
+	st->sub.p.param_mapped = st->sub.mapped.empty() ? nullptr : st->sub.mapped.data();
+}
 
 static std::string stage_key(const pl_target *t, const std::vector<int32_t> &set, const std::vector<int32_t> &outs)
 {
@@ -1782,6 +1790,7 @@ sk_status build_stages(PPlan *pl)
 		clear_error();
 		auto tc = std::chrono::steady_clock::now();
 		/* (decision 45) the stage the fit check began (its plan laid out, nothing on the device): finished; else compiled */
+		if (!st->plan) give_mapped(st.get());
 		sk_status cst = st->plan ? st->be->b.compile_finish(st->be->b.state, st->plan) : st->be->b.compile(st->be->b.state, &st->sub.p, ov.data(), ov.size(), &st->plan);
 		st->compile_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
 		st->sub.p.params = nullptr; st->sub.p.param_paths = nullptr; st->sub.p.param_offsets = nullptr;
@@ -1866,6 +1875,7 @@ static uint64_t stage_dry_run(PPlan *pl, pl_target *t, const std::vector<int32_t
 		for (const std::string &o : opts) ov.push_back(o.c_str());
 		sk_plan_memory k;
 		void *plan = nullptr;
+		give_mapped(st);
 		sk_status r = be->b.compile_begin(be->b.state, &st->sub.p, ov.data(), ov.size(), &plan);
 		if (r == SK_OK && plan && !plan_memory_of(be, plan, k)) r = SK_E_UNSUPPORTED;
 		st->sub.p.params = nullptr; st->sub.p.param_paths = nullptr; st->sub.p.param_offsets = nullptr;
@@ -1885,6 +1895,7 @@ static uint64_t stage_dry_run(PPlan *pl, pl_target *t, const std::vector<int32_t
 	if (!(be->b.struct_size >= offsetof(sk_backend, step_workspace) + sizeof be->b.step_workspace && be->b.step_workspace)) { st->sub.p.params = nullptr; st->sub.p.param_paths = nullptr; st->sub.p.param_offsets = nullptr; return 0; }
 	std::vector<uint64_t> one(st->sub.p.nsteps), sc(st->sub.p.nsteps, 0);
 	uint64_t gb = 0, ms = 0;
+	give_mapped(st);
 	sk_status r = be->b.step_workspace(be->b.state, &st->sub.p, t->device, one.data(), sc.data(), &gb, nullptr);
 	st->sub.p.params = nullptr; st->sub.p.param_paths = nullptr; st->sub.p.param_offsets = nullptr;
 	if (r != SK_OK || !gb) { clear_error(); return 0; }
@@ -2966,12 +2977,6 @@ sk_status p_compile(void *, const sk_program *p, const char *const *options, siz
 		else if (k == "workload") pl->workload = x;
 		else if (k == "simulate") pl->simulate = x;
 		else if (k == "keep_apart") { pl->keep_apart = skj_true(x); skj_free(x); }
-		else if (k == "lookup_tables") {
-			std::string m = x->kind == SKJ_STR ? x->str : "";
-			skj_free(x);
-			if (m != "host" && m != "device") return pfail(SK_E_VALUE, "The option 'lookup_tables' must be \"host\" (the default: a table the graph only looks rows up in stays in host memory) or \"device\", got '%s'", m.c_str());
-			pl->lookups_on_device = m == "device";
-		}
 		else if (k == "dimensions") {
 			if (x->kind != SKJ_OBJ) { skj_free(x); return pfail(SK_E_VALUE, "The option 'dimensions' maps names to [min, opt, max]"); }
 			pl->dims_doc = x;
@@ -3434,7 +3439,7 @@ sk_status placement_split(void *plan, const DLManagedTensorVersioned *const *inp
  * planner (place.c); a graph compiled for one backend gets a front here: the program without those takes is what the backend compiles (each
  * take's value becomes an input of it), and before every run libskein copies the rows from the table into a host tensor that the backend
  * uploads with the other inputs. A backend whose device is host memory (the CPU, unified memory) has no front: there is nothing to keep out.
- * The option lookup_tables: "device" turns it off for a graph. Per table the rows read and the bytes sent are counted as they happen. */
+ * Per table the rows read and the bytes sent are counted as they happen. */
 
 struct LookupFront {
 	SubProg sub;                               /* what the backend compiles */
@@ -3456,12 +3461,6 @@ struct LookupFront {
 };
 
 FrontRun::~FrontRun() { for (DLManagedTensorVersioned *t : rows) if (t && t->deleter) t->deleter(t); }
-
-bool lookups_on_device(const std::vector<std::string> &options)
-{
-	for (const std::string &o : options) if (opt_key_of(o) == "lookup_tables") { std::string v = opt_val_of(o); return v == "\"device\"" || v == "device"; }
-	return false;
-}
 
 /* the device a backend compiles for with these options (the option device, else its first); NULL: none */
 const sk_backend_device *backend_device(BackendRec *be, const std::vector<std::string> &options)
@@ -3504,16 +3503,51 @@ static bool indices_are_inputs(const sk_program *p, int32_t ix)
 	return true;
 }
 
+/* (cleanup 6) take step i is read where its table is by a device with SK_DEVICE_MAPPED_LOOKUPS: a table it maps, at indices that are inputs (indices
+ * computed in the graph: the front makes them) */
+static bool mapped_take(const sk_program *p, int32_t i) { return mapped_table(p, i) && indices_are_inputs(p, p->steps[i].operands[1]); }
+
+/* (cleanup 6) the one decision of which lookup-only tables device d reads where they are in host memory (sk_program.param_mapped): per captured
+ * tensor 1 where the program only looks rows up in it (pl_lookup_only()) and every take of it is a mapped_take(); empty: none (a device without
+ * SK_DEVICE_MAPPED_LOOKUPS, a device of host memory). The front (lookup_front_make), explain()'s words (lookup_kept_words) and the backend's
+ * compile (graph.cpp, placement.cpp: set on the program it compiles) all read it; the ggml plugin had a copy of the rule */
+std::vector<uint8_t> mapped_params(const sk_program *p, const DLManagedTensorVersioned *const *params, const sk_backend_device *d)
+{
+	std::vector<uint8_t> m;
+	if (!p || !p->nparams || !params || !d || d->host_accessible || !(d->flags & SK_DEVICE_MAPPED_LOOKUPS)) return m;
+	std::vector<uint8_t> take(p->nsteps + 1, 0), bad(p->nparams, 0);
+	if (!pl_lookup_only(p, params, true, (bool *)take.data())) return m;
+	m.assign(p->nparams, 0);
+	auto table = [&](int32_t i) { int32_t tb = p->steps[i].operands[0]; if (p->steps[tb].kind == SK_STEP_OP && p->steps[tb].op == SKOP_CAST && p->steps[tb].noperands == 1) tb = p->steps[tb].operands[0]; return p->steps[tb].kind == SK_STEP_PARAM ? p->steps[tb].index : -1; };
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		const sk_step &st = p->steps[i];
+		if (st.kind != SK_STEP_OP || st.op != SKOP_TAKE || st.noperands != 2) continue;
+		const int32_t k = table((int32_t)i);
+		if (k < 0 || (uint32_t)k >= p->nparams) continue;
+		if (take[i] && mapped_take(p, (int32_t)i)) m[k] = 1; else bad[k] = 1;
+	}
+	bool any = false;
+	for (uint32_t k = 0; k < p->nparams; k++) { if (bad[k]) m[k] = 0; any = any || m[k]; }
+	if (!any) m.clear();
+	return m;
+}
+
 /* the front of p for backend be (NULL: no table to keep out, or the backend's device is host memory) */
 LookupFront *lookup_front_make(BackendRec *be, const sk_program *p, const DLManagedTensorVersioned *const *params, const std::vector<std::string> &options)
 {
-	if (!p->nparams || !params || lookups_on_device(options)) return nullptr;
+	if (!p->nparams || !params) return nullptr;
 	const sk_backend_device *d = backend_device(be, options);
 	if (!d || d->host_accessible) return nullptr;
 	std::vector<uint8_t> take(p->nsteps + 1, 0);
 	if (!pl_lookup_only(p, params, true, (bool *)take.data())) return nullptr;
-	if (d->flags & SK_DEVICE_MAPPED_LOOKUPS)   /* (round 96) the tables the backend reads where they are itself: no front for their takes */
-		for (uint32_t i = 0; i < p->nsteps; i++) if (take[i] && mapped_table(p, (int32_t)i) && indices_are_inputs(p, p->steps[i].operands[1])) take[i] = 0;   /* (indices computed in the graph: the front makes them) */
+	const std::vector<uint8_t> mapped = mapped_params(p, params, d);   /* (round 96) the tables the backend reads where they are itself: no front for their takes */
+	if (!mapped.empty())
+		for (uint32_t i = 0; i < p->nsteps; i++) {
+			if (!take[i]) continue;
+			int32_t tb = p->steps[i].operands[0];
+			if (p->steps[tb].kind == SK_STEP_OP && p->steps[tb].op == SKOP_CAST && p->steps[tb].noperands == 1) tb = p->steps[tb].operands[0];
+			if (p->steps[tb].kind == SK_STEP_PARAM && mapped[p->steps[tb].index]) take[i] = 0;
+		}
 	/* the program without the takes: the steps the outputs need, not through a take */
 	std::vector<bool> live(p->nsteps, false);
 	for (uint32_t k = 0; k < p->noutputs; k++) live[p->outputs[k]] = true;
@@ -3802,13 +3836,15 @@ std::string placement_lookup_words(void *plan)
 
 
 /* the tables a program looks rows up in that stay with the work, and why (round 67: explain() says where each table is): a table also read by
- * another operation (tied input and output embeddings: the output's product), indices computed in the graph, a table already on a device, or
- * the option lookup_tables: "device" */
-std::string lookup_kept_words(const sk_program *p, const DLManagedTensorVersioned *const *params, const std::string &device, bool option_device, bool mapped)
+ * another operation (tied input and output embeddings: the output's product), indices computed in the graph, a table already on a device; and
+ * those device d reads where they are (mapped_params()) */
+std::string lookup_kept_words(const sk_program *p, const DLManagedTensorVersioned *const *params, const sk_backend_device *d)
 {
-	if (!p || !params) return "";
+	if (!p || !params || !d) return "";
+	const std::string device = d->name;
 	std::vector<uint8_t> take(p->nsteps + 1, 0);
 	pl_lookup_only(p, params, true, (bool *)take.data());
+	const std::vector<uint8_t> mapped = mapped_params(p, params, d);
 	std::string s;
 	std::set<int32_t> seen;
 	for (uint32_t i = 0; i < p->nsteps; i++) {
@@ -3821,14 +3857,12 @@ std::string lookup_kept_words(const sk_program *p, const DLManagedTensorVersione
 		const DLManagedTensorVersioned *t = params[k];
 		if (!t || !seen.insert(k).second) continue;
 		std::string what = tensor_what(t), why;
-		if (take[i]) {
-			if (!option_device && mapped && mapped_table(p, (int32_t)i)) {   /* (round 96) no front: the backend reads the table where it is */
-				s += "A table only looked up in (" + what + ", " + lk_bytes((double)dl_bytes(t)) + ") stays in host memory: " + device + " reads the rows each run takes where they are (the table mapped for the device; the indices may be on the device, nothing goes through the host; the option lookup_tables: \"device\" keeps it on the device).\n";
-				continue;
-			}
-			if (!option_device) continue;   /* (kept on the host: the front's words say so) */
-			why = "the option lookup_tables: \"device\" keeps it there";
-		} else {
+		if (!mapped.empty() && mapped[k]) {   /* (round 96) no front: the backend reads the table where it is */
+			s += "A table only looked up in (" + what + ", " + lk_bytes((double)dl_bytes(t)) + ") stays in host memory: " + device + " reads the rows each run takes where they are (the table mapped for the device; the indices may be on the device, nothing goes through the host).\n";
+			continue;
+		}
+		if (take[i]) continue;   /* (kept on the host: the front's words say so) */
+		{
 			for (uint32_t j = 0; j < p->nsteps && why.empty(); j++) {
 				const sk_step &u = p->steps[j];
 				for (uint32_t q = 0; q < u.noperands && why.empty(); q++) {

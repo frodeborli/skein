@@ -2666,8 +2666,8 @@ struct Tr {
 	}
 	/* (round 96) tables only looked up in (every reader a take() of rows, the table itself or through one cast to a float dtype): read where they
 	 * are in host memory, mapped for the device, the rows gathered there by the indices, wherever those are (with token ids on the device, a decode
-	 * step needs nothing from the host). Where the device cannot map host memory, or with the option lookup_tables "device": uploaded as before.
-	 * lookup[k]: 1 for such a table, 2 for its cast */
+	 * step needs nothing from the host). Which tables: libskein's decision (sk_program.param_mapped; cleanup 6). Where the device cannot map host
+	 * memory: uploaded as before. lookup[k]: 1 for such a table, 2 for its cast */
 	std::vector<int8_t> lookup;
 	std::map<int32_t, ggml_tensor *> mapped_tabs;
 	ggml_tensor *mapped(int32_t k)
@@ -2691,50 +2691,27 @@ struct Tr {
 #endif
 		return mapped_tabs[k] = t;
 	}
+	/* (cleanup 6) the tables libskein keeps in host memory for the device to read where they are (sk_program.param_mapped: its decision, from the
+	 * program's lookups and their indices), and the casts through which a block-quantised one's rows are read: lookup[k] 1 for the table, 2 for a
+	 * cast of it. A table the plugin cannot read so (its dtype, more rows than a Float32 guard indexes exactly) is held as a weight */
 	void find_lookups()
 	{
 		lookup.assign(p->nsteps, 0);
-		if (!pl->map_lookups) return;
-		std::vector<std::vector<std::pair<int32_t, uint32_t>>> rd(p->nsteps);   /* per step: its readers, and the operand it is of each */
-		for (uint32_t i = 0; i < p->nsteps; i++) for (uint32_t j = 0; j < p->steps[i].noperands; j++) if (p->steps[i].operands[j] >= 0) rd[p->steps[i].operands[j]].push_back({ (int32_t)i, j });
-		std::vector<bool> out(p->nsteps, false);
-		for (uint32_t k = 0; k < p->noutputs; k++) out[p->outputs[k]] = true;
-		auto from_input = [&](int32_t q) {   /* (the indices an input's, as libskein's rule for a table kept in host memory has them: placement.cpp) */
-			auto input = [&](int32_t x) { while (p->steps[x].kind == SK_STEP_OP && p->steps[x].op == SKOP_RESHAPE) x = p->steps[x].operands[0]; return p->steps[x].kind == SK_STEP_INPUT; };
-			while (p->steps[q].kind == SK_STEP_OP && p->steps[q].op == SKOP_RESHAPE) q = p->steps[q].operands[0];
-			/* (tp round 2) or a concatenation of inputs: a coalesced run's indices, one input per call (libskein's dynamic batching). Not seen as
-			 * one, a coalesced prompt chunk of a Generator over three L4s uploaded its 1 GB embedding table to the first, past the project's budget */
-			if (p->steps[q].kind == SK_STEP_OP && p->steps[q].op == SKOP_CONCAT && p->steps[q].noperands) {
-				for (uint32_t j = 0; j < p->steps[q].noperands; j++) if (!input(p->steps[q].operands[j])) return false;
-				return true;
-			}
-			return p->steps[q].kind == SK_STEP_INPUT;
-		};
-		auto a_take = [&](int32_t r, uint32_t j) { const sk_step &t = p->steps[r]; return t.kind == SK_STEP_OP && t.op == SKOP_TAKE && j == 0 && t.niv >= 1 && t.iv[0] == 0 && from_input(t.operands[1]); };
-		auto rows_only = [&](int32_t x) {
-			if (out[x] || rd[x].empty()) return false;
-			for (auto &r : rd[x]) if (!a_take(r.first, r.second)) return false;
-			return true;
-		};
+		if (!pl->map_lookups || !p->param_mapped) return;
+		std::vector<std::vector<int32_t>> rd(p->nsteps);   /* per step: its readers */
+		for (uint32_t i = 0; i < p->nsteps; i++) for (uint32_t j = 0; j < p->steps[i].noperands; j++) if (p->steps[i].operands[j] >= 0) rd[p->steps[i].operands[j]].push_back((int32_t)i);
 		for (uint32_t k = 0; k < p->nsteps; k++) {
 			const sk_step &x = p->steps[k];
+			if (x.kind != SK_STEP_PARAM || x.index < 0 || (uint32_t)x.index >= p->nparams || !p->param_mapped[x.index]) continue;
 			/* (ternary round 3) a block-quantised table too (a GGUF file's token embeddings: Q2_0, Q4_K, Q6_K ...), read through its dequantisation:
 			 * ggml-cuda's get_rows dequantises the rows it takes. Before, it was looked up on the host (libskein's front), and a token on the device was read
 			 * back each step: the device loop waited for every step before it queued the next (bonsai-2 27B B = 1 on the RTX PRO 6000: 112.4 -> 116.7 tok/s) */
 			const bool qtab = SK_DTYPE_IS_QUANT(x.dtype) && gtype(x.dtype) != GGML_TYPE_COUNT && ggml_is_quantized(gtype(x.dtype));
-			if (x.kind != SK_STEP_PARAM || x.ndim != 2 || x.dims[0] <= 0 || x.dims[1] <= 0 || (x.dtype != SK_FLOAT32 && x.dtype != SK_FLOAT16 && x.dtype != SK_BFLOAT16 && !qtab)) continue;
+			if (x.ndim != 2 || x.dims[0] <= 0 || x.dims[1] <= 0 || (x.dtype != SK_FLOAT32 && x.dtype != SK_FLOAT16 && x.dtype != SK_BFLOAT16 && !qtab)) continue;
 			if (x.dims[0] > (int64_t(1) << 24)) continue;   /* (rows indexed in Float32 by a guard: exact to 2^24) */
 			if (!check && !param_bytes(p, k)) continue;
-			bool ok = !out[k] && !rd[k].empty();
-			std::vector<int32_t> casts;
-			for (auto &r : rd[k]) {
-				const sk_step &t = p->steps[r.first];
-				if (t.kind == SK_STEP_OP && t.op == SKOP_CAST && (t.dtype == SK_FLOAT32 || t.dtype == SK_FLOAT16 || t.dtype == SK_BFLOAT16) && rows_only(r.first)) casts.push_back(r.first);
-				else if (qtab || !a_take(r.first, r.second)) ok = false;   /* (a block table's rows are taken through its cast to a float dtype only) */
-			}
-			if (!ok) continue;
 			lookup[k] = 1;
-			for (int32_t c : casts) lookup[c] = 2;
+			for (int32_t r : rd[k]) if (p->steps[r].kind == SK_STEP_OP && p->steps[r].op == SKOP_CAST) lookup[r] = 2;
 		}
 	}
 	/* (round 96) step k is one integer computed on the host from shapes, scalars and host inputs only (Plan::scalar_checks) */
@@ -9764,8 +9741,7 @@ static sk_status compile_front(const sk_program *p, const char *const *options, 
 			c = e;
 		}
 #ifdef SKEIN_GGML_CUDA_KERNELS
-	pl->map_lookups = devs[dev].cuda && !devs[dev].unified;   /* (round 96) lookup-only tables read in host memory (Tr::lookup), unless the option says "device" */
-	for (size_t i = 0; i < n; i++) if (!strcmp(options[i], "lookup_tables=\"device\"") || !strcmp(options[i], "lookup_tables=device")) pl->map_lookups = false;
+	pl->map_lookups = devs[dev].cuda && !devs[dev].unified;   /* (round 96) the device reads lookup-only tables in host memory (Tr::lookup): those libskein says, sk_program.param_mapped */
 #endif
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "pass_delay_us=", 14)) {
 		std::string v = options[i] + 14;

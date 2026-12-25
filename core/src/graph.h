@@ -431,7 +431,7 @@ std::string device_identity(const std::string &name, const char *phys, bool loca
  * every device). The one comparison of fingerprints: a device profile's (load_profile) and a saved project's (sk_project_load) */
 std::string fingerprint_lacks(const std::string &saved, const std::string &now, const std::set<std::string> *devices);
 /* round 67 (placement.cpp): a program's tables only looked up in, kept in host memory for a backend whose device is not (a front: the program
- * without those lookups, and the rows each run reads); NULL when there is none or the options say lookup_tables: "device" */
+ * without those lookups, and the rows each run reads); NULL when there is none */
 struct FrontRun { std::vector<const DLManagedTensorVersioned *> params, ins; std::vector<sk_scalar> scalars; std::vector<DLManagedTensorVersioned *> rows; ~FrontRun(); };
 LookupFront *lookup_front_make(BackendRec *be, const sk_program *p, const DLManagedTensorVersioned *const *params, const std::vector<std::string> &options);
 void lookup_front_free(LookupFront *f);
@@ -443,7 +443,7 @@ const uint64_t *lookup_front_param_offsets(LookupFront *f);
 sk_status lookup_front_prepare(LookupFront *f, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *ins, const sk_scalar *scalars, std::shared_ptr<FrontRun> &out);
 std::string lookup_front_words(const LookupFront *f);   /* a line per table: where, why, the reading rate measured */
 std::string lookup_front_json(const LookupFront *f);
-bool lookups_on_device(const std::vector<std::string> &options);
+std::vector<uint8_t> mapped_params(const sk_program *p, const DLManagedTensorVersioned *const *params, const sk_backend_device *d);   /* (cleanup 6) the tables d reads where they are: sk_program.param_mapped */
 std::string placement_lookup_words(void *plan);
 /* (round 99) a placed plan as recorded (sk_graph_plan_json): {"stages": [{"target", "steps": "0-11,14"}], "devices": [{"target", "physical",
  * "memory"}]}, the stages' backends' plan_info in *info (one per stage), the targets' profiles as the placement used them in *profile; "" if
@@ -451,6 +451,6 @@ std::string placement_lookup_words(void *plan);
 std::string placement_record(void *plan, std::string *info, std::string *profile);
 std::string skj_json(const skj *v, const char *skip);   /* a JSON value written out, without the object members whose names start with skip */
 const sk_backend_device *backend_device(BackendRec *be, const std::vector<std::string> &options);
-std::string lookup_kept_words(const sk_program *p, const DLManagedTensorVersioned *const *params, const std::string &device, bool option_device, bool mapped = false);   /* the tables that stay with the work, and why */   /* a placed plan's tables looked up on the host, measured */
+std::string lookup_kept_words(const sk_program *p, const DLManagedTensorVersioned *const *params, const sk_backend_device *d);   /* the tables that stay with the work, and why */   /* a placed plan's tables looked up on the host, measured */
 
 } // namespace sk

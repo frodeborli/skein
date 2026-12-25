@@ -217,7 +217,7 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 			/* round 67: the lookups in tables kept in host memory first (they read a captured tensor and an input, nothing computed): one host stage
 			 * before the work, not a stage boundary wherever the program happens to look a table up */
 			bool *lk = ecalloc(p->nsteps + 1, 1);
-			if (in->params && !in->lookups_on_device) pl_lookup_only(p, in->params, false, lk);
+			if (in->params) pl_lookup_only(p, in->params, false, lk);
 			for (uint32_t i = 0; i < p->nsteps; i++) { head[i] = tail[i] = next[i] = -1; c->step_pos[i] = -1; }
 			for (uint32_t i = 0; i < p->nsteps; i++) if (pulled[i]) { int32_t a = anchor[i]; if (tail[a] < 0) head[a] = (int32_t)i; else next[tail[a]] = (int32_t)i; tail[a] = (int32_t)i; }
 			for (uint32_t i = 0; i < p->nsteps; i++) if (lk[i] && !pulled[i] && op_in_list(&p->steps[i]) && !(in->off && in->off[i])) { c->step_pos[i] = (int32_t)c->n; c->op_step[c->n++] = (int32_t)i; }
@@ -336,7 +336,7 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 		 * 385 GB with 8 slots, and the model "did not fit" a 3090 and a 46 GB remote device that runs it alone */
 		int32_t *chain = emalloc((p->nsteps + 1) * sizeof(int32_t));
 		bool *lk = ecalloc(p->nsteps + 1, 1);   /* (a lookup in a table kept in host memory: its rows are copied and sent) */
-		if (in->params && !in->lookups_on_device) pl_lookup_only(p, in->params, false, lk);
+		if (in->params) pl_lookup_only(p, in->params, false, lk);
 		for (uint32_t q = 0; q < c->n; q++) {
 			int32_t t = c->op_step[q];
 			const sk_step *s = &p->steps[t];
@@ -1586,9 +1586,9 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 			for (uint32_t d = 0; d < nd; d++) if (devs[d].dev->kind != PL_CPU && (devs[d].usable == UINT64_MAX || devs[d].usable >= wall + wall / 10)) gpu_holds_all = true;
 		}
 		/* round 67: a table the program only looks rows up in stays in host memory and is looked up there, whatever its size and whatever
-		 * the devices hold (a rule, not the estimate's choice); the option lookup_tables: "device" keeps such tables with the work */
+		 * the devices hold (a rule, not the estimate's choice) */
 		lookup = ecalloc(p->nsteps + 1, 1);
-		if (in->params && !in->lookups_on_device) pl_lookup_only(p, in->params, false, lookup);
+		if (in->params) pl_lookup_only(p, in->params, false, lookup);
 		for (uint32_t q = 0; q < c.n; q++) {
 			const sk_step *s = &p->steps[c.op_step[q]];
 			uint32_t m = all;
@@ -2712,12 +2712,12 @@ void pl_place_explain(const pl_place_in *in, const pl_plan_out *o, smart_str *s)
 	}
 	{   /* tables looked up in place in host memory: the ones only looked up in by the rule (round 67), others because no GPU holds every weight */
 		bool *lk = ecalloc(p->nsteps + 1, 1);
-		if (in->params && !in->lookups_on_device) pl_lookup_only(p, in->params, false, lk);
+		if (in->params) pl_lookup_only(p, in->params, false, lk);
 		for (uint32_t i = 0; o->host_take && i < p->nsteps; i++) {
 			const sk_step *t = &p->steps[i];
 			if (!o->host_take[i] || t->noperands < 1 || p->steps[t->operands[0]].kind != SK_STEP_PARAM) continue;
 			fmt_bytes(b1, sizeof b1, in->params ? tensor_bytes(in->params[p->steps[t->operands[0]].index]) : 0);
-			if (lk[i]) smart_str_append_printf(s, "A table only looked up in (%s) stays in host memory and is looked up there: only the rows each run reads go to the device (the graph uses the table for nothing else; the option lookup_tables: \"device\" keeps it with the work).\n", b1);
+			if (lk[i]) smart_str_append_printf(s, "A table only looked up in (%s) stays in host memory and is looked up there: only the rows each run reads go to the device (the graph uses the table for nothing else).\n", b1);
 			else smart_str_append_printf(s, "A table (%s) stays in host memory and is looked up there, once per token: no GPU holds every weight, and only the rows it needs move.\n", b1);
 		}
 		efree(lk);

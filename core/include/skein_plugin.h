@@ -198,6 +198,11 @@ typedef struct sk_program {
 	 * libskein knows it (a stage of a placement, a graph bound to one device); NULL: the backend's default device. A claim may depend on it
 	 * (a generated kernel runs only where the backend can launch it) */
 	const char *device;
+	/* (cleanup 6) compile(), for a device with SK_DEVICE_MAPPED_LOOKUPS: per captured tensor (nparams entries) 1 where libskein keeps it in host
+	 * memory and the backend reads the rows its takes look up where they are (a table the program only looks rows up in, at indices that are the
+	 * program's inputs: libskein's decision, mapped_params()); 0: the backend holds it as it holds the other weights. NULL: none. A backend that
+	 * cannot read one so (its dtype, its size) holds it as a weight */
+	const uint8_t *param_mapped;
 } sk_program;
 
 #define SK_NUMERICS_AS_WRITTEN 0   /* the casts as the graph has them (the default) */

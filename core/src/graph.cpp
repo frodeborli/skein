@@ -1282,6 +1282,9 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 {
 	std::vector<std::string> options = options_in;
 	tl_plan_declined = false;
+	/* (cleanup 6) an option that was deleted is an error, not ignored: lookup_tables kept the tables a graph only looks rows up in on the device; the
+	 * placement decides where they are (lookup_front_make(), mapped_params()) */
+	for (const std::string &o : options) if (o.compare(0, 14, "lookup_tables=") == 0 || o == "lookup_tables") { fail(SK_E_VALUE, "The option 'lookup_tables' is gone (cleanup round 1): a table the graph only looks rows up in stays in host memory, by the placement's rule; a table already in device memory stays there"); return nullptr; }
 	Policy pol;
 	if (!resolve_policy(ctx, options, pol)) return nullptr;
 	const std::string rkey = hex64(fnv64(b->key + spec_key));
@@ -1417,8 +1420,11 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		void *plan = nullptr;
 		sk_status st;
 
-		for (const std::string &o : options) if (!front || o.compare(0, 14, "lookup_tables=") != 0) opts.push_back(o.c_str());
+		for (const std::string &o : options) opts.push_back(o.c_str());
 		sk_program *cp = front ? (sk_program *)lookup_front_program(front.get()) : &prog->p;
+		/* (cleanup 6) the tables the device reads where they are in host memory: libskein's decision, given with the program */
+		const std::vector<uint8_t> mapped = be != &placer_rec && be->b.run != reference_backend.run ? mapped_params(cp, front ? lookup_front_params(front.get()) : prog->params.data(), backend_device(be, options)) : std::vector<uint8_t>();
+		cp->param_mapped = mapped.empty() ? nullptr : mapped.data();
 		if (be->b.flags & SK_BACKEND_CONST_PARAMS) {   /* only a backend that may bake them sees the captured tensors */
 			cp->params = front ? lookup_front_params(front.get()) : prog->params.data();
 			cp->param_paths = front ? lookup_front_param_paths(front.get()) : prog->param_paths.data();
@@ -1427,6 +1433,7 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		clear_error();
 		auto tc = std::chrono::steady_clock::now();
 		st = be->b.compile(be->b.state, cp, opts.data(), opts.size(), &plan);
+		cp->param_mapped = nullptr;
 		cp->params = nullptr;
 		cp->param_paths = nullptr;
 		cp->param_offsets = nullptr;
@@ -1453,7 +1460,7 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		if (be != &placer_rec && be->b.run != reference_backend.run) {   /* (round 67: for explain(), the tables that stay on the device and why) */
 			const sk_backend_device *bd = backend_device(be, options);
 			if (bd) { c->dev_type = bd->dlpack_device_type; c->dev_id = bd->dlpack_device_id; }
-			if (bd && !bd->host_accessible) c->lookup_kept = lookup_kept_words(&prog->p, prog->params.data(), bd->name, lookups_on_device(options), (bd->flags & SK_DEVICE_MAPPED_LOOKUPS) != 0);
+			if (bd && !bd->host_accessible) c->lookup_kept = lookup_kept_words(&prog->p, prog->params.data(), bd);
 		}
 		/* a CONST_PARAMS plan is shared by the graphs of the same structure and the same captured tensors (the plan cache): it holds those tensors, and
 		 * the expressions its program borrows (Prog::step_expr, read when the placer decomposes and infers sizes: another graph's call of placement()
