@@ -8,7 +8,7 @@ use function Skein\models\load;
  * (the greedy contract of tools/benchmarks/general/compare.php, STATE.md of the archs2 round); here the properties that make the states right: tokens fed one
  * at a time, in a chunk, and as the batch form give the same logits, and the n-gram rows are what a loop in PHP over the same hash gives.
  */
-function q4_tiny(string $path, int $seed = 3, bool $apart = false): void
+function q4_tiny(string $path, int $seed = 3, bool $apart = false, int $topK = 8): void
 {
     mt_srand($seed);
     $H = 32; $hc = 2; $r = 8; $V = 64; $L = 4; $E = 4; $ff = 16; $kd = 8; $hk = 2; $hv = 4; $conv = 2 * $hk * $kd + $hv * $kd;
@@ -78,7 +78,7 @@ function q4_tiny(string $path, int $seed = 3, bool $apart = false): void
         'qwen4exp.expert_count' => $E, 'qwen4exp.expert_used_count' => 2, 'qwen4exp.expert_feed_forward_length' => $ff, 'qwen4exp.expert_shared_feed_forward_length' => $ff,
         'qwen4exp.ssm.conv_kernel' => 4, 'qwen4exp.ssm.state_size' => $kd, 'qwen4exp.ssm.group_count' => $hk, 'qwen4exp.ssm.time_step_rank' => $hv, 'qwen4exp.ssm.inner_size' => $hv * $kd,
         'qwen4exp.full_attention_interval' => 4, 'qwen4exp.hyper_connection.count' => $hc, 'qwen4exp.hyper_connection.low_rank' => $r,
-        'qwen4exp.attention.indexer.head_count' => 2, 'qwen4exp.attention.indexer.key_length' => 8, 'qwen4exp.attention.indexer.top_k' => 8, 'qwen4exp.attention.compress_ratios' => [0, 0, 0, 4],
+        'qwen4exp.attention.indexer.head_count' => 2, 'qwen4exp.attention.indexer.key_length' => 8, 'qwen4exp.attention.indexer.top_k' => $topK, 'qwen4exp.attention.compress_ratios' => [0, 0, 0, 4],
         'qwen4exp.ple.layers' => [1], 'qwen4exp.ple.ngram_size' => 3, 'qwen4exp.ple.heads_per_ngram' => 2, 'qwen4exp.ple.conv_kernel' => 4, 'qwen4exp.embedding_length_per_layer_input' => 8,
         'qwen4exp.ple.layer_multipliers' => [1500450271, 1103515245, 805306457], 'qwen4exp.ple.head_offsets' => [0, 11, 24, 41], 'qwen4exp.ple.head_vocab_sizes' => [11, 13, 17, 19], 'qwen4exp.ple.eos_token_id' => 5,
         'tokenizer.ggml.tokens' => array_map(fn($i) => "t$i", range(0, $V - 1)), 'general.file_type' => 0]);
@@ -216,5 +216,51 @@ t('qwen4exp: Flash-Next\'s file layout (hc down and inject, attn_qkv and attn_ga
         close($logits($b), $logits($a), 1e-5, 'apart against merged');
     } finally {
         @unlink($a); @unlink($b);
+    }
+});
+
+// the indexer (tiny: ratio 4, top_k 8 = 2 blocks; the selection only exists when the generator's maxLen is above top_k)
+t('qwen4exp: the indexer selecting every block is dense attention; with fewer blocks selected it is not, and a chunk and single tokens agree (reference)', function () {
+    $sparse = sys_get_temp_dir() . '/q4idxs' . getmypid() . '.gguf';
+    $dense = sys_get_temp_dir() . '/q4idxd' . getmypid() . '.gguf';
+    q4_tiny($sparse, 13);
+    q4_tiny($dense, 13, false, 64);   // (the same weights, top_k above the generator's maxLen: no indexer)
+    try {
+        $logits = function (string $f, array $ids, int $split, int $maxLen = 32) {
+            $g = new Skein\models\Generator(load($f, DType::Float32, project: P()), $maxLen, ['backend' => 'reference']);
+            if ($split) $g->feed(array_slice($ids, 0, $split));
+            foreach (array_slice($ids, $split) as $i => $tk) { if ($i === count($ids) - $split - 1) $g->step($tk, true); else $g->step($tk); }
+            return flat($g->logits());
+        };
+        $ids8 = [7, 5, 12, 12, 33, 5, 9, 40];   // (2 complete blocks at the last token: all are selected)
+        close($logits($sparse, $ids8, 0), $logits($dense, $ids8, 0), 1e-4, 'every block selected: the dense logits');
+        $ids = [7, 5, 12, 12, 33, 5, 9, 40, 3, 17, 22, 30, 41, 2, 58, 9, 12, 45, 6, 21, 33, 8, 14];   // (5 complete blocks at the last token, 2 selected, 3 cells of the tail)
+        $one = $logits($sparse, $ids, 0);
+        $d = 0.0;
+        foreach (array_map(null, $one, $logits($dense, $ids, 0)) as [$a, $b]) $d = max($d, abs($a - $b));
+        check($d > 1e-3, "the selection changes the logits (max difference $d)");
+        close($logits($sparse, $ids, 13), $one, 1e-4, 'a chunk of 13 tokens then single tokens');
+        close($logits($sparse, $ids, 20), $one, 1e-4, 'a chunk of 20 tokens then single tokens');
+    } finally {
+        @unlink($sparse); @unlink($dense);
+    }
+});
+
+t('qwen4exp: the indexer\'s selection on ggml with its default devices gives the reference backend\'s logits', function () {
+    if (!isset(Skein\backends()['ggml'])) return;
+    $f = sys_get_temp_dir() . '/q4idxg' . getmypid() . '.gguf';
+    q4_tiny($f, 13);
+    try {
+        $m = load($f, DType::Float32, project: P());
+        $ids = [7, 5, 12, 12, 33, 5, 9, 40, 3, 17, 22, 30, 41, 2, 58, 9, 12, 45, 6, 21, 33, 8, 14];
+        $logits = function (array $opts) use ($m, $ids) {
+            $g = new Skein\models\Generator($m, 32, $opts);
+            $g->feed(array_slice($ids, 0, 13));
+            foreach (array_slice($ids, 13) as $i => $tk) { if ($i === count($ids) - 14) $g->step($tk, true); else $g->step($tk); }
+            return flat($g->logits());
+        };
+        close($logits([]), $logits(['backend' => 'reference']), 2e-3, 'ggml, default devices');
+    } finally {
+        @unlink($f);
     }
 });

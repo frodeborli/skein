@@ -272,11 +272,20 @@ class Qwen3_5 extends CausalLM
         } else {
             $q = new Reshape(new Permute($rope($q), [0, 2, 1, 3]), [$nb, $t, $h * $d]);
             $k = new Reshape(new Permute($rope($k), [0, 2, 1, 3]), [$nb, $t, $hk * $d]);
-            $a = new AttentionKv($q, $this->toCache($k), $this->toCache($v), $state["k.$ck"], $state["v.$ck"], $position, $h, $hk, null, 0, $this->cacheLayout, $this->slotsIn);
-            [$kc, $vc] = [$a->kCache, $a->vCache];
+            [$a, $kc, $vc] = $this->cachedAttention($l, $x, $q, $k, $v, $state, $ck, $positions, $position, $h, $hk, $t);
         }
         $a = $a * new Sigmoid($gate);
         return [$this->linear($a, $p . 'o_proj'), ["k.$ck" => $kc, "v.$ck" => $vc]];
+    }
+
+    /**
+     * The attention of a full attention layer over its key/value cache: $q [B, T, h*d] and $k [B, T, hk*d] have their rotation, $v is the plain product, $x the layer's input.
+     * Qwen4Exp's sparse-attention indexer replaces it. @return array{Expression, Expression, Expression} the attention [B, T, h*d] and the new key and value caches
+     */
+    protected function cachedAttention(int $l, Expression|Tensor $x, Expression $q, Expression $k, Expression $v, array $state, string $ck, $positions, $position, int $h, int $hk, int|Expression $t): array
+    {
+        $a = new AttentionKv($q, $this->toCache($k), $this->toCache($v), $state["k.$ck"], $state["v.$ck"], $position, $h, $hk, null, 0, $this->cacheLayout, $this->slotsIn);
+        return [$a, $a->kCache, $a->vCache];
     }
 
     /** whether the checkpoint has the multi-token-prediction head (mtp.*): speculative() drafts with it */

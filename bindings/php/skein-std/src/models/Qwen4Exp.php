@@ -2,7 +2,7 @@
 namespace Skein\models;
 
 use Buffers\{DType, Tensor};
-use Skein\{Abs, Arange, Argmax, BitwiseXor, Cast, Concat, Equal, Expression, Full, Graph, Input, Less, MatMul, Mul, Neg, Permute, Remainder, Reshape, RmsNorm, Sigmoid, Silu, Slice, Sqrt, Sum, Take, Topk, Maximum, Where};
+use Skein\{Abs, Arange, Argmax, Attention, BitwiseXor, Cast, Concat, Equal, Expression, FloorDivide, Full, Greater, Graph, Input, Less, LessEqual, LogicalNot, MatMul, Mul, Neg, Permute, Relu, Remainder, Reshape, RmsNorm, Rope, SetRows, Sigmoid, Silu, Slice, Sqrt, Sum, Take, Topk, Maximum, Where};
 
 /**
  * Qwen4 (llama.cpp's qwen4exp: Qwen4-35B-A3B, Qwen3.8-Flash-Next; text): Qwen3.5-MoE's layers (gated delta rule and gated full attention layers, routed experts and a
@@ -21,8 +21,12 @@ use Skein\{Abs, Arange, Argmax, BitwiseXor, Cast, Concat, Equal, Expression, Ful
  * is only looked up in. The last ngram - 1 tokens are the state ple.prev (stored as token - eos, so that a fresh state is the end-of-text token), the convolution's
  * history the state ple.conv.
  *
- * The sparse-attention indexer of the full attention layers is not computed: a text of at most top_k tokens (2048) selects every block, which is the dense attention
- * computed here (a text longer than that is a known gap, STATE.md of archs2).
+ * The sparse-attention indexer of the full attention layers (QSA): the keys of the indexer (a projection of the layer's input) are pooled in blocks of compress_ratio (4)
+ * tokens (their mean, an RMS norm, a rotation to the position of the block's first token); a token scores each complete block before it by the sum over the indexer's
+ * heads of relu(q . pooled) / sqrt(head dim) and attends to the top_k / ratio best blocks (2048 / 4 = 512) and the cells of its own incomplete block. A text of at most top_k
+ * tokens selects every block, which is dense causal attention; the selection is only made (state ik.N, the raw indexer keys) when the generator's maxLen is above top_k and the model is the
+ * single sequence form: the cells of the best blocks and of the tail are taken from the cache (Take, per token) and attended to with an Attention over them, a batch of tokens
+ * a batch of rows (a long chunk needs memory in proportion to its length times top_k: the generator halves a chunk that does not fit).
  */
 final class Qwen4Exp extends Qwen3_5
 {
@@ -56,12 +60,69 @@ final class Qwen4Exp extends Qwen3_5
     public function stateSpec(int $maxLen): array
     {
         $spec = parent::stateSpec($maxLen);
+        $c = $this->config;
+        foreach ($this->layerTypes() as $l => $type) {   // the raw keys of the indexer, a row per position (the cache's length rounded up to whole blocks)
+            if ($type !== 'linear_attention' && $maxLen > (int)$c['indexer_top_k'] && ($r = (int)($c['compress_ratios'][$l] ?? 0)) > 0 && $this->cacheLayout === 'positions') {
+                $spec["ik.$l"] = [$this->dtype, [1, intdiv($maxLen + $r - 1, $r) * $r, (int)$c['indexer_head_dim']]];
+            }
+        }
         if ($ple = $this->ple()) {
             $spec['ple.prev'] = [DType::Int64, [1, $ple['ngram'] - 1]];
             $spec['ple.conv'] = [$this->dtype, [1, ($ple['conv_kernel'] - 1) * $ple['ngram'], $this->hc() * $this->hiddenSize()]];
         }
         return $spec;
     }
+
+    /** the attention of a full layer over the cache: dense causal (AttentionKv) or, with the state ik.N, over the blocks the indexer selects (see the class) */
+    protected function cachedAttention(int $l, Expression|Tensor $x, Expression $q, Expression $k, Expression $v, array $state, string $ck, $positions, $position, int $h, int $hk, int|Expression $t): array
+    {
+        if (!isset($state["ik.$l"]) || $this->slotsIn !== null || is_array($positions)) return parent::cachedAttention($l, $x, $q, $k, $v, $state, $ck, $positions, $position, $h, $hk, $t);
+        $c = $this->config;
+        $p = "layers.$l.self_attn.";
+        [$d, $rd, $theta] = $this->rope();
+        $dim = (int)$c['indexer_head_dim'];
+        $ih = (int)$c['indexer_heads'];
+        $r = (int)$c['compress_ratios'][$l];
+        $ik = $state["ik.$l"];
+        $sp = (int)$ik->shape[1];
+        $nbk = intdiv($sp, $r);
+        $s = (int)$state["k.$ck"]->shape[1];
+        $irope = min($rd, $dim);
+        // the raw keys of the indexer, written at the positions of the tokens; the blocks' pooled keys over all of them (a block not yet complete is never selected)
+        $raw = $this->linear($x, $p . 'indexer.k_proj');                                                    // [1, T, dim]
+        $ikNew = new SetRows(new Reshape($ik, [$sp, $dim]), $positions, new Reshape($raw, [$t, $dim]));
+        $pooled = $this->norm(new Sum(new Reshape($ikNew, [$nbk, $r, $dim]), 1) * (1.0 / $r), $p . 'indexer.k_norm.weight');
+        $pooled = new Rope($pooled, new Arange(0, $nbk) * $r, $theta, $irope);                              // [nbk, dim], rotated to its first token
+        $qi = $this->norm(new Reshape($this->linear($x, $p . 'indexer.q_proj'), [$t, $ih, $dim]), $p . 'indexer.q_norm.weight');
+        $qi = new Rope($qi, new Reshape($positions, [$t, 1]), $theta, $irope);
+        $score = new Sum(new Relu(new MatMul($qi, new Permute($pooled, [1, 0]))), 1) * (1.0 / sqrt($dim));   // [T, nbk]
+        $pos = new Reshape($positions, [$t, 1]);
+        $visible = new LessEqual(new Reshape(new Arange(0, $nbk) * $r + ($r - 1), [1, $nbk]), $pos);        // a block from its last token on
+        $score = new Where($visible, $score, -1e30);
+        $kb = min($nbk, intdiv((int)$c['indexer_top_k'], $r));
+        $top = new Topk($score, $kb, -1);                                                                    // the kb best blocks of each token (ties: the lower block)
+        $live = new Greater($top->values, -1e29);                                                            // (an invisible block fills in where fewer than kb are visible)
+        $cells = new Reshape(new Reshape($top->indices, [$t, $kb, 1]) * $r + new Reshape(new Arange(0, $r), [1, 1, $r]), [$t, $kb * $r]);
+        $liveCells = new Reshape(new \Skein\BroadcastTo(new Reshape($live, [$t, $kb, 1]), [$t, $kb, $r]), [$t, $kb * $r]);
+        $tail = new FloorDivide($pos + 1, $r) * $r + new Reshape(new Arange(0, $r - 1), [1, $r - 1]);       // the cells of the token's own incomplete block
+        $cells = new Concat([$cells, $tail], 1);                                                             // [T, N]: the cells each token attends to
+        $alive = new Concat([$liveCells, new Less($tail, $pos + 1)], 1);
+        $cells = new Where($alive, $cells, 0);
+        $n = $kb * $r + $r - 1;
+        $kc = new SetRows(new Reshape($state["k.$ck"], [$s, $hk * $d]), $positions, new Reshape($this->toCache($k), [$t, $hk * $d]));
+        $vc = new SetRows(new Reshape($state["v.$ck"], [$s, $hk * $d]), $positions, new Reshape($this->toCache($v), [$t, $hk * $d]));
+        $rows = fn(Expression $e) => new Permute(new Reshape(new Take($e, $cells, 0), [$t, $n, $hk, $d]), [0, 2, 1, 3]);   // [T, hk, N, d]: a token's rows are its batch
+        $conv = fn(Expression $e) => $this->cacheDtype === $this->dtype ? $e : new Cast($e, $this->dtype);
+        $a = new Attention(new Permute(new Reshape($q, [$t, 1, $h, $d]), [0, 2, 1, 3]), $conv($rows($kc)), $conv($rows($vc)), new Reshape(new LogicalNot($alive), [$t, 1, 1, $n]));
+        $kvShape = [1, $s, $hk, $d];
+        $kc = new Reshape($kc, $kvShape);
+        $vc = new Reshape($vc, $kvShape);
+        $this->indexerState["ik.$l"] = new Reshape($ikNew, [1, $sp, $dim]);
+        return [new Reshape($a, [1, $t, $h * $d]), $kc, $vc];
+    }
+
+    /** the new indexer states of the layers built so far (build() adds them to the graph's outputs) */
+    private array $indexerState = [];
 
     /** RMSNorm without a weight over the last axis, then the weight $w (broadcast: [hc, hidden] over [B, T, hc, hidden]) */
     private function streamNorm(Expression|Tensor $x, string $w): Expression
@@ -235,6 +296,7 @@ final class Qwen4Exp extends Qwen3_5
         [$d, $rd, $theta] = $this->rope();
         $positions = $slots ? new Reshape(new Reshape($position, [$nb, 1]) + new Arange(0, $t), [$nb, 1, $t]) : new Reshape($position, [1]) + new Arange(0, $t);
         $out = [];
+        $this->indexerState = [];
         $r = new Reshape(new \Skein\BroadcastTo(new Reshape($x, [$nb, $t, 1, $h]), [$nb, $t, $hc, $h]), [$nb, $t, $hc, $h]);   // hc equal streams
         $emb = null;
         if ($this->ple()) {
@@ -253,6 +315,7 @@ final class Qwen4Exp extends Qwen3_5
             [$xf, $inj] = $this->hcMix($r, "layers.$l.hc_ffn.", true);
             $r = $this->label($r + new Reshape($this->label($this->mlp($xf, "layers.$l.mlp."), $l, 'mlp'), [$nb, $t, 1, $h]) * $inj, $l, 'out');
         }
+        foreach ($this->indexerState as $name => $e) $out["out.$name"] = $e;
         // the last token only: a sum with a one-hot row (a take of the last row is the whole of the input for one token: a stage of a placement that holds nothing else is an alias of its input, which the placement refuses)
         $r = new Sum($r * new Reshape(new Cast(new Equal(new Arange(0, $t), $t - 1), $this->dtype), [1, $t, 1, 1]), 1, true);
         [$x] = $this->hcMix($r, 'hc_head.', false);                                    // the output norm
