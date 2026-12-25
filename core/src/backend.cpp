@@ -228,7 +228,7 @@ static sk_status graph_program_mode(const sk_graph *g, sk_graph_program *out, bo
 	std::vector<sk_dim_range> ranges;
 
 	for (const DimBound &d : g->dims) ranges.push_back({ d.name.c_str(), d.min, d.typical, d.max });
-	gp->b.reset(bound_graph(g->outs, ranges));
+	gp->b.reset(bound_graph(g->outs, ranges, quantised_level(g)));
 	if (!gp->b) { delete gp; return last_status(); }
 	{   /* for a plugin's own compiler (an AOT export): the named operations (and the ONNX nodes of a loaded model that have one) as their decompositions (
 		 * the plugin, rms_norm, ...); opaque nodes without a decomposition stay */

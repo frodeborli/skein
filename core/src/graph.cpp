@@ -320,15 +320,109 @@ static bool cse(const std::vector<sk_expr *> &roots, std::vector<sk_expr *> &res
 	return true;
 }
 
-Bound *bound_graph(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges)
+/* (cleanup round 1) whether x is read from a block-quantised tensor, through views, casts and takes (a mixture's chosen experts) */
+static bool block_quantised(const sk_expr *x)
 {
-	std::vector<sk_expr *> res;   /* (compiler round 2) shared subexpressions once */
-	if (cse(roots, res)) {
-		Bound *b = bound_build(res, ranges);
-		for (sk_expr *r : res) release(r);
-		return b;
+	for (int d = 0; x && d < 32; d++) {
+		if (is_quant(x->t.dtype) && x->t.dtype != SK_Q8_1) return true;
+		switch (x->op) {
+		case SKOP_CAST: case SKOP_PERMUTE_DIMS: case SKOP_RESHAPE: case SKOP_CONTIGUOUS: case SKOP_BROADCAST_TO: case SKOP_SLICE: case SKOP_TAKE:
+			x = x->n ? x->in[0] : nullptr; break;
+		default: return false;
+		}
 	}
-	return bound_build(roots, ranges);
+	return false;
+}
+
+/* (cleanup round 1) the operand of x that reads a quantised activation at this level (quantised_level()), else -1: x @ w with w block-quantised and x
+ * a float value of whole blocks of 32 in its last dimension (what Q8_1 quantises), not quantised already; matmul_nbits's x at level 2 */
+static int quantised_operand(const sk_expr *x, int level)
+{
+	int a = -1;
+	if (x->op == SKOP_MATMUL && x->n == 2 && block_quantised(x->in[1]) && !block_quantised(x->in[0])) a = 0;
+	else if (level >= 2 && x->ext && x->ext->name == "matmul_nbits" && x->n >= 1) a = 0;
+	if (a < 0) return -1;
+	const sk_expr *v = x->in[a];
+	if (v->t.dtype != SK_FLOAT32 && v->t.dtype != SK_FLOAT16 && v->t.dtype != SK_BFLOAT16) return -1;
+	if (v->t.ndim < 1 || v->t.dims[v->t.ndim - 1] <= 0 || v->t.dims[v->t.ndim - 1] % 32) return -1;
+	if (v->op == SKOP_CAST && v->n == 1 && v->in[0]->op == SKOP_CAST && v->in[0]->t.dtype == SK_Q8_1) return -1;   /* (written by the graph) */
+	return a;
+}
+
+static uint64_t options_gen(const sk_graph *g);
+int quantised_level(const sk_graph *g)
+{
+	const uint64_t gen = options_gen(g);   /* (per run: the settings' generation, as policy_key_of()) */
+	if (gen && g->q8_gen == gen) return g->q8l;
+	int level = 0;
+	auto see = [&](const std::string &o) {
+		if (o.compare(0, 9, "numerics=") && o.find(".numerics=") == std::string::npos) return;
+		std::string v = o.substr(o.find('=') + 1);
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		level = std::max(level, v == "llama.cpp" ? 1 : v == "mixed" || v == "auto" ? 2 : 0);
+	};
+	for (const std::string &o : graph_options(g)) see(o);
+	{
+		std::lock_guard<std::mutex> l(g->config->mu);   /* (every stage's: a placed graph's stages each resolve their own) */
+		for (auto &st : g->config->stage) for (const std::string &o : st.second) see(o);
+	}
+	if (gen) { const_cast<sk_graph *>(g)->q8l = level; const_cast<sk_graph *>(g)->q8_gen = gen; }   /* (g->mu held by every caller) */
+	return level;
+}
+
+/* (cleanup round 1) roots with the activation quantisations of quantised_level() written in (rebuilt per node, as cse()); false: none */
+static bool quantise_activations(const std::vector<sk_expr *> &roots, int level, std::vector<sk_expr *> &res)
+{
+	Dfs d;
+	for (sk_expr *r : roots) d.visit(r);
+	d.by_creation();
+	std::unordered_map<const sk_expr *, sk_expr *> memo, q8;   /* node -> its node after (held when it differs); an activation -> its read-back (held) */
+	bool any = false, ok = true;
+	for (sk_expr *x : d.order) {
+		std::vector<sk_expr *> ops(x->n);
+		bool changed = false;
+		for (uint32_t k = 0; k < x->n; k++) { auto it = memo.find(x->in[k]); ops[k] = it != memo.end() ? it->second : x->in[k]; if (ops[k] != x->in[k]) changed = true; }
+		int a = quantised_operand(x, level);
+		if (a >= 0) {
+			sk_expr *v = ops[(size_t)a], *&r = q8[v];
+			if (!r) {
+				Operand o[1];
+				o[0].e = v;
+				sk_expr *f = v->t.dtype == SK_FLOAT32 ? retain(v) : build(x->ctx, SKOP_CAST, o, 1, nullptr, 0, 0, SK_FLOAT32), *q = nullptr;
+				if (f) { o[0].e = f; q = build(x->ctx, SKOP_CAST, o, 1, nullptr, 0, 0, SK_Q8_1); }
+				if (q) { o[0].e = q; r = build(x->ctx, SKOP_CAST, o, 1, nullptr, 0, 0, v->t.dtype); }
+				if (f) release(f);
+				if (q) release(q);
+				if (!r) { q8.erase(v); ok = false; break; }
+			}
+			ops[(size_t)a] = r;
+			changed = any = true;
+		}
+		if (!changed) continue;
+		sk_expr *y = rebuild(x->ctx, x, ops);
+		if (!y) { ok = false; break; }
+		memo[x] = y;
+	}
+	if (ok && any) for (sk_expr *r : roots) { auto it = memo.find(r); res.push_back(retain(it != memo.end() ? it->second : r)); }
+	for (auto &kv : memo) release(kv.second);
+	for (auto &kv : q8) release(kv.second);
+	if (!ok) clear_error();
+	return ok && any;
+}
+
+Bound *bound_graph(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges, int q8_level)
+{
+	std::vector<sk_expr *> q, res;
+	bool quantised = q8_level > 0 && quantise_activations(roots, q8_level, q);
+	const std::vector<sk_expr *> &in = quantised ? q : roots;
+	Bound *b;
+	if (cse(in, res)) {   /* (compiler round 2) shared subexpressions once */
+		b = bound_build(res, ranges);
+		for (sk_expr *r : res) release(r);
+	} else b = bound_build(in, ranges);
+	for (sk_expr *r : q) release(r);
+	if (b) b->q8_level = q8_level;
+	return b;
 }
 
 Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges)
@@ -3062,14 +3156,15 @@ sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const s
 	std::unique_ptr<Bound> &slot = g->cache[req];
 	g->last_req = req;
 
-	if (!slot) {
+	const int q8l = quantised_level(g);
+	if (!slot || slot->q8_level != q8l) {   /* (cleanup round 1: a numerics setting that asks for other activation quantisations binds it again) */
 		std::vector<sk_expr *> roots;
 		std::vector<sk_dim_range> ranges;
 
 		for (uint32_t i : req) roots.push_back(g->outs[i]);
 		for (const DimBound &d : g->dims) ranges.push_back({ d.name.c_str(), d.min, d.typical, d.max });
 		auto tb = std::chrono::steady_clock::now();
-		slot.reset(bound_graph(roots, ranges));
+		slot.reset(bound_graph(roots, ranges, q8l));
 		if (!slot) { g->cache.erase(req); return last_status(); }
 		if (getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] libskein: program of %u steps %.2f s\n", slot->prog->p.nsteps, std::chrono::duration<double>(std::chrono::steady_clock::now() - tb).count());
 	}
@@ -3487,10 +3582,11 @@ bool pipeline_split(sk_graph *g, const sk_binding *inputs, size_t n, Pipeline &p
 	std::vector<uint32_t> req;
 	for (uint32_t i = 0; i < g->outs.size(); i++) req.push_back(i);
 	std::unique_ptr<Bound> &slot = g->cache[req];
-	if (!slot) {
+	const int q8l = quantised_level(g);
+	if (!slot || slot->q8_level != q8l) {
 		std::vector<sk_dim_range> ranges;
 		for (const DimBound &d : g->dims) ranges.push_back({ d.name.c_str(), d.min, d.typical, d.max });
-		slot.reset(bound_graph(g->outs, ranges));
+		slot.reset(bound_graph(g->outs, ranges, q8l));
 		if (!slot) { g->cache.erase(req); return false; }
 	}
 	Bound *b = slot.get();
@@ -4156,7 +4252,7 @@ SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, 
 		if (!g->last_req.empty() && g->cache.count(g->last_req)) req = g->last_req;   /* the plan of the last run (computeInto() of some outputs): the hand-over counts are its */
 	}
 	std::unique_ptr<Bound> &slot = g->cache[req];
-	if (!slot) {
+	if (!slot || slot->q8_level != quantised_level(g)) {
 		std::vector<sk_dim_range> ranges;
 		for (const DimBound &d : g->dims) ranges.push_back({ d.name.c_str(), d.min, d.typical, d.max });
 		/* (compiler round 16) the program of the outputs asked for, in the order asked, as a run makes it (prepare()): this slot is the run's
@@ -4165,7 +4261,7 @@ SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, 
 		 * but the tensor to write it to has shape [8]"), and the in-place marks below were read against the wrong outputs */
 		std::vector<sk_expr *> roots;
 		for (uint32_t i : req) roots.push_back(g->outs[i]);
-		slot.reset(bound_graph(roots, ranges));
+		slot.reset(bound_graph(roots, ranges, quantised_level(g)));
 		if (!slot) { g->cache.erase(req); return last_status(); }
 	}
 	Bound *b = bound_folded(g->ctx, slot.get());   /* (ternary round 5: placed as it runs, its parts of only weights and constants folded into weights) */

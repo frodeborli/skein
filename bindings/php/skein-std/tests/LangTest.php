@@ -186,18 +186,20 @@ t('round 94: Skein\lang\signatures() gives a recipe\'s top-level functions (doc,
     check($stale === 0, 'gen-facades --check: ' . $out);
 });
 
-t('round 94: Skein\lang\build numerics => llama.cpp: a product whose weight is read from Q4_K blocks (through its cast and transpose) reads its activation quantised to Q8_1 and back, once for the products that share it, as skein-std\'s model classes write it; numerics exact (the default) and a Float32 weight leave it as it is', function () {
-    $q = new Skein\Quantized(Buffer::fromString(str_repeat("\0", 144 * 2))->view(DType::UInt8, [288]), 'q4_k', [2, 256]);
-    $w = ['a' => new Skein\Cast($q, DType::Float32), 'b' => new Skein\Cast($q, DType::Float32), 'f' => lang_rand([2, 256], 3)];
+t('cleanup round 1: a recipe\'s product whose weight is block-quantised (Q5_0, which the interpreter\'s own list of Q8_0, Q4_K, Q5_K, Q6_K left out) reads its activation quantised to Q8_1 under the graph\'s setting numerics llama.cpp, written by libskein when the graph is bound (one owner: sk_lang_build has no numerics option any more): bit for bit the product with the quantisation written by hand; exact leaves it, and a Float32 weight is never quantised', function () {
+    $wf = lang_rand([2, 256], 3);
+    $q = new Skein\Quantized(Skein\quantize_blocks($wf, 'q5_0'), 'q5_0', [2, 256]);
+    $w = ['a' => new Skein\Cast($q, DType::Float32), 'f' => $wf];
     $x = new Input('x', DType::Float32, [1, 256]);
-    $src = 'skein 1; (x: f32[r, d], w) => { a: x @ w.a.transpose(), b: x @ w.b.transpose(), f: x @ w.f.transpose() }';
-    $act = fn($e) => $e->operands[0];
-    $o = Skein\lang\build(__DIR__ . '/x.skein', ['x' => $x, 'w' => $w], $src, ['numerics' => 'llama.cpp'])['outputs'];
-    check($act($o['a'])->op === Skein\Op::Cast && $act($o['a'])->operands[0]->op === Skein\Op::Cast && $act($o['a'])->operands[0]->operands[0] === $x, 'cast(cast(x, q8_1), f32)');
-    check($act($o['a']) === $act($o['b']), 'one quantisation for both products');
-    check($act($o['f']) === $x, 'a Float32 weight: x as it is');
+    $xt = lang_rand([1, 256], 4, 1.0);
+    $src = 'skein 1; (x: f32[r, d], w) => { a: x @ w.a.transpose(), f: x @ w.f.transpose() }';
     $o = Skein\lang\build(__DIR__ . '/x.skein', ['x' => $x, 'w' => $w], $src)['outputs'];
-    check($act($o['a']) === $x, 'numerics exact: x as it is');
+    check($o['a']->operands[0] === $x, 'built as written: x as it is');
+    $run = fn($e, string $n) => (new Skein\Project(backend: 'reference', numerics: $n))->compute(new Skein\Graph(['y' => $e]), ['x' => $xt])[0]->toArray();
+    $byHand = new Skein\MatMul(new Skein\Cast(new Skein\Cast($x, 'q8_1'), DType::Float32), new Skein\Permute($w['a'], [1, 0]));
+    check($run($o['a'], 'llama.cpp') === $run($byHand, 'llama.cpp'), 'llama.cpp: as the quantisation written by hand');
+    check($run($o['a'], 'exact') !== $run($byHand, 'llama.cpp'), 'exact: the float activation');
+    check($run($o['f'], 'llama.cpp') === $run($o['f'], 'exact'), 'a Float32 weight: as it is');
 });
 
 t('round 94: Qwen3.5 as a recipe (models/llm/qwen3_5.skein through the generated Skein\Llm\Qwen3_5) gives the class\'s greedy tokens: 2 rows in slots of the pools, a prompt at position 0, then single-token steps, on the reference backend (QWEN35_DIR; runs/r94/qwen-recipe.php gates the 0.8B and the 27B Q4_K_M on ggml-cuda)', function () {
@@ -307,7 +309,7 @@ t('round 95: a float argmax lowers its NaN rows with isnan as skein-std writes i
     check($got === [1, 0, 0], 'first largest, first NaN: ' . json_encode($got));
 });
 
-t('round 95: std linear4 (a weight of 4-bit integers in groups: AWQ, GPTQ) lowers to matmul_nbits for UInt4 q and zero points, its activation Q8_1 under numerics auto (as skein-std\'s model classes), and computes what the definition computes', function () {
+t('round 95: std linear4 (a weight of 4-bit integers in groups: AWQ, GPTQ) lowers to matmul_nbits for UInt4 q and zero points (its activation\'s Q8_1 under numerics mixed/auto: libskein\'s, cleanup round 1), and computes what the definition computes', function () {
     $n = 4; $k = 64; $g = 2;
     mt_srand(5);
     $qv = array_map(fn() => mt_rand(0, 15), range(1, $n * $k));
@@ -327,6 +329,4 @@ t('round 95: std linear4 (a weight of 4-bit integers in groups: AWQ, GPTQ) lower
     $a = $b['outputs']['y']->compute()->toArray(); $w = $d->compute()->toArray();
     $err = 0.0; foreach ($a as $i => $row) foreach ($row as $j => $v) $err = max($err, abs($v - $w[$i][$j]));
     check($err < 1e-4, 'matmul_nbits against the definition: ' . $err);
-    $act = Skein\lang\build(__DIR__ . '/x.skein', ['x' => $x, 'q' => $q4, 'scales' => $sc, 'zeros' => $z4], $src, ['numerics' => 'auto'])['outputs']['y']->operands[0];
-    check($act->op === Skein\Op::Cast, 'numerics auto: the activation through Q8_1');
 });

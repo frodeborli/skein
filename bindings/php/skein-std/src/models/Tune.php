@@ -107,8 +107,7 @@ final class Tune
             $y = null;
             for ($i = 0; $i < $r; $i++) {   // (one input: what the runs upload does not grow with r; each product its own activation, on the device)
                 $xi = $i ? $x + (float)$i / 64 : $x;
-                $a = $w->quantFormat($name) ? new Cast(new Cast($xi, 'q8_1'), DType::Float32) : $xi;   // (libskein removes it under the kernel 'exact', the numerics)
-                $p = new MatMul($a, $wt);
+                $p = new MatMul($xi, $wt);   // (the activation's Q8_1 quantisation: libskein's, from the project's numerics = the kernel)
                 $y = $y === null ? $p : $y + $p;
             }
             $xs = ['x' => Buffer::fromString(pack('g*', ...array_map(fn($j) => sin($j * 0.01), range(0, $b * $k - 1))))->view(DType::Float32, [$b, $k])];

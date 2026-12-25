@@ -139,7 +139,7 @@ function recipe_model(string $dir, string $recipe, DType $dtype, DType $compute,
         $cache = $dtype;
     }
     if ($numerics === 'llama.cpp' && !$weights instanceof \Skein\gguf\Weights) throw new \ValueError("numerics 'llama.cpp' is for GGUF files");
-    $r = new \Skein\Llm\FileRecipe($recipe, $weights, $config, $dtype, $cache, $numerics);
+    $r = new \Skein\Llm\FileRecipe($recipe, $weights, $config, $dtype, $cache);
     $m = new RecipeLM($weights, $config, $r, $compute, $cache, ...['slots' => 1] + array_filter($rt, fn($v, $k) => $k !== 'slots' || $v !== null, ARRAY_FILTER_USE_BOTH));   // (a recipe's decoder is the batch form: one slot unless asked for more)
     if ($weights instanceof \Skein\gguf\Weights) $m->cacheLayout = 'positions';   // (llama.cpp's layout of the caches)
     else $m->source = $dir;

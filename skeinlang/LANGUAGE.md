@@ -648,7 +648,7 @@ any of nothing false (`s48`). Value reductions (`sum`, `max`, `min`, `mean`, `pr
 - Round 95: `linear4(x, q, scales, zeros)` is the product of a weight of 4-bit integers in groups (compressed-tensors' AWQ and GPTQ
   layouts): `q` [n, k], `scales` and `zeros` [n, g], the weight `(q - zeros) * scales` per group of k / g features. The definition
   dequantises; with UInt4 `q` and `zeros` (a host's views of the packed checkpoint) it lowers to `matmul_nbits`, and under numerics
-  'auto' / 'mixed' the activation goes through Q8_1 as skein-std's classes do. `{}` as a value is the empty record, and `r[key] = v` adds a
+  'auto' / 'mixed' the activation goes through Q8_1 (libskein's, from the graph's setting `numerics`). `{}` as a value is the empty record, and `r[key] = v` adds a
   field a record lacks, so a recipe builds a record of computed keys from nothing (a state per layer: `` s[`conv.${l}`] = ... ``).
   `slice(x, start, n)` is one slice (it was `from` then `first`). Values known when building stay known through `from`, `last`, `slice`
   and the other selections (`zeros(x.shape.from(1), f32)`).
@@ -716,9 +716,9 @@ differentiates and trains them as its own. This is the one mechanism for trainin
   compute with its outputs or to leave out where its own inputs are already checked (a Generator's token ids).
 - **Options for a host's decode loop** (`sk_lang_build` only): `checks=false` uses positions read from data (token ids, slots) as they
   are, with no run checks and no clamped copy of the index, so a backend sees the program's own reads and writes of a slot pool (an
-  out-of-bounds position is then undefined: the host vouches for them). `numerics=llama.cpp|auto|mixed` makes a product whose weight is
-  read from Q8_0, Q4_K, Q5_K or Q6_K blocks (through casts, transposes and reshapes) read its activation quantised to Q8_1 and back, as
-  skein-std's model classes do under those numerics; the graph's setting `numerics` then resolves it per device. `explain=true` returns,
+  out-of-bounds position is then undefined: the host vouches for them). (Cleanup round 1: the option `numerics` is gone; a product whose
+  weight is block-quantised reads its activation quantised to Q8_1 where the graph's setting `numerics` says so, written by libskein when
+  the graph is bound, for every graph.) `explain=true` returns,
   among the notes, the standard-library calls that became named operations and the loops run element by element.
 - **Records are values, replaced field by field**: `r[key] = v` (a key known when building, a computed one too) gives `r` a new value of
   the field it already has; it never adds one. A loop over layers writes its states this way (``st[`conv.${i}`] = ...``), and a record

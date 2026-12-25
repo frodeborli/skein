@@ -20,11 +20,10 @@ abstract class CausalRecipe extends \Skein\Recipe
     public readonly DType $cacheDtype;
     public DType $stateDtype = DType::Float32;
 
-    /** $numerics: as skein-std's model classes take it (CausalLM): 'exact', or 'llama.cpp' / 'auto' / 'mixed' (Q8_1 activations of the GGUF products) */
-    public function __construct(\Skein\safetensors\Weights $weights, array $config, DType $weightDtype = DType::Float32, ?DType $cacheDtype = null, string $numerics = 'exact')
+    /** (cleanup round 1) no numerics: a product's Q8_1 activation is libskein's, from the setting 'numerics' of the graph it is added with */
+    public function __construct(\Skein\safetensors\Weights $weights, array $config, DType $weightDtype = DType::Float32, ?DType $cacheDtype = null)
     {
         parent::__construct($weights, $config, $weightDtype);
-        $this->numerics = $numerics;
         $this->cacheDtype = $cacheDtype ?? $weightDtype;
         $this->checks = false;   // (the host's token ids and slots: a decode loop keeps them in bounds and the slots distinct, as the model classes assume)
     }

@@ -64,10 +64,11 @@ t('experts in IQ4_XS: a chunk of 512 tokens on ggml-cuda reads the chosen expert
         check($finite, 'the logits on ggml-cuda are finite: ' . json_encode(array_slice($cuda, 0, 4)));
         $working = max(array_map(fn($s) => $s['temporary'], array_filter($stages, fn($s) => str_contains($s['target'], 'ggml-cuda'))));
         check($working < (1 << 30), sprintf('working memory on ggml-cuda %.1f MiB, under 1 GiB (the gathered copy: 16 GiB)', $working / 1048576));
-        /* the product's definition (cleanup): ggml-cpu under the numerics as written, the chosen experts gathered and dequantised (cpu_dot_q8(): no
-         * Q8_K re-quantisation outside 'mixed' and 'llama.cpp'), of the first 64 tokens (the gathered copy of 512 would be 2^32 elements, refused);
-         * a causal model's position 63 is the same there. Under 'auto' ggml-cpu re-quantises to Q8_K and differed by 2.03% of the largest logit */
-        [$c] = $run('ggml-cpu:0', 64, []);
+        /* the product's definition (cleanup): ggml-cpu under the numerics 'llama.cpp' and prefer 'accuracy', the activation's Q8_1 values (libskein writes
+         * them from the setting: cleanup round 1) by the chosen experts gathered and dequantised (cpu_dot_q8(): no Q8_K re-quantisation under prefer
+         * 'accuracy'), of the first 64 tokens (the gathered copy of 512 would be 2^32 elements, refused); a causal model's position 63 is the same
+         * there. Under 'auto' ggml-cpu re-quantises to Q8_K and differed by 2.03% of the largest logit */
+        [$c] = $run('ggml-cpu:0', 64, ['numerics' => 'llama.cpp', 'prefer' => 'accuracy']);
         $cpu = array_slice($c, 63 * 64, 64);
         $cuda63 = array_slice($l, 63 * 64, 64);
         $scale = max(array_map('abs', $cpu));

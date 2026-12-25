@@ -148,9 +148,6 @@ struct RunOptions {
 	/* (round 94, sk_lang_build only) false: positions read from data are not checked (no run checks, no clamped copy of the index): the host
 	 * vouches for them (a Generator's slots and token ids); an out-of-bounds position is then undefined */
 	bool checks = true;
-	/* (round 94, sk_lang_build only) "llama.cpp", "auto" or "mixed": a product with a weight read from Q8_0, Q4_K, Q5_K or Q6_K blocks reads its
-	 * activation quantised to Q8_1 (Interp::activation), as skein-std's model classes do under those numerics; "exact": as it is */
-	std::string numerics = "exact";
 	/* script inputs bound to files: name -> path. A .json file becomes a record of its values (numbers, strings, Bools, arrays, records;
 	 * null left out); anything else is a tensor file or checkpoint (sk_load: safetensors, .npz ...): a record of its tensors by their
 	 * dotted names ("model.layers.3.mlp.up_proj.weight" is w.model.layers[3].mlp.up_proj.weight; numeric parts index arrays). Lowered,

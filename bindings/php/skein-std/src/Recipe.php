@@ -23,10 +23,6 @@ abstract class Recipe
      *  slots) turns it off: CausalRecipe */
     protected bool $checks = true;
 
-    /** the numerics its products are built for (Skein\lang\build()'s 'numerics': 'exact', or 'llama.cpp' / 'auto' / 'mixed', whose Q8_1
-     *  activations the graph's setting 'numerics' resolves per device: give the graph that setting when it is added to a project) */
-    public string $numerics = 'exact';
-
     /** whether call() asks the build for its notes, and keeps their messages in $explained (explain()) */
     protected bool $explaining = false;
     /** @var list<string> */
@@ -85,7 +81,7 @@ abstract class Recipe
         $path = $this->file();
         $args = implode('', array_map(fn($v) => ', ' . self::literal($v), $literals));
         $src = 'skein 1; use ' . json_encode($path) . " $fn; use " . json_encode($this->cfgFile) . " as cfg; $fn(cfg$args)";
-        $r = \Skein\lang\build(dirname($path) . '/(facade).skein', $tensors === null ? [] : $tensors + ['w' => $this->w], $src, $options + ['checks' => $this->checks, 'numerics' => $this->numerics] + ($this->explaining ? ['explain' => true] : []));
+        $r = \Skein\lang\build(dirname($path) . '/(facade).skein', $tensors === null ? [] : $tensors + ['w' => $this->w], $src, $options + ['checks' => $this->checks] + ($this->explaining ? ['explain' => true] : []));
         if ($this->explaining) array_push($this->explained, ...array_column($r['notes'], 'message'));
         return $r;
     }

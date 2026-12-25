@@ -41,8 +41,6 @@ abstract class CausalLM
         return $this->cacheLayout === 'positions' ? [1, $maxLen, $hk, $d] : [1, $hk, $maxLen, $d];
     }
 
-    private ?\WeakMap $quantised = null;
-
     /**
      * forward() with the repeated layers as one loop (Skein\scan over the layers' weights stacked [layers, ...]): the same meaning; a backend that claims
      * the scan (pjrt) compiles one layer instead of every one, forward and backward (the 1B LoRA compiles in a third of the time). Off by default: each
@@ -101,8 +99,10 @@ abstract class CausalLM
      * @param string $numerics "auto": per device, under prefer 'speed' llama.cpp's where the device has integer products of quantised
      *        activations (ggml-cuda, ggml-cpu), exact elsewhere and under the other values of prefer (resolved per device by libskein: the graph's setting
      *        'numerics', each pipeline stage its own); "exact": a product with a block-quantised weight multiplies the dequantised weight by the activation as it is; "llama.cpp":
-     *        the activation of a product with a block-quantised weight (every format, and the quantised layouts) is quantised to Q8_1 first (new Cast($x, 'q8_1')),
-     *        as llama.cpp's integer products quantise it, and the product is that of the two dequantised operands. How a device computes it is its backend's
+     *        the activation of a product with a block-quantised weight (every format, and the quantised layouts) is quantised to Q8_1 first,
+     *        as llama.cpp's integer products quantise it, and the product is that of the two dequantised operands (cleanup round 1: libskein writes these
+     *        quantisations into the graph from its setting 'numerics', which addTo() and the Generator give it; a graph of the model computed without that
+     *        setting is computed as written: exact). How a device computes it is its backend's
      *        (the ggml plugin multiplies the blocks as they are with an integer product where that is the same product, else the dequantised weight; libskein
      *        asks it, sk_backend.weight_as_is). (cleanup 8a) The formats were a list here (Q4_0, Q5_0, Q8_0, the K-quants, Q2_0, Q1_0, MXFP4): a weight in
      *        another (IQ4_XS: Qwen4-35B-A3B's experts) kept the float activation, and ggml-cuda then gathered and dequantised its chosen experts per token (33 GB at
@@ -135,7 +135,7 @@ abstract class CausalLM
         $this->settings->values = ['project' => $project, 'name' => $name, 'rank' => $rank, 'slots' => $slots, 'devices' => $devices] + $settings;
     }
 
-    /** "exact", "llama.cpp", or "auto" (the model's graphs carry the activation quantisations and the setting 'numerics' resolves them per device); read as $model->numerics (__get) */
+    /** "exact", "llama.cpp", "mixed" or "auto": the setting 'numerics' of the model's graphs (addTo()), from which libskein writes and resolves the activation quantisations per device; read as $model->numerics (__get) */
     protected string $numerics;
 
     /** $numerics, read-only outside the class (withNumerics() gives a copy with other numerics) */
@@ -308,24 +308,18 @@ abstract class CausalLM
         if (!in_array($numerics, ['exact', 'llama.cpp', 'mixed', 'auto'], true)) throw new \ValueError("numerics must be 'exact', 'llama.cpp', 'mixed' or 'auto', not '$numerics'");
         $c = clone $this;
         $c->numerics = $numerics;
-        $c->quantised = null;
         return $c;
     }
 
-    /** the activation x of a product with the weight $name as the model's numerics have it (see the constructor) */
+    /**
+     * the activation x of a product with the weight $name: under the weight's folded transform where it has one (Weights::rotation()). Whether
+     * the product reads it quantised (llama.cpp's Q8_1 activation of a block-quantised weight) is libskein's, from the graph's setting
+     * 'numerics' (cleanup round 1: one owner; the model's numerics are that setting: addTo(), the Generator's projects)
+     */
     protected function act(Tensor|Expression $x, string $name): Tensor|Expression
     {
-        $n = $this->real($name);
-        if ($r = $this->weights->rotation($n)) $x = $this->rotated($x, $r);
-        // ('exact' here as well as in libskein, which removes the pairs where the numerics resolve so: a graph of this model computed without addTo() has
-        // no setting 'numerics', and its pairs would stay. Which products read a quantised activation: this method, and linear() for the compressed-tensors
-        // 4-bit products, which llama.cpp has none of: its numerics leave them unquantised)
-        if ($this->numerics === 'exact' || !is_object($x)) return $x;
-        // (round 100) a quantised layout that libskein converted to blocks (AutoAWQ, GPTQ: Q4_0, Q4_1, Q8_0; a block leaf has no Buffers dtype): the integer
-        // products of its blocks as a GGUF file's (without, the weight was made dense when the plan was: 2 bytes a weight, not 0.6)
-        $blocks = $this->weights->layout($n) !== null && $this->weights->quantized($n)->dtype === null;
-        if (!$blocks && $this->weights->quantFormat($n) === null) return $x;   // (a dense weight)
-        return $this->q8($x);
+        $r = $this->weights->rotation($this->real($name));
+        return $r ? $this->rotated($x, $r) : $x;
     }
 
     /**
@@ -384,13 +378,6 @@ abstract class CausalLM
         return ($r = $this->weights->rotation($name, true)) ? $this->rotated($x, $r, true) : $x;
     }
 
-    /** x quantised to Q8_1 and read back (llama.cpp's activation quantisation; libskein drops it where the numerics resolve to 'exact') */
-    private function q8(Tensor|Expression $x): Tensor|Expression
-    {
-        $this->quantised ??= new \WeakMap();   // (one quantisation of an activation that several products read: q, k and v; gate and up)
-        return $this->quantised[$x] ??= new Cast(new Cast($this->dtype === DType::Float32 ? $x : new Cast($x, DType::Float32), 'q8_1'), $this->dtype);
-    }
-
     /** new keys or values in the dtype of the caches (as they are when it is the compute dtype) */
     protected function toCache(Expression $x): Expression
     {
@@ -423,7 +410,7 @@ abstract class CausalLM
         if ($recipe === null) {
             $facade = 'Skein\\Llm\\' . (new \ReflectionClass($this))->getShortName();
             if (!class_exists($facade)) throw new \LogicException(static::class . '::withRecipe(): no recipe facade ' . $facade);
-            $recipe = new $facade($this->weights, $this->config, $this->weightDtype, $this->cacheDtype, $this->numerics);
+            $recipe = new $facade($this->weights, $this->config, $this->weightDtype, $this->cacheDtype);
         }
         $c = clone $this;
         $c->recipe = $recipe;
@@ -630,7 +617,7 @@ abstract class CausalLM
         if (Quantized::isQuantized($this->weights, $this->prefix . $name)) {   // compressed-tensors 4-bit: matmul_nbits (a fused kernel where a backend has one); the other layouts are weights libskein converts
             // under 'mixed' (and 'auto', which resolves to it under prefer 'speed' on ggml-cuda and ggml-cpu) with llama.cpp's Q8_1 activation:
             // ggml's integer product of the weight's blocks (exact numerics there make the weight dense: a 4-bit 27B does not fit on a 24 GB card)
-            $y = Quantized::linear($this->weights, $this->prefix . $name, in_array($this->numerics, ['mixed', 'auto'], true) && is_object($x) ? $this->q8($x) : $x, $this->weightDtype);   // (the scales as held: a product of a Float32 activation)
+            $y = Quantized::linear($this->weights, $this->prefix . $name, $x, $this->weightDtype);   // (the scales as held: a product of a Float32 activation)
         } elseif ($this->weights->has($this->real($this->prefix . $name . '.weight')) && $this->productDtype) {   // (autocast: the operands rounded to it, the result in it)
             $y = new MatMul(new Cast($x, $this->productDtype), new Permute(new Cast($this->w($name . '.weight'), $this->productDtype), [1, 0]));
             $y = $this->weights->has($this->real($this->prefix . $name . '.bias')) ? $y + new Cast($this->w($name . '.bias'), $this->productDtype) : $y;

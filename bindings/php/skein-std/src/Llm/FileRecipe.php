@@ -12,12 +12,12 @@ final class FileRecipe extends CausalRecipe
 {
     /** @param string $file the recipe (a .skein file) */
     public function __construct(public readonly string $recipeFile, \Skein\safetensors\Weights $weights, array $config, DType $weightDtype = DType::Float32,
-        ?DType $cacheDtype = null, string $numerics = 'exact')
+        ?DType $cacheDtype = null)
     {
         if (!is_file($recipeFile)) throw new \InvalidArgumentException("the recipe $recipeFile does not exist");
         $need = self::requires($recipeFile);
         if ($need !== null && version_compare((string)phpversion('skein'), $need, '<')) throw new \RuntimeException("the recipe $recipeFile requires Skein $need; this is Skein " . phpversion('skein'));
-        parent::__construct($weights, $config, $weightDtype, $cacheDtype, $numerics);
+        parent::__construct($weights, $config, $weightDtype, $cacheDtype);
     }
 
     /**

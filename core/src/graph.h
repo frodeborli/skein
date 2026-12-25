@@ -88,6 +88,7 @@ struct Bound {
 	bool has_named = false;                    /* named operations or decomposable external nodes */
 	bool fused = false;                        /* (compiler round 2) made by fusion, or a decomposition of such a bound: not fused again */
 	bool has_q8_1 = false;                     /* activation quantisations: a cast to Q8_1 read back by casts (the policy's numerics may remove them) */
+	int q8_level = 0;                          /* (cleanup round 1) the activation quantisations libskein inserted when it was bound: quantised_level() */
 	std::atomic<uint64_t> avg_ns{0};
 	std::atomic<uint32_t> nruns{0};
 	std::map<std::string, std::unique_ptr<Bound>> expanded;   /* per backend: the steps it does not claim decomposed ("*": all of them) */
@@ -134,7 +135,13 @@ Bound *folded_of(Bound *b);   /* b folded, when bound_folded() made it; else b *
 Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges);
 /* (compiler round 2) a graph as its caller built it, bound with equal values shared (bound_build of the graph with common subexpressions once).
  * Only for the caller's graph: an expansion (a checkpointed loop unrolled computes its layers again on purpose) is not */
-Bound *bound_graph(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges);
+/* (cleanup round 1) the activation quantisations a graph's numerics settings ask libskein to write into its products (one owner: which products
+ * read a Q8_1 activation): 0 none (exact, as written), 1 the products of block-quantised weights (a setting llama.cpp), 2 those and matmul_nbits
+ * (a setting mixed or auto, of the graph, its project or recipe, or a stage). bound_graph() writes them: every product x @ w whose w is read,
+ * through views, casts and takes, from a block-quantised tensor reads x as cast(cast(f32(x), Q8_1), x.dtype) (llama.cpp's integer products'
+ * activation), once per x; the numerics resolved per device remove them again where they are exact (for_backend(), a placement's stages) */
+int quantised_level(const sk_graph *g);
+Bound *bound_graph(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges, int q8_level = 0);
 Bound *bound_decomposed(sk_context *ctx, Bound *b);   /* every named operation (and decomposable external node) replaced by primitives (NULL after the error) */
 Bound *bound_expand(sk_context *ctx, Bound *b, const std::set<const sk_expr *> &nodes);
 extern thread_local int tl_cost_known_only;              /* (compiler round 8) the cost model measures nothing (graph.cpp) */
@@ -253,6 +260,7 @@ struct sk_graph {
 	std::string bp_key;
 	int64_t bp_rows = 0, bp_tokens = 0;
 	bool bp_on = false;
+	uint64_t q8_gen = 0; int q8l = 0;          /* (cleanup round 1) quantised_level() at that settings generation (options_gen()) */
 	uint64_t bp_gen = 0, pk_gen = 0;           /* (round 88) the settings generation of bp_* and pk (settings_gen + selection_gen; 0: none): a graph that is not
 	                                            * placed reads them without making its options again (two vectors of strings a call) */
 	std::string pk;                            /* its policy's key (graph.cpp: policy_key_of) */

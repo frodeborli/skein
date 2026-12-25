@@ -2485,42 +2485,6 @@ struct Interp {
 		return Value::tensor(gather_any(t, take_offsets(t, ax, ix)));
 	}
 	int affine_slices = 0, gathers = 0;   /* (explain: the brackets lowered as slices, and as gathers) */
-	/* (round 94, sk_lang_build's numerics=llama.cpp|auto|mixed) the activation x of x @ w as llama.cpp's integer products read it where w is
-	 * read from a block-quantised tensor of Q8_0, Q4_K, Q5_K or Q6_K (through casts, transposes and reshapes): x quantised to Q8_1 and read back,
-	 * cast(cast(f32(x), Q8_1), x.dtype), as skein-std's model classes write it; the graph's setting 'numerics' resolves it per device (libskein
-	 * drops it where that is 'exact'). One quantisation per activation that several products read (q, k and v) */
-	std::vector<std::pair<Ref, Ref>> q8_made;
-	Ref activation(const Ref &x, const Ref &w)
-	{
-		if (opt.numerics == "exact" || !ctx) return x;
-		static const char *through[] = { "cast", "permute", "reshape", "contiguous" };
-		sk_op_id ids[4];
-		for (int k = 0; k < 4; k++) if (sk_op_lookup(ctx, through[k], &ids[k]) != SK_OK) ids[k] = -1;
-		const sk_expr *e = w.p;
-		bool quant = false;
-		for (int depth = 0; e && depth < 8 && !quant; depth++) {
-			sk_expr_info i;
-			if (sk_expr_get_info(e, &i) != SK_OK) break;
-			quant = i.dtype == SK_Q8_0 || i.dtype == SK_Q4_K || i.dtype == SK_Q5_K || i.dtype == SK_Q6_K;
-			bool on = false;
-			for (int k = 0; k < 4; k++) on = on || (ids[k] >= 0 && i.op == ids[k]);
-			sk_operand v;
-			if (!on || sk_expr_operand(e, 0, &v) != SK_OK || v.kind != SK_OPERAND_EXPR) break;
-			e = v.u.expr;
-		}
-		if (!quant) return x;
-		return q8(x);
-	}
-	/* x quantised to Q8_1 and read back in its dtype, once per x */
-	Ref q8(const Ref &x)
-	{
-		for (auto &m : q8_made) if (m.first.p == x.p) return m.second;
-		sk_expr_info xi; sk_expr_get_info(x.p, &xi);
-		Ref f = xi.dtype == SK_FLOAT32 ? x : B->cast(Opd(x), SK_FLOAT32);
-		Ref q = B->cast(Opd(B->cast(Opd(f), SK_Q8_1)), (int)xi.dtype);
-		q8_made.push_back({ x, q });
-		return q;
-	}
 	/* x with v put at the positions i of its first axis (op ""), or combined with what is there (op "+" ...: duplicates combine in order) */
 	Value put(Node *at, const Value &x, const Value &i, const Value &v, const std::string &op)
 	{
@@ -3880,7 +3844,7 @@ struct Interp {
 			size_t nb = (size_t)lb;
 			/* (round 94) without loop axes the operands as they are: libskein's matmul broadcasts the leading axes itself, and a weight [in, out]
 			 * read through its transpose stays a view a backend reads as it is (lifted to [1, in, out] it was copied at every run) */
-			if (nb == 0) return B->matmul(Opd(activation(o[0].e, o[1].e)), o[1]);
+			if (nb == 0) return B->matmul(o[0], o[1]);   /* (its activation's Q8_1 quantisation, under numerics llama.cpp/mixed/auto: libskein's when the graph is bound) */
 			Ref e = B->matmul(Opd(lifted(of_expr(o[0].e, nb), nb, r)), Opd(lifted(of_expr(o[1].e, nb), nb, r)));
 			return e;
 		}, false);
@@ -4957,7 +4921,6 @@ struct Interp {
 			if (!G || K % G || z->ten.shape != sc->ten.shape || sc->ten.shape[0] != N) return false;
 			Ref xa = expr_of(to_sym(x->ten));
 			if (x->ten.dt != SK_FLOAT32) xa = B->cast(Opd(xa), SK_FLOAT32);
-			if (opt.numerics == "mixed" || opt.numerics == "auto") xa = q8(xa);   /* (skein-std's model classes: llama.cpp's Q8_1 activation where 'mixed' resolves it) */
 			Ref r = B->apply("matmul_nbits", { Opd(xa), Opd(expr_of(q->ten)), Opd(expr_of(to_sym(sc->ten))), Opd(expr_of(z->ten)) },
 				{ Builder::a_int("N", N), Builder::a_int("K", K), Builder::a_int("bits", 4), Builder::a_int("block_size", K / G) });
 			out = Value::tensor(of_expr(r, 0));
