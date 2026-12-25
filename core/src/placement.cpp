@@ -598,6 +598,7 @@ sk_status make_target(PPlan *pl, const std::string &spec, std::unique_ptr<pl_tar
 	if (found) {
 		t->mem_total = found->memory_bytes;
 		t->emulated_f32 = (found->flags & SK_DEVICE_EMULATED_F32_PRODUCTS) != 0;
+		t->answers = be->b.struct_size >= offsetof(sk_backend, step_workspace) + sizeof be->b.step_workspace && be->b.step_workspace;   /* (cleanup 4) */
 		t->value_alignment = found->value_alignment;
 		snprintf(t->phys, sizeof t->phys, "%s", found->physical_id && *found->physical_id ? found->physical_id : found->name);
 	} else {
@@ -908,8 +909,8 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 			uint64_t extra = gathered(s.operands[0]) || gathered(s.operands[1]) ? 0 : 3 * (sz(s.operands[0]) + sz(s.operands[1])) + 5 * sz((int32_t)i);
 			for (size_t d = 0; d < nd; d++) {
 				uint64_t ws = 0;
-				if (ac.devs[d]->emulated_f32) peak[(size_t)i * nd + d] = extra;
-				if (workspace(d, &ws) && ws > peak[(size_t)i * nd + d]) peak[(size_t)i * nd + d] = ws;   /* (widen round 12: what the backend's lowering measures, where more) */
+				if (workspace(d, &ws)) peak[(size_t)i * nd + d] = ws;   /* (cleanup 4: what the backend's lowering measures, in place of the rule) */
+				else if (ac.devs[d]->emulated_f32) peak[(size_t)i * nd + d] = extra;
 			}
 			continue;
 		}
@@ -923,41 +924,26 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 		 * the columns and the weight and five times the result more). A project at the prefer 'accuracy' held 292 MB more than the estimate for a
 		 * small UNet (the compiled stage's need was learned as the device's workspace, 907 MB against 615) */
 		/* (0.1.0-beta2) and at every precision, on every device that claims it but the reference backend's (it computes the sums as they are):
-		 * ggml stages a convolution's columns (im2col; the memory gate's UNet on ggml-cpu held 3.4 times the estimate once conv2d was a named
-		 * operation), except ggml-cuda's implicit kernel at 'medium' and below, which stages none: kernels above 1 x 1, at least 1024 output
-		 * positions a sample, no more output channels than positions (plugins/ggml/backend.cpp, Tr's SKOP_CONV2D: counted there, a UNet's
-		 * estimate was 4.7 times what it held). (A rule of the plugin's, repeated here: the plugin API has no per-step workspace yet) */
+		 * a backend stages a convolution's columns (im2col; the memory gate's UNet on ggml-cpu held 3.4 times the estimate once conv2d was a named
+		 * operation). (cleanup 4) Only for a backend that does not say what its lowering makes (pl_target.answers): ggml's step_workspace() says
+		 * it, and the rule's exception for ggml-cuda's implicit kernel (a plugin's rule repeated here) is gone with it */
 		uint64_t conv_extra = 0, conv_emul = 0;
-		bool conv_high = false, conv_implicit = false;
+		bool conv_high = false;
 		if (s.op == SKOP_CONV2D && s.noperands >= 2 && s.ndim == 4 && p->steps[s.operands[1]].ndim == 4) {
 			auto dm = [&](int32_t k, int a) { int64_t v = dmax[(size_t)k * SK_MAX_NDIM + a]; return (uint64_t)(v > 0 ? v : 1); };
 			const int32_t w = s.operands[1];
 			const uint64_t es = std::max<uint64_t>(1, sk_dtype_bytes((sk_dtype)p->steps[s.operands[0]].dtype, 1));
 			conv_extra = es * dm((int32_t)i, 0) * dm((int32_t)i, 2) * dm((int32_t)i, 3) * dm(w, 1) * dm(w, 2) * dm(w, 3);
 			conv_high = p->steps[s.operands[0]].dtype == SK_FLOAT32 && p->steps[w].dtype == SK_FLOAT32 && sk_step_precision(p, &s) > SK_PRECISION_MEDIUM;
-			const uint64_t pos = dm((int32_t)i, 2) * dm((int32_t)i, 3);
-			conv_implicit = sk_step_precision(p, &s) <= SK_PRECISION_MEDIUM && dm(w, 2) * dm(w, 3) > 1 && pos >= 1024 && dm(w, 0) <= pos;
 			if (conv_high) {
 				const uint64_t res = 4 * dm((int32_t)i, 0) * dm((int32_t)i, 1) * dm((int32_t)i, 2) * dm((int32_t)i, 3), wsz = 4 * dm(w, 0) * dm(w, 1) * dm(w, 2) * dm(w, 3);
 				conv_emul = 3 * (conv_extra + wsz) + 5 * res;
 			}
 		}
-		/* (widen round 11) ggml-cuda runs a Float32 conv2d with the plugin's own kernel too (vision.cu, staged in its own scratch: no columns in the
-		 * graph); conv2d_grad elsewhere makes the columns of x and their gradient (two of conv2d's) */
-		bool own_cuda = conv_implicit;
-		if (!conv_implicit && s.op == SKOP_CONV2D && conv_extra && p->steps[s.operands[0]].dtype == SK_FLOAT32 && p->steps[s.operands[1]].dtype == SK_FLOAT32) {
-			/* (a weight Parameter the plugin converts for its staged kernel, as round 10 counted, keeps the columns' count: backend.cpp's SKOP_CONV2D) */
-			int32_t wk = s.operands[1];
-			if (p->steps[wk].kind == SK_STEP_OP && p->steps[wk].op == SKOP_CAST && p->steps[p->steps[wk].operands[0]].kind == SK_STEP_PARAM) wk = p->steps[wk].operands[0];
-			const int prec = sk_step_precision(p, &s), wdt = p->steps[wk].dtype;
-			const bool routed = p->steps[wk].kind == SK_STEP_PARAM && ((wdt == SK_FLOAT16 && prec <= SK_PRECISION_HIGH) || ((wdt == SK_BFLOAT16 || wdt == SK_FLOAT32) && prec <= SK_PRECISION_MEDIUM));
-			own_cuda = !routed;
-		}
 		if (s.op == SKOP_CONV2D_GRAD && s.noperands == 3 && p->steps[s.operands[0]].ndim == 4 && p->steps[s.operands[2]].ndim == 4) {
 			auto dm = [&](int32_t k, int a) { int64_t v = dmax[(size_t)k * SK_MAX_NDIM + a]; return (uint64_t)(v > 0 ? v : 1); };
 			const int32_t dy = s.operands[0], w = s.operands[2];
 			conv_extra = 2 * 4 * dm(dy, 0) * dm(dy, 2) * dm(dy, 3) * dm(w, 1) * dm(w, 2) * dm(w, 3);
-			own_cuda = true;
 		}
 		BackendRec *had = nullptr;
 		uint64_t had_al = 0;
@@ -966,7 +952,7 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 			sk_program askd = be && (be->b.flags & SK_BACKEND_STATIC_SHAPES) ? sp : *p;
 			askd.device = ac.devs[d]->device;   /* (compiler round 1: the device asked about: a generated kernel is claimed per device) */
 			const sk_program *ask = &askd;
-			if (be && conv_extra && strcmp(ac.devs[d]->backend, "reference") && !(own_cuda && ac.devs[d]->kind == PL_CUDA) && backend_claims(be, ask, i, nullptr, 0))
+			if (be && conv_extra && !ac.devs[d]->answers && strcmp(ac.devs[d]->backend, "reference") && backend_claims(be, ask, i, nullptr, 0))
 				peak[(size_t)i * nd + d] = conv_extra + (ac.devs[d]->emulated_f32 ? conv_emul : 0);
 			/* (widen round 12) what the backend says the step uses beyond the program's values on that device (the ggml plugin: its own kernels'
 			 * scratch on ggml-cuda, vision.cu's: a staged convolution's columns of whole samples up to its staging bound, conv2d_grad's, batch

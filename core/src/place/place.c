@@ -42,6 +42,9 @@ typedef struct {
 	uint64_t *out_res;                 /* per step: the bytes of its results the program returns that are steps of their own (SKOP_RESULT: an optimizer's update, a node of several results) */
 	uint64_t *param_bytes;             /* per param index (rounded up to align) */
 	uint64_t align;                    /* (widen round 12) the largest value_alignment of the placement's devices: every value's bytes rounded up to it */
+	bool rules;                        /* (cleanup 4) a device of the placement whose backend does not say what its lowering makes beyond the program's
+	                                    * values (pl_target.answers): the margins for it (sacc_acts()) and the rules for the staging of BFloat16 operations and
+	                                    * an add fused with its norm (sacc_add()) are counted. A backend that says it is asked instead */
 	uint64_t *param_extra;             /* scratch */
 	bool *folded;                      /* per program step: a constant converted when loading (a cast, reshape or permute of weights; backends fold it) */
 	int32_t *view_of;                  /* per program step: the INPUT step it is a view of (a reshape or permute of an input that no loop or callback
@@ -316,6 +319,8 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 		uint64_t al = 1;
 		for (uint32_t d = 0; d < in->ndev; d++) if (in->devs[d] && in->devs[d]->value_alignment > al) al = in->devs[d]->value_alignment;
 		c->align = al;
+		c->rules = false;
+		for (uint32_t d = 0; d < in->ndev; d++) if (in->devs[d] && !in->devs[d]->answers) c->rules = true;
 		for (uint32_t k = 0; k < p->nparams; k++) c->param_bytes[k] = (c->param_bytes[k] + al - 1) / al * al;   /* (a weight's tensor too: a 4-byte constant takes 32 on ggml-cpu) */
 		for (uint32_t q = 0; q < c->n; q++) {
 			const sk_step *s = &p->steps[c->op_step[q]];
@@ -630,13 +635,13 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
 		}
 	}
 	{
-		uint64_t e = c->cross_max[q] + c->bytes_max[q] + a->outs + bf16_staging(c, s, q);
+		uint64_t e = c->cross_max[q] + c->bytes_max[q] + a->outs + (c->rules ? bf16_staging(c, s, q) : 0);
 		/* (round 96) an rms_norm of a Float32 add, computed with it in one operation (the ggml plugin's add_norm, not in place: ggml computes an add
 		 * or a norm in its operand's memory, not an own operation): the add's two operands are read then too, besides the sum and the norm */
 		/* (round 96) an rms_norm of a Float32 add, which a backend may compute with it in one operation (the ggml plugin's add_norm): its result
 		 * holds the sum and the norm, twice the add, and is not made in an operand's memory as ggml makes an add or a norm: while it runs, the
 		 * add's two operands, the sum and the norm are held at once (four times the add). The largest such counted as a margin of the stage */
-		if (s->kind == SK_STEP_OP && s->op == SKOP_RMS_NORM && s->noperands >= 1 && s->dtype == SK_FLOAT32) {
+		if (c->rules && s->kind == SK_STEP_OP && s->op == SKOP_RMS_NORM && s->noperands >= 1 && s->dtype == SK_FLOAT32) {
 			const sk_step *xs = &p->steps[s->operands[0]];
 			int32_t px = c->step_pos[s->operands[0]];
 			if (xs->kind == SK_STEP_OP && xs->op == SKOP_ADD && xs->dtype == SK_FLOAT32 && px >= 0 && 4 * c->bytes_max[px] > a->fused) a->fused = 4 * c->bytes_max[px];
@@ -670,13 +675,13 @@ static void sacc_add(sacc *a, const pctx *c, uint32_t q, const bool *is_output, 
  * 0.52 .. 0.99). Before, the margin was the largest value three times more and 256 bytes per operation, and the estimate came to up to six
  * times what was held on small graphs, 2.5 times on convolutions. (widen round 12) Round 53's 24 bytes per operation for the alignment of each
  * value's address is now each value's bytes rounded up to the device's alignment (pctx_init), and what a backend's lowering makes beyond the
- * program's values its step_workspace() */
+ * program's values its step_workspace(). (cleanup 4) The margins only where a device's backend says neither (pctx.rules) */
 #define SK_PLACE_MARGIN_LARGEST 1
 #define SK_PLACE_MARGIN_PARAM_SIZED 5
 static uint64_t sacc_acts(const sacc *a, const pctx *c, uint32_t end_cut)
 {
 	uint64_t live = a->peak > c->cross_max[end_cut] + a->outs ? a->peak : c->cross_max[end_cut] + a->outs;
-	return (a->exec > live ? a->exec : live) + a->fused + SK_PLACE_MARGIN_LARGEST * a->maxstep + SK_PLACE_MARGIN_PARAM_SIZED * a->named;
+	return (a->exec > live ? a->exec : live) + (c->rules ? a->fused + SK_PLACE_MARGIN_LARGEST * a->maxstep + SK_PLACE_MARGIN_PARAM_SIZED * a->named : 0);
 }
 /* (memory round) the temporary memory of a block before any run of it has been measured: the rules' activations (the values alive across the
  * layers and the largest operation's working memory), but at least a fifth of what the block holds between runs when its per-step work is small and it

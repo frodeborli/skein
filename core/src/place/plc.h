@@ -76,7 +76,11 @@ typedef struct pl_target {
 	uint32_t max_stage_ops;     /* the most operations of the program one stage on it may have (0: any): its backend could not lay out a larger
 	                             * graph at once (ggml's memory planner), so the placement runs it as several stages on the device */
 	uint32_t value_alignment;   /* (widen round 12) each value's memory rounded up to this many bytes on the device (sk_backend_device; 0 not known) */
-	bool emulated_f32;          /* its Float32 products above 'medium' are emulated (SK_DEVICE_EMULATED_F32_PRODUCTS): their temporaries are estimated */
+	bool emulated_f32;          /* its Float32 products above 'medium' are emulated (SK_DEVICE_EMULATED_F32_PRODUCTS): their temporaries are estimated
+	                             * where its backend does not say them (answers) */
+	bool answers;               /* (cleanup 4) its backend says what its lowering of each step makes beyond the program's values (sk_backend.step_workspace)
+	                             * and lays a plan out before it is compiled (compile_begin): the planner asks it, and its rules of what a backend makes
+	                             * (margins, BFloat16 staging, emulated products, convolutions' columns) are not counted for it */
 	/* (cleanup 4) the device's room for this plan, set before each plan (placement.cpp set_rooms(), from memory.cpp device_room()): room, what the
 	 * plan's stages there, its backend's fixed part and its temporaries may take together: what is free on it now and what this plan's own stages
 	 * hold there (they go before the new ones are made), with the fixed part and the temporaries it holds already; 0: the backend does not say
