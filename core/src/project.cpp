@@ -34,6 +34,9 @@ struct Row {
 	std::set<const void *> params;             /* (archs round 9) the captured tensors its compiled plans read there (data pointers) */
 	bool from_plan = true, resident = true, placed = false;
 	uint64_t ew = 0, es = 0, ea = 0;           /* a placed graph: the placement's own estimate (weights, state, activations and workspace) */
+	uint64_t temps = 0, fixed = 0;             /* (cleanup 3) what the device holds besides the plans' buffers, as the backend says (the largest of its plans'):
+	                                            * temporaries, its fixed part; *_unknown: a plan of the row did not say */
+	bool temps_unknown = false, fixed_unknown = false;
 	uint64_t wbytes() const { if (ids.empty()) return weights; uint64_t s = 0; for (auto &e : ids) s += e.second; return s; }
 };
 typedef std::map<std::string, Row> Rows;       /* per target */
@@ -118,7 +121,6 @@ static uint64_t free_found(const std::string &phys)
 	return fr;
 }
 
-bool has_kinds(const BackendRec *be) { return be->b.struct_size >= offsetof(sk_backend, plan_memory_kinds) + sizeof be->b.plan_memory_kinds && be->b.plan_memory_kinds; }
 bool has_reside(const BackendRec *be) { return be->b.struct_size >= offsetof(sk_backend, plan_reside) + sizeof be->b.plan_reside && be->b.plan_reside; }
 bool has_shared(const BackendRec *be) { return be->b.struct_size >= offsetof(sk_backend, plan_memory_shared) + sizeof be->b.plan_memory_shared && be->b.plan_memory_shared; }
 
@@ -126,14 +128,10 @@ bool has_shared(const BackendRec *be) { return be->b.struct_size >= offsetof(sk_
 void plan_rows(BackendRec *be, void *plan, const PlacedStage *ps, Rows &rows)
 {
 	sk_plan_memory m;
-	memset(&m, 0, sizeof m);
-	m.struct_size = sizeof m;
-	m.resident = true;
 	uint64_t need = 0, sh = 0;
-	if (has_kinds(be) && be->b.plan_memory_kinds(be->b.state, plan, &m) == SK_OK) need = m.weights + m.working;
+	if (plan_memory_of(be, plan, m)) need = m.weights + m.working;
 	else {
-		memset(&m, 0, sizeof m);
-		m.resident = true;
+		plan_memory_of(nullptr, nullptr, m);   /* (set up only: nothing said) */
 		if (be->b.plan_memory && be->b.plan_memory(be->b.state, plan, &need) != SK_OK) need = 0;
 		m.working = need;   /* (a backend that does not say: all of it counted as working memory) */
 	}
@@ -151,6 +149,8 @@ void plan_rows(BackendRec *be, void *plan, const PlacedStage *ps, Rows &rows)
 	r.working += m.working - sh;
 	if (sh > r.shared) r.shared = sh;
 	r.plan_memory += need;
+	if (m.temporaries == SK_MEMORY_UNKNOWN) r.temps_unknown = true; else r.temps = std::max(r.temps, m.temporaries);
+	if (m.fixed == SK_MEMORY_UNKNOWN) r.fixed_unknown = true; else r.fixed = std::max(r.fixed, m.fixed);
 	for (size_t i = 0; i < m.nweights; i++) {
 		uint64_t &b = r.ids[m.weight_ids[i]];   /* (ternary round 9: a buffer two plans read parts of: the larger part) */
 		b = std::max(b, m.weight_bytes[i]);
@@ -184,7 +184,7 @@ Rows rows_of(const std::shared_ptr<Compiled> &c, const std::vector<StateRef> &st
 			r.placed = true;
 			r.ew += s.w; r.es += s.s; r.ea += s.a + s.ws;
 			r.state += s.s;
-			if (!s.plan) { r.from_plan = false; r.weights += s.w; r.working += s.a + s.ws; }
+			if (!s.plan) { r.from_plan = false; r.weights += s.w; r.working += s.a + s.ws; r.temps_unknown = r.fixed_unknown = true; }
 		}
 	} else {
 		plan_rows(c->be, c->plan, nullptr, rows);
@@ -579,6 +579,8 @@ std::string row_json(const Row &r)
 	uint64_t kept = 0;
 	for (auto &x : r.host) kept += x.second;
 	s += ",\"kept_in_host\":" + std::to_string(kept);
+	s += ",\"temporaries\":" + (r.temps_unknown ? std::string("null") : std::to_string(r.temps));   /* (cleanup 3) */
+	s += ",\"fixed\":" + (r.fixed_unknown ? std::string("null") : std::to_string(r.fixed));
 	if (r.placed) {
 		snprintf(b, sizeof b, ",\"estimate\":{\"weights\":%" PRIu64 ",\"state\":%" PRIu64 ",\"activations\":%" PRIu64 "}", r.ew, r.es, r.ea);
 		s += b;

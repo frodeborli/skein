@@ -516,7 +516,8 @@ final class Project implements \JsonSerializable
      * The project's memory (no recipe): 'devices' (per device its budget, what is 'allowed' and what its recipes hold: 'weights', 'state', 'working',
      * 'total'), 'graphs' (per recipe its name, rank, whether it is running, its runs and its memory per device), 'leases', 'refused'. With a recipe:
      * the memory of its last run here per device ("<backend>:<device>" => 'weights', 'state', 'working', 'total', 'source' ('plan' | 'estimate'),
-     * 'plan_memory', 'resident', 'kept_in_host', and for a placed recipe 'estimate').
+     * 'plan_memory', 'resident', 'kept_in_host', 'temporaries' and 'fixed' (what the device holds besides the plans' buffers, as the backend says: its
+     * temporaries, shared by its plans, and its fixed part, once a device; null: not known), and for a placed recipe 'estimate').
      */
     public function memory(Graph|Expression|null $recipe = null): array {}
     /**

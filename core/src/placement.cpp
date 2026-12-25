@@ -1264,7 +1264,6 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 
 /* a stage whose backend does not claim some of its named operations: the stage's expressions (its inputs as placeholders "#<step>"), those operations
  * replaced by their decompositions (again on the result until the backend claims every named step left), and the stage's program made from that */
-static bool has_kinds(const BackendRec *be) { return be->b.struct_size >= offsetof(sk_backend, plan_memory_kinds) + sizeof be->b.plan_memory_kinds && be->b.plan_memory_kinds; }
 uint64_t dl_bytes(const DLManagedTensorVersioned *t);
 static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::vector<int64_t> *typ = nullptr)
 {
@@ -1828,11 +1827,9 @@ static uint64_t stage_dry_run(PPlan *pl, pl_target *t, const std::vector<int32_t
 		std::vector<const char *> ov;
 		for (const std::string &o : opts) ov.push_back(o.c_str());
 		sk_plan_memory k;
-		memset(&k, 0, sizeof k);
-		k.struct_size = sizeof k;
 		void *plan = nullptr;
 		sk_status r = be->b.compile_begin(be->b.state, &st->sub.p, ov.data(), ov.size(), &plan);
-		if (r == SK_OK && plan) r = be->b.plan_memory_kinds(be->b.state, plan, &k);
+		if (r == SK_OK && plan && !plan_memory_of(be, plan, k)) r = SK_E_UNSUPPORTED;
 		st->sub.p.params = nullptr; st->sub.p.param_paths = nullptr; st->sub.p.param_offsets = nullptr;
 		if (r == SK_OK && plan) {
 			if (st->as_planned) be->b.free_plan(be->b.state, plan);   /* (not the stage a run compiles: its figure only) */
@@ -2176,9 +2173,7 @@ static void measure_stages(PPlan *pl, bool after_run)
 		Stage *sg = pl->stages[i].get();
 		pl_stage &ps = pl->out.st[i];
 		sk_plan_memory k;
-		memset(&k, 0, sizeof k);
-		k.struct_size = sizeof k;
-		if (ps.host_take || !sg->plan || (ps.measured && !after_run) || !has_kinds(sg->be) || sg->be->b.plan_memory_kinds(sg->be->b.state, sg->plan, &k) != SK_OK) continue;
+		if (ps.host_take || !sg->plan || (ps.measured && !after_run) || !plan_memory_of(sg->be, sg->plan, k)) continue;
 		k.working += beyond_counted(k.weights, ps.weights);
 		pl->measured[std::string(ps.dev->name) + "|" + std::to_string(ps.first) + "|" + std::to_string(ps.last_step) + "|" + std::to_string(extent_bucket(pl->planned_extent))] = k.working;
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s measured%s: working %.1f MB (guess %.1f MB)\n", i, ps.dev->name, after_run ? " after its first run" : " at its compile", k.working / 1048576.0, ps.acts / 1048576.0);
@@ -2202,9 +2197,7 @@ static void release_over_cap(PPlan *pl)
 		Stage *sg = pl->stages[i].get();
 		const pl_stage &ps = pl->out.st[i];
 		sk_plan_memory k;
-		memset(&k, 0, sizeof k);
-		k.struct_size = sizeof k;
-		if (ps.host_take || !sg->plan || ps.usable == UINT64_MAX || !ps.usable || !has_kinds(sg->be) || sg->be->b.plan_memory_kinds(sg->be->b.state, sg->plan, &k) != SK_OK) continue;
+		if (ps.host_take || !sg->plan || ps.usable == UINT64_MAX || !ps.usable || !plan_memory_of(sg->be, sg->plan, k)) continue;
 		held[ps.dev] += k.weights + ps.pstate + k.working;
 		for (const auto *kept : { &sg->keep_in, &sg->keep_out })   /* (compiler round 17) and the stage's own copies of what it takes from and hands to other stages, in its device's memory */
 			for (const DLManagedTensorVersioned *t : *kept) if (t && !device_is_host(t->dl_tensor.device)) held[ps.dev] += dl_bytes(t);
@@ -3228,6 +3221,13 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 		/* (memory round) 'temporary' is the guess until the stage is compiled, then what its backend measured ('temporary_guess' is the guess the plan was made with); relaxed: no plan fit the guess, the run was tried */
 		smart_str_append_printf(&s, ",\"temporary_source\":\"%s\",\"temporary_guess\":%" PRIu64 ",\"relaxed\":%s", out.st[i].measured ? "measured" : "guess",
 			out.st[i].state - out.st[i].pstate + out.st[i].acts_guess, pl->relaxed ? "true" : "false");
+		{   /* (cleanup 3) what the stage's device holds besides the plans' buffers, as its backend says it of the stage's plan (null: not known, or not
+			 * compiled yet): temporaries (the device's, shared by its plans) and the backend's fixed part (once a device) */
+			sk_plan_memory k;
+			const bool has = compiled && i < pl->stages.size() && pl->stages[i]->plan && plan_memory_of(pl->stages[i]->be, pl->stages[i]->plan, k);
+			auto num = [](bool h, uint64_t v) { return h && v != SK_MEMORY_UNKNOWN ? std::to_string(v) : std::string("null"); };
+			smart_str_append_printf(&s, ",\"temporaries\":%s,\"fixed\":%s", num(has, k.temporaries).c_str(), num(has, k.fixed).c_str());
+		}
 		if (out.st[i].reused) smart_str_append_printf(&s, ",\"weights_held\":%" PRIu64, out.st[i].reused);   /* (archs round 9) of its weights: held there for the project's other graphs already */
 		/* (the compile time of the stage as the graph runs it: when the plan it runs is this one, after its first run) */
 		if (i < pl->stages.size() && pl->stages.size() == out.n && pl->stages[i]->compile_ms >= 0) smart_str_append_printf(&s, ",\"compile_ms\":%.17g", pl->stages[i]->compile_ms);

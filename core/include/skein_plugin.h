@@ -467,7 +467,14 @@ typedef struct sk_plan_memory {
 	bool resident;                        /* every one of them is on the device now */
 	const uint64_t *weight_droppable;     /* per buffer: its bytes that SK_RESIDE_DROP reads again from a captured tensor (a mapped file) */
 	const uint64_t *weight_host;          /* per buffer: the bytes it keeps in host memory while away (0: on the device, or spilled) */
+	/* (cleanup 3) what the device holds besides the plans' buffers; the caller sets both to SK_MEMORY_UNKNOWN before asking, and a backend that
+	 * cannot say leaves them so. Measured where the backend can, its own bound where it cannot */
+	uint64_t temporaries;                 /* what the device holds for the temporaries of its plans' runs (pools, libraries' workspaces, kernels' scratch,
+	                                       * CUDA graphs), kept between runs: the device's figure, shared by its plans (counted once a device, the largest
+	                                       * of its plans'), and for a plan that has not run there at least its own bound */
+	uint64_t fixed;                       /* what the device holds for the backend itself before any plan (a CUDA context): once a device */
 } sk_plan_memory;
+#define SK_MEMORY_UNKNOWN UINT64_MAX
 
 /* ---- generated kernels (compiler round 1; skeinlang/LANGUAGE.md, "Code generation for the kernel level") ----
  *

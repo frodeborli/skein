@@ -198,17 +198,35 @@ struct Dev {
 	uint64_t total = 0;
 	uint64_t free = 0;      /* free when found (ggml_backend_dev_memory) */
 	sk_backend_device info{};
+	void *nvml = nullptr;   /* (cleanup 3) NVML's handle of the card (ggml-cuda): what this process holds on it, proc_used() */
+	/* (cleanup 3) what the device holds for ggml and its libraries besides the plans' buffers, measured with proc_used(): fixed, the process's use of
+	 * the card when the device's backend was made (the CUDA context and what was loaded into it); temps, what the operations of runs grew it by and
+	 * kept (ggml-cuda's pools, the plugin's own kernels' scratch, cuBLAS's workspaces, kernels loaded, CUDA graphs). UINT64_MAX: not measured.
+	 * temp_high: the largest temp_bound() of a plan let compile there (the device's temporaries where nothing is measured). Written under the
+	 * device's lock, read without it (plan_memory_kinds) */
+	uint64_t fixed = UINT64_MAX, temps = UINT64_MAX, temp_high = 0;
 };
 std::vector<Dev> devs;
 std::vector<sk_backend_device> dev_list;
 std::mutex mu;
 
+uint64_t proc_used(int d);
 ggml_backend_t backend_of(int d)
 {
 	std::lock_guard<std::mutex> g(mu);
-	if (!devs[d].be) devs[d].be = ggml_backend_dev_init(devs[d].dev, nullptr);
+	if (!devs[d].be) {
+		devs[d].be = ggml_backend_dev_init(devs[d].dev, nullptr);
+		/* (cleanup 3) the device's fixed part: what the process holds there before any buffer of the plugin's (every buffer is made through this
+		 * backend). ggml-cpu: none of its own (its graphs' work memory is a temporary). Other GPUs: not known */
+		devs[d].fixed = devs[d].cpu ? 0 : proc_used(d);
+	}
 	return devs[d].be;
 }
+
+/* what tensor t takes in a buffer of type bt: its allocation size padded to the buffer's alignment, as ggml lays the tensors of a context or a
+ * graph out (widen round 13: the memory gate's RNN forward on ggml-cuda, 1 KB of small weights, held 0.487 of its estimate counting the bare
+ * bytes). One figure for every count of a plan's memory (cleanup 3: it was written out at five places) */
+uint64_t padded_size(ggml_backend_buffer_type_t bt, const ggml_tensor *t) { return GGML_PAD(ggml_backend_buft_get_alloc_size(bt, t), ggml_backend_buft_get_alignment(bt)); }
 
 /* Whether the device's Float32 product of `rows` rows (a batch of B) gives the Float32 result for an operand value v at x[0] and 1 + 2^-k at
  * w[0] (the rest of w ones, of x zero but for a 1 in each other row; K = 256: a device may pick its kernel by K, ggml-metal its batched one from K = 64 on, which K = 32 never reached, so that
@@ -1262,6 +1280,8 @@ struct Plan {
 	size_t compute_bytes = 0;                   /* what this graph's values take in the device's graph memory (ggml_gallocr_reserve_n_size) */
 	uint64_t temp_fixed = 0;                    /* (issue #7) the part of temp_bytes that does not grow with the tokens of a run */
 	uint64_t temp_bytes = 0;                    /* (ternary round 12) on ggml-cuda: the products' temporaries at most (temp_bound()), held in the device's pools */
+	bool temps_ran = false;                     /* (cleanup 3) a run of it was measured (temp_grew()): its temporaries are the device's measure */
+	int temp_quiet = 0;                         /* (cleanup 3) its measured runs in a row that grew nothing (temp_mark(): three, and no more are read) */
 	int64_t temp_test = 0;                      /* (ternary round 12) option temp_test=<n>, a test hook, never a default: the device memory free for temporaries is seen as at most n bytes */
 	ggml_cgraph *gf = nullptr;
 	std::shared_ptr<SharedAlloc> alloc;   /* the device's graph memory */
@@ -7394,9 +7414,8 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 		std::vector<uint64_t> &ws = *pl->step_ws;
 		ws.assign(p->nsteps, 0);
 		ggml_backend_buffer_type_t bt = ggml_backend_dev_buffer_type(devs[pl->dev].dev);
-		const size_t al = ggml_backend_buft_get_alignment(bt);
 		auto root = [](ggml_tensor *t) { while (t && t->view_src) t = t->view_src; return t; };
-		auto asz = [&](ggml_tensor *t) { return (uint64_t)((ggml_backend_buft_get_alloc_size(bt, t) + al - 1) / al * al); };
+		auto asz = [&](ggml_tensor *t) { return padded_size(bt, t); };
 		std::unordered_map<ggml_tensor *, uint32_t> step_of;
 		for (auto &m : ws_made) step_of[m.first] = m.second;
 		std::unordered_set<ggml_tensor *> results;
@@ -7446,7 +7465,7 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 			                   * holds there besides the program's parameters is their converted forms, which the placement counts as such */
 			uint64_t own = 0;
 			for (ggml_tensor *t = pl->ictx ? ggml_get_first_tensor(pl->ictx) : nullptr; t; t = ggml_get_next_tensor(pl->ictx, t))
-				if (!t->view_src) own += GGML_PAD(ggml_backend_buft_get_alloc_size(bt, t), ggml_backend_buft_get_alignment(bt));
+				if (!t->view_src) own += padded_size(bt, t);
 			*pl->step_own = own;
 		}
 		if (pl->step_graph && all_made) {   /* the allocator's own figure: ggml_gallocr_reserve_n_size() of this graph, the weights and inputs marked
@@ -7461,7 +7480,7 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 				for (uint32_t i = 0; i < p->nsteps; i++) if (p->steps[i].kind == SK_STEP_PARAM && tr.v[i].t) params.insert(root(tr.v[i].t));
 				for (ggml_context *c : { pl->wctx, pl->ictx })
 					for (ggml_tensor *t = c ? ggml_get_first_tensor(c) : nullptr; t; t = ggml_get_next_tensor(c, t))
-						if (!t->view_src && !params.count(t)) { g += GGML_PAD(ggml_backend_buft_get_alloc_size(bt, t), ggml_backend_buft_get_alignment(bt));   /* (as plan_need() counts it, widen round 13) */
+						if (!t->view_src && !params.count(t)) { g += padded_size(bt, t);   /* (as plan_need() counts it) */
 							if (getenv("SKEIN_GGML_MEMDUMP")) fprintf(stderr, "[memdump] check: a plan's own tensor %s %zu\n", ggml_type_name(t->type), ggml_nbytes(t)); }
 				*pl->step_graph = g;
 			}
@@ -8420,6 +8439,8 @@ bool scalar_value(const sk_program *p, Plan *pl, int32_t k, const DLManagedTenso
 
 /* may_defer (round 96): a run whose results all stay on this device (no destination in host memory, no guard's flag to read back, no operation
  * on the host) returns once its work is queued; the tensors it reads and writes hold its event (GT::ev) */
+uint64_t temp_mark(const Plan *pl);
+void temp_grew(Plan *pl, uint64_t before);
 sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs, bool may_defer)
 {
 	if (pl->delay_us < 0) return fail(SK_E_BACKEND, "ggml: every run on %s fails (the test hook pass_delay_us=-1)", devs[pl->dev].name.c_str());
@@ -9018,6 +9039,7 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 		d.ver = d.g->wver;
 	}
 	auto compute = [&](bool capturing) { return pl->own_ops ? compute_own_ops(pl, capturing) : compute_part(pl, pl->gf); };
+	uint64_t used0 = temp_mark(pl);   /* (cleanup 3) what the device's temporaries grow by in this run (temp_grew() below) */
 	bool done = false;   /* (after the uploads, before the reads: in the backend's order) */
 #ifdef SKEIN_GGML_CUDA_KERNELS
 	if ((g_run_graphs || (pl->own_ops && pl->run_graph && !g_no_run_graphs)) && devs[pl->dev].cuda) {   /* (round 88) the run as one CUDA graph: replayed while its key is the same; a run
@@ -9039,6 +9061,7 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 				pl->graph_skips++;   /* (ternary round 11) not the memory to make its graph now: computed directly, captured at a later run when there is */
 			} else if ((pl->rg_seen[0] == key || pl->rg_seen[1] == key) && skein_capture_begin(pl->be) == 0) {
 				const int q = !pl->rg_exec[0] ? 0 : !pl->rg_exec[1] ? 1 : 1 - pl->rg_last;
+				if (used0 == UINT64_MAX) used0 = proc_used(pl->dev);   /* (cleanup 3: what making the graph takes, at any run) */
 				ggml_status cs = compute(true);
 				size_t took = 0;
 				skein_graph_fail_next = pl->graph_test == -1;
@@ -9070,12 +9093,13 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 		const uint64_t gk = run_key(pl->gf);
 		pl->gg_same = gk == pl->gg_key && !was ? std::min(pl->gg_same + 1, 2) : 0;
 		pl->gg_key = gk;
-		if (pl->gg_same < 2) { pl->ggml_short = !graph_room(pl); pl->mem_reads++; }
+		if (pl->gg_same < 2) { pl->ggml_short = !graph_room(pl); pl->mem_reads++; if (used0 == UINT64_MAX) used0 = proc_used(pl->dev); }   /* (cleanup 3: a run where ggml may make a graph) */
 		if (pl->ggml_short) pl->graph_skips++;
 		if (!pl->own_ops && (pl->ggml_short || was) && ggml_graph_n_nodes(pl->gf) > 0) skein_ggml_graph_off(pl->be, ggml_graph_node(pl->gf, 0), pl->ggml_short);
 	}
 #endif
 	if (!done) gs = compute(false);
+	temp_grew(pl, used0);
 	xf.pending = true;
 	std::vector<float> nb;   /* the indices out of range, read with the run's wait */
 	if (pl->bad_index && gs == GGML_STATUS_SUCCESS) { nb.resize((size_t)ggml_nelements(pl->bad_index)); xf.get_held(pl->bad_index, SK_FLOAT32, nb.data(), 1, false); }
@@ -9543,6 +9567,7 @@ bool order_for_memory(Plan *pl)
 
 uint64_t plan_need(const Plan *pl);
 static uint64_t vis_scratch(const Plan *pl);
+static uint64_t plan_values(const Plan *pl);
 sk_status oom(const Plan *pl, const char *what);
 
 /* (ternary round 12, issue #7) What a graph's operations take on ggml-cuda besides its values, at most: memory taken during a run and kept.
@@ -9550,10 +9575,11 @@ sk_status oom(const Plan *pl, const char *what);
  * asked, by half again, never given back) and ggml-cuda's pool (an operand converted to Float16 or Q8_1, a Float16 result staged for cuBLAS,
  * flash attention's partial sums; it grows to the largest one operation asked and keeps it). So: the largest weight copy of a product of more
  * than 16 rows (0.75 bytes per weight element, times 1.5 for the growth), plus the largest operation's operands and result (2 bytes per element
- * of its result and of each operand that is not a weight; flash attention 16 per element of its result and 2 per element of its keys and values),
- * plus 128 MiB of libraries' workspaces and the kernels' fixed scratch. Measured on the 27B AWQ (runs/ternary/r16/mem2.out): passes of 512,
- * 1024, 2048, 4096 tokens took 218, 254, 324, 460 MiB besides their values; this bound gives 280, 330, 430, 630. A pass of 5325 tokens was let
- * run on its values' measure alone and its 994 MiB of values did not fit */
+ * of its result and of each operand that is not a weight; flash attention 16 per element of its result and 2 per element of its keys and values).
+ * Measured on the 27B AWQ (runs/ternary/r16/mem2.out): passes of 512, 1024, 2048, 4096 tokens took 218, 254, 324, 460 MiB besides their values;
+ * this bound with 128 MiB more gave 280, 330, 430, 630. A pass of 5325 tokens was let run on its values' measure alone and its 994 MiB of values
+ * did not fit. (cleanup 3) The 128 MiB that stood for libraries' workspaces and the kernels' fixed scratch is gone: what a device holds of those
+ * is measured (Dev::temps, Dev::fixed). The bound is a plan's temporaries before it has run, and where nothing can be measured */
 uint64_t temp_bound(ggml_cgraph *gf, uint64_t *fixed = nullptr)
 {
 	double copy = 0, act = 0;
@@ -9580,10 +9606,40 @@ uint64_t temp_bound(ggml_cgraph *gf, uint64_t *fixed = nullptr)
 		}
 		act = std::max(act, a);
 	}
-	if (fixed) *fixed = (uint64_t)(copy + 128.0 * 1048576);   /* (what does not grow with the tokens of a run: a weight's copy and the workspaces; the rest is the operations' operands and results) */
-	return (uint64_t)(copy + act + 128.0 * 1048576);
+	if (fixed) *fixed = (uint64_t)copy;   /* (what does not grow with the tokens of a run: a weight's copy; the rest is the operations' operands and results) */
+	return (uint64_t)(copy + act);
 }
-std::map<int, uint64_t> temp_high;   /* (ternary round 12) per device: the largest temp_bytes of a plan let compile there (g_mu) */
+
+/* (cleanup 3) the temporaries device d holds now: measured (Dev::temps) once a run was, else the largest bound of a plan let compile there */
+uint64_t dev_temps(int d) { return devs[d].temps != UINT64_MAX ? devs[d].temps : devs[d].temp_high; }
+
+/* (cleanup 3) the temporaries plan pl's device holds for its runs: what plan_memory_kinds() reports and what compile refuses a plan by. The device's
+ * (its plans share the pools: the core counts the largest of a device's plans' figures, once), and for a plan that has not run where it was
+ * measured, at least the plan's own bound. UINT64_MAX: not known (a device of no bound: ggml-cpu's work memory, ggml-vulkan's, ggml-metal's) */
+uint64_t plan_temps(const Plan *pl)
+{
+	if (!devs[pl->dev].cuda) return UINT64_MAX;
+	const uint64_t d = dev_temps(pl->dev);
+	return pl->temps_ran ? d : std::max(d, pl->temp_bytes);
+}
+
+/* (cleanup 3) a run's growth of its device's temporaries: proc_used() read before the run's operations are queued (temp_mark()) and after
+ * (temp_grew()), its rise added to Dev::temps. Nothing else allocates on the device meanwhile (its lock is held), and what ggml-cuda's pools,
+ * cuBLAS and the plugin's own kernels take is taken as they are queued. Read around a plan's runs until three in a row grew nothing (the
+ * temporaries of a run are its shapes', and they are the same at every run of a plan; its CUDA graphs are made at its second and third), and
+ * around a run that makes a CUDA graph of the whole run */
+uint64_t temp_mark(const Plan *pl) { return devs[pl->dev].cuda && pl->temp_quiet < 3 ? proc_used(pl->dev) : UINT64_MAX; }
+void temp_grew(Plan *pl, uint64_t before)
+{
+	const uint64_t after = before == UINT64_MAX ? UINT64_MAX : proc_used(pl->dev);
+	if (after == UINT64_MAX) return;
+	Dev &d = devs[pl->dev];
+	const int64_t g = (int64_t)(after - before);
+	const int64_t t = (int64_t)(d.temps == UINT64_MAX ? 0 : d.temps) + g;
+	d.temps = t > 0 ? (uint64_t)t : 0;
+	pl->temps_ran = true;
+	pl->temp_quiet = g > 0 ? 0 : pl->temp_quiet + 1;
+}
 
 /* (compiler round 8, decision 45) compile() in two halves. The first makes the plan and lays its graph out without taking any memory on the
  * device: the translation with the plan's options, the backend's reordering, the order taken for memory (compute_bytes). The second gives the
@@ -9842,6 +9898,7 @@ static sk_status compile_front(const sk_program *p, const char *const *options, 
 			else pl->declared_bound.clear();
 		}
 	}
+	if (devs[pl->dev].cuda) pl->temp_bytes = temp_bound(pl->gf, &pl->temp_fixed);   /* (cleanup 3: a plan begun reports its temporaries too) */
 	pl->tc[3] = std::chrono::steady_clock::now();
 	return SK_OK;
 }
@@ -10085,13 +10142,14 @@ static sk_status compile_back(std::unique_ptr<Plan> &pl)
 		if (!ggml_gallocr_reserve(pl->alloc->ga, pl->gf)) return oom(pl.get(), "the graph's values");
 	}
 	if (devs[dev].cuda) {   /* (ternary round 12) its temporaries: refused here, before a run, if the device has not the memory the pools would grow by */
-		pl->temp_bytes = temp_bound(pl->gf, &pl->temp_fixed);
-		uint64_t &hw = temp_high[dev];
+		/* (cleanup 3: the growth of the bound over the largest let compile, as before; what the device holds is reported by plan_temps(), and the
+		 * refusal against the device's room moves to the core, cleanup 4) */
+		const uint64_t need = pl->temp_bytes > devs[dev].temp_high ? pl->temp_bytes - devs[dev].temp_high : 0;
 		size_t fr = 0, tot = 0;
 		ggml_backend_dev_memory(devs[dev].dev, &fr, &tot);
 		if (pl->temp_test > 0) fr = std::min<size_t>(fr, (size_t)pl->temp_test);
-		if (pl->temp_bytes > hw && (uint64_t)fr < pl->temp_bytes - hw) return oom(pl.get(), "its operations' temporaries");
-		hw = std::max(hw, pl->temp_bytes);
+		if (need && (uint64_t)fr < need) return oom(pl.get(), "its operations' temporaries");
+		devs[dev].temp_high = std::max(devs[dev].temp_high, pl->temp_bytes);
 	}
 	if (getenv("SKEIN_GGML_MEMDUMP")) {   /* (debug) the graph's values alive at the peak of a walk in node order (views: their source's) */
 		ggml_cgraph *gf = pl->gf;
@@ -10120,13 +10178,12 @@ static sk_status compile_back(std::unique_ptr<Plan> &pl)
 			for (int k = 0; k < nn; k++) {
 				ggml_tensor *t = ggml_graph_node(gf, k);
 				if (t->view_src || !born.count(t) || born[t] != k) continue;
-				const size_t a = ggml_backend_buft_get_alloc_size(bt, t);
-				sn += ggml_nbytes(t); sa += (a + al - 1) / al * al; cnt++;
+				sn += ggml_nbytes(t); sa += padded_size(bt, t); cnt++;
 				fprintf(stderr, "[memdump]   node %4d %-14s %-5s [%lld %lld %lld %lld] %zu bytes (%zu aligned) %s\n", k, ggml_op_desc(t), ggml_type_name(t->type), (long long)t->ne[0], (long long)t->ne[1], (long long)t->ne[2], (long long)t->ne[3],
-					ggml_nbytes(t), (a + al - 1) / al * al, t->name);
+					ggml_nbytes(t), (size_t)padded_size(bt, t), t->name);
 			}
 			fprintf(stderr, "[memdump] %d values made, %zu bytes, %zu aligned to %zu; gallocr %zu bytes\n", cnt, sn, sa, al, ggml_gallocr_get_buffer_size(pl->alloc->ga, 0));
-			auto asz = [&](ggml_tensor *t) { const size_t a = ggml_backend_buft_get_alloc_size(bt, t); return (a + al - 1) / al * al; };
+			auto asz = [&](ggml_tensor *t) { return (size_t)padded_size(bt, t); };
 			size_t c2 = 0, p2 = 0; int at2 = 0, n2 = 0, np2 = 0;
 			for (int k = 0; k < nn; k++) {
 				ggml_tensor *t = ggml_graph_node(gf, k);
@@ -10216,7 +10273,7 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 		if (!o && !no_op(t) && !in) parts++;
 		if (o) in = false; else if (!no_op(t)) in = true;
 	}
-	snprintf(buf, n, "{\"nodes\":%d,\"computing_nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"temp_bytes\":%" PRIu64 ",\"temp_fixed_bytes\":%" PRIu64 ",\"held_bytes\":%" PRIu64 ",\"run_graph_exec_bytes\":%" PRIu64 ",\"run_graph_held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_graph_fails\":%lld,\"run_graph_skips\":%lld,\"run_graph_lets\":%lld,\"run_memory_reads\":%lld,\"run_ggml_graphs_off\":%s,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"gen_kernels\":%d,\"gen_fused\":%d,\"gen_split\":%d,\"gen_result_nodes\":%d}", nodes, computing, concats, view_copies, own, parts, pl->compute_bytes, vis_scratch(pl), pl->temp_bytes, pl->temp_fixed, plan_need(pl) - pl->compute_bytes - vis_scratch(pl), devs[pl->dev].cuda ? graph_bytes(pl) : (uint64_t)0, graph_held(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
+	snprintf(buf, n, "{\"nodes\":%d,\"computing_nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"temp_bytes\":%" PRIu64 ",\"temp_fixed_bytes\":%" PRIu64 ",\"temporaries\":%lld,\"fixed_bytes\":%lld,\"held_bytes\":%" PRIu64 ",\"run_graph_exec_bytes\":%" PRIu64 ",\"run_graph_held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_graph_fails\":%lld,\"run_graph_skips\":%lld,\"run_graph_lets\":%lld,\"run_memory_reads\":%lld,\"run_ggml_graphs_off\":%s,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"gen_kernels\":%d,\"gen_fused\":%d,\"gen_split\":%d,\"gen_result_nodes\":%d}", nodes, computing, concats, view_copies, own, parts, pl->compute_bytes, vis_scratch(pl), pl->temp_bytes, pl->temp_fixed, plan_temps(pl) == UINT64_MAX ? -1LL : (long long)plan_temps(pl), devs[pl->dev].fixed == UINT64_MAX ? -1LL : (long long)devs[pl->dev].fixed, plan_need(pl) - plan_values(pl), devs[pl->dev].cuda ? graph_bytes(pl) : (uint64_t)0, graph_held(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
 		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->rg_fails, (long long)pl->graph_skips, (long long)pl->graph_lets, (long long)pl->mem_reads, pl->ggml_graphs_off || pl->ggml_short ? "true" : "false", (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->gen_kernels, pl->gen_fused, pl->gen_split, pl->gen_result_nodes);
 	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
 	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */
@@ -10582,20 +10639,18 @@ static uint64_t vis_scratch(const Plan *pl)
 	return b;
 }
 
+/* the graph's values and its own kernels' scratch: the part of a plan's memory its device's plans share (plan_memory_shared) */
+static uint64_t plan_values(const Plan *pl) { return pl->compute_bytes + vis_scratch(pl); }
+
 uint64_t plan_need(const Plan *pl)
 {
-	uint64_t b = pl->compute_bytes + vis_scratch(pl);   /* (not its temporaries: the pools hold them for every plan of the device, and compile refuses a plan whose temporaries the device has not the memory for) */
+	uint64_t b = plan_values(pl);   /* (not its temporaries: the pools hold them for every plan of the device, plan_temps(); plan_memory_kinds() reports them apart) */
 	for (ggml_context *c : { pl->wctx, pl->ictx })
 		for (ggml_tensor *t = c ? ggml_get_first_tensor(c) : nullptr; t; t = ggml_get_next_tensor(c, t)) {
 			if (t->data == lazy_mark) continue;
-			/* (widen round 13) what the tensor takes in its buffer: its allocation size padded to the buffer's alignment, as ggml lays the tensors of
-			 * a context out (the placement rounds each weight so since round 12; the memory gate's RNN forward on ggml-cuda, 1 KB of small weights,
-			 * held 0.487 of its estimate counting the bare bytes) */
-			if (t->buffer) b += GGML_PAD(ggml_backend_buffer_get_alloc_size(t->buffer, t), ggml_backend_buffer_get_alignment(t->buffer));
-			else if (pl->begun && pl->be) {   /* (views too: a view has its source's buffer once that is allocated, and is counted above) */   /* (decision 45: a plan begun, its tensors in no buffer yet: as the device's buffer will hold them) */
-				ggml_backend_buffer_type_t bt = ggml_backend_get_default_buffer_type(pl->be);
-				b += GGML_PAD(ggml_backend_buft_get_alloc_size(bt, t), ggml_backend_buft_get_alignment(bt));
-			}
+			/* (widen round 13) what the tensor takes in its buffer (padded_size()) */
+			if (t->buffer) b += padded_size(ggml_backend_buffer_get_type(t->buffer), t);
+			else if (pl->begun && pl->be) b += padded_size(ggml_backend_get_default_buffer_type(pl->be), t);   /* (views too: a view has its source's buffer once that is allocated, and is counted above) */   /* (decision 45: a plan begun, its tensors in no buffer yet: as the device's buffer will hold them) */
 			else b += ggml_nbytes(t);
 		}
 	return b;
@@ -10900,6 +10955,7 @@ sk_status g_plan_memory_kinds(void *, void *plan, sk_plan_memory *out)
 	out->weight_bytes = bytes.data();
 	out->nweights = ids.size();
 	if (out->struct_size >= offsetof(sk_plan_memory, weight_host) + sizeof out->weight_host) { out->weight_droppable = drop.data(); out->weight_host = host.data(); }
+	if (out->struct_size >= offsetof(sk_plan_memory, fixed) + sizeof out->fixed) { out->temporaries = plan_temps(pl); out->fixed = devs[pl->dev].fixed; }   /* (cleanup 3) */
 	return SK_OK;
 }
 
@@ -10942,7 +10998,7 @@ sk_status g_release_working(void *, void *plan)
 	return SK_OK;
 }
 /* the graph's values live in the device's one graph buffer, which each plan on the device uses in turn (SharedAlloc) */
-sk_status g_plan_memory_shared(void *, void *plan, uint64_t *bytes) { *bytes = ((Plan *)plan)->compute_bytes + vis_scratch((Plan *)plan); return SK_OK; }
+sk_status g_plan_memory_shared(void *, void *plan, uint64_t *bytes) { *bytes = plan_values((Plan *)plan); return SK_OK; }
 
 /* a plan that did not fit its device: out of memory, with what it needs as the error's detail ({"needs": bytes}: placement plans again with it) */
 sk_status oom(const Plan *pl, const char *what)
@@ -10992,6 +11048,41 @@ void *nvml_lib()
 	static void *nvml = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
 	static bool ok = nvml && dlsym(nvml, "nvmlInit_v2") && ((init_fn)dlsym(nvml, "nvmlInit_v2"))() == 0;
 	return ok ? nvml : nullptr;
+}
+
+/* (cleanup 3) NVML's handle of the card at PCI bus id pci; NULL where NVML has none */
+void *nvml_dev(const char *pci)
+{
+	typedef int (*by_pci_fn)(const char *, void **);
+	void *nvml = nvml_lib(), *h = nullptr;
+	by_pci_fn by_pci = nvml ? (by_pci_fn)dlsym(nvml, "nvmlDeviceGetHandleByPciBusId_v2") : nullptr;
+	return by_pci && by_pci(pci, &h) == 0 ? h : nullptr;
+}
+
+/* (cleanup 3) what this process holds on device d as the driver counts it (NVML: its CUDA context, every buffer, ggml-cuda's pools, libraries'
+ * workspaces); UINT64_MAX where it cannot be read (no NVML, a card NVML has not, a process it does not list or counts no memory of: another pid
+ * namespace, WDDM). About 60 us a read (RTX 3090): read around a plan's first runs only (temp_watch()) */
+uint64_t proc_used(int d)
+{
+	struct Info { unsigned int pid; unsigned long long used; unsigned int gpu_instance, compute_instance; };   /* (nvmlProcessInfo_t, v2 and v3 alike) */
+	typedef int (*procs_fn)(void *, unsigned int *, Info *);
+	static procs_fn procs = [] {
+		void *nvml = nvml_lib();
+		procs_fn f = nvml ? (procs_fn)dlsym(nvml, "nvmlDeviceGetComputeRunningProcesses_v3") : nullptr;
+		return f ? f : nvml ? (procs_fn)dlsym(nvml, "nvmlDeviceGetComputeRunningProcesses_v2") : nullptr;
+	}();
+	if (!procs || d < 0 || (size_t)d >= devs.size() || !devs[d].nvml) return UINT64_MAX;
+	thread_local std::vector<Info> v(64);
+	const unsigned int me = (unsigned int)getpid();
+	for (int tries = 0; tries < 4; tries++) {
+		unsigned int n = (unsigned int)v.size();
+		const int r = procs(devs[d].nvml, &n, v.data());
+		if (r == 7) { v.resize(n + 16); continue; }   /* (NVML_ERROR_INSUFFICIENT_SIZE: n is the count now) */
+		if (r != 0) return UINT64_MAX;
+		for (unsigned int i = 0; i < n; i++) if (v[i].pid == me) return v[i].used == ~0ULL ? UINT64_MAX : (uint64_t)v[i].used;
+		return UINT64_MAX;
+	}
+	return UINT64_MAX;
 }
 
 std::string phys_of(const char *pci)
@@ -11082,6 +11173,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 		ggml_backend_dev_props props;
 		ggml_backend_dev_get_props(d, &props);
 		x.phys = x.unified ? "host" : props.device_id ? phys_of(props.device_id) : x.name;   /* (one memory: the planner counts it once) */
+		if (x.cuda && props.device_id) x.nvml = nvml_dev(props.device_id);
 		if (kind == "rpc") x.phys = std::string("rpc://") + (ggml_backend_dev_description(d) ? ggml_backend_dev_description(d) : "") + "#" + std::to_string(idx);   /* (its server: SKEIN_DEVICES names it rpc://host:port) */
 		devs.push_back(x);
 	}

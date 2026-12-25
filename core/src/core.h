@@ -242,6 +242,18 @@ uint64_t host_memory_total();
  * process (kind cpu, not a node's or an rpc server's) has at most host_memory_total() as its memory_bytes (cleanup round 1: the plugin
  * reports the machine's) */
 sk_status backend_devices(BackendRec *be, const sk_backend_device **out, size_t *count);
+/* whether backend be says what its plans hold (sk_backend.plan_memory_kinds) */
+inline bool has_kinds(const BackendRec *be) { return be->b.struct_size >= offsetof(sk_backend, plan_memory_kinds) + sizeof be->b.plan_memory_kinds && be->b.plan_memory_kinds; }
+/* (cleanup 3) what a compiled or begun plan of be holds, as be says it: m set up (struct_size; temporaries and fixed SK_MEMORY_UNKNOWN until be says
+ * them) and filled. false: be does not say (no plan_memory_kinds, or it failed) */
+inline bool plan_memory_of(const BackendRec *be, void *plan, sk_plan_memory &m)
+{
+	memset(&m, 0, sizeof m);
+	m.struct_size = sizeof m;
+	m.resident = true;
+	m.temporaries = m.fixed = SK_MEMORY_UNKNOWN;
+	return plan && has_kinds(be) && be->b.plan_memory_kinds(be->b.state, plan, &m) == SK_OK;
+}
 /* the device a policy or option names among be's devices (ds, n from backend_devices): empty is the first, else its name as the backend lists it or
  * qualified by the backend ("node:black/ggml-cuda:0" for the node backend's "black/ggml-cuda:0"); -1: none */
 inline int device_index(const BackendRec *be, const sk_backend_device *ds, size_t n, const std::string &dev)
