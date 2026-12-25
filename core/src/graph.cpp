@@ -756,19 +756,17 @@ const char *numerics_name(int32_t n)
 	return n == SK_NUMERICS_EXACT ? "exact" : n == SK_NUMERICS_LLAMACPP ? "llama.cpp" : n == SK_NUMERICS_AUTO ? "auto" : n == SK_NUMERICS_MIXED ? "mixed" : "as written";
 }
 
-/* whether a program under numerics `num` and prefer `prio` keeps its activation quantisations on backend be's device `device` (empty: the backend's
- * first): 'auto' keeps them where the device has integer products of Q8_1 activations (SK_DEVICE_Q8_1_PRODUCTS) and prefer is 'speed'
- * (as 'mixed': resolve_auto()) */
-bool keeps_q8_1(int32_t num, int32_t prio, BackendRec *be, const std::string &device)
+/* (see graph.h) 'auto' keeps the quantisations where the device has integer products of Q8_1 activations (SK_DEVICE_Q8_1_PRODUCTS) and prefer is
+ * 'speed'; 'mixed' on such a device under any prefer; 'llama.cpp' and as written everywhere */
+int32_t numerics_for(int32_t num, int32_t prio, BackendRec *be, const std::string &device)
 {
-	if (num != SK_NUMERICS_AUTO && num != SK_NUMERICS_MIXED) return num != SK_NUMERICS_EXACT;
-	if ((num == SK_NUMERICS_AUTO && prio != SK_PREFER_SPEED) || !be || !be->b.devices) return false;   /* ('mixed': on such a device under any prefer) */
+	if (num != SK_NUMERICS_AUTO && num != SK_NUMERICS_MIXED) return num;
+	if ((num == SK_NUMERICS_AUTO && prio != SK_PREFER_SPEED) || !be || !be->b.devices) return SK_NUMERICS_EXACT;
 	const sk_backend_device *ds = nullptr;
 	size_t n = 0;
-	if (backend_devices(be, &ds, &n) != SK_OK) { clear_error(); return false; }
+	if (backend_devices(be, &ds, &n) != SK_OK) { clear_error(); return SK_NUMERICS_EXACT; }
 	int d = device_index(be, ds, n, device);
-	if (d >= 0) return (ds[d].flags & SK_DEVICE_Q8_1_PRODUCTS) != 0;
-	return false;
+	return d >= 0 && (ds[d].flags & SK_DEVICE_Q8_1_PRODUCTS) ? SK_NUMERICS_MIXED : SK_NUMERICS_EXACT;
 }
 
 static bool policy_value(const std::string &k, std::string v, Policy &pol)
@@ -1246,7 +1244,7 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 			replay_core = entry_core(entry);
 		}
 	}
-	if (pol.num == SK_NUMERICS_AUTO && be != &placer_rec) pol.num = keeps_q8_1(pol.num, pol.prio, be, pol.device) ? SK_NUMERICS_MIXED : SK_NUMERICS_EXACT;   /* (resolved for the device; a placement resolves it per stage) */
+	if (be != &placer_rec) pol.num = numerics_for(pol.num, pol.prio, be, pol.device);   /* (resolved for the device; a placement resolves it per stage) */
 	std::string key = b->key + spec_key;
 	std::shared_ptr<Prog> prog = sprog ? sprog : b->prog;  
 	std::shared_ptr<Compiled> c;
@@ -2427,9 +2425,9 @@ static std::map<std::string, FuseClass> g_fuse_class;   /* (compiler round 4) fu
 static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require, const Policy &pol, const ShapeCtx *sc, bool fuse)
 {
 	/* the numerics resolved for this backend's device: activation quantisations removed (exact) or kept */
-	bool strip = b->has_q8_1 && !keeps_q8_1(pol.num, pol.prio, be, pol.device);
 	Policy rp = pol;
-	if (rp.num == SK_NUMERICS_AUTO) rp.num = strip ? SK_NUMERICS_EXACT : SK_NUMERICS_MIXED;
+	rp.num = numerics_for(pol.num, pol.prio, be, pol.device);
+	bool strip = b->has_q8_1 && rp.num == SK_NUMERICS_EXACT;
 	std::string rkey = be->name + '\0' + rp.key() + (strip ? "x" : "") + (sc ? sc->sig : std::string()) + '\0' + pol.device + (fuse ? "" : "\x01nofuse");   /* (and the device: compiler round 1) */   /* (claims may depend on the policy: the precision of products, fused kernels; and with sc on the sizes) */
 	auto it = b->resolved.find(rkey);
 	if (it != b->resolved.end()) { rp.apply(it->second->prog->p); return it->second; }
@@ -3874,7 +3872,7 @@ SK_API sk_status sk_graph_config_json(sk_graph *g, char **json_out)
 		e["max_batch"] = sp.max_batch ? std::to_string(sp.max_batch) : "\"auto\"";
 		e["max_batch_tokens"] = std::to_string(sp.max_batch_tokens);
 		BackendRec *be = sg->backend.empty() ? nullptr : backend_find(sg->backend.c_str());
-		if (sp.num == SK_NUMERICS_AUTO && be) sp.num = keeps_q8_1(sp.num, sp.prio, be, sp.device) ? SK_NUMERICS_MIXED : SK_NUMERICS_EXACT;
+		if (be) sp.num = numerics_for(sp.num, sp.prio, be, sp.device);
 		if (sp.num > 0) e["numerics"] = std::string("\"") + numerics_name(sp.num) + "\"";
 	}
 	{

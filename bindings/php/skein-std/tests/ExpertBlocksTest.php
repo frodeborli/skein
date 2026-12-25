@@ -49,25 +49,49 @@ t('experts in IQ4_XS: a chunk of 512 tokens on ggml-cuda reads the chosen expert
     $f = sys_get_temp_dir() . '/moeiq4' . getmypid() . '.gguf';
     moe_iq4($f);
     try {
-        $T = 512;
-        $tokens = Buffer::fromString(pack('q*', ...array_map(fn($i) => ($i * 7 + 3) % 64, range(0, $T - 1))))->view(DType::Int64, [$T]);
-        $last = function (string $dev) use ($f, $tokens, $T) {
-            $p = new Skein\Project(options: ['devices' => ["ggml:$dev"]]);   // (prefer 'speed': numerics 'auto' quantise the activations there)
+        $tok = fn(int $T) => Buffer::fromString(pack('q*', ...array_map(fn($i) => ($i * 7 + 3) % 64, range(0, $T - 1))))->view(DType::Int64, [$T]);
+        /* the logits of every position, and the placement's stages */
+        $run = function (string $dev, int $T, array $num) use ($f, $tok) {
+            $p = new Skein\Project(...$num + ['options' => ['devices' => ["ggml:$dev"]]]);
             $g = load($f, DType::Float32, project: $p)->forward($T);
-            $out = $p->compute($g, ['tokens' => $tokens]);
-            $l = flat($out['logits'] ?? $out[0]);
-            return [array_slice($l, -64), $p->placement($g, ['tokens' => $tokens])['stages']];
+            $out = $p->compute($g, ['tokens' => $tok($T)]);
+            return [flat($out['logits'] ?? $out[0]), $p->placement($g, ['tokens' => $tok($T)])['stages']];
         };
-        [$cuda, $stages] = $last('ggml-cuda:0');
+        /* (numerics 'auto' under prefer 'speed': 'mixed' on ggml-cuda, the activation's Q8_1 values multiplied by the blocks as they are) */
+        [$l, $stages] = $run('ggml-cuda:0', 512, ['numerics' => 'auto', 'prefer' => 'speed']);
+        $cuda = array_slice($l, -64);
         $finite = count(array_filter($cuda, fn($v) => is_finite($v))) === count($cuda);
         check($finite, 'the logits on ggml-cuda are finite: ' . json_encode(array_slice($cuda, 0, 4)));
         $working = max(array_map(fn($s) => $s['temporary'], array_filter($stages, fn($s) => str_contains($s['target'], 'ggml-cuda'))));
         check($working < (1 << 30), sprintf('working memory on ggml-cuda %.1f MiB, under 1 GiB (the gathered copy: 16 GiB)', $working / 1048576));
-        [$cpu] = $last('ggml-cpu:0');
-        /* (to 2% of the largest logit: ggml-cpu quantises the Q8_1 activation's values again to Q8_K for IQ4_XS, ggml-cuda multiplies them as they are;
-         * logits of about 20 differed by up to 0.17) */
+        /* the product's definition (cleanup): ggml-cpu under the numerics as written, the chosen experts gathered and dequantised (cpu_dot_q8(): no
+         * Q8_K re-quantisation outside 'mixed' and 'llama.cpp'), of the first 64 tokens (the gathered copy of 512 would be 2^32 elements, refused);
+         * a causal model's position 63 is the same there. Under 'auto' ggml-cpu re-quantises to Q8_K and differed by 2.03% of the largest logit */
+        [$c] = $run('ggml-cpu:0', 64, []);
+        $cpu = array_slice($c, 63 * 64, 64);
+        $cuda63 = array_slice($l, 63 * 64, 64);
         $scale = max(array_map('abs', $cpu));
-        close(array_map(fn($v) => $v / $scale, $cuda), array_map(fn($v) => $v / $scale, $cpu), 2e-2, 'ggml-cuda against ggml-cpu, over the largest logit');
+        close(array_map(fn($v) => $v / $scale, $cuda63), array_map(fn($v) => $v / $scale, $cpu), 2e-2, 'ggml-cuda against the definition (ggml-cpu, 64 tokens), over the largest logit');
+    } finally {
+        @unlink($f);
+    }
+});
+
+t("under the numerics 'exact' the chosen experts of a chunk on ggml-cuda are gathered and dequantised, and the placement's guess counts the gathered copy", function () {
+    /* (cleanup) the plugin's units() said "folded" for every such product, whatever the activation; now it asks the lowering's predicate (mul_mat_id_of()),
+     * which says "gathered" under 'exact' on ggml-cuda (no Q8_1 activation): 2 GiB a product here (64 tokens x 8 experts of 512 x 2048 in Float32). A guard
+     * that the plan counts it: it passes on 1dd32bd0 too, where the guess counted the gather by the placement's own rules all the same */
+    if (!in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) return;
+    $f = sys_get_temp_dir() . '/moeiq4x' . getmypid() . '.gguf';
+    moe_iq4($f);
+    try {
+        $T = 64;
+        $tokens = Buffer::fromString(pack('q*', ...array_map(fn($i) => ($i * 7 + 3) % 64, range(0, $T - 1))))->view(DType::Int64, [$T]);
+        $p = new Skein\Project(options: ['devices' => ['ggml:ggml-cuda:0']]);
+        $g = load($f, DType::Float32, 'exact', project: $p)->forward($T);
+        $stages = array_filter($p->placement($g, ['tokens' => $tokens])['stages'], fn($s) => str_contains($s['target'], 'ggml-cuda'));
+        $guess = max(array_map(fn($s) => $s['temporary_guess'] ?? $s['temporary'], $stages));
+        check($guess >= (2 << 30), sprintf("the guess of working memory on ggml-cuda under 'exact' %.1f MiB, at least one gathered copy (2048 MiB)", $guess / 1048576));
     } finally {
         @unlink($f);
     }

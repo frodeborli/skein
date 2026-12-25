@@ -107,7 +107,7 @@ final class Tune
             $y = null;
             for ($i = 0; $i < $r; $i++) {   // (one input: what the runs upload does not grow with r; each product its own activation, on the device)
                 $xi = $i ? $x + (float)$i / 64 : $x;
-                $a = $kernel !== 'exact' && $w->quantFormat($name) ? new Cast(new Cast($xi, 'q8_1'), DType::Float32) : $xi;
+                $a = $w->quantFormat($name) ? new Cast(new Cast($xi, 'q8_1'), DType::Float32) : $xi;   // (libskein removes it under the kernel 'exact', the numerics)
                 $p = new MatMul($a, $wt);
                 $y = $y === null ? $p : $y + $p;
             }

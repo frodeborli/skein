@@ -1442,6 +1442,34 @@ bool cpu_dot_q8(ggml_type t, const sk_program *p)
 	if (d == GGML_TYPE_Q8_0 || d == GGML_TYPE_Q8_1) return true;
 	return d == GGML_TYPE_Q8_K && (p->numerics == SK_NUMERICS_MIXED || p->numerics == SK_NUMERICS_LLAMACPP) && p->prefer != SK_PREFER_ACCURACY && p->deterministic <= 0;
 }
+/* (cleanup) whether the lowering runs matmul step m of p on device d (an index of devs) as ggml_mul_mat_id over its 3-D weight as it is: the products
+ * of a mixture's chosen experts, read where they are, their gather (the take and its cast) never made. matmul(x, permute(cast?(take(W, ids, 0)),
+ * [0, 2, 1] or [0, 1, 3, 2])), W [experts, out, in], ids of one dimension less than the batch's, x [.., rows, 1, in] with one row per id or one row;
+ * on a device whose products with blocks multiply in floating point (Dev::float_qmm), else with the activation a dequantised Q8_1 quantisation that
+ * the numerics keep (libskein removes those where the numerics resolve to 'exact', and asks units() with them resolved for the device) and, on
+ * ggml-cpu, a weight it multiplies as it is by that activation (cpu_dot_q8()). A dimension not known yet (-1) passes (the compiled program has
+ * them all). The one answer: Tr::step lowers the product by it, Tr::unmade_gather() lets its gather past the 2^31 refusal, g_units() groups by it */
+bool mul_mat_id_of(const sk_program *p, uint32_t m, int d)
+{
+	auto op = [&](int32_t k, int o) { return k >= 0 && (uint32_t)k < p->nsteps && p->steps[k].kind == SK_STEP_OP && p->steps[k].op == o; };
+	if (d < 0 || (size_t)d >= devs.size() || !op((int32_t)m, SKOP_MATMUL) || p->steps[m].noperands < 2) return false;
+	const sk_step &ms = p->steps[m], &a = p->steps[ms.operands[0]], &bs = p->steps[ms.operands[1]];
+	const int nd = bs.ndim;
+	if (!op(ms.operands[1], SKOP_PERMUTE_DIMS) || !bs.noperands
+		|| !((nd == 3 && bs.iv[0] == 0 && bs.iv[1] == 2 && bs.iv[2] == 1) || (nd == 4 && bs.iv[0] == 0 && bs.iv[1] == 1 && bs.iv[2] == 3 && bs.iv[3] == 2))) return false;
+	const int32_t ct = bs.operands[0], tk = op(ct, SKOP_CAST) ? p->steps[ct].operands[0] : ct;
+	if (!op(tk, SKOP_TAKE) || p->steps[tk].noperands < 2 || p->steps[tk].iv[0] != 0) return false;
+	const sk_step &t = p->steps[tk], &W = p->steps[t.operands[0]], &ids = p->steps[t.operands[1]];
+	if (W.ndim != 3 || ids.ndim != nd - 2 || held(ids.dtype) != SK_INT32 || a.ndim != nd || a.dims[nd - 2] != 1) return false;
+	int64_t k = 1, rows = 1;
+	bool known = true;
+	for (int x = 0; x < nd - 2; x++) { k *= ids.dims[x]; rows *= a.dims[x]; known = known && ids.dims[x] > 0 && a.dims[x] > 0; }
+	if (known && (k <= 0 || (rows != 1 && rows != k))) return false;
+	if (W.dims[2] > 0 && a.dims[nd - 1] > 0 && W.dims[2] != a.dims[nd - 1]) return false;
+	if (devs[d].float_qmm) return true;
+	const bool aq = p->numerics != SK_NUMERICS_EXACT && op(ms.operands[0], SKOP_CAST) && op(a.operands[0], SKOP_CAST) && p->steps[a.operands[0]].dtype == SK_Q8_1;
+	return aq && (!devs[d].cpu || cpu_dot_q8(gtype(W.dtype), p));
+}
 std::atomic<uint64_t> wbuf_serial{1};
 std::mutex wcache_mu;
 struct WEntry { std::weak_ptr<WBuf> owner; ggml_backend_buffer_t buffer; void *data; size_t ti = SIZE_MAX; };   /* ti: the tensor of owner it is (none: one read in place) */   /* buffer: the weight's own (ggml splits a large allocation into several) */
@@ -1837,12 +1865,38 @@ struct Tr {
 		/* (archs round, issue #27) a value an operation computes of 2^31 elements or more: ggml's kernels (copies, dequantisation, get_rows, the batched products) index their
 		 * elements with 32 bits, and ran such a value to NaN or an illegal memory access (Qwen4-35B-A3B: T * k expert matrices gathered and dequantised, from 256 tokens). Refused
 		 * here, for every operation that makes a value (views of a held one, and what is held, as a weight of any size, are not made) */
-		if (s.kind == SK_STEP_OP && s.op != SKOP_RESHAPE && s.op != SKOP_PERMUTE_DIMS && s.op != SKOP_SLICE) {
-			double n = 1;
-			for (int i = 0; i < s.ndim; i++) n *= (double)s.dims[i];
-			if (n >= 2147483648.0) return no("a value of %.0f elements (%d dimensions): ggml's kernels index a tensor's elements with 32 bits, which holds up to 2^31 - 1", n, s.ndim);
-		}
+		if (s.kind == SK_STEP_OP && s.op != SKOP_RESHAPE && s.op != SKOP_PERMUTE_DIMS && s.op != SKOP_SLICE && !(&s >= p->steps && &s < p->steps + p->nsteps && unmade_gather((uint32_t)(&s - p->steps))))
+			return !too_many(s);
 		return true;
+	}
+	/* (cleanup) the 2^31 refusal of a value made: true, the reason in why, where it has that many elements */
+	bool too_many(const sk_step &s)
+	{
+		double n = 1;
+		for (int i = 0; i < s.ndim; i++) n *= (double)s.dims[i];
+		if (n < 2147483648.0) return false;
+		no("a value of %.0f elements (%d dimensions): ggml's kernels index a tensor's elements with 32 bits, which holds up to 2^31 - 1", n, s.ndim);
+		return true;
+	}
+	/* (cleanup) step i is a gather the lowering never makes: a take, or its cast, that only indexed products read (through the permute: mul_mat_id_of()
+	 * on this plan's device). Its size is then no value's (Qwen4-35B-A3B's T x k chosen experts of 512 tokens: 6.4e9 elements, read where they are) */
+	bool unmade_gather(uint32_t i)
+	{
+		const sk_step &s = p->steps[i];
+		auto op = [&](int32_t k, int o) { return k >= 0 && p->steps[k].kind == SK_STEP_OP && p->steps[k].op == o; };
+		const bool cast = op((int32_t)i, SKOP_CAST) && op(s.operands[0], SKOP_TAKE);
+		if (!cast && !op((int32_t)i, SKOP_TAKE)) return false;
+		bool any = false;
+		for (uint32_t j = i + 1; j < p->nsteps; j++)
+			for (uint32_t o = 0; o < p->steps[j].noperands; o++) {
+				if (p->steps[j].operands[o] != (int32_t)i) continue;
+				any = true;
+				if (!cast && op((int32_t)j, SKOP_CAST)) { if (!unmade_gather(j)) return false; continue; }
+				if (!op((int32_t)j, SKOP_PERMUTE_DIMS)) return false;
+				for (uint32_t q = j + 1; q < p->nsteps; q++)
+					for (uint32_t r = 0; r < p->steps[q].noperands; r++) if (p->steps[q].operands[r] == (int32_t)j && (r != 1 || !mul_mat_id_of(p, q, pl->dev))) return false;
+			}
+		return any;
 	}
 	/* a value of more than 4 dimensions is held as 4, its outermost (all but the last 3) merged (the same memory): only steps that do not tell
 	 * those apart read or make one (reshapes, casts, concat along an inner axis, elementwise operations and broadcasts, their operands broadcast
@@ -4284,22 +4338,17 @@ bool Tr::step(uint32_t i)
 		 * used as it is; the CPU's K-quant products quantise to 256-blocks (Q8_K), which these values are not: a dense weight there */
 		bool aq = a.kind == SK_STEP_OP && a.op == SKOP_CAST && p->steps[a.operands[0]].kind == SK_STEP_OP && p->steps[a.operands[0]].op == SKOP_CAST
 			&& p->steps[a.operands[0]].dtype == SK_Q8_1;
-		/* (the batch form: ids [B, T * k], x [B, T * k, 1, in], the permute [0, 1, 3, 2]: the same product over every id in a row) */
-		bool exp_perm = bs.kind == SK_STEP_OP && bs.op == SKOP_PERMUTE_DIMS && ((bs.ndim == 3 && bs.iv[0] == 0 && bs.iv[1] == 2 && bs.iv[2] == 1)
-			|| (bs.ndim == 4 && bs.iv[0] == 0 && bs.iv[1] == 1 && bs.iv[2] == 3 && bs.iv[3] == 2));
-		if ((float_qmm || aq) && exp_perm) {
+		/* (the batch form: ids [B, T * k], x [B, T * k, 1, in], the permute [0, 1, 3, 2]: the same product over every id in a row). Whether it is one: mul_mat_id_of() */
+		if (mul_mat_id_of(p, i, pl->dev)) {
 			const sk_step &cs = p->steps[bs.operands[0]];
 			const sk_step *tk = cs.kind == SK_STEP_OP && cs.op == SKOP_CAST ? &p->steps[cs.operands[0]] : &cs;
 			int nd = bs.ndim;
-			if (tk->kind == SK_STEP_OP && tk->op == SKOP_TAKE && tk->iv[0] == 0 && p->steps[tk->operands[0]].ndim == 3 && p->steps[tk->operands[1]].ndim == nd - 2
-				&& a.ndim == nd && a.dims[nd - 2] == 1 && v[tk->operands[0]].t && v[tk->operands[1]].t && v[tk->operands[1]].t->type == GGML_TYPE_I32) {
+			if (!v[tk->operands[0]].t || !v[tk->operands[1]].t) return no("the experts or the ids of an indexed product are no value here");
+			{
 				ggml_tensor *W = v[tk->operands[0]].t, *ids = v[tk->operands[1]].t;
 				int64_t k = 1, rows = 1, K = a.dims[nd - 1];
 				for (int d = 0; d < nd - 2; d++) { k *= p->steps[tk->operands[1]].dims[d]; rows *= a.dims[d]; }
-				/* (archs round 3) ggml-cpu's integer products quantise to Q8_0 for these types (the K-quants to Q8_K, which the Q8_1 values are not: those gather and dequantise
-				 * the chosen experts below, per token: Mixtral's 26 GB did not fit the 40 GB cap) */
-				const bool cpu_q8 = cpu_dot_q8(W->type, p);
-				if (k > 0 && (rows == 1 || rows == k) && W->ne[0] == K && (!cpu || float_qmm || cpu_q8)) {
+				{
 					/* (ggml-cuda's integer product for one token, MMVQ, quantises the activation's source itself: no quantise/dequantise pair; see below) */
 					ggml_tensor *src_ = aq && !float_qmm ? v[p->steps[a.operands[0]].operands[0]].t : O(0).t;
 					/* (round 3) the experts a token chose, as ggml_mul_mat_id wants them: ids [n_used, n_tokens]. The ids of a mixture are the reshape of the router's
@@ -4334,6 +4383,8 @@ bool Tr::step(uint32_t i)
 					if (!b2) b2 = rows == k ? ggml_reshape_3d(g, f32(cont(src_)), K, n_used, n_tok) : ggml_reshape_3d(g, f32(cont(src_)), K, rows, 1);
 					ggml_tensor *rid = runs(ggml_mul_mat_id(g, W, b2, ids2));   /* [out, k, 1] */
 					if (rid) { if (!check) pl->indexed++; r = as_dt(shaped(rid, ne), dt); break; }
+					/* (the device's ggml does not run it: its supports_op) the gather is made below after all, and refused past 2^31 as every value made is (ne_of()) */
+					if (too_many(*tk)) return false;
 				}
 			}
 		}
@@ -10559,27 +10610,26 @@ void g_units(void *, const sk_program *p, int32_t *unit_of)
 		if (p->steps[wh].noperands > 2 && p->steps[p->steps[wh].operands[2]].kind == SK_STEP_OP && p->steps[p->steps[wh].operands[2]].op == SKOP_CONSTANT) g.push_back(p->steps[wh].operands[2]);
 		for (int32_t k : g) unit_of[k] = (int32_t)i;
 	}
-	/* (archs round 6) the indexed products of a mixture, which build_step runs as ggml_mul_mat_id over the weights as they are (no gathered copy): matmul(x, permute(cast?(take(W, ids, 0)),
-	 * [0, 2, 1] or [0, 1, 3, 2])) with a 3-D weight, ids one dimension of the activation's batch, the activation one row per id (or one row). A placement folds a gather only
-	 * where it is such a group (asked of the plugin, not guessed from the program's shape), and keeps it in one stage */
+	/* (archs round 6) the indexed products of a mixture, which Tr::step runs as ggml_mul_mat_id over the weights as they are (no gathered copy), as
+	 * mul_mat_id_of() says for the program's device (libskein asks with the numerics resolved for it): a placement folds a gather only where it is such
+	 * a group (asked of the plugin, not guessed from the program's shape), and keeps it in one stage. (cleanup) This was a second, looser copy of the
+	 * lowering's condition: it ignored the activation, so under 'exact' it said folded where ggml-cuda gathers and dequantises the chosen experts */
+	int d = p->device ? dev_by_name(p->device) : -1;
+	if (d < 0) { std::vector<int> o = preferred_devs(); d = o.empty() ? -1 : o[0]; }
 	for (uint32_t i = 0; i < p->nsteps; i++) {
-		if (!is((int32_t)i, SKOP_MATMUL) || p->steps[i].noperands < 2) continue;
-		const sk_step &m = p->steps[i];
-		int32_t pm = m.operands[1], ct = p->steps[pm].noperands ? p->steps[pm].operands[0] : -1;
-		if (!is(pm, SKOP_PERMUTE_DIMS) || ct < 0) continue;
-		const sk_step &bs = p->steps[pm], &a = p->steps[m.operands[0]];
-		bool perm_ok = (bs.ndim == 3 && bs.iv[0] == 0 && bs.iv[1] == 2 && bs.iv[2] == 1) || (bs.ndim == 4 && bs.iv[0] == 0 && bs.iv[1] == 1 && bs.iv[2] == 3 && bs.iv[3] == 2);
-		int32_t tk = is(ct, SKOP_CAST) ? p->steps[ct].operands[0] : ct;
-		if (!perm_ok || !is(tk, SKOP_TAKE) || p->steps[tk].noperands < 2 || p->steps[tk].iv[0] != 0) continue;
-		const sk_step &t = p->steps[tk];
-		int nd = bs.ndim;
-		if (p->steps[t.operands[0]].kind != SK_STEP_PARAM || p->steps[t.operands[0]].ndim != 3 || p->steps[t.operands[1]].ndim != nd - 2 || a.ndim != nd || a.dims[nd - 2] != 1) continue;
-		int64_t k = 1, rows = 1;
-		bool known = true;   /* (a symbolic dimension: the plugin checks it on the program it compiles) */
-		for (int d = 0; d < nd - 2; d++) { k *= p->steps[t.operands[1]].dims[d]; rows *= a.dims[d]; known = known && p->steps[t.operands[1]].dims[d] > 0 && a.dims[d] > 0; }
-		if ((known && (rows != 1 && rows != k)) || unit_of[tk] >= 0 || unit_of[pm] >= 0 || unit_of[i] >= 0) continue;
-		unit_of[tk] = unit_of[pm] = unit_of[i] = (int32_t)i;
-		if (ct != tk) unit_of[ct] = (int32_t)i;
+		if (!mul_mat_id_of(p, i, d)) continue;
+		const int32_t pm = p->steps[i].operands[1], ct = p->steps[pm].operands[0], tk = is(ct, SKOP_CAST) ? p->steps[ct].operands[0] : ct;
+		if (unit_of[tk] >= 0 || unit_of[pm] >= 0 || unit_of[i] >= 0) continue;
+		/* (cleanup) with the activation's Q8_1 quantisation it reads: the lowering hands its source to ggml_mul_mat_id (which quantises it itself), so the
+		 * pair is part of what runs as one. Asked apart from it (a placement asks whether a group runs, its other operands inputs), the product was no
+		 * indexed one and its gather of 2^31 elements or more refused: "No target of the placement can run the operation 'take'". A quantisation that
+		 * several products read (gate and up) makes them one group */
+		const int32_t a = p->steps[i].operands[0], q = is(a, SKOP_CAST) ? p->steps[a].operands[0] : -1;
+		const bool pair = is(q, SKOP_CAST) && p->steps[q].dtype == SK_Q8_1;
+		const int32_t u = pair && unit_of[a] >= 0 ? unit_of[a] : (int32_t)i;
+		unit_of[tk] = unit_of[pm] = unit_of[i] = u;
+		if (ct != tk) unit_of[ct] = u;
+		if (pair) unit_of[a] = unit_of[q] = u;
 	}
 	/* random numbers (philox_as_floats): philox with its shifts, their scalars' casts and the casts to floats, which the plugin computes as one */
 	for (uint32_t i = 0; i < p->nsteps; i++) {

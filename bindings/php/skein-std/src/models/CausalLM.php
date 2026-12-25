@@ -317,6 +317,9 @@ abstract class CausalLM
     {
         $n = $this->real($name);
         if ($r = $this->weights->rotation($n)) $x = $this->rotated($x, $r);
+        // ('exact' here as well as in libskein, which removes the pairs where the numerics resolve so: a graph of this model computed without addTo() has
+        // no setting 'numerics', and its pairs would stay. Which products read a quantised activation: this method, and linear() for the compressed-tensors
+        // 4-bit products, which llama.cpp has none of: its numerics leave them unquantised)
         if ($this->numerics === 'exact' || !is_object($x)) return $x;
         // (round 100) a quantised layout that libskein converted to blocks (AutoAWQ, GPTQ: Q4_0, Q4_1, Q8_0; a block leaf has no Buffers dtype): the integer
         // products of its blocks as a GGUF file's (without, the weight was made dense when the plan was: 2 bytes a weight, not 0.6)

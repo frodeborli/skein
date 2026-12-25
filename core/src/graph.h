@@ -150,9 +150,11 @@ bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const st
 /* the nodes of b that read an activation quantisation back (a cast of a cast to Q8_1): what substitute() with them in `expand` removes (each one
  * becomes the quantised value's source, cast to its dtype) */
 std::set<const sk_expr *> q8_1_readbacks(const Bound *b);
-/* whether a program under numerics `num` (SK_NUMERICS_*) and prefer `prio` keeps its activation quantisations on backend be's device (empty: the
- * backend's first) */
-bool keeps_q8_1(int32_t num, int32_t prio, BackendRec *be, const std::string &device);
+/* the numerics a program under `num` (SK_NUMERICS_*) and prefer `prio` runs with on backend be's device (empty: the backend's first):
+ * SK_NUMERICS_EXACT where its activation quantisations go (libskein removes them), 'auto' as 'mixed' where they stay, else num. (cleanup) The
+ * one resolution: a stage, a bound graph, the stages' listing, a stage's claims and units() are given it (keeps_q8_1() and four resolutions
+ * that differed: 'mixed' on a device without integer products stayed 'mixed' in a bound graph's program and became 'exact' in a stage's) */
+int32_t numerics_for(int32_t num, int32_t prio, BackendRec *be, const std::string &device);
 /* does the backend claim step i of p (a named operation or an external node)? why: the reason when not */
 bool backend_claims(BackendRec *be, const sk_program *p, uint32_t i, char *why, size_t whylen);
 int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_expr *x, char *why, size_t whylen, std::vector<std::string> *declined = nullptr);   /* (compiler round 4) 0: the backend's attention; 1, 2: the standard library's flashAttention, flashDecoding, measured faster on the program's device */

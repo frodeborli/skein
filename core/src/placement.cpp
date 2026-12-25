@@ -1070,13 +1070,19 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 				if (q.kind == SK_STEP_OP && q.op == SKOP_CAST && SK_DTYPE_IS_QUANT(q.dtype)) join(r.operands[0], (int32_t)j);
 			}
 		}
-		std::set<BackendRec *> seen;
+		std::set<std::pair<BackendRec *, std::string>> seen;
 		for (pl_target *t : ac.devs) {
 			BackendRec *be = (BackendRec *)t->user;
-			if (!be || !seen.insert(be).second || be->b.struct_size < offsetof(sk_backend, units) + sizeof be->b.units || !be->b.units) continue;
+			if (!be || be->b.struct_size < offsetof(sk_backend, units) + sizeof be->b.units || !be->b.units || !seen.insert({ be, t->device }).second) continue;
 			pl->units_asked = true;
+			/* (cleanup) asked per device, as a stage there is compiled: its device and the numerics resolved for it (whether a product's activation stays
+			 * quantised decides its lowering: the ggml plugin's indexed products). The groups of every device are merged: a group one device runs whole
+			 * stays in one stage everywhere (one unit_of per program; per target is piece 4's, with place.c's own detector) */
+			sk_program q = *p;
+			q.device = interned(t->device);
+			q.numerics = numerics_for(p->numerics, p->prefer, be, t->device);
 			std::vector<int32_t> uo(p->nsteps, -1);
-			be->b.units(be->b.state, p, uo.data());
+			be->b.units(be->b.state, &q, uo.data());
 			std::map<int32_t, int32_t> first;
 			for (uint32_t i = 0; i < p->nsteps; i++) if (uo[i] >= 0) { auto f = first.emplace(uo[i], (int32_t)i); if (!f.second) join((int32_t)i, f.first->second); else grouped[i] = true; }
 		}
@@ -1285,7 +1291,7 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::v
 	}
 	const Prog *g = prog_of(p);
 	SubProg &sb = st->sub;
-	if (g && !keeps_q8_1(p->numerics, p->prefer, st->be, st->t->device)) {   /* the numerics resolved for the stage's device: exact, its activation quantisations removed */
+	if (g && numerics_for(p->numerics, p->prefer, st->be, st->t->device) == SK_NUMERICS_EXACT) {   /* the numerics resolved for the stage's device: exact, its activation quantisations removed */
 		std::set<const sk_expr *> ins;
 		for (int32_t src : sb.in_src) ins.insert(g->step_expr[src]);
 		for (uint32_t i = 0; i < sp->nsteps; i++) {
@@ -1369,7 +1375,8 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::v
 		 * attention and attention_grad (a checkpointed model's layers) ran as their decompositions: a LoRA step with checkpointing 0.84 s, 0.31 s without */
 		for (sk_program *cpp : { &cur->prog->p, const_cast<sk_program *>(&cp_prog->p) }) {
 			sk_program &cp = *cpp;
-			cp.prefer = p->prefer; cp.matmul_precision = p->matmul_precision; cp.deterministic = p->deterministic; cp.fused_kernels = p->fused_kernels; cp.numerics = p->numerics;
+			cp.prefer = p->prefer; cp.matmul_precision = p->matmul_precision; cp.deterministic = p->deterministic; cp.fused_kernels = p->fused_kernels;
+			cp.numerics = numerics_for(p->numerics, p->prefer, st->be, st->t->device);   /* (cleanup: as the stage is compiled; a claim may depend on it, mul_mat_id_of()) */
 			cp.device = interned(st->t->device);   /* (compiler round 2: a generated kernel is claimed for the stage's device, not the plugin's first) */
 		}
 		for (uint32_t i = 0; i < cp_prog->p.nsteps; i++) {
@@ -1590,7 +1597,7 @@ static void stage_policy(PPlan *pl, Stage *st)
 	const sk_program *p = pl->prog;
 	st->sub.p.matmul_precision = p->matmul_precision; st->sub.p.prefer = p->prefer; st->sub.p.deterministic = p->deterministic; st->sub.p.fused_kernels = p->fused_kernels;
 	st->sub.p.device = interned(st->t->device);
-	st->sub.p.numerics = keeps_q8_1(p->numerics, p->prefer, st->be, st->t->device) ? (p->numerics == SK_NUMERICS_AUTO ? SK_NUMERICS_MIXED : p->numerics) : SK_NUMERICS_EXACT;
+	st->sub.p.numerics = numerics_for(p->numerics, p->prefer, st->be, st->t->device);
 }
 
 /* the options a stage is compiled with: the default backend's for its stages, the stage's backend's own, and the device */
