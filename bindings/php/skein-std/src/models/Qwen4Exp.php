@@ -316,6 +316,9 @@ final class Qwen4Exp extends Qwen3_5
             $r = $this->label($r + new Reshape($this->label($this->mlp($xf, "layers.$l.mlp."), $l, 'mlp'), [$nb, $t, 1, $h]) * $inj, $l, 'out');
         }
         foreach ($this->indexerState as $name => $e) $out["out.$name"] = $e;
+        if ($this->slotsIn !== null) {   // (the batch form does not select: the indexer's states are there, written back as they are, so that every state has its output)
+            foreach ($state as $name => $st) if (str_starts_with($name, 'ik.')) $out["out.$name"] = new SetRows($st, $this->slotsIn, new Take($st, $this->slotsIn, 0));
+        }
         // the last token only: a sum with a one-hot row (a take of the last row is the whole of the input for one token: a stage of a placement that holds nothing else is an alias of its input, which the placement refuses)
         $r = new Sum($r * new Reshape(new Cast(new Equal(new Arange(0, $t), $t - 1), $this->dtype), [1, $t, 1, 1]), 1, true);
         [$x] = $this->hcMix($r, 'hc_head.', false);                                    // the output norm
