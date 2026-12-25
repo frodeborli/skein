@@ -412,7 +412,7 @@ std::string fingerprint_all()
 	return s;
 }
 
-/* a fingerprint's identities, each with its device ("": the drivers). A host device's entry "<device>|host|<MiB>" is two: the device on the host and the
+/* a fingerprint's identities, each with its device ("": the drivers, its first entry). A host device's entry "<device>|host|<MiB>" is two: the device on the host and the
  * host ("host|<MiB>"), which every host device names. So the host is matched once, by any host device of the saved fingerprint: one written before
  * 12-25 has the reference device as "reference:cpu|host|0" (its plugin reported no memory) and the host in ggml-cpu's entry */
 static std::vector<std::pair<std::string, std::string>> identities(const std::string &fp)
@@ -421,7 +421,7 @@ static std::vector<std::pair<std::string, std::string>> identities(const std::st
 	for (size_t a = 0, b; (b = fp.find(';', a)) != std::string::npos; a = b + 1) {
 		std::string e = fp.substr(a, b - a);
 		size_t h = e.find('|');
-		if (a == 0) v.push_back({ "", e });
+		if (a == 0) v.push_back({ "", ";" + e });   /* (the drivers: the first entry only, so that a device's entry equal to it is not taken for it) */
 		else if (h != std::string::npos && e.compare(h, 6, "|host|") == 0) { v.push_back({ e.substr(0, h), e.substr(0, h + 5) }); v.push_back({ e.substr(0, h), e.substr(h + 1) }); }
 		else v.push_back({ e.substr(0, h), e });
 	}
