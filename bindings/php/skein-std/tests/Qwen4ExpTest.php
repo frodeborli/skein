@@ -8,7 +8,7 @@ use function Skein\models\load;
  * (the greedy contract of tools/benchmarks/general/compare.php, STATE.md of the archs2 round); here the properties that make the states right: tokens fed one
  * at a time, in a chunk, and as the batch form give the same logits, and the n-gram rows are what a loop in PHP over the same hash gives.
  */
-function q4_tiny(string $path, int $seed = 3): void
+function q4_tiny(string $path, int $seed = 3, bool $apart = false): void
 {
     mt_srand($seed);
     $H = 32; $hc = 2; $r = 8; $V = 64; $L = 4; $E = 4; $ff = 16; $kd = 8; $hk = 2; $hv = 4; $conv = 2 * $hk * $kd + $hv * $kd;
@@ -57,6 +57,20 @@ function q4_tiny(string $path, int $seed = 3): void
         $t["blk.$l.ffn_gate_inp_shexp.weight"] = $rnd([$H]);
         foreach (['gate', 'up'] as $n) $t["blk.$l.ffn_{$n}_shexp.weight"] = $rnd([$ff, $H]);
         $t["blk.$l.ffn_down_shexp.weight"] = $rnd([$H, $ff]);
+    }
+    if ($apart) {   // Flash-Next's files: the products the 35B-A3B converter merged are kept apart (the same weights, split by rows)
+        $rows = function (string $name, array $parts) use (&$t) {
+            $a = $t[$name]->toArray(); unset($t[$name]);
+            $at = 0;
+            foreach ($parts as $new => $n) { $t[$new] = Tensor::fromArray(array_slice($a, $at, $n), DType::Float32); $at += $n; }
+        };
+        for ($l = 0; $l < $L; $l++) {
+            foreach (['attn', 'ffn'] as $x) $rows("blk.$l.hc_{$x}_down_inject.weight", ["blk.$l.hc_{$x}_down.weight" => $r, "blk.$l.hc_{$x}_inject.weight" => $hc]);
+            if ($l % 4 !== 3) {
+                $rows("blk.$l.attn_qkv_gate.weight", ["blk.$l.attn_qkv.weight" => $conv, "blk.$l.attn_gate.weight" => $hv * $kd]);
+                $rows("blk.$l.ssm_beta_alpha.weight", ["blk.$l.ssm_beta.weight" => $hv, "blk.$l.ssm_alpha.weight" => $hv]);
+            }
+        }
     }
     Skein\gguf\save($t, $path, ['general.architecture' => 'qwen4exp', 'qwen4exp.block_count' => $L, 'qwen4exp.context_length' => 256, 'qwen4exp.embedding_length' => $H,
         'qwen4exp.attention.head_count' => 4, 'qwen4exp.attention.head_count_kv' => 2, 'qwen4exp.attention.key_length' => 16, 'qwen4exp.attention.value_length' => 16,
@@ -185,4 +199,22 @@ t('qwen4exp: a refusal for a value that ggml indexes with 32 bits halves the chu
     $h = new ReflectionMethod(Skein\models\Generator::class, 'halvingFits');
     check($h->invoke(null, new ValueError("Backend 'ggml' cannot run this graph: step 3 (take): a value of 2155872256 elements (4 dimensions): ggml's kernels index a tensor's elements with 32 bits")), 'halved');
     check(!$h->invoke(null, new ValueError('something else')), 'not halved');
+});
+t('qwen4exp: Flash-Next\'s file layout (hc down and inject, attn_qkv and attn_gate, ssm_beta and ssm_alpha as tensors of their own) gives the logits of the merged layout of the same weights', function () {
+    $a = sys_get_temp_dir() . '/q4tinya' . getmypid() . '.gguf';
+    $b = sys_get_temp_dir() . '/q4tinyb' . getmypid() . '.gguf';
+    q4_tiny($a, 11);
+    q4_tiny($b, 11, true);
+    try {
+        $ids = [7, 5, 12, 12, 33, 5, 9, 40];
+        $logits = function (string $f) use ($ids) {
+            $g = new Skein\models\Generator(load($f, DType::Float32, project: P()), 32, ['backend' => 'reference']);
+            $g->feed(array_slice($ids, 0, 5));
+            foreach (array_slice($ids, 5) as $i => $tk) { if ($i === count($ids) - 6) $g->step($tk, true); else $g->step($tk); }
+            return flat($g->logits());
+        };
+        close($logits($b), $logits($a), 1e-5, 'apart against merged');
+    } finally {
+        @unlink($a); @unlink($b);
+    }
 });

@@ -173,10 +173,10 @@ final class Weights extends \Skein\safetensors\Weights
         'qwen35moe' => self::MOE + ['ffn_gate_shexp' => 'mlp.shared_expert.gate_proj', 'ffn_up_shexp' => 'mlp.shared_expert.up_proj', 'ffn_down_shexp' => 'mlp.shared_expert.down_proj',
             'ffn_gate_inp_shexp' => 'mlp.shared_expert_gate'],
         /* Qwen4 (qwen4exp: 35B-A3B, Flash-Next): Qwen3.5-MoE's layers inside hyper-connections (hc_*: no layer norms), a sigmoid gate in the gated delta rule's norm, a sparse-attention
-         * indexer on the full attention layers, and in one layer the n-gram embedding (ple_*). The projections the converter merged keep their merged names (Qwen4Exp splits their products) */
+         * indexer on the full attention layers, and in one layer the n-gram embedding (ple_*). The projections the converter merged (35B-A3B) keep their merged names (Qwen4Exp splits their products); Flash-Next's files hold them apart (hc_*_down and hc_*_inject, attn_qkv and attn_gate, ssm_alpha and ssm_beta) */
         'qwen4exp' => ['attn_qkv_gate' => 'linear_attn.in_proj_qkv_gate', 'ssm_beta_alpha' => 'linear_attn.in_proj_ba',
-            'hc_attn_norm' => 'hc_attn.norm', 'hc_attn_down_inject' => 'hc_attn.down_inject', 'hc_attn_up' => 'hc_attn.up',
-            'hc_ffn_norm' => 'hc_ffn.norm', 'hc_ffn_down_inject' => 'hc_ffn.down_inject', 'hc_ffn_up' => 'hc_ffn.up',
+            'hc_attn_norm' => 'hc_attn.norm', 'hc_attn_down_inject' => 'hc_attn.down_inject', 'hc_attn_down' => 'hc_attn.down', 'hc_attn_inject' => 'hc_attn.inject', 'hc_attn_up' => 'hc_attn.up',
+            'hc_ffn_norm' => 'hc_ffn.norm', 'hc_ffn_down_inject' => 'hc_ffn.down_inject', 'hc_ffn_down' => 'hc_ffn.down', 'hc_ffn_inject' => 'hc_ffn.inject', 'hc_ffn_up' => 'hc_ffn.up',
             'indexer.q_proj.weight' => 'self_attn.indexer.q_proj.weight', 'indexer.k_proj.weight' => 'self_attn.indexer.k_proj.weight', 'indexer.q_norm.weight' => 'self_attn.indexer.q_norm.weight', 'indexer.k_norm.weight' => 'self_attn.indexer.k_norm.weight',
             'ple_key' => 'ple.key', 'ple_value' => 'ple.value', 'ple_norm_key' => 'ple.norm_key', 'ple_norm_query' => 'ple.norm_query', 'ple_norm_conv' => 'ple.norm_conv', 'ple_conv1d' => 'ple.conv1d']];
     private const MOE = ['ffn_gate_inp' => 'mlp.gate', 'ffn_gate_exps' => 'mlp.experts.gate_proj', 'ffn_up_exps' => 'mlp.experts.up_proj', 'ffn_down_exps' => 'mlp.experts.down_proj'];

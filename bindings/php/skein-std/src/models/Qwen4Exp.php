@@ -38,6 +38,7 @@ final class Qwen4Exp extends Qwen3_5
 
     protected function gdnInputs(Expression|Tensor $x, string $p, int|Expression $nb, int|Expression $t, int $hv, int $dv): array
     {
+        if (!$this->weights->has($this->prefix . $p . 'in_proj_qkv_gate.weight')) return parent::gdnInputs($x, $p, $nb, $t, $hv, $dv);   // (Flash-Next: the products kept apart)
         $c = $this->config;
         $keyDim = (int)$c['linear_num_key_heads'] * (int)$c['linear_key_head_dim'];
         $qkv = 2 * $keyDim + $hv * $dv;
@@ -83,10 +84,13 @@ final class Qwen4Exp extends Qwen3_5
         $xn = $this->streamNorm($r, $p . 'norm.weight');                             // [B, T, hc, H]
         $flat = new Reshape($xn, [$nb, $t, $hc * $h]);
         $r1 = (int)$this->config['hc_low_rank'];
-        if ($inject) {
+        if ($inject && $this->weights->has($this->prefix . $p . 'down_inject.weight')) {
             $li = $this->linear($flat, $p . 'down_inject') * (1.0 / $hc);            // [B, T, r + hc]
             $lo = new Slice($li, [[null, null], [null, null], [0, $r1]]);
             $inj = new Slice($li, [[null, null], [null, null], [$r1, null]]);
+        } elseif ($inject) {   // (Flash-Next: the down and inject products apart)
+            $lo = $this->linear($flat, $p . 'down') * (1.0 / $hc);
+            $inj = $this->linear($flat, $p . 'inject') * (1.0 / $hc);
         } else {
             $lo = $this->linear($flat, $p . 'down') * (1.0 / $hc);
             $inj = null;
