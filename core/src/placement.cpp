@@ -11,6 +11,7 @@
  * not in the registry: graph.cpp selects it when the options ask for placement. */
 #include "graph.h"
 #include "place/plc.h"
+#include "mapped.h"
 
 #include <algorithm>
 #include <thread>
@@ -2425,6 +2426,7 @@ sk_status gather_rows(const DLManagedTensorVersioned *tab, const std::vector<con
 	}
 	/* the rows, converted as they are copied: (round 101) a prompt's rows over threads, a block-quantised row's conversion about 0.1 ms (a
 	 * 512-token chunk of an 8B Q4_K_M model: 63 ms on one thread, the GPU idle meanwhile) */
+	prefetch_rows(tb, rowbytes, id.data(), n);   /* (cleanup round 1: a mapped table's rows read from the disk together, not fault by fault) */
 	auto copy_rows = [&](int64_t k0, int64_t k1) {
 		for (int64_t k = k0; k < k1; k++) {
 			if (odt == tdt) memcpy(h->mem + (size_t)k * outbytes, tb + (size_t)id[k] * rowbytes, rowbytes);
@@ -3435,7 +3437,7 @@ struct LookupFront {
 	std::vector<int32_t> in_index;             /* per input of sub: the program input (-1: a lookup) */
 	std::vector<Take> takes;
 	std::string device;                        /* the backend's device */
-	struct Table { int32_t param; uint64_t bytes = 0, row_bytes = 0; int64_t rows = 0; std::string what; std::atomic<uint64_t> runs{0}, rows_read{0}, sent{0}, ns{0}; std::atomic<int64_t> first{0}, last{0}; };
+	struct Table { int32_t param; uint64_t bytes = 0, row_bytes = 0; int64_t rows = 0; std::string what; std::atomic<uint64_t> runs{0}, rows_read{0}, sent{0}, ns{0}; std::atomic<int64_t> first{0}, last{0}; std::atomic<bool> advised{false}; };   /* (advised: advise_random() given) */
 	std::vector<std::unique_ptr<Table>> tables;
 	std::vector<int32_t> table_of;             /* per take: its table */
 	/* (archs2) indices computed from the inputs, constants and integer captured tensors alone (pl_lookup_only(): derived_ints): the subgraph that
@@ -3659,6 +3661,10 @@ sk_status lookup_front_prepare(LookupFront *f, const DLManagedTensorVersioned *c
 		std::vector<const DLManagedTensorVersioned *> parts;
 		for (int32_t i : tk.inputs) parts.push_back(ins[i]);
 		if (tk.derived >= 0) parts.push_back(pre_vals[tk.derived]);
+		if (!T.advised.exchange(true)) {   /* (cleanup round 1) a lookup-only table: read row by row where it is (no readahead around a row) */
+			const DLManagedTensorVersioned *tab = params[tk.param];
+			advise_random((const uint8_t *)tab->dl_tensor.data + tab->dl_tensor.byte_offset, (size_t)dl_bytes(tab));
+		}
 		sk_status st = gather_rows(params[tk.param], parts, tk.shape.empty() ? nullptr : tk.shape.data(), (int)tk.shape.size(), &rows, &n, tk.dtype);
 		if (st != SK_OK) return st;
 		r->rows.push_back(rows);

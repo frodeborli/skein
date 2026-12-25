@@ -39,6 +39,11 @@ add_test(NAME ggml_par_for COMMAND ggml_par_for)
 add_executable(callers_back core/callers_back.cpp)   # (cleanup round 1, issue #30) the batcher's callers back: their spacing measured within one pass
 target_include_directories(callers_back PRIVATE ${PROJECT_SOURCE_DIR}/core/src)
 add_test(NAME callers_back COMMAND callers_back)
+add_executable(lookup_reads core/lookup_reads.cpp)   # (cleanup round 1) a lookup-only mapped table read a page a row, not the readahead around each
+target_include_directories(lookup_reads PRIVATE ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_BINARY_DIR}/core)
+target_link_libraries(lookup_reads skein)
+add_test(NAME lookup_reads COMMAND lookup_reads)
+set_tests_properties(lookup_reads PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME asan_count COMMAND sh ${PROJECT_SOURCE_DIR}/tests/asan_count.sh)   # (round 84) the ASan gate's count of report lines naming skein code
 # SkeinLang: the reference interpreter's CLI (tools/skl) and the conformance suite (skeinlang/conformance)
 add_executable(skl ${PROJECT_SOURCE_DIR}/tools/skl/skl.cpp)

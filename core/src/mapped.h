@@ -3,7 +3,9 @@
 #pragma once
 
 #include "core.h"
+#include <algorithm>
 #include <fcntl.h>
+#include <vector>
 #include <sys/mman.h>
 #include <tuple>
 #include <sys/stat.h>
@@ -89,6 +91,32 @@ inline FileMap *map_file(const std::string &path)
 }
 
 inline void map_release(FileMap *m) { if (m && m->rc.fetch_sub(1) == 1) delete m; }
+
+/* (cleanup round 1, runs/prof35) a table read only by row lookups where it is mapped (the lookup front's host tables): its pages read as a row needs
+ * them, without the readahead around each fault. Qwen4-35B-A3B's n-gram table (11.5 GB, rows of 72 bytes): about 90 KB read a row, 550-780 ms of a
+ * 512-token chunk's lookups on a new prompt */
+inline void advise_random(const void *p, size_t len)
+{
+	const uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE), a = (uintptr_t)p & ~(pg - 1), e = ((uintptr_t)p + len + pg - 1) & ~(pg - 1);
+	if (len) madvise((void *)a, e - a, MADV_RANDOM);
+}
+
+/* the pages of n rows (row ids[k] at base + ids[k] * rowbytes) asked for at once, sorted and merged, before they are copied: their reads queue
+ * together on the disk instead of one fault after another (a no-op for pages in memory) */
+inline void prefetch_rows(const uint8_t *base, size_t rowbytes, const int64_t *ids, int64_t n)
+{
+	if (n <= 0 || !rowbytes) return;
+	const uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
+	std::vector<std::pair<uintptr_t, uintptr_t>> r((size_t)n);
+	for (int64_t k = 0; k < n; k++) { uintptr_t a = (uintptr_t)(base + (size_t)ids[k] * rowbytes); r[(size_t)k] = { a & ~(pg - 1), (a + rowbytes + pg - 1) & ~(pg - 1) }; }
+	std::sort(r.begin(), r.end());
+	uintptr_t a = r[0].first, e = r[0].second;
+	for (size_t k = 1; k <= r.size(); k++) {
+		if (k < r.size() && r[k].first <= e) { e = std::max(e, r[k].second); continue; }
+		madvise((void *)a, e - a, MADV_WILLNEED);
+		if (k < r.size()) { a = r[k].first; e = r[k].second; }
+	}
+}
 
 /* a read-only tensor: a view of a mapping, or bytes of its own */
 struct ConstTensor {
