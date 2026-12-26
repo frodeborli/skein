@@ -33,7 +33,8 @@ echo "reported: temporaries ", is_int($s['temporaries'] ?? null) ? 'yes' : 'no',
 echo "temporaries hold the Float16 activation (64 MiB) at least: ", ($s['temporaries'] ?? 0) >= 64 << 20 ? 'yes' : 'no', "\n";
 echo "fixed is a CUDA context (over 64 MiB): ", ($s['fixed'] ?? 0) > 64 << 20 ? 'yes' : 'no', "\n";
 $rows = array_values(array_filter(array_merge(...array_map(fn($h) => array_values($h['memory'] ?? []), $p->memory()['graphs'] ?? [])), fn($r) => ($r['device'] ?? '') === 'ggml-cuda:0'));
-echo "memory(): ", isset($rows[0]) && $rows[0]['temporaries'] === $s['temporaries'] && $rows[0]['fixed'] === $s['fixed'] ? 'the same' : 'not the same: ' . json_encode($rows), "\n";
+// (cleanup 9: the fixed part is reported once, at the device, and the graphs' rows leave it out: memory_fixed_once.phpt)
+echo "memory(): ", isset($rows[0]) && $rows[0]['temporaries'] === $s['temporaries'] && !array_key_exists('fixed', $rows[0]) ? 'the same' : 'not the same: ' . json_encode($rows), "\n";
 $rep = ($s['stable'] + $s['temporary'] + ($s['temporaries'] ?? 0) + ($s['fixed'] ?? 0)) / 1048576;
 $c = $card();
 printf("card / reported within 0.9 .. 1.1: %s\n", $c > 0.9 * $rep && $c < 1.1 * $rep ? 'yes' : sprintf('no (card %.0f MiB, reported %.0f MiB)', $c, $rep));
