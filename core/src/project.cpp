@@ -592,7 +592,7 @@ std::string held_json(const Held &h)
 	return s + "]";
 }
 
-std::string row_json(const Row &r)
+std::string row_json(const Row &r, bool with_fixed = true)
 {
 	char b[512];
 	snprintf(b, sizeof b, "{\"device\":\"%s\",\"physical\":\"%s\",\"weights\":%" PRIu64 ",\"state\":%" PRIu64 ",\"working\":%" PRIu64 ",\"total\":%" PRIu64
@@ -603,7 +603,7 @@ std::string row_json(const Row &r)
 	for (auto &x : r.host) kept += x.second;
 	s += ",\"kept_in_host\":" + std::to_string(kept);
 	s += ",\"temporaries\":" + (r.temps_unknown ? std::string("null") : std::to_string(r.temps));   /* (cleanup 3) */
-	s += ",\"fixed\":" + (r.fixed_unknown ? std::string("null") : std::to_string(r.fixed));
+	if (with_fixed) s += ",\"fixed\":" + (r.fixed_unknown ? std::string("null") : std::to_string(r.fixed));
 	if (r.placed) {
 		snprintf(b, sizeof b, ",\"estimate\":{\"weights\":%" PRIu64 ",\"state\":%" PRIu64 ",\"activations\":%" PRIu64 "}", r.ew, r.es, r.ea);
 		s += b;
@@ -2763,8 +2763,17 @@ SK_API sk_status sk_project_json(sk_project *p, char **json_out)
 			i ? "," : "", esc(d.target).c_str(), esc(d.phys).c_str(), d.total, d.budget, d.fraction, d.reserve, cap == UINT64_MAX ? d.total : cap, d.role == SK_ROLE_OVERFLOW ? "overflow" : "compute");
 		s += b;
 		Held o = held_on(p, d.phys, nullptr);
-		snprintf(b, sizeof b, ",\"held\":{\"weights\":%" PRIu64 ",\"state\":%" PRIu64 ",\"working\":%" PRIu64 ",\"total\":%" PRIu64 "}}", o.weights, o.state, o.working, o.weights + o.state + o.working);
+		/* (cleanup 9) the device's fixed part (a CUDA context): measured once per device and shared by every plan through one backend, so it is
+		 * here once and the graphs' rows below leave it out: a reader that sums the graphs no longer counts it once per graph (null: not known) */
+		uint64_t fixed = 0;
+		bool fixed_known = false;
+		for (auto &e : p->holders) for (auto &r : e.second.rows) if (r.second.phys == d.phys) {
+			if (!r.second.fixed_unknown) { fixed = std::max(fixed, r.second.fixed); fixed_known = true; }
+		}
+		snprintf(b, sizeof b, ",\"held\":{\"weights\":%" PRIu64 ",\"state\":%" PRIu64 ",\"working\":%" PRIu64 ",\"total\":%" PRIu64 ",\"fixed\":%s", o.weights, o.state, o.working, o.weights + o.state + o.working,
+			fixed_known ? std::to_string(fixed).c_str() : "null");
 		s += b;
+		s += "}}";
 	}
 	s += "],\"graphs\":[";
 	bool first = true;
@@ -2775,7 +2784,7 @@ SK_API sk_status sk_project_json(sk_project *p, char **json_out)
 		snprintf(b, sizeof b, "\",\"rank\":\"%s\",\"running\":%d,\"runs\":%" PRIu64 ",\"memory\":{", rank_name(h.rank), h.running, h.runs);
 		s += b;
 		bool f2 = true;
-		for (auto &r : h.rows) { s += (f2 ? "\"" : ",\"") + esc(r.first) + "\":" + row_json(r.second); f2 = false; }
+		for (auto &r : h.rows) { s += (f2 ? "\"" : ",\"") + esc(r.first) + "\":" + row_json(r.second, false); f2 = false; }
 		s += "}}";
 		first = false;
 	}
