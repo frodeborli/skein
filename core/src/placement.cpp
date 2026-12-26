@@ -2181,28 +2181,47 @@ void probe_target(void *ctx, pl_target *t)
 		else learned_store(k + "link_mbps", (uint64_t)(t->link_gbps * 1e3));
 		learned_store(k + "hop_ns", t->probe_hop_s > 0 ? (uint64_t)(t->probe_hop_s * 1e9) : 1);
 	};
-	if (!bw) {
+	/* (cleanup 9 fix) load only ever adds time: a remembered speed is the best of its samples, not the one it was first measured at. Each process
+	 * takes a fresh sample of a target's run cost (one-element additions, the best of 20: cheap on every backend) and keeps the smaller of the two;
+	 * a fresh cost under half the remembered one says the remembered speeds were measured on a busy machine, and they are measured again, each
+	 * figure the better of the two. Before, the first measure was kept for good: ggml-cpu's run cost learned under a gate's load (6.7 ms, 0.1 ms
+	 * idle) made a one-token step cheaper on reference:cpu for every later process (the Generator's sizing fell to its floor of 64 tokens) */
+	static std::set<std::string> run_seen;   /* (once a process) */
+	bool again = false;
+	const uint64_t was_bw = bw, was_f32 = f32, was_f16 = f16, was_mv = mv;
+	if (bw && !t->simulated && run_seen.insert(k).second) {
+		const double s = probe_op(t, SKOP_ADD, SK_FLOAT32, 1, false, 20);
+		const uint64_t fresh = s > 0 ? std::max<uint64_t>(1, (uint64_t)(s * 1e9)) : 0;
+		if (fresh && ovh > 1 && 2 * fresh < ovh) again = true;
+		else if (fresh && fresh < ovh) { ovh = fresh; learned_store(k + "run_ns", ovh); }
+		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: %s: a run %.0f us now, %.0f us remembered%s\n", t->name, fresh / 1e3, ovh / 1e3, again ? ": measured again" : "");
+	}
+	if (!bw || again) {
 		const int64_t nb = gpu ? (int64_t)16 << 20 : (int64_t)4 << 20, nm = gpu ? 2048 : 512;
 		double s;
-		if ((s = probe_op(t, SKOP_ADD, SK_FLOAT32, 1, false, 20)) > 0) ovh = (uint64_t)(s * 1e9);
-		if ((s = probe_op(t, SKOP_ADD, SK_FLOAT32, nb, false, 3)) > 0) bw = (uint64_t)(3.0 * 4.0 * (double)nb / s);
-		if ((s = probe_op(t, SKOP_MATMUL, SK_FLOAT32, nm, true, 3)) > 0) f32 = (uint64_t)(2.0 * (double)nm * nm * nm / s);
-		if ((s = probe_op(t, SKOP_MATMUL, SK_FLOAT16, nm, true, 3)) > 0) f16 = (uint64_t)(2.0 * (double)nm * nm * nm / s);
-		if (gpu) {
+		if ((s = probe_op(t, SKOP_ADD, SK_FLOAT32, 1, false, 20)) > 0) ovh = again ? std::min<uint64_t>(ovh, (uint64_t)(s * 1e9)) : (uint64_t)(s * 1e9);
+		if ((s = probe_op(t, SKOP_ADD, SK_FLOAT32, nb, false, 3)) > 0) bw = std::max<uint64_t>(again ? was_bw : 0, (uint64_t)(3.0 * 4.0 * (double)nb / s));
+		if ((s = probe_op(t, SKOP_MATMUL, SK_FLOAT32, nm, true, 3)) > 0) f32 = std::max<uint64_t>(again ? was_f32 : 0, (uint64_t)(2.0 * (double)nm * nm * nm / s));
+		if ((s = probe_op(t, SKOP_MATMUL, SK_FLOAT16, nm, true, 3)) > 0) f16 = std::max<uint64_t>(again ? was_f16 : 0, (uint64_t)(2.0 * (double)nm * nm * nm / s));
+		if (again) mv = 0;   /* (measured again below, the better of the two kept) */
+		bool linked = false;   /* (the link measured here: a link remembered is kept when the rest is measured again) */
+		if (gpu && (!again || link <= 1)) {
 			probe_link(ctx, t);
 			link = (uint64_t)(t->link_gbps * 1e3); hop = (uint64_t)(t->probe_hop_s * 1e9);
-		}
+			linked = true;
+		} else if (gpu) { t->link_gbps = link / 1e3; t->link_up_gbps = lup / 1e3; t->link_down_gbps = ldown / 1e3; t->probe_hop_s = hop > 1 ? hop / 1e9 : 0; }
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: measured %s: %.0f GB/s, Float32 products %.0f Gop/s, Float16 %.0f Gop/s, a run %.0f us, link %.1f GB/s\n", t->name, bw / 1e9, f32 / 1e9, f16 / 1e9, ovh / 1e3, link / 1e3);
 		if (bw) { learned_store(k + "bw", bw); learned_store(k + "f32", f32 ? f32 : 1); learned_store(k + "f16", f16 ? f16 : 1); learned_store(k + "run_ns", ovh ? ovh : 1); }
-		if (gpu && link) link_store();
+		if (gpu && link && linked) link_store();
 	} else if (gpu && link > 1) { t->link_gbps = link / 1e3; t->link_up_gbps = lup / 1e3; t->link_down_gbps = ldown / 1e3; t->probe_hop_s = hop > 1 ? hop / 1e9 : 0; }
 	else if (gpu && !link) { probe_link(ctx, t); link_store(); }   /* (the rest remembered, the link not, or under another revision: measured and kept) */
 	static std::map<std::string, uint64_t> mv_seen;   /* (once a process, failures too: a profile that is not kept (SKEIN_PROFILE=none) measured it again for every project; the reference backend runs a 4096-square product in seconds) */
+	if (again) mv_seen.erase(k);
 	if (!mv) { auto it = mv_seen.find(k); if (it != mv_seen.end()) mv = it->second; }
 	if (!mv && !t->simulated && bw > 0 && !mv_seen.count(k)) {   /* (archs round 13) a product of a matrix by a vector reads the matrix once: the rate of the products of a decode step, apart from an addition's */
 		const int64_t nv = gpu ? 8192 : 4096;
 		double s = probe_rowproduct(t, nv, 5);
-		if (s > 0) { mv = (uint64_t)(4.0 * (double)nv * (double)nv / s); learned_store(k + "rowmv", mv); }
+		if (s > 0) { mv = std::max<uint64_t>(was_mv, (uint64_t)(4.0 * (double)nv * (double)nv / s)); learned_store(k + "rowmv", mv); }
 		mv_seen[k] = mv;
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: measured %s: a matrix times a vector reads %.1f GB/s\n", t->name, mv / 1e9);
 	}
