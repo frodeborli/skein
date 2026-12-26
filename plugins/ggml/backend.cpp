@@ -11142,6 +11142,7 @@ sk_status oom(const Plan *pl, const char *what, uint64_t more)
 	 * driver counts and does not hand out; free_now says less from now on, and the sizing re-sizes once */
 	if (!strcmp(what, "the graph's values") && pl->compute_bytes) {
 		const uint64_t fr = dev_free_raw(pl->dev);
+		if (getenv("SKEIN_GGML_TRACE")) fprintf(stderr, "ggml plugin: the graph's values of %.1f MiB were refused with %.1f MiB free on %s (reserve %.1f MiB)\n", pl->compute_bytes / 1048576.0, fr / 1048576.0, devs[pl->dev].name.c_str(), devs[pl->dev].reserve / 1048576.0);
 		if (fr >= pl->compute_bytes) devs[pl->dev].reserve = std::max<uint64_t>(devs[pl->dev].reserve, fr - pl->compute_bytes);
 	}
 	snprintf(msg, sizeof msg, "ggml: no memory on %s for %s (the program needs %.2f GB there, of which the values its graph computes take %.2f GB)", devs[pl->dev].name.c_str(), what,

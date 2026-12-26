@@ -529,7 +529,7 @@ final class Project implements \JsonSerializable
     public function replay(Graph|Expression $recipe, array|string $plan, bool $replan = false): void {}
     /**
      * The project's memory (no recipe): 'devices' (per device its budget, what is 'allowed' and what its recipes hold: 'weights', 'state', 'working',
-     * 'total'), 'graphs' (per recipe its name, rank, whether it is running, its runs and its memory per device), 'leases', 'refused'. With a recipe:
+     * 'total', and 'fixed': the device's fixed part, once, shared by all its plans; null: not known), 'graphs' (per recipe its name, rank, whether it is running, its runs and its memory per device, without the fixed part), 'leases', 'refused'. With a recipe:
      * the memory of its last run here per device ("<backend>:<device>" => 'weights', 'state', 'working', 'total', 'source' ('plan' | 'estimate'),
      * 'plan_memory', 'resident', 'kept_in_host', 'temporaries' and 'fixed' (what the device holds besides the plans' buffers, as the backend says: its
      * temporaries, shared by its plans, and its fixed part, once a device; null: not known), and for a placed recipe 'estimate').
@@ -684,7 +684,7 @@ function backends(): array {}
 /** The devices of all loaded backends: list of ['backend' => string, 'name' => string, 'physical_id' => string ("" if unknown; equal for two
  *  names on one physical device), 'memory_bytes' => int (0 if unknown), 'host_accessible' => bool, 'kind' => 'gpu' | 'cpu' | '' (not known),
  *  'free_memory' => int (bytes free when its backend found it; 0 if unknown), 'default' => bool (the device libskein picks for its backend's
- *  work: a GPU, the one with the most free memory, else the backend's CPU device), 'deferred_runs' => bool (its backend defers runs there: a
+ *  work: a GPU, the one with the most free memory, else the backend's CPU device), 'preferred' => bool (the one device libskein picks where no backend or device is named: the default of the default project; at most one), 'deferred_runs' => bool (its backend defers runs there: a
  *  run whose results stay on the device returns once queued)]. A placement target is "backend:name". */
 function devices(): array {}
 
