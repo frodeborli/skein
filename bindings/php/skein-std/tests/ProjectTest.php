@@ -581,7 +581,21 @@ t('project: arranging weighs the costs per round: a model that runs once per rou
     $row = []; for ($i = 0; $i <= 512; $i++) $row[] = ($i * 7 + 3) % 1000;
     $in = ['tokens' => next_token_batch($row)['tokens']];
     $want = project_flat(project_on('ggml', $gpu[0])->compute(load($dirs['encoder'])->forward(512), $in, 'logits')[0]);
-    $p = new Project([$gpu[0] => ['budget' => '2500M'], 'ggml:ggml-cpu:0'], prefer: 'accuracy');   // either's weights and state fit, not both (memory limits are guidance: a run's temporary memory is not counted)
+    // either's weights and state fit, not both (memory limits are guidance: a run's temporary memory is not counted): the budget from what each holds
+    // on the card alone, measured (a constant 2500M went stale when a device's plans stopped counting their shared activations twice, cleanup 7:
+    // both then fitted on the 3090, 2.26 GB, and nothing was swapped)
+    $alone = [];
+    foreach (['chat', 'encoder'] as $n) {
+        $q = new Project([$gpu[0]], prefer: 'accuracy');
+        if ($n === 'chat') { $gq = new Skein\models\Generator($q->load($dirs['chat'], 'chat', 'interactive'), 512, ['backend' => 'ggml', 'device' => $gpu[0]]); project_tokens($gq, [9707, 11, 1879], 1); }
+        else { $eq = load($dirs['encoder'])->forward(512); $q->add($eq, name: 'encoder', backend: 'ggml', options: ['device' => $gpu[0]]); $q->compute($eq, $in, 'logits'); }
+        $r = array_values($q->memory()['graphs'])[0]['memory']["ggml:$gpu[0]"] ?? [];
+        $alone[$n] = (int)($r['weights'] ?? 0) + (int)($r['state'] ?? 0);
+        unset($gq, $eq, $q);
+    }
+    check(min($alone) > 0, 'measured alone: ' . json_encode($alone));
+    $budget = max($alone) + intdiv(min($alone), 2);
+    $p = new Project([$gpu[0] => ['budget' => $budget], 'ggml:ggml-cpu:0'], prefer: 'accuracy');
     $p->setRunsPerRound('chat', 30);      // a conversation's tokens
     $p->setRunsPerRound('encoder', 1);    // once per round, 512 tokens at a time
     $placed = ['devices' => ["ggml:$gpu[0]", 'ggml:ggml-cpu:0']];
