@@ -1277,6 +1277,25 @@ static std::string entry_core(const skj *e)
 	return s;
 }
 
+/* (cleanup) the one target a placement's option "devices" lists ("ggml:ggml-cuda:0"), not simulated; "" otherwise */
+static std::string one_target(const std::vector<std::string> &options)
+{
+	if (option_of(options, "simulate").size()) return "";
+	const std::string devs = option_of(options, "devices");
+	if (devs.size() > 4 && devs.front() == '[' && devs.back() == ']' && std::count(devs.begin(), devs.end(), '"') == 2 && devs[1] == '"' && devs[devs.size() - 2] == '"') return devs.substr(2, devs.size() - 4);
+	return "";
+}
+
+/* (cleanup) the names of a plan's program inputs: a placement through a front plans the front's program, whose inputs are the program's and the
+ * rows of its lookups */
+static std::vector<std::string> front_names(const Compiled *c, const std::vector<std::string> &names)
+{
+	if (!c || !c->front) return names;
+	std::vector<std::string> r;
+	for (int32_t k : lookup_front_inputs(c->front)) r.push_back(k >= 0 && (size_t)k < names.size() ? names[k] : std::string("(rows looked up)"));
+	return r;
+}
+
 static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec *be, const std::string &opt_key, const std::vector<std::string> &options_in,
 	std::shared_ptr<Prog> sprog = nullptr, const std::string &spec_key = "")
 {
@@ -1371,6 +1390,26 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 	 * every weight of a model with a lookup table as bytes) */
 	prog->p.param_paths = prog->param_paths.data(); prog->p.param_offsets = prog->param_offsets.data();
 	std::unique_ptr<LookupFront, void (*)(LookupFront *)> front(be != &placer_rec && be->b.run != reference_backend.run ? lookup_front_make(be, &prog->p, prog->params.data(), options) : nullptr, lookup_front_free);
+	/* (cleanup) a placement of one target (a graph's placement() on its one device, skein-std's sizing probe of one device) has the front its
+	 * one-device compile has: the same tables kept out, the same integer subgraph of their indices on the host. Without it the placer planned
+	 * those lookups itself, by its narrower rule (no table read through a cast, no indices the program computes): Qwen4-35B-A3B's n-gram table
+	 * (10.81 GB, block-quantised, at hashed indices) was placed with the work and its dequantisation (20,480,458,752 elements) on reference:cpu,
+	 * a plan the compiled program never makes. Only for a program at its sizes (a placement plans each shape: placement_specialises(); a report
+	 * of one target is specialised to the inputs it is given), as the one-device compile is: the front's program is a sub-program, in which the
+	 * shapes of named operations cannot be inferred again (result_types() reads a Prog's expressions) */
+	if (be == &placer_rec && !has_symbolic(prog->p) && one_target(options).size()) {
+		{
+			const std::string t = one_target(options);
+			const size_t colon = t.find(':');
+			BackendRec *tb = colon == std::string::npos ? nullptr : backend_find(t.substr(0, colon).c_str());
+			if (tb && tb != &placer_rec && tb->b.run != reference_backend.run) {
+				std::vector<std::string> o = options;
+				o.push_back("device=\"" + t.substr(colon + 1) + "\"");
+				front.reset(lookup_front_make(tb, &prog->p, prog->params.data(), o));
+				if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: one target %s: %s\n", t.c_str(), front ? "the lookup front of its one-device compile" : "no lookup front");
+			}
+		}
+	}
 	prog->p.param_paths = nullptr; prog->p.param_offsets = nullptr;
 	if (front) { key.push_back(0); key.append(lookup_front_key(front.get())); }
 	{   /* (widen round 13) the SKEIN_ settings of the environment: a backend reads switches there when it compiles (SKEIN_GGML_NO_OWN_ERF ...), so a
@@ -3263,7 +3302,7 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 		std::shared_ptr<Compiled> c = specialised(g, b, be, rp);
 		if (!c) return last_status();
 		rp.c = c;
-		if (be == &placer_rec) { g->last_placed = c; g->last_placed_names = b->names; }
+		if (be == &placer_rec) { g->last_placed = c; g->last_placed_names = front_names(c.get(), b->names); }
 	} else if (!rp.c || (be == &placer_rec && !det && b->caps != project_caps(g))) {   /* (placed: made again when the project's budgets changed; not
 		                                                                                * when deterministic, round 99: its plan is fixed once made) */
 		b->caps = project_caps(g);
@@ -4594,6 +4633,15 @@ SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, 
 		auto it = b->spec.find(spec_signature(b, ins, b->spec_sread));
 		if (it != b->spec.end() && it->second->be == &placer_rec) c = it->second;
 	}
+	/* (cleanup) a placement of one target, asked with every input: planned at their sizes, as its runs are (placement_specialises()) and as the
+	 * one-device compile it stands for is, with that compile's lookup front */
+	if (!c && n && one_target(opts).size() && has_symbolic(b->prog->p) && placement_specialises(opts) && std::find(ins.begin(), ins.end(), nullptr) == ins.end()) {
+		std::string sig = "report:";
+		for (const DLManagedTensorVersioned *t : ins) { for (int a = 0; a < t->dl_tensor.ndim; a++) sig += std::to_string(t->dl_tensor.shape[a]) + ","; sig += ";"; }
+		std::shared_ptr<Prog> sp = prog_specialised(b, [&](const sk_step &s, int a) -> int64_t { const DLManagedTensorVersioned *t = ins[s.index]; return t && a < t->dl_tensor.ndim ? t->dl_tensor.shape[a] : -1; }, nullptr);
+		if (sp) c = plan_for(g->ctx, b, &placer_rec, g->opt_key + g->backend, opts, sp, sig);
+		else clear_error();
+	}
 	if (!c) c = plan_for(g->ctx, b, &placer_rec, g->opt_key + g->backend, opts);
 	if (!c) return last_status();
 	for (auto &a : ip_at) {   /* (the binding's index -> the program's input of that name) */
@@ -4601,6 +4649,27 @@ SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, 
 		for (size_t i = 0; a.first >= 0 && i < b->names.size(); i++) if (inputs[a.first].name && b->names[i] == inputs[a.first].name) of = (int32_t)i;
 		a.first = of;
 	}
+	/* (cleanup) planned through a front (a placement of one target): its program's inputs are the program's and the rows the lookups read, the
+	 * rows gathered from the inputs given (not counted as runs of the tables), and the destinations' inputs are the front program's */
+	std::vector<const DLManagedTensorVersioned *> fins;
+	std::shared_ptr<FrontRun> fr;
+	std::vector<std::pair<int32_t, std::string>> fat, flast;
+	const std::vector<std::string> names = front_names(c.get(), b->names);
+	auto at_front = [&](const std::vector<std::pair<int32_t, std::string>> &a) {
+		std::vector<std::pair<int32_t, std::string>> r = a;
+		const std::vector<int32_t> &map = lookup_front_inputs(c->front);
+		for (auto &x : r) { int32_t k = -1; for (size_t i = 0; i < map.size() && k < 0; i++) if (map[i] == x.first) k = (int32_t)i; x.first = x.first >= 0 ? k : x.first; }
+		return r;
+	};
+	if (c->front) {
+		const std::vector<int32_t> &map = lookup_front_inputs(c->front);
+		const bool all = n && std::find(ins.begin(), ins.end(), nullptr) == ins.end();
+		if (all && lookup_front_prepare(c->front, c->prog->params.data(), ins.data(), b->scalars.data(), fr, false) == SK_OK) fins = fr->ins;
+		else { clear_error(); for (int32_t k : map) fins.push_back(k >= 0 && (size_t)k < ins.size() ? ins[k] : nullptr); }
+		fat = at_front(ip_at);
+		flast = at_front(g->last_in_place_at);
+	}
+	const DLManagedTensorVersioned *const *pins = !n ? nullptr : c->front ? fins.data() : ins.data();
 	std::string json;
 	bool last_ip = ninto;
 	if (!ninto) {   /* (the last run's answer, copied: a run writes it under hit_mu, item ii) */
@@ -4610,7 +4679,8 @@ SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, 
 		ip_on = g->last_in_place_on;
 		ip_at = g->last_in_place_at;
 	}
-	sk_status st = placement_json(c->plan, n ? ins.data() : nullptr, b->names, json, last_ip ? &ip : nullptr, &ip_on, &ip_at);
+	if (c->front && !ninto) flast = at_front(ip_at);
+	sk_status st = placement_json(c->plan, pins, names, json, last_ip ? &ip : nullptr, &ip_on, c->front ? (ninto ? &fat : &flast) : &ip_at);
 	if (st == SK_OK && !json.empty() && json[0] == '{') json = "{\"metadata\":" + metadata_json(g) + ",\"policy\":" + (c->policy.empty() ? "null" : c->policy) + "," + json.substr(1);   /* (what describes the plan: the model's numerics, the resolved policy) */
 	if (st != SK_OK) return st;
 	project_placed(g, c);

@@ -594,7 +594,7 @@ t('project: arranging weighs the costs per round: a model that runs once per rou
         unset($gq, $eq, $q);
     }
     check(min($alone) > 0, 'measured alone: ' . json_encode($alone));
-    $budget = max($alone) + intdiv(min($alone), 2);
+    $budget = sprintf('%dM', intdiv(max($alone) + intdiv(min($alone), 2), 1 << 20));   // (a size as a string: an int is a TypeError)
     $p = new Project([$gpu[0] => ['budget' => $budget], 'ggml:ggml-cpu:0'], prefer: 'accuracy');
     $p->setRunsPerRound('chat', 30);      // a conversation's tokens
     $p->setRunsPerRound('encoder', 1);    // once per round, 512 tokens at a time

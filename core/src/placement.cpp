@@ -1660,7 +1660,7 @@ static std::vector<std::string> stage_options(PPlan *pl, const Stage *st)
 		std::string v;
 		for (size_t k = 0; k < st->sub.out_slot.size(); k++) {
 			auto it = pl->in_place_in.find(st->sub.out_slot[k]);
-			if (it == pl->in_place_in.end() || it->second.second != st->t->device) continue;
+			if (it == pl->in_place_in.end() || (!it->second.second.empty() && it->second.second != st->t->device)) continue;   /* ("": host memory a report was given, cleanup) */
 			for (size_t q = 0; q < st->sub.in_src.size(); q++) if (st->sub.in_src[q] == it->second.first) { v += (v.empty() ? "" : ",") + std::to_string(k) + ":" + std::to_string(q); break; }
 		}
 		if (!v.empty()) opts.push_back("in_place=\"" + v + "\"");
@@ -3250,6 +3250,13 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 		for (uint32_t k = 0; k < pl->prog->noutputs; k++) if ((*in_place)[k]) ip[pl->prog->outputs[k]] = any = true;
 		pl->in_place = any ? std::move(ip) : nullptr;
 		pl->in_place_on = any ? *on : std::set<std::string>();
+		/* (cleanup) a report counts an input the run writes into as kept where the stage that reads it runs ("keep a state there and it is updated
+		 * in place, never moved": its state is that stage's): host memory given for it (a caller sizing what it runs before its pools exist, the
+		 * Generator's probe of zero-filled stand-ins) is written in place on that stage's device too. Before, only a stage on the host wrote it in
+		 * place, and a card's stage of a slot pool's set_rows was laid out with a pool-sized copy of its result (qwen3_5-tiny, 16 slots: +0.5 MB of
+		 * its 5.4 MB at a piece of 64 tokens) that the run, its pools on the card, never makes */
+		const bool host_given = any && on->count("cpu");
+		if (host_given) for (auto &t : pl->targets) if (!t->host) pl->in_place_on.insert(t->device);
 		std::map<int32_t, std::pair<int32_t, std::string>> pairs;   /* (compiler round 14) and into which input each: stage_options() */
 		if (any && at && at->size() == pl->prog->noutputs) {
 			const sk_program *pp = pl->prog;
@@ -3257,7 +3264,7 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 			for (uint32_t i = 0; i < pp->nsteps; i++) if (pp->steps[i].kind == SK_STEP_INPUT && pp->steps[i].index >= 0 && (uint32_t)pp->steps[i].index < pp->ninputs) in_step[pp->steps[i].index] = (int32_t)i;
 			for (uint32_t k = 0; k < pp->noutputs; k++) {
 				const int32_t q = (*in_place)[k] ? (*at)[k].first : -1;
-				if (q >= 0 && (uint32_t)q < pp->ninputs && in_step[q] >= 0) pairs[(int32_t)pp->outputs[k]] = { in_step[q], (*at)[k].second };
+				if (q >= 0 && (uint32_t)q < pp->ninputs && in_step[q] >= 0) pairs[(int32_t)pp->outputs[k]] = { in_step[q], (*at)[k].second == "cpu" ? std::string() : (*at)[k].second };
 			}
 		}
 		if (pairs != pl->in_place_in) { pl->in_place_in = std::move(pairs); pl->prepared.clear(); }   /* (stages prepared for other pairs: begun with other options) */
@@ -3271,6 +3278,18 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 	for (const std::string &n : names) in_names.push_back(n.c_str());
 	st = plan_placement(pl, inputs, nullptr, out, ac, in, caps, pl->mode == PL_PLACE_REPLICATE ? PL_PLACE_SINGLE : pl->mode, dmax, dtyp);
 	if (st != SK_OK) return st;
+	/* (cleanup) what a run's plan made now would have on each stage's device ("available_now"): the plan above is a report's, made against the
+	 * devices' memory (deterministic: not what other processes hold at this instant), and a caller that sizes what it runs next (the Generator's
+	 * pools and a run's tokens) needs the room a run gets: room_of(), as set_rooms() gives a run's plan, within the cap (the report's "available"
+	 * is at most that), less the device's fixed part, temporaries and the estimate's corrections. Asked before the compiled plan is swapped in:
+	 * room_of() reads this placement's own stages (given back before a run's new ones are made). 0: the device does not say what is free */
+	std::vector<std::pair<const pl_target *, uint64_t>> rooms_now;
+	for (uint32_t i = 0; i < out.n; i++) {
+		const pl_target *t = out.st[i].host_take ? pl->host.get() : out.st[i].dev;
+		bool seen = false;
+		for (const auto &r : rooms_now) seen |= r.first == t;
+		if (!seen) rooms_now.emplace_back(t, room_of(pl, t));
+	}
 	/* (compiler round 8) a graph that has its stages compiled, asked under the limits and at the sizes they were made for: the report is of
 	 * that plan, with what its stages measured. A plan made again after a run can differ (the measure of a stage after its first run is
 	 * below its layout at compile, and a part of a measured block is taken as no larger than it: a checkpointed training step of
@@ -3296,6 +3315,13 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 			i ? "," : "", t->backend, t->simulated ? t->name : t->device, t->name, out.st[i].first, out.st[i].nsteps, out.st[i].weights, out.st[i].state, out.st[i].acts, out.st[i].cross_out, out.st[i].workspace,
 			out.st[i].usable == UINT64_MAX ? (uint64_t)0 : out.st[i].usable, out.st[i].time, out.st[i].host_take ? "true" : "false", out.st[i].live, out.st[i].exec, out.st[i].largest, out.st[i].named, out.st[i].decomp, out.st[i].nops);
 		smart_str_append_printf(&s, ",\"stable\":%" PRIu64 ",\"stable_state\":%" PRIu64 ",\"temporary\":%" PRIu64, out.st[i].weights + out.st[i].pstate, out.st[i].pstate, out.st[i].state - out.st[i].pstate + out.st[i].acts);   /* (memory round) what the stage holds between runs, and what only a run holds */
+		{
+			uint64_t now = out.st[i].usable == UINT64_MAX ? 0 : out.st[i].usable, room = 0;
+			for (const auto &r : rooms_now) if (r.first == t) room = r.second;
+			const uint64_t reserve = t->fixed + t->temps + t->plan_extra;
+			if (room) now = std::min(now, room > reserve ? room - reserve : 0);
+			smart_str_append_printf(&s, ",\"available_now\":%" PRIu64, now);
+		}
 		/* (memory round) 'temporary' is the guess until the stage is compiled, then what its backend measured ('temporary_guess' is the guess the plan was made with); relaxed: no plan fit the guess, the run was tried */
 		smart_str_append_printf(&s, ",\"temporary_source\":\"%s\",\"temporary_guess\":%" PRIu64 ",\"relaxed\":%s", out.st[i].measured ? "measured" : "guess",
 			out.st[i].state - out.st[i].pstate + out.st[i].acts_guess, pl->relaxed ? "true" : "false");
@@ -3504,6 +3530,8 @@ struct LookupFront {
 	struct Table { int32_t param; uint64_t bytes = 0, row_bytes = 0; int64_t rows = 0; std::string what; std::atomic<uint64_t> runs{0}, rows_read{0}, sent{0}, ns{0}; std::atomic<int64_t> first{0}, last{0}; std::atomic<bool> advised{false}; };   /* (advised: advise_random() given) */
 	std::vector<std::unique_ptr<Table>> tables;
 	std::vector<int32_t> table_of;             /* per take: its table */
+	std::shared_ptr<Prog> prog;                /* (cleanup) sub as a Prog: each step with the expression of the program's step it comes from (a placement of one
+	                                            * target plans this program: named operations' shapes and a stage's decompositions are made from them) */
 	/* (archs2) indices computed from the inputs, constants and integer captured tensors alone (pl_lookup_only(): derived_ints): the subgraph that
 	 * makes them is run here on the host by the reference backend (Int64 as the reference defines it: exact) before the rows are gathered. The device's
 	 * program has none of it */
@@ -3702,11 +3730,22 @@ LookupFront *lookup_front_make(BackendRec *be, const sk_program *p, const DLMana
 		}
 		if (reference_backend.compile(nullptr, &q.p, nullptr, 0, &f->pre_plan) != SK_OK) { clear_error(); return nullptr; }
 	}
+	if (const Prog *g = prog_of(p)) {
+		auto fp = std::make_shared<Prog>();
+		fp->p = s.p;
+		fp->steps = s.steps;
+		fp->p.steps = fp->steps.data();
+		for (int32_t src : s.step_src) fp->step_expr.push_back(src >= 0 && (size_t)src < g->step_expr.size() ? g->step_expr[src] : nullptr);
+		fp->params = s.params; fp->param_paths = s.param_paths; fp->param_offsets = s.param_offsets;
+		f->prog = fp;
+	}
 	return f.release();
 }
 
 void lookup_front_free(LookupFront *f) { delete f; }
-const sk_program *lookup_front_program(LookupFront *f) { return &f->sub.p; }
+/* (cleanup) per input of the front's program: the program's input it is, or -1 (the rows of a lookup) */
+const std::vector<int32_t> &lookup_front_inputs(const LookupFront *f) { return f->in_index; }
+const sk_program *lookup_front_program(LookupFront *f) { return f->prog ? &f->prog->p : &f->sub.p; }
 std::string lookup_front_key(const LookupFront *f)
 {
 	std::string k = "lookups:";
@@ -3718,7 +3757,7 @@ const char *const *lookup_front_param_paths(LookupFront *f) { return f->sub.para
 const uint64_t *lookup_front_param_offsets(LookupFront *f) { return f->sub.param_offsets.data(); }
 
 /* a run's arrays for the backend: the program's params, inputs and scalars as the front's program has them, with the rows looked up now */
-sk_status lookup_front_prepare(LookupFront *f, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *ins, const sk_scalar *scalars, std::shared_ptr<FrontRun> &out)
+sk_status lookup_front_prepare(LookupFront *f, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *ins, const sk_scalar *scalars, std::shared_ptr<FrontRun> &out, bool count)
 {
 	auto r = std::make_shared<FrontRun>();
 	const SubProg &s = f->sub;
@@ -3754,7 +3793,7 @@ sk_status lookup_front_prepare(LookupFront *f, const DLManagedTensorVersioned *c
 		std::vector<const DLManagedTensorVersioned *> parts;
 		for (int32_t i : tk.inputs) parts.push_back(ins[i]);
 		if (tk.derived >= 0) parts.push_back(pre_vals[tk.derived]);
-		if (!T.advised.exchange(true)) {   /* (cleanup round 1) a lookup-only table: read row by row where it is (no readahead around a row) */
+		if (count && !T.advised.exchange(true)) {   /* (cleanup round 1) a lookup-only table: read row by row where it is (no readahead around a row) */
 			const DLManagedTensorVersioned *tab = params[tk.param];
 			advise_random((const uint8_t *)tab->dl_tensor.data + tab->dl_tensor.byte_offset, (size_t)dl_bytes(tab));
 		}
@@ -3762,6 +3801,7 @@ sk_status lookup_front_prepare(LookupFront *f, const DLManagedTensorVersioned *c
 		if (st != SK_OK) return st;
 		r->rows.push_back(rows);
 		r->ins.push_back(rows);
+		if (!count) continue;   /* (a report's rows: no run of the table) */
 		T.runs++; T.rows_read += n; T.sent += dl_bytes(rows);
 		T.ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
 		int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(t0.time_since_epoch()).count(), z = 0;

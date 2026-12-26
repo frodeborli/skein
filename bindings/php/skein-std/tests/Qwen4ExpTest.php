@@ -169,6 +169,42 @@ t('qwen4exp: on ggml with its default devices (the n-gram hash computed by the l
     }
 });
 
+/* (cleanup) the Generator's sizing probes its step graph as a placement of its one device; that placement is planned as the one-device compile it
+ * stands for: with that compile's lookup front (the token and n-gram tables stay in host memory, the n-gram hash is computed on the host), one
+ * stage on the card holding the weights the compiled program holds there. Before, the placer planned the lookups by its own narrower rule (no
+ * indices the program computes, no table read through a cast): the hash (integer products and xor, which ggml does not run exactly) had no
+ * target on the card, and the sizing widened the probe to the host and the reference backend; Qwen4-35B-A3B's 10.81 GB n-gram table and its
+ * 20,480,458,752-element dequantisation went to reference:cpu, and its probe held 21.10 GB on the card where the compiled program holds 21.49 */
+t('qwen4exp: placed on its one device (the sizing probe), the step graph is planned as its one-device compile: its lookup front, one stage on the card with the compiled weights (ggml-cuda)', function () {
+    if (!in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cuda)\n"; return; }
+    $f = sys_get_temp_dir() . '/q4tinyp' . getmypid() . '.gguf';
+    q4_tiny($f, 9);
+    try {
+        $m = load($f, DType::Float32, project: new Skein\Project(), slots: 1);
+        $one = $m->decoder(64, true, 0, 1)->withDimensions(['batch' => 1, 'seq' => 4]);
+        $i64 = fn(array $v, array $shape) => Buffers\Buffer::fromString(pack('q*', ...$v))->view(DType::Int64, $shape);
+        $in = ['positions' => $i64([0], [1]), 'slots' => $i64([0], [1]), 'tokens' => $i64([7, 5, 12, 33], [1, 4])];
+        foreach ($m->stateSpec(64) as $k => [$dt, $sh]) { $sh[0] = 1; $in[$k] = (new Buffers\Buffer(max(1, (int)array_product($sh)) * $dt->byteSize()))->view($dt, $sh); }
+        $set = ['numerics' => $m->numerics] + $m->graphSettings();
+        $pc = new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0']);   // (the compiled program: the Generator's step graph on its device)
+        $pc->add($one, ...$set);
+        $pc->compute($one, $in);
+        $w = 0;
+        foreach ($pc->memory()['graphs'] as $g) $w += $g['memory']['ggml:ggml-cuda:0']['weights'] ?? 0;
+        $tables = [];
+        foreach ($pc->stats($one)['plans'] as $pl) foreach ($pl['lookups'] ?? [] as $lk) $tables[] = $lk['bytes'];
+        check(count($tables) === 2, 'the compiled program looks the token and the n-gram tables up on the host (' . count($tables) . ' tables)');
+        $pp = new Skein\Project(backend: 'auto', options: ['devices' => ['ggml:ggml-cuda:0']]);   // (the sizing's probe: a placement of that device)
+        $pp->add($one, ...$set);
+        $st = $pp->placement($one, $in)['stages'];
+        check(count($st) === 1 && $st[0]['target'] === 'ggml:ggml-cuda:0', 'the probe is one stage on the card (' . implode(', ', array_column($st, 'target')) . ')');
+        $pw = (int)($st[0]['weights'] ?? -1);
+        check(abs($pw - $w) < min($tables ?: [0]), "its weights are the compiled program's, the tables off the card: $pw against $w bytes (the smaller table " . min($tables ?: [0]) . ')');
+    } finally {
+        @unlink($f);
+    }
+});
+
 // (issue #28) a sequence that failed (a run whose results were not valid: NaN) leaves what it wrote in its slot; the next sequence in the slot must not see it
 t('qwen4exp: a slot of a sequence that failed (NaN in its states) gives the next sequence the logits of a fresh slot (issue #28)', function () {
     $f = sys_get_temp_dir() . '/q4tinyslot' . getmypid() . '.gguf';

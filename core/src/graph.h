@@ -440,7 +440,8 @@ std::string lookup_front_key(const LookupFront *f);
 const DLManagedTensorVersioned *const *lookup_front_params(LookupFront *f);
 const char *const *lookup_front_param_paths(LookupFront *f);
 const uint64_t *lookup_front_param_offsets(LookupFront *f);
-sk_status lookup_front_prepare(LookupFront *f, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *ins, const sk_scalar *scalars, std::shared_ptr<FrontRun> &out);
+sk_status lookup_front_prepare(LookupFront *f, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *ins, const sk_scalar *scalars, std::shared_ptr<FrontRun> &out, bool count = true);   /* count false: a report's rows (no run of the tables) */
+const std::vector<int32_t> &lookup_front_inputs(const LookupFront *f);   /* (cleanup) per input of its program: the program's input, or -1 (a lookup's rows) */
 std::string lookup_front_words(const LookupFront *f);   /* a line per table: where, why, the reading rate measured */
 std::string lookup_front_json(const LookupFront *f);
 std::vector<uint8_t> mapped_params(const sk_program *p, const DLManagedTensorVersioned *const *params, const sk_backend_device *d);   /* (cleanup 6) the tables d reads where they are: sk_program.param_mapped */

@@ -594,12 +594,18 @@ SK_API void sk_free_string(char *s);
  * "weight": w}), "simulate" (targets that do not exist: name => {"kind", "memory", "backend", ...}; planning only).
  * sk_graph_placement: the plan for these inputs (they decide the unknown dimensions when there are no bounds; any may be missing) as
  * JSON {"stages": [{"backend", "device", "target", "first_step", "operations", "weights", "state", "activations", "passed_on",
- * "workspace", "available", "seconds", "host_in_place", "op_counts", "temporaries", "fixed"}], "inputs": {name: {"stage", "backend", "device"}}, "seconds",
+ * "workspace", "available", "available_now", "seconds", "host_in_place", "op_counts", "temporaries", "fixed"}], "inputs": {name: {"stage", "backend", "device"}}, "seconds",
  * "measured_profile", "extent", "handover": {"runs", "transfers_per_run", "bytes_per_run", "ms_per_run", "run_ms", "host_device_bytes_per_run"},
  * "report"}. Weights include constants converted when loading (a cast of weights counts in its new dtype, not as an activation).
  * "temporaries" and "fixed" (cleanup 3): what the stage's device holds besides the plans' buffers as its backend says it of the compiled stage
  * (sk_plan_memory): the device's temporaries (pools, libraries' workspaces, kernels' scratch; shared by its plans) and the backend's fixed part
  * (a CUDA context; once a device); null: not known, or not compiled.
+ * Two figures of a stage's room, for two uses:
+ * - "available", for planning: what the plan was made against. A report or an estimate is planned against the device's memory, so it is the
+ *   same whatever other processes hold at that instant; once the graph runs, the report is of the plan it runs and this is that plan's room.
+ * - "available_now" (cleanup), for sizing a live run: what a run's plan made now would have there, within the same cap: what is free on the
+ *   device now and what this placement's own stages hold there, less the backend's fixed part and temporaries (where the backend does not say
+ *   what is free: "available"). Size what runs next by it (skein-std's Generator::sizing(): its pools and a run's tokens), never by "available".
  * A placement that does not fit fails with SK_E_DOES_NOT_FIT, the breakdown in sk_error.detail. Handed over; sk_free_string. */
 SK_API sk_status sk_graph_placement(sk_graph *g, const sk_binding *inputs, size_t ninputs, char **json_out);
 /* sk_graph_placement_into: the plan of a run that writes the outputs named by `into` (tensor bindings) into those tensors, as sk_run with
