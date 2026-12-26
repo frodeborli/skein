@@ -121,6 +121,18 @@ class Llama extends CausalLM
         return $this->build($maxLen, null, $embedInGraph, true, $sampleK, false, 0, $slots);
     }
 
+    /**
+     * (compiler 4, item 1+4) the flat token batch (vLLM's flat batch, FlashAttention's varlen): `tokens` [1, N] every sequence's tokens one after
+     * another, `tpos` [1, N] each token's position; per sequence (R rows, a sequence of no tokens is padding) `positions` [R] its first token's
+     * position, `slots` [R] its slot of the pools ($pool rows), `starts` [R + 1] where its tokens start, `last` [R] its last token (0 for padding).
+     * One plan for every N up to the bound (withDimensions(['tokens' => ...])): a new mix of sequences is data, not a graph. Results: `logits`
+     * [R, V] and `next` [R], the pools
+     */
+    public function flatDecoder(int $maxLen, int $rows, int $pool, int $sampleK = 0): Graph
+    {
+        return $this->build($maxLen, null, true, true, $sampleK, false, 0, $pool, $rows);
+    }
+
     /** a padded token writes its key and value past the row's valid ones (the next run's tokens write over them, and the causal mask hides them from
      * the row's real tokens); the logits are the last valid token's */
     public function padded(int $maxLen, bool $embedInGraph = true, int $sampleK = 0, int $slots = 0): ?Graph
@@ -130,7 +142,7 @@ class Llama extends CausalLM
 
     /** $t null: T symbolic (decoder()), the logits of the last token only */
     /** $slots > 0: the batch form over slot pools (CausalLM::decoder()): `tokens` [batch, T] or `embeds` [batch, T, hidden], `positions` and `slots` [batch] */
-    private function build(int $maxLen, ?int $t, bool $embedInGraph, bool $head, int $sampleK = 0, bool $train = false, int $batch = 0, int $slots = 0): Graph
+    private function build(int $maxLen, ?int $t, bool $embedInGraph, bool $head, int $sampleK = 0, bool $train = false, int $batch = 0, int $slots = 0, int $flat = 0): Graph
     {
         $sym = $t === null;
         $b = max(1, $batch);   // (forward(): $batch sequences of T tokens)
@@ -140,9 +152,14 @@ class Llama extends CausalLM
         $h = $this->heads();
         $hk = $this->kvHeads();
         $d = $this->headDim();
-        $position = $train ? null : new Input($slots ? 'positions' : 'position', DType::Int64, [$slots ? 'batch' : 1]);
-        $slotsIn = $slots ? new Input('slots', DType::Int64, ['batch']) : null;
-        if ($embedInGraph && $slots) {
+        $position = $train ? null : new Input($slots ? 'positions' : 'position', DType::Int64, [$flat ?: ($slots ? 'batch' : 1)]);
+        $slotsIn = $slots ? new Input('slots', DType::Int64, [$flat ?: 'batch']) : null;
+        $startsIn = $flat ? new Input('starts', DType::Int64, [$flat + 1]) : null;
+        if ($flat) {   // (the flat token batch: one row of every sequence's tokens)
+            $token = new Input('tokens', DType::Int64, [1, 'tokens']);
+            [$b, $t] = [1, $token->shape[1]];
+            $x = \Skein\tap($this->embedding($token), 'embed');   // [1, N, hidden]
+        } elseif ($embedInGraph && $slots) {
             $token = new Input('tokens', DType::Int64, ['batch', 'seq']);
             [$b, $t] = [$token->shape[0], $token->shape[1]];
             $x = \Skein\tap($this->embedding($token), 'embed');   // [B, T, hidden]
@@ -161,7 +178,9 @@ class Llama extends CausalLM
             if ($slots) $shape[0] = $slots;   // a pool: one row per slot
             $state[$name] = new Input($name, $dt, $shape);
         }
-        if ($slots) {   // per row: its position + 0 .. T-1, [B, 1, T] (against q, k [B, H, T, D])
+        if ($flat) {   // each token's own position, [1, 1, N]
+            $positions = new Reshape(new Input('tpos', DType::Int64, [1, 'tokens']), [1, 1, $t]);
+        } elseif ($slots) {   // per row: its position + 0 .. T-1, [B, 1, T] (against q, k [B, H, T, D])
             $positions = new Reshape(new Reshape($position, [$b, 1]) + new Arange(0, $t), [$b, 1, $t]);
         } else {
             $positions = $train ? new Iota(1, 0, $t) : new Reshape($position, [1]) + ($sym ? new Arange(0, $t) : new Iota(1, 0, $t));       // [T]
@@ -189,7 +208,7 @@ class Llama extends CausalLM
         $out = [];
         $attnScale = isset($c['attention_multiplier']) ? (float)$c['attention_multiplier'] : null;   // (Granite)
         $rm = (float)($c['residual_multiplier'] ?? 1.0);   // (Granite: every block's output scaled before it is added)
-        $layer = function (Expression $x, string $p, int $l) use ($rm, $attnScale, $b, $t, $h, $hk, $d, $eps, $theta, $pairs, $scaling, $positions, $position, $slotsIn, $docMask, $train, &$state, &$out): Expression {
+        $layer = function (Expression $x, string $p, int $l) use ($rm, $attnScale, $b, $t, $h, $hk, $d, $eps, $theta, $pairs, $scaling, $positions, $position, $slotsIn, $startsIn, $docMask, $train, &$state, &$out): Expression {
             $r = $x;
             $n = $this->label(new RmsNorm($x, $this->w($p . 'input_layernorm.weight'), $eps, castBeforeScale: true), $l, 'attn_norm');
             if ($this->weights->has($this->real($this->prefix . $p . 'self_attn.qkv_proj.weight')) || $this->weights->has($this->real($this->prefix . $p . 'self_attn.qkv_proj.qweight'))) {   // one product for q, k and v (Phi-3)
@@ -216,7 +235,7 @@ class Llama extends CausalLM
             } else {
                 $q = new Reshape(new Permute(new Rope($q, $positions, $theta, 0, $pairs, $scaling), [0, 2, 1, 3]), [$b, $t, $h * $d]);
                 $k = new Reshape(new Permute(new Rope($k, $positions, $theta, 0, $pairs, $scaling), [0, 2, 1, 3]), [$b, $t, $hk * $d]);
-                $a = new AttentionKv($q, $this->toCache($k), $this->toCache($v), $state["k.$l"], $state["v.$l"], $position, $h, $hk, $attnScale, 0, $this->cacheLayout, $slotsIn);   // [B,T,h*d]; the caches are written in place where the backend can
+                $a = new AttentionKv($q, $this->toCache($k), $this->toCache($v), $state["k.$l"], $state["v.$l"], $position, $h, $hk, $attnScale, 0, $this->cacheLayout, $slotsIn, starts: $startsIn);   // [B,T,h*d]; the caches are written in place where the backend can
                 [$out["out.k.$l"], $out["out.v.$l"]] = [$a->kCache, $a->vCache];
             }
             $ao = $this->label($this->linear($this->label($a, $l, 'attention'), $p . 'self_attn.o_proj'), $l, 'attn');
@@ -243,7 +262,10 @@ class Llama extends CausalLM
         if (!$head) {
             return $this->describe(new Graph($out));
         }
-        if ($sym) {   // the last token's logits only (the batch form: one row of logits per sequence); the last valid one's (padded(): validIn)
+        if ($flat) {   // each sequence's last token's logits (vLLM's logits_indices): [R, hidden]
+            $x = new Take(new Reshape($x, [$t, $this->hiddenSize()]), new Input('last', DType::Int64, [$flat]), 0);
+            $t = $flat;
+        } elseif ($sym) {   // the last token's logits only (the batch form: one row of logits per sequence); the last valid one's (padded(): validIn)
             $x = $this->validIn !== null ? $this->takeFrom($x, $this->validIn - 1, 1, $b, [$this->hiddenSize()]) : new Take($x, new Reshape($t - 1, [1]), 1);
             $t = $slots ? $b : 1;
         }
