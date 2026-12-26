@@ -199,6 +199,10 @@ t('qwen4exp: placed on its one device (the sizing probe), the step graph is plan
         $st = $pp->placement($one, $in)['stages'];
         check(count($st) === 1 && $st[0]['target'] === 'ggml:ggml-cuda:0', 'the probe is one stage on the card (' . implode(', ', array_column($st, 'target')) . ')');
         $pw = (int)($st[0]['weights'] ?? -1);
+        // (the report's weights are the device's: the lookup tables stay in host memory; the plans' own count of what they uploaded is the figure to meet)
+        $up = 0;
+        foreach ($pc->stats($one)['plans'] as $pl) $up += (int)($pl['backend_info']['weights_uploaded'] ?? 0);
+        check($up > 0 && abs($pw - $up) <= 4096, "its weights are what the compiled plan uploaded, within 4 KB: $pw against $up bytes");
         check(abs($pw - $w) < min($tables ?: [0]), "its weights are the compiled program's, the tables off the card: $pw against $w bytes (the smaller table " . min($tables ?: [0]) . ')');
     } finally {
         @unlink($f);

@@ -721,7 +721,9 @@ final class Generator
                     $in ??= $tmp;
                     $g = $pad->withDimensions(['batch' => $slots, 'seq' => $seq]);
                     $in->add($g, ...['numerics' => $this->model->numerics] + $this->model->graphSettings());
-                    $inputs = $this->slotPlanInputs($slots);
+                    // (pools of one slot: the piece's activations do not depend on the pools' rows (the same figures with 4 slots' pools or 1), and pools of
+                    // $slots slots were host memory of their size touched by the placement: 750 MB for 32 slots of 32768, issue #24)
+                    $inputs = $this->slotPlanInputs(1);
                     unset($inputs['embeds']);
                     $inputs['tokens'] = (new Buffer(8 * $seq))->view(DType::Int64, [1, $seq]);
                     $inputs['valid'] = self::scalar($seq);
