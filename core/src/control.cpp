@@ -867,6 +867,12 @@ sk_status ctl_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const s
 	o.async_min_ns = INT64_MAX;
 	sk_status s = sk_run(pl->last, b.data(), b.size(), &o, out);
 	if (s != SK_OK) return s;
+	/* waited for here: async_min_ns alone does not make the run synchronous. A run whose lease waits (the device's memory or its turn is not there
+	 * yet, as under another process's load) or that is queued in a batch comes back unfinished, bound to the values of `mine`, which are freed
+	 * when this returns: it then read freed tensors when it started (control.phpt's intermittent segfault in view_of(), at its alias of an input).
+	 * A failure stays the job's, as a run's does */
+	sk_job_state js;
+	(void)sk_job_wait(*out, -1, &js);
 	ctl_own_results(*out, [&](const DLManagedTensorVersioned *t) -> DLManagedTensorVersioned * {
 		for (auto &kv : mine) if (kv.second.get() == t) return view_of(t, tv_release, new TV(kv.second));
 		return nullptr;

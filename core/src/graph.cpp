@@ -3237,12 +3237,20 @@ sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorV
 	auto failed = [&](sk_status s) { for (uint32_t i = 0; i < nc; i++) if (*wrote) outs[i] = nullptr; *wrote = false; return s; };
 	clear_error();
 	/* (round 97) an input on a device other than the plan's: copied to host memory for this run (the backend uploads it), as the placement moves
-	 * tensors between devices; counted for explain(). Such a run is not deferred: the copies live until it returns */
+	 * tensors between devices; counted for explain(). Such a run is not deferred: the copies live until it returns. They stand in rp.ins for the run
+	 * only: on return rp.ins holds the caller's tensors again. Before, it kept the freed copies, and the job's result for an output that is an input
+	 * was a view of a freed tensor (job_finish(): control.phpt's intermittent segfault in view_of(), its parts run on a device other than their
+	 * inputs' when the GPU was short of memory; without the crash, the result read freed memory) */
 	std::vector<DLManagedTensorVersioned *> moved;
-	struct FreeMoved { std::vector<DLManagedTensorVersioned *> &v; ~FreeMoved() { for (auto *m : v) m->deleter(m); } } free_moved{ moved };
+	struct FreeMoved {
+		std::vector<DLManagedTensorVersioned *> &v;
+		std::vector<const DLManagedTensorVersioned *> &ins, orig;
+		~FreeMoved() { if (!v.empty()) ins = orig; for (auto *m : v) m->deleter(m); }
+	} free_moved{ moved, rp.ins, {} };
 	if (!builtin && c->dev_type >= 0)
 		for (const DLManagedTensorVersioned *&in : rp.ins) {
 			if (!in || device_is_host(in->dl_tensor.device) || (in->dl_tensor.device.device_type == c->dev_type && in->dl_tensor.device.device_id == c->dev_id)) continue;
+			if (moved.empty()) free_moved.orig = rp.ins;
 			DLManagedTensorVersioned *h = nullptr;
 			if (sk_transfer(nullptr, in, "cpu", &h) != SK_OK) return failed(last_status());
 			moved.push_back(h);
