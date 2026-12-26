@@ -342,6 +342,17 @@ t('generator: without a pause target the pass times are not read while others de
  * host Buffers that are moved. Every slot's pools were in host memory at once while a model loaded: 32 slots of Qwen3.8-27B (context 10240), 26 GB,
  * killed under MemoryMax=20G. Here the tiny model with 16 slots of 16384 tokens on a GPU: the most the process held (VmHWM) grows by a fraction of
  * the pools' size, and the tokens are those of the model on ggml-cpu */
+/* (compiler 4, regression) reset() on a Generator of slot pools copied one sequence's fresh state over the pools ("the source has shape [1, 2, 256,
+ * 16], but the tensor to write it to has shape [5, 2, 256, 16]"). With slots every generate() is a sequence of its own: reset() changes nothing */
+t('generator: reset() of a Generator with slot pools is allowed and changes no tokens (ggml-cpu)', function () {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
+    $m = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', project: new Skein\Project(['ggml-cpu:0'], backend: 'ggml'), slots: 4);
+    $g = new Skein\models\Generator($m, 256, ['backend' => 'ggml', 'device' => 'ggml-cpu:0']);
+    $a = iterator_to_array($g->generate([7, 8, 9, 10], 6), false);
+    $g->reset();
+    check(iterator_to_array($g->generate([7, 8, 9, 10], 6), false) === $a, 'the same tokens after reset()');
+});
+
 t('generator: slot pools are made on their device, not in host memory first (issue #24)', function () {
     $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-cpu')))[0] ?? null;
     $hwm = fn() => (int)preg_replace('/\D/', '', explode("\n", (string)strstr((string)@file_get_contents('/proc/self/status'), 'VmHWM'))[0]) >> 10;

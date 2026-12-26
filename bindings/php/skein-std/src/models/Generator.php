@@ -1613,6 +1613,7 @@ final class Generator
     {
         $this->position = 0;
         $this->ropeOffset = 0;
+        if ($this->slots > 0) return;   // (slot pools: every generate() is a sequence of its own from position 0 in a free slot; none is held between them)
         if ($this->device && $this->io === null && $this->mtpK === 0 && $this->slots === 0) {
             // the states are zeroed by a run of the model's project, in its turn (a copy to the device would wait, blocking every fiber, for
             // the run in flight there). (ternary round 2) Every model on a device, not only one in a project of its own: a copy per state
