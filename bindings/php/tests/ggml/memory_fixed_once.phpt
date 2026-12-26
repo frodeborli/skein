@@ -23,7 +23,7 @@ $card = function (): float {
 $K = 2048; $M = 4096;
 $W = Buffer::fromString(str_repeat(pack('v', 0x3400), $K * $K))->view(DType::Float16, [$K, $K]);
 $in = ['x' => Buffer::fromString(str_repeat(pack('f', 0.0), $K * $M))->view(DType::Float32, [$M, $K])];
-$p = new Project(backend: 'auto', options: ['devices' => ['ggml:ggml-cuda:0']]);
+$p = new Project(['ggml:ggml-cuda:0']);
 $gs = [];
 foreach (['a' => Exp::class, 'b' => \Skein\Tanh::class] as $n => $op) {
     $gs[$n] = new Graph(['y' => new MatMul(new $op(new Input('x', DType::Float32, [$M, $K])), $W)]);
