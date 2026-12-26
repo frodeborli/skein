@@ -53,6 +53,19 @@ echo "the first compiled: ", $a->done() ? 'yes' : 'no', "; the cancelled one: ";
 try { $b->wait(); echo "no error\n"; } catch (Throwable $e) { echo get_class($e), ": ", $e->getMessage(), "\n"; }
 $p->compute($g, $in(32));
 echo "compiles: ", bgt_stats()['compiles'] - $c1, "\n";
+
+// a run that waits for its plan goes before compiles asked ahead (the 35B's first decode step waited behind five queued piece sizes): three
+// shapes queued ahead (1 s each), then a run of a new shape in a fiber: it waits for the compile in progress and its own, about 2 s, not 4
+$ahead = [$p->compileInBackground($g, $in(16)), $p->compileInBackground($g, $in(17)), $p->compileInBackground($g, $in(18))];
+usleep(100000);   // (the first has begun)
+setup_async(fn($s) => Fiber::suspend($s));
+$t2 = hrtime(true);
+$f = new Fiber(fn() => $ok($p->compute($g, $in(19))[0], 19));
+for ($s = $f->start(); !$f->isTerminated(); $s = $f->resume()) { $r = [$s]; $w = $e = null; stream_select($r, $w, $e, 30); }
+$waited = (hrtime(true) - $t2) / 1e6;
+echo "the run went before the compiles asked ahead: ", $f->getReturn() && $waited < 2700 ? 'yes' : "no ($waited ms)", "\n";
+foreach ($ahead as $x) $x->wait();
+\Skein\reset_async();
 ?>
 --EXPECT--
 every result right: yes
@@ -62,3 +75,4 @@ compiles for the new shape: 1
 returned at once: yes
 the first compiled: yes; the cancelled one: Error: cancelled before its plan was compiled
 compiles: 1
+the run went before the compiles asked ahead: yes

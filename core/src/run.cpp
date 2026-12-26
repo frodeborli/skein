@@ -2050,8 +2050,12 @@ void compile_loop()
 			CompileQueue &c = cqs();
 			std::unique_lock<std::mutex> l(c.mu);
 			c.cv.wait(l, [&] { return !c.q.empty(); });
-			t = c.q.front();
-			c.q.pop_front();
+			/* a run waiting for its plan before any compile asked ahead (sk_graph_compile_async(): a Generator's piece sizes): FIFO within each.
+			 * On the 35B, 16 streams' first decode step waited behind five queued piece sizes (TTFT 51 s against 14 s compiling on the caller) */
+			auto it = std::find_if(c.q.begin(), c.q.end(), [](const std::shared_ptr<sk::CompileTask> &x) { return !x->only; });
+			if (it == c.q.end()) it = c.q.begin();
+			t = *it;
+			c.q.erase(it);
 		}
 		{
 			std::lock_guard<std::mutex> l(t->mu);
