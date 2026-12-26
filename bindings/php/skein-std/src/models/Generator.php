@@ -259,7 +259,10 @@ final class Generator
         // rows): CausalLM::stateDtypeFor(). It was Float16 for slot pools on ggml-cuda only, and the option gdn_state chose
         if (isset($options['gdn_state'])) throw new \ValueError("The Generator option gdn_state is gone: the recurrent states' dtype follows the model's numerics (CausalLM::stateDtypeFor(); 'exact' keeps Float32)");
         $stateAt = isset($options['devices']) ? (is_int(array_key_first($options['devices'])) ? $options['devices'][0] : array_key_first($options['devices'])) : ($dev0 !== null ? "$backend:$dev0" : null);
-        if ($stateAt !== null && $model->stateDtype() === DType::Float32) $model = $model->withStateDtype($model->stateDtypeFor($stateAt));
+        // One sequence without slots stays Float32: ggml's path casts its state at every step there (measured, cleanup 8d, Qwen3.5-0.8B BF16 on black,
+        // one sequence, 128 tokens, median of 5: ggml-cuda 366.7 tok/s Float32 against 339.1 Float16, ggml-cpu 19.0 against 17.9; with 2 slots
+        // 325.3 against 324.4 and 18.6 against 18.5)
+        if ($stateAt !== null && $model->setting('slots') !== null && $model->stateDtype() === DType::Float32) $model = $model->withStateDtype($model->stateDtypeFor($stateAt));
         $this->model = $model;
         $this->embedInGraph = $options['embedInGraph'] ?? true;
         if (!$this->embedInGraph) {

@@ -245,7 +245,7 @@ t('slot pools in host memory written in place (computeInto() with each pool as i
     }
 });
 
-t('round 93: the recurrent states in Float16 (CausalLM::withStateDtype(), read into Float32, advanced in Float32, stored rounded): the step graph on every ggml device in place gives the reference backend\'s tokens over the same Float16 states; the Generator holds them in Float16 wherever the model\'s numerics resolve to other than \'exact\' on the device (cleanup 8d: every device, with or without slots), in Float32 under \'exact\'; the option gdn_state is gone', function () {
+t('round 93: the recurrent states in Float16 (CausalLM::withStateDtype(), read into Float32, advanced in Float32, stored rounded): the step graph on every ggml device in place gives the reference backend\'s tokens over the same Float16 states; the Generator holds them in Float16 wherever the model\'s numerics resolve to other than \'exact\' on the device (cleanup 8d: every device, for slot pools; one sequence without slots Float32), in Float32 under \'exact\'; the option gdn_state is gone', function () {
     if (!isset(Skein\backends()['ggml'])) { echo "     (skipped: no ggml backend)\n"; return; }
     $m = mload(__DIR__ . '/data/qwen3_5-tiny', 'ggml')->withStateDtype(DType::Float16);
     $spec = $m->stateSpec(32);
@@ -274,15 +274,16 @@ t('round 93: the recurrent states in Float16 (CausalLM::withStateDtype(), read i
         $got = $run('ggml', ['device' => $d['name']]);
         check($got === $want, "{$d['name']}: " . json_encode($got) . ' want ' . json_encode($want));
     }
-    // (cleanup 8d) the Generator's choice follows the numerics libskein resolves for the device (Skein\numerics()), on every device, with slots
-    // or without: Float16 where they are not 'exact' (it was Float16 for slot pools on ggml-cuda only, and the option gdn_state chose)
+    // (cleanup 8d) the Generator's choice for slot pools follows the numerics libskein resolves for the device (Skein\numerics()), on every device:
+    // Float16 where they are not 'exact' (it was Float16 for slot pools on ggml-cuda only, and the option gdn_state chose); one sequence without
+    // slots stays Float32
     $dir = __DIR__ . '/data/qwen3_5-tiny';
     $dt = fn($m, $dev, $o = []) => (new Skein\models\Generator($m, 64, ['backend' => 'ggml', 'device' => $dev] + $o))->model->stateDtype()->name;
     foreach (Skein\backends()['ggml'] as $dev) {
         $num = Skein\numerics('auto', "ggml:$dev");
         $want = $num === 'exact' ? 'Float32' : 'Float16';
         check($dt(mload($dir, 'ggml', slots: 2), $dev) === $want, "$dev, slots, numerics 'auto' resolved '$num': $want");
-        check($dt(mload($dir, 'ggml'), $dev) === $want, "$dev, no slots: $want");
+        check($dt(mload($dir, 'ggml'), $dev) === 'Float32', "$dev, one sequence without slots: Float32 (ggml casts it at every step there: slower in Float16)");
         check($dt(mload($dir, 'ggml', slots: 2)->withNumerics('exact'), $dev) === 'Float32', "$dev, numerics 'exact': Float32");
         check(Skein\numerics('auto', "ggml:$dev", 'accuracy') === 'exact', "$dev: 'auto' under prefer 'accuracy' is exact");
         if ($dev === 'ggml-cpu:0') check($want === 'Float16', "ggml-cpu (integer products of Q8_1 activations): Float16 under 'auto'");

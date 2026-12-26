@@ -205,7 +205,7 @@ abstract class CausalLM
      * (round 93; cleanup 8d: every model's) The dtype of the model's recurrent states (Qwen3_5's gated delta rule layers, stateSpec()'s ssm.*; a
      * model without recurrent states ignores it): Float32, or Float16 (withStateDtype()). A Float16 state is read into Float32, advanced in Float32
      * and stored rounded to Float16 after each run (the arithmetic is Float32 either way). It is a numerics choice: stateDtypeFor() gives Float16
-     * where the model's numerics resolve to other than 'exact' on the device the states live on (the Generator applies it)
+     * where the model's numerics resolve to other than 'exact' on the device the states live on (the Generator applies it to slot pools)
      */
     protected DType $stateDtype = DType::Float32;
 

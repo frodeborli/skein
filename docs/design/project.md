@@ -104,7 +104,9 @@ Not implied by prefer: `batching` (`'dynamic'`), `max_batch` (8), `max_batch_tok
 **Recurrent states in Float16 (round 93; cleanup 8d).** skein-std's Generator holds a model's recurrent states (Qwen3.5's gated delta rule
 layers) in Float16 wherever the model's numerics resolve to other than `'exact'` on the device the states live on (`Skein\numerics()`:
 `'auto'` under prefer `'speed'` and `'mixed'` are `'mixed'` on a device with integer products of Q8_1 activations, ggml-cuda and ggml-cpu),
-with or without slots; `'exact'` keeps Float32 (`CausalLM::stateDtypeFor()`). It is a numerics choice, not a device one: until cleanup 8d it
+for slot pools; `'exact'` keeps Float32 (`CausalLM::stateDtypeFor()`). One sequence without slots stays Float32: ggml's path casts its
+state at every step there (Qwen3.5-0.8B on black, one sequence: ggml-cuda 366.7 tok/s in Float32 against 339.1 in Float16, ggml-cpu 19.0
+against 17.9; with 2 slots level). It is a numerics choice, not a device one: until cleanup 8d it
 was Float16 for slot pools on ggml-cuda only, and the option `gdn_state` chose. `gated_delta_rule` with a Float16 state reads it into Float32, computes in Float32 and
 stores the new state rounded to Float16: one rounding of the state a run. vLLM makes the same choice. Measured on the 27B (STATUS.md, round
 93): Float16 states first differ from Float32 at tokens 792 to 2110 of 2304 (one of four sequences not at all), inside the spread of two
