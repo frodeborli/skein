@@ -594,13 +594,16 @@ final class Generator
     {
         if (!isset($opts['devices']) && $this->device === null) return ['slots' => $setting === null || $setting === 'auto' ? 1 : (int)$setting, 'max_batch_tokens' => 4096, 'stages' => 1];
         // (one device: placed over it and the host, which takes what the device's backend does not run, as the step graph's own plan does; the
-        // device's figures alone count. A placement, so that the project's budget on the device is its cap)
+        // device's figures alone count. A placement, so that the project's budget on the device is its cap. The reference backend only where those
+        // two cannot place the step graph (an integer hash's product, which a run gives the lookup front): listed always, it was a target the step
+        // graph never has, and with device speeds that made a one-token run cheaper there (ggml-cpu's run cost learned under load, 6.7 ms) the
+        // one-token probe went to reference:cpu, the device had no figures and max_batch_tokens fell to its floor of 64 for every model)
         $place = $opts;
         $only = null;
         if (!isset($place['devices'])) {
             $only = $backend . ':' . $this->device->name;
             $host = in_array('ggml-cpu:0', \Skein\backends()['ggml'] ?? [], true) ? 'ggml:ggml-cpu:0' : 'reference:cpu';
-            $place['devices'] = array_values(array_unique([$only, $host, 'reference:cpu']));   // (the reference backend last: what no plugin runs, an integer hash's product)
+            $place['devices'] = array_values(array_unique([$only, $host]));
             unset($place['device']);
         }
         // (the project's own settings too: its prefer and precisions decide the numerics and the decompositions, so what each device runs)
@@ -608,15 +611,18 @@ final class Generator
         $own = fn(string $k) => ($set[$k]['source'] ?? '') === 'new Project()' ? $set[$k]['value'] : null;
         $mk = fn($devices, array $place) => new \Skein\Project($devices, prefer: $own('prefer'), matmulPrecision: $own('matmul_precision'), numerics: $own('numerics'),
             deterministic: $own('deterministic'), fusedKernels: $own('fused_kernels'), backend: $backend, options: $place);
-        $tmp = $mk($set['devices']['value'] ?? [], $place);
-        // (memory limits are guidance: a cap or a budget is for what stays, the weights and the pools; a run's activations are given back after it,
-        // PlacementMemoryTest) the room for a run's tokens is the devices' without the caps
-        $free = $place;
-        if (isset($free['devices'])) $free['devices'] = array_map(fn($k, $v) => is_int($k) ? $v : $k, array_keys($free['devices']), $free['devices']);
-        $tmpFree = $mk(is_string($set['devices']['value'] ?? null) ? preg_replace('/=[^,]*/', '', $set['devices']['value']) : [], $free);
+        $made = function (array $place) use ($mk, $set) {
+            $tmp = $mk($set['devices']['value'] ?? [], $place);
+            // (memory limits are guidance: a cap or a budget is for what stays, the weights and the pools; a run's activations are given back after it,
+            // PlacementMemoryTest) the room for a run's tokens is the devices' without the caps
+            $free = $place;
+            if (isset($free['devices'])) $free['devices'] = array_map(fn($k, $v) => is_int($k) ? $v : $k, array_keys($free['devices']), $free['devices']);
+            return [$tmp, $mk(is_string($set['devices']['value'] ?? null) ? preg_replace('/=[^,]*/', '', $set['devices']['value']) : [], $free)];
+        };
+        [$tmp, $tmpFree] = $made($place);
         // (tp round 2) bounded to that one row: unbounded, its sequence was planned at the cache's length, and every stage was charged a whole-cache
         // prompt's activations (1.53 GB each for Llama-3.1-8B over three L4s: no slots fitted 3 x 6 GB)
-        $probe = function (int $seq, ?\Skein\Project $in = null) use ($tmp) {
+        $probe = function (int $seq, ?\Skein\Project $in = null) use (&$tmp) {
             $in ??= $tmp;
             $one = $this->model->decoder($this->cacheLen, $this->embedInGraph, $this->sampleK, 1)->withDimensions(['batch' => 1, 'seq' => $seq]);
             $in->add($one, ...['numerics' => $this->model->numerics] + $this->model->graphSettings());
@@ -638,7 +644,14 @@ final class Generator
             }
             return $dev;
         };
-        $one = $per($probe(1));
+        try {
+            $one = $per($probe(1));
+        } catch (\ValueError $e) {
+            if ($only === null || !preg_match('/No target of the placement can run|cannot run this graph/', $e->getMessage())) throw $e;   // (what the device and the host do not run)
+            $place['devices'][] = 'reference:cpu';
+            [$tmp, $tmpFree] = $made($place);
+            $one = $per($probe(1));
+        }
         $freeOf = array_map(fn($d) => $d['available'], $per($probe(1, $tmpFree)));   // (per device: what it has for a plan without the caps)
         $n = max(2, min(64, $this->cacheLen));
         $many = $per($probe($n));

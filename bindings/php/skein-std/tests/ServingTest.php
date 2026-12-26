@@ -21,11 +21,25 @@ t('generator: the default max_batch_tokens is the placement\'s from the start; a
     };
     [$b1, $a1, , $t1] = $run('1G');
     [$b4, $a4, $c4, $t4, $z4] = $run('4M');
-    check($b4 >= 64 && $b4 === $b1, "the same tokens a run under both budgets: $b4 at 4 MB, $b1 at 1 GB");
+    check($b4 > 64 && $b4 === $b1, "the same tokens a run under both budgets, above the floor: $b4 at 4 MB, $b1 at 1 GB");
     check($a1 === $b1 && $a4 === $b4, "the same after a prompt ran: $a1, $a4");
     check($c4 === min(1024, 256, $a4), "the prompt's chunk follows it: $c4 (1,024 asked, maxLen 256)");
     check(($z4['max_batch_tokens'] ?? null) === $b4 && ($z4['room'] ?? 0) > 0 && ($z4['token_bytes'] ?? 0) > 0, 'memory() says the sizing: ' . json_encode($z4));
     check($t4 === $t1, 'the same tokens');
+});
+
+/* (cleanup 5 fix) the sizing's probe is the step graph as it runs: placed where the step graph is. It was placed over the device, the host and
+ * the reference backend, a list of its own: with device speeds that made a one-token run cheaper on reference:cpu (a ggml-cpu run cost learned
+ * under load, 6.7 ms), the one-token probe of qwen3_5-tiny ran there, the device had no figures and max_batch_tokens fell to its floor of 64 for
+ * every model (the 35B on the 3090 too: 64-token prefill passes, half the speed) */
+t('generator: the sizing is that of the step graph\'s own placement, above the floor (ggml-cpu)', function () {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
+    $m = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', project: new Skein\Project(), slots: 2);
+    $g = new Skein\models\Generator($m, 256, ['backend' => 'ggml', 'device' => 'ggml-cpu:0']);
+    $z = $g->memory()['sizing'];
+    $where = (fn() => array_values(array_unique(array_map(fn($st) => $st['target'], array_filter($this->project->placement($this->graph, $this->slotPlanInputs($this->slots))['stages'], fn($st) => empty($st['host_in_place']))))))->call($g);
+    check(array_keys($z['devices']) === ['ggml:ggml-cpu:0'] && $where === ['ggml:ggml-cpu:0'], 'the probe and the step graph on ggml-cpu: ' . json_encode(array_keys($z['devices'])) . ', ' . json_encode($where));
+    check($z['max_batch_tokens'] > 64 && $g->maxBatchTokens === $z['max_batch_tokens'], "above the floor: {$z['max_batch_tokens']}");
 });
 
 /* ternary round 12 (issue #7): a prompt runs in pieces of a bounded set of sizes (a chunk, multiples of 64, the rest under 64), each a plan
