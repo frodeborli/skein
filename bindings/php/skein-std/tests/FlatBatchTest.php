@@ -4,8 +4,8 @@ use function Skein\models\load;
 
 /** (compiler 4, item 1+4) a model's flat decoder (flatDecoder(): every sequence's tokens in one row) against its slot decoder (decoder() with
  *  slots, one sequence a call): two sequences of 7 and 3 prompt tokens in slots 1 and 3 of 5, padding rows at the spare slot 4, then three
- *  decode steps of both together. Returns the largest difference of the logits */
-function flat_against_slots(Skein\models\CausalLM $m, Skein\Project $p): float
+ *  decode steps of both together. Returns the largest difference of the logits. $padSlot: the padding rows' slot (default the spare one) */
+function flat_against_slots(Skein\models\CausalLM $m, Skein\Project $p, ?int $padSlot = null): float
 {
     [$R, $P, $max] = [4, 5, 32];
     $flat = $m->flatDecoder($max, $R, $P)->withDimensions(['tokens' => 16]);
@@ -22,7 +22,7 @@ function flat_against_slots(Skein\models\CausalLM $m, Skein\Project $p): float
             foreach ($s['toks'] as $i => $t) { $toks[] = $t; $tpos[] = $s['pos'] + $i; }
             $pos[] = $s['pos']; $sl[] = $s['slot']; $st[] = count($toks); $last[] = count($toks) - 1;
         }
-        for ($r = count($seqs); $r < $R; $r++) { $pos[] = 0; $sl[] = $P - 1; $st[] = count($toks); $last[] = 0; }
+        for ($r = count($seqs); $r < $R; $r++) { $pos[] = 0; $sl[] = $padSlot ?? $P - 1; $st[] = count($toks); $last[] = 0; }
         $N = count($toks);
         $res = array_combine(array_keys($flat->outputs), $p->compute($flat, ['tokens' => I($toks, [1, $N]), 'tpos' => I($tpos, [1, $N]), 'positions' => I($pos), 'slots' => I($sl), 'starts' => I($st), 'last' => I($last)] + $sf));
         $lf = $host($res['logits']);
@@ -43,7 +43,20 @@ function flat_against_slots(Skein\models\CausalLM $m, Skein\Project $p): float
 foreach (['reference', 'ggml'] as $backend) {
     t("flat batch (compiler 4, item 1+4): llama-tiny's flat decoder of two sequences (7 and 3 prompt tokens, then three decode steps together) gives each sequence the logits its own slot decoder gives, on $backend", function () use ($backend) {
         $p = $backend === 'reference' ? Skein\internal\reference() : new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0']);
-        $d = flat_against_slots(load(__DIR__ . '/data/llama-tiny', project: $p), $p);
+        $d = flat_against_slots(load(__DIR__ . '/data/llama-tiny', project: $p, settings: $backend === 'ggml' ? ['matmulPrecision' => 'high'] : []), $p);
         check($d <= 1e-5, sprintf('largest difference %.2e', $d));
+    });
+    t("flat batch (compiler 4, item 1+4): the padding rows point at the pools' spare row; pointed at a real sequence's slot, their unchanged write-back undoes that sequence's own (its logits go wrong), on $backend", function () use ($backend) {
+        $p = $backend === 'reference' ? Skein\internal\reference() : new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0']);
+        $m = load(__DIR__ . '/data/llama-tiny', project: $p, settings: $backend === 'ggml' ? ['matmulPrecision' => 'high'] : []);
+        $spare = flat_against_slots($m, $p);
+        $bad = flat_against_slots($m, $p, 1);
+        check($spare <= 1e-5 && $bad > 1e-2, sprintf('spare row %.2e, at slot 1 %.2e', $spare, $bad));
+    });
+    t("flat batch (compiler 4, item 1+4): qwen3_5-tiny's flat decoder (gated delta rule, short convolution and attention layers over the flat batch) gives each sequence the logits its own slot decoder gives, on $backend", function () use ($backend) {
+        $p = $backend === 'reference' ? Skein\internal\reference() : new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0']);
+        $d = flat_against_slots(load(__DIR__ . '/data/qwen3_5-tiny', project: $p, settings: $backend === 'ggml' ? ['matmulPrecision' => 'high'] : []), $p);   // (ggml: Float32 products, as ModelsTest's mload())
+        // (ggml: the slot decoder's own gated delta rule is ggml's, 7.58e-4 from the reference's on these steps; the flat decoder's is the decomposition)
+        check($d <= ($backend === 'ggml' ? 1e-3 : 1e-4), sprintf('largest difference %.2e', $d));
     });
 }

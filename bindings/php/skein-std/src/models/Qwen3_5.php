@@ -160,12 +160,15 @@ class Qwen3_5 extends CausalLM
     protected int|Expression $rows = 1;
     protected ?Input $slotsIn = null;
     protected ?Input $positionsIn = null;
+    /** (compiler 4, item 1+4) the flat token batch while it is built (flatDecoder()): the sequences' rows R and their starts [R + 1]; 0 and null otherwise */
+    protected int $flatRows = 0;
+    protected ?Input $startsIn = null;
 
     /** a recurrent state of a layer: the slots' rows of its pool in the batch form, zero for a row at position 0 (a new sequence starts from nothing) */
     protected function stateOf(array $state, string $name): Expression|Tensor
     {
         if ($this->slotsIn === null) return $state[$name];
-        $fresh = new Reshape(new Equal($this->positionsIn, 0), [$this->rows, ...array_fill(0, $state[$name]->ndim - 1, 1)]);
+        $fresh = new Reshape(new Equal($this->positionsIn, 0), [$this->flatRows ?: $this->rows, ...array_fill(0, $state[$name]->ndim - 1, 1)]);
         return new Where($fresh, $state[$name]->dtype === DType::Int64 ? new Full([], 0, DType::Int64) : 0.0, new Take($state[$name], $this->slotsIn, 0));   // (an integer state: Qwen4Exp's token history)
     }
 
@@ -202,7 +205,7 @@ class Qwen3_5 extends CausalLM
         [$mixed, $z, $b, $a] = $this->gdnInputs($x, $p, $nb, $t, $hv, $dv);                // [1,T,convDim], [1,T,hv,dv], [1,T,hv], [1,T,hv]
         // the short causal convolution over the last K tokens (the state holds K-1 of them), through silu
         $convIn = $this->stateOf($state, "conv.$l");
-        $conv = new CausalConv1d($mixed, $convIn, new Reshape($this->w($p . 'conv1d.weight'), [$convDim, $ck]), true);   // [1,T,convDim]
+        $conv = new CausalConv1d($mixed, $convIn, new Reshape($this->w($p . 'conv1d.weight'), [$convDim, $ck]), true, $this->startsIn);   // [1,T,convDim]
         $newConv = $conv->state;
         if ($this->validIn !== null) {   // (padded rows: the last K-1 valid inputs of [state; x], row b's from valid[b], as speculative() takes them after m + 1 tokens)
             $xin = new Permute($mixed, [0, 2, 1]);
@@ -230,7 +233,7 @@ class Qwen3_5 extends CausalLM
             $window = new Concat([$state["conv.$l"], new Permute($mixed, [0, 2, 1])], 2);    // [1,convDim,K-1+T]
             $defer = ['q' => $q, 'k' => $k, 'v' => $v, 'g' => $g, 'beta' => $beta, 'window' => $window];
         }
-        $core = new GatedDeltaRule($q, $k, $v, $g, $beta, $this->stateOf($state, "ssm.$l"));          // the key heads grouped over the value heads
+        $core = new GatedDeltaRule($q, $k, $v, $g, $beta, $this->stateOf($state, "ssm.$l"), starts: $this->startsIn);          // the key heads grouped over the value heads
         $s = $core->state;
         // gated RMSNorm: normalise over dv, scale by the weight (plain, not 1 + w), gate with silu(z), rounded once to the model's dtype
         $core = $this->cast(new RmsNorm($core, $this->weights->converted($this->prefix . $p . 'norm.weight', $f), $eps) * $this->gdnGate($this->cast($z, $f)), $this->dtype);
@@ -274,7 +277,7 @@ class Qwen3_5 extends CausalLM
      */
     protected function cachedAttention(int $l, Expression|Tensor $x, Expression $q, Expression $k, Expression $v, array $state, string $ck, $positions, $position, int $h, int $hk, int|Expression $t): array
     {
-        $a = new AttentionKv($q, $this->toCache($k), $this->toCache($v), $state["k.$ck"], $state["v.$ck"], $position, $h, $hk, null, 0, $this->cacheLayout, $this->slotsIn);
+        $a = new AttentionKv($q, $this->toCache($k), $this->toCache($v), $state["k.$ck"], $state["v.$ck"], $position, $h, $hk, null, 0, $this->cacheLayout, $this->slotsIn, starts: $this->startsIn);
         return [$a, $a->kCache, $a->vCache];
     }
 
@@ -418,6 +421,20 @@ class Qwen3_5 extends CausalLM
         return $this->describe(new Graph(['p' => $p, 'm' => $m, 'pm' => new Concat([$p, $m], 0), 'next.tokens' => new Concat([new Take($p, $m, 0), ...$drafts], 0), 'next.position' => $position + $m + 1] + $out));
     }
 
+    /** (compiler 4, item 1+4) the flat token batch's decoder: as Llama::flatDecoder() (tokens and tpos [1, N]; positions, slots [R], starts [R + 1], last [R]) */
+    public function flatDecoder(int $maxLen, int $rows, int $pool, int $sampleK = 0): Graph
+    {
+        if ($this->recipe || $this->validIn !== null) throw new \LogicException('flatDecoder(): not for a recipe or a padded decoder');
+        $this->flatRows = $rows;
+        try {
+            return $this->build($maxLen, null, true, true, $sampleK, false, $pool);
+        } finally {
+            $this->rows = 1;
+            $this->flatRows = 0;
+            $this->slotsIn = $this->positionsIn = $this->startsIn = null;
+        }
+    }
+
     public function decoder(int $maxLen, bool $embedInGraph = true, int $sampleK = 0, int $slots = 0): Graph
     {
         if ($this->recipe) return $this->recipeDecoder($maxLen, $embedInGraph, $sampleK, $slots, $this->stateDtype);
@@ -506,12 +523,19 @@ class Qwen3_5 extends CausalLM
     private function build(int $maxLen, ?int $t, bool $embedInGraph, bool $head, int $sampleK = 0, bool $train = false, int $slots = 0, bool $mrope = false, bool $ropeOffset = false): Graph
     {
         $sym = $t === null;   // decoder(): T symbolic, the logits of the last token
-        $position = $train ? null : ($slots ? new Input('positions', DType::Int64, ['batch']) : new Input('position', DType::Int64, [1]));
+        $flat = $this->flatRows;
+        $position = $train ? null : ($slots ? new Input('positions', DType::Int64, [$flat ?: 'batch']) : new Input('position', DType::Int64, [1]));
         if ($slots) {
-            $this->slotsIn = new Input('slots', DType::Int64, ['batch']);
+            $this->slotsIn = new Input('slots', DType::Int64, [$flat ?: 'batch']);
             $this->positionsIn = $position;
         }
-        if ($embedInGraph) {
+        if ($flat) {   // (the flat token batch: one row of every sequence's tokens)
+            $this->startsIn = new Input('starts', DType::Int64, [$flat + 1]);
+            $token = new Input('tokens', DType::Int64, [1, 'tokens']);
+            $this->rows = 1;
+            $t = $token->shape[1];
+            $x = $this->embedding($token);    // [1, N, hidden]
+        } elseif ($embedInGraph) {
             $token = new Input('tokens', DType::Int64, $slots ? ['batch', 'seq'] : [$t ?? 'seq']);
             if ($slots) {
                 $this->rows = $token->shape[0];
@@ -533,7 +557,9 @@ class Qwen3_5 extends CausalLM
             $state[$name] = $train ? new Full($shape, 0.0, $dt) : new Input($name, $dt, $shape);
         }
         [$d, $rd, $theta] = $this->rope();
-        if ($slots) {   // per row: its position + 0 .. T-1, [B, 1, T] (against q, k [B, H, T, D])
+        if ($flat) {   // each token's own position, [1, 1, N]
+            $positions = new Reshape(new Input('tpos', DType::Int64, [1, 'tokens']), [1, 1, $t]);
+        } elseif ($slots) {   // per row: its position + 0 .. T-1, [B, 1, T] (against q, k [B, H, T, D])
             $positions = new Reshape(new Reshape($position, [$this->rows, 1]) + new Arange(0, $t), [$this->rows, 1, $t]);
         } else {
             $positions = $train ? new Iota(1, 0, $t) : new Reshape($position, [1]) + ($sym ? new Arange(0, $t) : new Iota(1, 0, $t));     // [T]
@@ -567,7 +593,12 @@ class Qwen3_5 extends CausalLM
         if (!$head) {
             return $this->describe(new Graph($out));
         }
-        if ($sym) {   // the last token only: the last valid one (padded(): validIn)
+        if ($flat) {   // each sequence's last token (vLLM's logits_indices): [R, hidden]
+            $last = new Input('last', DType::Int64, [$flat]);
+            $x = new Take(new Reshape($x, [$t, $this->hiddenSize()]), $last, 0);
+            $pending = new Take(new Reshape($pending, [$t, $this->hiddenSize()]), $last, 0);
+            $t = $flat;
+        } elseif ($sym) {   // the last token only: the last valid one (padded(): validIn)
             if ($this->validIn !== null) {
                 $x = $this->takeFrom($x, $this->validIn - 1, 1, $this->rows, [$this->hiddenSize()]);
                 $pending = $this->takeFrom($pending, $this->validIn - 1, 1, $this->rows, [$this->hiddenSize()]);
