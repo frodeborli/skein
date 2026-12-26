@@ -450,7 +450,9 @@ t('generator: slot pools: a slot is reused by the next sequence; 7 concurrent se
     check(array_values(array_filter($first, fn($k) => $k >= 3)) === [3, 4, 5, 6], 'the waiting sequences start in the order they came: ' . json_encode($first));
     check($g->admitted === 14, 'every sequence took a slot, in both rounds');
     $st = $g->stats()['batching'];
-    if ($backend === 'ggml') check($st['enabled'] && $st['coalesced_calls'] > $st['coalesced_runs'], 'coalesced: ' . json_encode($st));
+    // (compiler 4, item 1+4) with the flat token batch the sequences share its passes: passes of several sequences' rows
+    $fl = $g->stats()['flat'] ?? null;
+    if ($backend === 'ggml') check($fl ? $fl['coalesced_passes'] > 0 && $fl['rows'] > $fl['passes'] : $st['enabled'] && $st['coalesced_calls'] > $st['coalesced_runs'], 'coalesced: ' . json_encode($fl ?? $st));
     check($g->stats()['plans'][0]['policy']['prefer'] === 'speed', 'the model\'s prefer');
     // a model loaded with two slots: two slots, and the same tokens
     $g2 = new Skein\models\Generator(mload($dir, $backend, slots: 2, settings: ['prefer' => 'speed']), 32, ['backend' => $backend]);

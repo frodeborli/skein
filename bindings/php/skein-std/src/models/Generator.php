@@ -213,7 +213,7 @@ final class Generator
         }
         if ($set && ($args = self::addArgs($set))) {
             $this->project->add($this->graph, ...$args);
-            foreach ([$this->mgraph, $this->ograph, $this->pgraph] as $side) if ($side) $this->project->add($side, ...$args);   // (widen round 3: the graphs of image prompts too; compiler round 4: of padded pieces)
+            foreach ([$this->mgraph, $this->ograph, $this->pgraph, $this->fgraph] as $side) if ($side) $this->project->add($side, ...$args);   // (widen round 3: the graphs of image prompts too; compiler round 4: of padded pieces)
         }
         $this->applied = $want;
         if ($this->slots > 0) $this->syncChunk();
@@ -314,7 +314,9 @@ final class Generator
             $one = count($plan['stages']) === 1 ? $at($plan['stages'][0]) : null;
             $this->device = $one;   // the small inputs and outputs: on the device of a one-stage plan, else in host memory
         } else {
-            $this->graph = $this->made(static fn(CausalLM $m, self $g) => $m->decoder($g->cacheLen, $g->embedInGraph, $g->sampleK), $backend, $opts);
+            // (compiler round 4) its tokens bounded by the prompt's chunk: libskein plans it once for every count up to that (a plan at the bound), not per length
+            $this->seqBound = max(1, min($maxLen, (int)($options['prefillChunk'] ?? 512)));
+            $this->graph = $this->made(static fn(CausalLM $m, self $g) => $m->decoder($g->cacheLen, $g->embedInGraph, $g->sampleK)->withDimensions(['seq' => $g->seqBound]), $backend, $opts);
         }
         foreach (array_keys($model->stateSpec($this->cacheLen)) as $k) {
             $stateDev[$k] = array_key_exists($k, $stateDev) ? $stateDev[$k] : $this->device;
@@ -452,6 +454,26 @@ final class Generator
 
     /** slot pools: the number of slots (0: none), the free ones (lowest first), the generate() calls waiting for one (first come first served) */
     private int $slots = 0;
+    /** (compiler 4, item 1+4) the pools' rows: the slots, and with the flat token batch one more, the spare row its padding points at */
+    private int $poolRows = 0;
+    /**
+     * (compiler 4, item 1+4) the flat token batch (CausalLM::flatDecoder(), vLLM's flat batch): the sequences' runs of the pools waiting (runFlat()), and
+     * one of them drives: each pass takes every sequence's next token that decodes, then prompt tokens up to the chunk, all in one row of one graph
+     * with one plan for every count (its tokens bounded: flatBound). Null: the model or setup has none (the step graph and padded pieces, as before)
+     */
+    private ?Graph $fgraph = null;
+    private ?Graph $fgraphOf = null;
+    private bool $flatMade = false;
+    private int $flatBound = 0;
+    /** @var list<object> */
+    private array $flatQueue = [];
+    private bool $flatDriving = false;
+    /** passes run and their tokens (stats()) */
+    private int $flatPasses = 0;
+    private int $flatTokens = 0;
+    /** the sequences' rows the passes ran, and the passes of more than one sequence */
+    private int $flatRows = 0;
+    private int $flatCoalesced = 0;
     private array $freeSlots = [];
     /** @var list<array{resource, resource}> */
     private array $slotWaiters = [];
@@ -471,9 +493,12 @@ final class Generator
     /** the statistics of the graph it runs (Project::stats(): its plans, dynamic batching), and 'placement_trial' when the devices were chosen by timing */
     public function stats(): array
     {
-        return $this->project->stats($this->graph) + ($this->trial ? ['placement_trial' => $this->trial] : [])
+        $st = $this->project->stats($this->graph);
+        if ($this->fgraph) $st['plans'] = array_merge($st['plans'] ?? [], $this->project->stats($this->fgraph)['plans'] ?? []);   // (compiler 4, item 1+4: the flat batch's plans with the step graph's)
+        return $st + ($this->trial ? ['placement_trial' => $this->trial] : [])
             + ($this->pgraph ? ['pieces' => ['sizes' => $this->pieceSizes, 'queued' => array_keys($this->pieceQueued), 'list' => $this->pieceList, 'compile_ms' => $this->pieceCompileMs, 'pass_ms' => $this->pieceMs]
-                + array_intersect_key($this->project->stats($this->pgraph), ['plans' => 1, 'batching' => 1]) + ['plans' => []]] : []);
+                + array_intersect_key($this->project->stats($this->pgraph), ['plans' => 1, 'batching' => 1]) + ['plans' => []]] : [])
+            + ($this->fgraph ? ['flat' => ['passes' => $this->flatPasses, 'tokens' => $this->flatTokens, 'rows' => $this->flatRows, 'coalesced_passes' => $this->flatCoalesced, 'bound' => $this->flatBound] + array_intersect_key($this->project->stats($this->fgraph), ['plans' => 1])] : []);
     }
 
     /** (round 103) the measured choice of devices: per candidate its tokens a second ('placed': the placement's own plan), the one taken, cached or not */
@@ -810,8 +835,12 @@ final class Generator
         // (compiler round 4, item 0) a model with a padded form on one device: prompts in chunks of 1,024 by default (pieces padded to a few compiled
         // sizes: a larger chunk costs no plans per length; max_batch_tokens, the sizing's, still bounds it); the padded graph is made with the step
         // graph (paddedGraph())
-        $this->padMade = !isset($opts['devices']) && $backend !== 'pjrt' && $this->embedInGraph ? [$this->model, $slots, $this->model->padded($this->cacheLen, true, $this->sampleK, $slots)] : null;
+        // (compiler 4, item 1+4) the flat token batch where the model has one, on one device or the default placement: its pools have a spare row
+        $this->flatMade = !isset($opts['devices']) && $backend !== 'pjrt' && $this->embedInGraph && $this->mtpK === 0 && method_exists($this->model, 'flatDecoder');
+        $this->poolRows = $slots + ($this->flatMade ? 1 : 0);
+        $this->padMade = !isset($opts['devices']) && $backend !== 'pjrt' && $this->embedInGraph ? [$this->model, $this->poolRows, $this->model->padded($this->cacheLen, true, $this->sampleK, $this->poolRows)] : null;
         if (!$chunkGiven && ($this->padMade[2] ?? null) !== null) $this->chunkAsked = 1024;
+        if ($this->flatMade) $this->padMade = null;   // (prompts go through the flat batch: no padded pieces)
         $this->slotsSetting = $setting;
         $this->slotArgs = [$backend, $opts];
         $this->slots = $slots;
@@ -833,21 +862,24 @@ final class Generator
             $mbt = (int)($this->source->setting('maxBatchTokens') ?? $opts['max_batch_tokens'] ?? $this->defaults['max_batch_tokens'] ?? 0);
             if ($mbt > 0) $this->seqBound = max(1, min($this->seqBound, intdiv($mbt, $slots)));
         }
-        $this->graph = $this->made(static fn(CausalLM $m, self $g) => $m->decoder($g->cacheLen, $g->embedInGraph, $g->sampleK, $g->slots)->withDimensions(['batch' => $g->slots, 'seq' => $g->seqBound]), $backend, $opts); $this->frontless = null;
+        $this->graph = $this->made(static fn(CausalLM $m, self $g) => $m->decoder($g->cacheLen, $g->embedInGraph, $g->sampleK, $g->poolRows)->withDimensions(['batch' => $g->slots, 'seq' => $g->seqBound]), $backend, $opts); $this->frontless = null;
         $spec = [];
         foreach ($this->model->stateSpec($this->cacheLen) as $name => [$dt, $shape]) {
-            $shape[0] = $slots;
+            $shape[0] = $this->poolRows;
             $spec[$name] = [$dt, $shape];
         }
         $this->state = null;
         if (isset($opts['devices'])) {   // every pool on the device of the stage that reads it (written in place there)
-            $inputs = $this->slotPlanInputs($slots);
+            $inputs = $this->slotPlanInputs($this->poolRows);
             $plan = $this->project->placement($this->graph, $inputs, $this->slotPlanInto($inputs));
             foreach (array_keys($spec) as $k) $stateDev[$k] = isset($plan['inputs'][$k]) ? self::deviceOf($plan['inputs'][$k]['backend'], $plan['inputs'][$k]['device']) : null;
         }
         foreach (array_keys($spec) as $k) $stateDev[$k] = array_key_exists($k, $stateDev) ? $stateDev[$k] : $this->device;
         $this->state = $this->model->newState($this->cacheLen, $spec, $stateDev);   // (each pool made where it lives: CausalLM::newState())
         $this->bucketed = $backend === 'pjrt';
+        $this->fgraph = $this->fgraphOf = null;
+        $this->flatBound = $this->flatMade ? (int)(ceil(($this->chunkAsked + $this->poolRows) / 16) * 16) : 0;
+        $this->flatGraph();
     }
 
     /** the inputs a pipeline of the batch form is planned for: one row of one token, pools of $slots slots (zero-filled host tensors: only their sizes count) */
@@ -1008,6 +1040,10 @@ final class Generator
             // (ternary round 12) each piece's size chosen when it runs (piece(): while others decode, by the measured pass times): the last is
             // the one that reaches the prompt's end
             $nt = count($prompt);
+            if ($this->flatGraph() !== null) {   // (compiler 4, item 1+4) the whole prompt to the flat batch, which takes it a chunk at a pass
+                if ($maxNew <= 0) { $this->runInSlot($seq, $prompt, 'none'); return; }
+                $end = 0;
+            } else
             $end = $maxNew > 0 && $this->bucketed ? $nt - 1 : $nt;   // (bucketed: the last token alone)
             for ($i = 0; $i < $end;) {   // the prompt a piece at a time (no answer wanted)
                 $t = $this->piece($end - $i);
@@ -1297,7 +1333,7 @@ final class Generator
             [$v, $ix] = [$seq->topV->jsonSerialize()[0], $seq->topI->jsonSerialize()[0]];
             return $sampler === null ? (int)$ix[0] : $sampler->sampleCandidates($v, $ix);
         }
-        if ($this->samplesOnDevice($sampler)) {   // (round 96) the same sampler as the device loop's: the same tokens for a seed
+        if ($this->fgraph === null && $this->samplesOnDevice($sampler)) {   // (round 96) the same sampler as the device loop's: the same tokens for a seed (the flat batch: its logits on the host)
             $this->runInSlot($seq, $token, 'logitsDev');
             $this->sampleOnDevice($seq, $sampler, $seq->nextT, $seq->position - 1);
             return (int)$seq->nextT[0];
@@ -1314,6 +1350,7 @@ final class Generator
         if ($seq->position + $n > $this->maxLen) {
             throw new \OverflowException("The context of {$this->maxLen} tokens is full: reset() the Generator, or make it with a larger maxLen (its second argument)");
         }
+        if ($this->flatGraph() !== null) return $this->runFlat($seq, $tokens, $want);   // (compiler 4, item 1+4)
         // (round 88) a sequence's inputs and destinations are made once and its scalars written in place: per call only what a row needs (a batched decode
         // built two arrays of about 50 states and three tensors per token)
         $seq->posT[0] = $seq->position;
@@ -1383,6 +1420,139 @@ final class Generator
         $seq->batched = true;   // (its caller is expected back with its next call: leave() when it ends)
         $seq->position += $n;
         return $want === 'next' ? (int)$seq->nextT[0] : 0;
+    }
+
+    /** (compiler 4, item 1+4) the flat token batch's graph beside the step graph (made again with it), or null */
+    private function flatGraph(): ?Graph
+    {
+        if (!$this->flatMade || $this->graph === null) return null;
+        if ($this->fgraphOf !== $this->graph) {
+            $this->fgraphOf = $this->graph;
+            try {
+                $this->fgraph = $this->side($this->model->flatDecoder($this->cacheLen, $this->poolRows, $this->poolRows, $this->sampleK)->withDimensions(['tokens' => $this->flatBound]));
+            } catch (\LogicException) {   // (a recipe or another form without it: the step graph's runs, the spare row unused)
+                $this->fgraph = null;
+                $this->flatMade = false;
+            }
+        }
+        return $this->fgraph;
+    }
+
+    /**
+     * (compiler 4, item 1+4) $tokens of $seq through the flat token batch: queued, and run by the sequence that drives the passes (this one, when none
+     * does; else it waits, in its fiber, until its tokens have run or the driving is handed to it). Returns as runInSlot()
+     */
+    private function runFlat(object $seq, array $tokens, string $want): int
+    {
+        $req = (object)['seq' => $seq, 'tokens' => $tokens, 'want' => $want, 'done' => 0, 'finished' => false, 'drive' => false, 'pair' => null, 'error' => null, 'result' => 0];
+        $this->flatQueue[] = $req;
+        if ($this->flatDriving) {
+            $waiter = \Skein\waiter();
+            if ($waiter === null || \Fiber::getCurrent() === null) throw new \LogicException('Generator: a sequence joins the flat batch of others only inside a Fiber with a waiter (Skein\setup_async())');
+            $req->pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            stream_set_blocking($req->pair[0], false);
+            try {
+                while (!$req->finished && !$req->drive) {
+                    $waiter($req->pair[0]);
+                    while (($r = fread($req->pair[0], 64)) !== false && $r !== '') {}   // (drained)
+                }
+            } finally {
+                fclose($req->pair[0]);
+                fclose($req->pair[1]);
+                $req->pair = null;
+            }
+        }
+        if (!$req->finished) {   // (it drives: until its own tokens have run, then the driving goes to the first still waiting)
+            $this->flatDriving = true;
+            try {
+                while (!$req->finished) $this->flatPass();
+            } finally {
+                $this->flatDriving = false;
+                foreach ($this->flatQueue as $r) if ($r !== $req && !$r->finished) { $this->flatDriving = true; $r->drive = true; if ($r->pair) fwrite($r->pair[1], 'x'); break; }
+            }
+        }
+        if ($req->error !== null) throw $req->error;
+        return $req->result;
+    }
+
+    /**
+     * (compiler 4, item 1+4) the inputs and destinations of a pass: $rows the sequences' (slot, position, tokens, logits wanted), then rows of no tokens
+     * at the spare row up to the pools' rows; the first of them takes $pad tokens (the count bucketed: fewer counts, each made once). @return array{array, array}
+     */
+    private function flatIo(array $rows, int $pad = 0): array
+    {
+        $R = $this->poolRows;
+        $toks = $tpos = $pos = $sl = $last = []; $st = [0];
+        $logits = false;
+        foreach ($rows as $r) {
+            foreach ($r->tokens as $i => $t) { $toks[] = $t; $tpos[] = $r->pos + $i; }
+            $pos[] = $r->pos; $sl[] = $r->slot; $st[] = count($toks); $last[] = count($toks) - 1;
+            $logits = $logits || $r->logits;
+        }
+        for ($k = count($rows); $k < $R; $k++) {   // (padding: the spare row from position 0; its writes land there)
+            if ($k === count($rows)) for ($i = 0; $i < $pad; $i++) { $toks[] = 0; $tpos[] = $i; }
+            $pos[] = 0; $sl[] = $this->slots; $st[] = count($toks); $last[] = 0;
+        }
+        $N = count($toks);
+        $I = fn(array $v, ?array $sh = null) => Buffer::fromString(pack('q*', ...$v))->view(DType::Int64, $sh ?? [count($v)]);
+        $in = array_intersect_key(['tokens' => $I($toks, [1, $N]), 'tpos' => $I($tpos, [1, $N]), 'positions' => $I($pos), 'slots' => $I($sl), 'starts' => $I($st), 'last' => $I($last)], $this->fgraph->inputs) + $this->state;   // (tpos: only a model whose layers rotate reads it)
+        $into = [];
+        foreach ($this->state as $k => $t) $into["out.$k"] = $t;   // (the pools written in place)
+        $into['next'] = (new Buffer(8 * $R))->view(DType::Int64, [$R]);
+        if ($this->sampleK > 0) {
+            $into['top.values'] = (new Buffer(4 * $R * $this->sampleK))->view(DType::Float32, [$R, $this->sampleK]);
+            $into['top.indices'] = (new Buffer(8 * $R * $this->sampleK))->view(DType::Int64, [$R, $this->sampleK]);
+        }
+        if ($logits) $into['logits'] = (new Buffer(4 * $R * $this->model->vocabSize()))->view(DType::Float32, [$R, $this->model->vocabSize()]);
+        return [$in, $into];
+    }
+
+    /** (compiler 4, item 1+4) one pass of the flat token batch: the queued sequences' decoding tokens first, then prompt tokens up to the chunk */
+    private function flatPass(): void
+    {
+        $budget = max(1, min($this->chunk, $this->flatBound - $this->poolRows));
+        $members = []; $n = 0;
+        foreach ($this->flatQueue as $q) if (!$q->finished && count($q->tokens) - $q->done === 1) { $members[] = [$q, 1]; $n++; }
+        foreach ($this->flatQueue as $q) {
+            $left = count($q->tokens) - $q->done;
+            if ($q->finished || $left === 1 || $n >= $budget) continue;
+            $take = min($left, $budget - $n);
+            $members[] = [$q, $take]; $n += $take;
+        }
+        $rows = [];
+        foreach ($members as [$q, $take]) $rows[] = (object)['slot' => (int)$q->seq->slotT[0], 'pos' => $q->seq->position, 'tokens' => array_slice($q->tokens, $q->done, $take),
+            'logits' => $q->want === 'logits' && $q->done + $take === count($q->tokens)];
+        $N = $n <= 16 ? $n : (int)(ceil($n / 16) * 16);   // (counts above 16 in steps of 16: each count's plan is made once)
+        try {
+            [$in, $into] = $this->flatIo($rows, $N - $n);
+            $this->project->computeInto($this->fgraph, $into, $in);
+            $this->flatPasses++;
+            $this->flatTokens += $n;
+            $this->flatRows += count($members);
+            if (count($members) > 1) $this->flatCoalesced++;
+            $next = $into['next']->jsonSerialize();
+            $tv = isset($into['top.values']) ? $into['top.values']->jsonSerialize() : null;
+            $ti = isset($into['top.indices']) ? $into['top.indices']->jsonSerialize() : null;
+            $lb = isset($into['logits']) ? $into['logits']->buffer->toString() : null;   // (each sequence's row a buffer of its own: a sampler reads its tensor's whole buffer)
+            foreach ($members as $j => [$q, $take]) {
+                $q->done += $take;
+                $q->seq->position += $take;
+                if ($q->done < count($q->tokens)) continue;
+                $q->finished = true;
+                if ($q->want === 'next') $q->result = (int)$next[$j];
+                elseif ($q->want === 'top') {
+                    $q->seq->topV = Buffer::fromString(pack('g*', ...$tv[$j]))->view(DType::Float32, [1, $this->sampleK]);
+                    $q->seq->topI = Buffer::fromString(pack('q*', ...$ti[$j]))->view(DType::Int64, [1, $this->sampleK]);
+                } elseif ($q->want === 'logits') {
+                    $V = $this->model->vocabSize();
+                    $q->seq->logitsT = Buffer::fromString(substr($lb, 4 * $V * $j, 4 * $V))->view(DType::Float32, [1, $V]);
+                }
+            }
+        } catch (\Throwable $e) {   // (the pass's members fail with it; nothing of theirs is counted as run)
+            foreach ($members as [$q]) { $q->finished = true; $q->error = $e; }
+        }
+        foreach ($this->flatQueue as $i => $q) if ($q->finished) { unset($this->flatQueue[$i]); if ($q->pair) fwrite($q->pair[1], 'x'); }
+        $this->flatQueue = array_values($this->flatQueue);
     }
 
     /** (compiler round 4, item 0) the sequence makes no more padded pieces (its prompt is done): it leaves their graph's dynamic batching */
@@ -1632,7 +1802,11 @@ final class Generator
             return $p;
         }
         if ($this->pauseMs > 0 && $this->decoding > 0 && $t > self::PIECE) $t = min($t, $this->turnPiece());   // (no target: the stats are not read)
-        return $t === $this->chunk || $t < self::PIECE ? $t : $t - $t % self::PIECE;
+        // (compiler round 4) the step graph is planned once for every count up to its bound: the fewest runs of at most a chunk, the tokens spread
+        // evenly over them (1,300 at a chunk of 1,024: 650 and 650)
+        if ($t < min($this->chunk, $left)) return $t;   // (turnPiece()'s)
+        $runs = intdiv($left + $this->chunk - 1, $this->chunk);
+        return intdiv($left + $runs - 1, $runs);
     }
 
     /**
@@ -1681,7 +1855,7 @@ final class Generator
             $this->pieceListFor = 0;
             $made = $this->padMade;
             $this->padMade = null;
-            if ($this->slots > 0 && $this->graph !== null && $this->embedInGraph && !$this->bucketed && !isset($this->where['options']['devices'])
+            if ($this->slots > 0 && !$this->flatMade && $this->graph !== null && $this->embedInGraph && !$this->bucketed && !isset($this->where['options']['devices'])
                 && ($g = ($made[0] ?? null) === $this->model && $made[1] === $this->slots ? $made[2] : $this->model->padded($this->cacheLen, true, $this->sampleK, $this->slots)) !== null) {
                 // (a piece is one sequence's [1, s] tokens: batch 1. The plan sizes each value at its dimensions' maximum, so a bound of the slots
                 // planned a piece's values for slots x s tokens: 83 MB against 19.7 MB at 256 tokens with 4 slots of qwen3_5-tiny, and C = 64 on the
@@ -1788,6 +1962,13 @@ final class Generator
      */
     private function compileChunk(): void
     {
+        if ($this->flatGraph() !== null) {   // (compiler 4, item 1+4) the flat batch's one plan, for every count up to its bound
+            $t0 = hrtime(true);
+            [$in, $into] = $this->flatIo([(object)['slot' => $this->slots, 'pos' => 0, 'tokens' => array_fill(0, 8, 0), 'logits' => false]]);
+            $this->project->compile($this->fgraph, $in, array_keys($into));
+            $this->pieceCompileMs += (hrtime(true) - $t0) / 1e6;
+            return;
+        }
         if ($this->paddedGraph() === null) return;
         $this->compileSize($this->chunk);
         $this->queueSizes();

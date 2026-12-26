@@ -463,7 +463,8 @@ t('project: dynamic batching and slot pools in a project: a Generator with slots
         $g = new Skein\models\Generator($m, 32, $opts);
         [$res] = run_fibers(array_map(fn($k) => fn() => iterator_to_array($g->generate($prompts[$k], 6), false), array_keys($prompts)));
         $st = $g->stats();
-        foreach (['passes', 'rows'] as $k) $st['batching'][$k] += $st['pieces']['batching'][$k] ?? 0;   // (compiler round 4, item 0: prompt pieces run, and lease, on the padded graph)
+        foreach (['passes', 'rows'] as $k) $st['batching'][$k] += ($st['pieces']['batching'][$k] ?? 0) + ($st['flat'][$k] ?? 0);   // (compiler round 4, item 0: prompt pieces run, and lease, on the padded graph; compiler 4, item 1+4: the flat batch's passes)
+        if (isset($st['flat'])) { $st['batching']['coalesced_calls'] += $st['flat']['rows']; $st['batching']['coalesced_runs'] += $st['flat']['passes']; }   // (its passes coalesce the sequences)
         return [$res, $st['batching']];
     };
     [$want] = $run(null);
