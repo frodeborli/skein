@@ -2330,9 +2330,10 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 	 * placement trial's candidates over the same weights) moved weights off and compiled again for 2.5 days) */
 	/* (compiler 4, item ii) a caller that may get its job back unfinished (a fiber with a waiter: async_min_ns is not INT64_MAX), a run that is not
 	 * batched, of a graph whose runs are found without its lock: a shape not prepared before is handed to the compile thread, and the thread goes on
-	 * with its other fibers. Batched calls, pipelines, placed graphs (their options carry the project's budgets) and synchronous callers prepare
-	 * here, as before */
-	if (min_ns != INT64_MAX && !j->bat && !direct && !tl_call && !tl_queue && hits_possible(g) && !prepare_hit(g, inputs, ninputs, req, j->rp)) {
+	 * with its other fibers. A direct call (a pipeline of one stage, queued in the graph's batcher) too: it runs alone once its plan is made, the
+	 * calls after it of that shape batched (on the 35B the first prompt's plan, 5.7 s, was made here and every stream waited). Coalesced runs,
+	 * pipeline pieces, placed graphs (their options carry the project's budgets) and synchronous callers prepare here, as before */
+	if (min_ns != INT64_MAX && !j->bat && !tl_call && !tl_queue && hits_possible(g) && !prepare_hit(g, inputs, ninputs, req, j->rp)) {
 		for (size_t i = 0; i < into.size(); i++) if (into[i] && (into[i]->flags & DLPACK_FLAG_BITMASK_READ_ONLY)) {
 			std::string nm = i < req.size() ? g->out_names[req[i]] : std::string("result");
 			job_free(j);

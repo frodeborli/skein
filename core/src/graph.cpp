@@ -2354,17 +2354,23 @@ struct Pending {
 	std::string device, key, path, what;
 	bool disk = true;
 };
-std::mutex g_pend_mu;
-std::deque<Pending> g_pend;
-std::set<std::string> g_pend_keys;
+/* (never destroyed, as the compile queue: the compile thread reads them until the process ends; destroyed at exit, a 35B serving run crashed
+ * at its end, the thread waking on the freed list) */
+struct PendState { std::mutex mu; std::deque<Pending> q; std::set<std::string> keys; std::mutex timing; };
+PendState &pends() { static PendState *s = new PendState(); return *s; }
+std::atomic<bool> g_exiting{false};
+/* (at exit: no measurement begins, and one under way ends first: the plugins' and CUDA's state is torn down after) */
+static void retime_at_exit() { g_exiting = true; std::lock_guard<std::mutex> l(pends().timing); }
 static void pend(Pending &&e)
 {
 	{
-		std::lock_guard<std::mutex> l(g_pend_mu);
-		if (!g_pend_keys.insert(e.key).second) return;
+		std::lock_guard<std::mutex> l(pends().mu);
+		if (!pends().keys.insert(e.key).second) return;
+		static std::once_flag once;
+		std::call_once(once, [] { atexit(retime_at_exit); });
 		if (getenv("SKEIN_TIMING") || getenv("SKEIN_FUSE_DEBUG")) fprintf(stderr, "%s on %s not timed while other runs run: the default kept, to be timed when none is\n", e.what.c_str(), e.device.c_str());
 		e.x = retain(const_cast<sk_expr *>(e.x));
-		g_pend.push_back(std::move(e));
+		pends().q.push_back(std::move(e));
 	}
 	compile_thread_wake();
 }
@@ -2567,12 +2573,14 @@ bool kernel_cost_declines(BackendRec *be, const sk_program *p, uint32_t i, const
 bool retime_one()
 {
 	Pending e;
+	std::lock_guard<std::mutex> tl(pends().timing);
+	if (g_exiting) return false;
 	{
-		std::lock_guard<std::mutex> l(g_pend_mu);
-		if (g_pend.empty()) return false;
+		std::lock_guard<std::mutex> l(pends().mu);
+		if (pends().q.empty()) return false;
 		if (runs_live.load() != 0) return true;
-		e = std::move(g_pend.front());
-		g_pend.pop_front();
+		e = std::move(pends().q.front());
+		pends().q.pop_front();
 	}
 	const uint64_t starts0 = run_starts.load();
 	std::string fail_at;
@@ -2583,8 +2591,8 @@ bool retime_one()
 	else kc = kernel_measure(e.be, e.kin, e.x, e.pol, e.device, fail_at);
 	clear_error();
 	if (runs_live.load() != 0 || run_starts.load() != starts0) {
-		std::lock_guard<std::mutex> l(g_pend_mu);
-		g_pend.push_back(std::move(e));
+		std::lock_guard<std::mutex> l(pends().mu);
+		pends().q.push_back(std::move(e));
 		return true;
 	}
 	if (getenv("SKEIN_TIMING") || getenv("SKEIN_FUSE_DEBUG"))
@@ -2598,12 +2606,12 @@ bool retime_one()
 		g_kcost[e.key] = kc;
 	}
 	release(e.x);
-	std::lock_guard<std::mutex> l(g_pend_mu);
-	g_pend_keys.erase(e.key);
-	return !g_pend.empty();
+	std::lock_guard<std::mutex> l(pends().mu);
+	pends().keys.erase(e.key);
+	return !pends().q.empty();
 }
-bool retime_waiting() { std::lock_guard<std::mutex> l(g_pend_mu); return !g_pend.empty(); }
-void timing_counts(uint64_t *timed, uint64_t *waiting) { std::lock_guard<std::mutex> l(g_pend_mu); *timed = g_timed.load(); *waiting = g_pend.size(); }
+bool retime_waiting() { std::lock_guard<std::mutex> l(pends().mu); return !g_exiting && !pends().q.empty(); }
+void timing_counts(uint64_t *timed, uint64_t *waiting) { std::lock_guard<std::mutex> l(pends().mu); *timed = g_timed.load(); *waiting = pends().q.size(); }
 
 std::set<const sk_expr *> q8_1_readbacks(const Bound *b)
 {

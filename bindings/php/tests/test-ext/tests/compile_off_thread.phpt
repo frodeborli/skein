@@ -66,6 +66,29 @@ $waited = (hrtime(true) - $t2) / 1e6;
 echo "the run went before the compiles asked ahead: ", $f->getReturn() && $waited < 2700 ? 'yes' : "no ($waited ms)", "\n";
 foreach ($ahead as $x) $x->wait();
 \Skein\reset_async();
+
+// a direct call (a graph whose rows are batched, a call that fits a pass) of a new shape: compiled on the compile thread too (the 35B's first
+// prompt, 5.7 s on the caller's thread, every stream waiting); a call of a shape compiled before ends first
+$q = new Project(backend: 'test_static', options: ['compile_ms' => 1000, 'async_min_ns' => 0]);
+$gb = new Graph(['y' => new Add(new Input('x', DType::Float64, ['batch', 'n']), 1)]);
+$rows = fn(int $n) => ['x' => Buffer::fromString(pack('e*', ...range(1, $n)))->view(DType::Float64, [1, $n])];
+$q->compute($gb, $rows(4));
+setup_async(fn($s) => Fiber::suspend($s));
+$t3 = hrtime(true);
+$end = [];
+$fibers = $streams = [];
+foreach (['new' => 8, 'compiled' => 4] as $k => $n) {
+    $fibers[$k] = new Fiber(function () use ($q, $gb, $rows, $n, $k, &$end, $t3) { $q->compute($gb, $rows($n)); $end[$k] = intdiv(hrtime(true) - $t3, 1000000); });
+    $s = $fibers[$k]->start();
+    if (!$fibers[$k]->isTerminated()) $streams[$k] = $s;
+}
+while ($streams) {
+    $r = $streams; $w = $e = null;
+    if (!stream_select($r, $w, $e, 30)) { echo "timeout\n"; break; }
+    foreach ($r as $k => $_) { $s = $fibers[$k]->resume(); if ($fibers[$k]->isTerminated()) unset($streams[$k]); else $streams[$k] = $s; }
+}
+echo "batched: ", isset($q->stats($gb)['batching']) ? 'yes' : 'no', "; a direct call's new shape compiled off the thread, the compiled shape's call ended first: ", ($end['compiled'] ?? 9999) < 500 && ($end['new'] ?? 0) >= 950 ? 'yes' : json_encode($end), "\n";
+\Skein\reset_async();
 ?>
 --EXPECT--
 every result right: yes
@@ -76,3 +99,4 @@ returned at once: yes
 the first compiled: yes; the cancelled one: Error: cancelled before its plan was compiled
 compiles: 1
 the run went before the compiles asked ahead: yes
+batched: yes; a direct call's new shape compiled off the thread, the compiled shape's call ended first: yes
