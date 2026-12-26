@@ -1631,6 +1631,7 @@ static bool check_dims(sk_graph *g, const sk_binding *bindings, size_t n)
  * noted in tl_cost_assumed */
 thread_local int tl_cost_known_only = 0;
 thread_local bool tl_cost_assumed = false;
+std::atomic<uint64_t> g_fusion_passes{0};   /* (compiler 4, item 1+4) fusion passes in this process (explain()) */
 bool fusion_wanted() { const char *e = getenv("SKEIN_FUSE"); return !e || !*e || atoi(e) > 0; }
 
 /* b with its fusion groups formed into generated kernels (kernel.cpp, kgen::fuse); null when none was formed (or after an error) */
@@ -1650,6 +1651,7 @@ Bound *bound_fused(sk_context *ctx, Bound *b, const std::map<const sk_expr *, st
 		clear_error();
 		if (getenv("SKEIN_FUSE_DEBUG") && !leave.empty()) fprintf(stderr, "fusion: %zu steps left to %s's own operations\n", leave.size(), be->name.c_str());
 	}
+	g_fusion_passes++;
 	kgen::fuse(ctx, b->roots, repl, notes, sizes, leave.empty() ? nullptr : &leave, members, groups);
 	if (getenv("SKEIN_FUSE_DEBUG")) for (const std::string &n : notes) fprintf(stderr, "fusion: %s\n", n.c_str());
 	if (repl.empty()) { clear_error(); return nullptr; }

@@ -24,6 +24,7 @@
  * What is not a kernel here (form_rows() says why, and the lowering keeps its graph): a product outside a loop with state (products of whole
  * rows keep their own kernels: cuBLAS, ggml's, the plugin's), named operations other than those that decompose into what is below, Float64
  * and the narrow integers, dynamic sizes, data-dependent slices, a scan inside a scan, a tensor-state scan's values per step read. */
+#include <atomic>
 #include "kernel.h"
 #include "graph.h"
 #include <algorithm>
@@ -2664,8 +2665,10 @@ SK_API void sk_kernel_code_free(sk_kernel_code *code)
 	if (code && code->code) { free(code->code); code->code = nullptr; code->size = 0; }
 }
 
+std::atomic<uint64_t> sk::g_kernel_compiles{0};   /* (compiler 4, item 1+4) Slang compiles in this process (explain()) */
 SK_API sk_status sk_kernel_compile(const char *source, const char *entry, const sk_kernel_target *target, sk_kernel_code *out)
 {
+	sk::g_kernel_compiles++;
 	if (!source || !entry || !target || !out || !target->target) return fail(SK_E_INVALID_ARGUMENT, "sk_kernel_compile(): NULL argument");
 	memset(out, 0, sizeof *out);
 	/* the operands' and results' dtypes (the source's first line) and how the backend holds them: the parameters and their reads and writes */

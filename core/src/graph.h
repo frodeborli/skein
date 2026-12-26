@@ -3,6 +3,7 @@
  * outputs) and graphs. */
 #pragma once
 
+#include <atomic>
 #include "core.h"
 #include "place/json.h"
 #include <set>
@@ -170,7 +171,8 @@ int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
 bool kernel_cost_declines(BackendRec *be, const sk_program *p, uint32_t i, const sk_expr *x, char *why, size_t whylen, bool known_only);
 bool retime_one();                 /* (compiler 4, item ii) a measurement refused under load timed now, if no run is live; true while any wait */
 bool retime_waiting();
-void timing_counts(uint64_t *timed, uint64_t *waiting);   /* (explain()) measurements made, and waiting (Pending), in this process */
+void timing_counts(uint64_t *timed, uint64_t *waiting);
+extern std::atomic<uint64_t> g_fusion_passes, g_kernel_compiles;   /* (compiler 4, item 1+4: explain()) fusion passes run and kernel sources compiled in this process */   /* (explain()) measurements made, and waiting (Pending), in this process */
 void compile_thread_wake();        /* (run.cpp) the compile thread started if it is not, and woken: it times the waiting measurements when idle */   /* (compiler round 4) fusion's cost model: the kernel of step i is measured slower than its operations on the program's device */
 bool backend_runs_kernels(BackendRec *be, const char *device);   /* whether fusion groups are worth forming for a program on be's device (sk_backend.runs_kernels; a backend that claims nothing: no) */
 /* what the decomposition of the node x (a named operation or a decomposable external node) costs for operands of the types `in`, down to primitives:

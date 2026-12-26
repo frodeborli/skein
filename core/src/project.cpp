@@ -2653,6 +2653,10 @@ SK_API sk_status sk_project_explain(sk_project *p, const sk_graph *recipe, char 
 			snprintf(b, sizeof b, "%" PRIu64 " measured, %" PRIu64 " waiting for a moment no run runs", timed, waiting);
 			s += "\nLowerings timed on the devices (this process)\n  " + std::string(b) + "\n";
 		}
+		if (g_fusion_passes || g_kernel_compiles) {   /* (compiler 4, item 1+4) a new size of a bounded plan makes neither */
+			snprintf(b, sizeof b, "%" PRIu64 " fusion passes, %" PRIu64 " kernel sources compiled", g_fusion_passes.load(), g_kernel_compiles.load());
+			s += "\nGraph compilation (this process)\n  " + std::string(b) + "\n";
+		}
 	}
 	s += "\nEvents\n";
 	if (p->events.empty()) s += "  none: nothing was moved, nothing waited long, nothing was refused\n";
