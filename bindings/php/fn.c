@@ -1354,11 +1354,11 @@ ZEND_FUNCTION(Skein_gated_delta_rule)
 
 ZEND_FUNCTION(Skein_ssm_scan)
 {
-	zval *x, *dt, *a, *b, *c, *st;
+	zval *x, *dt, *a, *b, *c, *st, *starts = NULL;
 
-	ZEND_PARSE_PARAMETERS_START(6, 6) Z_PARAM_ZVAL(x) Z_PARAM_ZVAL(dt) Z_PARAM_ZVAL(a) Z_PARAM_ZVAL(b) Z_PARAM_ZVAL(c) Z_PARAM_ZVAL(st) ZEND_PARSE_PARAMETERS_END();
-	zval *zs[6] = { x, dt, a, b, c, st };
-	named(return_value, PS_OP_SsmScan, zs, 6, NULL, 0, 2);
+	ZEND_PARSE_PARAMETERS_START(6, 7) Z_PARAM_ZVAL(x) Z_PARAM_ZVAL(dt) Z_PARAM_ZVAL(a) Z_PARAM_ZVAL(b) Z_PARAM_ZVAL(c) Z_PARAM_ZVAL(st) Z_PARAM_OPTIONAL Z_PARAM_ZVAL_OR_NULL(starts) ZEND_PARSE_PARAMETERS_END();
+	zval *zs[7] = { x, dt, a, b, c, st, starts };
+	named(return_value, PS_OP_SsmScan, zs, 7, NULL, 0, 2);
 }
 
 ZEND_FUNCTION(Skein_causal_conv1d)

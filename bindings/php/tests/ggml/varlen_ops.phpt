@@ -1,5 +1,5 @@
 --TEST--
-ggml (compiler 4, item 1+4): attention_kv, gated_delta_rule and causal_conv1d over a flat token batch (starts) on each ggml device equal the reference backend's (the cases of attention_kv_varlen.phpt and recurrent_varlen.phpt): the plugin's own forms of the slot pools do not take them for their batch forms
+ggml (compiler 4, item 1+4): attention_kv, gated_delta_rule, causal_conv1d and ssm_scan over a flat token batch (starts) on each ggml device equal the reference backend's (the cases of attention_kv_varlen.phpt and recurrent_varlen.phpt): the plugin's own forms of the slot pools do not take them for their batch forms
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin'); ?>
 --FILE--
@@ -17,8 +17,8 @@ $lines = array_filter(explode("\n", ob_get_clean()));
 $bad = array_filter($lines, fn($l) => preg_match('/WRONG|OFF|DIFFERENT/', $l));
 $devs = count(array_filter($lines, fn($l) => preg_match('/ ggml-c(pu|uda): /', $l)));
 echo $bad ? implode("\n", $bad) . "\n" : "every case right on every device\n";
-echo "device lines: ", $devs === 15 * count($t) ? '15 a device' : $devs, "\n";
+echo "device lines: ", $devs === 16 * count($t) ? '16 a device' : $devs, "\n";
 ?>
 --EXPECT--
 every case right on every device
-device lines: 15 a device
+device lines: 16 a device

@@ -1,9 +1,9 @@
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
-/* (compiler 4, item 1+4) gated_delta_rule and causal_conv1d over a flat token batch ($starts) against each sequence's own op over its state;
+/* (compiler 4, item 1+4) gated_delta_rule, causal_conv1d and ssm_scan over a flat token batch ($starts) against each sequence's own op over its state;
  * recurrent_varlen_check() prints one line per case, the reference's and then each target's (against the reference) */
 require_once __DIR__ . '/slots.inc';
 use Buffers\DType;
-use Skein\{CausalConv1d, GatedDeltaRule, Graph, Input, Slice};
+use Skein\{CausalConv1d, GatedDeltaRule, Graph, Input, Slice, SsmScan};
 
 function recurrent_varlen_check(array $targets): void
 {
@@ -36,6 +36,26 @@ function recurrent_varlen_check(array $targets): void
     foreach ($targets as $label => [$be, $opt]) {
         [$O2, $S2] = $run($be, $opt, $g, $args);
         echo "gated_delta_rule varlen $label: ", $close($O2, $O, 1e-3) && $close($S2, $SS, 1e-3) ? 'within 1e-3' : 'OFF', "\n";
+    }
+    // ssm_scan (Mamba2): 4 heads in 2 groups, head dimension 3, state size 5; A negative
+    [$H, $G, $P, $Ns] = [4, 2, 3, 5];
+    $x = ['x' => slots_rand([1, $N, $H, $P], DType::Float32, 31), 'dt' => slots_rand([1, $N, $H], DType::Float32, 32), 'a' => (new Skein\Cast(slots_rand([$H], DType::Float32, 33), DType::Float32) * 0.5 - 1.0)->compute(),
+          'b' => slots_rand([1, $N, $G, $Ns], DType::Float32, 34), 'c' => slots_rand([1, $N, $G, $Ns], DType::Float32, 35), 's' => slots_rand([$S, $H, $P, $Ns], DType::Float32, 36)];
+    [$y, $s2] = array_values((new SsmScan($in('x', $x['x']), $in('dt', $x['dt']), $in('a', $x['a']), $in('b', $x['b']), $in('c', $x['c']), $in('s', $x['s']), new Input('st', DType::Int64, ['starts'])))->results);
+    $g = new Graph(['y' => $y, 's' => $s2]);
+    $args = $x + ['st' => $st];
+    [$Y, $SS] = $run('reference', [], $g, $args);
+    $ok = true; $yn = $H * $P; $sn = $H * $P * $Ns;
+    foreach ($lens as $s => $len) {
+        if (!$len) { $ok = $ok && array_slice($SS, $s * $sn, $sn) === array_slice(slots_flat($x['s']), $s * $sn, $sn); continue; }
+        [$y1, $s1] = array_values((new SsmScan($tok($x['x'], $s), $tok($x['dt'], $s), $x['a'], $tok($x['b'], $s), $tok($x['c'], $s), $one($x['s'], $s)))->results);
+        [$Y1, $S1] = $run('reference', [], new Graph(['y' => $y1, 's' => $s1]), []);
+        $ok = $ok && $close($Y1, array_slice($Y, $starts[$s] * $yn, $len * $yn), 1e-4) && $close($S1, array_slice($SS, $s * $sn, $sn), 1e-4);
+    }
+    echo "ssm_scan varlen reference: ", $ok ? 'each sequence its own ssm_scan, the empty one\'s state as it was' : 'WRONG', "\n";
+    foreach ($targets as $label => [$be, $opt]) {
+        [$Y2, $S2] = $run($be, $opt, $g, $args);
+        echo "ssm_scan varlen $label: ", $close($Y2, $Y, 1e-4) && $close($S2, $SS, 1e-4) ? 'within 1e-4' : 'OFF', "\n";
     }
     // causal_conv1d: 4 taps over 6 channels, with and without silu
     foreach ([false, true] as $silu) {

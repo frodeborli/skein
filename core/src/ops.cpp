@@ -65,7 +65,7 @@ const NOp &nop(int op)
 		{ "conv2d", 2, 3, 1, { { "stride_h", SK_ATTR_INT, 1, false }, { "stride_w", SK_ATTR_INT, 1, false }, { "pad_h", SK_ATTR_INT, 0, false }, { "pad_w", SK_ATTR_INT, 0, false },
 			{ "dilation_h", SK_ATTR_INT, 1, false }, { "dilation_w", SK_ATTR_INT, 1, false }, { "groups", SK_ATTR_INT, 1, false } } },
 		{ "group_norm", 1, 3, 1, { { "groups", SK_ATTR_INT, 0, true }, { "eps", SK_ATTR_FLOAT, 1e-5, false } } },
-		{ "ssm_scan", 6, 6, 2, {} },
+		{ "ssm_scan", 6, 7, 2, {} },
 		{ "conv2d_grad", 3, 3, 2, { { "stride_h", SK_ATTR_INT, 1, false }, { "stride_w", SK_ATTR_INT, 1, false }, { "pad_h", SK_ATTR_INT, 0, false }, { "pad_w", SK_ATTR_INT, 0, false },
 			{ "dilation_h", SK_ATTR_INT, 1, false }, { "dilation_w", SK_ATTR_INT, 1, false }, { "groups", SK_ATTR_INT, 1, false } } },
 		{ "batch_norm", 1, 3, 3, { { "eps", SK_ATTR_FLOAT, 1e-5, false } } },
@@ -272,6 +272,12 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		if (!rank(d, in[0], 4, "x") || !rank(d, in[1], 3, "dt") || !rank(d, in[2], 1, "A") || !rank(d, in[3], 4, "B") || !rank(d, in[4], 4, "C") || !rank(d, in[5], 4, "the state")) return false;
 		int64_t h = dim(in[0], 2), g = dim(in[3], 2);
 		if (h > 0 && g > 0 && h % g) { fail(SK_E_VALUE, "ssm_scan(): %" PRId64 " heads are not a multiple of %" PRId64 " groups", h, g); return false; }
+		if (n == 7) {   /* (compiler 4, item 1+4) a flat token batch: x .. C [1, N, ..], the states [S, H, P, N], the starts [S + 1] */
+			if (!rank(d, in[6], 1, "the starts (one per sequence and one past the last)")) return false;
+			if (in[6]->t.dtype >= 0 && !is_int(in[6]->t.dtype)) { fail(SK_E_TYPE, "ssm_scan(): the starts must be integers"); return false; }
+			if (dim(in[0], 0) >= 0 && dim(in[0], 0) != 1) { fail(SK_E_SHAPE, "ssm_scan(): with starts, x is [1, N, H, P], one row of all the tokens (%" PRId64 " rows)", dim(in[0], 0)); return false; }
+			if (dim(in[5], 0) >= 0 && dim(in[6], 0) >= 0 && dim(in[5], 0) + 1 != dim(in[6], 0)) { fail(SK_E_SHAPE, "ssm_scan(): %" PRId64 " starts for %" PRId64 " states (one more starts than sequences)", dim(in[6], 0), dim(in[5], 0)); return false; }
+		}
 		int f = in[0]->t.dtype == SK_FLOAT64 ? SK_FLOAT64 : SK_FLOAT32;
 		outs.push_back(like(x->t, f, { dim(in[0], 0), dim(in[0], 1), h, dim(in[0], 3) }));
 		Type s = in[5]->t; s.dtype = f;
@@ -786,6 +792,51 @@ static std::vector<Ref> causal_conv1d_varlen(Dec &b, const std::vector<Ref> &o, 
 	return { b.reshape(acc, { Item(1), n, c }), ns_ };
 }
 
+/* ssm_scan over a flat token batch (Mamba2's varlen form, vLLM's mamba_chunk_scan with cu_seqlens): x [1, N, H, P], dt [1, N, H], A [H],
+ * B, C [1, N, G, Ns], the states [S, H, P, Ns], starts [S + 1]. The dual form over all N tokens with the decays block-diagonal by sequence
+ * (the running sums of dt A restart at each sequence's first token), each token reading its sequence's state; a sequence's new state from its
+ * tokens (one of no tokens: its state as it was) */
+static std::vector<Ref> ssm_scan_varlen(Dec &b, const std::vector<Ref> &o)
+{
+	Ref x = o[0], dt = o[1], aa = o[2], bm = o[3], cm = o[4], st = o[5];
+	Items xd = b.dims(x), sd = b.dims(st);
+	const int f = compute_of(dtype(x));
+	int64_t t = b.known(xd[1], "the number of tokens of ssm_scan()"), h = b.known(xd[2], "the heads"), p = b.known(xd[3], "the head dimension");
+	int64_t g = b.known(b.dims(bm)[2], "the groups"), dn = b.known(b.dims(bm)[3], "the state size");
+	Item ns = sd[0], n(t);
+	x = b.cast(x, f); dt = b.cast(dt, f); aa = b.cast(aa, f); bm = b.cast(bm, f); cm = b.cast(cm, f); st = b.cast(st, f);
+	Ref xh = b.permute(b.reshape(x, { n, Item(h), Item(p) }), { 1, 0, 2 });                     /* [H, N, P] */
+	Ref dtp = b.un("softplus", b.reshape(dt, { n, Item(h) }));                                    /* [N, H] */
+	Ref a = b.permute(b.mul(dtp, b.reshape(aa, { 1, h })), { 1, 0 });                             /* [H, N]: dt A */
+	Ref dtt = b.permute(dtp, { 1, 0 });
+	auto heads = [&](const Ref &m) { Ref r = b.reshape(m, { n, Item(g), Item(dn) }); return b.permute(h == g ? r : b.repeat_interleave(r, h / g, 1), { 1, 0, 2 }); };   /* [H, N, Ns] */
+	Ref bh = heads(bm), ch = heads(cm);
+	Seqs sq = seqs_of(b, o[6], ns, n);
+	Ref same = b.equal(b.reshape(sq.seq, { n, 1 }), b.reshape(sq.seq, { 1, n }));              /* [N, N]: the two tokens of one sequence */
+	Ref ri = b.iota(2, 0, n), ci = b.iota(2, 1, n);
+	Ref upper = b.reshape(b.cast(b.bin("bitwise_and", b.less(ri, b.add(ci, 1)), same), f), { 1, t, t });
+	Ref gc = b.reshape(b.matmul(b.reshape(a, { h, 1, t }), upper), { h, t });                   /* each token's sum of dt A from its sequence's first */
+	Ref lower = b.bin("bitwise_and", b.less(ci, b.add(ri, 1)), same);
+	Ref diff = b.sub(b.reshape(gc, { h, t, 1 }), b.reshape(gc, { h, 1, t }));
+	Ref decay = b.ex(b.where(lower, diff, -INFINITY));                                            /* [H, N, N] */
+	Ref cb = b.matmul(ch, b.permute(bh, { 0, 2, 1 }));                                            /* C_i . B_j */
+	Ref xdt = b.mul(xh, b.reshape(dtt, { h, t, 1 }));
+	Ref sh = b.permute(st, { 1, 0, 2, 3 });                                                       /* [H, S, P, Ns] */
+	Ref stt = b.take(sh, sq.seq, 1);                                                              /* [H, N, P, Ns]: each token's sequence's state */
+	Ref read = b.sum1(b.mul(b.reshape(ch, { h, t, 1, dn }), stt), 3, false);                      /* [H, N, P]: the state read by C */
+	Ref y = b.add(b.matmul(b.mul(decay, cb), xdt), b.mul(read, b.reshape(b.ex(gc), { h, t, 1 })));
+	/* the new states: S_s exp(G_s) + sum over its tokens j of exp(G_s - gc_j) dt_j x_j (x) B_j, G_s its last token's gc (none: 0) */
+	Ref nonempty = b.less(sq.st0, sq.st1);
+	Ref last = b.where(nonempty, b.sub(sq.st1, (int64_t)1), (int64_t)0);
+	Ref lastg = b.where(b.reshape(nonempty, { 1, ns }), b.take(gc, last, 1), 0.0);               /* [H, S] */
+	Ref member = b.equal(b.reshape(b.iota(1, 0, ns), { ns, 1 }), b.reshape(sq.seq, { 1, n }));    /* [S, N] */
+	Ref w = b.mul(b.ex(b.where(b.reshape(member, { 1, ns, n }), b.sub(b.reshape(lastg, { h, ns, 1 }), b.reshape(gc, { h, 1, t })), -INFINITY)), b.reshape(dtt, { h, 1, t }));   /* [H, S, N] */
+	Ref xw = b.mul(b.reshape(w, { h, ns, n, 1 }), b.reshape(xh, { h, 1, t, p }));                 /* [H, S, N, P] */
+	Ref add = b.matmul(b.permute(xw, { 0, 1, 3, 2 }), b.reshape(bh, { h, 1, t, dn }));            /* [H, S, P, Ns] */
+	Ref s = b.permute(b.add(b.mul(sh, b.reshape(b.ex(lastg), { h, ns, 1, 1 })), add), { 1, 0, 2, 3 });
+	return { b.reshape(b.permute(y, { 1, 0, 2 }), { Item(1), n, Item(h), Item(p) }), s };
+}
+
 std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const AttrList &at)
 {
 	switch (op) {
@@ -1247,6 +1298,7 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		return { y };
 	}
 	case SKOP_SSM_SCAN: {   /* Mamba2's state space duality over the T tokens of a run (quadratic in T): decays exp(cs_i - cs_j) of the running sums of dt A, y = (L o C B^T)(dt x) + the state read by C, decayed */
+		if (o.size() == 7) return ssm_scan_varlen(b, o);
 		Ref x = o[0], dt = o[1], aa = o[2], bm = o[3], cm = o[4], st = o[5];
 		Items xd = b.dims(x);
 		const int f = compute_of(dtype(x));

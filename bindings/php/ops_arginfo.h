@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 7fe6eb7338059e843a6153656ad2afdde9a03ca4 */
+ * Stub hash: 09b06e2c5f30e69af272caee84f9dffa82abf0ea */
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Reshape___construct, 0, 0, 2)
 	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
@@ -439,6 +439,7 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_SsmScan___construct, 0, 0, 6)
 	ZEND_ARG_OBJ_TYPE_MASK(0, b, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_OBJ_TYPE_MASK(0, c, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_OBJ_TYPE_MASK(0, state, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
+	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, starts, Buffers\\TensorAggregate, 1, "null")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Conv2dGrad___construct, 0, 0, 3)

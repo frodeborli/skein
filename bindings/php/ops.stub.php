@@ -1292,7 +1292,7 @@ final class GroupNorm extends Operation
  */
 final class SsmScan extends Operation
 {
-    public function __construct(\Buffers\TensorAggregate|string|null $x, \Buffers\TensorAggregate|string|null $dt, \Buffers\TensorAggregate|string|null $a, \Buffers\TensorAggregate|string|null $b, \Buffers\TensorAggregate|string|null $c, \Buffers\TensorAggregate|string|null $state) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $x, \Buffers\TensorAggregate|string|null $dt, \Buffers\TensorAggregate|string|null $a, \Buffers\TensorAggregate|string|null $b, \Buffers\TensorAggregate|string|null $c, \Buffers\TensorAggregate|string|null $state, \Buffers\TensorAggregate|null $starts = null) {}
 }
 
 /**

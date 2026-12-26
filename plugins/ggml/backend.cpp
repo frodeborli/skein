@@ -5268,6 +5268,7 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		if (!is_floatish(p->steps[s.operands[0]].dtype)) NOC("causal_conv1d of an integer");
 		return true;
 	case SKOP_SSM_SCAN: {   /* ggml_ssm_scan (Mamba2): x [B, T, H, P], dt [B, T, H], A [H], B and C [B, T, G, N], the state [B, H, P, N]; ggml-cuda runs d_state 128 or 256 and head dimensions in 16s */
+		if (s.noperands == 7) NOC("ssm_scan over a flat token batch: the decomposition");   /* (compiler 4, item 1+4: ggml_ssm_scan takes one sequence a row) */
 		for (int j = 0; j < 6; j++) for (int a = 0; a < p->steps[s.operands[j]].ndim; a++) if (dim(s.operands[j], a) < 0) NOC("ssm_scan: unknown dimensions");
 		if (!is_floatish(p->steps[s.operands[0]].dtype)) NOC("ssm_scan of an integer");
 		const int64_t N = dim(s.operands[5], 3), P = dim(s.operands[0], 3);
