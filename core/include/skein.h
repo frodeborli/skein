@@ -319,6 +319,9 @@ typedef enum sk_prefer { SK_PREFER_UNSET = 0, SK_PREFER_SPEED = 1, SK_PREFER_BAL
 #define SK_PREFER_DEFAULT SK_PREFER_SPEED   /* the one place the default is chosen */
 SK_API const char *sk_prefer_name(sk_prefer p);             /* "speed", "balance", "accuracy"; "default" for 0 */
 SK_API sk_status sk_prefer_parse(const char *name, sk_prefer *out);
+/* (cleanup round 1) the numerics ("exact", "llama.cpp", "mixed") a graph whose setting numerics is `numerics` ("exact", "llama.cpp", "mixed",
+ * "auto") runs with on target ("backend:device") under prefer (NULL or "": the default): libskein's resolution per device. *out is static */
+SK_API sk_status sk_numerics_resolved(const char *numerics, const char *prefer, const char *target, const char **out);
 
 typedef struct sk_attr {
 	const char *name;

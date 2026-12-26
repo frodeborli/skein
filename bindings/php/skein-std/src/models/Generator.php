@@ -13,8 +13,7 @@ use Skein\{Cast, Contiguous, Full, Graph, Input, Reshape, SetRows};
  * false makes the Generator look the embedding rows up itself and give the graph `embeds`; libskein's lookup-table rule keeps every table the graph only looks
  * rows up in, block-quantised ones too, in host memory without it, with the same tokens. It still works, with an E_USER_DEPRECATED notice), sampleK (K > 0: the graph also picks the K highest logits on the device, and greedy and sampled decoding both use them: only K numbers
  * and K token ids come back per token; sampling is then limited to the K most likely tokens), prefillChunk (the tokens of the prompt per run, default 512 (slot pools of a model with a padded form: 1,024), at most maxLen and
- * what the placement says a run's activations may take next to the weights and the cache: memory(); 1 feeds the prompt token by token, which is never the default), gdn_state ('f16' or 'f32': the dtype of a gated delta rule
- * model's recurrent states, Qwen3_5::withStateDtype(); default 'f16' for slot pools on ggml-cuda unless the model's numerics are 'exact', else 'f32'; round 93), pauseMs (slot pools: the longest, in ms, that
+ * what the placement says a run's activations may take next to the weights and the cache: memory(); 1 feeds the prompt token by token, which is never the default), pauseMs (slot pools: the longest, in ms, that
  * a prompt's piece may hold the sequences that decode: the piece's size is the largest whose measured pass is within it; default 0, no limit: the chunk always. A
  * target trades throughput for the decoding streams' inter-token gaps: on Qwen3.8-27B AWQ at 16 requests 300 ms cost 28% of the tokens a second, issue #7), prewarm (slot pools: false
  * turns prewarm() off), threads, and
@@ -188,7 +187,7 @@ final class Generator
         $num = $this->source->numerics;
         if (($num === 'exact') !== ($this->builtNumerics === 'exact') && $this->build !== null) {   // to or from exact: another step graph (the states stay)
             $m = $this->source->withNumerics($num);
-            $this->model = $this->model instanceof Qwen3_5 && $m instanceof Qwen3_5 ? $m->withStateDtype($this->model->stateDtype()) : $m;   // (the states stay: their dtype too)
+            $this->model = $m->withStateDtype($this->model->stateDtype());   // (the states stay: their dtype too)
             $this->graph = $this->made($this->build, $this->where['backend'], $this->where['options']); $this->frontless = null;
             $this->seen = $this->source->settingsVersion();
         }
@@ -255,14 +254,12 @@ final class Generator
         }
         if (isset($options['devices'])) foreach (array_keys($options['devices']) as $t) $this->tuneAt[$t] = explode(':', $t, 2)[1] ?? $t;
         else $this->tuneAt[$backend . ':' . ($dev0 ?? (\Skein\backends()[$backend][0] ?? 'cpu'))] = $options['device'] ?? '0';
-        // (round 93) the recurrent states of slot pools on ggml-cuda in Float16 (read into Float32, advanced in Float32, stored rounded: vLLM's
-        // choice; half the state's memory traffic, about 0.8 ms of a 27B step at 8 rows), unless the numerics are 'exact' or gdn_state is 'f32'
-        $gs = $options['gdn_state'] ?? null;
-        if ($gs !== null && $gs !== 'f16' && $gs !== 'f32') throw new \ValueError("gdn_state is 'f16' or 'f32', not " . json_encode($gs));
-        $cuda = $backend === 'ggml' && str_starts_with($dev0 ?? '', 'ggml-cuda');
-        if ($model instanceof Qwen3_5 && ($gs === 'f16' || $gs === null && $cuda && $model->setting('slots') !== null && $model->numerics !== 'exact')) {
-            $model = $model->withStateDtype(DType::Float16);
-        }
+        // (round 93; cleanup 8d) the recurrent states in Float16 where the model's numerics resolve to other than 'exact' on the device they live on
+        // (read into Float32, advanced in Float32, stored rounded: vLLM's choice; half the state's memory traffic, about 0.8 ms of a 27B step at 8
+        // rows): CausalLM::stateDtypeFor(). It was Float16 for slot pools on ggml-cuda only, and the option gdn_state chose
+        if (isset($options['gdn_state'])) throw new \ValueError("The Generator option gdn_state is gone: the recurrent states' dtype follows the model's numerics (CausalLM::stateDtypeFor(); 'exact' keeps Float32)");
+        $stateAt = isset($options['devices']) ? (is_int(array_key_first($options['devices'])) ? $options['devices'][0] : array_key_first($options['devices'])) : ($dev0 !== null ? "$backend:$dev0" : null);
+        if ($stateAt !== null && $model->stateDtype() === DType::Float32) $model = $model->withStateDtype($model->stateDtypeFor($stateAt));
         $this->model = $model;
         $this->embedInGraph = $options['embedInGraph'] ?? true;
         if (!$this->embedInGraph) {
@@ -271,7 +268,7 @@ final class Generator
         if ($backend === 'ggml' || $backend === 'pjrt') {   // the states live on its device (round 84, pjrt: in host memory, about 22 MB went up and down at every step of Qwen3.5-0.8B)
             $this->device = self::deviceOf($backend, $dev0 ?? (\Skein\backends()[$backend][0] ?? throw new \RuntimeException("The $backend plugin has no device")));
         }
-        $opts = array_diff_key($options, ['backend' => 1, 'embedInGraph' => 1, 'prefillChunk' => 1, 'sampleK' => 1, 'mtp' => 1, 'mtpDraft' => 1, 'gdn_state' => 1, 'pauseMs' => 1, 'prewarm' => 1, '_trial' => 1, '_trial_rates' => 1]);
+        $opts = array_diff_key($options, ['backend' => 1, 'embedInGraph' => 1, 'prefillChunk' => 1, 'sampleK' => 1, 'mtp' => 1, 'mtpDraft' => 1, 'pauseMs' => 1, 'prewarm' => 1, '_trial' => 1, '_trial_rates' => 1]);
         if (($backend === 'ggml' || $backend === 'pjrt') && !isset($opts['devices'])) $opts['device'] = $this->device->name;   // (the device the states are on: the graph's too)
         if ($backend === 'ggml' && !isset($opts['mmq_from']) && ($mf = $model->tuned()[array_key_first($this->tuneAt)]['mmq_from'] ?? [])) {   // (the tuning's kernel choice: plan options)
             $opts['mmq_from'] = implode(',', array_map(fn($t, $b) => Tune::ggmlType($t) . ":$b", array_keys($mf), $mf));

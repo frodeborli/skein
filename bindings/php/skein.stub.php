@@ -683,8 +683,14 @@ function backends(): array {}
 
 /** The devices of all loaded backends: list of ['backend' => string, 'name' => string, 'physical_id' => string ("" if unknown; equal for two
  *  names on one physical device), 'memory_bytes' => int (0 if unknown), 'host_accessible' => bool, 'kind' => 'gpu' | 'cpu' | '' (not known),
- *  'free_memory' => int (bytes free when its backend found it; 0 if unknown)]. A placement target is "backend:name". */
+ *  'free_memory' => int (bytes free when its backend found it; 0 if unknown), 'default' => bool (the device libskein picks for its backend's
+ *  work: a GPU, the one with the most free memory, else the backend's CPU device), 'deferred_runs' => bool (its backend defers runs there: a
+ *  run whose results stay on the device returns once queued)]. A placement target is "backend:name". */
 function devices(): array {}
+
+/** The numerics ('exact', 'llama.cpp' or 'mixed') a graph whose setting numerics is $numerics ('exact', 'llama.cpp', 'mixed', 'auto') runs with
+ *  on $target ("backend:device"), under $prefer (null: the default, 'speed'): libskein's resolution for that device. */
+function numerics(string $numerics, string $target, ?string $prefer = null): string {}
 
 /** The identity of the devices of all loaded backends: a device profile (bin/skein-profile) carries it and is stale when it differs. */
 function devices_fingerprint(): string {}

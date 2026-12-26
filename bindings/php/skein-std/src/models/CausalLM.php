@@ -201,6 +201,36 @@ abstract class CausalLM
         return $name === 'numerics';
     }
 
+    /**
+     * (round 93; cleanup 8d: every model's) The dtype of the model's recurrent states (Qwen3_5's gated delta rule layers, stateSpec()'s ssm.*; a
+     * model without recurrent states ignores it): Float32, or Float16 (withStateDtype()). A Float16 state is read into Float32, advanced in Float32
+     * and stored rounded to Float16 after each run (the arithmetic is Float32 either way). It is a numerics choice: stateDtypeFor() gives Float16
+     * where the model's numerics resolve to other than 'exact' on the device the states live on (the Generator applies it)
+     */
+    protected DType $stateDtype = DType::Float32;
+
+    /** the dtype of the recurrent states (Float32 unless withStateDtype() made this copy) */
+    public function stateDtype(): DType
+    {
+        return $this->stateDtype;
+    }
+
+    /** a copy whose recurrent states are held in $dt (Float32 or Float16) */
+    public function withStateDtype(DType $dt): static
+    {
+        if ($dt !== DType::Float32 && $dt !== DType::Float16) throw new \ValueError("the recurrent states are Float32 or Float16, not {$dt->name}");
+        $c = clone $this;
+        $c->stateDtype = $dt;
+        return $c;
+    }
+
+    /** (cleanup 8d) the recurrent states' dtype on $target ("ggml:ggml-cuda:0"): Float16 where libskein resolves the model's numerics there (under
+     *  its setting prefer) to other than 'exact' (Skein\numerics()), else Float32. It was the Generator's rule: Float16 for slot pools on ggml-cuda */
+    public function stateDtypeFor(string $target): DType
+    {
+        return \Skein\numerics($this->numerics, $target, $this->setting('prefer')) === 'exact' ? DType::Float32 : DType::Float16;
+    }
+
     /** the model's runtime and settings (the constructor's); copies of the model share them */
     private Settings $settings;
 

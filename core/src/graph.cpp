@@ -3981,6 +3981,28 @@ bool pipeline_split(sk_graph *g, const sk_binding *inputs, size_t n, Pipeline &p
 
 extern "C" {
 
+/* (cleanup 8d) the numerics a graph of the setting `numerics` runs with on a device, as numerics_for() resolves them there (the one owner) */
+SK_API sk_status sk_numerics_resolved(const char *numerics, const char *prefer, const char *target, const char **out)
+{
+	const std::string v = numerics ? numerics : "";
+	const int32_t num = v == "exact" ? SK_NUMERICS_EXACT : v == "llama.cpp" ? SK_NUMERICS_LLAMACPP : v == "auto" ? SK_NUMERICS_AUTO : v == "mixed" ? SK_NUMERICS_MIXED : -1;
+	if (num < 0) return fail(SK_E_VALUE, "numerics is 'exact', 'llama.cpp', 'mixed' or 'auto', not '%s'", v.c_str());
+	sk_prefer pr = SK_PREFER_DEFAULT;
+	if (prefer && *prefer && sk_prefer_parse(prefer, &pr) != SK_OK) return SK_E_VALUE;
+	const std::string t = target ? target : "";
+	const size_t c = t.find(':');
+	BackendRec *be = backend_find(t.substr(0, c).c_str());
+	if (!be) return fail(SK_E_VALUE, "No backend '%s' (a target is \"backend:device\")", t.substr(0, c).c_str());
+	const std::string dev = c == std::string::npos ? "" : t.substr(c + 1);
+	if (!dev.empty() && be->b.devices) {
+		const sk_backend_device *ds = nullptr;
+		size_t n = 0;
+		if (backend_devices(be, &ds, &n) != SK_OK || device_index(be, ds, n, dev) < 0) { clear_error(); return fail(SK_E_VALUE, "No device '%s' of the backend '%s'", dev.c_str(), be->name.c_str()); }
+	}
+	*out = numerics_name(numerics_for(num, pr, be, dev));
+	return SK_OK;
+}
+
 SK_API sk_status sk_graph_create(sk_context *ctx, const sk_named_expr *outputs, size_t noutputs, sk_expr *const *inputs, size_t ninputs, sk_graph **out)
 {
 	sk_graph *g;

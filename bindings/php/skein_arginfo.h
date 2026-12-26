@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: ac64cef430067a5967114877a9f81ec3f2c34347 */
+ * Stub hash: e20a6404fc8569510426673bf240d10c479334dc */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_setup_async, 0, 1, IS_VOID, 0)
 	ZEND_ARG_OBJ_INFO(0, readableSuspendFn, Closure, 0)
@@ -28,6 +28,12 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_backends, 0, 0, IS_ARRAY, 
 ZEND_END_ARG_INFO()
 
 #define arginfo_Skein_devices arginfo_Skein_backends
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_numerics, 0, 2, IS_STRING, 0)
+	ZEND_ARG_TYPE_INFO(0, numerics, IS_STRING, 0)
+	ZEND_ARG_TYPE_INFO(0, target, IS_STRING, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, prefer, IS_STRING, 1, "null")
+ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_devices_fingerprint, 0, 0, IS_STRING, 0)
 ZEND_END_ARG_INFO()
@@ -436,6 +442,7 @@ ZEND_FUNCTION(Skein_defer_runs);
 ZEND_FUNCTION(Skein_ready);
 ZEND_FUNCTION(Skein_backends);
 ZEND_FUNCTION(Skein_devices);
+ZEND_FUNCTION(Skein_numerics);
 ZEND_FUNCTION(Skein_devices_fingerprint);
 ZEND_FUNCTION(Skein_tap);
 ZEND_FUNCTION(Skein_eager);
@@ -563,6 +570,11 @@ static const zend_function_entry ext_functions[] = {
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "devices"), zif_Skein_devices, arginfo_Skein_devices, 0, NULL, NULL)
 #else
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "devices"), zif_Skein_devices, arginfo_Skein_devices, 0)
+#endif
+#if (PHP_VERSION_ID >= 80400)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "numerics"), zif_Skein_numerics, arginfo_Skein_numerics, 0, NULL, NULL)
+#else
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "numerics"), zif_Skein_numerics, arginfo_Skein_numerics, 0)
 #endif
 #if (PHP_VERSION_ID >= 80400)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "devices_fingerprint"), zif_Skein_devices_fingerprint, arginfo_Skein_devices_fingerprint, 0, NULL, NULL)

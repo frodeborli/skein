@@ -245,7 +245,7 @@ t('slot pools in host memory written in place (computeInto() with each pool as i
     }
 });
 
-t('round 93: the recurrent states of slot pools in Float16 (Qwen3_5::withStateDtype(), read into Float32, advanced in Float32, stored rounded): the step graph on every ggml device in place gives the reference backend\'s tokens over the same Float16 states; the Generator holds them in Float16 for slot pools on ggml-cuda, in Float32 under numerics \'exact\', with gdn_state \'f32\', and without slots', function () {
+t('round 93: the recurrent states in Float16 (CausalLM::withStateDtype(), read into Float32, advanced in Float32, stored rounded): the step graph on every ggml device in place gives the reference backend\'s tokens over the same Float16 states; the Generator holds them in Float16 wherever the model\'s numerics resolve to other than \'exact\' on the device (cleanup 8d: every device, with or without slots), in Float32 under \'exact\'; the option gdn_state is gone', function () {
     if (!isset(Skein\backends()['ggml'])) { echo "     (skipped: no ggml backend)\n"; return; }
     $m = mload(__DIR__ . '/data/qwen3_5-tiny', 'ggml')->withStateDtype(DType::Float16);
     $spec = $m->stateSpec(32);
@@ -274,17 +274,22 @@ t('round 93: the recurrent states of slot pools in Float16 (Qwen3_5::withStateDt
         $got = $run('ggml', ['device' => $d['name']]);
         check($got === $want, "{$d['name']}: " . json_encode($got) . ' want ' . json_encode($want));
     }
-    $cuda = array_values(array_filter(Skein\backends()['ggml'], fn($d) => str_starts_with($d, 'ggml-cuda')));
-    if (!$cuda) { echo "     (the Generator's choice: skipped, no ggml-cuda device)\n"; return; }
+    // (cleanup 8d) the Generator's choice follows the numerics libskein resolves for the device (Skein\numerics()), on every device, with slots
+    // or without: Float16 where they are not 'exact' (it was Float16 for slot pools on ggml-cuda only, and the option gdn_state chose)
     $dir = __DIR__ . '/data/qwen3_5-tiny';
-    $dt = fn($m, $o = []) => (new Skein\models\Generator($m, 64, ['backend' => 'ggml', 'device' => $cuda[0]] + $o))->model->stateDtype()->name;
-    check($dt(mload($dir, 'ggml', slots: 2)) === 'Float16', 'slots on ggml-cuda: Float16');
-    check($dt(mload($dir, 'ggml', slots: 2)->withNumerics('exact')) === 'Float32', "numerics 'exact': Float32");
-    check($dt(mload($dir, 'ggml', slots: 2), ['gdn_state' => 'f32']) === 'Float32', "gdn_state 'f32': Float32");
-    check($dt(mload($dir, 'ggml')) === 'Float32', 'no slots: Float32');
+    $dt = fn($m, $dev, $o = []) => (new Skein\models\Generator($m, 64, ['backend' => 'ggml', 'device' => $dev] + $o))->model->stateDtype()->name;
+    foreach (Skein\backends()['ggml'] as $dev) {
+        $num = Skein\numerics('auto', "ggml:$dev");
+        $want = $num === 'exact' ? 'Float32' : 'Float16';
+        check($dt(mload($dir, 'ggml', slots: 2), $dev) === $want, "$dev, slots, numerics 'auto' resolved '$num': $want");
+        check($dt(mload($dir, 'ggml'), $dev) === $want, "$dev, no slots: $want");
+        check($dt(mload($dir, 'ggml', slots: 2)->withNumerics('exact'), $dev) === 'Float32', "$dev, numerics 'exact': Float32");
+        check(Skein\numerics('auto', "ggml:$dev", 'accuracy') === 'exact', "$dev: 'auto' under prefer 'accuracy' is exact");
+        if ($dev === 'ggml-cpu:0') check($want === 'Float16', "ggml-cpu (integer products of Q8_1 activations): Float16 under 'auto'");
+    }
     $threw = false;
-    try { $dt(mload($dir, 'ggml', slots: 2), ['gdn_state' => 'bf16']); } catch (\ValueError) { $threw = true; }
-    check($threw, "gdn_state 'bf16': a ValueError");
+    try { $dt(mload($dir, 'ggml', slots: 2), Skein\backends()['ggml'][0], ['gdn_state' => 'f32']); } catch (\ValueError) { $threw = true; }
+    check($threw, 'gdn_state: a ValueError (the option is gone)');
 });
 
 t('generator on every ggml device, its states on the device and each its own destination: a prefill of 3 tokens and steps as on the reference backend, with a context of 32 and of 128 (round 46: a state result computed straight into its destination, the input it was made from, overwrote it before every node had read it; seen on Apple Metal at 128)', function () {

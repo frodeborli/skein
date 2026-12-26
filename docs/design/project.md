@@ -101,9 +101,11 @@ backend and device, which may change in later versions as faster methods appear.
 Not implied by prefer: `batching` (`'dynamic'`), `max_batch` (8), `max_batch_tokens` (0: no cap), `numerics` (as written), `require_kernels`
 (off). Each implied value can be set on its own.
 
-**Recurrent states in Float16 (round 93).** skein-std's Generator holds a gated delta rule model's recurrent states (Qwen3.5) in Float16
-for slot pools on ggml-cuda, unless the model's numerics are `'exact'` (option `gdn_state: 'f32'` keeps Float32; `'f16'` asks for Float16
-anywhere; one sequence without slots stays Float32). `gated_delta_rule` with a Float16 state reads it into Float32, computes in Float32 and
+**Recurrent states in Float16 (round 93; cleanup 8d).** skein-std's Generator holds a model's recurrent states (Qwen3.5's gated delta rule
+layers) in Float16 wherever the model's numerics resolve to other than `'exact'` on the device the states live on (`Skein\numerics()`:
+`'auto'` under prefer `'speed'` and `'mixed'` are `'mixed'` on a device with integer products of Q8_1 activations, ggml-cuda and ggml-cpu),
+with or without slots; `'exact'` keeps Float32 (`CausalLM::stateDtypeFor()`). It is a numerics choice, not a device one: until cleanup 8d it
+was Float16 for slot pools on ggml-cuda only, and the option `gdn_state` chose. `gated_delta_rule` with a Float16 state reads it into Float32, computes in Float32 and
 stores the new state rounded to Float16: one rounding of the state a run. vLLM makes the same choice. Measured on the 27B (STATUS.md, round
 93): Float16 states first differ from Float32 at tokens 792 to 2110 of 2304 (one of four sequences not at all), inside the spread of two
 Float32 runs of the batched path (727, 792, none, none); MTP acceptance unchanged (0.683).

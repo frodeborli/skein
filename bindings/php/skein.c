@@ -150,6 +150,23 @@ PHP_FUNCTION(Skein_devices_fingerprint)
 	sk_free_string(s);
 }
 
+PHP_FUNCTION(Skein_numerics)
+{
+	char *num, *target, *prefer = NULL;
+	size_t num_len, target_len, prefer_len = 0;
+	const char *out = NULL;
+
+	ZEND_PARSE_PARAMETERS_START(2, 3)
+		Z_PARAM_STRING(num, num_len)
+		Z_PARAM_STRING(target, target_len)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_STRING_OR_NULL(prefer, prefer_len)
+	ZEND_PARSE_PARAMETERS_END();
+	(void)ps_ctx();   /* (the backends loaded) */
+	if (sk_numerics_resolved(num, prefer, target, &out) != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	RETURN_STRING(out);
+}
+
 PHP_FUNCTION(Skein_devices)
 {
 	const sk_device_info *devs;

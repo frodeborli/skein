@@ -95,28 +95,6 @@ class Qwen3_5 extends CausalLM
         }
     }
 
-    /**
-     * (round 93) The dtype of the recurrent states of the gated delta rule layers (stateSpec()'s ssm.*): Float32, or Float16 (withStateDtype()). A
-     * Float16 state is read into Float32, advanced in Float32 and stored rounded to Float16 after each run (the rule's arithmetic is Float32 either
-     * way): stateDtype(). The Generator chooses Float16 for slot pools on ggml-cuda unless the numerics are 'exact' or its option gdn_state is 'f32' (Generator).
-     */
-    protected DType $stateDtype = DType::Float32;
-
-    /** the dtype of the recurrent states (Float32 unless withStateDtype() made this copy) */
-    public function stateDtype(): DType
-    {
-        return $this->stateDtype;
-    }
-
-    /** a copy whose recurrent states are held in $dt (Float32 or Float16) */
-    public function withStateDtype(DType $dt): static
-    {
-        if ($dt !== DType::Float32 && $dt !== DType::Float16) throw new \ValueError("the recurrent states are Float32 or Float16, not {$dt->name}");
-        $c = clone $this;
-        $c->stateDtype = $dt;
-        return $c;
-    }
-
     protected function embeddingName(): string
     {
         return $this->prefix . 'embed_tokens.weight';
