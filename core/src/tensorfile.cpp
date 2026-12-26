@@ -757,7 +757,7 @@ Ref emit_int(Ld &ld, IntW &w, bool convert, std::string &target, bool &exact)
 		exact = true;
 		/* (round 100) the rows in parallel: an 8B AutoAWQ checkpoint took 6 minutes of one core here (two calls of code() a weight, reading a
 		 * column-major qweight); each row's blocks are its own */
-		unsigned nt = std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
+		unsigned nt = std::max(1u, std::min(32u, host_threads()));   /* (cleanup round 1: the cores the process may run on) */
 		if (w.R * w.C < (1 << 22)) nt = 1;
 		std::vector<char> rough(nt, 0);
 		auto rows = [&](unsigned t, int64_t r0, int64_t r1) {

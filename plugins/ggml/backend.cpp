@@ -123,6 +123,13 @@ static inline void ggml_flash_attn_ext_set_prec(ggml_tensor *a, ggml_prec p) { g
 namespace {
 
 const sk_host_api *host;
+/* (cleanup round 1) the threads of ggml-cpu's runs and of the plugin's own host work: libskein's one decision (sk_host_api.host_threads: the physical
+ * cores the process may run on, within its CPU quota); a libskein before it: half the hardware threads, as before */
+static unsigned host_threads()
+{
+	if (host && host->struct_size >= offsetof(sk_host_api, host_threads) + sizeof host->host_threads && host->host_threads) return std::max(1u, (unsigned)host->host_threads());
+	return std::max(1u, std::thread::hardware_concurrency() / 2);
+}
 constexpr int DEV_BASE = 100;
 /* the plugin's state (devices, weight caches, plans) is touched by the runs of the async worker and by the caller's thread: one lock */
 std::recursive_mutex g_mu;
@@ -9905,7 +9912,7 @@ static sk_status compile_front(const sk_program *p, const char *const *options, 
 			at = end + 1;
 		}
 	}
-	if (pl->threads <= 0) pl->threads = (int)std::max(1u, std::thread::hardware_concurrency() / 2);   /* (the cores, where each runs two hardware threads: products of a step are bound by memory, not by threads) */
+	if (pl->threads <= 0) pl->threads = (int)host_threads();   /* (cleanup round 1: the cores the process may run on; it was half the machine's hardware threads whatever the affinity) */
 	pl->be = backend_of(pl->dev);
 	if (devs[dev].cuda && !cublas_ready(pl->be)) {   /* (made at device start unless the card was full then: tried again here, an error instead of ggml's abort at the
 		                                            * plan's first product) */
@@ -11260,6 +11267,7 @@ std::string phys_of(const char *pci)
 extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(const sk_host_api *h, sk_register_backend_fn reg)
 {
 	host = h;
+	par_for_threads = host_threads;
 	if (h->abi_version != SKEIN_PLUGIN_ABI_VERSION) return SK_E_UNSUPPORTED;
 	setenv("GGML_VK_DISABLE_MMVQ", "1", 0);
 #ifdef SKEIN_GGML_CUDA_KERNELS

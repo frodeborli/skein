@@ -2504,7 +2504,7 @@ sk_status gather_rows(const DLManagedTensorVersioned *tab, const std::vector<con
 		}
 	};
 	const int64_t work = odt == tdt ? n * (int64_t)rowbytes / 64 : n * rowelems * 30;   /* (about the nanoseconds of one thread's copy: a converted element ~30) */
-	const int nt = (int)std::min<int64_t>({ (int64_t)std::max(1u, std::thread::hardware_concurrency() / 2), 16, work / 1000000 });   /* (a thread a millisecond of it) */
+	const int nt = (int)std::min<int64_t>({ (int64_t)host_threads(), 16, work / 1000000 });   /* (a thread a millisecond of it) */
 	if (nt <= 1) copy_rows(0, n);
 	else {
 		std::vector<std::thread> th;

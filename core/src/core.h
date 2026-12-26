@@ -237,6 +237,8 @@ uint64_t host_memory_cap();
 uint64_t host_memory_machine();
 uint64_t host_memory_left(bool trim);
 uint64_t host_memory_total();
+/* (memory.cpp) the threads a computation on the host takes: the physical cores among the processors the process may run on, within its cgroup's CPU quota */
+uint32_t host_threads();
 /* (memory.cpp, cleanup 4) a device's memory now, by its backend (sk_backend.device_memory): free_now 0 where not known or not asked (free_now:
  * a driver call); temporaries and fixed 0 where the backend cannot say. The placement's room on a device is free_now and what its own stages there give back (placement.cpp set_rooms()) */
 struct DeviceRoom { uint64_t free_now = 0, temporaries = 0, fixed = 0; };

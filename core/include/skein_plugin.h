@@ -290,6 +290,9 @@ typedef struct sk_host_api {
 	 * the device: its own reading) before it allocates them: a budget is a limit on what the process takes from the device (on a GPU shared with
 	 * other processes, more than the budget may well be free) */
 	uint64_t (*device_memory_left)(const char *backend, const char *device);
+	/* (cleanup round 1) the threads a computation on the host takes: the physical cores among the processors the process may run on (its affinity:
+	 * numactl, taskset, a container's cpuset), at most what its cgroup's CPU quota gives. A backend's default for its host threads */
+	uint32_t (*host_threads)(void);
 } sk_host_api;
 
 /* ---- a backend ---- */

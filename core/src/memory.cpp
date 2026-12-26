@@ -12,6 +12,8 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <thread>
+#include <cmath>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
@@ -21,6 +23,7 @@
 #include <malloc.h>
 #endif
 #ifdef __linux__
+#include <sched.h>
 #include <sys/syscall.h>
 #endif
 
@@ -208,6 +211,60 @@ uint64_t host_memory_machine() { const uint64_t t = host_total(); return t == UI
 
 /* (archs round 10) sk_host_api.host_memory_left */
 uint64_t host_memory_left_api(void) { return host_memory_left(false); }
+
+/* (cleanup fix, the compiler agent's report) the threads a computation on the host takes: the physical cores among the processors the process
+ * may run on (its affinity: numactl, taskset, a container's cpuset), at most what its cgroup's CPU quota gives (cpu.max). Measured on a
+ * 2 x 14-core machine with two hardware threads a core, the process bound to one node (28 processors, 14 cores, a few busy): ggml-cpu at 14
+ * threads 0.47 ms a tiny model's pass and 37 ms a 1024-wide one, at 28 threads 41 ms and 71 ms (its threads wait for each other at every
+ * operation: a thread on a busy processor holds them all), 4 threads on 2 processors 1.4 ms against 0.48. Before, every host computation took
+ * half the machine's hardware threads (std::thread::hardware_concurrency() / 2) whatever the affinity: 28 threads under numactl, a pass of a
+ * tiny model 1.1 s instead of 1-2 ms. One reader: sk_host_api.host_threads, the ggml plugin's default, the core's own threads */
+uint32_t host_threads()
+{
+	static const uint32_t n = [] {
+		uint32_t cpus = 0, cores = 0;
+#ifdef __linux__
+		cpu_set_t set;
+		CPU_ZERO(&set);
+		if (sched_getaffinity(0, sizeof set, &set) == 0) {
+			std::vector<std::string> seen;   /* (a core: the processors that share it, topology/thread_siblings_list) */
+			for (int c = 0; c < CPU_SETSIZE; c++) {
+				if (!CPU_ISSET(c, &set)) continue;
+				cpus++;
+				char path[96], buf[128] = "";
+				snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", c);
+				FILE *f = fopen(path, "r");
+				if (f) { if (!fgets(buf, sizeof buf, f)) buf[0] = 0; fclose(f); }
+				std::string key = buf[0] ? std::string(buf) : std::to_string(c);
+				if (std::find(seen.begin(), seen.end(), key) == seen.end()) seen.push_back(key);
+			}
+			cores = (uint32_t)seen.size();
+		}
+		{   /* cgroup v2: cpu.max of the process's group and of each group above it ("max" or "<quota> <period>") */
+			FILE *f = fopen("/proc/self/cgroup", "r");
+			char line[512];
+			std::string rel;
+			while (f && fgets(line, sizeof line, f)) if (!strncmp(line, "0::", 3)) { rel = line + 3; while (!rel.empty() && (rel.back() == '\n' || rel.back() == '\r')) rel.pop_back(); }
+			if (f) fclose(f);
+			for (std::string g = rel == "/" ? "" : rel; !rel.empty();) {   /* (the group, then each group above it, the root last) */
+				FILE *q = fopen(("/sys/fs/cgroup" + g + "/cpu.max").c_str(), "r");
+				char a[64] = "", b[64] = "";
+				if (q) { if (fscanf(q, "%63s %63s", a, b) == 2 && strcmp(a, "max") && atof(b) > 0) { const uint32_t c = (uint32_t)std::max(1.0, std::ceil(atof(a) / atof(b))); if (!cores || c < cores) cores = c; } fclose(q); }
+				if (g.empty()) break;
+				const size_t k = g.find_last_of('/');
+				g = k == std::string::npos || k == 0 ? std::string() : g.substr(0, k);
+			}
+		}
+#elif defined(__APPLE__)
+		int v = 0; size_t sz = sizeof v;
+		if (sysctlbyname("hw.physicalcpu", &v, &sz, nullptr, 0) == 0 && v > 0) cores = (uint32_t)v;
+#endif
+		if (!cores) cores = cpus ? cpus : std::max(1u, std::thread::hardware_concurrency());
+		return std::max<uint32_t>(1, cores);
+	}();
+	return n;
+}
+uint32_t host_threads_api(void) { return host_threads(); }
 
 /* (cleanup 4) device's memory as its backend has it now: free (0: not known: a backend without sk_backend.device_memory, a device of host memory;
  * not read unless free_now: a driver call, made only for a run's plan), its temporaries and fixed part (0 where the backend cannot
