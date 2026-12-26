@@ -932,7 +932,7 @@ final class AttentionKv extends Operation
  */
 final class GatedDeltaRule extends Operation
 {
-    public function __construct(\Buffers\TensorAggregate|string|null $q, \Buffers\TensorAggregate|string|null $k, \Buffers\TensorAggregate|string|null $v, \Buffers\TensorAggregate|string|null $g, \Buffers\TensorAggregate|string|null $beta, \Buffers\TensorAggregate|string|null $state, ?float $scale = null, bool $l2 = true) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $q, \Buffers\TensorAggregate|string|null $k, \Buffers\TensorAggregate|string|null $v, \Buffers\TensorAggregate|string|null $g, \Buffers\TensorAggregate|string|null $beta, \Buffers\TensorAggregate|string|null $state, ?float $scale = null, bool $l2 = true, \Buffers\TensorAggregate|null $starts = null) {}
 }
 
 /**
@@ -950,7 +950,7 @@ final class GatedDeltaRule extends Operation
  */
 final class CausalConv1d extends Operation
 {
-    public function __construct(\Buffers\TensorAggregate|string|null $x, \Buffers\TensorAggregate|string|null $state, \Buffers\TensorAggregate|string|null $weight, bool $silu = false) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $x, \Buffers\TensorAggregate|string|null $state, \Buffers\TensorAggregate|string|null $weight, bool $silu = false, \Buffers\TensorAggregate|null $starts = null) {}
 }
 
 /**

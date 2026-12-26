@@ -1341,15 +1341,15 @@ ZEND_FUNCTION(Skein_set_rows)
 
 ZEND_FUNCTION(Skein_gated_delta_rule)
 {
-	zval *q, *k, *v, *g, *b, *st;
+	zval *q, *k, *v, *g, *b, *st, *starts = NULL;
 	double scale = 0;
 	bool scale_null = true, l2 = true;
 
-	ZEND_PARSE_PARAMETERS_START(6, 8) Z_PARAM_ZVAL(q) Z_PARAM_ZVAL(k) Z_PARAM_ZVAL(v) Z_PARAM_ZVAL(g) Z_PARAM_ZVAL(b) Z_PARAM_ZVAL(st)
-		Z_PARAM_OPTIONAL Z_PARAM_DOUBLE_OR_NULL(scale, scale_null) Z_PARAM_BOOL(l2) ZEND_PARSE_PARAMETERS_END();
-	zval *zs[6] = { q, k, v, g, b, st };
+	ZEND_PARSE_PARAMETERS_START(6, 9) Z_PARAM_ZVAL(q) Z_PARAM_ZVAL(k) Z_PARAM_ZVAL(v) Z_PARAM_ZVAL(g) Z_PARAM_ZVAL(b) Z_PARAM_ZVAL(st)
+		Z_PARAM_OPTIONAL Z_PARAM_DOUBLE_OR_NULL(scale, scale_null) Z_PARAM_BOOL(l2) Z_PARAM_ZVAL_OR_NULL(starts) ZEND_PARSE_PARAMETERS_END();
+	zval *zs[7] = { q, k, v, g, b, st, starts };
 	sk_attr at[2] = { a_bool("l2", l2), a_float("scale", scale) };
-	named(return_value, PS_OP_GatedDeltaRule, zs, 6, at, scale_null ? 1 : 2, 2);
+	named(return_value, PS_OP_GatedDeltaRule, zs, 7, at, scale_null ? 1 : 2, 2);
 }
 
 ZEND_FUNCTION(Skein_ssm_scan)
@@ -1363,13 +1363,13 @@ ZEND_FUNCTION(Skein_ssm_scan)
 
 ZEND_FUNCTION(Skein_causal_conv1d)
 {
-	zval *x, *st, *w;
+	zval *x, *st, *w, *starts = NULL;
 	bool silu = false;
 
-	ZEND_PARSE_PARAMETERS_START(3, 4) Z_PARAM_ZVAL(x) Z_PARAM_ZVAL(st) Z_PARAM_ZVAL(w) Z_PARAM_OPTIONAL Z_PARAM_BOOL(silu) ZEND_PARSE_PARAMETERS_END();
-	zval *zs[3] = { x, st, w };
+	ZEND_PARSE_PARAMETERS_START(3, 5) Z_PARAM_ZVAL(x) Z_PARAM_ZVAL(st) Z_PARAM_ZVAL(w) Z_PARAM_OPTIONAL Z_PARAM_BOOL(silu) Z_PARAM_ZVAL_OR_NULL(starts) ZEND_PARSE_PARAMETERS_END();
+	zval *zs[4] = { x, st, w, starts };
 	sk_attr at[1] = { a_bool("silu", silu) };
-	named(return_value, PS_OP_CausalConv1d, zs, 3, at, 1, 2);
+	named(return_value, PS_OP_CausalConv1d, zs, 4, at, 1, 2);
 }
 
 ZEND_FUNCTION(Skein_adamw)

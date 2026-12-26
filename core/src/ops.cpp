@@ -41,8 +41,8 @@ const NOp &nop(int op)
 		{ "rope_tables", 3, 3, 1, { { "rotary_dim", SK_ATTR_INT, 0, false }, { "interleaved", SK_ATTR_BOOL, 0, false } } },
 		{ "attention", 3, 5, 1, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "causal", SK_ATTR_BOOL, 0, false }, { "softcap", SK_ATTR_FLOAT, 0, false } } },
 		{ "attention_kv", 6, 9, 3, { { "heads", SK_ATTR_INT, 0, true }, { "kv_heads", SK_ATTR_INT, 0, true }, { "scale", SK_ATTR_FLOAT, AUTO, false }, { "window", SK_ATTR_INT, 0, false }, { "cache_layout", SK_ATTR_INT, 0, false }, { "softcap", SK_ATTR_FLOAT, 0, false }, { "sinks", SK_ATTR_BOOL, 0, false }, { "varlen", SK_ATTR_BOOL, 0, false } } },
-		{ "gated_delta_rule", 6, 6, 2, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "l2", SK_ATTR_BOOL, 1, false } } },
-		{ "causal_conv1d", 3, 3, 2, { { "silu", SK_ATTR_BOOL, 0, false } } },
+		{ "gated_delta_rule", 6, 7, 2, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "l2", SK_ATTR_BOOL, 1, false } } },
+		{ "causal_conv1d", 3, 4, 2, { { "silu", SK_ATTR_BOOL, 0, false } } },
 		{ "matmul_nbits", 3, 4, 1, { { "N", SK_ATTR_INT, 0, true }, { "K", SK_ATTR_INT, 0, true }, { "bits", SK_ATTR_INT, 4, false }, { "block_size", SK_ATTR_INT, 32, false } } },
 		{ "attention_grad", 4, 5, 3, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "causal", SK_ATTR_BOOL, 0, false }, { "softcap", SK_ATTR_FLOAT, 0, false } } },
 		{ "rms_norm_grad", 3, 3, 2, { { "eps", SK_ATTR_FLOAT, 1e-6, false }, { "offset", SK_ATTR_BOOL, 0, false }, { "cast_before_scale", SK_ATTR_BOOL, 0, false } } },
@@ -282,6 +282,12 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		if (!rank(d, in[0], 4, "q") || !rank(d, in[1], 4, "k") || !rank(d, in[2], 4, "v") || !rank(d, in[3], 3, "g") || !rank(d, in[4], 3, "beta") || !rank(d, in[5], 4, "the state")) return false;
 		int64_t hk = dim(in[0], 2), hv = dim(in[2], 2), dk = dim(in[0], 3);
 		if (hk > 0 && hv > 0 && hv % hk) { fail(SK_E_VALUE, "gated_delta_rule(): %" PRId64 " value heads are not a multiple of %" PRId64 " key heads", hv, hk); return false; }
+		if (n == 7) {   /* (compiler 4, item 1+4) a flat token batch: q .. beta [1, N, ..], the states [S, ..], the starts [S + 1] */
+			if (!rank(d, in[6], 1, "the starts (one per sequence and one past the last)")) return false;
+			if (in[6]->t.dtype >= 0 && !is_int(in[6]->t.dtype)) { fail(SK_E_TYPE, "gated_delta_rule(): the starts must be integers"); return false; }
+			if (dim(in[0], 0) >= 0 && dim(in[0], 0) != 1) { fail(SK_E_SHAPE, "gated_delta_rule(): with starts, q is [1, N, Hk, dk], one row of all the tokens (%" PRId64 " rows)", dim(in[0], 0)); return false; }
+			if (dim(in[5], 0) >= 0 && dim(in[6], 0) >= 0 && dim(in[5], 0) + 1 != dim(in[6], 0)) { fail(SK_E_SHAPE, "gated_delta_rule(): %" PRId64 " starts for %" PRId64 " states (one more starts than sequences)", dim(in[6], 0), dim(in[5], 0)); return false; }
+		}
 		if (std::isnan(attr_f(at, "scale")) && dk > 0) set_f(at, "scale", 1.0 / std::sqrt((double)dk));
 		int f = in[0]->t.dtype == SK_FLOAT64 ? SK_FLOAT64 : SK_FLOAT32;   /* (Float64 stays Float64) */
 		outs.push_back(like(x->t, f, { dim(in[2], 0), dim(in[2], 1), hv, dim(in[2], 3) }));
@@ -293,6 +299,12 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		if (!rank(d, in[0], 3, "x") || !rank(d, in[1], 3, "the state") || !rank(d, in[2], 2, "the taps")) return false;
 		int64_t k = dim(in[2], 1), s = dim(in[1], 2);
 		if (k > 0 && s >= 0 && s != k - 1) { fail(SK_E_VALUE, "causal_conv1d(): the state holds %" PRId64 " inputs, the taps need %" PRId64, s, k - 1); return false; }
+		if (n == 4) {   /* (compiler 4, item 1+4) a flat token batch: x [1, N, C], the states [S, C, K-1], the starts [S + 1] */
+			if (!rank(d, in[3], 1, "the starts (one per sequence and one past the last)")) return false;
+			if (in[3]->t.dtype >= 0 && !is_int(in[3]->t.dtype)) { fail(SK_E_TYPE, "causal_conv1d(): the starts must be integers"); return false; }
+			if (dim(in[0], 0) >= 0 && dim(in[0], 0) != 1) { fail(SK_E_SHAPE, "causal_conv1d(): with starts, x is [1, N, C], one row of all the tokens (%" PRId64 " rows)", dim(in[0], 0)); return false; }
+			if (dim(in[1], 0) >= 0 && dim(in[3], 0) >= 0 && dim(in[1], 0) + 1 != dim(in[3], 0)) { fail(SK_E_SHAPE, "causal_conv1d(): %" PRId64 " starts for %" PRId64 " states (one more starts than sequences)", dim(in[3], 0), dim(in[1], 0)); return false; }
+		}
 		outs.push_back(x->t);
 		Type st = in[1]->t;
 		st.dtype = x->t.dtype;
@@ -664,6 +676,116 @@ static std::vector<Ref> attention_kv_varlen(Dec &b, const std::vector<Ref> &o, c
 	return { b.reshape(a, { Item(1), n, Item(h * d) }), b.apply("set_rows", { kp, slots, kc }), b.apply("set_rows", { vp, slots, vc }) };
 }
 
+/* (compiler 4, item 1+4) the flat token batch's sequences: starts [S + 1] -> each sequence's first token st0 and one past its last st1 [S],
+ * and every one of the N tokens' sequence (those that end at or before it) */
+struct Seqs { Ref st0, st1, seq; };
+static Seqs seqs_of(Dec &b, const Ref &starts, const Item &ns, const Item &n)
+{
+	Ref st = b.cast(starts, SK_INT64);
+	Seqs r;
+	r.st0 = b.slice(st, { bld::Range{ bld::Bound((int64_t)0), bld::Bound(ns), 1 } });
+	r.st1 = b.slice(st, { bld::Range{ bld::Bound((int64_t)1), bld::Bound(), 1 } });
+	r.seq = b.sub(ns.opd(), b.sum1(b.cast(b.less(b.reshape(b.iota(1, 0, n), { n, 1 }), b.reshape(r.st1, { 1, ns })), SK_INT64), 1, false));
+	return r;
+}
+
+/* gated_delta_rule over a flat token batch (FLA's chunk_gated_delta_rule with cu_seqlens): q, k [1, N, Hk, dk], v [1, N, Hv, dv], g, beta [1, N, Hv],
+ * the states [S, Hv, dk, dv], starts [S + 1]. The chunked form over all N tokens with every token's dependence kept inside its sequence (the
+ * decays and the nilpotent matrix block-diagonal by sequence), each token reading its sequence's state; a sequence's new state from its tokens
+ * (one of no tokens: its state as it was) */
+static std::vector<Ref> gated_delta_rule_varlen(Dec &b, const std::vector<Ref> &o, const AttrList &at)
+{
+	Ref q = o[0], k = o[1], v = o[2], g = o[3], beta = o[4], st = o[5];
+	const bool st16 = dtype(st) == SK_FLOAT16 && compute_of(dtype(q)) == SK_FLOAT32;
+	Items qd = b.dims(q), vd = b.dims(v), sd = b.dims(st);
+	int64_t t = b.known(qd[1], "the number of tokens of gated_delta_rule()"), hk = b.known(qd[2], "the key heads"), hv = b.known(vd[2], "the value heads");
+	int64_t dk = b.known(qd[3], "dk"), dv = b.known(vd[3], "dv"), h = hv;
+	Item ns = sd[0], n(t);
+	double scale = attr_f(at, "scale");
+	int f = compute_of(dtype(q));
+	if (st16) st = b.cast(st, f);
+	if (hv != hk) { q = b.repeat_interleave(q, hv / hk, 2); k = b.repeat_interleave(k, hv / hk, 2); }
+	q = b.cast(q, f);
+	k = b.cast(k, f);
+	if (attr_i(at, "l2")) { q = b.l2(q); k = b.l2(k); }
+	auto to = [&](const Ref &x, int64_t dd) { return b.permute(b.reshape(b.cast(x, f), { n, Item(h), Item(dd) }), { 1, 0, 2 }); };   /* [H, N, d] */
+	q = b.mul(to(q, dk), scale);
+	k = to(k, dk);
+	v = to(v, dv);
+	g = b.permute(b.reshape(b.cast(g, f), { n, Item(h) }), { 1, 0 });                 /* [H, N] */
+	beta = b.permute(b.reshape(b.cast(beta, f), { n, Item(h) }), { 1, 0 });
+	Seqs sq = seqs_of(b, o[6], ns, n);
+	Ref same = b.equal(b.reshape(sq.seq, { n, 1 }), b.reshape(sq.seq, { 1, n }));       /* [N, N]: the two tokens of one sequence */
+	Ref ri = b.iota(2, 0, n), ci = b.iota(2, 1, n);
+	Ref vb = b.mul(v, b.reshape(beta, { h, t, 1 }));
+	Ref kb = b.mul(k, b.reshape(beta, { h, t, 1 }));
+	Ref upper = b.reshape(b.cast(b.bin("bitwise_and", b.less(ri, b.add(ci, 1)), same), f), { 1, t, t });
+	Ref gc = b.reshape(b.matmul(b.reshape(g, { h, 1, t }), upper), { h, t });            /* each token's decay summed from its sequence's first */
+	Ref lower = b.bin("bitwise_and", b.less(ci, b.add(ri, 1)), same);
+	Ref strict = b.bin("bitwise_and", b.less(ci, ri), same);
+	Ref diff = b.sub(b.reshape(gc, { h, t, 1 }), b.reshape(gc, { h, 1, t }));
+	Ref decay = b.ex(b.where(lower, diff, -INFINITY));
+	Ref nil = b.neg(b.where(strict, b.mul(b.matmul(kb, b.permute(k, { 0, 2, 1 })), decay), 0.0));
+	Ref eye = b.cast(b.equal(ri, ci), f);
+	Ref m = b.add(eye, nil), pw = nil;
+	for (int64_t e = 2; e < t; e *= 2) { pw = b.matmul(pw, pw); m = b.matmul(m, b.add(eye, pw)); }
+	Ref value = b.matmul(m, vb);                                                             /* [H, N, dv] */
+	Ref kcum = b.matmul(m, b.mul(kb, b.reshape(b.ex(gc), { h, t, 1 })));                    /* [H, N, dk] */
+	Ref attn = b.mul(b.matmul(q, b.permute(k, { 0, 2, 1 })), decay);
+	Ref sh = b.permute(st, { 1, 0, 2, 3 });                                                  /* [H, S, dk, dv] */
+	Ref stt = b.take(sh, sq.seq, 1);                                                         /* [H, N, dk, dv]: each token's sequence's state */
+	auto times_state = [&](const Ref &x) { return b.sum1(b.mul(b.reshape(x, { h, t, dk, 1 }), stt), 2, false); };   /* [H, N, dv] */
+	Ref vnew = b.sub(value, times_state(kcum));
+	Ref out = b.add(times_state(b.mul(q, b.reshape(b.ex(gc), { h, t, 1 }))), b.matmul(attn, vnew));
+	/* the new states: S_s exp(G_s) + sum over its tokens j of k_j exp(G_s - gc_j) (x) vnew_j, G_s its last token's gc (none: 0) */
+	Ref nonempty = b.less(sq.st0, sq.st1);                                                   /* [S] */
+	Ref last = b.where(nonempty, b.sub(sq.st1, (int64_t)1), (int64_t)0);
+	Ref lastg = b.where(b.reshape(nonempty, { 1, ns }), b.take(gc, last, 1), 0.0);          /* [H, S] */
+	Ref member = b.equal(b.reshape(b.iota(1, 0, ns), { ns, 1 }), b.reshape(sq.seq, { 1, n }));   /* [S, N] */
+	Ref w = b.ex(b.where(b.reshape(member, { 1, ns, n }), b.sub(b.reshape(lastg, { h, ns, 1 }), b.reshape(gc, { h, 1, t })), -INFINITY));   /* [H, S, N] */
+	Ref kw = b.mul(b.reshape(w, { h, ns, n, 1 }), b.reshape(k, { h, 1, t, dk }));            /* [H, S, N, dk] */
+	Ref add = b.matmul(b.permute(kw, { 0, 1, 3, 2 }), b.reshape(vnew, { h, 1, t, dv }));     /* [H, S, dk, dv] */
+	Ref s = b.permute(b.add(b.mul(sh, b.reshape(b.ex(lastg), { h, ns, 1, 1 })), add), { 1, 0, 2, 3 });
+	return { b.reshape(b.permute(out, { 1, 0, 2 }), { Item(1), n, Item(h), Item(dv) }), st16 ? b.cast(s, SK_FLOAT16) : s };
+}
+
+/* causal_conv1d over a flat token batch: x [1, N, C], the states [S, C, K-1], the taps [C, K], starts [S + 1]. A token's window is the K-1
+ * inputs before it in its sequence, the sequence's state where they are before its first token; a sequence's new state its last K-1 inputs
+ * (with its state's where it has fewer tokens) */
+static std::vector<Ref> causal_conv1d_varlen(Dec &b, const std::vector<Ref> &o, const AttrList &at)
+{
+	const Ref &x = o[0], &st = o[1], &w = o[2];
+	Items xd = b.dims(x), sd = b.dims(st);
+	Item n = xd[1], c = xd[2], ns = sd[0];
+	int64_t kk = b.known(b.dim(w, 1), "the number of taps"), k1 = kk - 1;
+	Seqs sq = seqs_of(b, o[3], ns, n);
+	Ref xf = b.reshape(x, { n, c });
+	Ref sf = b.reshape(b.permute(st, { 0, 2, 1 }), { Item(b.mul(ns.opd(), k1)), c });       /* [S * (K-1), C]: state row s * (K-1) + i */
+	Ref ti = b.iota(1, 0, n);
+	Ref r = b.sub(ti, b.take(sq.st0, sq.seq, 0));                                             /* [N]: the token's place in its sequence */
+	/* the input `rel` places before position `base` of a sequence: x where that is one of its tokens, else its state's entry (K-1) + rel */
+	auto at_rel = [&](const Ref &rel, const Ref &first, const Ref &seqi) {
+		Ref inx = b.less((int64_t)-1, rel);
+		Ref xv = b.take(xf, b.where(inx, b.add(first, rel), (int64_t)0), 0);
+		Ref sv = b.take(sf, b.add(b.mul(seqi, k1), b.where(inx, (int64_t)0, b.add(rel, k1))), 0);
+		Items is = b.dims(rel);
+		return b.where(b.reshape(inx, { is[0], Item(1) }), xv, sv);
+	};
+	Ref acc;
+	Ref first = b.take(sq.st0, sq.seq, 0);
+	for (int64_t j = 0; j < kk; j++) {
+		Ref term = b.mul(at_rel(b.add(r, j - k1), first, sq.seq), b.reshape(b.slice(w, { bld::Range{ bld::Bound(), bld::Bound(), 1 }, bld::Range{ bld::Bound(j), bld::Bound(j + 1), 1 } }), { Item(1), c }));
+		acc = acc ? b.add(acc, term) : term;
+	}
+	if (attr_i(at, "silu")) acc = b.silu(acc);
+	Ref len = b.sub(sq.st1, sq.st0), si = b.iota(1, 0, ns);
+	std::vector<Ref> cols;
+	for (int64_t m = 0; m < k1; m++) cols.push_back(b.reshape(at_rel(b.add(len, m - k1), sq.st0, si), { ns, c, Item(1) }));
+	Ref ns_ = k1 == 1 ? cols[0] : b.concat(cols, 2);
+	if (dtype(ns_) != dtype(x)) ns_ = b.cast(ns_, dtype(x));
+	return { b.reshape(acc, { Item(1), n, c }), ns_ };
+}
+
 std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const AttrList &at)
 {
 	switch (op) {
@@ -863,6 +985,7 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		return { b.reshape(b.permute(a, { 0, 2, 1, 3 }), { bb, t, Item(h * d) }), kc2, vc2 };
 	}
 	case SKOP_GATED_DELTA_RULE: {
+		if (o.size() == 7) return gated_delta_rule_varlen(b, o, at);
 		Ref q = o[0], k = o[1], v = o[2], g = o[3], beta = o[4], st = o[5];
 		const bool st16 = dtype(st) == SK_FLOAT16 && compute_of(dtype(q)) == SK_FLOAT32;   /* (round 93) a Float16 state: computed in Float32, stored rounded */
 		Items qd = b.dims(q), vd = b.dims(v);
@@ -926,6 +1049,7 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		return { b.permute(out, { 0, 2, 1, 3 }), st16 ? b.cast(s, SK_FLOAT16) : s };
 	}
 	case SKOP_CAUSAL_CONV1D: {
+		if (o.size() == 4) return causal_conv1d_varlen(b, o, at);
 		const Ref &x = o[0], &st = o[1], &w = o[2];
 		Items xd = b.dims(x);
 		Item bb = xd[0], c = xd[2];

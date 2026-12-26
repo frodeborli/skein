@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 9334bde75244b067528f7109ba3777d2d5f77418 */
+ * Stub hash: 7fe6eb7338059e843a6153656ad2afdde9a03ca4 */
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Reshape___construct, 0, 0, 2)
 	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
@@ -267,6 +267,7 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_GatedDeltaRule___construct, 0, 0, 6)
 	ZEND_ARG_OBJ_TYPE_MASK(0, state, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, scale, IS_DOUBLE, 1, "null")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, l2, _IS_BOOL, 0, "true")
+	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, starts, Buffers\\TensorAggregate, 1, "null")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_CausalConv1d___construct, 0, 0, 3)
@@ -274,6 +275,7 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_CausalConv1d___construct, 0, 0, 3)
 	ZEND_ARG_OBJ_TYPE_MASK(0, state, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_OBJ_TYPE_MASK(0, weight, Buffers\\TensorAggregate, MAY_BE_STRING|MAY_BE_NULL, NULL)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, silu, _IS_BOOL, 0, "false")
+	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, starts, Buffers\\TensorAggregate, 1, "null")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_MatMulNbits___construct, 0, 0, 6)
