@@ -233,8 +233,12 @@ final class Generator
         $this->source = $model;
         $this->project = $model->project();
         if (!isset($options['_trial'])) $options = $this->measuredPlacement($model, $maxLen, $options);
-        $backend = $options['backend'] ?? (isset(\Skein\backends()['ggml']) ? 'ggml' : 'reference');
-        $dev0 = $options['device'] ?? default_device($backend);   // (cleanup 8b: the device libskein picks for the backend, not the plugin's first)
+        // (cleanup 9) where the caller named no backend (and device): the one libskein picks (Skein\devices() 'preferred': the default project's), so that the
+        // states live on the device the core picked; the reference backend where it picks none
+        $pref = null;
+        if (!isset($options['backend'])) foreach (\Skein\devices() as $d) if ($d['preferred']) { $pref = $d; break; }
+        $backend = $options['backend'] ?? ($pref['backend'] ?? 'reference');
+        $dev0 = $options['device'] ?? (($pref['backend'] ?? null) === $backend ? $pref['name'] : default_device($backend));   // (cleanup 8b: the device libskein picks for the backend, not the plugin's first)
         // (round 89) on ggml a context of 256 positions or more is held in caches of a multiple of 256 (maxLen still bounds the sequence): ggml's
         // flash attention takes its fast paths only for a key length that is a multiple of its 256-key stride (llama.cpp pads its context the same
         // way). Qwen3.5-0.8B at 32 sequences, maxLen 264: 2,671 tok/s; caches of 512: 2,802; of 256: 2,871. Shorter contexts stay as asked (their
@@ -290,9 +294,7 @@ final class Generator
             return;
         }
         if (($slots = $model->setting('slots')) !== null) {
-            $this->initSlots($slots, $backend, $opts, isset($options['prefillChunk']));
-            $this->sync();
-            $this->compileChunk();
+            $this->slotsMade($slots, $backend, $opts, isset($options['prefillChunk']));
             return;
         }
         $stateDev = [];   // per state: the device it lives on (null: host memory)
@@ -528,6 +530,8 @@ final class Generator
                 $rate[$name] = count($steps) > 1 ? round($n * (count($steps) - 1) / ((end($steps) - $steps[0]) / 1e9), 1) : 0.0;
                 unset($g);
             } catch (\Skein\DoesNotFitException | \RuntimeException | \ValueError $e) {
+                // (a candidate that does not hold the model or cannot run it is not a choice; any other failure is a bug and surfaces)
+                if (!$e instanceof \Skein\DoesNotFitException && !in_array($e->getCode(), [\Skein\E_UNSUPPORTED, \Skein\E_OUT_OF_MEMORY], true)) throw $e;
                 $rate[$name] = 0.0;   // (it does not hold the model, or cannot run it: not a choice)
                 $why[$name] = substr($e->getMessage(), 0, 300);
             }
@@ -591,7 +595,7 @@ final class Generator
      * 4096 tokens. @return array{slots: int, max_batch_tokens: int, stages: int, room?: int, slot_bytes?: int, token_bytes?: int, devices?: array, devices_at_tokens?: array}
      * (devices: per device the one-token plan's figures; devices_at_tokens: the last plan probed, of max_batch_tokens or of the tokens it was halved from)
      */
-    private function sizing(int|string|null $setting, string $backend, array $opts): array
+    private function sizing(int|string|null $setting, string $backend, array $opts, int $chunk = 512): array
     {
         if (!isset($opts['devices']) && $this->device === null) return ['slots' => $setting === null || $setting === 'auto' ? 1 : (int)$setting, 'max_batch_tokens' => 4096, 'stages' => 1];
         // (one device: placed on it alone, as the step graph's own plan is; the host, then the reference backend, join only where the device cannot
@@ -629,7 +633,7 @@ final class Generator
             $in ??= $tmp;
             $one = $this->model->decoder($this->cacheLen, $this->embedInGraph, $this->sampleK, 1)->withDimensions(['batch' => 1, 'seq' => $seq]);
             $in->add($one, ...['numerics' => $this->model->numerics] + $this->model->graphSettings());
-            $inputs = $this->slotPlanInputs(1);
+            $inputs = $this->slotPlanInputs(1, $seq);
             return $in->placement($one, $inputs, $this->slotPlanInto($inputs));   // (the pools written in place, as a run writes them: (c) below)
         };
         $per = function (array $plan) use ($only) {   // per device: its room, the weights, the largest of its stages' activations and temporaries, and its stages' state
@@ -655,7 +659,9 @@ final class Generator
                 $one = $per($probe(1));
                 break;
             } catch (\ValueError $e) {
-                if ($only === null || !$wider || !preg_match('/No target of the placement can run|cannot run this graph/', $e->getMessage())) throw $e;   // (what the targets so far do not run)
+                // (what the targets so far do not run: no target runs a step, or a value of it is too large for the device: the next target joins)
+                $tooLarge = $e instanceof \Skein\DoesNotFitException && ($e->breakdown['too_large'] ?? false);
+                if ($only === null || !$wider || !($e->getCode() === \Skein\E_UNSUPPORTED || $tooLarge)) throw $e;
                 $place['devices'][] = array_shift($wider);
                 [$tmp, $tmpFree] = $made($place);
             }
@@ -679,56 +685,86 @@ final class Generator
         }
         $slot = max(1, $slot);
         $token = max(1, intdiv($growN, $n - 1));
-        $slots = $setting === null ? 1 : ($setting === 'auto' ? (int)min(64, intdiv(max(0, $room), $slot)) : (int)$setting);
+        // (cleanup, decision Q1) 'auto' keeps room for a run before it counts slots: one slot first, then the chunk a prompt is asked in (1,024 for
+        // a model with a padded form, else prefillChunk) halved until one slot and that chunk fit, down to the floor of 64 tokens, then the rest to
+        // slots. Workload: a server whose prompts arrive while its slots are held: slots that leave no room for a run are slots nobody can fill (the
+        // 35B on a 24 GB card took 8 slots of 214 MB of 1,713 MB and left the floor of 64 tokens, unprobed)
+        $reserve = 0;
+        if ($setting === 'auto') {
+            $c = max(64, min($chunk, $this->cacheLen, $this->maxLen));
+            while ($c > 64 && $slot + $c * $token > $roomFree) $c = intdiv($c, 2);
+            $reserve = $c * $token;
+        }
+        $slots = $setting === null ? 1 : ($setting === 'auto' ? (int)min(64, intdiv(max(0, $room), $slot), intdiv(max(0, $roomFree - $reserve), $slot)) : (int)$setting);
         if ($slots < 1) {
-            throw new \Skein\DoesNotFitException(sprintf('Not one slot of %d tokens (%.1f MB of states) fits next to the weights (%.1f MB of room on the devices)', $this->maxLen, $slot / 1e6, max(0, $room) / 1e6));
+            throw new \Skein\DoesNotFitException(sprintf('Not one slot of %d tokens (%.1f MB of states) fits next to the weights (%.1f MB of room on the devices)%s', $this->maxLen, $slot / 1e6, max(0, $room) / 1e6,
+                $reserve ? sprintf(' and a run of %d tokens (%.1f MB)', intdiv($reserve, $token), $reserve / 1e6) : ''));
         }
         // (cleanup) a number of slots asked that the devices do not hold beside the weights: refused here, with the figures, not at the compile of
         // the first program (Qwen4-35B-A3B at 16 slots of 4096 tokens on a 24 GB card: 3.4 GB of states, 1.7 GB of room; "no memory for the weights")
         if (is_int($setting) && $slots * $slot > $room) {
             throw new \Skein\DoesNotFitException(sprintf('%d slots of %d tokens (%.1f MB of states) do not fit next to the weights (%.1f MB of room on the devices): %d do', $slots, $this->maxLen, $slots * $slot / 1e6, max(0, $room) / 1e6, intdiv(max(0, $room), $slot)));
         }
-        // (cleanup, the 35B on the 3090) the tokens of a run are those of the program a prompt's piece runs: in slot pools with a padded form, the
-        // padded piece (Generator::paddedGraph(): batch = slots, seq = the piece's tokens), whose activations grew per slot x token where the
-        // one-row step graph's grow per token (qwen3_5-tiny at 4 slots: 297 KB a token against 68.6 KB; the 35B's piece of 128 tokens at 16
-        // slots asked 0.37 GB, and its compile at load found no memory for the weights). The pools and the room stay the step graph's: the
-        // padded piece's growth is counted from the step graph's one-token figures, which the room has taken out already
-        $pad = $setting !== null && $slots > 0 && !isset($opts['devices']) && $backend !== 'pjrt' && $this->embedInGraph ? $this->model->padded($this->cacheLen, true, $this->sampleK, $slots) : null;
-        if ($pad !== null) {
-            $probe = function (int $seq, ?\Skein\Project $in = null) use (&$tmp, $pad, $slots) {
-                $in ??= $tmp;
-                $g = $pad->withDimensions(['batch' => $slots, 'seq' => $seq]);
-                $in->add($g, ...['numerics' => $this->model->numerics] + $this->model->graphSettings());
-                $inputs = $this->slotPlanInputs($slots);
-                unset($inputs['embeds']);
-                $inputs['tokens'] = (new Buffer(8 * $seq))->view(DType::Int64, [1, $seq]);
-                $inputs['valid'] = self::scalar($seq);
-                // (cleanup) with the destinations the piece is compiled with (pieceInto()): its pools written in place. Without them a pool's set_rows
-                // was laid out with a copy of the pool (qwen3_5-tiny at 16 slots: +0.5 MB on the 5.4 MB of a piece of 64 tokens)
-                return $in->placement($g, $inputs, $this->slotPlanInto($inputs));
-            };
-            $base = $per($probe(1));   // (its operations per device: those of its piece of one token)
-            $many = $per($probe($n));
-            $growN = 0;
-            foreach ($one as $t => $d) $growN += max(0, $grow($many, $t, $d));
-            $token = max(1, intdiv($growN, $n - 1));
-        } else {
+        $growStep = $growN; $manyStep = $many; $tokenStep = $token;
+        for (;;) {
+            // (cleanup, the 35B on the 3090) the tokens of a run are those of the program a prompt's piece runs: in slot pools with a padded form, the
+            // padded piece (Generator::paddedGraph(): batch = slots, seq = the piece's tokens), whose activations grew per slot x token where the
+            // one-row step graph's grow per token (qwen3_5-tiny at 4 slots: 297 KB a token against 68.6 KB; the 35B's piece of 128 tokens at 16
+            // slots asked 0.37 GB, and its compile at load found no memory for the weights). The pools and the room stay the step graph's: the
+            // padded piece's growth is counted from the step graph's one-token figures, which the room has taken out already
+            $pad = $setting !== null && !isset($opts['devices']) && $backend !== 'pjrt' && $this->embedInGraph ? $this->model->padded($this->cacheLen, true, $this->sampleK, $slots) : null;
+            $token = $tokenStep;
+            $many = $manyStep;
             $base = $one;
-        }
-        $tokens = (int)max(64, min(8192, intdiv(max(0, $roomFree - $slots * $slot), $token)));
-        // (issue #27, at the plan and not at a run) a run of that many tokens is planned where the one-token one is (every device runs as many of its
-        // operations): a step it makes too large for a device (the ggml plugin refuses a value of 2^31 elements or more: a mixture's chosen experts
-        // gathered for every token) moves to another device or fits none, and the tokens are halved until it does not. Before, the run failed and the prompt's chunk was halved then
-        // The same probe says whether that many tokens fit: their activations and temporaries beside the slots (they need not grow in step with the
-        // tokens), else halved too
-        $at = $many;
-        for ($t = min($tokens, $this->cacheLen); $t > 64; $t = $tokens = intdiv($t, 2)) {
-            try {
-                $at = $per($probe($t));
-                $need = 0;
-                foreach ($one as $k => $d) $need += max(0, $grow($at, $k, $d));
-                if (array_map(fn($d) => $d['operations'], $at) === array_map(fn($d) => $d['operations'], $base) && $need <= $roomFree - $slots * $slot) break;
-            } catch (\Skein\DoesNotFitException | \RuntimeException | \ValueError $e) {}
+            if ($pad !== null) {
+                $probe = function (int $seq, ?\Skein\Project $in = null) use (&$tmp, $pad, $slots) {
+                    $in ??= $tmp;
+                    $g = $pad->withDimensions(['batch' => $slots, 'seq' => $seq]);
+                    $in->add($g, ...['numerics' => $this->model->numerics] + $this->model->graphSettings());
+                    $inputs = $this->slotPlanInputs($slots);
+                    unset($inputs['embeds']);
+                    $inputs['tokens'] = (new Buffer(8 * $seq))->view(DType::Int64, [1, $seq]);
+                    $inputs['valid'] = self::scalar($seq);
+                    // (cleanup) with the destinations the piece is compiled with (pieceInto()): its pools written in place. Without them a pool's set_rows
+                    // was laid out with a copy of the pool (qwen3_5-tiny at 16 slots: +0.5 MB on the 5.4 MB of a piece of 64 tokens)
+                    return $in->placement($g, $inputs, $this->slotPlanInto($inputs));
+                };
+                try {
+                    $base = $per($probe(1));   // (its operations per device: those of its piece of one token)
+                    $many = $per($probe($n));
+                    $growN = 0;
+                    foreach ($one as $t => $d) $growN += max(0, $grow($many, $t, $d));
+                    $token = max(1, intdiv($growN, $n - 1));
+                } catch (\Skein\DoesNotFitException $e) {   // (the piece of this many slots does not fit beside the weights: 'auto' takes fewer)
+                    if ($setting !== 'auto' || $slots <= 1) throw $e;
+                    $slots = max(1, $slots - max(1, intdiv($slots, 4)));
+                    continue;
+                }
+            }
+            $tokens = (int)max(64, min(8192, intdiv(max(0, $roomFree - $slots * $slot), $token)));
+            // (issue #27, at the plan and not at a run) a run of that many tokens is planned where the one-token one is (every device runs as many of its
+            // operations): a step it makes too large for a device (the ggml plugin refuses a value of 2^31 elements or more: a mixture's chosen experts
+            // gathered for every token) moves to another device or fits none, and the tokens are halved until it does not. Before, the run failed and the prompt's chunk was halved then
+            // The same probe says whether that many tokens fit: their activations and temporaries beside the slots (they need not grow in step with the
+            // tokens), else halved too
+            $at = $many;
+            $fits = true;
+            $short = 0;
+            for ($t = min($tokens, $this->cacheLen); ; $t = $tokens = intdiv($t, 2)) {
+                try {
+                    $at = $per($probe($t));
+                    $need = 0;
+                    foreach ($one as $k => $d) $need += max(0, $grow($at, $k, $d));
+                    if (array_map(fn($d) => $d['operations'], $at) === array_map(fn($d) => $d['operations'], $base) && $need <= $roomFree - $slots * $slot) break;
+                    $short = $need - ($roomFree - $slots * $slot);
+                } catch (\Skein\DoesNotFitException $e) {   // (that many tokens do not fit: halved; a value too large for the device is this too)
+                }
+                if ($t <= 64) { $fits = false; break; }
+            }
+            $tokens = max(64, $tokens);
+            // ('auto': even the floor of 64 tokens did not fit beside this many slots: fewer, by what was short)
+            if ($fits || $setting !== 'auto' || $slots <= 1) break;
+            $slots = max(1, $slots - max(1, (int)ceil($short / $slot)));
         }
         return ['slots' => $slots, 'max_batch_tokens' => $tokens, 'stages' => $nst, 'room' => $room, 'token_room' => $roomFree, 'slot_bytes' => $slot, 'token_bytes' => $token, 'devices' => $one, 'devices_at_tokens' => $at];
     }
@@ -741,10 +777,34 @@ final class Generator
     /** the step graph's bound of a row's tokens (its dimension seq): the prompt's chunk at most */
     private int $seqBound = 512;
 
+    /**
+     * (cleanup, decision Q2) The pools sized and the chunk's program compiled. A compile that does not fit its device although the sizing said it
+     * would (the driver counts memory it does not hand out: the ggml plugin learns that from the allocation that failed, a reserve its free_now
+     * subtracts from then on) is sized again, once, with what is known now; a second failure propagates
+     */
+    private function slotsMade(int|string $setting, string $backend, array $opts, bool $chunkGiven, bool $synced = true): void
+    {
+        for ($again = false;; $again = true) {
+            try {
+                $this->initSlots($setting, $backend, $opts, $chunkGiven);
+                if ($synced) $this->sync();
+                $this->compileChunk();
+                return;
+            } catch (\Skein\DoesNotFitException $e) {
+                if ($again) throw $e;
+                // (the pools of the attempt that failed are given back before the next sizing reads what is free: they sat on the card and were
+                // counted against it: the 35B on the 3090 sized 5 slots instead of 8 minus what the first attempt's 8 held)
+                $this->state = null;
+                gc_collect_cycles();
+            }
+        }
+    }
+
     private function initSlots(int|string $setting, string $backend, array $opts, bool $chunkGiven = true): void
     {
         $stateDev = [];
-        $this->sizing = $z = $this->sizing($setting, $backend, $opts);
+        $padded = !$chunkGiven && !isset($opts['devices']) && $backend !== 'pjrt' && $this->embedInGraph && $this->model->padded($this->cacheLen, true, $this->sampleK, 1) !== null;
+        $this->sizing = $z = $this->sizing($setting, $backend, $opts, $padded ? 1024 : $this->chunkAsked);
         [$slots, $tokens, $nst] = [$z['slots'], $z['max_batch_tokens'], $z['stages']];
         // (compiler round 4, item 0) a model with a padded form on one device: prompts in chunks of 1,024 by default (pieces padded to a few compiled
         // sizes: a larger chunk costs no plans per length; max_batch_tokens, the sizing's, still bounds it); the padded graph is made with the step
@@ -790,11 +850,12 @@ final class Generator
     }
 
     /** the inputs a pipeline of the batch form is planned for: one row of one token, pools of $slots slots (zero-filled host tensors: only their sizes count) */
-    private function slotPlanInputs(int $slots): array
+    private function slotPlanInputs(int $slots, int $seq = 1): array
     {
+        // (the tokens of the row at the sizes asked: a report of one target is planned specialised to its inputs, so a probe at $seq tokens gives them)
         $in = ['positions' => self::scalar(0), 'slots' => self::scalar(0)];
-        if ($this->embedInGraph) $in['tokens'] = self::scalar(0)->buffer->view(DType::Int64, [1, 1]);
-        else $in['embeds'] = (new Buffer($this->model->hiddenSize() * $this->model->dtype->byteSize()))->view($this->model->dtype, [1, 1, $this->model->hiddenSize()]);
+        if ($this->embedInGraph) $in['tokens'] = (new Buffer(8 * $seq))->view(DType::Int64, [1, $seq]);
+        else $in['embeds'] = (new Buffer($seq * $this->model->hiddenSize() * $this->model->dtype->byteSize()))->view($this->model->dtype, [1, $seq, $this->model->hiddenSize()]);
         $spec = $this->model->stateSpec($this->cacheLen);
         $big = 1;
         foreach ($spec as [$dt, $shape]) { $shape[0] = $slots; $big = max($big, (int)array_product($shape) * $dt->byteSize()); }
@@ -833,8 +894,7 @@ final class Generator
     {
         $want = $this->source->setting('slots');
         if ($want !== null && $want !== $this->slotsSetting && count($this->freeSlots) === $this->slots && !$this->slotWaiters) {   // a new number of slots: the pools again (none is held)
-            $this->initSlots($want, ...$this->slotArgs);
-            $this->compileChunk();
+            $this->slotsMade($want, ...$this->slotArgs, chunkGiven: true, synced: false);
         }
         $this->sync();
         if ($n > $this->slots) {

@@ -428,3 +428,57 @@ t('generator: the sizing probe of one device stays on it when the host looks fas
     check(($r['devices'] ?? null) === ["ggml:$dev"], "the probe's figures are the device's: " . json_encode($r['devices'] ?? null));
     check(($r['max_batch_tokens'] ?? 0) > 64, 'above the floor: ' . ($r['max_batch_tokens'] ?? 'none'));
 });
+
+/* (cleanup, the catch narrowing) the sizing's probe catches what means "that many tokens do not fit" (DoesNotFitException, a value too large for the
+ * device as a fit reason), nothing else: a bug in a probe (here the model's decoder() throwing a ValueError at its last call of the sizing, inside
+ * the halving of the tokens) surfaced as a quietly smaller max_batch_tokens, down to 64 */
+t('generator: a bug in a sizing probe surfaces; it is not a smaller max_batch_tokens (ggml-cpu)', function () {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
+    $base = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', project: new Skein\Project(), slots: 2);
+    $make = function (int $boomAt) use ($base) {
+        $m = new class($base->weights, $base->config, $base->dtype, $base->weights->has('model.language_model.embed_tokens.weight') ? 'model.language_model.' : 'model.', null, 'exact', new Skein\Project(), null, 'normal', 2) extends Skein\models\Qwen3_5 {
+            public static int $calls = 0, $boomAt = 0;
+            public function decoder(int $maxLen, bool $embedInGraph = true, int $sampleK = 0, int $slots = 0): Skein\Graph
+            {
+                if (++self::$calls === self::$boomAt) throw new ValueError('a bug in the probe');
+                return parent::decoder($maxLen, $embedInGraph, $sampleK, $slots);
+            }
+        };
+        $m::$calls = 0; $m::$boomAt = $boomAt;
+        return $m;
+    };
+    $m = $make(0);
+    new Skein\models\Generator($m, 256, ['backend' => 'ggml', 'device' => 'ggml-cpu:0', 'prewarm' => false]);
+    $total = $m::$calls;
+    check($total > 3, "the sizing makes the step graph several times: $total");
+    $m = $make($total);
+    try {
+        new Skein\models\Generator($m, 256, ['backend' => 'ggml', 'device' => 'ggml-cpu:0', 'prewarm' => false]);
+        check(false, 'the bug in the probe was swallowed');
+    } catch (ValueError $e) {
+        check($e->getMessage() === 'a bug in the probe', 'the bug surfaces: ' . $e->getMessage());
+    }
+});
+
+/* (cleanup 9) a Generator whose caller named no backend and no device runs on the device libskein picks for work that names none (Skein\devices()
+ * 'preferred': the default project's), with its states there; it chose ggml's first device by its own rule */
+t('generator: with no backend or device named, the states live on the device libskein picked (devices() preferred)', function () {
+    $pref = array_values(array_filter(Skein\devices(), fn($d) => $d['preferred']));
+    check(count($pref) <= 1, 'at most one preferred device: ' . json_encode(array_column($pref, 'name')));
+    if (!$pref || $pref[0]['backend'] !== 'ggml') { echo "     (skipped: the preferred device is not a ggml device)\n"; return; }
+    $m = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', project: new Skein\Project(), slots: 2);
+    $g = new Skein\models\Generator($m, 64, ['prewarm' => false]);
+    $on = (fn() => $this->device?->name)->call($g);
+    check($on === $pref[0]['name'], "the Generator's device is the preferred one: $on, preferred {$pref[0]['name']}");
+    check(count(iterator_to_array($g->generate([5, 6, 7], 2), false)) === 2, 'it generates');
+});
+
+/* (cleanup 9) the sizing's step probes are planned specialised to the inputs they are given: a probe at n tokens gives n tokens (it gave one, whatever n: the
+ * token figure was 1 byte and every run's activations were assumed free) */
+t('generator: the sizing\'s token figure is the activations of a token, not one byte (ggml-cpu)', function () {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
+    $m = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', project: new Skein\Project(), slots: 2);
+    $g = new Skein\models\Generator($m, 256, ['backend' => 'ggml', 'device' => 'ggml-cpu:0', 'prewarm' => false]);
+    $z = $g->memory()['sizing'];
+    check(($z['token_bytes'] ?? 0) > 1024, 'a token takes more than a kilobyte of activations: ' . ($z['token_bytes'] ?? 'none'));
+});
