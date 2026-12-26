@@ -150,6 +150,8 @@ struct sk_job {
 	/* (compiler 4, item ii) a run handed to the compile thread: compile_wait until compile_pump() has finished sk_run's part on the caller's thread */
 	std::shared_ptr<sk::CompileTask> compile;
 	bool compile_wait = false;
+	bool compile_direct = false;       /* (compiler 4, item ii) a direct call handed to the compile thread: once compiled it goes through its graph's batcher */
+	std::string compile_dev;           /* (its device, as batching_on() takes it) */
 	bool live_counted = false;         /* (item ii) counted in runs_live from run_start() until job_free() */
 };
 
@@ -2136,6 +2138,37 @@ static std::shared_ptr<sk::CompileTask> compile_task(sk_job *j, const sk_binding
 	return t;
 }
 
+/* job j queued in its graph's batcher hold (locked) for the next pass, $rows rows of $tokens tokens: its bindings copied (the tensors stay the caller's) */
+static void batch_enqueue(sk_graph *g, const std::shared_ptr<Batcher> &hold, sk_job *j, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, int64_t rows, int64_t tokens)
+{
+	static std::atomic<uint64_t> serials{ 0 };
+	j->serial = ++serials;
+	j->queued = true;
+	j->async = true;
+	j->bat = hold;
+	j->req = req;
+	j->rows = rows;
+	j->tokens = tokens;
+	/* (round 88) the names in one buffer of the job's, NUL after each: one allocation a call, not one a name (about 50 of a slot decode's) */
+	size_t nb = 0;
+	for (size_t i = 0; i < ninputs; i++) nb += strlen(inputs[i].name) + 1;
+	j->bname_buf.clear();
+	j->bname_buf.reserve(nb);
+	for (size_t i = 0; i < ninputs; i++) j->bname_buf.append(inputs[i].name, strlen(inputs[i].name) + 1);
+	std::vector<sk_binding> binds(inputs, inputs + ninputs);
+	for (size_t i = 0, at = 0; i < ninputs; i++) { binds[i].name = j->bname_buf.data() + at; at += strlen(binds[i].name) + 1; }
+	j->binds.swap(binds);
+	if (hold->bix_buf == j->bname_buf) j->bix = hold->bix;   /* (round 85: the same bindings as the last call, as a Generator's are: its map again) */
+	else {
+		std::unordered_map<std::string_view, int> at;
+		for (size_t i = 0; i < ninputs; i++) at.emplace(j->binds[i].name, (int)i);
+		j->bix.assign(g->ins.size(), -1);
+		for (size_t i = 0; i < g->ins.size(); i++) { auto it = at.find(g->in_names[i]); if (it != at.end()) j->bix[i] = it->second; }
+		hold->bix_buf = j->bname_buf; hold->bix = j->bix;
+	}
+	hold->q.push_back(j);
+}
+
 /* (compiler 4, item ii) a job whose preparation the compile thread has finished: the rest of sk_run, on the caller's thread (its hints given to
  * its context's hint function there; then the destinations, the lease and the run, as sk_run does for a run that is not batched) */
 static void compile_pump(sk_job *j)
@@ -2170,6 +2203,31 @@ static void compile_pump(sk_job *j)
 	j->dst.assign(nc, nullptr);
 	j->outs.assign(nc, nullptr);
 	place_dst(g, j);
+	/* a direct call: through its graph's batcher as sk_run's (the device held while it runs, its run a pass), queued when the device is taken. Run
+	 * outside it, a handed-off call ran beside the batcher's passes and was no pass of its: more leases than passes (ProjectTest) */
+	std::shared_ptr<Batcher> hold;
+	if (j->compile_direct) {
+		int64_t max_rows = 0, max_tokens = 0;
+		bool off = false;
+		if (batching_on(g, t->req, j->into, &max_rows, &max_tokens, &off, 0, j->compile_dev.empty() ? nullptr : j->compile_dev.c_str())) {
+			{
+				std::lock_guard<std::mutex> hl(g->hit_mu);
+				if (!g->batcher) g->batcher = std::make_shared<Batcher>();
+				hold = g->batcher;
+			}
+			std::lock_guard<std::recursive_mutex> bl(hold->mu);
+			const int64_t rows = call_rows(g, t->binds);
+			if (rows >= 0 && (hold->busy || hold->gathering > 0 || !hold->q.empty() || hold->owed > 0)) {
+				batch_enqueue(g, hold, j, t->binds.data(), t->binds.size(), t->req, rows, call_tokens(g, t->binds, rows));
+				j->rp = RunPrep();   /* (the pass prepares its own) */
+				if (!hold->busy && hold->gathering == 0) launch(g, hold);
+				return;
+			}
+			j->lease_rows = std::max<int64_t>(0, rows);
+			j->lease_tokens = j->lease_rows ? call_tokens(g, t->binds, j->lease_rows) : 0;
+		}
+	}
+	j->lease_hold = hold;
 	bool wait = false;
 	sk_status st = lease_begin(g, j->rp, j->lease, j, &j->lease_tok, &wait);
 	if (st != SK_OK) { lease_fail(j, st, last_error()->message, last_error()->detail); return; }
@@ -2343,6 +2401,8 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 		auto t = compile_task(j, inputs, ninputs, req);
 		j->into = into;
 		j->min_ns = min_ns;
+		j->compile_direct = direct;
+		if (direct_dev) j->compile_dev = direct_dev;
 		j->compile = t;
 		j->compile_wait = true;
 		j->async = true;
@@ -2441,31 +2501,8 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 				if (rows >= 0 && (min_ns != INT64_MAX || tl_queue)) {
 					{ bool fresh; { std::lock_guard<std::mutex> hl(g->hit_mu); fresh = g->last_in_place.size() != j->dst.size(); } if (fresh) place_dst(g, j); }
 					if (!chan_open(j)) { job_free(j); return fail(SK_E_IO, "Cannot create the completion channel of a job"); }
-					static std::atomic<uint64_t> serials{ 0 };
-					j->serial = ++serials;
-					j->queued = true;
-					j->async = true;
-					j->bat = hold;
-					j->req = req;
-					j->rows = rows;
-					j->tokens = call_tokens(g, bs, rows);
-					/* (round 88) the names in one buffer of the job's, NUL after each: one allocation a call, not one a name (about 50 of a slot decode's) */
-					size_t nb = 0;
-					for (size_t i = 0; i < ninputs; i++) nb += strlen(inputs[i].name) + 1;
-					j->bname_buf.reserve(nb);
-					for (size_t i = 0; i < ninputs; i++) j->bname_buf.append(inputs[i].name, strlen(inputs[i].name) + 1);
-					j->binds.assign(inputs, inputs + ninputs);
-					for (size_t i = 0, at = 0; i < ninputs; i++) { j->binds[i].name = j->bname_buf.data() + at; at += strlen(j->binds[i].name) + 1; }
-					if (hold->bix_buf == j->bname_buf) j->bix = hold->bix;   /* (round 85: the same bindings as the last call, as a Generator's are: its map again) */
-					else {
-						std::unordered_map<std::string_view, int> at;
-						for (size_t i = 0; i < ninputs; i++) at.emplace(j->binds[i].name, (int)i);
-						j->bix.assign(g->ins.size(), -1);
-						for (size_t i = 0; i < g->ins.size(); i++) { auto it = at.find(g->in_names[i]); if (it != at.end()) j->bix[i] = it->second; }
-						hold->bix_buf = j->bname_buf; hold->bix = j->bix;
-					}
+					batch_enqueue(g, hold, j, inputs, ninputs, req, rows, call_tokens(g, bs, rows));
 					register_job(g->ctx, j);
-					hold->q.push_back(j);
 					if (gather) { j->gathering = true; hold->gathering++; }
 					*out = j;
 					if (!hold->busy && hold->gathering == 0 && !tl_queue && !gather) launch(g, hold);   /* (round 103: the gather rule decides here, from the call that

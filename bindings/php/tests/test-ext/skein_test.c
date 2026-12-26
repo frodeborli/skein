@@ -14,6 +14,8 @@
 #include <ext/skein/php_skein_api.h>
 #include "skein_plugin.h"
 #include <unistd.h>
+#include <pthread.h>
+#include <stdatomic.h>
 
 static zend_long compiles, runs, frees, last_ninputs, last_nparams, last_nsteps, last_params_seen, payloads_freed;
 static zend_long ini_priority = -1;
@@ -28,7 +30,9 @@ static const sk_host_api *host;
 
 /* ---- the plugin ---- */
 
-typedef struct { const sk_program *p; bool fails; } plan_t;
+typedef struct { const sk_program *p; bool fails; int run_ms; } plan_t;   /* (run_ms: compiler 4, item ii: an asynchronous run of that many ms) */
+/* (compiler 4, item ii) the asynchronous runs in flight, and the most at once: runs of one graph never overlap */
+static atomic_long in_flight, max_in_flight, async_runs;
 
 static sk_status t_compile(void *state, const sk_program *p, const char *const *options, size_t n, void **plan_out)
 {
@@ -48,6 +52,8 @@ static sk_status t_compile(void *state, const sk_program *p, const char *const *
 	plan_t *pl = malloc(sizeof *pl);
 	pl->p = p;
 	pl->fails = false;
+	pl->run_ms = 0;
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "run_ms=", 7)) pl->run_ms = atoi(options[i] + 7);
 	for (size_t i = 0; i < n && ini_failing; i++) if (!strcmp(options[i], "device=\"test-gpu:0\"")) pl->fails = true;
 	*plan_out = pl;
 	return SK_OK;
@@ -101,6 +107,47 @@ static sk_status t_run(void *state, void *plan, const DLManagedTensorVersioned *
 		outputs[k] = &o->m;
 	}
 	return SK_OK;
+}
+
+/* (compiler 4, item ii) option run_ms: the run's results made at once, its completion run_ms later from a thread of its own (a device's run in
+ * flight); in_flight counts the runs between the two */
+typedef struct { sk_completion *done; int ms; } later_t;
+static void *t_later(void *a)
+{
+	later_t *l = a;
+	usleep((useconds_t)l->ms * 1000);
+	atomic_fetch_sub(&in_flight, 1);
+	host->complete(l->done, SK_OK, NULL);
+	free(l);
+	return NULL;
+}
+static sk_status t_run_async(void *state, void *plan, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars,
+                             DLManagedTensorVersioned **outputs, sk_completion *done)
+{
+	plan_t *pl = plan;
+	if (pl->run_ms <= 0) return SK_E_UNSUPPORTED;
+	sk_status st = t_run(state, plan, params, inputs, scalars, outputs);
+	if (st != SK_OK) return st;
+	atomic_fetch_add(&async_runs, 1);
+	long now = atomic_fetch_add(&in_flight, 1) + 1;
+	for (long m = atomic_load(&max_in_flight); now > m && !atomic_compare_exchange_weak(&max_in_flight, &m, now);) {}
+	later_t *l = malloc(sizeof *l);
+	l->done = done; l->ms = pl->run_ms;
+	pthread_t th;
+	pthread_create(&th, NULL, t_later, l);
+	pthread_detach(th);
+	return SK_OK;
+}
+
+/* (compiler 4, item ii) a synchronous run is in flight while it runs, as an asynchronous one until its completion */
+static sk_status t_run_counted(void *state, void *plan, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars,
+                               DLManagedTensorVersioned **outputs)
+{
+	long now = atomic_fetch_add(&in_flight, 1) + 1;
+	for (long m = atomic_load(&max_in_flight); now > m && !atomic_compare_exchange_weak(&max_in_flight, &m, now);) {}
+	sk_status st = t_run(state, plan, params, inputs, scalars, outputs);
+	atomic_fetch_sub(&in_flight, 1);
+	return st;
 }
 
 static bool t_supports(void *state, const sk_program *p, char *why, size_t n) { return supports_all; }
@@ -157,7 +204,8 @@ PHP_SKEIN_API sk_status skein_plugin_init(const sk_host_api *h, sk_register_back
 	b.supports = t_supports;
 	b.compile = t_compile;
 	b.free_plan = t_free;
-	b.run = t_run;
+	b.run = t_run_counted;
+	b.run_async = t_run_async;
 	b.claims = t_claims;
 	if ((st = reg(&b)) != SK_OK) return st;
 	/* the same backend under another name, declaring that its plans hold the captured tensors */
@@ -173,6 +221,15 @@ PHP_SKEIN_API sk_status skein_plugin_init(const sk_host_api *h, sk_register_back
 }
 
 /* ---- PHP functions ---- */
+
+/* (compiler 4, item ii) the runs in flight at once, at most, and the asynchronous runs made (option run_ms) */
+PHP_FUNCTION(bgt_in_flight)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+	array_init(return_value);
+	add_assoc_long(return_value, "max", (zend_long)atomic_load(&max_in_flight));
+	add_assoc_long(return_value, "async_runs", (zend_long)atomic_load(&async_runs));
+}
 
 PHP_FUNCTION(bgt_stats)
 {
@@ -392,6 +449,7 @@ ZEND_END_ARG_INFO()
 
 static const zend_function_entry functions[] = {
 	PHP_FE(bgt_stats, ai_none)
+	PHP_FE(bgt_in_flight, ai_none)
 	PHP_FE(bgt_set_supports, ai_one)
 	PHP_FE(bgt_set_run_unsupported, ai_one)
 	PHP_FE(bgt_device_tensor, ai_one)
