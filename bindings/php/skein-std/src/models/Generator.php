@@ -629,14 +629,17 @@ final class Generator
             $in ??= $tmp;
             $one = $this->model->decoder($this->cacheLen, $this->embedInGraph, $this->sampleK, 1)->withDimensions(['batch' => 1, 'seq' => $seq]);
             $in->add($one, ...['numerics' => $this->model->numerics] + $this->model->graphSettings());
-            return $in->placement($one, $this->slotPlanInputs(1));
+            $inputs = $this->slotPlanInputs(1);
+            return $in->placement($one, $inputs, $this->slotPlanInto($inputs));   // (the pools written in place, as a run writes them: (c) below)
         };
         $per = function (array $plan) use ($only) {   // per device: its room, the weights, the largest of its stages' activations and temporaries, and its stages' state
             $dev = [];
             foreach ($plan['stages'] as $st) {
                 if (!empty($st['host_in_place']) || ($only !== null && $st['target'] !== $only)) continue;   // (a gather on the host: part of the pipeline stage after it)
                 $d = &$dev[$st['target']];
-                $d ??= ['available' => (int)$st['available'], 'weights' => 0, 'activations' => 0, 'temporaries' => 0, 'state' => 0, 'stages' => 0, 'operations' => 0];
+                // (what a run's plan made now has there: the report's "available" is the device's memory, whatever other processes hold on it; the
+                // 35B on the 3090 sized its chunk by the whole card and its compile at load found no memory for the weights)
+                $d ??= ['available' => (int)($st['available_now'] ?? $st['available']), 'weights' => 0, 'activations' => 0, 'temporaries' => 0, 'state' => 0, 'stages' => 0, 'operations' => 0];
                 $d['operations'] += (int)$st['operations'];
                 $d['weights'] += (int)$st['weights'];
                 $d['activations'] = max($d['activations'], (int)$st['activations']);
@@ -680,6 +683,38 @@ final class Generator
         if ($slots < 1) {
             throw new \Skein\DoesNotFitException(sprintf('Not one slot of %d tokens (%.1f MB of states) fits next to the weights (%.1f MB of room on the devices)', $this->maxLen, $slot / 1e6, max(0, $room) / 1e6));
         }
+        // (cleanup) a number of slots asked that the devices do not hold beside the weights: refused here, with the figures, not at the compile of
+        // the first program (Qwen4-35B-A3B at 16 slots of 4096 tokens on a 24 GB card: 3.4 GB of states, 1.7 GB of room; "no memory for the weights")
+        if (is_int($setting) && $slots * $slot > $room) {
+            throw new \Skein\DoesNotFitException(sprintf('%d slots of %d tokens (%.1f MB of states) do not fit next to the weights (%.1f MB of room on the devices): %d do', $slots, $this->maxLen, $slots * $slot / 1e6, max(0, $room) / 1e6, intdiv(max(0, $room), $slot)));
+        }
+        // (cleanup, the 35B on the 3090) the tokens of a run are those of the program a prompt's piece runs: in slot pools with a padded form, the
+        // padded piece (Generator::paddedGraph(): batch = slots, seq = the piece's tokens), whose activations grew per slot x token where the
+        // one-row step graph's grow per token (qwen3_5-tiny at 4 slots: 297 KB a token against 68.6 KB; the 35B's piece of 128 tokens at 16
+        // slots asked 0.37 GB, and its compile at load found no memory for the weights). The pools and the room stay the step graph's: the
+        // padded piece's growth is counted from the step graph's one-token figures, which the room has taken out already
+        $pad = $setting !== null && $slots > 0 && !isset($opts['devices']) && $backend !== 'pjrt' && $this->embedInGraph ? $this->model->padded($this->cacheLen, true, $this->sampleK, $slots) : null;
+        if ($pad !== null) {
+            $probe = function (int $seq, ?\Skein\Project $in = null) use (&$tmp, $pad, $slots) {
+                $in ??= $tmp;
+                $g = $pad->withDimensions(['batch' => $slots, 'seq' => $seq]);
+                $in->add($g, ...['numerics' => $this->model->numerics] + $this->model->graphSettings());
+                $inputs = $this->slotPlanInputs($slots);
+                unset($inputs['embeds']);
+                $inputs['tokens'] = (new Buffer(8 * $seq))->view(DType::Int64, [1, $seq]);
+                $inputs['valid'] = self::scalar($seq);
+                // (cleanup) with the destinations the piece is compiled with (pieceInto()): its pools written in place. Without them a pool's set_rows
+                // was laid out with a copy of the pool (qwen3_5-tiny at 16 slots: +0.5 MB on the 5.4 MB of a piece of 64 tokens)
+                return $in->placement($g, $inputs, $this->slotPlanInto($inputs));
+            };
+            $base = $per($probe(1));   // (its operations per device: those of its piece of one token)
+            $many = $per($probe($n));
+            $growN = 0;
+            foreach ($one as $t => $d) $growN += max(0, $grow($many, $t, $d));
+            $token = max(1, intdiv($growN, $n - 1));
+        } else {
+            $base = $one;
+        }
         $tokens = (int)max(64, min(8192, intdiv(max(0, $roomFree - $slots * $slot), $token)));
         // (issue #27, at the plan and not at a run) a run of that many tokens is planned where the one-token one is (every device runs as many of its
         // operations): a step it makes too large for a device (the ggml plugin refuses a value of 2^31 elements or more: a mixture's chosen experts
@@ -692,7 +727,7 @@ final class Generator
                 $at = $per($probe($t));
                 $need = 0;
                 foreach ($one as $k => $d) $need += max(0, $grow($at, $k, $d));
-                if (array_map(fn($d) => $d['operations'], $at) === array_map(fn($d) => $d['operations'], $one) && $need <= $roomFree - $slots * $slot) break;
+                if (array_map(fn($d) => $d['operations'], $at) === array_map(fn($d) => $d['operations'], $base) && $need <= $roomFree - $slots * $slot) break;
             } catch (\Skein\DoesNotFitException | \RuntimeException | \ValueError $e) {}
         }
         return ['slots' => $slots, 'max_batch_tokens' => $tokens, 'stages' => $nst, 'room' => $room, 'token_room' => $roomFree, 'slot_bytes' => $slot, 'token_bytes' => $token, 'devices' => $one, 'devices_at_tokens' => $at];
@@ -745,7 +780,8 @@ final class Generator
         }
         $this->state = null;
         if (isset($opts['devices'])) {   // every pool on the device of the stage that reads it (written in place there)
-            $plan = $this->project->placement($this->graph, $this->slotPlanInputs($slots));
+            $inputs = $this->slotPlanInputs($slots);
+            $plan = $this->project->placement($this->graph, $inputs, $this->slotPlanInto($inputs));
             foreach (array_keys($spec) as $k) $stateDev[$k] = isset($plan['inputs'][$k]) ? self::deviceOf($plan['inputs'][$k]['backend'], $plan['inputs'][$k]['device']) : null;
         }
         foreach (array_keys($spec) as $k) $stateDev[$k] = array_key_exists($k, $stateDev) ? $stateDev[$k] : $this->device;
@@ -762,12 +798,24 @@ final class Generator
         $spec = $this->model->stateSpec($this->cacheLen);
         $big = 1;
         foreach ($spec as [$dt, $shape]) { $shape[0] = $slots; $big = max($big, (int)array_product($shape) * $dt->byteSize()); }
-        $buf = new Buffer($big);   // (one buffer, viewed: only the sizes count)
+        // (one buffer, viewed: only the sizes count; each pool's view at its own offset, so that a destination given for it is that pool's
+        // tensor: slotPlanInto())
+        $buf = new Buffer($big + 256 * count($spec));
+        $at = 0;
         foreach ($spec as $name => [$dt, $shape]) {
             $shape[0] = $slots;
-            $in[$name] = $buf->view($dt, $shape);
+            $in[$name] = $buf->view($dt, $shape, null, $at);
+            $at += 256;
         }
         return $in;
+    }
+
+    /** (cleanup) the destinations of a plan of slotPlanInputs(): every pool written in place (out.<pool> into its own tensor), as the runs write them */
+    private function slotPlanInto(array $inputs): array
+    {
+        $into = [];
+        foreach (array_keys($this->model->stateSpec($this->cacheLen)) as $k) $into["out.$k"] = $inputs[$k];
+        return $into;
     }
 
     /** slot pools: the tokens of a run (max_batch_tokens as the graph has it) bound the prompt's chunks */

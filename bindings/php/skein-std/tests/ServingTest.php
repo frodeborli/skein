@@ -81,6 +81,48 @@ t('generator: the default max_batch_tokens counts the card\'s fixed part and tem
     check(count($tokens) === 3, 'tokens');
 });
 
+/* (cleanup) the sizing sizes a run's tokens by what the card has free now, not by its memory: the placement report it reads plans against the device's
+ * memory (deterministic reports), and Qwen4-35B-A3B on the 3090, beside 2 GB other processes held, was given a chunk of 1,024 whose compile at
+ * load (the padded piece) found no memory for the weights; and the token probe is the padded piece's (batch = slots: its activations grew per
+ * slot x token, the one-row step graph's per token). Here the tiny model in 4-slot pools on a card held full (as the driver says it, less its
+ * weights, its pools and 300 tokens of a run): it is made, its tokens a run are at most those 300, and a prompt longer than the chunk runs */
+t('generator: a card held full but for the weights, the pools and a few hundred tokens: the chunk compiled at load fits (ggml-cuda)', function () {
+    $dev = null;
+    foreach (Skein\backends()['ggml'] ?? [] as $d) if (str_starts_with($d, 'ggml-cuda')) { $dev = $d; break; }
+    if ($dev === null) { echo "     (skipped: no ggml-cuda)\n"; return; }
+    ini_set('memory_limit', '-1');
+    $mk = fn() => new Skein\models\Generator(Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', project: new Skein\Project(), slots: 4), 2048, ['backend' => 'ggml', 'device' => $dev, 'prewarm' => false]);
+    $free = function () use ($dev): int {   // (what the driver has free on the card now: Skein\devices()' free_memory is the figure when the backend found it)
+        $id = array_values(array_filter(Skein\devices(), fn($x) => $x['backend'] === 'ggml' && $x['name'] === $dev))[0]['physical_id'];
+        foreach (explode("\n", (string)shell_exec('nvidia-smi --query-gpu=uuid,memory.free --format=csv,noheader,nounits 2>/dev/null')) as $l)
+            if (str_contains($l, ',') && str_replace('-', '', substr(trim(explode(',', $l)[0]), 4)) === $id) return (int)trim(explode(',', $l)[1]) << 20;
+        return -1;
+    };
+    if ($free() < 0) { echo "     (skipped: no nvidia-smi to say what is free on the card)\n"; return; }
+    // (its slot and token bytes, and its weights: what the card is left for; run once, as a server has run: what ggml makes on the card at its
+    // first products, cuBLAS's handle and workspace, is made then and measured, and a card held full before it aborts the process in cublasCreate)
+    $g0 = $mk();
+    foreach ($g0->generate(range(5, 70), 2) as $_) {}
+    $z = $g0->memory()['sizing'];
+    unset($g0);
+    gc_collect_cycles();
+    $k = 300;
+    $want = $free() - array_sum(array_column($z['devices'], 'weights')) - 4 * $z['slot_bytes'] - $k * $z['token_bytes'];
+    $card = new Skein\ggml\Device($dev);
+    $blk = Buffers\Buffer::fromString(str_repeat("\0", 1 << 26))->view(DType::Float32, [1 << 24]);   // (64 MiB)
+    $held = [];
+    // (up to that much: another process on the card may take some meanwhile; the tokens left are counted from what is free after the hold)
+    for ($h = 0; $h + (1 << 26) <= $want; $h += 1 << 26) { try { $held[] = $blk->to($card); } catch (\RuntimeException $e) { break; } }
+    $left = intdiv(max(0, $free() - array_sum(array_column($z['devices'], 'weights')) - 4 * $z['slot_bytes']), $z['token_bytes']);
+    try {
+        $g = $mk();
+    } catch (\Throwable $e) { check(false, 'made: ' . get_class($e) . ': ' . substr($e->getMessage(), 0, 300)); return; }
+    check($left < 2048, "the card is held (room for $left tokens left)");
+    check($g->maxBatchTokens <= max(64, $left) && $g->chunk <= $g->maxBatchTokens, "made: {$g->maxBatchTokens} tokens a run, chunk {$g->chunk} (room for $left tokens left)");
+    $out = iterator_to_array($g->generate(array_map(fn($i) => 5 + ($i * 7) % 90, range(1, 700)), 2), false);
+    check(count($out) === 2, 'a prompt of 700 tokens runs');
+});
+
 /* (issue #7) a prompt's piece while sequences decode is sized by the measured pass times: the largest size (64, 128, 256 ...) whose pass is within
  * the pause target, at least 64; a size not measured yet is run once, the smallest first. A fixed table of pass times stands for the batcher's stats */
 t('generator: the prompt piece while others decode is the largest whose measured pass is within the pause target', function () {
