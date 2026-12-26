@@ -3766,7 +3766,7 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 			}
 			b->spec[BK] = c;
 		}
-		if (c) { rp.c = c; rp.any_shape = !tl_shape_keyed; rp.bounded = true; return SK_OK; }   /* (compiler 4, item 1+4: every count up to the bound: a hit for any size) */
+		if (c) { c->bounded = true; rp.c = c; rp.any_shape = !tl_shape_keyed; rp.bounded = true; return SK_OK; }   /* (compiler 4, item 1+4: every count up to the bound: a hit for any size) */
 	}
 	if (spec && !empty) {   /* the program specialised to these input shapes, compiled once per shape signature */
 		std::shared_ptr<Compiled> c = specialised(g, b, be, rp);
@@ -4976,6 +4976,7 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 			c->prog ? c->prog->p.nsteps : 0u, c->compile_ms, (unsigned long long)c->hits.load(), (unsigned long long)runs,
 			runs ? (double)c->run_ns.load() / (double)runs / 1e6 : 0.0);
 		s += buf;
+		if (c->bounded) s += ",\"bounded\":true";   /* (compiler 4, item 1+4) one plan for every count of its free dimension */
 		if (c->prog) {   /* (ternary round 5) its captured tensors that libskein folded */
 			uint32_t nf = 0;
 			for (const DLManagedTensorVersioned *t : c->prog->params) if (fold_recipe_of(t)) nf++;

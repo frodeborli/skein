@@ -58,6 +58,7 @@ struct Compiled {
 	 * each with its own decomposed chain), the program held (the plan points into it) */
 	std::vector<std::pair<std::shared_ptr<Prog>, void *>> ref_plans;
 	double compile_ms = 0;                     /* the backend's compile() (sk_graph_stats) */
+	bool bounded = false;                      /* (compiler 4, item 1+4) the plan of a bound: every count of its free dimension (sk_graph_stats' "bounded") */
 	uint64_t made = next_made();               /* (compiler round 4) when it was made: sk_graph_stats lists a graph's plans in this order */
 	static uint64_t next_made() { static std::atomic<uint64_t> n{ 0 }; return ++n; }
 	std::string policy;                        /* the resolved policy, JSON (sk_graph_stats: "policy") */

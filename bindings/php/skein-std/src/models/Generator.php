@@ -472,6 +472,9 @@ final class Generator
     private array $flatBack = [];
     /** @var array<int, float> (compiler 4, item 1+4) a flat pass's time in ms by its prompt tokens, measured with sequences decoding (the pause target's) */
     private array $flatPassMs = [];
+    /** (compiler 4, item 1+4) the flat graph's plans are per count (no bounded plan: a decomposition needs the count, the gated delta rule on
+     *  ggml-cpu): null until a pass of several tokens has shown it */
+    private ?bool $flatPerCount = null;
     /** passes run and their tokens (stats()) */
     private int $flatPasses = 0;
     private int $flatTokens = 0;
@@ -1432,6 +1435,7 @@ final class Generator
         if (!$this->flatMade || $this->graph === null) return null;
         if ($this->fgraphOf !== $this->graph) {
             $this->fgraphOf = $this->graph;
+            $this->flatPerCount = null;
             try {
                 $this->fgraph = $this->side($this->model->flatDecoder($this->cacheLen, $this->poolRows, $this->poolRows, $this->sampleK)->withDimensions(['tokens' => $this->flatBound]));
             } catch (\LogicException) {   // (a recipe or another form without it: the step graph's runs, the spare row unused)
@@ -1552,11 +1556,15 @@ final class Generator
         $rows = [];
         foreach ($members as [$q, $take]) $rows[] = (object)['slot' => (int)$q->seq->slotT[0], 'pos' => $q->seq->position, 'tokens' => array_slice($q->tokens, $q->done, $take),
             'logits' => $q->want === 'logits' && $q->done + $take === count($q->tokens)];
-        $N = $n <= 16 ? $n : (int)(ceil($n / 16) * 16);   // (counts above 16 in steps of 16: each count's plan is made once)
+        // (counts above 16 in steps of 16; where the plans are per count, every count above 1 too: at most one plan per 16 tokens, each made once)
+        $N = $n === 1 || ($n <= 16 && !$this->flatPerCount) ? $n : (int)(ceil($n / 16) * 16);
         try {
             [$in, $into] = $this->flatIo($rows, $N - $n);
             $t0 = hrtime(true);
             $this->project->computeInto($this->fgraph, $into, $in);
+            if ($this->flatPerCount === null && $N > 1) {   // (once: the stats are a document of every plan)
+                $this->flatPerCount = !array_filter($this->project->stats($this->fgraph)['plans'] ?? [], fn($p) => $p['bounded'] ?? false);
+            }
             if ($this->pauseMs > 0 && $decode > 0 && $n > $decode) $this->flatPassMs[$n - $decode] = (hrtime(true) - $t0) / 1e6;
             $this->flatPasses++;
             $this->flatTokens += $n;

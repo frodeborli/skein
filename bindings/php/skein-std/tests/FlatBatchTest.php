@@ -142,3 +142,28 @@ t('flat batch (compiler 4, item 1+4): 8 sequences decoding together share one pa
     [$passes, $rows] = [$b['passes'] - $a['passes'], $b['rows'] - $a['rows']];
     check($rows === $S * $T && $passes <= $T + 4, "$passes passes of $rows sequences for $T steps of $S streams");
 });
+
+// (compiler 4, item 1+4) prompts of any length make a bounded number of plans: with a bounded plan (llama-tiny on ggml-cpu) one for every count
+// above 1 and the count 1's; where the plans are per count (qwen3_5-tiny's gated delta rule on ggml-cpu: its decomposition needs the count) the
+// counts above 1 in steps of 16, each made once. After the first prompts no fusion pass, no kernel compiled and no plan made
+t('flat batch (compiler 4, item 1+4): prompts of random lengths make at most one plan per 16 tokens, all made once: none after the first 200 prompts, on ggml-cpu', function () {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
+    foreach (['llama-tiny' => 2, 'qwen3_5-tiny' => 1 + 256 / 16] as $tiny => $most) {
+        $m = load(__DIR__ . "/data/$tiny", project: new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0']), slots: 4);
+        $g = new Skein\models\Generator($m, 256, ['backend' => 'ggml', 'device' => 'ggml-cpu:0']);
+        $v = $m->vocabSize();
+        $counts = function () use ($g) {
+            $ex = (fn() => $this->project->explain())->call($g);
+            preg_match('/(\d+) fusion passes, (\d+) kernel sources compiled/', $ex, $mm);
+            return [(int)($mm[1] ?? 0), (int)($mm[2] ?? 0), count($g->stats()['plans'] ?? [])];
+        };
+        mt_srand(5);
+        $some = function (int $k) use ($g, $v) { for ($i = 0; $i < $k; $i++) { $n = mt_rand(2, 240); iterator_to_array($g->generate(array_map(fn($j) => ($j * 7 + $i) % $v, range(1, $n)), 1), false); } };
+        $some(200);
+        $a = $counts();
+        $some(100);
+        $b = $counts();
+        check($a[2] <= $most, "$tiny: {$a[2]} plans after 200 prompts (at most $most)");
+        check($b === $a, "$tiny: 100 more prompts: fusion passes, kernels and plans " . json_encode($a) . ' then ' . json_encode($b));
+    }
+});
