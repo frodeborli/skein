@@ -495,6 +495,24 @@ sk_graph *ps_recipe_graph(zend_object *o)
 
 /* runs rt, the graph of recipe o: a Graph's outputs (names: those, else all), into (an array name => Tensor) when given; an Expression's value
  * (into: a Tensor) */
+/* (compiler round 4, item 0) Project::compile(): the inputs bound as a run binds them (parameters' defaults, tensors as DLPack), the plan compiled
+ * (sk_graph_compile), nothing run. false after throwing */
+bool ps_compile_recipe(sk_graph *g, HashTable *bindings, const char *const *names, uint32_t n)
+{
+	run_inputs ri;
+	HashTable *withp = NULL;
+	bool ok = false;
+	memset(&ri, 0, sizeof ri);
+	if (!ps_bindings_with_parameters(g, bindings, true, &withp)) goto out;
+	if (!run_inputs_make(withp ? withp : bindings, g, &ri)) goto out;
+	if (sk_graph_compile(g, ri.b, ri.n, names, n) != SK_OK) { ps_throw(); goto out; }
+	ok = true;
+out:
+	run_inputs_free(&ri);
+	if (withp) zend_array_release(withp);
+	return ok;
+}
+
 void ps_run_recipe(zend_object *o, sk_graph *rt, HashTable *bindings, zval *names, int nnames, zval *into, zval *return_value)
 {
 	zval unused;

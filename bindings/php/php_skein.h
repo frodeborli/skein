@@ -224,6 +224,7 @@ void ps_project_compute(zend_object *project, zend_object *recipe, HashTable *in
 /* graph.c: running recipes for projects */
 sk_graph *ps_recipe_graph(zend_object *o);
 void ps_run_recipe(zend_object *o, sk_graph *rt, HashTable *bindings, zval *names, int nnames, zval *into, zval *return_value);
+bool ps_compile_recipe(sk_graph *g, HashTable *bindings, const char *const *names, uint32_t n);   /* (compiler round 4, item 0) Project::compile() */
 sk_graph *ps_project_runtime(zend_object *project, zend_object *recipe);   /* the graph a project runs for a recipe (new reference; NULL after throwing) */
 void ps_call_new(zend_object *project, zend_object *recipe, HashTable *into, HashTable *inputs, zval *return_value);   /* Project::prepare() */
 extern zend_class_entry *ps_ce_call;

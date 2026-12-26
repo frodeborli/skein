@@ -484,6 +484,15 @@ final class Project implements \JsonSerializable
      */
     public function placement(Graph|Expression $recipe, array $inputs = [], ?array $into = null): array {}
     /**
+     * (compiler round 4, item 0) Compiles the plan a run of these inputs would use, and computes nothing: the run's own preparation (a computeInto()
+     * of the same input shapes and outputs then compiles nothing; stats() lists the plan with no runs). $inputs give the shapes (their values are
+     * not read); $outputs the output names the run will ask for, in its order (computeInto()'s $into keys; a plan is per set of outputs), null: all.
+     * Blocking: it compiles on the calling thread, as a run's first call does (a fiber does not yield meanwhile). A recipe placed over a pipeline of
+     * several stages compiles its stages at their runs. Errors as computeInto()'s before it runs (Skein\DoesNotFitException, ValueError for an
+     * unknown output or input, RuntimeException for the backend).
+     */
+    public function compile(Graph|Expression $recipe, array $inputs = [], ?array $outputs = null): void {}
+    /**
      * The plans the recipe has compiled and run here: `['plans' => [['backend', 'outputs', 'operations', 'compile_ms', 'plan_cache_hits', 'runs',
      * 'ms_per_run', 'policy' (the resolved settings), 'backend_info'], ...], 'batching' => [...]]`.
      */

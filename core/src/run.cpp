@@ -1916,6 +1916,29 @@ static void lease_wake_job(void *p)
 static const bool lease_wake_set = (sk::lease_wake = lease_wake_job, true);
 }
 
+SK_API sk_status sk_graph_compile(sk_graph *g, const sk_binding *inputs, size_t ninputs, const char *const *outputs, size_t noutputs)
+{
+	if (!g || (ninputs && !inputs) || (noutputs && !outputs)) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_compile(): NULL argument");
+	HintScope hs(g->ctx);
+	std::vector<uint32_t> req;
+	if (noutputs) {
+		std::lock_guard<std::mutex> l(g->out_ix_mu);
+		if (g->out_ix.empty()) for (uint32_t k = g->out_names.size(); k-- > 0;) g->out_ix[g->out_names[k]] = k;   /* (as sk_run's: the first of a name) */
+		for (size_t i = 0; i < noutputs; i++) {
+			auto it = outputs[i] ? g->out_ix.find(outputs[i]) : g->out_ix.end();
+			if (it == g->out_ix.end()) return fail(SK_E_VALUE, "Unknown output '%s'", outputs[i] ? outputs[i] : "(null)");
+			req.push_back(it->second);
+		}
+	} else {
+		for (uint32_t k = 0; k < g->outs.size(); k++) req.push_back(k);
+	}
+	RunPrep rp;
+	sk_status st;
+	/* (as sk_run's: the plans of graphs that are gone freed, an idle model's weights moved off, a few times at most) */
+	for (int tries = 0; (st = prepare(g, inputs, ninputs, req, rp)) == SK_E_OUT_OF_MEMORY && tries < 4 && (plans_trim(g->ctx) || project_make_room(g)); tries++) rp = RunPrep();
+	return st == SK_OK ? SK_OK : project_compile_failed(g, st);
+}
+
 SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const sk_run_options *opts, sk_job **out)
 {
 	std::vector<uint32_t> req;

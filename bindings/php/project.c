@@ -424,6 +424,34 @@ PHP_METHOD(Skein_Project, placement)
 	json_out(return_value, json);
 }
 
+/* (compiler round 4, item 0) compile(): the plan a run of these inputs would use, compiled, nothing computed (sk_graph_compile); $outputs the
+ * output names the run asks for, in its order (null: all) */
+PHP_METHOD(Skein_Project, compile)
+{
+	zend_object *recipe;
+	HashTable *inputs = NULL, *outs = NULL;
+	ZEND_PARSE_PARAMETERS_START(1, 3) Z_PARAM_OBJ(recipe) Z_PARAM_OPTIONAL Z_PARAM_ARRAY_HT(inputs) Z_PARAM_ARRAY_HT_OR_NULL(outs) ZEND_PARSE_PARAMETERS_END();
+	const char **on = NULL;
+	uint32_t no = 0;
+	if (outs) {
+		on = ecalloc(zend_hash_num_elements(outs) + 1, sizeof *on);
+		zval *z;
+		ZEND_HASH_FOREACH_VAL(outs, z) {
+			if (Z_TYPE_P(z) != IS_STRING) { efree(on); zend_argument_type_error(3, "must be a list of output names (strings)"); RETURN_THROWS(); }
+			on[no++] = Z_STRVAL_P(z);
+		} ZEND_HASH_FOREACH_END();
+	}
+	sk_graph *rt = recipe_runtime(ZEND_THIS, recipe);
+	if (!rt) { if (on) efree(on); RETURN_THROWS(); }
+	HashTable empty;
+	zend_hash_init(&empty, 0, NULL, NULL, 0);
+	bool ok = ps_compile_recipe(rt, inputs ? inputs : &empty, on, no);
+	zend_hash_destroy(&empty);
+	if (on) efree(on);
+	sk_graph_release(rt);
+	if (!ok) RETURN_THROWS();
+}
+
 PHP_METHOD(Skein_Project, stats)
 {
 	zend_object *recipe;

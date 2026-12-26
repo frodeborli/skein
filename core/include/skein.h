@@ -724,10 +724,17 @@ SK_API sk_status sk_tensor_ready(sk_context *ctx, const DLManagedTensorVersioned
  * if (a) the plan is already compiled and its data resident (no compilation, no migration, no transfers of note) and
  * (b) the MEASURED execution time on its targets is below the threshold (async_min_ns; per-target defaults: CPU work
  * favours synchronous completion, GPU submission favours returning at once so device work overlaps the caller, remote
- * nodes never run synchronously). Compilation, data migration and first runs always happen inside the job, so a
- * binding's waiter (e.g. a PHP fiber) sees them. Preparation (resolving the cached plan and bindings) is the only
- * work sk_run always does on the calling thread. */
+ * nodes never run synchronously). Preparation is done on the calling thread before sk_run returns: the cached plan and the
+ * bindings resolved, and a plan the graph does not have yet for these input shapes compiled (the backend's compile, under the
+ * graph's lock: other runs of the graph wait for it). A binding's waiter (a PHP fiber) does not see a compile: it blocks the
+ * thread. The job does the rest (data migration, the run). sk_graph_compile() compiles ahead, through the same preparation. */
 SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const sk_run_options *opts, sk_job **out);
+/* (compiler round 4, item 0) Compile the plan a run of these inputs would use, and compute nothing: the preparation sk_run does (the same
+ * function: a run of the same input shapes and outputs then compiles nothing), without a job. outputs/noutputs name the outputs the run will ask
+ * for, in its order (sk_run_options.outputs: a plan is per set of outputs); noutputs 0: all of them. Inputs give the shapes (their values are not
+ * read). Blocking: it compiles on the calling thread under the graph's lock, as sk_run does. A graph whose runs are batched across a pipeline of
+ * several stages compiles its stages at their runs. Errors as sk_run's preparation (SK_E_DOES_NOT_FIT, a backend's compile failure). */
+SK_API sk_status sk_graph_compile(sk_graph *g, const sk_binding *inputs, size_t ninputs, const char *const *outputs, size_t noutputs);
 
 typedef enum sk_job_state { SK_JOB_RUNNING, SK_JOB_NEEDS_HOST, SK_JOB_DONE, SK_JOB_FAILED, SK_JOB_CANCELLED } sk_job_state;
 
