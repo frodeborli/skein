@@ -3275,14 +3275,14 @@ sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorV
 	if (st == SK_OK) { c->runs++; if (!rp.defer) c->run_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tr).count(); }   /* (a deferred run's time is not its work's) */
 	if (st == SK_E_UNSUPPORTED && !builtin) {
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "run: backend '%s' does not run this (%s); the reference backend instead\n", c->be->name.c_str(), last_error()->message);
-		/* (compiler 4) the reference backend computes in host memory, every value in 8 bytes an element (16 complex): a destination in device memory
-		 * it cannot write at all, and an input in device memory it reads through a copy the placement never counted. A decode step of 20 slots
-		 * handed back on ggml-cuda copied every layer's slot pools to host memory (14 GB at 1,024 positions, over the 40 GB cap at 10,240) for
-		 * ten minutes, and then failed on its device destination. Such a run is not handed back: it fails with the backend's reason */
+		/* (compiler 4) the reference backend computes in host memory, every value in 8 bytes an element (16 complex): an input in device memory it
+		 * reads through a copy the placement never counted. A decode step of 20 slots handed back on ggml-cuda copied every layer's slot pools to
+		 * host memory (14 GB at 1,024 positions, over the 40 GB cap at 10,240: killed). A run whose device inputs, and results as large, do not fit
+		 * the host memory left is not handed back: it fails with the backend's reason. (Its destinations in device memory are written through
+		 * their backend's copy, a whole tensor's: the optimizers' states on ggml are; a part of one, the 20 slots' pieces, was not, which the plugin
+		 * now runs itself) */
 		{
 			std::string why;
-			for (uint32_t i = 0; i < nc && why.empty() && dst; i++)
-				if (dst[i] && !device_is_host(dst[i]->dl_tensor.device)) why = "a destination is in device memory, which the reference backend cannot write";
 			uint64_t dev = 0;
 			for (const DLManagedTensorVersioned *in : rp.ins) {
 				if (!in || device_is_host(in->dl_tensor.device)) continue;
