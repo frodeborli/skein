@@ -2,6 +2,7 @@
 // Tensor parallelism's device collectives on ggml-cuda (tp_coll.h: the protocol): one kernel of TP_NB blocks on the backend's stream, through the
 // group's pinned host memory (mapped: no copy is launched), its waits bounded by the device's clock (%globaltimer). A device's rounds are counted
 // in its own memory, so that a captured run (run_graph.cu) replays them right.
+#include "dev_oom.h"
 #include "common.cuh"
 #include "pdl.cuh"
 #include "ggml-backend-impl.h"
@@ -134,7 +135,7 @@ extern "C" int skein_tp_collective(ggml_backend_t be, const TpColl *c, const TpS
 		std::lock_guard<std::mutex> l(g_dev_mu);
 		auto it = g_dev_counters.find({ c->id, c->rank });
 		if (it == g_dev_counters.end()) {
-			if (cudaMalloc(&rounds, TP_NB * sizeof(int64_t)) != cudaSuccess) { cudaGetLastError(); return 1; }
+			if (skein_dev_malloc((void **)&rounds, TP_NB * sizeof(int64_t)) != 0) { return 1; }
 			cudaMemsetAsync(rounds, 0, TP_NB * sizeof(int64_t), ctx->stream());
 			g_dev_counters[{ c->id, c->rank }] = { ctx->device, rounds };
 		} else rounds = it->second.p;

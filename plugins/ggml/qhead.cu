@@ -5,6 +5,7 @@
 // candidates' values are computed again from the dense weight, in Float32. The result is the index of the largest of those: the argmax of the
 // dense product unless its row fell outside the bound (a multiple of the quantisation error's standard deviation, `sigmas`), or more rows than
 // the candidate buffer holds are inside it (then the approximate argmax stands). Deterministic: every sum in a fixed order.
+#include "dev_oom.h"
 #include "qmv_awq.cuh"
 #include "ggml-backend-impl.h"
 #include "ggml.h"
@@ -227,14 +228,14 @@ int skein_qhead_argmax(ggml_backend_t be, const void *wq, const void *wf, int bf
 		check = qhead_check;
 		qhead_dev &e = qhead_devs[ctx->device];
 		if (!e.st) {
-			if (cudaMalloc((void **)&e.st, sizeof(qhead_counts)) != cudaSuccess) { cudaGetLastError(); e.st = nullptr; return 1; }
+			if (skein_dev_malloc((void **)&e.st, sizeof(qhead_counts)) != 0) { e.st = nullptr; return 1; }
 			cudaMemset(e.st, 0, sizeof(qhead_counts));
 		}
 		if (e.bytes < need) {
 			static std::vector<void *> retired;
 			if (e.buf) retired.push_back(e.buf);
 			e.buf = nullptr; e.bytes = 0;
-			if (cudaMalloc(&e.buf, need) != cudaSuccess) { cudaGetLastError(); e.buf = nullptr; return 1; }
+			if (skein_dev_malloc((void **)&e.buf, need) != 0) { e.buf = nullptr; return 1; }
 			e.bytes = need;
 		}
 		d = e;

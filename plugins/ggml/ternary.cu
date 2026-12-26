@@ -10,6 +10,7 @@
 //   p_k = w_d * (d_{2k} * i_0 + d_{2k+1} * i_1)            (Float32, round to nearest, no contraction)
 // y = the K/64 blocks in S chunks of `chunk` (S and chunk a rule of the shape: q2s_split()), each chunk's p_k added in order from 0, the chunks'
 // sums added in order. Nothing depends on the device or on the number of rows.
+#include "dev_oom.h"
 #include "ggml-backend-impl.h"
 #include "common.cuh"
 #include "pdl.cuh"
@@ -205,7 +206,7 @@ int skein_q2s_mul(ggml_backend_t be, const void *w, const float *x, float *y, in
 			if (e.first) retired.push_back(e.first);
 			const size_t grown = std::max<size_t>(need, 2 * e.second);
 			e = { nullptr, 0 };
-			if (cudaMalloc(&e.first, grown) != cudaSuccess) { cudaGetLastError(); return 1; }
+			if (skein_dev_malloc((void **)&e.first, grown) != 0) { return 1; }
 			e.second = grown;
 		}
 		buf = e.first;

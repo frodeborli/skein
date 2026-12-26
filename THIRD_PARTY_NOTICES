@@ -1,0 +1,24 @@
+Third-party code in Skein's source tree
+
+Skein is licensed MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE). The files below hold or adapt code of other projects, under the licences named.
+Code that Skein only builds against or downloads (llama.cpp/ggml, given by GGML_LIB_DIR and GGML_INCLUDE_DIR; the Slang compiler fetched at configure time, whose
+licences are installed beside libskein) is not listed here; their own licence files apply.
+
+llama.cpp / ggml
+  Files:     plugins/ggml/cublas_ready.cu (the steps of ggml-cuda's ggml_backend_cuda_context::cublas_handle(), ggml/src/ggml-cuda/common.cuh,
+             adapted to return errors instead of aborting)
+  Upstream:  https://github.com/ggml-org/llama.cpp, commit 29b52d398
+  Licence:   MIT
+  Copyright: Copyright (c) 2023-2026 The ggml authors
+
+DLPack
+  Files:     core/include/dlpack.h (the DLPack header, version 1.3, unchanged)
+  Upstream:  https://github.com/dmlc/dlpack, release v1.3
+  Licence:   Apache-2.0
+  Copyright: Copyright (c) 2017 - by Contributors
+
+OpenXLA PJRT C API
+  Files:     plugins/pjrt/third_party/pjrt_c_api.h (the PJRT C API header, version 0.116, as in jax-cuda12-pjrt 0.12.0.1, unchanged)
+  Upstream:  https://github.com/openxla/xla, xla/pjrt/c/pjrt_c_api.h
+  Licence:   Apache-2.0
+  Copyright: Copyright 2022 The OpenXLA Authors

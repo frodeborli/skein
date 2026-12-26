@@ -172,6 +172,8 @@ sk_status fail(sk_status st, const char *fmt, ...)
 struct Dev {
 	ggml_backend_dev_t dev = nullptr;
 	ggml_backend_t be = nullptr;          /* made on first use */
+	ggml_backend_t probe_be = nullptr;    /* the precision probes' own instance (product_exact(), tanh_exact()), made with be, its cuBLAS handle too
+	                                       * (cublas_ready()): before, each probe made an instance of its own, and with it a handle at its product */
 	std::string name;                     /* "ggml-vulkan:0" */
 	std::string phys;
 	bool float_qmm = false;               /* its products with block-quantised weights multiply in floating point (the activation is not quantised):
@@ -211,11 +213,33 @@ std::vector<sk_backend_device> dev_list;
 std::mutex mu;
 
 uint64_t proc_used(int d);
+/* (compiler 4) ggml-cuda makes a backend's cuBLAS handle and its 4 MiB workspace at its first product through cuBLAS, and aborts the process when
+ * that fails: a run on a card full by then aborted instead of failing for memory. skein_cublas_ready() (cublas_ready.cu) makes them with the error
+ * returned: for the runs' backend and the probes' when they are made, and again before a plan of the device (compile_front()) and before each
+ * probe while they are not there. A plugin built without its own CUDA kernels cannot reach ggml-cuda's context: as before */
+#ifdef SKEIN_GGML_CUDA_KERNELS
+extern "C" int skein_cublas_ready(ggml_backend_t be);
+#include "dev_oom.h"
+static bool cublas_ready(ggml_backend_t be) { return skein_cublas_ready(be) == 0; }
+#else
+static bool cublas_ready(ggml_backend_t) { return true; }
+#endif
+/* the probes' backend of device d (made, and warmed, with the device's backend when that is made first), and the lock around its use: one
+ * probe at a time on it. Before, each probe made an instance of its own, and with it cuBLAS's handle at its product */
+static std::mutex probe_be_mu;
+ggml_backend_t backend_of(int d);
+static ggml_backend_t probe_backend(int d)
+{
+	backend_of(d);
+	return devs[d].probe_be;
+}
 ggml_backend_t backend_of(int d)
 {
 	std::lock_guard<std::mutex> g(mu);
 	if (!devs[d].be) {
 		devs[d].be = ggml_backend_dev_init(devs[d].dev, nullptr);
+		if (devs[d].be && devs[d].cuda) cublas_ready(devs[d].be);   /* (before the fixed part is read: the handle and its workspace are of it) */
+		if (!devs[d].probe_be && !devs[d].cpu && (devs[d].probe_be = ggml_backend_dev_init(devs[d].dev, nullptr)) && devs[d].cuda) cublas_ready(devs[d].probe_be);
 		/* (cleanup 3) the device's fixed part: what the process holds there before any buffer of the plugin's (every buffer is made through this
 		 * backend). ggml-cpu: none of its own (its graphs' work memory is a temporary). Other GPUs: not known */
 		devs[d].fixed = devs[d].cpu ? 0 : proc_used(d);
@@ -249,7 +273,9 @@ int product_exact(int d, int64_t rows, int64_t B, float v, int k, int64_t N = 4)
 		auto it = fail_left.emplace(d, atoi(e)).first;
 		if (it->second > 0) { it->second--; ggml_free(c); return -1; }
 	}
-	ggml_backend_t be = ggml_backend_dev_init(devs[d].dev, nullptr);   /* (its own instance: no lock of the plugin's is needed, whatever runs) */
+	ggml_backend_t be = probe_backend(d);   /* (the probes' instance, not the runs': no lock of the runs is needed, whatever runs) */
+	std::lock_guard<std::mutex> pl(probe_be_mu);
+	if (be && devs[d].cuda && !cublas_ready(be)) { ggml_free(c); return -1; }   /* (no memory for cuBLAS's handle: the probe did not run) */
 	ggml_backend_buffer_t buf = be ? ggml_backend_alloc_ctx_tensors(c, be) : nullptr;
 	int ok = -1;   /* (-1: the probe did not run: no backend, no memory, a failed compute; it says nothing of the products) */
 	if (buf) {
@@ -268,7 +294,6 @@ int product_exact(int d, int64_t rows, int64_t B, float v, int k, int64_t N = 4)
 		}
 		ggml_backend_buffer_free(buf);
 	}
-	if (be) ggml_backend_free(be);
 	ggml_free(c);
 	return ok;
 }
@@ -284,7 +309,8 @@ int tanh_exact(int d)
 	ggml_tensor *x = ggml_new_tensor_1d(c, GGML_TYPE_F32, n), *r = ggml_tanh(c, x);
 	ggml_cgraph *gf = ggml_new_graph(c);
 	ggml_build_forward_expand(gf, r);
-	ggml_backend_t be = ggml_backend_dev_init(devs[d].dev, nullptr);
+	ggml_backend_t be = probe_backend(d);
+	std::lock_guard<std::mutex> pl(probe_be_mu);
 	ggml_backend_buffer_t buf = be ? ggml_backend_alloc_ctx_tensors(c, be) : nullptr;
 	int ok = -1;
 	if (buf) {
@@ -297,7 +323,6 @@ int tanh_exact(int d)
 		}
 		ggml_backend_buffer_free(buf);
 	}
-	if (be) ggml_backend_free(be);
 	ggml_free(c);
 	return ok;
 }
@@ -679,7 +704,8 @@ struct GT {
 	                         * prefill of the 27B). Any other write clears it (gt_written()) */
 		bool written = false;   /* written after it was made (a run into it, a copy): its values change, so no plan reads them on the host (param_bytes()) */
 };
-static inline void gt_written(GT *g) { if (g) { g->written = true; g->wver++; g->zero = false; } }   /* (its host copy stays while it lives: plans and weight caches name it by address) */
+static inline void gt_written(GT *g) { if (g) { g->written = true; g->wver++; g->zero = false; g->ranged = false; } }   /* (compiler 4: and its range unknown; a run's result sets it again, set_range()) */
+   /* (its host copy stays while it lives: plans and weight caches name it by address) */
 struct GEv { ggml_backend_event_t e = nullptr; ~GEv() { if (e) ggml_backend_event_free(e); } };
 void gt_wait_w(GT *g) { if (g && g->ev) { std::shared_ptr<GEv> e = std::move(g->ev); ggml_backend_event_synchronize(e->e); } }   /* (before reading it) */
 void gt_wait(GT *g) { gt_wait_w(g); if (g && g->ev_r) { std::shared_ptr<GEv> e = std::move(g->ev_r); ggml_backend_event_synchronize(e->e); } }   /* (before writing or freeing it) */
@@ -7635,11 +7661,16 @@ std::vector<int64_t> read_i64s(const DLManagedTensorVersioned *t)
 			case 16: { int16_t x; memcpy(&x, p + 2 * k, 2); v[k] = u ? (int64_t)(uint16_t)x : x; break; }
 			default: v[k] = u ? (int64_t)p[k] : (int64_t)(int8_t)p[k]; break;
 			}
-	} else if (GT *gt = gt_of(t)) {
-		gt_wait_w(gt);
-		std::vector<int32_t> x((size_t)n);
-		ggml_backend_tensor_get(gt->t, x.data(), 0, (size_t)n * 4);
-		for (int64_t k = 0; k < n; k++) v[k] = x[k];
+	} else {
+		int64_t first = 0;
+		GT *gt = gt_of(t);
+		if (!gt) gt = gt_view_of(t, &first);   /* (compiler 4: rows of a device tensor, a pipeline piece's) */
+		if (gt && (first == 0 || gt->t->type == GGML_TYPE_I32)) {
+			gt_wait_w(gt);
+			std::vector<int32_t> x((size_t)n);
+			if (n) ggml_backend_tensor_get(gt->t, x.data(), (size_t)first * 4, (size_t)n * 4);
+			for (int64_t k = 0; k < n; k++) v[k] = x[k];
+		}
 	}
 	return v;
 }
@@ -8995,8 +9026,11 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 		for (int32_t k : parts) for (InSpec &is : pl->ins) if (is.step == k) {
 			const DLTensor &d = inputs[is.index]->dl_tensor;
 			if ((d.dtype.code != kDLInt && d.dtype.code != kDLUInt) || (d.dtype.bits != 8 && d.dtype.bits != 16 && d.dtype.bits != 32 && d.dtype.bits != 64)) continue;
-			if (GT *rg = gt_of(inputs[is.index])) if (rg->ranged && rg->rlo >= -c.second && rg->rhi < c.second) continue;   /* (round 96) proven by the run that wrote them */
-			if (d.device.device_type != kDLCPU && !gt_of(inputs[is.index])) {
+			int64_t vfirst = 0;
+			GT *rg = gt_of(inputs[is.index]);
+			if (!rg) rg = gt_view_of(inputs[is.index], &vfirst);   /* (compiler 4: rows of one, a pipeline piece's) */
+			if (rg && rg->ranged && rg->rlo >= -c.second && rg->rhi < c.second) continue;   /* (round 96) proven by the run that wrote them */
+			if (d.device.device_type != kDLCPU && !rg) {
 				for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
 				for (auto *m : made) if (m) m->deleter(m);
 				return fail(SK_E_UNSUPPORTED, "take(): the indices of input %d are in memory ggml cannot read to check them (pass them in host memory)", (int)is.index);
@@ -9258,8 +9292,13 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 				for (int a = 0; a < GGML_MAX_DIMS; a++) { v.ne[a] = o.t->ne[a]; v.nb[a] = o.t->nb[a]; }
 				v.view_src = nullptr; v.view_offs = 0;
 				xf.copy(o.t, &v);
+				const bool had = pg->ranged;
 				gt_written(pg);
-				pg->ranged = false;
+				{   /* (compiler 4) its rows' values lie in the output's proven range, the others in what the tensor had: the union (a generateBatch() of 20
+					 * rows in pieces of 8: the next step's pieces took their token rows from it, and ggml could not check them in device memory) */
+					const bool proven = o.ranged && (o.range_k < 0 || (scalars && scalars[o.range_k].i == o.rhi + 1));
+					if (had && proven) { pg->ranged = true; pg->rlo = std::min(pg->rlo, o.rlo); pg->rhi = std::max(pg->rhi, o.rhi); }
+				}
 				continue;
 			}
 		}
@@ -9332,9 +9371,15 @@ sk_status oom(const Plan *pl, const char *what);
 sk_status run_plan(Plan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs, bool may_defer = false)
 {
 	tl_running = true; tl_cuda_oom = false;
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	skein_dev_oom_take();
+#endif
 	try {
 		sk_status st = run_plan_raw(pl, inputs, scalars, outputs, may_defer);
 		tl_running = false;
+#ifdef SKEIN_GGML_CUDA_KERNELS   /* (compiler 4) an own kernel found no device memory for its scratch or its cuBLAS handle: out of memory, not "the graph failed" */
+		if (skein_dev_oom_take() && st != SK_OK) return oom(pl, "the scratch memory of its own kernels");
+#endif
 		return st;
 	} catch (const GgmlRefused &) {
 		tl_running = false;
@@ -9620,6 +9665,7 @@ uint64_t plan_need(const Plan *pl);
 static uint64_t vis_scratch(const Plan *pl);
 static uint64_t plan_values(const Plan *pl);
 sk_status oom(const Plan *pl, const char *what);
+sk_status oom_temps(const Plan *pl, uint64_t more, uint64_t free);
 
 /* (ternary round 12, issue #7) What a graph's operations take on ggml-cuda besides its values, at most: memory taken during a run and kept.
  * Two kinds that are held together: the plugin's own scratch buffers (a Q5_0 copy of an AWQ weight for MMQ, staging; each grown to the largest
@@ -9631,15 +9677,25 @@ sk_status oom(const Plan *pl, const char *what);
  * this bound with 128 MiB more gave 280, 330, 430, 630. A pass of 5325 tokens was let run on its values' measure alone and its 994 MiB of values
  * did not fit. (cleanup 3) The 128 MiB that stood for libraries' workspaces and the kernels' fixed scratch is gone: what a device holds of those
  * is measured (Dev::temps, Dev::fixed). The bound is a plan's temporaries before it has run, and where nothing can be measured */
-uint64_t temp_bound(ggml_cgraph *gf, uint64_t *fixed = nullptr)
+uint64_t temp_bound(const Plan *pl, uint64_t *fixed = nullptr)
 {
+	ggml_cgraph *gf = pl->gf;
 	double copy = 0, act = 0;
 	const int n = ggml_graph_n_nodes(gf);
 	auto weight = [](const ggml_tensor *s) { return s->op == GGML_OP_NONE && (ggml_is_quantized(s->type) || s->type == GGML_TYPE_I8 || s->type == GGML_TYPE_F16 || s->type == GGML_TYPE_BF16); };
 	for (int k = 0; k < n; k++) {
 		const ggml_tensor *t = ggml_graph_node(gf, k);
 		double a = 0;
-		if (t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID || t->op == GGML_OP_OUT_PROD || own_op(t)) {
+		const AdOp *ad = nullptr;
+		if (own_op(t)) for (const AdOp &x : pl->ad_ops) if ((const void *)&x == custom_params(t).userdata) ad = &x;
+		if (ad) {
+			/* the plugin's decode attention (attn_decode.cu): it reads each row's keys and values in its slot of the pools where they are, and its
+			 * temporaries are its result and its split parts (B T H splits 4 (D + 2) floats, splits at most one per 128 positions; their buffer
+			 * grows by half again, as a weight copy's). Counted as a product's, the whole pools were: 0.8 GB at one row of Qwen3-0.6B with 20
+			 * slots of 10,240 positions, a decode refused at load */
+			const double splits = (double)((ad->MAX + 127) / 128);
+			a = 4.0 * (double)ggml_nelements(t) + 1.5 * (double)t->ne[2] * ad->T * ad->H * splits * 4.0 * (ad->D + 2) * 4.0;
+		} else if (t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID || t->op == GGML_OP_OUT_PROD || own_op(t)) {
 			a = 2.0 * (double)ggml_nelements(t);
 			const ggml_tensor *x = nullptr;
 			bool quant = false;
@@ -9882,6 +9938,13 @@ static sk_status compile_front(const sk_program *p, const char *const *options, 
 	}
 	if (pl->threads <= 0) pl->threads = (int)std::max(1u, std::thread::hardware_concurrency() / 2);   /* (the cores, where each runs two hardware threads: products of a step are bound by memory, not by threads) */
 	pl->be = backend_of(pl->dev);
+	if (devs[dev].cuda && !cublas_ready(pl->be)) {   /* (made at device start unless the card was full then: tried again here, an error instead of ggml's abort at the
+		                                            * plan's first product) */
+		char msg[200];
+		snprintf(msg, sizeof msg, "ggml: no memory on %s for cuBLAS's handle and its workspace (4 MiB, 32 on Hopper), which ggml-cuda's products need", devs[dev].name.c_str());
+		host->fail_detail(SK_E_OUT_OF_MEMORY, msg, "{\"needs\":4194304}");
+		return SK_E_OUT_OF_MEMORY;
+	}
 	pl->host_mem = ggml_backend_buft_is_host(ggml_backend_get_default_buffer_type(pl->be));
 	pl->p = p;
 	pl->tc[0] = std::chrono::steady_clock::now();
@@ -9949,7 +10012,7 @@ static sk_status compile_front(const sk_program *p, const char *const *options, 
 			else pl->declared_bound.clear();
 		}
 	}
-	if (devs[pl->dev].cuda) pl->temp_bytes = temp_bound(pl->gf, &pl->temp_fixed);   /* (cleanup 3: a plan begun reports its temporaries too) */
+	if (devs[pl->dev].cuda) pl->temp_bytes = temp_bound(pl.get(), &pl->temp_fixed);   /* (cleanup 3: a plan begun reports its temporaries too) */
 	pl->tc[3] = std::chrono::steady_clock::now();
 	return SK_OK;
 }
@@ -10199,7 +10262,7 @@ static sk_status compile_back(std::unique_ptr<Plan> &pl)
 		size_t fr = 0, tot = 0;
 		ggml_backend_dev_memory(devs[dev].dev, &fr, &tot);
 		if (pl->temp_test > 0) fr = std::min<size_t>(fr, (size_t)pl->temp_test);
-		if (need && (uint64_t)fr < need) return oom(pl.get(), "its operations' temporaries");
+		if (need && (uint64_t)fr < need) return oom_temps(pl.get(), need, fr);
 		devs[dev].temp_high = std::max(devs[dev].temp_high, pl->temp_bytes);
 	}
 	if (getenv("SKEIN_GGML_MEMDUMP")) {   /* (debug) the graph's values alive at the peak of a walk in node order (views: their source's) */
@@ -10471,6 +10534,29 @@ sk_status g_transfer(void *, const DLManagedTensorVersioned *src, const char *ds
 		else if (src->dl_tensor.device.device_type == kDLCPU) {
 			set_held(n->t, dt, (const uint8_t *)src->dl_tensor.data + src->dl_tensor.byte_offset, last_dim(src->dl_tensor));
 		} else { n->m.deleter(&n->m); return SK_E_UNSUPPORTED; }
+		/* (compiler 4) the range of integers uploaded from the host, as a run's proven range is kept (round 96): a later run that takes rows by them
+		 * (or by rows of them, a pipeline piece's) need not read them back to check them. From a device tensor: its range */
+		if (sg) { n->ranged = sg->ranged; n->rlo = sg->rlo; n->rhi = sg->rhi; }
+		else if ((src->dl_tensor.dtype.code == kDLInt || src->dl_tensor.dtype.code == kDLUInt) && src->dl_tensor.dtype.lanes == 1 && numel(src->dl_tensor) > 0
+		         && (src->dl_tensor.dtype.bits == 8 || src->dl_tensor.dtype.bits == 16 || src->dl_tensor.dtype.bits == 32 || src->dl_tensor.dtype.bits == 64)) {
+			const std::vector<int64_t> v = repeated ? std::vector<int64_t>() : read_i64s(src);
+			int64_t lo = 0, hi = 0;
+			if (repeated) {   /* (one element: its value) */
+				const uint8_t *e = (const uint8_t *)src->dl_tensor.data + src->dl_tensor.byte_offset;
+				const bool u = src->dl_tensor.dtype.code == kDLUInt;
+				switch (src->dl_tensor.dtype.bits) {
+				case 64: memcpy(&lo, e, 8); break;
+				case 32: { int32_t x; memcpy(&x, e, 4); lo = u ? (int64_t)(uint32_t)x : x; break; }
+				case 16: { int16_t x; memcpy(&x, e, 2); lo = u ? (int64_t)(uint16_t)x : x; break; }
+				default: lo = u ? (int64_t)e[0] : (int64_t)(int8_t)e[0]; break;
+				}
+				hi = lo;
+			} else {
+				lo = hi = v[0];
+				for (int64_t x : v) { lo = std::min(lo, x); hi = std::max(hi, x); }
+			}
+			n->ranged = true; n->rlo = lo; n->rhi = hi;
+		}
 		*out = &n->m;
 		return SK_OK;
 	}
@@ -11058,6 +11144,26 @@ sk_status oom(const Plan *pl, const char *what)
 	snprintf(msg, sizeof msg, "ggml: no memory on %s for %s (the program needs %.2f GB there, of which the values its graph computes take %.2f GB)", devs[pl->dev].name.c_str(), what,
 		need / 1073741824.0, pl->compute_bytes / 1073741824.0);
 	snprintf(detail, sizeof detail, "{\"needs\":%llu}", (unsigned long long)need);
+	if (getenv("SKEIN_GGML_TRACE")) fprintf(stderr, "ggml plugin: %s\n", msg);
+	host->fail_detail(SK_E_OUT_OF_MEMORY, msg, detail);
+	free_stale = true;
+	return SK_E_OUT_OF_MEMORY;
+}
+
+/* a plan whose operations' temporaries do not fit: the figures compared (what they grow the device's by, over the largest bound of a plan let
+ * compile there, and what the device has free) in the message and the detail. Before, oom()'s message gave the plan's weights and values as
+ * what it needs for its temporaries ("the program needs 0.59 GB": Qwen3-0.6B's weights), and nothing of the temporaries */
+sk_status oom_temps(const Plan *pl, uint64_t more, uint64_t free)
+{
+	char msg[400], detail[200], b[4][24];
+	const uint64_t need = plan_need(pl), v[4] = { more, pl->temp_bytes, free, need };
+	for (int i = 0; i < 4; i++)
+		if (v[i] >= (1ull << 30)) snprintf(b[i], sizeof b[i], "%.2f GB", v[i] / 1073741824.0);
+		else snprintf(b[i], sizeof b[i], "%.0f MB", v[i] / 1048576.0);
+	snprintf(msg, sizeof msg, "ggml: no memory on %s for its operations' temporaries: they would grow the device's by %s (%s at most for this program), "
+		"%s is free (the program's weights and values take %s there besides)", devs[pl->dev].name.c_str(), b[0], b[1], b[2], b[3]);
+	snprintf(detail, sizeof detail, "{\"needs\":%llu,\"temporaries\":%llu,\"temporaries_growth\":%llu,\"free\":%llu}", (unsigned long long)need,
+		(unsigned long long)pl->temp_bytes, (unsigned long long)more, (unsigned long long)free);
 	if (getenv("SKEIN_GGML_TRACE")) fprintf(stderr, "ggml plugin: %s\n", msg);
 	host->fail_detail(SK_E_OUT_OF_MEMORY, msg, detail);
 	free_stale = true;

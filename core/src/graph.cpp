@@ -3275,6 +3275,32 @@ sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorV
 	if (st == SK_OK) { c->runs++; if (!rp.defer) c->run_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tr).count(); }   /* (a deferred run's time is not its work's) */
 	if (st == SK_E_UNSUPPORTED && !builtin) {
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "run: backend '%s' does not run this (%s); the reference backend instead\n", c->be->name.c_str(), last_error()->message);
+		/* (compiler 4) the reference backend computes in host memory, every value in 8 bytes an element (16 complex): a destination in device memory
+		 * it cannot write at all, and an input in device memory it reads through a copy the placement never counted. A decode step of 20 slots
+		 * handed back on ggml-cuda copied every layer's slot pools to host memory (14 GB at 1,024 positions, over the 40 GB cap at 10,240) for
+		 * ten minutes, and then failed on its device destination. Such a run is not handed back: it fails with the backend's reason */
+		{
+			std::string why;
+			for (uint32_t i = 0; i < nc && why.empty() && dst; i++)
+				if (dst[i] && !device_is_host(dst[i]->dl_tensor.device)) why = "a destination is in device memory, which the reference backend cannot write";
+			uint64_t dev = 0;
+			for (const DLManagedTensorVersioned *in : rp.ins) {
+				if (!in || device_is_host(in->dl_tensor.device)) continue;
+				uint64_t n = 1;
+				for (int d = 0; d < in->dl_tensor.ndim; d++) n *= (uint64_t)in->dl_tensor.shape[d];
+				dev += n * (in->dl_tensor.dtype.code == kDLComplex ? 16 : 8);
+			}
+			const uint64_t left = dev ? host_memory_left(false) : 0;
+			if (why.empty() && dev && 2 * dev > left) {   /* (its inputs' copies, and results as large: a state written in place) */
+				char b[200];
+				snprintf(b, sizeof b, "the reference backend would hold its device inputs in host memory, %.2f GB, and as much for its results; %.2f GB is left", dev / 1e9, left / 1e9);
+				why = b;
+			}
+			if (!why.empty()) {
+				const std::string m = last_error()->message;
+				return failed(fail(SK_E_UNSUPPORTED, "%s (not run on the reference backend instead: %s)", m.c_str(), why.c_str()));
+			}
+		}
 		for (uint32_t i = 0; i < nc; i++) outs[i] = nullptr;
 		*wrote = false;
 		clear_error();

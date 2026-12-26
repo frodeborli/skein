@@ -373,6 +373,33 @@ t('generator: generateBatch() (round 103) of 16 and 32 rows on a GPU, past the f
     }
 });
 
+/* (compiler 4, regression) generateBatch() of 20 rows on a GPU with its token tables on the device: the call runs in pieces (more rows than a pass
+ * takes), and each step's pieces take their embedding rows by rows of the device tensor the step before wrote. ggml checks take()'s indices before
+ * a run, and of a device tensor it knew only the whole tensor's proven range: a piece's rows were not readable and their range was dropped, so the
+ * run was handed back to the reference backend, which copied every slot pool to host memory (SkeinApp's Qwen3-0.6B at 20 slots of 10,240
+ * positions: past the 40 GB cap, killed) and then failed on its device destination ("the tensors are not on host memory"). Now the ranges of
+ * integers uploaded from the host are kept, a piece's write keeps the union of ranges, a piece's rows are checked by them (or read where they are),
+ * and a hand-back whose inputs or destinations it cannot hold in host memory is refused with the backend's reason. llama-tiny, 20 slots */
+t('generator: generateBatch() of 20 rows on a GPU runs in pieces on the device, its token rows checked where they are, never handed to the reference backend (compiler 4)', function () {
+    $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => str_starts_with($d, 'ggml-cuda')))[0] ?? null;
+    if (!$gpu) { echo "  (skipped: no ggml-cuda device)\n"; return; }
+    $dir = __DIR__ . '/data/llama-tiny';
+    $p = new Skein\Project(["ggml:$gpu"]);
+    $g = new Skein\models\Generator(load($dir, project: $p, slots: 20), 64, ['backend' => 'ggml', 'device' => $gpu]);
+    $refCopies = fn() => preg_match('/for the reference backend: (\d+) tensors/', $p->explain(), $mm) ? (int)$mm[1] : 0;
+    $prompts = array_map(fn($k) => [1 + ($k * 7) % 100, 3 + $k], range(0, 19));
+    $collect = function (iterable $it, int $base = 0) { $r = []; foreach ($it as $toks) foreach ($toks as $k => $t) $r[$base + $k][] = $t; ksort($r); return $r; };
+    $want = [];
+    foreach (array_chunk($prompts, 4) as $c => $ps) $want += $collect($g->generateBatch($ps, 6), 4 * $c);   // (4 rows a call: one pass, no pieces)
+    $a0 = $refCopies();
+    $got = $collect($g->generateBatch($prompts, 6));
+    $a1 = $refCopies();
+    check(count($got) === 20 && count(array_filter($got, fn($r) => count($r) === 6)) === 20, '20 rows of 6 tokens: ' . json_encode($got));
+    $same = count(array_filter(array_keys($got), fn($k) => $got[$k] === $want[$k]));
+    check($same >= 18, "the rows' tokens those of calls of 4 rows (near ties aside): $same of 20");
+    check($a1 === $a0, "no tensor copied to host memory for the reference backend: $a0 before, $a1 after");
+});
+
 t('generator: slot pools: a slot is reused by the next sequence; 7 concurrent sequences over 3 slots all complete, take their slots first come first served, and equal their runs alone; a pool of no slot fails at once; a model loaded with other slots makes a generator of that many', function () {
     $backend = isset(Skein\backends()['ggml']) ? 'ggml' : 'reference';   // (ggml: its batch form permutes 5 dimensions, round 38)
     $m = mload(__DIR__ . '/data/qwen3_5-tiny', $backend);

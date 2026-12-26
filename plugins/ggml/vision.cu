@@ -13,6 +13,7 @@
 // variance of the decomposition, no cancellation of a large mean), then (x - mean) rsqrt(var + eps) w[c] + b[c], through silu where the graph
 // has it (pass 3). The sums: Float32 within a thread's 64 values, double across threads and blocks, the blocks' partial sums added in their
 // order (the same sums on every run).
+#include "dev_oom.h"
 #include "vision.h"
 #include "scale16.cuh"
 #include "common.cuh"
@@ -112,7 +113,7 @@ void *scratch(int device, int slot, size_t bytes)
 		if (e.first) retired.push_back({ device, e.first });
 		const size_t grown = std::max(bytes, e.second + e.second / 2);
 		e = { nullptr, 0 };
-		if (cudaMalloc(&e.first, grown) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+		if (skein_dev_malloc((void **)&e.first, grown) != 0) { return nullptr; }
 		e.second = grown;
 	}
 	return e.first;
@@ -140,7 +141,7 @@ cublasHandle_t blas(int device)
 {
 	std::lock_guard<std::mutex> lk(mu);
 	cublasHandle_t &h = handles[device];
-	if (!h && cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) h = nullptr;
+	if (!h && cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) { h = nullptr; skein_dev_oom_note(); }
 	return h;
 }
 

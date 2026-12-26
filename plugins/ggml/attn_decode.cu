@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // The plugin's decode attention over slot pools (attn_decode.cuh) on ggml-cuda's stream: what backend.cpp calls, extern "C".
+#include "dev_oom.h"
 #include "attn_decode.cuh"
 #include "common.cuh"
 #include "ggml-backend-impl.h"
@@ -48,7 +49,7 @@ int skein_attn_decode(ggml_backend_t be, const float *q, const void *k, const vo
 			if (e.first) retired.push_back(e.first);
 			const size_t grown = std::max(need, e.second + e.second / 2);
 			e = { nullptr, 0 };
-			if (cudaMalloc(&e.first, grown) != cudaSuccess) { cudaGetLastError(); return 2; }
+			if (skein_dev_malloc((void **)&e.first, grown) != 0) { return 2; }
 			e.second = grown;
 		}
 		a.part = (float *)e.first;

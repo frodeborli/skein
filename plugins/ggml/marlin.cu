@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // The plugin's own CUDA kernels on ggml-cuda's stream: the Q4_K product of marlin_q4k.cuh (what backend.cpp calls, extern "C").
 // Built when GGML_LIB_DIR has ggml-cuda (plugins/ggml/CMakeLists.txt), against the same ggml sources: it reads ggml-cuda's backend context.
+#include "dev_oom.h"
 #include "marlin_q4k.cuh"
 #include "ggml-backend-impl.h"
 #include <vector>
@@ -61,7 +62,7 @@ int skein_q4k_mma_mul(ggml_backend_t be, const void *w, const float *x, float *y
 			if (e.first) retired.push_back(e.first);
 			const size_t grown = std::max<size_t>(need, 2 * e.second);
 			e = { nullptr, 0 };
-			if (cudaMalloc(&e.first, grown) != cudaSuccess) { cudaGetLastError(); return 1; }
+			if (skein_dev_malloc((void **)&e.first, grown) != 0) { return 1; }
 			e.second = grown;
 		}
 		buf = e.first;

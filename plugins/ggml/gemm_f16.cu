@@ -2,6 +2,7 @@
 // A Float16 weight times a Float32 activation of many rows as one tensor-core product: the activation rounded to Float16, the products summed in
 // Float32 (cublasGemmEx, CUBLAS_COMPUTE_32F). ggml-cuda has no such product on Ampere: at Float32 precision it converts the weight to Float32 (or the
 // plugin splits the rows into parts of 16 for its own kernels), at Float16 precision cuBLAS sums in Float16. Round 87.
+#include "dev_oom.h"
 #include "common.cuh"
 #include "ggml-backend-impl.h"
 #include <vector>
@@ -33,12 +34,12 @@ extern "C" int skein_gemm_f16(ggml_backend_t be, const void *w, const float *x, 
 			if (e.first) retired.push_back(e.first);
 			const size_t grown = std::max<size_t>((size_t)n * 2 + 16 + (size_t)M * 4, 2 * e.second);
 			e = { nullptr, 0 };
-			if (cudaMalloc(&e.first, grown) != cudaSuccess) { cudaGetLastError(); return 1; }
+			if (skein_dev_malloc((void **)&e.first, grown) != 0) { return 1; }
 			e.second = grown;
 		}
 		xh = (half *)e.first;
 		cublasHandle_t &hd = handles[ctx->device];
-		if (!hd && cublasCreate(&hd) != CUBLAS_STATUS_SUCCESS) { hd = nullptr; return 1; }
+		if (!hd && cublasCreate(&hd) != CUBLAS_STATUS_SUCCESS) { hd = nullptr; skein_dev_oom_note(); return 1; }
 		h = hd;
 	}
 	float *sc = (float *)((char *)xh + (((size_t)n * 2 + 15) & ~(size_t)15));   /* (after the rounded rows, 16-byte aligned) */
@@ -94,7 +95,7 @@ extern "C" int skein_mv16(ggml_backend_t be, const void *w, int wtype, const flo
 			if (e.first) retired.push_back(e.first);
 			const size_t grown = std::max(need, 2 * e.second);
 			e = { nullptr, 0 };
-			if (cudaMalloc(&e.first, grown) != cudaSuccess) { cudaGetLastError(); return 1; }
+			if (skein_dev_malloc((void **)&e.first, grown) != 0) { return 1; }
 			e.second = grown;
 		}
 		part = (float *)e.first;

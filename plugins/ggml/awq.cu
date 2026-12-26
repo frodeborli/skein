@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // The plugin's own AWQ product (qmv_awq.cuh, docs/design/quant-matvec.md) on ggml-cuda's stream: what backend.cpp calls, extern "C".
+#include "dev_oom.h"
 #include "qmv_awq.cuh"
 #include "ggml-backend-impl.h"
 #include "mmq.cuh"
@@ -65,7 +66,7 @@ int skein_awq_mul(ggml_backend_t be, const void *w, const float *x, float *y, in
 			if (e.first) retired.push_back(e.first);
 			const size_t grown = std::max<size_t>(need, 2 * e.second);
 			e = { nullptr, 0 };
-			if (cudaMalloc(&e.first, grown) != cudaSuccess) { cudaGetLastError(); return 1; }
+			if (skein_dev_malloc((void **)&e.first, grown) != 0) { return 1; }
 			e.second = grown;
 			staged = false;   /* (a new buffer: the staging is not in it; staged again, the output zeroed again) */
 		}
@@ -91,7 +92,7 @@ int skein_awq_mul(ggml_backend_t be, const void *w, const float *x, float *y, in
 				if (e.first) retired.push_back(e.first);
 				const size_t grown = std::max(q5 + pad, e.second + e.second / 2);
 				e = { nullptr, 0 };
-				if (cudaMalloc(&e.first, grown) != cudaSuccess) { cudaGetLastError(); return 1; }
+				if (skein_dev_malloc((void **)&e.first, grown) != 0) { return 1; }
 				e.second = grown;
 			}
 			qbuf = e.first;
