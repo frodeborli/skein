@@ -4667,7 +4667,6 @@ SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, 
 		if (all && lookup_front_prepare(c->front, c->prog->params.data(), ins.data(), b->scalars.data(), fr, false) == SK_OK) fins = fr->ins;
 		else { clear_error(); for (int32_t k : map) fins.push_back(k >= 0 && (size_t)k < ins.size() ? ins[k] : nullptr); }
 		fat = at_front(ip_at);
-		flast = at_front(g->last_in_place_at);
 	}
 	const DLManagedTensorVersioned *const *pins = !n ? nullptr : c->front ? fins.data() : ins.data();
 	std::string json;
