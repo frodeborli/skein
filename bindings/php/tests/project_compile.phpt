@@ -32,9 +32,8 @@ foreach ($targets as $t) {
 (reference|ggml ggml-[a-z]+:\d+): compiled 1 plan\(s\), 0 run\(s\)
 \1: after a run at those shapes 1 plan\(s\), 1 run\(s\); y\[2\]\[3\] = 25
 \1: another shape: [12] plan\(s\)
-\1: Unknown output 'nope'
-(?:(?:reference|ggml ggml-[a-z]+:\d+): compiled 1 plan\(s\), 0 run\(s\)
+\1: Unknown output 'nope'(?:
+(?:reference|ggml ggml-[a-z]+:\d+): compiled 1 plan\(s\), 0 run\(s\)
 (?:reference|ggml ggml-[a-z]+:\d+): after a run at those shapes 1 plan\(s\), 1 run\(s\); y\[2\]\[3\] = 25
 (?:reference|ggml ggml-[a-z]+:\d+): another shape: [12] plan\(s\)
-(?:reference|ggml ggml-[a-z]+:\d+): Unknown output 'nope'
-?)*
+(?:reference|ggml ggml-[a-z]+:\d+): Unknown output 'nope')*
