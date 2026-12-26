@@ -169,6 +169,7 @@ PHP_FUNCTION(Skein_devices)
 		add_assoc_bool(&d, "host_accessible", devs[i].host_accessible);
 		add_assoc_string(&d, "kind", devs[i].kind ? devs[i].kind : "");
 		add_assoc_long(&d, "free_memory", (zend_long)devs[i].free_memory_bytes);
+		add_assoc_bool(&d, "default", devs[i].is_default);   /* (cleanup 8b) the device libskein picks for its backend */
 		add_next_index_zval(return_value, &d);
 	}
 }

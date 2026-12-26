@@ -358,14 +358,15 @@ static std::string default_target_stable();
 
 /* (a device of another machine, remote_phys(): never a default; a placement uses it where it is named or allowed) */
 
-static const std::pair<std::string, std::string> &default_target()
+/* (cleanup 8b) the choice above among the devices of one backend (be: its name; "": every backend but the reference backend), whatever
+ * sk_default_device_off() said: a device's mark in sk_devices() (is_default), and default_target()'s choice. Chosen once per backend, when
+ * first asked; the caller holds default_target_mu */
+static const std::pair<std::string, std::string> &pick_target_locked(const std::string &only)
 {
-	static bool done;
-	static std::pair<std::string, std::string> t;
-	std::lock_guard<std::mutex> l(default_target_mu);
-	if (done) return t;
-	done = true;
-	if (!default_target_off.empty()) { t = { "", default_target_off }; return t; }
+	static std::map<std::string, std::pair<std::string, std::string>> done;
+	auto f = done.find(only);
+	if (f != done.end()) return f->second;
+	std::pair<std::string, std::string> &t = done[only];
 	std::string gpu, cpu;
 	uint64_t gpu_free = 0;
 	size_t ngpu = 0;
@@ -374,7 +375,7 @@ static const std::pair<std::string, std::string> &default_target()
 		BackendRec *be = backend_at(i);
 		const sk_backend_device *ds = nullptr;
 		size_t n = 0;
-		if (be == &placer_rec || be->name == "reference" || !be->b.devices || backend_devices(be, &ds, &n) != SK_OK) { clear_error(); continue; }
+		if (be == &placer_rec || be->name == "reference" || (!only.empty() && be->name != only) || !be->b.devices || backend_devices(be, &ds, &n) != SK_OK) { clear_error(); continue; }
 		for (size_t k = 0; k < n; k++) {
 			if (!ds[k].name || remote_phys(ds[k].physical_id)) continue;
 			std::string full = be->name + ":" + ds[k].name;
@@ -393,6 +394,18 @@ static const std::pair<std::string, std::string> &default_target()
 	return t;
 }
 
+static const std::pair<std::string, std::string> &default_target()
+{
+	static bool done;
+	static std::pair<std::string, std::string> t;
+	std::lock_guard<std::mutex> l(default_target_mu);
+	if (done) return t;
+	done = true;
+	if (!default_target_off.empty()) { t = { "", default_target_off }; return t; }
+	t = pick_target_locked("");
+	return t;
+}
+
 static std::string default_target_stable()
 {
 	{ std::lock_guard<std::mutex> l(default_target_mu); if (!default_target_off.empty()) return ""; }
@@ -408,6 +421,17 @@ static std::string default_target_stable()
 	}
 	return gpu.empty() ? default_target().first : gpu;
 }
+
+} // namespace
+
+/* (cleanup 8b) the device the core picks for backend be ("ggml:ggml-cuda:0"; "": none): sk_device_info.is_default */
+std::string sk::default_device_of(const std::string &be)
+{
+	std::lock_guard<std::mutex> l(default_target_mu);
+	return pick_target_locked(be).first;
+}
+
+namespace {
 
 /* the first CPU device of backend be ("ggml:ggml-cpu:0"), or "" */
 static std::string cpu_device_of(const std::string &be)

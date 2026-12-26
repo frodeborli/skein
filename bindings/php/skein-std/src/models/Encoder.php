@@ -19,7 +19,7 @@ final class Encoder
     private ?Graph $graph = null;
     private ?\Skein\Project $project = null;
 
-    public function __construct(public readonly Weights $weights, private readonly array $options = ['backend' => 'ggml', 'device' => 'ggml-cuda:0'])
+    public function __construct(public readonly Weights $weights, private readonly array $options = ['backend' => 'ggml'])
     {
         $m = $weights->file->metadata;
         $a = $weights->arch;
@@ -130,7 +130,7 @@ final class Encoder
         $ids = array_slice($this->tokenizer->encode($text, true), 0, $this->config['context']);
         if (!$this->project) {   // (issue #22: a model of the project, by its name, so that its cached plans go with it: compute() alone left them in
             // libskein's plan cache, which holds what a plan was made of, and a dropped Encoder that had embedded kept its weights, 89 MB for MiniLM-L6)
-            $this->project = new \Skein\Project(backend: $this->options['backend'], options: ['device' => $this->options['device']]);
+            $this->project = new \Skein\Project(backend: $this->options['backend'] ?? 'ggml', options: ['device' => $this->options['device'] ?? default_device($this->options['backend'] ?? 'ggml') ?? throw new \RuntimeException('The ' . ($this->options['backend'] ?? 'ggml') . ' backend has no device')]);
             $this->project->add($this->paddedGraph(), name: (string)($this->weights->file->metadata['general.name'] ?? $this->config['arch']));
         }
         $t = count($ids);

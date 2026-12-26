@@ -212,6 +212,9 @@ typedef struct sk_device_info {
 	bool remote;
 	const char *kind;                     /* "cpu", "gpu" or "" (not known): what computes there (0.1.0-beta1) */
 	uint64_t free_memory_bytes;           /* free when its backend found it; 0: not known (0.1.0-beta1) */
+	bool is_default;                      /* (cleanup round 1) the device libskein picks for its backend's work: a GPU (the one with the most free
+	                                       * memory, one per card), else the backend's CPU device; at most one a backend. The default project's
+	                                       * device, where nothing is named, is the marked one of the best backend */
 } sk_device_info;
 
 SK_API sk_status sk_devices(sk_context *ctx, const sk_device_info **out, size_t *count);   /* valid until the context changes */

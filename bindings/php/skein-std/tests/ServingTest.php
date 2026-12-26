@@ -317,3 +317,26 @@ t('generator: slot pools are made on their device, not in host memory first (iss
     $cpu = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', project: new Skein\Project(['ggml-cpu:0'], backend: 'ggml'), slots: 2);
     check($tokens($g) === $tokens(new Skein\models\Generator($cpu, 256, ['backend' => 'ggml', 'device' => 'ggml-cpu:0'])), 'the tokens are those of the model on ggml-cpu');
 });
+
+/* (cleanup 8b) one default device: the one libskein picks for a backend (Skein\devices()' mark: a GPU, the one with the most free memory, one per
+ * card, else the backend's CPU device). The Generator took the ggml plugin's first device, and the encoders and encoder()/decoder_embedder() wrote
+ * 'ggml-cuda:0' in (no CUDA: "No device"; two GPUs: the first, whatever was free) */
+t('generator, encoders: the default device is the one libskein marks for the backend', function () {
+    if (!isset(Skein\backends()['ggml'])) { echo "     (skipped: no ggml plugin)\n"; return; }
+    $rows = array_values(array_filter(Skein\devices(), fn($d) => $d['backend'] === 'ggml'));
+    $marked = array_values(array_filter($rows, fn($d) => $d['default'] ?? false));
+    check(count($marked) === 1, 'one ggml device is marked: ' . json_encode(array_column($marked, 'name')));
+    $gpus = []; foreach ($rows as $d) if ($d['kind'] === 'gpu') $gpus[$d['physical_id'] ?: $d['name']] ??= $d;   // (one per card, the first found)
+    $want = $gpus ? array_reduce(array_values($gpus), fn($a, $d) => $a === null || $d['free_memory'] > $a['free_memory'] ? $d : $a)['name']
+        : (array_values(array_filter($rows, fn($d) => $d['kind'] === 'cpu'))[0]['name'] ?? null);
+    check(($marked[0]['name'] ?? null) === $want, "the mark is the GPU with the most free memory, else the CPU device: {$want}, marked " . ($marked[0]['name'] ?? 'none'));
+    check(Skein\models\default_device('ggml') === $want, 'default_device() says it');
+    $g = new Skein\models\Generator(Skein\models\load(__DIR__ . '/data/qwen3_5-tiny'), 64, ['backend' => 'ggml']);
+    $dev = (fn() => $this->device)->call($g);
+    check(($dev->name ?? null) === $want, "the Generator's device: " . ($dev->name ?? 'none'));
+    foreach ([[Skein\models\Encoder::class, '__construct'], [Skein\models\DecoderEmbedder::class, '__construct'], ['Skein\models\encoder', null], ['Skein\models\decoder_embedder', null]] as [$c, $m]) {
+        $r = $m ? new ReflectionMethod($c, $m) : new ReflectionFunction($c);
+        $opt = array_values(array_filter($r->getParameters(), fn($p) => $p->getName() === 'options'))[0];
+        check(!isset($opt->getDefaultValue()['device']), "$c names no device of its own: " . json_encode($opt->getDefaultValue()));
+    }
+});

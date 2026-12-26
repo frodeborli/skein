@@ -23,7 +23,7 @@ final class DecoderEmbedder
     private readonly int $eos;
     private readonly int $context;
 
-    public function __construct(private readonly CausalLM $model, private readonly array $options = ['backend' => 'ggml', 'device' => 'ggml-cuda:0'])
+    public function __construct(private readonly CausalLM $model, private readonly array $options = ['backend' => 'ggml'])
     {
         $m = $model->weights->file->metadata;
         $a = $model->weights->arch;
@@ -41,7 +41,7 @@ final class DecoderEmbedder
         if ($this->addEos) $ids[] = $this->eos;
         $T = count($ids);
         $B = max($T, min(self::bucket($T), $this->context));   // (not past the model's context)
-        $this->project ??= new \Skein\Project(backend: $this->options['backend'], options: ['device' => $this->options['device']]);
+        $this->project ??= new \Skein\Project(backend: $this->options['backend'] ?? 'ggml', options: ['device' => $this->options['device'] ?? default_device($this->options['backend'] ?? 'ggml') ?? throw new \RuntimeException('The ' . ($this->options['backend'] ?? 'ggml') . ' backend has no device')]);
         if (!isset($this->graphs[$B])) {
             $this->graphs[$B] = $this->model->forward($B)->withTaps(['norm']);
             $this->project->add($this->graphs[$B], name: $this->model->setting('name') ?? (string)($this->model->config['model_type'] ?? 'embedder'));

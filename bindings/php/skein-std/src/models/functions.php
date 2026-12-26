@@ -247,14 +247,22 @@ function llama3_freq_factors(int $dim, float $theta, array $rs): \Buffers\Tensor
 }
 
 
-/** The embedding model of a GGUF file of the architectures bert and nomic-bert: its embed() gives the pooled, L2-normalised embedding of a text. $options: the Project's backend and device */
-function encoder(string $gguf, array $options = ['backend' => 'ggml', 'device' => 'ggml-cuda:0']): Encoder
+/** (cleanup 8b) the device libskein picks for a backend's work ('ggml-cuda:0': Skein\devices()' mark: a GPU, the one with the most free memory,
+ *  else the backend's CPU device); null: the backend has none. The default device of the Generator, Encoder and DecoderEmbedder */
+function default_device(string $backend): ?string
+{
+    foreach (\Skein\devices() as $d) if ($d['backend'] === $backend && $d['default']) return $d['name'];
+    return null;
+}
+
+/** The embedding model of a GGUF file of the architectures bert and nomic-bert: its embed() gives the pooled, L2-normalised embedding of a text. $options: the Project's backend and device (default: default_device()) */
+function encoder(string $gguf, array $options = ['backend' => 'ggml']): Encoder
 {
     return new Encoder(new \Skein\gguf\Weights($gguf), $options);
 }
 
 /** An embedding model that is a decoder (a GGUF qwen3 with a pooling type: Qwen3-Embedding): embed() gives the pooled, L2-normalised embedding of a text */
-function decoder_embedder(string $gguf, array $options = ['backend' => 'ggml', 'device' => 'ggml-cuda:0']): DecoderEmbedder
+function decoder_embedder(string $gguf, array $options = ['backend' => 'ggml']): DecoderEmbedder
 {
     return new DecoderEmbedder(load($gguf), $options);
 }

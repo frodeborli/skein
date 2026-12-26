@@ -9,7 +9,7 @@ use Skein\{Cast, Contiguous, Full, Graph, Input, Reshape, SetRows};
  * recurrent states) and the fixed input tensors, and writes every run's new state over the old one with computeInto() (no allocation per token). On a device (ggml) the
  * states and the small inputs live in its memory, and only the next token id (or the K candidates, or the logits) comes back.
  *
- * Options: backend ('ggml' by default when the plugin is there, else 'reference'; 'pjrt'), device ('ggml-cuda:0', 'ggml-vulkan:0': the first ggml device by default), embedInGraph (deprecated since round 68:
+ * Options: backend ('ggml' by default when the plugin is there, else 'reference'; 'pjrt'), device ('ggml-cuda:0', 'ggml-vulkan:0': by default the one libskein picks, default_device(): a GPU, the one with the most free memory), embedInGraph (deprecated since round 68:
  * false makes the Generator look the embedding rows up itself and give the graph `embeds`; libskein's lookup-table rule keeps every table the graph only looks
  * rows up in, block-quantised ones too, in host memory without it, with the same tokens. It still works, with an E_USER_DEPRECATED notice), sampleK (K > 0: the graph also picks the K highest logits on the device, and greedy and sampled decoding both use them: only K numbers
  * and K token ids come back per token; sampling is then limited to the K most likely tokens), prefillChunk (the tokens of the prompt per run, default 512 (slot pools of a model with a padded form: 1,024), at most maxLen and
@@ -235,6 +235,7 @@ final class Generator
         $this->project = $model->project();
         if (!isset($options['_trial'])) $options = $this->measuredPlacement($model, $maxLen, $options);
         $backend = $options['backend'] ?? (isset(\Skein\backends()['ggml']) ? 'ggml' : 'reference');
+        $dev0 = $options['device'] ?? default_device($backend);   // (cleanup 8b: the device libskein picks for the backend, not the plugin's first)
         // (round 89) on ggml a context of 256 positions or more is held in caches of a multiple of 256 (maxLen still bounds the sequence): ggml's
         // flash attention takes its fast paths only for a key length that is a multiple of its 256-key stride (llama.cpp pads its context the same
         // way). Qwen3.5-0.8B at 32 sequences, maxLen 264: 2,671 tok/s; caches of 512: 2,802; of 256: 2,871. Shorter contexts stay as asked (their
@@ -242,7 +243,7 @@ final class Generator
         $this->cacheLen = $maxLen >= 256 && ($backend === 'ggml' || ($backend === 'auto' && isset(\Skein\backends()['ggml']))) ? intdiv($maxLen + 255, 256) * 256 : $maxLen;
         if ($backend === 'ggml' && !isset($options['devices']) && ($p = $model->setting('project')) !== null && ($model->setting('devices') === 'any' || $p->movable())) {
             // a model the project may move: placed over its device and the project's other devices (the CPU last), so that the project can arrange it
-            $one = 'ggml:' . ($options['device'] ?? (\Skein\backends()['ggml'][0] ?? 'ggml-cpu:0'));
+            $one = 'ggml:' . ($dev0 ?? 'ggml-cpu:0');
             $devs = [$one];
             foreach ($p->memory()['devices'] as $d) if (str_starts_with($d['target'], 'ggml:') && !in_array($d['target'], $devs, true) && $d['target'] !== 'ggml:ggml-cpu:0') $devs[] = $d['target'];
             if (in_array('ggml-cpu:0', \Skein\backends()['ggml'] ?? [], true) && $one !== 'ggml:ggml-cpu:0') $devs[] = 'ggml:ggml-cpu:0';
@@ -253,12 +254,12 @@ final class Generator
             }
         }
         if (isset($options['devices'])) foreach (array_keys($options['devices']) as $t) $this->tuneAt[$t] = explode(':', $t, 2)[1] ?? $t;
-        else $this->tuneAt[$backend . ':' . ($options['device'] ?? (\Skein\backends()[$backend][0] ?? 'cpu'))] = $options['device'] ?? '0';
+        else $this->tuneAt[$backend . ':' . ($dev0 ?? (\Skein\backends()[$backend][0] ?? 'cpu'))] = $options['device'] ?? '0';
         // (round 93) the recurrent states of slot pools on ggml-cuda in Float16 (read into Float32, advanced in Float32, stored rounded: vLLM's
         // choice; half the state's memory traffic, about 0.8 ms of a 27B step at 8 rows), unless the numerics are 'exact' or gdn_state is 'f32'
         $gs = $options['gdn_state'] ?? null;
         if ($gs !== null && $gs !== 'f16' && $gs !== 'f32') throw new \ValueError("gdn_state is 'f16' or 'f32', not " . json_encode($gs));
-        $cuda = $backend === 'ggml' && str_starts_with($options['device'] ?? (\Skein\backends()['ggml'][0] ?? ''), 'ggml-cuda');
+        $cuda = $backend === 'ggml' && str_starts_with($dev0 ?? '', 'ggml-cuda');
         if ($model instanceof Qwen3_5 && ($gs === 'f16' || $gs === null && $cuda && $model->setting('slots') !== null && $model->numerics !== 'exact')) {
             $model = $model->withStateDtype(DType::Float16);
         }
@@ -268,7 +269,7 @@ final class Generator
             trigger_error("The Generator option embedInGraph is deprecated: a table the step graph only looks rows up in stays in host memory without it (libskein's lookup-table rule, block-quantised tables included); leave it out", E_USER_DEPRECATED);
         }
         if ($backend === 'ggml' || $backend === 'pjrt') {   // the states live on its device (round 84, pjrt: in host memory, about 22 MB went up and down at every step of Qwen3.5-0.8B)
-            $this->device = self::deviceOf($backend, $options['device'] ?? (\Skein\backends()[$backend][0] ?? throw new \RuntimeException("The $backend plugin has no device")));
+            $this->device = self::deviceOf($backend, $dev0 ?? (\Skein\backends()[$backend][0] ?? throw new \RuntimeException("The $backend plugin has no device")));
         }
         $opts = array_diff_key($options, ['backend' => 1, 'embedInGraph' => 1, 'prefillChunk' => 1, 'sampleK' => 1, 'mtp' => 1, 'mtpDraft' => 1, 'gdn_state' => 1, 'pauseMs' => 1, 'prewarm' => 1, '_trial' => 1, '_trial_rates' => 1]);
         if (($backend === 'ggml' || $backend === 'pjrt') && !isset($opts['devices'])) $opts['device'] = $this->device->name;   // (the device the states are on: the graph's too)
