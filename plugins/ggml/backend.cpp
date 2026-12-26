@@ -1156,8 +1156,10 @@ struct InSpec { int32_t step; int index; ggml_tensor *leaf = nullptr; int dt = -
 int64_t attr_i(const sk_step &s, const char *n, int64_t d);
 double attr_f(const sk_step &s, const char *n, double d);
 
-struct Aux { int kind; int32_t pos_step; bool filled = false; ggml_tensor *t = nullptr; int64_t T = 0, MAX = 0, pad = 0, window = 0; int32_t slot_step = -1; int64_t B = 1, hk = 1, row = -1; bool bypos = false; };
-enum { AUX_ROWS, AUX_MASK, AUX_POS32, AUX_SLOT_ROWS, AUX_SLOT_MASK, AUX_SLOT_IDX, AUX_CAUSAL, AUX_SLOT_POS };   /* (AUX_SLOT_POS: I32 [B][2], slot and position a row: the own decode attention) */   /* (AUX_CAUSAL: attention's causal mask, filled once) */   /* (AUX_POS32: positions p .. p + T - 1 as an I32 leaf, what ggml's ROPE and its fusions want;
+struct Aux { int kind; int32_t pos_step; bool filled = false; ggml_tensor *t = nullptr; int64_t T = 0, MAX = 0, pad = 0, window = 0; int32_t slot_step = -1; int64_t B = 1, hk = 1, row = -1; bool bypos = false;
+             int32_t starts_step = -1; int64_t N = 0, R = 0, NB = 0, S = 0; };   /* (compiler 4, item 1+4: AUX_VL_*, the flat token batch's: N tokens, R sequences, NB blocks of T, S slots) */
+enum { AUX_ROWS, AUX_MASK, AUX_POS32, AUX_SLOT_ROWS, AUX_SLOT_MASK, AUX_SLOT_IDX, AUX_CAUSAL, AUX_SLOT_POS,
+       AUX_VL_ROWS, AUX_VL_DIDX, AUX_VL_DSP, AUX_VL_DOUT, AUX_VL_PIDX, AUX_VL_PSP, AUX_VL_POUT, AUX_VL_ZERO, AUX_VL_PSLOT, AUX_VL_PMASK, AUX_VL_DSLOT, AUX_VL_DMASK };   /* (AUX_SLOT_POS: I32 [B][2], slot and position a row: the own decode attention) */   /* (AUX_CAUSAL: attention's causal mask, filled once) */   /* (AUX_POS32: positions p .. p + T - 1 as an I32 leaf, what ggml's ROPE and its fusions want;
                                                                         * AUX_SLOT_*: attention_kv with slots, per row b its slot and position) */
 /* attention_kv with slots: a view of a pool at row b's slot, its offset set before each run (slot * stride) */
 struct SlotView { ggml_tensor *view; int32_t slot_step; int64_t b; size_t stride; };
@@ -1604,8 +1606,8 @@ int skein_scatter_add_rows(ggml_backend_t be, const float *m, const float *u, co
 int skein_attn_decode(ggml_backend_t be, const float *q, const void *k, const void *v, const int32_t *sp, float *out, int B, int T, int H, int Hk, int D,
                       int64_t MAX, int64_t s_slot, int64_t s_pos, int64_t s_head, bool f16, float scale, int window);
 int skein_tp_collective(ggml_backend_t be, const TpColl *c, const TpShape *sh, const float *x, float *out);
-int skein_conv_slots(ggml_backend_t be, const void *x, void *pool, const int32_t *slots, const float *w, float *dst, int f16, int silu, int64_t C, int64_t K, int64_t B, int64_t xs);
-int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const float *v, const float *g, const float *beta, void *pool, bool f16, const int32_t *slots, float *dst, int64_t S_v, int64_t H, int64_t T, int64_t B, int64_t Hk, bool tiled, int64_t vt, int64_t vb);
+int skein_conv_slots(ggml_backend_t be, const void *x, void *pool, const int32_t *slots, const float *w, float *dst, int f16, int silu, int64_t C, int64_t K, int64_t B, int64_t xs, const int32_t *starts);
+int skein_gdn_slots(ggml_backend_t be, const float *q, const float *k, const float *v, const float *g, const float *beta, void *pool, bool f16, const int32_t *slots, float *dst, int64_t S_v, int64_t H, int64_t T, int64_t B, int64_t Hk, bool tiled, int64_t vt, int64_t vb, const int32_t *starts);
 }
 #endif
 /* a node of the graph that the plugin runs itself (a ggml_custom_4d placeholder: ggml-cuda has no custom operations): run() computes the graph up to
@@ -5151,6 +5153,37 @@ bool kernels_on_device(int d, char *why, size_t n)
 	return true;
 }
 
+/* (compiler 4, item 1+4) the recurrent state operand j of step i over a flat token batch as the plugin's slot kernels take it: take(pool, slots) (or
+ * where(c, fill, it), slot_reset's), the pool an input, the new state (result 1) written back by set_rows(pool, slots, it), a result of the program;
+ * the slots read on the host, and every device ggml-cuda (the kernels' only home: the varlen form has no other lowering) */
+static bool varlen_pooled(const sk_program *p, uint32_t i, int j, char *why, size_t n)
+{
+#define NOC(...) do { if (why && n) snprintf(why, n, __VA_ARGS__); return false; } while (0)
+	const sk_step &s = p->steps[i];
+	auto is = [&](int32_t k, int op) { return p->steps[k].kind == SK_STEP_OP && p->steps[k].op == op; };
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	for (const Dev &d : devs) if (!d.cuda) NOC("%s over a flat token batch on %s: the decomposition (the plugin's kernels for it are ggml-cuda's)", s.op_name ? s.op_name : "?", d.name.c_str());
+#else
+	NOC("%s over a flat token batch: the decomposition (the plugin is built without its CUDA kernels)", s.op_name ? s.op_name : "?");
+#endif
+	int32_t tk = s.operands[j];
+	if (is(tk, SKOP_WHERE) && p->steps[tk].noperands == 3) tk = p->steps[tk].operands[2];
+	if (!is(tk, SKOP_TAKE) || p->steps[tk].iv[0] != 0) NOC("%s over a flat token batch: its state not taken from a slot pool", s.op_name);
+	const int32_t pool = p->steps[tk].operands[0], slots = p->steps[tk].operands[1];
+	if (p->steps[pool].kind != SK_STEP_INPUT || !host_readable(p, slots)) NOC("%s over a flat token batch: the pool must be an input and the slots read on the host", s.op_name);
+	for (uint32_t r = i + 1; r < p->nsteps; r++) {
+		const sk_step &rs = p->steps[r];
+		if (!is((int32_t)r, SKOP_RESULT) || rs.operands[0] != (int32_t)i || rs.iv[0] != 1) continue;
+		for (uint32_t q = r + 1; q < p->nsteps; q++) {
+			const sk_step &w = p->steps[q];
+			if (!is((int32_t)q, SKOP_SET_ROWS) || w.operands[0] != pool || w.operands[1] != slots || w.operands[2] != (int32_t)r) continue;
+			for (uint32_t o = 0; o < p->noutputs; o++) if (p->outputs[o] == (int32_t)q) return true;
+		}
+	}
+	NOC("%s over a flat token batch: its new state not written back into its pool by a result of the program", s.op_name);
+#undef NOC
+}
+
 bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 {
 	const sk_step &s = p->steps[i];
@@ -5208,7 +5241,15 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		for (int a = 0; a < s.ndim; a++) if (s.dims[a] < 0) NOC("philox: unknown dimensions");
 		return true;
 	case SKOP_CAUSAL_CONV1D:   /* ggml_ssm_conv: the taps summed in Float32 (the decomposition rounds after each in the dtype of x) */
-		if (s.noperands == 4) NOC("causal_conv1d over a flat token batch (starts): not lowered on ggml yet (the decomposition)");   /* (compiler 4, item 1+4) */
+		if (s.noperands == 4) {   /* (compiler 4, item 1+4) a flat token batch: the plugin's slot kernel (conv_slots_own), tokens in turn */
+			if (!varlen_pooled(p, i, 1, why, n)) return false;
+			if (!host_readable(p, s.operands[3])) NOC("causal_conv1d over a flat token batch: the starts read on the host");
+			const int64_t K = dim(s.operands[2], 1), C = dim(s.operands[0], 2);
+			if (K != 3 && K != 4 && K != 5 && K != 6 && K != 7 && K != 8 && K != 9 && K != 15) NOC("causal_conv1d over a flat token batch of %lld taps", (long long)K);
+			if (C % 128 || dim(s.operands[0], 0) != 1) NOC("causal_conv1d over a flat token batch: %lld channels (in 128s), one row", (long long)C);
+			if (p->steps[s.operands[0]].dtype != SK_FLOAT16 && p->steps[s.operands[0]].dtype != SK_FLOAT32) NOC("causal_conv1d over a flat token batch in dtype %d", p->steps[s.operands[0]].dtype);
+			if (p->steps[s.operands[1]].dtype != p->steps[s.operands[0]].dtype) NOC("causal_conv1d over a flat token batch: the state in another dtype than x");
+		}
 		for (int j = 0; j < 3; j++) for (int a = 0; a < p->steps[s.operands[j]].ndim; a++) if (dim(s.operands[j], a) < 0) NOC("causal_conv1d: unknown dimensions");
 		if (!is_floatish(p->steps[s.operands[0]].dtype)) NOC("causal_conv1d of an integer");
 		return true;
@@ -5345,7 +5386,18 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		return true;
 	}
 	case SKOP_ATTENTION_KV: {
-		if (attr_i(s, "varlen", 0)) NOC("attention_kv over a flat token batch (varlen): not lowered on ggml yet (the decomposition)");   /* (compiler 4, item 1+4) */
+		if (attr_i(s, "varlen", 0)) {   /* (compiler 4, item 1+4) the flat token batch: its positions, slots and starts read on the host (the rows and blocks of each run) */
+			for (int j = 5; j < 8; j++) if (!host_readable(p, s.operands[j])) NOC("attention_kv varlen: the positions, the slots and the starts must be inputs of the program (they are read on the host)");
+			if (attr_i(s, "sinks", 0)) NOC("attention_kv varlen with sinks: the decomposition");
+			if (p->steps[s.operands[3]].kind != SK_STEP_INPUT || p->steps[s.operands[4]].kind != SK_STEP_INPUT) NOC("attention_kv varlen: the caches must be inputs of the program (they are updated in place)");
+			for (int j = 0; j < 8; j++) for (int a = 0; a < p->steps[s.operands[j]].ndim; a++) if (dim(s.operands[j], a) < 0) NOC("attention_kv varlen: unknown dimensions");
+			if (p->steps[s.operands[0]].dtype != SK_FLOAT16 && p->steps[s.operands[0]].dtype != SK_FLOAT32) NOC("attention_kv varlen in dtype %d", p->steps[s.operands[0]].dtype);
+			const int64_t d = dim(s.operands[3], 3), mx = attr_i(s, "cache_layout", 0) == 1 ? dim(s.operands[3], 1) : dim(s.operands[3], 2);
+			if (!fa_head(d) || d >= 512) NOC("attention_kv varlen: a head dimension of %lld", (long long)d);
+			if (mx < 16) NOC("attention_kv varlen over a cache of %lld positions (fewer than a block's 16)", (long long)mx);
+			if (attr_f(s, "softcap", 0.0) != 0) NOC("attention_kv varlen with a softcap: the decomposition");
+			return true;
+		}
 		const sk_step &pos = p->steps[s.operands[5]], &kc = p->steps[s.operands[3]];
 		const uint32_t nkv = s.noperands - (attr_i(s, "sinks", 0) ? 1 : 0);   /* (the sinks, a weight, the last operand) */
 		if (attr_i(s, "sinks", 0) && (p->steps[s.operands[s.noperands - 1]].dtype != SK_FLOAT32 || p->steps[s.operands[s.noperands - 1]].ndim != 1)) NOC("attention_kv: the sinks must be Float32 [heads]");
@@ -5378,7 +5430,14 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		return true;
 	}
 	case SKOP_GATED_DELTA_RULE: {
-		if (s.noperands == 7) NOC("gated_delta_rule over a flat token batch (starts): not lowered on ggml yet (the decomposition)");   /* (compiler 4, item 1+4) */
+		if (s.noperands == 7) {   /* (compiler 4, item 1+4) a flat token batch: the plugin's slot kernel (gdn_slots_own), each sequence's tokens in turn */
+			if (!varlen_pooled(p, i, 5, why, n)) return false;
+			if (!host_readable(p, s.operands[6])) NOC("gated_delta_rule over a flat token batch: the starts read on the host");
+			const int64_t d = dim(s.operands[0], 3);
+			if (d != 16 && d != 32 && d != 64 && d != 128) NOC("gated_delta_rule over a flat token batch: a head dimension of %lld", (long long)d);
+			if (p->steps[s.operands[5]].dtype != SK_FLOAT32 && p->steps[s.operands[5]].dtype != SK_FLOAT16) NOC("gated_delta_rule over a flat token batch: a state in dtype %d", p->steps[s.operands[5]].dtype);
+			if (dim(s.operands[0], 0) != 1) NOC("gated_delta_rule over a flat token batch of more than one row");
+		}
 		if (dim(s.operands[0], 3) != dim(s.operands[2], 3) || dim(s.operands[0], 3) < 1) NOC("gated_delta_rule: ggml's needs dk == dv");
 		{ int64_t d = dim(s.operands[2], 3); if (d != 16 && d != 32 && d != 64 && d != 128) NOC("gated_delta_rule: a head dimension of %lld (ggml-vulkan's kernel has 16, 32, 64, 128)", (long long)d);
 		  if (d % 32) for (const Dev &x : devs) if (x.metal) NOC("gated_delta_rule: a head dimension of %lld (ggml-metal's kernel needs a multiple of 32; claims hold for every device)", (long long)d); }
@@ -5828,7 +5887,8 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		int64_t T = xs.dims[1], C = xs.dims[2], B = xs.dims[0], K1 = ss.dims[2];
 		ggml_tensor *x0 = cont(O(0).t), *s0 = cont(O(1).t), *win = nullptr, *win_own = nullptr, *wf = f32(cont(O(2).t));
 #ifdef SKEIN_GGML_CUDA_KERNELS
-		if (cuda && pl->conv_slots && T == 1 && B >= 1 && C % 128 == 0 && !check && (x0->type == GGML_TYPE_F16 || x0->type == GGML_TYPE_F32)) {   /* (C, K: where ggml-cuda's ssm_conv runs, whose sum this is) */
+		const bool varlen = s.noperands == 4;   /* (compiler 4, item 1+4) a flat token batch: only this lowering (the claim checked its form); the option conv_slots does not apply */
+		if (cuda && (pl->conv_slots || varlen) && (T == 1 || varlen) && B >= 1 && C % 128 == 0 && !check && (x0->type == GGML_TYPE_F16 || x0->type == GGML_TYPE_F32)) {   /* (C, K: where ggml-cuda's ssm_conv runs, whose sum this is) */
 			/* (round 92) one token of several rows of a slot pool: state = take(pool, slots) (or the where of slot_reset, which is the take), the new
 			 * state written back only by set_rows(pool, slots, it), a result of the program. The window is read and moved on where it sits
 			 * (conv_slots_own): no gather, concat, strided copy and write-back per layer (about 20 us of a 27B decode step's layer at 8 rows). (ternary
@@ -5855,9 +5915,9 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				/* (ternary round 10) x as it is where its rows are apart in memory (a joined product's rows: the kernel takes their stride), not
 				 * copied first (a copy node of 3.4 us a layer of the 27B's 8-row step) */
 				ggml_tensor *xr = O(0).t;
-				if (xr->type == x0->type && xr->ne[0] == C && xr->ne[1] == 1 && xr->nb[0] == ggml_type_size(xr->type) && (xr->ne[3] == 1 || xr->nb[3] == xr->ne[2] * xr->nb[2])) x0 = xr;
-				ggml_tensor *args[4] = { x0, pool_t, ix, wf };
-				ggml_tensor *o = ggml_custom_4d(g, GGML_TYPE_F32, C, T, B, 1, args, 4, own_op_cpu, 1, &conv_slots_own[attr_i(s, "silu", 0) ? 1 : 0]);
+				if (!varlen && xr->type == x0->type && xr->ne[0] == C && xr->ne[1] == 1 && xr->nb[0] == ggml_type_size(xr->type) && (xr->ne[3] == 1 || xr->nb[3] == xr->ne[2] * xr->nb[2])) x0 = xr;
+				ggml_tensor *args[5] = { x0, pool_t, ix, wf, varlen ? ggml_cast(g, O(3).t, GGML_TYPE_I32) : nullptr };
+				ggml_tensor *o = ggml_custom_4d(g, GGML_TYPE_F32, C, T, B, 1, args, varlen ? 5 : 4, own_op_cpu, 1, &conv_slots_own[attr_i(s, "silu", 0) ? 1 : 0]);
 				pl->own_ops = true;
 				pl->slot_checks.push_back({ t.operands[1], p->steps[pool].dims[0] });
 				gdn_in_place.insert(sr);
@@ -5866,6 +5926,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			}
 		}
 #endif
+		if (s.noperands == 4) return no("causal_conv1d over a flat token batch: not in the form the slot kernel takes");
 		if (x0->type == s0->type && x0->type == GGML_TYPE_F16) {   /* the window in the dtype of x and the state: the new state is a part of it, exactly */
 			ggml_tensor *xt16 = copy(ggml_transpose(g, ggml_reshape_3d(g, x0, C, T, B)));
 			win_own = runs(ggml_concat(g, s0, xt16, 0));
@@ -6752,7 +6813,94 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		v[i] = { as_dt(r, s.dtype), s.dtype };
 		return true;
 	}
-	case SKOP_ATTENTION_KV: if (s.noperands - (attr_i(s, "sinks", 0) ? 1 : 0) > 6) {   /* slot pools [S, Hk, MAX, D] (or [S, MAX, Hk, D]), per row b its position and slot (read on the host): the new keys
+	case SKOP_ATTENTION_KV: if (attr_i(s, "varlen", 0)) {
+		/* (compiler 4, item 1+4) the flat token batch (FlashAttention's varlen, vLLM's flat batch): every token's key and value written with set_rows at
+		 * its sequence's slot and its own position, then each sequence's queries over its slot. The sequences of one token (decode) R rows of one
+		 * query; the others in blocks of VB consecutive queries that share their slot's key tiles (a prompt chunk is never per token). The plan's
+		 * sizes are fixed for its N (R rows, NB blocks: at most ceil(len / VB) a sequence); what a run does not use reads its slot at position 0 and
+		 * writes its output to a row past the N. ggml-cuda: the plugin's decode attention (attn_decode.cu) for both; elsewhere flash attention over
+		 * the rows' and blocks' gathered slots */
+		const sk_step &qs = st(0), &cs = st(3);
+		const bool bypos = attr_i(s, "cache_layout", 0) == 1;
+		const int64_t VB = 16;
+		const int64_t N = qs.dims[1], H = attr_i(s, "heads", 1), Hk = attr_i(s, "kv_heads", 1), D = qs.dims[2] / H, S = cs.dims[0], MAX = bypos ? cs.dims[1] : cs.dims[2];
+		const int64_t R = st(5).dims[0], NB = (N + VB - 1) / VB + R;
+		const int dt = qs.dtype;
+		const int64_t window = attr_i(s, "window", 0);
+		const float scale = (float)attr_f(s, "scale", 1.0 / std::sqrt((double)D));
+		auto aux_of = [&](int kind) -> ggml_tensor * {
+			const int64_t w = kind == AUX_VL_PMASK || kind == AUX_VL_DMASK ? window : 0;
+			const int64_t row = kind == AUX_VL_ZERO ? (int64_t)i : -1;   /* (the output's rows: each layer its own, written in place) */
+			for (Aux &x : pl->aux) if (x.kind == kind && x.pos_step == s.operands[5] && x.slot_step == s.operands[6] && x.starts_step == s.operands[7] && x.N == N && x.MAX == MAX && x.hk == (bypos ? 1 : Hk) && x.window == w && x.T == VB && x.row == row
+				&& (kind != AUX_VL_ZERO || x.t->ne[0] == D * H))
+				return kind == AUX_VL_PMASK ? fa_rows(x.t, VB, NB) : kind == AUX_VL_DMASK ? fa_rows(x.t, 1, R) : x.t;
+			ggml_tensor *t = kind == AUX_VL_ROWS ? ggml_new_tensor_1d(in, GGML_TYPE_I64, N * (bypos ? 1 : Hk))
+			               : kind == AUX_VL_DIDX || kind == AUX_VL_DSLOT ? ggml_new_tensor_1d(in, GGML_TYPE_I32, R)
+			               : kind == AUX_VL_DSP ? ggml_new_tensor_1d(in, GGML_TYPE_I32, 2 * R)
+			               : kind == AUX_VL_DOUT ? ggml_new_tensor_1d(in, GGML_TYPE_I64, R)
+			               : kind == AUX_VL_PIDX ? ggml_new_tensor_1d(in, GGML_TYPE_I32, NB * VB)
+			               : kind == AUX_VL_PSLOT ? ggml_new_tensor_1d(in, GGML_TYPE_I32, NB)
+			               : kind == AUX_VL_PSP ? ggml_new_tensor_1d(in, GGML_TYPE_I32, 2 * NB)
+			               : kind == AUX_VL_POUT ? ggml_new_tensor_1d(in, GGML_TYPE_I64, NB * VB)
+			               : kind == AUX_VL_ZERO ? ggml_new_tensor_2d(in, GGML_TYPE_F32, D * H, N + 1)
+			               : kind == AUX_VL_PMASK ? fa_leaf(MAX, VB * NB, VB) : fa_leaf(MAX, R, 1);
+			ggml_set_input(t);
+			Aux a; a.kind = kind; a.pos_step = s.operands[5]; a.slot_step = s.operands[6]; a.starts_step = s.operands[7]; a.t = t; a.T = VB; a.MAX = MAX; a.N = N; a.R = R; a.NB = NB; a.S = S;
+			a.hk = bypos ? 1 : Hk; a.bypos = bypos; a.window = w; a.row = row;
+			pl->aux.push_back(a);
+			return kind == AUX_VL_PMASK ? fa_rows(t, VB, NB) : kind == AUX_VL_DMASK ? fa_rows(t, 1, R) : t;
+		};
+		ggml_tensor *rows = aux_of(AUX_VL_ROWS);
+		auto write = [&](int j, ggml_tensor *pool) {   /* the N tokens' keys (values) into the pool, as rows of D * Hk (positions) or D (heads) */
+			ggml_tensor *x = cont(O(j).t);   /* [Hk * D, N, 1] */
+			ggml_tensor *src = bypos ? ggml_reshape_2d(g, x, D * Hk, N) : ggml_reshape_2d(g, x, D, Hk * N);
+			ggml_tensor *a = bypos ? ggml_reshape_2d(g, pool, D * Hk, MAX * S) : ggml_reshape_2d(g, pool, D, Hk * MAX * S);
+			ggml_tensor *r = runs(ggml_set_rows(g, a, (src->type == GGML_TYPE_F16 && a->type == GGML_TYPE_F16) || src->type == GGML_TYPE_F32 ? src : f32(src), rows));
+			if (!r) r = ggml_set_rows(g, a, f32(src), rows);
+			return r;
+		};
+		ggml_tensor *kc = write(1, O(3).t), *vc = write(2, O(4).t);
+		ggml_tensor *qa = ggml_reshape_2d(g, f32(cont(O(0).t)), D * H, N);
+		ggml_tensor *od = nullptr, *op2 = nullptr;   /* [D * H, R], [D * H, NB * VB] */
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		if (cuda && pl->attn_decode && (D == 64 || D == 128 || D == 256) && H % Hk == 0 && kc->type == vc->type && (kc->type == GGML_TYPE_F16 || kc->type == GGML_TYPE_F32)
+			&& MAX < (1LL << 30) / std::max<int64_t>(1, Hk * D)) {
+			auto own = [&](ggml_tensor *qx, int64_t T, int64_t B, ggml_tensor *sp) {
+				AdOp op;
+				op.D = (int)D; op.H = (int)H; op.Hk = (int)Hk; op.T = (int)T; op.window = (int)window; op.MAX = MAX; op.scale = scale; op.f16 = kc->type == GGML_TYPE_F16;
+				op.s_slot = MAX * Hk * D; op.s_pos = bypos ? Hk * D : D; op.s_head = bypos ? D : MAX * D;
+				pl->ad_ops.push_back(op);
+				ggml_tensor *args[4] = { ggml_reshape_3d(g, qx, D * H, T, B), kc, vc, sp };
+				pl->own_ops = true;
+				return ggml_reshape_2d(g, ggml_custom_4d(g, GGML_TYPE_F32, D * H, T, B, 1, args, 4, own_op_cpu, 1, &pl->ad_ops.back()), D * H, T * B);
+			};
+			od = own(ggml_get_rows(g, qa, aux_of(AUX_VL_DIDX)), 1, R, aux_of(AUX_VL_DSP));
+			op2 = own(ggml_get_rows(g, qa, aux_of(AUX_VL_PIDX)), VB, NB, aux_of(AUX_VL_PSP));
+		}
+#endif
+		if (!od) {   /* flash attention over gathered slots: R rows of one query, NB blocks of VB, each with its own mask */
+			const int64_t se = D * MAX * Hk;
+			auto gather = [&](ggml_tensor *c, ggml_tensor *ix, int64_t B) {
+				ggml_tensor *r = ggml_get_rows(g, ggml_reshape_2d(g, c, se, S), ix);   /* [D * MAX * Hk, B] */
+				return bypos ? ggml_view_4d(g, r, D, MAX, Hk, B, (size_t)(D * Hk) * r->nb[0], (size_t)D * r->nb[0], r->nb[1], 0) : ggml_reshape_4d(g, r, D, MAX, Hk, B);
+			};
+			auto flash = [&](ggml_tensor *qx, int64_t T, int64_t B, ggml_tensor *ix, ggml_tensor *m) {
+				ggml_tensor *q4 = ggml_reshape_4d(g, qx, D, H, T, B);
+				ggml_tensor *o = ggml_flash_attn_ext(g, ggml_permute(g, q4, 0, 2, 1, 3), gather(kc, ix, B), gather(vc, ix, B), m, scale, 0.0f, 0.0f);
+				ggml_flash_attn_ext_set_prec(o, GGML_PREC_F32);   /* [D, H, T, B] */
+				return ggml_reshape_2d(g, o, D * H, T * B);
+			};
+			od = flash(ggml_get_rows(g, qa, aux_of(AUX_VL_DIDX)), 1, R, aux_of(AUX_VL_DSLOT), aux_of(AUX_VL_DMASK));
+			op2 = flash(ggml_get_rows(g, qa, aux_of(AUX_VL_PIDX)), VB, NB, aux_of(AUX_VL_PSLOT), aux_of(AUX_VL_PMASK));
+		}
+		ggml_tensor *o = ggml_set_rows(g, aux_of(AUX_VL_ZERO), od, aux_of(AUX_VL_DOUT));
+		o = ggml_set_rows(g, o, op2, aux_of(AUX_VL_POUT));
+		o = ggml_view_2d(g, o, D * H, N, o->nb[1], 0);
+		res[i] = { { as_dt(ggml_reshape_4d(g, cont(o), D * H, N, 1, 1), dt), dt }, { ggml_reshape_4d(g, kc, O(3).t->ne[0], O(3).t->ne[1], O(3).t->ne[2], O(3).t->ne[3]), st(3).dtype },
+			{ ggml_reshape_4d(g, vc, O(4).t->ne[0], O(4).t->ne[1], O(4).t->ne[2], O(4).t->ne[3]), st(4).dtype } };
+		for (InSpec &is : pl->ins) if (is.step == s.operands[3] || is.step == s.operands[4]) is.alias_target = true;
+		return true;
+	} else if (s.noperands - (attr_i(s, "sinks", 0) ? 1 : 0) > 6) {   /* slot pools [S, Hk, MAX, D] (or [S, MAX, Hk, D]), per row b its position and slot (read on the host): the new keys
 	                                                    * and values with set_rows at rows the run computes, then flash attention per row over a view of its slot (its offset
 	                                                    * set before each run) with its own mask */
 		const sk_step &qs = st(0), &cs = st(3);
@@ -7073,7 +7221,8 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		}
 		if (sin) sin->layout = LAYOUT_HEADS_T;
 #ifdef SKEIN_GGML_CUDA_KERNELS
-		if (pooled && (B > 1 || st(5).dtype == SK_FLOAT16) && cuda && pl->gdn_slots && pool_tk >= 0 && (dk == 16 || dk == 32 || dk == 64 || dk == 128)) {
+		const bool varlen = s.noperands == 7;   /* (compiler 4, item 1+4) a flat token batch: only this lowering (the claim checked its form); the option gdn_slots does not apply */
+		if (pooled && (B > 1 || st(5).dtype == SK_FLOAT16 || varlen) && cuda && (pl->gdn_slots || varlen) && pool_tk >= 0 && (dk == 16 || dk == 32 || dk == 64 || dk == 128)) {
 			/* (round 85) several rows of a slot pool (round 93: or one of a Float16 pool, which ggml's path would cast in and out): the rows' states advanced where they sit (gdn_slots_own), no gather and no write-back
 			 * (round 84: 1.5 ms each of a 32-row step of Qwen3.5-0.8B). The set_rows that wrote the new states back is then the pool itself */
 			const sk_step &tks = p->steps[pool_tk];
@@ -7085,8 +7234,8 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				 * convolution's rows was copied first, a copy node a layer of the 27B's 8-row step */
 				ggml_tensor *vr = O(2).t;
 				if (vr->type == GGML_TYPE_F32 && vr->nb[0] == 4 && vr->nb[1] == (size_t)dv * 4 && vr->nb[2] % 4 == 0 && vr->nb[3] % 4 == 0) vv = vr;
-				ggml_tensor *args[7] = { cont(q_t ? q_t : q_hk), cont(k_t ? k_t : k_hk), vv, cont(gg), cont(bb), pool_t, ix };
-				ggml_tensor *o = ggml_custom_4d(g, GGML_TYPE_F32, dv, Hv, T, B, args, 7, own_op_cpu, 1, q_t ? &gdn_slots_own_tiled : &gdn_slots_own);
+				ggml_tensor *args[8] = { cont(q_t ? q_t : q_hk), cont(k_t ? k_t : k_hk), vv, cont(gg), cont(bb), pool_t, ix, varlen ? ggml_cast(g, O(6).t, GGML_TYPE_I32) : nullptr };
+				ggml_tensor *o = ggml_custom_4d(g, GGML_TYPE_F32, dv, Hv, T, B, args, varlen ? 8 : 7, own_op_cpu, 1, q_t ? &gdn_slots_own_tiled : &gdn_slots_own);
 				pl->own_ops = true;
 				pl->slot_checks.push_back({ tks.operands[1], p->steps[tks.operands[0]].dims[0] });
 				gdn_in_place.insert(pool_set_rows);
@@ -7095,6 +7244,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			}
 		}
 #endif
+		if (s.noperands == 7) return no("gated_delta_rule over a flat token batch: not in the form the slot kernel takes");
 		const int st_dt = ss.dtype == SK_FLOAT16 ? SK_FLOAT16 : SK_FLOAT32;
 		ggml_tensor *s0 = sin ? f32(cont(O(5).t)) : copy(ggml_transpose(g, ggml_reshape_4d(g, f32(cont(O(5).t)), dv, dk, Hv, B)));
 		ggml_tensor *r = q_t ? runs(ggml_gated_delta_net(g, q_t, k_t, vv, gg, bb, s0, 1)) : nullptr;
@@ -8450,8 +8600,10 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 		}
 		if (const void *ud = custom_params(t).userdata; ud == &conv_slots_own[0] || ud == &conv_slots_own[1]) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
+			const ggml_tensor *sts = t->src[4];   /* (compiler 4, item 1+4: a flat token batch's starts; its sequences the slots', its tokens x's rows) */
 			if (skein_conv_slots(pl->be, t->src[0]->data, t->src[1]->data, (const int32_t *)t->src[2]->data, (const float *)t->src[3]->data, (float *)t->data,
-			                     t->src[0]->type == GGML_TYPE_F16, ud == &conv_slots_own[1], t->ne[0], t->src[3]->ne[0], t->ne[2], (int64_t)(t->src[0]->nb[2] / ggml_type_size(t->src[0]->type))) != 0) return GGML_STATUS_FAILED;
+			                     t->src[0]->type == GGML_TYPE_F16, ud == &conv_slots_own[1], t->ne[0], t->src[3]->ne[0], sts ? t->src[2]->ne[0] : t->ne[2],
+			                     (int64_t)(t->src[0]->nb[sts ? 1 : 2] / ggml_type_size(t->src[0]->type)), sts ? (const int32_t *)sts->data : nullptr) != 0) return GGML_STATUS_FAILED;
 			continue;
 #else
 			return GGML_STATUS_FAILED;
@@ -8459,10 +8611,10 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 		}
 		if (custom_params(t).userdata == &gdn_slots_own || custom_params(t).userdata == &gdn_slots_own_tiled) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
-			const ggml_tensor *pool = t->src[5];
+			const ggml_tensor *pool = t->src[5], *sts = t->src[7];   /* (compiler 4, item 1+4: a flat token batch's starts; its sequences the slots') */
 			if (skein_gdn_slots(pl->be, (const float *)t->src[0]->data, (const float *)t->src[1]->data, (const float *)t->src[2]->data, (const float *)t->src[3]->data,
-			                    (const float *)t->src[4]->data, pool->data, pool->type == GGML_TYPE_F16, (const int32_t *)t->src[6]->data, (float *)t->data, t->ne[0], t->ne[1], t->ne[2], t->ne[3], t->src[0]->ne[1], custom_params(t).userdata == &gdn_slots_own_tiled,
-			                    (int64_t)(t->src[2]->nb[2] / 4), (int64_t)(t->src[2]->nb[3] / 4)) != 0)
+			                    (const float *)t->src[4]->data, pool->data, pool->type == GGML_TYPE_F16, (const int32_t *)t->src[6]->data, (float *)t->data, t->ne[0], t->ne[1], t->ne[2], sts ? t->src[6]->ne[0] : t->ne[3], t->src[0]->ne[1], custom_params(t).userdata == &gdn_slots_own_tiled,
+			                    (int64_t)(t->src[2]->nb[2] / 4), (int64_t)(t->src[2]->nb[3] / 4), sts ? (const int32_t *)sts->data : nullptr) != 0)
 				return GGML_STATUS_FAILED;
 			(void)pool;
 			continue;
@@ -8793,6 +8945,83 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 		lv.t->ne[lv.axis] = std::min(lv.MAX, std::max<int64_t>(256, (end + 255) / 256 * 256));
 	}
 	for (Aux &a : pl->aux) {
+		if (a.kind >= AUX_VL_ROWS && a.kind <= AUX_VL_DMASK) {   /* (compiler 4, item 1+4) the flat token batch: from each sequence's position, slot and start */
+			if (a.kind == AUX_VL_ZERO) {   /* (the output's rows before the attention's are written: every token's is, the row past them takes what is not used) */
+				if (!a.filled) { xf.set_vec(a.t, std::vector<float>((size_t)a.t->ne[0] * (size_t)a.t->ne[1], 0.0f)); a.filled = true; }
+				continue;
+			}
+			const std::vector<int64_t> &ps = row_values(a.pos_step), &ss = row_values(a.slot_step), &sts = row_values(a.starts_step);
+			const int64_t R = a.R, N = a.N, VB = a.T;
+			auto bad = [&](const char *why, long long x) -> sk_status {
+				for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
+				for (auto *m : made) if (m) m->deleter(m);
+				return fail(SK_E_VALUE, "attention_kv() of a flat token batch: %s (%lld)", why, x);
+			};
+			if ((int64_t)ps.size() < R || (int64_t)ss.size() < R || (int64_t)sts.size() < R + 1) return bad("fewer positions, slots or starts than sequences", (long long)R);
+			if (sts[0] != 0 || sts[R] != N) return bad("the starts must begin at 0 and end at the tokens' number", (long long)sts[R]);
+			for (int64_t r = 0; r < R; r++) {
+				if (sts[r + 1] < sts[r]) return bad("the starts go back at sequence", (long long)r);
+				if (ss[r] < 0 || ss[r] >= a.S) return bad("a slot outside the pools at sequence", (long long)r);
+				if (ps[r] < 0 || ps[r] + sts[r + 1] - sts[r] > a.MAX) return bad("a sequence's tokens do not fit its cache at sequence", (long long)r);
+			}
+			if (a.kind == AUX_VL_ROWS) {
+				std::vector<int64_t> v((size_t)(N * a.hk));
+				for (int64_t r = 0; r < R; r++) for (int64_t i = sts[r]; i < sts[r + 1]; i++) for (int64_t h = 0; h < a.hk; h++) {
+					const int64_t pos = ps[r] + i - sts[r];
+					v[(size_t)(i * a.hk + h)] = a.bypos ? ss[r] * a.MAX + pos : (ss[r] * a.hk + h) * a.MAX + pos;
+				}
+				xf.set_vec(a.t, v);
+				continue;
+			}
+			/* the rows (the sequences of one token, in order) and the blocks (the others', VB consecutive queries; a block that would pass the end of the
+			 * cache starts earlier, its queries before the sequence's tokens unused) */
+			std::vector<int32_t> didx((size_t)R, 0), dsl((size_t)R, (int32_t)ss[0]), dsp((size_t)(2 * R), 0), pidx((size_t)(a.NB * VB), 0), psl((size_t)a.NB, (int32_t)ss[0]), psp((size_t)(2 * a.NB), 0);
+			std::vector<int64_t> dout((size_t)R, N), pout((size_t)(a.NB * VB), N), dpos((size_t)R, 0), ppos((size_t)a.NB, 0);
+			for (int64_t r = 0; r < R; r++) dsp[(size_t)(2 * r)] = (int32_t)ss[0];
+			for (int64_t b = 0; b < a.NB; b++) psp[(size_t)(2 * b)] = (int32_t)ss[0];
+			int64_t nd = 0, nb = 0;
+			for (int64_t r = 0; r < R; r++) {
+				const int64_t len = sts[r + 1] - sts[r];
+				if (len == 1) {
+					didx[(size_t)nd] = (int32_t)sts[r]; dsl[(size_t)nd] = (int32_t)ss[r]; dsp[(size_t)(2 * nd)] = (int32_t)ss[r]; dsp[(size_t)(2 * nd + 1)] = (int32_t)ps[r]; dpos[(size_t)nd] = ps[r]; dout[(size_t)nd] = sts[r];
+					nd++;
+				} else for (int64_t k = 0; k < len; k += VB) {
+					if (nb >= a.NB) return bad("more blocks than the plan has", (long long)nb);
+					int64_t bpos = ps[r] + k, btok = sts[r] + k;
+					if (bpos + VB > a.MAX) { const int64_t sh = bpos + VB - a.MAX; bpos -= sh; btok -= sh; }
+					psl[(size_t)nb] = (int32_t)ss[r]; psp[(size_t)(2 * nb)] = (int32_t)ss[r]; psp[(size_t)(2 * nb + 1)] = (int32_t)bpos; ppos[(size_t)nb] = bpos;
+					for (int64_t t = 0; t < VB; t++) {
+						const int64_t tok = btok + t;
+						const bool real = tok >= sts[r] && tok < sts[r + 1];
+						pidx[(size_t)(nb * VB + t)] = real ? (int32_t)tok : 0;
+						pout[(size_t)(nb * VB + t)] = real ? tok : N;
+					}
+					nb++;
+				}
+			}
+			switch (a.kind) {
+			case AUX_VL_DIDX: xf.set_vec(a.t, didx); break;
+			case AUX_VL_DSLOT: xf.set_vec(a.t, dsl); break;
+			case AUX_VL_DSP: xf.set_vec(a.t, dsp); break;
+			case AUX_VL_DOUT: xf.set_vec(a.t, dout); break;
+			case AUX_VL_PIDX: xf.set_vec(a.t, pidx); break;
+			case AUX_VL_PSLOT: xf.set_vec(a.t, psl); break;
+			case AUX_VL_PSP: xf.set_vec(a.t, psp); break;
+			case AUX_VL_POUT: xf.set_vec(a.t, pout); break;
+			default: {   /* the masks: row t of row (block) b sees the keys up to its position (and within the window) */
+				const bool pm = a.kind == AUX_VL_PMASK;
+				const int64_t B = pm ? a.NB : R, T = pm ? VB : 1, rows_n = a.t->ne[1];
+				std::vector<ggml_fp16_t> m((size_t)(a.MAX * rows_n), ggml_fp32_to_fp16(-INFINITY));
+				const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
+				for (int64_t b = 0; b < B; b++) for (int64_t t = 0; t < T; t++) {
+					const int64_t q = (pm ? ppos[(size_t)b] : dpos[(size_t)b]) + t;
+					for (int64_t c = 0; c < a.MAX; c++) if (c <= q && (!a.window || q - c < a.window)) m[(size_t)((b * T + t) * a.MAX + c)] = zero;
+				}
+				xf.set_vec(a.t, m);
+			}
+			}
+			continue;
+		}
 		if (a.kind == AUX_CAUSAL) {   /* (the same every run: once) */
 			if (a.filled) continue;
 			std::vector<ggml_fp16_t> m((size_t)(a.MAX * a.T));

@@ -43,22 +43,24 @@ function flat_against_slots(string $dir, Skein\Project $p, ?int $padSlot = null,
     return $worst;
 }
 
-foreach (['reference', 'ggml'] as $backend) {
+$flatTargets = ['reference', 'ggml-cpu:0'];   // (ggml-cuda: the plugin's own kernels of the flat forms: varlen attention, the slot kernels of the gated delta rule and the convolution)
+if (in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) $flatTargets[] = 'ggml-cuda:0';
+foreach ($flatTargets as $backend) {
     t("flat batch (compiler 4, item 1+4): llama-tiny's flat decoder of two sequences (7 and 3 prompt tokens, then three decode steps together) gives each sequence the logits its own slot decoder gives on the reference backend, on $backend", function () use ($backend) {
-        $p = $backend === 'reference' ? Skein\internal\reference() : new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0']);
-        $d = flat_against_slots(__DIR__ . '/data/llama-tiny', $p, null, $backend === 'ggml' ? ['matmulPrecision' => 'high'] : []);
+        $p = $backend === 'reference' ? Skein\internal\reference() : new Skein\Project(backend: 'ggml', options: ['device' => $backend]);
+        $d = flat_against_slots(__DIR__ . '/data/llama-tiny', $p, null, $backend !== 'reference' ? ['matmulPrecision' => 'high'] : []);
         check($d <= 1e-5, sprintf('largest difference %.2e', $d));
     });
     t("flat batch (compiler 4, item 1+4): the padding rows point at the pools' spare row; pointed at a real sequence's slot, their unchanged write-back undoes that sequence's own (its logits go wrong), on $backend", function () use ($backend) {
-        $p = $backend === 'reference' ? Skein\internal\reference() : new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0']);
-        $set = $backend === 'ggml' ? ['matmulPrecision' => 'high'] : [];
+        $p = $backend === 'reference' ? Skein\internal\reference() : new Skein\Project(backend: 'ggml', options: ['device' => $backend]);
+        $set = $backend !== 'reference' ? ['matmulPrecision' => 'high'] : [];
         $spare = flat_against_slots(__DIR__ . '/data/llama-tiny', $p, null, $set);
         $bad = flat_against_slots(__DIR__ . '/data/llama-tiny', $p, 1, $set);
         check($spare <= 1e-5 && $bad > 1e-2, sprintf('spare row %.2e, at slot 1 %.2e', $spare, $bad));
     });
     t("flat batch (compiler 4, item 1+4): qwen3_5-tiny's flat decoder (gated delta rule, short convolution and attention layers over the flat batch) gives each sequence the logits its own slot decoder gives on the reference backend, on $backend", function () use ($backend) {
-        $p = $backend === 'reference' ? Skein\internal\reference() : new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0']);
-        $d = flat_against_slots(__DIR__ . '/data/qwen3_5-tiny', $p, null, $backend === 'ggml' ? ['matmulPrecision' => 'high'] : []);   // (ggml: Float32 products, as ModelsTest's mload())
+        $p = $backend === 'reference' ? Skein\internal\reference() : new Skein\Project(backend: 'ggml', options: ['device' => $backend]);
+        $d = flat_against_slots(__DIR__ . '/data/qwen3_5-tiny', $p, null, $backend !== 'reference' ? ['matmulPrecision' => 'high'] : []);   // (ggml: Float32 products, as ModelsTest's mload())
         check($d <= 1e-4, sprintf('largest difference %.2e', $d));
     });
 }

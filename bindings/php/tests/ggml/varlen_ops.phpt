@@ -11,13 +11,14 @@ foreach (Skein\backends()['ggml'] as $d) if (str_starts_with($d, 'ggml-cpu') || 
 ksort($t);
 ob_start();
 varlen_check($t);
+varlen_check($t, [Buffers\DType::Float32, Buffers\DType::Float16], 64, 40);   // (a head dimension the plugin lowers: its own decode attention on ggml-cuda, flash attention elsewhere; a block of 16 near the cache's end)
 recurrent_varlen_check($t);
 $lines = array_filter(explode("\n", ob_get_clean()));
 $bad = array_filter($lines, fn($l) => preg_match('/WRONG|OFF|DIFFERENT/', $l));
 $devs = count(array_filter($lines, fn($l) => preg_match('/ ggml-c(pu|uda): /', $l)));
 echo $bad ? implode("\n", $bad) . "\n" : "every case right on every device\n";
-echo "device lines: ", $devs === 7 * count($t) ? '7 a device' : $devs, "\n";
+echo "device lines: ", $devs === 15 * count($t) ? '15 a device' : $devs, "\n";
 ?>
 --EXPECT--
 every case right on every device
-device lines: 7 a device
+device lines: 15 a device

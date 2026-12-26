@@ -8,7 +8,7 @@ require __DIR__ . '/attention_kv_varlen.inc';
 varlen_check([]);
 ?>
 --EXPECT--
-attention_kv varlen Float32 heads window=0 reference: each sequence its own attention_kv, slots 3 and 4 untouched
-attention_kv varlen Float32 heads window=3 reference: each sequence its own attention_kv, slots 3 and 4 untouched
-attention_kv varlen Float32 positions window=0 reference: each sequence its own attention_kv, slots 3 and 4 untouched
-attention_kv varlen Float32 positions window=3 reference: each sequence its own attention_kv, slots 3 and 4 untouched
+attention_kv varlen Float32 D=16 heads window=0 reference: each sequence its own attention_kv, slots 3 and 4 untouched
+attention_kv varlen Float32 D=16 heads window=3 reference: each sequence its own attention_kv, slots 3 and 4 untouched
+attention_kv varlen Float32 D=16 positions window=0 reference: each sequence its own attention_kv, slots 3 and 4 untouched
+attention_kv varlen Float32 D=16 positions window=3 reference: each sequence its own attention_kv, slots 3 and 4 untouched

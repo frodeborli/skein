@@ -6,15 +6,16 @@ use Buffers\DType;
 use Skein\{AttentionKv, Graph, Input, Slice};
 
 /** @param array<string, array{string, array}> $targets label => [backend, options] */
-function varlen_check(array $targets, array $dtypes = [DType::Float32]): void
+function varlen_check(array $targets, array $dtypes = [DType::Float32], int $D = 16, int $MAX = 12): void
 {
     $in = fn(string $n, $x) => new Input($n, $x->dtype, $x->shape->toArray());
-    // four sequences, one of no tokens: lengths 5, 1, 0, 3 from positions 0, 7, 3, 2 in slots 2, 0, 3, 1 of 5 (slot 4 and the empty one's slot 3 untouched)
+    // four sequences, one of no tokens: lengths 5, 1, 0, 3 from positions 0, 7, 3, 2 (with a cache of 40: 20, 1, 0, 3 from 18, 7, 3, 2) in slots 2, 0, 3, 1 of 5 (slot 4 and the empty one's slot 3 untouched)
     [$lens, $poss, $sls] = [[5, 1, 0, 3], [0, 7, 3, 2], [2, 0, 3, 1]];
+    if ($MAX >= 40) [$lens, $poss] = [[20, 1, 0, 3], [18, 7, 3, 2]];   // (a sequence of two blocks of 16, the second past the cache's end: it starts earlier)
     $starts = [0]; foreach ($lens as $l) $starts[] = end($starts) + $l;
     $N = end($starts);
     foreach ($dtypes as $dt) foreach (['heads', 'positions'] as $lay) foreach ([0, 3] as $win) {
-        [$H, $Hk, $D, $S, $MAX] = [4, 2, 16, 5, 12];
+        [$H, $Hk, $S] = [4, 2, 5];
         $cs = $lay === 'heads' ? [$S, $Hk, $MAX, $D] : [$S, $MAX, $Hk, $D];
         $x = ['q' => slots_rand([1, $N, $H * $D], $dt, 3), 'k' => slots_rand([1, $N, $Hk * $D], $dt, 4), 'v' => slots_rand([1, $N, $Hk * $D], $dt, 5), 'kp' => slots_rand($cs, $dt, 6), 'vp' => slots_rand($cs, $dt, 7)];
         $args = $x + ['pos' => slots_i($poss), 'sl' => slots_i($sls), 'st' => slots_i($starts)];
@@ -35,7 +36,7 @@ function varlen_check(array $targets, array $dtypes = [DType::Float32]): void
             $ok = $ok && $close && $K1 === array_slice($K, $sls[$s] * $cn, $cn) && $V1 === array_slice($V, $sls[$s] * $cn, $cn);
         }
         foreach ([3, 4] as $s) $ok = $ok && array_slice($K, $s * $cn, $cn) === array_slice(slots_flat($x['kp']), $s * $cn, $cn);   // the empty sequence's slot and the unused one
-        $case = "attention_kv varlen {$dt->name} $lay window=$win";
+        $case = "attention_kv varlen {$dt->name} D=$D $lay window=$win";
         echo "$case reference: ", $ok ? 'each sequence its own attention_kv, slots 3 and 4 untouched' : 'WRONG', "\n";
         foreach ($targets as $label => [$be, $opt]) {
             [$O2, $K2, $V2] = array_map('slots_flat', (new Skein\Project(backend: $be, options: $opt))->compute($g, $args));
