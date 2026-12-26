@@ -21,7 +21,7 @@ $mb = fn($b) => round($b / 1048576);
 $gb = 1 << 30;
 
 $p = new Project(backend: 'auto', options: ['devices' => ['ggml:ggml-cuda:0']]);   // (a placement: a project listing one device runs on it as it is)
-$before = $p->placement($g, $in)['stages'][0];
+$before = $p->placement($g)["stages"][0];   // (without inputs: the report planned for the graph's bound; with them, since cleanup 9, at the shapes given)
 echo "before: ", $before['target'], " ", $before['temporary_source'], " relaxed ", $before['relaxed'] ? "yes" : "no", " guess above 24 GB: ", $before['temporary'] > 24 * $gb ? "yes" : "no", "\n";
 echo "value: ", $p->compute($g, $in)[0]->toArray()[0][0], "\n";
 $after = $p->placement($g)["stages"][0];   // (the plan of the last run)
