@@ -19,6 +19,9 @@ final class RecipeLM extends CausalLM
     {
         parent::__construct($weights, $config, $dtype, '', $cacheDtype, $numerics, ...$runtime);
         $this->recipe = $recipe;
+        if (!$recipe->hasFlat()) {   // (compiler 4, item 1+4) it still runs: the Generator's slot pools then compile a plan per prompt length
+            trigger_error("the recipe {$recipe->recipeFile} has no flat step: the Generator compiles a plan per prompt length; add one (flatDecoder(cfg): see docs/design/model-library.md, a recipe's entry points)", E_USER_WARNING);
+        }
     }
 
     /** the recipe file */
@@ -40,5 +43,11 @@ final class RecipeLM extends CausalLM
     public function decoder(int $maxLen, bool $embedInGraph = true, int $sampleK = 0, int $slots = 0): Graph
     {
         return $this->recipeDecoder($maxLen, $embedInGraph, $sampleK, $slots, DType::Float32);
+    }
+
+    /** (compiler 4, item 1+4) the recipe's flat step (its flatDecoder(cfg)); a LogicException when it has none (the Generator then runs the batch form) */
+    public function flatDecoder(int $maxLen, int $rows, int $pool, int $sampleK = 0): Graph
+    {
+        return $this->recipeFlatDecoder($maxLen, $rows, $pool, $sampleK, DType::Float32);
     }
 }

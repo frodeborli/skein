@@ -40,6 +40,18 @@ final class FileRecipe extends CausalRecipe
         return $this->call('states', [$cap, $pool, $kvDtype, $stateDtype], null)['outputs'];
     }
 
+    /** (compiler 4, item 1+4) whether the file defines flatDecoder(cfg) (the recipe contract's optional flat step) */
+    public function hasFlat(): bool
+    {
+        return (bool)preg_match('/^flatDecoder\s*\(/m', (string)file_get_contents($this->recipeFile));
+    }
+
+    public function flatDecoder(\Buffers\Tensor|\Skein\Expression $tokens, \Buffers\Tensor|\Skein\Expression $tpos, \Buffers\Tensor|\Skein\Expression $positions, \Buffers\Tensor|\Skein\Expression $slots,
+        \Buffers\Tensor|\Skein\Expression $starts, \Buffers\Tensor|\Skein\Expression $last, \Buffers\Tensor|\Skein\Expression|array $state): array
+    {
+        return $this->call('flatDecoder', [], ['tokens' => $tokens, 'tpos' => $tpos, 'positions' => $positions, 'slots' => $slots, 'starts' => $starts, 'last' => $last, 'state' => $state])['outputs'];
+    }
+
     public function decoder(\Buffers\Tensor|\Skein\Expression $tokens, \Buffers\Tensor|\Skein\Expression $positions, \Buffers\Tensor|\Skein\Expression $slots, \Buffers\Tensor|\Skein\Expression|array $state): array
     {
         return $this->call('decoder', [], ['tokens' => $tokens, 'positions' => $positions, 'slots' => $slots, 'state' => $state])['outputs'];

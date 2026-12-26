@@ -511,8 +511,18 @@ abstract class CausalLM
         if ($slots <= 0 || !$embedInGraph) throw new \LogicException(static::class . '::decoder(): a recipe builds the batch form (the Generator\'s slots), with the tokens in the graph');
         $r = $this->recipe;
         $r->stateDtype = $stateDtype;
-        $r->numerics = $this->numerics;
         $out = $r->step('batch', 'seq', $maxLen, $slots)->outputs;
+        $extra = [];
+        if ($sampleK > 0) $extra = ['top.values' => $top = new \Skein\Topk($out['logits'], $sampleK, -1), 'top.indices' => $top->indices];
+        return $this->describe(new Graph(['logits' => $out['logits'], 'next' => $out['next']] + $extra + array_diff_key($out, ['logits' => 1, 'next' => 1])));
+    }
+
+    /** (compiler 4, item 1+4) flatDecoder() of a model with a recipe: the recipe's flat step (CausalRecipe::flatStep()); a LogicException when it has none */
+    protected function recipeFlatDecoder(int $maxLen, int $rows, int $pool, int $sampleK, DType $stateDtype): Graph
+    {
+        $r = $this->recipe;
+        $r->stateDtype = $stateDtype;
+        $out = $r->flatStep($rows, $maxLen, $pool)->outputs;
         $extra = [];
         if ($sampleK > 0) $extra = ['top.values' => $top = new \Skein\Topk($out['logits'], $sampleK, -1), 'top.indices' => $top->indices];
         return $this->describe(new Graph(['logits' => $out['logits'], 'next' => $out['next']] + $extra + array_diff_key($out, ['logits' => 1, 'next' => 1])));

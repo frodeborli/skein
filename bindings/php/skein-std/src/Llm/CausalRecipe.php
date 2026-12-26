@@ -65,6 +65,26 @@ abstract class CausalRecipe extends \Skein\Recipe
     }
 
     /**
+     * (compiler 4, item 1+4) The flat token batch's step (the recipe's optional flatDecoder(cfg)): every sequence's tokens in one row, `tokens` and
+     * `tpos` Int64 [1, tokens] (each token's position), and per sequence of $rows `positions`, `slots` and `last` Int64 [$rows], `starts` Int64
+     * [$rows + 1]; the pools by their names. Outputs logits [$rows, vocab], next [$rows] and out.<pool>. One graph for every number of tokens.
+     */
+    public function flatStep(int $rows, int $cap, int $pool): Graph
+    {
+        if (!$this->hasFlat()) throw new \LogicException(static::class . ': the recipe has no flatDecoder (the flat token batch)');
+        $state = [];
+        foreach ($this->stateSpec($cap, $pool) as $k => [$dt, $shape]) $state[$k] = new Input($k, $dt, $shape);
+        $i = fn(string $n, array $shape) => new Input($n, DType::Int64, $shape);
+        return new Graph($this->flatDecoder($i('tokens', [1, 'tokens']), $i('tpos', [1, 'tokens']), $i('positions', [$rows]), $i('slots', [$rows]), $i('starts', [$rows + 1]), $i('last', [$rows]), $state));
+    }
+
+    /** (compiler 4, item 1+4) whether the recipe has the flat token batch's step (flatDecoder(cfg)) */
+    public function hasFlat(): bool
+    {
+        return method_exists($this, 'flatDecoder');
+    }
+
+    /**
      * (archs round 11) What the recipe's decoder became, for a host to read: its standard-library calls that libskein turned into named operations
      * (a backend has a kernel for those: rmsNorm, rope, attentionSlots, gatedDeltaRule ...) with how many times each, and the build's other notes
      * (loops run element by element, parts of a computation read or skipped). A recipe that writes out what a named operation would do shows as
@@ -72,11 +92,11 @@ abstract class CausalRecipe extends \Skein\Recipe
      *
      * @return array{named: array<string, int>, notes: list<string>}
      */
-    public function explain(): array
+    public function explain(bool $flat = false): array
     {
         $this->explaining = true;
         $this->explained = [];
-        try { $this->step('batch', 'seq', 16, 1); }
+        try { $flat ? $this->flatStep(2, 16, 3) : $this->step('batch', 'seq', 16, 1); }   // ($flat: the flat token batch's step, compiler 4)
         finally { $this->explaining = false; }
         $named = $notes = [];
         foreach ($this->explained as $msg) {

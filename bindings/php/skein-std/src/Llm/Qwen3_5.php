@@ -49,4 +49,22 @@ final class Qwen3_5 extends \Skein\Llm\CausalRecipe
     {
         return $this->call('decoder', [], ['tokens' => $tokens, 'positions' => $positions, 'slots' => $slots, 'state' => $state])['outputs'];
     }
+
+    /**
+     * (compiler 4, item 1+4) the flat token batch, as llama.skein's flatDecoder: tokens and tpos [1, n]; per sequence positions, slots, last, and
+     * starts [s + 1]. The logits of each sequence's last token [s, vocab], its greedy next token, and the pools with every token's states written
+     *
+     * @param \Buffers\Tensor|\Skein\Expression $tokens i64[o, n]
+     * @param \Buffers\Tensor|\Skein\Expression $tpos i64[o, n]
+     * @param \Buffers\Tensor|\Skein\Expression $positions i64[s]
+     * @param \Buffers\Tensor|\Skein\Expression $slots i64[s]
+     * @param \Buffers\Tensor|\Skein\Expression $starts i64[s1]
+     * @param \Buffers\Tensor|\Skein\Expression $last i64[s]
+     * @param \Buffers\Tensor|\Skein\Expression|array $state (a record: name => Tensor|Expression)
+     * @return array<string, \Skein\Expression> the result's tensors by name
+     */
+    public function flatDecoder(\Buffers\Tensor|\Skein\Expression $tokens, \Buffers\Tensor|\Skein\Expression $tpos, \Buffers\Tensor|\Skein\Expression $positions, \Buffers\Tensor|\Skein\Expression $slots, \Buffers\Tensor|\Skein\Expression $starts, \Buffers\Tensor|\Skein\Expression $last, \Buffers\Tensor|\Skein\Expression|array $state): array
+    {
+        return $this->call('flatDecoder', [], ['tokens' => $tokens, 'tpos' => $tpos, 'positions' => $positions, 'slots' => $slots, 'starts' => $starts, 'last' => $last, 'state' => $state])['outputs'];
+    }
 }

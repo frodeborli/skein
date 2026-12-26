@@ -642,6 +642,12 @@ any of nothing false (`s48`). Value reductions (`sum`, `max`, `min`, `mean`, `pr
   - `l2Normalize(x)`.
   - `attentionSlots(q, k, v, kPool, vPool, positions, slots)` gives `{ out, k, v }`: attention over key/value caches in pools of slots,
     one row per sequence (continuous batching). Lowered, it is `attention_kv` with its slots operand.
+  - Compiler 4: the flat token batch (vLLM's, FlashAttention's varlen). Every sequence's tokens sit in one row `[1, n, ...]`, and
+    `starts` `[s + 1]` says where each sequence's tokens begin (sequence r is `starts[r] .. starts[r + 1] - 1`; one of no tokens keeps
+    its state). `attentionFlat(q, k, v, kPool, vPool, positions, slots, starts)` gives `{ out, k, v }`; `causalConv1dFlat(x, state, weight,
+    starts, silu: false)` and `gatedDeltaRuleFlat(q, k, v, g, beta, state, starts, scale, l2: true)` give `{ y, state }`, one state per
+    sequence. The definitions go token by token; lowered, they are `attention_kv` (varlen), `causal_conv1d` and `gated_delta_rule` with
+    their starts operand (`std_flat_batch`).
 - Round 94: views in arithmetic progression (`first`, `last`, `from`, `slice`, `step`) are lowered as strided slices, not gathers.
   Values known when building stay known through a loop over an array (`sum(foreach (cfg.layer_types as ty) => ty == "linear_attention" ?
   1 : 0)` can size a tensor), and through `i64(...)` of a number, which a size or a named operation's attribute accepts.

@@ -89,7 +89,15 @@ A model file exports **named functions of its config**. Each returns the functio
 decoder(cfg) => (tokens: i64[b, t], positions: i64[b], slots: i64[b], w, state) => { logits: ..., next: ..., out: { "conv.0": ..., ... } };
 forward(cfg) => (tokens: i64[t], w) => { logits: ... };        // training: every position's logits, no caches
 states(cfg, cap: int, pool: int, kvDtype, stateDtype) { let s = {}; ...; s }  // one pool per layer: conv.<l>, ssm.<l>, k.<l>, v.<l>
+flatDecoder(cfg) => (tokens: i64[o, n], tpos: i64[o, n], positions: i64[s], slots: i64[s], starts: i64[s1], last: i64[s], w, state) => { logits, next, out };
 ```
+
+`flatDecoder` is optional (compiler 4). It is the flat token batch: every sequence's tokens one after another in one row (`tokens`,
+and `tpos`, each token's position), and per sequence its first position, its slot, its last token's index in the row, and `starts`
+(`[s + 1]`, where each sequence's tokens begin). It gives the logits of each sequence's last token. The std's `attentionFlat`,
+`causalConv1dFlat` and `gatedDeltaRuleFlat` are its layers' calls. The Generator runs prompts and decode steps together through one
+graph for every number of tokens. A recipe without it still runs, through `decoder`, with a plan per prompt length; it loads with a
+warning that says so. Every recipe in `models/` has one.
 
 `states()` replaces the PHP `stateSpec()`. The host reads the dtypes and shapes of the returned expressions without computing
 them, so cache and state shapes are defined once, in the recipe, for every language. Since round 95 it returns one pool per layer by

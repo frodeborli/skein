@@ -4960,6 +4960,47 @@ struct Interp {
 			                                  Opd(i64(p)), Opd(i64(sl)) },
 			                                { Builder::a_int("heads", hq), Builder::a_int("kv_heads", hk), Builder::a_int("cache_layout", 1) }, 3);
 			out = Value::record({ { "out", Value::tensor(of_expr(reshape(r[0], { b, t, hq, dd }), 0)) }, { "k", Value::tensor(of_expr(r[1], 0)) }, { "v", Value::tensor(of_expr(r[2], 0)) } });
+		} else if (f == "attentionFlat") {   /* (compiler 4, item 1+4) attention_kv over a flat token batch (varlen: starts after the slots), cache_layout 1 */
+			const Value *q = get("q"), *k = get("k"), *v = get("v"), *kp = get("kPool"), *vp = get("vPool"), *p = get("positions"), *sl = get("slots"), *ss = get("starts");
+			if (!anyf(q) || !anyf(k) || !anyf(v) || !anyf(kp) || !anyf(vp)) return false;
+			for (const Value *t : { q, k, v, kp, vp }) if (!plain(t) || t->ten.shape.size() != 4) return false;
+			for (const Value *t : { p, sl, ss }) if (!t || t->t != Value::Tensor || t->ten.weak || !is_int(t->ten.dt) || !plain(t) || t->ten.shape.size() != 1) return false;
+			if (k->ten.dt != v->ten.dt || vp->ten.dt != kp->ten.dt || q->ten.shape[0] != 1) return false;
+			int64_t n = q->ten.shape[1], hq = q->ten.shape[2], dd = q->ten.shape[3], hk = k->ten.shape[2], dv = v->ten.shape[3];
+			if (dv != dd || kp->ten.shape[2] != hk || kp->ten.shape[3] != dd || vp->ten.shape != kp->ten.shape || hk <= 0 || hq % hk) return false;
+			if (p->ten.shape[0] != sl->ten.shape[0] || ss->ten.shape[0] != p->ten.shape[0] + 1) return false;
+			auto i64 = [&](const Value *x) { Ref e = expr_of(to_sym(x->ten)); return x->ten.dt == SK_INT64 ? e : B->cast(Opd(e), SK_INT64); };
+			Ref kn = expr_of(k->ten), vn = expr_of(v->ten);
+			if (k->ten.dt != kp->ten.dt) { kn = B->cast(Opd(kn), kp->ten.dt); vn = B->cast(Opd(vn), kp->ten.dt); }   /* (written in the pools' dtype, as the definition) */
+			std::vector<Ref> r = B->apply_n("attention_kv", { Opd(reshape(expr_of(q->ten), { 1, n, hq * dd })), Opd(reshape(kn, { 1, n, hk * dd })), Opd(reshape(vn, { 1, n, hk * dd })),
+			                                  Opd(expr_of(kp->ten)), Opd(expr_of(vp->ten)), Opd(i64(p)), Opd(i64(sl)), Opd(i64(ss)) },
+			                                { Builder::a_int("heads", hq), Builder::a_int("kv_heads", hk), Builder::a_int("cache_layout", 1), Builder::a_bool("varlen", true) }, 3);
+			out = Value::record({ { "out", Value::tensor(of_expr(reshape(r[0], { 1, n, hq, dd }), 0)) }, { "k", Value::tensor(of_expr(r[1], 0)) }, { "v", Value::tensor(of_expr(r[2], 0)) } });
+		} else if (f == "causalConv1dFlat") {   /* (compiler 4, item 1+4) causal_conv1d with starts: { y, state } */
+			const Value *st = get("state"), *w = get("weight"), *ss = get("starts");
+			bool act = false;
+			if (!anyf(x) || !anyf(st) || !anyf(w) || !plain(x) || !plain(st) || !plain(w) || st->ten.dt != x->ten.dt || w->ten.dt != x->ten.dt || !boolv(get("silu"), act)) return false;
+			if (!ss || ss->t != Value::Tensor || ss->ten.weak || !is_int(ss->ten.dt) || !plain(ss) || ss->ten.shape.size() != 1) return false;
+			if (x->ten.shape.size() != 3 || st->ten.shape.size() != 3 || w->ten.shape.size() != 2 || x->ten.shape[0] != 1) return false;
+			Ref sts = expr_of(to_sym(ss->ten));
+			if (ss->ten.dt != SK_INT64) sts = B->cast(Opd(sts), SK_INT64);
+			std::vector<Ref> r = B->apply_n("causal_conv1d", { Opd(expr_of(x->ten)), Opd(expr_of(st->ten)), Opd(expr_of(w->ten)), Opd(sts) }, { Builder::a_bool("silu", act) }, 2);
+			out = Value::record({ { "y", Value::tensor(of_expr(r[0], 0)) }, { "state", Value::tensor(of_expr(r[1], 0)) } });
+		} else if (f == "gatedDeltaRuleFlat") {   /* (compiler 4, item 1+4) gated_delta_rule with starts: { y, state } */
+			const Value *q = get("q"), *k = get("k"), *v = get("v"), *g = get("g"), *bt = get("beta"), *st = get("state"), *ss = get("starts");
+			bool l2 = true;
+			if (!anyf(q) || !anyf(k) || !anyf(v) || !anyf(g) || !anyf(bt) || !anyf(st) || !num(get("scale"), d) || !boolv(get("l2"), l2)) return false;
+			for (const Value *t : { q, k, v, g, bt, st }) if (!plain(t)) return false;
+			if (!ss || ss->t != Value::Tensor || ss->ten.weak || !is_int(ss->ten.dt) || !plain(ss) || ss->ten.shape.size() != 1 || q->ten.shape.size() != 4 || q->ten.shape[0] != 1) return false;
+			int c = q->ten.dt == SK_FLOAT64 ? SK_FLOAT64 : SK_FLOAT32;
+			if (k->ten.dt != q->ten.dt || v->ten.dt != q->ten.dt || !(st->ten.dt == c || (c == SK_FLOAT32 && st->ten.dt == SK_FLOAT16))) return false;
+			Ref sts = expr_of(to_sym(ss->ten));
+			if (ss->ten.dt != SK_INT64) sts = B->cast(Opd(sts), SK_INT64);
+			std::vector<Ref> r = B->apply_n("gated_delta_rule", { Opd(expr_of(q->ten)), Opd(expr_of(k->ten)), Opd(expr_of(v->ten)), Opd(expr_of(g->ten)), Opd(expr_of(bt->ten)), Opd(expr_of(st->ten)), Opd(sts) },
+			                                { Builder::a_float("scale", d), Builder::a_bool("l2", l2) }, 2);
+			Ref y = r[0];
+			if (bld::Info(y).i.dtype != c) y = B->cast(Opd(y), c);   /* (the definition's y is in the compute dtype) */
+			out = Value::record({ { "y", Value::tensor(of_expr(y, 0)) }, { "state", Value::tensor(of_expr(r[1], 0)) } });
 		} else if (f == "causalConv1d") {   /* (round 94) causal_conv1d: { y, state } */
 			const Value *st = get("state"), *w = get("weight");
 			bool act = false;

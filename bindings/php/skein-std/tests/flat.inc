@@ -4,9 +4,9 @@ use function Skein\models\load;
 /** (compiler 4, item 1+4) a model's flat decoder (flatDecoder(): every sequence's tokens in one row) on $p against its slot decoder (decoder()
  *  with slots, one sequence a call) on the reference backend: two sequences of 7 and 3 prompt tokens in slots 1 and 3 of 5, padding rows at the spare slot 4, then three
  *  decode steps of both together. Returns the largest difference of the logits. $padSlot: the padding rows' slot (default the spare one) */
-function flat_against_slots(string $dir, Skein\Project $p, ?int $padSlot = null, array $settings = [], ?Buffers\DType $dt = null): float
+function flat_against_slots(string $dir, Skein\Project $p, ?int $padSlot = null, array $settings = [], ?Buffers\DType $dt = null, ?string $recipe = null): float
 {
-    $m = load($dir, $dt, project: $p, settings: $settings);
+    $m = load($dir, $dt, project: $p, settings: $settings, recipe: $recipe);   // ($recipe: a RecipeLM, the recipe alone, against the class)
     $ref = Skein\internal\reference();
     $mr = load($dir, $dt, project: $ref);
     if ($m->cacheDtype !== $m->dtype) {   // (a GGUF file's caches are Float16: a value one rounding step apart on two backends would be all the difference; the caches in the compute dtype)
@@ -16,9 +16,8 @@ function flat_against_slots(string $dir, Skein\Project $p, ?int $padSlot = null,
     [$R, $P, $max] = [4, 5, 32];
     $flat = $m->flatDecoder($max, $R, $P)->withDimensions(['tokens' => 16]);
     $slot = $mr->decoder($max, true, 0, $P);
-    $spec = [];
-    foreach ($m->stateSpec($max) as $n => [$dt, $sh]) { $sh[0] = $P; $spec[$n] = [$dt, $sh]; }
-    [$sf, $ss] = [$m->newState($max, $spec, []), $mr->newState($max, $spec, [])];
+    $spec = function (Skein\models\CausalLM $x) use ($max, $P) { $s = []; foreach ($x->stateSpec($max) as $n => [$dt, $sh]) { $sh[0] = $P; $s[$n] = [$dt, $sh]; } return $s; };
+    [$sf, $ss] = [$m->newState($max, $spec($m), []), $mr->newState($max, $spec($mr), [])];   // (a recipe's pools may be laid out as the class's are not)
     $host = fn($t) => $t->to(Buffers\CpuDevice::get())->toArray();
     $v = $m->vocabSize();
     $seqs = [['slot' => 1, 'toks' => array_map(fn($t) => $t % $v, [5, 17, 3, 42, 8, 99, 1]), 'pos' => 0], ['slot' => 3, 'toks' => array_map(fn($t) => $t % $v, [23, 7, 61]), 'pos' => 0]];

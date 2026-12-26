@@ -85,7 +85,11 @@ SK);
         check(Skein\Llm\FileRecipe::requires("$d/future.skein") === '99.0.0' && Skein\Llm\FileRecipe::requires("$d/toy.skein") === null, 'requires()');
         try { load("$d/toy.gguf", recipe: "$d/future.skein"); check(false, 'no error'); } catch (RuntimeException $e) { check(str_contains($e->getMessage(), 'requires Skein 99.0.0'), $e->getMessage()); }
         try { load("$d/toy.gguf"); check(false, 'no error'); } catch (RuntimeException $e) { check(str_contains($e->getMessage(), 'toyarch') && str_contains($e->getMessage(), 'recipe'), $e->getMessage()); }
-        $m = load("$d/toy.gguf", project: P(), recipe: "$d/toy.skein");
+        // (compiler 4, item 1+4) a recipe without the flat step still loads and runs, with one warning that says what it costs
+        $warned = [];
+        set_error_handler(function (int $no, string $msg) use (&$warned) { if ($no !== E_USER_WARNING) return false; $warned[] = $msg; return true; });
+        try { $m = load("$d/toy.gguf", project: P(), recipe: "$d/toy.skein"); } finally { restore_error_handler(); }
+        check(count($warned) === 1 && str_contains($warned[0], 'has no flat step: the Generator compiles a plan per prompt length'), 'the warning: ' . json_encode($warned));
         check($m instanceof Skein\models\RecipeLM && $m->config['vocab_size'] === $V && $m->config['attention']['head_count'] === 2 && $m->config['model_type'] === 'toyarch', json_encode($m->config));
         $next = function (int $tok) use ($emb, $out, $V, $H) {
             $best = 0; $bv = -INF;

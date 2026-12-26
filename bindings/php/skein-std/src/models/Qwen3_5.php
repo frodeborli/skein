@@ -424,7 +424,8 @@ class Qwen3_5 extends CausalLM
     /** (compiler 4, item 1+4) the flat token batch's decoder: as Llama::flatDecoder() (tokens and tpos [1, N]; positions, slots [R], starts [R + 1], last [R]) */
     public function flatDecoder(int $maxLen, int $rows, int $pool, int $sampleK = 0): Graph
     {
-        if ($this->recipe || $this->validIn !== null) throw new \LogicException('flatDecoder(): not for a recipe or a padded decoder');
+        if ($this->recipe) return $this->recipeFlatDecoder($maxLen, $rows, $pool, $sampleK, $this->stateDtype);   // (the recipe's flat step)
+        if ($this->validIn !== null) throw new \LogicException('flatDecoder(): not for a padded decoder');
         $this->flatRows = $rows;
         try {
             return $this->build($maxLen, null, true, true, $sampleK, false, $pool);

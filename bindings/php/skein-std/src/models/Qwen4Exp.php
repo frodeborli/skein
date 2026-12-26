@@ -317,7 +317,8 @@ final class Qwen4Exp extends Qwen3_5
     /** (compiler 4, item 1+4) the flat token batch's decoder: as Qwen3_5::flatDecoder(); the n-gram states read each token's history in its own sequence */
     public function flatDecoder(int $maxLen, int $rows, int $pool, int $sampleK = 0): Graph
     {
-        if ($this->recipe || $this->validIn !== null) throw new \LogicException('flatDecoder(): not for a recipe or a padded decoder');
+        if ($this->recipe) return $this->recipeFlatDecoder($maxLen, $rows, $pool, $sampleK, $this->stateDtype());   // (the recipe's flat step)
+        if ($this->validIn !== null) throw new \LogicException('flatDecoder(): not for a padded decoder');
         $this->flatRows = $rows;
         try {
             return $this->build($maxLen, $sampleK, $pool);

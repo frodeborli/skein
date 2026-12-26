@@ -57,7 +57,7 @@ if (isset($o['worker'])) {   // one run of one case: one JSON line on stdout
         $out += ['tokens' => $tokens, 'first_ms' => round($times[0], 1)] + steady($times);
         if ($mode !== 'class') $out['named'] = $model->recipe()->explain()['named'];
         if ($mode === 'prof') {
-            $plans = $model->project()->stats($gen->graph())['plans'] ?? [];
+            $plans = $gen->stats()['plans'] ?? [];   // (the step graph's plans and the flat batch's: compiler 4, item 1+4)
             usort($plans, fn($a, $b) => ($b['backend_info']['run_count'] ?? 0) <=> ($a['backend_info']['run_count'] ?? 0));
             foreach ($plans as $p) if (isset($p['backend_info']['run_op_times'])) { $out['op_total_ns'] = $p['backend_info']['run_op_total_ns']; $out['op_runs'] = $p['backend_info']['run_count']; $out['op_times'] = $p['backend_info']['run_op_times']; break; }
         }

@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// compiler 4, item 1+4: the standard library's flat token batch: attentionFlat, causalConv1dFlat and gatedDeltaRuleFlat over the tokens of
+// four sequences one after another (lengths 3, 1, 0 and 2: starts 0, 3, 4, 4, 6), each in its own slot or state; the sequence of no tokens
+// keeps its state (definitions, token by token; lowered: attention_kv, causal_conv1d and gated_delta_rule with their starts)
+//! input q = rng.standard_normal((1, 6, 4, 8)).astype(np.float32)
+//! input k = rng.standard_normal((1, 6, 2, 8)).astype(np.float32)
+//! input v = rng.standard_normal((1, 6, 2, 8)).astype(np.float32)
+//! input kp = rng.standard_normal((5, 9, 2, 8)).astype(np.float32)
+//! input vp = rng.standard_normal((5, 9, 2, 8)).astype(np.float32)
+//! input pos = np.array([0, 4, 0, 2], dtype=np.int64)
+//! input slots = np.array([2, 0, 3, 4], dtype=np.int64)
+//! input starts = np.array([0, 3, 4, 4, 6], dtype=np.int64)
+//! input x = rng.standard_normal((1, 6, 5)).astype(np.float32)
+//! input cst = rng.standard_normal((4, 5, 3)).astype(np.float32)
+//! input w = rng.standard_normal((5, 4)).astype(np.float32) / 2
+//! input gq = rng.standard_normal((1, 6, 2, 4)).astype(np.float32)
+//! input gk = rng.standard_normal((1, 6, 2, 4)).astype(np.float32)
+//! input gv = rng.standard_normal((1, 6, 4, 3)).astype(np.float32)
+//! input gg = (-np.abs(rng.standard_normal((1, 6, 4))) * 0.5).astype(np.float32)
+//! input gb = (1 / (1 + np.exp(-rng.standard_normal((1, 6, 4))))).astype(np.float32)
+//! input gs = rng.standard_normal((4, 4, 4, 3)).astype(np.float32)
+//! expect attn = attention_flat(q, k, v, kp, vp, pos, slots, starts)
+//! expect conv = causal_conv1d_flat(x, cst, w, starts, True)
+//! expect gdn = gated_delta_rule_flat(gq, gk, gv, gg, gb, gs, starts)
+//! tol 1e-5 1e-6
+skein 1;
+(q, k, v, kp, vp, pos, slots, starts, x, cst, w, gq, gk, gv, gg, gb, gs) => {
+    attn: attentionFlat(q, k, v, kp, vp, pos, slots, starts),
+    conv: causalConv1dFlat(x, cst, w, starts, silu: true),
+    gdn: gatedDeltaRuleFlat(gq, gk, gv, gg, gb, gs, starts)
+}
