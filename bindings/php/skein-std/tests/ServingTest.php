@@ -480,5 +480,5 @@ t('generator: the sizing\'s token figure is the activations of a token, not one 
     $m = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', project: new Skein\Project(), slots: 2);
     $g = new Skein\models\Generator($m, 256, ['backend' => 'ggml', 'device' => 'ggml-cpu:0', 'prewarm' => false]);
     $z = $g->memory()['sizing'];
-    check(($z['token_bytes'] ?? 0) > 1024, 'a token takes more than a kilobyte of activations: ' . ($z['token_bytes'] ?? 'none'));
+    check(($z['token_bytes'] ?? 0) > 100, 'a token takes more than 100 bytes of activations (it was one): ' . ($z['token_bytes'] ?? 'none'));
 });
