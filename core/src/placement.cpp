@@ -602,6 +602,7 @@ sk_status make_target(PPlan *pl, const std::string &spec, std::unique_ptr<pl_tar
 		t->answers = be->b.struct_size >= offsetof(sk_backend, step_workspace) + sizeof be->b.step_workspace && be->b.step_workspace;   /* (cleanup 4) */
 		t->shares = be->b.struct_size >= offsetof(sk_backend, plan_memory_shared) + sizeof be->b.plan_memory_shared && be->b.plan_memory_shared;   /* (cleanup 7) */
 		t->value_alignment = found->value_alignment;
+		t->max_value_elements = found->max_value_elements;
 		snprintf(t->phys, sizeof t->phys, "%s", found->physical_id && *found->physical_id ? found->physical_id : found->name);
 	} else {
 		t->mem_total = host_memory_total();
@@ -1259,8 +1260,8 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 				continue;
 			}
 			if (detail0) { free(out.fit_detail); out.fit_detail = detail0; detail0 = nullptr; memcpy(err, err0, sizeof err); }
-			sk_status st = out.fit_detail ? SK_E_DOES_NOT_FIT : SK_E_VALUE;
-			fail_detail(st, err, out.fit_detail);
+			sk_status st = out.fit_detail || out.too_large ? SK_E_DOES_NOT_FIT : SK_E_UNSUPPORTED;   /* (no target runs it: SK_E_UNSUPPORTED, a ValueError for the callers; a value too large for a device: a fit reason) */
+			fail_detail(st, err, out.fit_detail ? out.fit_detail : out.too_large ? "{\"too_large\":true}" : nullptr);   /* (too_large: which fit reason it is, for a caller that moves the step to another device) */
 			pl_place_free(&out);
 			return st;
 		}
@@ -3613,14 +3614,25 @@ std::vector<uint8_t> mapped_params(const sk_program *p, const DLManagedTensorVer
 	return m;
 }
 
-/* the front of p for backend be (NULL: no table to keep out, or the backend's device is host memory) */
+/* the front of p for backend be (NULL: no table to keep out; on a device of host memory, none unless indices are derived from the inputs) */
 LookupFront *lookup_front_make(BackendRec *be, const sk_program *p, const DLManagedTensorVersioned *const *params, const std::vector<std::string> &options)
 {
 	if (!p->nparams || !params) return nullptr;
 	const sk_backend_device *d = backend_device(be, options);
-	if (!d || d->host_accessible) return nullptr;
+	if (!d) return nullptr;
 	std::vector<uint8_t> take(p->nsteps + 1, 0);
 	if (!pl_lookup_only(p, params, true, (bool *)take.data())) return nullptr;
+	/* (cleanup) a device of host memory reads its tables where they are, but not the indices a graph derives from its inputs by integer arithmetic (an
+	 * n-gram hash's products and xors: ggml-cpu cannot prove them within Float32's 2^24, "mul of integers not proven"): the front makes those on the
+	 * host by the reference backend, as for a card. Qwen4Exp on a CPU-only machine failed its slot of a failed sequence for want of it */
+	if (d->host_accessible) {
+		bool any_derived = false;
+		for (uint32_t i = 0; i < p->nsteps; i++) {
+			if (!take[i]) continue;
+			if (indices_are_inputs(p, p->steps[i].operands[1])) take[i] = 0; else any_derived = true;
+		}
+		if (!any_derived) return nullptr;
+	}
 	const std::vector<uint8_t> mapped = mapped_params(p, params, d);   /* (round 96) the tables the backend reads where they are itself: no front for their takes */
 	if (!mapped.empty())
 		for (uint32_t i = 0; i < p->nsteps; i++) {

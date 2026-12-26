@@ -317,6 +317,8 @@ typedef struct sk_backend_device {
 	                                       * skein-node's device, its runs sent while it computes one, so the link's latency overlaps its compute) */
 	uint32_t value_alignment;             /* (widen round 12) the bytes each value a compiled plan makes on the device is rounded up to (ggml: its buffer
 	                                       * type's alignment, 128 on ggml-cuda, 32 on ggml-cpu); the placement counts it per value (0: not known) */
+	uint64_t max_value_elements;          /* (cleanup) the most elements one value a plan makes on the device may have (ggml: 2^31 - 1, which its kernels index
+	                                       * with 32 bits); 0: no limit. A step no target can run whose result is that large is a plan that does not fit */
 } sk_backend_device;
 
 #define SK_DEVICE_EMULATED_F32_PRODUCTS 2u  /* its Float32 products above matmul precision 'medium' are emulated (operands split into parts and several

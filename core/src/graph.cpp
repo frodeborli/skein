@@ -1446,12 +1446,12 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 			if (s.kind == SK_STEP_OP && s.op == SKOP_EXTERNAL) {
 				char why[200];
 				if (backend_claims(be, &prog->p, (uint32_t)(&s - prog->steps.data()), why, sizeof why)) continue;
-				fail(SK_E_VALUE, "Backend '%s' cannot run this graph: it contains '%s', an external node that only a backend that claims it can run", be->name.c_str(), s.name);
+				fail(SK_E_UNSUPPORTED, "Backend '%s' cannot run this graph: it contains '%s', an external node that only a backend that claims it can run", be->name.c_str(), s.name);
 				return nullptr;
 			}
 		}
-		if (why[0]) fail(SK_E_VALUE, "Backend '%s' cannot run this graph: %s. To run it anyway, list several devices (a project's devices, or the backend option devices of backend 'auto'): each part then runs on a device that can run it; or use another backend, or change what the message names (for example a dtype this backend holds)", be->name.c_str(), why);
-		else fail(SK_E_VALUE, "Backend '%s' cannot run this graph", be->name.c_str());
+		if (why[0]) fail(SK_E_UNSUPPORTED, "Backend '%s' cannot run this graph: %s. To run it anyway, list several devices (a project's devices, or the backend option devices of backend 'auto'): each part then runs on a device that can run it; or use another backend, or change what the message names (for example a dtype this backend holds)", be->name.c_str(), why);
+		else fail(SK_E_UNSUPPORTED, "Backend '%s' cannot run this graph", be->name.c_str());
 		return nullptr;
 	}
 	{

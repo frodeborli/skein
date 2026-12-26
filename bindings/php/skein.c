@@ -98,6 +98,7 @@ static void throw_does_not_fit(const char *msg, const char *detail)
 
 	object_init_ex(&ex, ps_ce_does_not_fit);
 	zend_update_property_string(zend_ce_error, Z_OBJ(ex), "message", sizeof("message") - 1, msg && *msg ? msg : "The program does not fit the devices");
+	zend_update_property_long(zend_ce_error, Z_OBJ(ex), "code", sizeof("code") - 1, SK_E_DOES_NOT_FIT);
 	ZVAL_UNDEF(&bd);
 	if (detail) php_json_decode_ex(&bd, detail, strlen(detail), PHP_JSON_OBJECT_AS_ARRAY, 64);
 	if (Z_TYPE(bd) != IS_ARRAY) { zval_ptr_dtor(&bd); array_init(&bd); }
@@ -113,13 +114,13 @@ void ps_throw_status(sk_status st, const char *msg)
 	if (EG(exception)) return;   /* a PHP callback (a decomposition) threw: that is the error */
 	switch (st) {
 	case SK_E_TYPE: ce = zend_ce_type_error; break;
-	case SK_E_VALUE: case SK_E_SHAPE: case SK_E_UNBOUND: case SK_E_INVALID_ARGUMENT: case SK_E_DOES_NOT_FIT: ce = zend_ce_value_error; break;
+	case SK_E_VALUE: case SK_E_SHAPE: case SK_E_UNBOUND: case SK_E_UNSUPPORTED: case SK_E_INVALID_ARGUMENT: case SK_E_DOES_NOT_FIT: ce = zend_ce_value_error; break;
 	case SK_E_BACKEND: case SK_E_DEVICE: case SK_E_IO: case SK_E_OUT_OF_MEMORY: ce = spl_ce_RuntimeException; break;
 	default: ce = zend_ce_error; break;
 	}
 	if (st == SK_E_VALUE && msg && !strcmp(msg, SK_MSG_MODULO_BY_ZERO)) ce = zend_ce_division_by_zero_error;   /* (PHP's classes for its own errors) */
 	if (st == SK_E_VALUE && msg && !strcmp(msg, SK_MSG_NEGATIVE_SHIFT)) ce = zend_ce_arithmetic_error;
-	zend_throw_exception(ce, msg && *msg ? msg : "libskein reported an error", 0);
+	zend_throw_exception(ce, msg && *msg ? msg : "libskein reported an error", (zend_long)st);   /* (the code is libskein's status: Skein\E_UNSUPPORTED, Skein\E_OUT_OF_MEMORY ...) */
 }
 
 /* foreach over an Expression, a Graph or a Project: not iterable, the right tool named */
@@ -212,6 +213,9 @@ PHP_FUNCTION(Skein_backends)
 
 PHP_MINIT_FUNCTION(skein)
 {
+	/* (cleanup) the status a Skein exception carries as its code, for the callers that tell a failure to fit or run from a bug */
+	REGISTER_NS_LONG_CONSTANT("Skein", "E_UNSUPPORTED", SK_E_UNSUPPORTED, CONST_PERSISTENT);
+	REGISTER_NS_LONG_CONSTANT("Skein", "E_OUT_OF_MEMORY", SK_E_OUT_OF_MEMORY, CONST_PERSISTENT);
 	{
 		zend_class_entry ce;
 		zval empty;

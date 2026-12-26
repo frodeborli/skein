@@ -214,6 +214,10 @@ struct Dev {
 	 * temp_high: the largest temp_bound() of a plan let compile there (the device's temporaries where nothing is measured). Written under the
 	 * device's lock, read without it (plan_memory_kinds) */
 	uint64_t fixed = UINT64_MAX, temps = UINT64_MAX, temp_high = 0;
+	/* (cleanup, Q2) what the driver calls free but an allocation does not get: learned from an allocation of n bytes that failed while the driver said
+	 * free >= n (reserve = free - n; oom()), subtracted from dev_free() from then on. Per device, for this process; not kept (it depends on the
+	 * driver, the other processes and the card's fragmentation at that time) */
+	uint64_t reserve = 0;
 };
 std::vector<Dev> devs;
 std::vector<sk_backend_device> dev_list;
@@ -241,6 +245,7 @@ static ggml_backend_t probe_backend(int d)
 	return devs[d].probe_be;
 }
 uint64_t dev_free(int d);
+uint64_t dev_free_raw(int d);
 ggml_backend_t backend_of(int d)
 {
 	std::lock_guard<std::mutex> g(mu);
@@ -11133,6 +11138,12 @@ sk_status oom(const Plan *pl, const char *what, uint64_t more)
 {
 	char msg[300], detail[80];
 	uint64_t need = plan_need(pl) + more;
+	/* (cleanup, Q2) the graph's values (one allocation of compute_bytes) refused while the driver says that much is free: the difference is memory the
+	 * driver counts and does not hand out; free_now says less from now on, and the sizing re-sizes once */
+	if (!strcmp(what, "the graph's values") && pl->compute_bytes) {
+		const uint64_t fr = dev_free_raw(pl->dev);
+		if (fr >= pl->compute_bytes) devs[pl->dev].reserve = std::max<uint64_t>(devs[pl->dev].reserve, fr - pl->compute_bytes);
+	}
 	snprintf(msg, sizeof msg, "ggml: no memory on %s for %s (the program needs %.2f GB there, of which the values its graph computes take %.2f GB)", devs[pl->dev].name.c_str(), what,
 		need / 1073741824.0, pl->compute_bytes / 1073741824.0);
 	snprintf(detail, sizeof detail, "{\"needs\":%llu}", (unsigned long long)need);
@@ -11234,7 +11245,7 @@ uint64_t proc_used(int d)
 /* (cleanup 4) what is free on device d now: NVML's count for a card it has (about 7 us), else ggml's (ggml-cuda: cudaMemGetInfo, about 1 ms once the
  * context has run work: it waits for the device; 7 us idle, RTX 3090). The room of every run's plan reads it: grad_fd.phpt's 12919 plans took
  * 14 s longer through cudaMemGetInfo. 0: not known (a unified device: its memory is the host's) */
-uint64_t dev_free(int d)
+uint64_t dev_free_raw(int d)
 {
 	struct Mem { unsigned long long total, free, used; };   /* (nvmlMemory_t) */
 	typedef int (*mem_fn)(void *, Mem *);
@@ -11245,6 +11256,13 @@ uint64_t dev_free(int d)
 	size_t fr = 0, tot = 0;
 	ggml_backend_dev_memory(devs[d].dev, &fr, &tot);
 	return fr;
+}
+
+uint64_t dev_free(int d)
+{
+	const uint64_t fr = dev_free_raw(d);
+	if (d < 0 || (size_t)d >= devs.size()) return fr;
+	return fr > devs[d].reserve ? fr - devs[d].reserve : 1;   /* (0 would say "not known") */
 }
 
 std::string phys_of(const char *pci)
@@ -11373,6 +11391,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 		bd.dlpack_device_id = DEV_BASE + (int)i;
 		bd.memory_bytes = devs[i].total;
 		bd.value_alignment = devs[i].dev ? (uint32_t)ggml_backend_buft_get_alignment(ggml_backend_dev_buffer_type(devs[i].dev)) : 0;   /* (widen round 12: the graph allocator rounds each value up to it) */
+		bd.max_value_elements = 2147483647ull;   /* (issue #27: too_many() below refuses a value of 2^31 elements or more) */
 		bd.host_accessible = devs[i].unified;   /* (for the planner: no link cost to the host; the tensors are still the plugin's, kDLExtDev) */
 		bd.flags = devs[i].float_qmm ? 0 : SK_DEVICE_Q8_1_PRODUCTS;   /* (ggml-cuda, ggml-cpu: MMVQ/MMQ, vec_dot) */
 #ifdef SKEIN_GGML_CUDA_KERNELS

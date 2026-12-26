@@ -1674,6 +1674,14 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 			else if (pin_host[s->op]) { snprintf(err, errlen, "The option 'pins' puts '%s' on the host, which only a take from a mapped table can do (the operation here is not one)", op_name(s->op)); goto done; }
 			if (in->allow) for (uint32_t d = 0; d < nd; d++) if ((m >> d & 1u) && !in->allow(in->allow_ctx, (uint32_t)c.op_step[q], d)) m &= ~(1u << d);
 			if (!m) {
+				uint64_t n = 1;
+				for (int a = 0; a < s->ndim; a++) n *= dim_size(&c, s, a, true);
+				for (uint32_t d = 0; d < nd; d++) {
+					if (!devs[d].dev->max_value_elements || n <= devs[d].dev->max_value_elements) continue;
+					snprintf(err, errlen, "The operation '%s' (step %d) makes a value of %" PRIu64 " elements, too large for %s (at most %" PRIu64 ")", op_name(s->op), c.op_step[q], n, devs[d].dev->name, devs[d].dev->max_value_elements);
+					out->too_large = true;
+					goto done;
+				}
 				snprintf(err, errlen, "No target of the placement can run the operation '%s' (step %d)%s", s->op == SKOP_EXTERNAL && s->name ? s->name : op_name(s->op), c.op_step[q],
 					pin_dev[s->op] >= 0 ? ": it is pinned to a target whose backend does not run it" : "");
 				goto done;
