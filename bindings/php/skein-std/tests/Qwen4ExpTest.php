@@ -294,3 +294,33 @@ t('qwen4exp: the indexer\'s selection on ggml with its default devices gives the
         @unlink($f);
     }
 });
+
+/* (cleanup 9) the sizing's probe asks for the outputs the compiled program is made for (the pools in place, the next token, the logits): asked for the
+ * pools alone, the final layer's mixture, the final norm and lm_head had no consumer and the probe's weights were short of what the compile uploads
+ * (Qwen4-35B-A3B: 766 MiB, and no memory for the graph's values at the compile at load) */
+t('qwen4exp: the sizing\'s probe asks for the outputs the program is compiled for: its weights include the final layer, the norm and lm_head (ggml-cpu)', function () {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
+    $f = sys_get_temp_dir() . '/q4tinyw' . getmypid() . '.gguf';
+    q4_tiny($f, 9);
+    try {
+        $m = load($f, DType::Float32, project: new Skein\Project(), slots: 2);
+        $g = new Skein\models\Generator($m, 64, ['backend' => 'ggml', 'device' => 'ggml-cpu:0', 'prewarm' => false]);
+        $weights = function (bool $all) use ($g, $m) {
+            return (function () use ($all, $m) {
+                $one = $m->decoder($this->cacheLen, true, 0, 1)->withDimensions(['batch' => 1, 'seq' => 1]);
+                $p = new Skein\Project(backend: 'ggml', options: ['devices' => ['ggml:ggml-cpu:0']]);
+                $p->add($one, ...['numerics' => $m->numerics] + $m->graphSettings());
+                $in = $this->slotPlanInputs(1);
+                $into = $this->slotPlanInto($in);
+                if (!$all) $into = array_filter($into, fn($k) => str_starts_with($k, 'out.'), ARRAY_FILTER_USE_KEY);   // (the pools alone: what the probe asked before)
+                $w = 0;
+                foreach ($p->placement($one, $in, $into)['stages'] as $st) $w += $st['weights'];
+                return $w;
+            })->call($g);
+        };
+        $pools = $weights(false); $all = $weights(true);
+        check($all > $pools, "asked for the logits too, the program has the final layer's weights: $all against $pools bytes (the pools alone)");
+    } finally {
+        @unlink($f);
+    }
+});

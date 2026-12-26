@@ -874,8 +874,17 @@ final class Generator
     /** (cleanup) the destinations of a plan of slotPlanInputs(): every pool written in place (out.<pool> into its own tensor), as the runs write them */
     private function slotPlanInto(array $inputs): array
     {
+        // (the outputs a piece is compiled for (pieceInto()): the pools in place, the next token, the logits (and the top-k). A placement of a run that
+        // writes only some outputs plans only those: asked for the pools alone the final layer's experts, the final norm and lm_head had no consumer, and
+        // the sizing's weights were 766 MiB short of what the compile uploads (Qwen4-35B-A3B))
         $into = [];
         foreach (array_keys($this->model->stateSpec($this->cacheLen)) as $k) $into["out.$k"] = $inputs[$k];
+        $into['next'] = self::scalar(0);
+        $into['logits'] = (new Buffer(4 * $this->model->vocabSize()))->view(DType::Float32, [1, $this->model->vocabSize()]);
+        if ($this->sampleK > 0) {
+            $into['top.values'] = (new Buffer(4 * $this->sampleK))->view(DType::Float32, [1, $this->sampleK]);
+            $into['top.indices'] = (new Buffer(8 * $this->sampleK))->view(DType::Int64, [1, $this->sampleK]);
+        }
         return $into;
     }
 
