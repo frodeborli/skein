@@ -1566,7 +1566,10 @@ final class Generator
             $this->padMade = null;
             if ($this->slots > 0 && $this->graph !== null && $this->embedInGraph && !$this->bucketed && !isset($this->where['options']['devices'])
                 && ($g = ($made[0] ?? null) === $this->model && $made[1] === $this->slots ? $made[2] : $this->model->padded($this->cacheLen, true, $this->sampleK, $this->slots)) !== null) {
-                $this->pgraph = $this->side($g->withDimensions(['batch' => $this->slots, 'seq' => $this->seqBound]));
+                // (a piece is one sequence's [1, s] tokens: batch 1. The plan sizes each value at its dimensions' maximum, so a bound of the slots
+                // planned a piece's values for slots x s tokens: 83 MB against 19.7 MB at 256 tokens with 4 slots of qwen3_5-tiny, and C = 64 on the
+                // 35B with 16 slots. The state pools are inputs as before; pieces of two prompts no longer coalesce into one pass)
+                $this->pgraph = $this->side($g->withDimensions(['batch' => 1, 'seq' => $this->seqBound]));
             }
         }
         if ($this->pgraph !== null && $this->pieceListFor !== $this->chunk) {   // (the chunk changed: the list of its sizes; the compiled ones stay)

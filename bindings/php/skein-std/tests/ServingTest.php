@@ -135,6 +135,28 @@ t('generator: prewarm() prepares the plans of the pieces; a prompt of a new leng
     check($g->prewarm() === 0, 'prewarm() is done once');
 });
 
+/* (compiler round 4, item 0 fix) a padded piece is one sequence's tokens: the values its plan is placed with (placement(), what the fit is decided on)
+ * grow with the slots by no more than the pools themselves (their views), whatever the chunk. Before, the piece graph's batch was bounded by the
+ * slots, and placement sized each value at its dimensions' maximum, slots x tokens: 88 MB at a chunk of 256 with 16 slots against 5.3 MB with 1 */
+t('generator: a padded piece plans its values for one sequence, whatever the slots (ggml-cpu)', function () {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
+    $f = [];
+    foreach ([64, 256] as $chunk) foreach ([1, 16] as $slots) {
+        $m = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', project: new Skein\Project(['ggml-cpu:0'], backend: 'ggml'), slots: $slots);
+        $g = new Skein\models\Generator($m, 400, ['backend' => 'ggml', 'device' => 'ggml-cpu:0', 'prefillChunk' => $chunk, 'prewarm' => false]);
+        $f[$chunk][$slots] = (function () use ($chunk) {
+            $seq = (object)['position' => 0, 'slotT' => self::scalar(0), 'posT' => self::scalar(0), 'nextT' => self::scalar(0)];
+            $st = $this->project->placement($this->paddedGraph(), $this->pieceInputs($seq, [0], $chunk))['stages'];
+            return ['values' => array_sum(array_map(fn($s) => (int)($s['activations'] ?? 0), $st)), 'pools' => array_sum(array_map(fn($s) => (int)($s['state'] ?? 0), $st))];
+        })->call($g);
+    }
+    foreach ([64, 256] as $c) {
+        [$one, $many] = [$f[$c][1], $f[$c][16]];
+        check($one['values'] > 0 && $many['pools'] > $one['pools'] && $many['values'] - $one['values'] <= $many['pools'] - $one['pools'],
+            sprintf('chunk %d: values %.2f MB with 1 slot, %.2f MB with 16; the pools %.2f MB and %.2f MB', $c, $one['values'] / 2**20, $many['values'] / 2**20, $one['pools'] / 2**20, $many['pools'] / 2**20));
+    }
+});
+
 t('generator: prewarm() yields to a request: it waits for the Generator to be idle, and goes on after (ggml-cpu)', function () use ($prewarmLoop, $prewarmGen) {
     if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
     $g = $prewarmGen();
