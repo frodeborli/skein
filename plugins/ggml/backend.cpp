@@ -11378,6 +11378,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 #ifdef SKEIN_GGML_CUDA_KERNELS
 		if (devs[i].cuda && !devs[i].unified) bd.flags |= SK_DEVICE_MAPPED_LOOKUPS;
 #endif
+		if (devs[i].cuda) bd.flags |= SK_DEVICE_DEFERRED_RUNS;   /* (cleanup 8c: run_plan()'s defer, ggml-cuda only: one stream, its events) */
 		if (!devs[i].cpu) bd.flags |= SK_DEVICE_EMULATED_F32_PRODUCTS;   /* (a GPU's Float32 products are TF32 or Float16-staged: 'high' and 'highest' are
 		                                                                   * mul_mat_exact()'s or mul_mat_rows()'s, product_class(); measured lazily, so every GPU says so) */
 		dev_list.push_back(bd);

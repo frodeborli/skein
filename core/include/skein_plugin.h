@@ -329,6 +329,9 @@ typedef struct sk_backend_device {
                                               one shares its pages with other allocations of the heap (an input that starts in them and ends past
                                               them makes CUDA's copies of it fail: "invalid argument"); a table this large is in a mapping of its own
                                               (a file's, or an allocator's mmap). Smaller tables keep libskein's lookup front */
+#define SK_DEVICE_DEFERRED_RUNS 8u          /* (cleanup round 1) run_deferred() defers runs on this device: a run whose results stay there returns once
+                                              it is queued, so a run queued after it reads them there without the host waiting (a decode loop keeps its
+                                              token on the device). Without it run_deferred() is run() there */
 #define SK_DEVICE_Q8_1_PRODUCTS 1u         /* the device multiplies block-quantised weights by Q8_1-quantised activations with integer kernels, faster
                                               than its exact products: under the prefer 'speed', the numerics 'auto' keep a program's activation
                                               quantisations (sk_program.numerics) on it */

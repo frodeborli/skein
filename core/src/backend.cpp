@@ -311,6 +311,7 @@ SK_API sk_status sk_devices(sk_context *ctx, const sk_device_info **out, size_t 
 			d.kind = ds[k].kind == SK_DEVICE_KIND_GPU ? "gpu" : ds[k].kind == SK_DEVICE_KIND_CPU ? "cpu" : "";
 			d.free_memory_bytes = ds[k].free_memory;
 			d.is_default = defaults[r->b.name] == std::string(r->b.name) + ":" + ds[k].name;
+			d.deferred_runs = (ds[k].flags & SK_DEVICE_DEFERRED_RUNS) && r->b.struct_size >= offsetof(sk_backend, run_deferred) + sizeof r->b.run_deferred && r->b.run_deferred;
 			if (local_host_device(ds[k])) {   /* (compiler round 20, issue #24) a device of this process's host memory (backend_devices(): its memory is the
 				                               * process's limit) has free what the process may still take */
 				const uint64_t left = host_memory_left(false);

@@ -947,11 +947,11 @@ final class Generator
         }
     }
 
-    /** (round 96) a sequence decoded on a ggml-cuda device (greedy, or sampled by the device: samplesOnDevice()) runs its steps queued there, the token
+    /** (round 96) a sequence decoded on a device that defers runs (defersRuns(); greedy, or sampled by the device: samplesOnDevice()) runs its steps queued there, the token
      *  staying on the device, while it is the only one generating (generateInSlot()) */
     private function devicePipelined(?Sampler $sampler): bool
     {
-        return $this->sampleK === 0 && $this->embedInGraph && $this->onCuda() && ($sampler === null || $this->samplesOnDevice($sampler)) && !getenv('SKEIN_NO_PIPELINE');
+        return $this->sampleK === 0 && $this->embedInGraph && $this->defersRuns() && ($sampler === null || $this->samplesOnDevice($sampler)) && !getenv('SKEIN_NO_PIPELINE');
     }
 
     /** (round 96) whether the step plans gather the token's row on the device: a table kept on the host (libskein's lookup front: a block-quantised
@@ -969,15 +969,22 @@ final class Generator
         return $this->frontless = true;
     }
 
-    private function onCuda(): bool
+    /** (cleanup 8c) whether the device's backend defers runs there (Skein\devices()' deferred_runs: a step whose token stays on the device returns
+     *  once queued, the next reads it there); it was the device's name, ggml-cuda */
+    private ?bool $deferred = null;
+
+    private function defersRuns(): bool
     {
-        return $this->device instanceof \Skein\ggml\Device && str_starts_with($this->device->name, 'ggml-cuda');
+        if ($this->deferred !== null) return $this->deferred;
+        if (!$this->device instanceof \Skein\ggml\Device) return $this->deferred = false;
+        foreach (\Skein\devices() as $d) if ($d['backend'] === 'ggml' && $d['name'] === $this->device->name) return $this->deferred = (bool)($d['deferred_runs'] ?? false);
+        return $this->deferred = false;
     }
 
     /** (round 96) temperature, top-k, top-p and min-p on the device (samplerGraph()), its random numbers Philox of the sampler's seed and the position */
     private function samplesOnDevice(Sampler $sampler): bool
     {
-        return $this->sampleK === 0 && $this->onCuda();
+        return $this->sampleK === 0 && $this->defersRuns();
     }
 
     /** a token id on the device (Int64 [1]) */

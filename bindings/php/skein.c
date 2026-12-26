@@ -170,6 +170,7 @@ PHP_FUNCTION(Skein_devices)
 		add_assoc_string(&d, "kind", devs[i].kind ? devs[i].kind : "");
 		add_assoc_long(&d, "free_memory", (zend_long)devs[i].free_memory_bytes);
 		add_assoc_bool(&d, "default", devs[i].is_default);   /* (cleanup 8b) the device libskein picks for its backend */
+		add_assoc_bool(&d, "deferred_runs", devs[i].deferred_runs);   /* (cleanup 8c) a run whose results stay there returns once queued */
 		add_next_index_zval(return_value, &d);
 	}
 }

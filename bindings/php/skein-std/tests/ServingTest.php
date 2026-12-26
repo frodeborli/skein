@@ -340,3 +340,18 @@ t('generator, encoders: the default device is the one libskein marks for the bac
         check(!isset($opt->getDefaultValue()['device']), "$c names no device of its own: " . json_encode($opt->getDefaultValue()));
     }
 });
+
+/* (cleanup 8c) the device loop (a step's token kept on the device, the next step queued behind it) is taken where the device's backend defers runs
+ * (Skein\devices()' deferred_runs, the plugin's SK_DEVICE_DEFERRED_RUNS), not by the device's name (it was str_starts_with('ggml-cuda')) */
+t('generator: the device loop is taken exactly where the device defers runs', function () {
+    if (!isset(Skein\backends()['ggml'])) { echo "     (skipped: no ggml plugin)\n"; return; }
+    $m = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny');
+    foreach (Skein\devices() as $d) {
+        if ($d['backend'] !== 'ggml') continue;
+        check(array_key_exists('deferred_runs', $d), "{$d['name']}: devices() says whether it defers runs");
+        $g = new Skein\models\Generator($m, 64, ['backend' => 'ggml', 'device' => $d['name']]);
+        $loop = (fn() => $this->devicePipelined(null))->call($g);
+        check($loop === ($d['deferred_runs'] ?? null), "{$d['name']}: the device loop " . ($loop ? 'taken' : 'not taken') . ', deferred_runs ' . json_encode($d['deferred_runs'] ?? null));
+        if ($d['kind'] === 'cpu') check(!$loop, "{$d['name']}: a CPU device does not defer");
+    }
+});

@@ -215,6 +215,8 @@ typedef struct sk_device_info {
 	bool is_default;                      /* (cleanup round 1) the device libskein picks for its backend's work: a GPU (the one with the most free
 	                                       * memory, one per card), else the backend's CPU device; at most one a backend. The default project's
 	                                       * device, where nothing is named, is the marked one of the best backend */
+	bool deferred_runs;                   /* (cleanup round 1) its backend defers runs there (SK_DEVICE_DEFERRED_RUNS): a run whose results stay on
+	                                       * the device returns once queued, and the next reads them there */
 } sk_device_info;
 
 SK_API sk_status sk_devices(sk_context *ctx, const sk_device_info **out, size_t *count);   /* valid until the context changes */
