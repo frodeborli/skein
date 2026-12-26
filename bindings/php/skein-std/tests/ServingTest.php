@@ -5,7 +5,9 @@ use Buffers\DType;
  * values' memory, the weights held), within what the project allows on the device (Project::setBudget()). The estimate before it overstated the
  * weights of a quantised model and understated a token's values: Qwen3.8-27B AWQ at 16 slots got 64 tokens a run, its prompts in pieces of 64.
  * Here the tiny model under a 4 MB budget on ggml-cpu: the estimate (its own per-token rule, the budget for the device's memory) is above what
- * the measured values allow; after the first prompt the measured one is the cap and the chunk, and the tokens are those without a budget */
+ * the measured values allow; after the first prompt the measured one is the cap and the chunk, and the tokens are those without a budget.
+ * (compiler round 4, item 0) Qwen3.5 has a padded form: the chunk asked is 1,024 by default, and the measure is taken when the Generator is made (the
+ * chunk's piece is compiled then: its plan is what is measured), so it is the cap before the first prompt already */
 t('generator: the default max_batch_tokens measured after the first prompt piece, within the project\'s budget (ggml-cpu)', function () {
     if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
     $run = function (string $budget) {
@@ -19,11 +21,11 @@ t('generator: the default max_batch_tokens measured after the first prompt piece
     };
     [$b1, $a1, , $t1] = $run('1G');
     [$b4, $a4, $c4, $t4] = $run('4M');
-    check($b1 === 512 && $b4 <= $b1, "the estimate within the budget, at most the chunk asked: $b1 at 1 GB, $b4 at 4 MB");
-    check($a4 >= 64 && $a4 < 512, "measured after the first prompt: $a4 tokens a run (the estimate $b4)");
+    check($b1 === 1024 && $b4 <= $b1, "within the budget, at most the chunk asked: $b1 at 1 GB, $b4 at 4 MB");
+    check($a4 >= 64 && $a4 < 1024 && $b4 === $a4, "measured when the Generator was made: $a4 tokens a run (before the first prompt: $b4)");
     check($c4 === min(256, $a4), "the prompt's chunk follows it: $c4");
     check($a4 % 64 === 0, "the measured tokens a run are a multiple of 64 (a piece of the bounded set): $a4");
-    check($a1 === 512, "with room: the chunk asked, 512 ($a1; a pass of several prompts' chunks takes memory the plan's values do not count)");
+    check($a1 === 1024, "with room: the chunk asked, 1,024 ($a1; a pass of several prompts' chunks takes memory the plan's values do not count)");
     check($t4 === $t1, 'the same tokens');
 });
 
@@ -60,7 +62,7 @@ t('generator: the measured max_batch_tokens does not scale a plan\'s fixed tempo
     $m = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', project: $p, slots: 2);
     $g = new Skein\models\Generator($m, 256, ['backend' => 'ggml', 'device' => $dev]);
     $tokens = iterator_to_array($g->generate(range(5, 104), 3), false);
-    check($g->maxBatchTokens === 512, "measured after the first prompt: {$g->maxBatchTokens} tokens a run (512 asked)");
+    check($g->maxBatchTokens === 1024, "measured: {$g->maxBatchTokens} tokens a run (1,024 asked: the default of a model with a padded form)");
     check(count($tokens) === 3, 'tokens');
 });
 
@@ -94,8 +96,10 @@ t('generator: no pause target by default (pauseMs 0: a prompt runs in chunks whi
     check($s->pauseMs === 150.0, "pauseMs => 150: {$s->pauseMs}");
 });
 
-/* (issue #7) prewarm(): the plans of a prompt's pieces prepared in idle time, in a fiber, one at a time. The tiny model on ggml-cpu, 2 slots, a chunk of 128:
- * the set is the decode step, 128 and 64, and the lengths 2 to 63: 65 plans */
+/* (issue #7) prewarm(): the plans of a prompt's pieces prepared in idle time, in a fiber, one at a time. The tiny model on ggml-cpu, 2 slots, a chunk of 128.
+ * (compiler round 4, item 0) Qwen3.5 has a padded form (CausalLM::padded()): the chunk's piece is compiled when the Generator is made, and prewarm()
+ * compiles 64, 32, 16, 8, 4 and 2 (the decode step's single token is not a piece): 6 plans, 7 sizes in all. (No size is run alone twice next to a
+ * larger one measured: nothing is pruned, and no list is saved) */
 $prewarmLoop = function (array $fibers) {   // (a plain scheduler: a fiber waits by suspending with its stream; started in the given order)
     $fib = $streams = [];
     foreach ($fibers as $k => $f) { $fib[$k] = $f; $streams[$k] = $f->start(); if ($f->isTerminated()) unset($fib[$k], $streams[$k]); }
@@ -118,14 +122,16 @@ t('generator: prewarm() prepares the plans of the pieces; a prompt of a new leng
     $g = $prewarmGen();
     Skein\setup_async(fn($s) => Fiber::suspend($s));
     $made = 0;
+    check($g->stats()['pieces']['sizes'] === [128] && count($g->stats()['pieces']['plans']) === 1, 'the chunk\'s piece compiled when the Generator is made: ' . json_encode($g->stats()['pieces']['sizes']));
     $prewarmLoop([new Fiber(function () use ($g, &$made) { $made = $g->prewarm(); })]);
-    $plans = count($g->stats()['plans']);
+    $plans = count($g->stats()['pieces']['plans']);
+    $sizes = $g->stats()['pieces']['sizes'];
     $got = [];
     $prewarmLoop([new Fiber(function () use ($g, $prompt, &$got) { foreach ([77, 150, 301] as $n) $got[$n] = iterator_to_array($g->generate($prompt($n), 4), false); })]);
     Skein\reset_async();
-    check($made === $g->prewarmPlans && $made === 65, "prewarm() prepared $made plans (the decode step, 2 sizes of piece, lengths 2 to 63)");
-    check(count($g->stats()['plans']) === $plans, 'prompts of 77, 150 and 301 tokens made no plan: ' . (count($g->stats()['plans']) - $plans));
-    check($got === $want, 'the tokens are those of a Generator that did not prewarm');
+    check($made === $g->prewarmPlans && $made === 6 && $sizes === [128, 64, 32, 16, 8, 4, 2] && $plans === 7, "prewarm() prepared $made plans (64 down to 2): sizes " . json_encode($sizes) . ", $plans plans");
+    check(count($g->stats()['pieces']['plans']) === $plans, 'prompts of 77, 150 and 301 tokens made no plan of a piece: ' . (count($g->stats()['pieces']['plans']) - $plans));
+    check($got === $want, 'the tokens are those of a Generator that did not prewarm (its pieces all padded to 128)');
     check($g->prewarm() === 0, 'prewarm() is done once');
 });
 
@@ -151,7 +157,7 @@ t('generator: prewarm() yields to a request: it waits for the Generator to be id
     }
     Skein\reset_async();
     check(isset($at['end']) && $at['end'] - $at['start'] <= 1, 'while the request ran prewarm() made at most the plan it was in: ' . json_encode($at));
-    check($made === 65 && $g->prewarmPlans === $made, "and it went on when the Generator was idle again: $made plans in all");
+    check($made === 6 && $g->prewarmPlans === $made, "and it went on when the Generator was idle again: $made plans in all");
 });
 
 t('generator: prewarm is off with the option prewarm => false (ggml-cpu)', function () use ($prewarmLoop, $prewarmGen) {
@@ -161,7 +167,7 @@ t('generator: prewarm is off with the option prewarm => false (ggml-cpu)', funct
     $made = [];
     $prewarmLoop([new Fiber(function () use ($off, &$made) { $made = [$off->prewarm()]; })]);
     Skein\reset_async();
-    check($made === [0] && $off->prewarmPlans === 0 && !$off->stats()['plans'], 'no plan prepared: ' . json_encode($made));
+    check($made === [0] && $off->prewarmPlans === 0 && !$off->stats()['plans'] && count($off->stats()['pieces']['plans']) === 1, 'no plan prepared (the chunk\'s piece only, compiled when it was made): ' . json_encode($made));
 });
 
 /* (issue #25, regression) a cancelled prewarm(): the fiber that runs it is cancelled at its wait (Fiber::throw(), as phasync::cancel() does: at the

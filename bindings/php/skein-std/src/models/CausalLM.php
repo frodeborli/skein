@@ -83,6 +83,58 @@ abstract class CausalLM
         return $l >= 0 ? \Skein\tap($x, "layer.$l.$what") : $x;
     }
 
+    /**
+     * (compiler round 4, item 0) the input `valid` while padded() builds the step graph: Int64 [batch] (one sequence: [1]), the real tokens of each
+     * row; the rest of the row's T is padding. Null: no padding (decoder(), forward(), the other graphs)
+     */
+    protected ?Input $validIn = null;
+
+    /**
+     * (compiler round 4, item 0) The step graph of decoder() with the input `valid` (Int64 [batch], or [1] without slots): the real tokens of each row;
+     * the rest of a row's T is padding. A padded token changes no state the next run reads, and the outputs are the last valid token's. As the
+     * attention_mask of HF's models, and vLLM's padded tokens in its Mamba layers (the state goes through unchanged where a token is padding). The
+     * Generator pads a prompt's last piece to one of a few compiled sizes, so a new prompt length compiles nothing. Its own graph: decode steps keep
+     * decoder()'s, which has none of the mask's operations. Null: the model has no padded form.
+     */
+    public function padded(int $maxLen, bool $embedInGraph = true, int $sampleK = 0, int $slots = 0): ?Graph
+    {
+        return null;
+    }
+
+    /** padded()'s graph of a model whose decoder() reads validIn: decoder() built with it set */
+    protected function decoderWithValid(int $maxLen, bool $embedInGraph, int $sampleK, int $slots): Graph
+    {
+        $this->validIn = new Input('valid', DType::Int64, [$slots ? 'batch' : 1]);
+        try {
+            return $this->decoder($maxLen, $embedInGraph, $sampleK, $slots);
+        } finally {
+            $this->validIn = null;
+        }
+    }
+
+    /** per row and token, whether the token is real: Bool [B, T] (validIn) */
+    protected function validMask(int|Expression $rows, int|Expression $t): Expression
+    {
+        return new \Skein\Less(new Reshape(new \Skein\Arange(0, $t), [1, $t]), new Reshape($this->validIn, [$rows, 1]));
+    }
+
+    /**
+     * $x [B, W, ...$rest] at $n positions per row from $start (Int64 [B]): [B, $n, ...$rest], row b's x[b, start[b] + j]: a one-hot selection
+     * [B, $n, W] times x (a product per row; integers, which are not below -1: the masked max)
+     */
+    protected function takeFrom(Expression|Tensor $x, Expression $start, int $n, int|Expression $rows, array $rest): Expression
+    {
+        $w = $x->shape[1];   // (a dimension of x: arange's length must be one the plan knows, not a sum computed from one)
+        // (a selection, not a take at flattened positions: every row's values come from its own row, so the batcher sees the rows apart and
+        // coalesces the calls; a take of a batched value at batched positions is refused there)
+        $sel = new \Skein\Equal(new Reshape(new \Skein\Arange(0, $w), [1, 1, $w]), new Reshape($start, [$rows, 1, 1]) + new Reshape(new \Skein\Arange(0, $n), [1, $n, 1]));   // [rows, n, w]
+        $r = (int)array_product($rest);
+        $x3 = new Reshape($x, [$rows, $w, $r]);
+        $got = $x3->dtype->isFloatingPoint() ? new MatMul(new Cast($sel, $x3->dtype), $x3)   // [rows, n, r]
+            : new \Skein\Max(new \Skein\Where(new Reshape($sel, [$rows, $n, $w, 1]), new Reshape($x3, [$rows, 1, $w, $r]), -1), 2);   // (one selected: a max keeps the values' bound, where a sum's grows with W: ggml computes integers in Float32, exact within 2^24)
+        return new Reshape($got, [$rows, $n, ...$rest]);
+    }
+
     /** a weight name of the layer the scan's body stands for ("layers.*.") as one layer's (layer 0: what every layer has) */
     protected function real(string $name): string
     {

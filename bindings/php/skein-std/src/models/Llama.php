@@ -121,6 +121,13 @@ class Llama extends CausalLM
         return $this->build($maxLen, null, $embedInGraph, true, $sampleK, false, 0, $slots);
     }
 
+    /** a padded token writes its key and value past the row's valid ones (the next run's tokens write over them, and the causal mask hides them from
+     * the row's real tokens); the logits are the last valid token's */
+    public function padded(int $maxLen, bool $embedInGraph = true, int $sampleK = 0, int $slots = 0): ?Graph
+    {
+        return $this->decoderWithValid($maxLen, $embedInGraph, $sampleK, $slots);
+    }
+
     /** $t null: T symbolic (decoder()), the logits of the last token only */
     /** $slots > 0: the batch form over slot pools (CausalLM::decoder()): `tokens` [batch, T] or `embeds` [batch, T, hidden], `positions` and `slots` [batch] */
     private function build(int $maxLen, ?int $t, bool $embedInGraph, bool $head, int $sampleK = 0, bool $train = false, int $batch = 0, int $slots = 0): Graph
@@ -236,8 +243,8 @@ class Llama extends CausalLM
         if (!$head) {
             return $this->describe(new Graph($out));
         }
-        if ($sym) {   // the last token's logits only (the batch form: one row of logits per sequence)
-            $x = new Take($x, new Reshape($t - 1, [1]), 1);
+        if ($sym) {   // the last token's logits only (the batch form: one row of logits per sequence); the last valid one's (padded(): validIn)
+            $x = $this->validIn !== null ? $this->takeFrom($x, $this->validIn - 1, 1, $b, [$this->hiddenSize()]) : new Take($x, new Reshape($t - 1, [1]), 1);
             $t = $slots ? $b : 1;
         }
         $x = \Skein\tap(new RmsNorm($x, $this->w('norm.weight'), $eps, castBeforeScale: true), 'norm');

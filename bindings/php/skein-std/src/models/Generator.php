@@ -12,7 +12,7 @@ use Skein\{Cast, Contiguous, Full, Graph, Input, Reshape, SetRows};
  * Options: backend ('ggml' by default when the plugin is there, else 'reference'; 'pjrt'), device ('ggml-cuda:0', 'ggml-vulkan:0': the first ggml device by default), embedInGraph (deprecated since round 68:
  * false makes the Generator look the embedding rows up itself and give the graph `embeds`; libskein's lookup-table rule keeps every table the graph only looks
  * rows up in, block-quantised ones too, in host memory without it, with the same tokens. It still works, with an E_USER_DEPRECATED notice), sampleK (K > 0: the graph also picks the K highest logits on the device, and greedy and sampled decoding both use them: only K numbers
- * and K token ids come back per token; sampling is then limited to the K most likely tokens), prefillChunk (the tokens of the prompt per run, default 512, at most maxLen: halved
+ * and K token ids come back per token; sampling is then limited to the K most likely tokens), prefillChunk (the tokens of the prompt per run, default 512 (slot pools of a model with a padded form: 1,024), at most maxLen: halved
  * when a chunk does not fit in the device's memory; 1 feeds the prompt token by token, which is never the default), gdn_state ('f16' or 'f32': the dtype of a gated delta rule
  * model's recurrent states, Qwen3_5::withStateDtype(); default 'f16' for slot pools on ggml-cuda unless the model's numerics are 'exact', else 'f32'; round 93), pauseMs (slot pools: the longest, in ms, that
  * a prompt's piece may hold the sequences that decode: the piece's size is the largest whose measured pass is within it; default 0, no limit: the chunk always. A
@@ -27,6 +27,10 @@ use Skein\{Cast, Contiguous, Full, Graph, Input, Reshape, SetRows};
  * come first served: when every slot is taken, the generate() waits (inside a Fiber, through the waiter, Skein\waiter()) until one is free. The runs of
  * concurrent generate() calls in fibers coalesce into batches (dynamic batching, up to the model's maxBatch rows a run: CausalLM::__construct()). A generator without fibers
  * runs its sequences one after another. step(), feed() and reset() are for the one sequence of a generator without slots.
+ * (compiler round 4, item 0) Slot pools of a model with a padded form (CausalLM::padded(): Llama, Qwen3.5, Qwen4Exp) on one device: the prompt in chunks
+ * of 1,024 tokens by default (prefillChunk; at most max_batch_tokens), its last piece padded to the smallest compiled size at or above it (padTo()).
+ * The chunk's size is compiled when the Generator is made, prewarm() compiles its halves down to 2 in idle time, and a prompt of a new length then
+ * compiles nothing. stats()['pieces']: the sizes compiled, the list kept, the time compiling them, their measured passes, their plans and dynamic batching.
  *
  * @property-read int $position the tokens of the one sequence so far (step(), feed())
  * @property-read int $chunk the prompt's tokens per run
@@ -39,11 +43,12 @@ use Skein\{Cast, Contiguous, Full, Graph, Input, Reshape, SetRows};
  * @property-read int $maxBatchTokens slot pools: the tokens of a coalesced run at most (0: no cap)
  * @property-read int $prewarmPlans (issue #7) the plans prewarm() has prepared
  * @property-read float $pauseMs (issue #7) slot pools: the pause target of a prompt's piece while others decode, in ms (option pauseMs; 0: no limit)
+ * @property-read float $pieceCompileMs (compiler round 4, item 0) the time compileSize() took, in ms: the sizes of prompt pieces compiled ahead
  */
 final class Generator
 {
     /** the counters above, read-only outside the class (the properties are private: written only here) */
-    private const READABLE = ['position', 'chunk', 'rounds', 'accepted', 'slots', 'admitted', 'maxBatchTokens', 'deviceSteps', 'prepared', 'prewarmPlans', 'pauseMs'];
+    private const READABLE = ['position', 'chunk', 'rounds', 'accepted', 'slots', 'admitted', 'maxBatchTokens', 'deviceSteps', 'prepared', 'prewarmPlans', 'pauseMs', 'pieceCompileMs'];
 
     public function __get(string $name): int|float
     {
@@ -88,6 +93,29 @@ final class Generator
      * so; runs/ternary/round12.md). One run more at most (powers of two: up to ten runs a prompt, each a decode step's turn while others decode)
      */
     private const PIECE = 64;
+    /**
+     * (compiler round 4, item 0) A model with a padded form (CausalLM::padded()) in slot pools on one device runs a prompt's pieces through that graph:
+     * a prompt goes in chunks of C tokens (the chunk: 1,024 by default, at most max_batch_tokens), and its last piece of n tokens is padded to the
+     * smallest compiled size at or above n (pieceSize()). C is compiled when the Generator is made; prewarm() compiles C/2, C/4 ... 2 in idle time,
+     * largest first, each used as soon as it is there (a piece of 1 token is the decode step's). So a prompt of a new length compiles nothing, and
+     * the plans are about log2(C) of them, not one per length. Decode steps keep decoder()'s graph: no mask in them.
+     * Optionally pruned by real passes: a size whose pass alone measures no faster than the next larger one's is dropped, with every size below it
+     * (prunedSizes()); the list kept is saved per program, device and build in skein-std's cache dir, and a later Generator compiles that list.
+     */
+    private ?Graph $pgraph = null;
+    /** the step graph the padded graph was made beside (made again with it); the padded graph initSlots() made for its model and slots (used once) */
+    private ?Graph $pgraphOf = null;
+    private ?array $padMade = null;
+    /** the sizes of the list, largest first (pieceOrder(), or the list saved); the chunk they were planned for */
+    private array $pieceList = [];
+    private int $pieceListFor = 0;
+    /** the sizes compiled (padded pieces run only on these and the chunk) */
+    private array $pieceSizes = [];
+    /** per size: its passes alone (no other sequence active), the least time of those after its first, and that time once three were timed, in ms */
+    private array $pieceRuns = [];
+    private array $pieceBest = [];
+    private array $pieceMs = [];
+    private float $pieceCompileMs = 0.0;
     private int $cacheLen;   /* the positions the caches hold: maxLen, on ggml from 256 on rounded up to a multiple of 256 */
     /** the backend compiles per shape (pjrt): T only from a few sizes (the chunk, powers of two, 1) */
     private bool $bucketed = false;
@@ -180,7 +208,7 @@ final class Generator
         }
         if ($set && ($args = self::addArgs($set))) {
             $this->project->add($this->graph, ...$args);
-            foreach ([$this->mgraph, $this->ograph] as $side) if ($side) $this->project->add($side, ...$args);   // (widen round 3: the graphs of image prompts too)
+            foreach ([$this->mgraph, $this->ograph, $this->pgraph] as $side) if ($side) $this->project->add($side, ...$args);   // (widen round 3: the graphs of image prompts too; compiler round 4: of padded pieces)
         }
         $this->applied = $want;
         if ($this->slots > 0) $this->syncChunk();
@@ -254,8 +282,9 @@ final class Generator
             return;
         }
         if (($slots = $model->setting('slots')) !== null) {
-            $this->initSlots($slots, $backend, $opts);
+            $this->initSlots($slots, $backend, $opts, isset($options['prefillChunk']));
             $this->sync();
+            $this->compileChunk();
             return;
         }
         $stateDev = [];   // per state: the device it lives on (null: host memory)
@@ -429,7 +458,9 @@ final class Generator
     /** the statistics of the graph it runs (Project::stats(): its plans, dynamic batching), and 'placement_trial' when the devices were chosen by timing */
     public function stats(): array
     {
-        return $this->project->stats($this->graph) + ($this->trial ? ['placement_trial' => $this->trial] : []);
+        return $this->project->stats($this->graph) + ($this->trial ? ['placement_trial' => $this->trial] : [])
+            + ($this->pgraph ? ['pieces' => ['sizes' => $this->pieceSizes, 'list' => $this->pieceList, 'compile_ms' => $this->pieceCompileMs, 'pass_ms' => $this->pieceMs]
+                + array_intersect_key($this->project->stats($this->pgraph), ['plans' => 1, 'batching' => 1]) + ['plans' => []]] : []);
     }
 
     /** (round 103) the measured choice of devices: per candidate its tokens a second ('placed': the placement's own plan), the one taken, cached or not */
@@ -539,11 +570,11 @@ final class Generator
      * 21.0 GB of weights (16.7 GB on the device) and 0.42 MB a token (0.28 measured): no room, 64 tokens a run, prompts in pieces of 64
      * (a 512-token prompt's first token 1.2 s against 0.85 s at 512 a run). At most the chunk asked (prefillChunk).
      */
-    private function measureBatchTokens(int $n): void
+    private function measureBatchTokens(int $n, ?Graph $of = null): void
     {
         $this->measureTokens = false;
         $values = $held = $fixed = 0;
-        foreach ($this->project->stats($this->graph)['plans'] ?? [] as $pl) {
+        foreach ($this->project->stats($of ?? $this->graph)['plans'] ?? [] as $pl) {
             $bi = $pl['backend_info'] ?? [];
             if (!isset($bi['graph_bytes'], $bi['held_bytes'])) continue;
             // (the largest: the piece's; the decode steps' are smaller. With its operations' temporaries, but not their fixed part (ggml-cuda: 128 MiB of
@@ -589,7 +620,7 @@ final class Generator
     /** the step graph's bound of a row's tokens (its dimension seq): the prompt's chunk at most */
     private int $seqBound = 512;
 
-    private function initSlots(int|string $setting, string $backend, array $opts): void
+    private function initSlots(int|string $setting, string $backend, array $opts, bool $chunkGiven = true): void
     {
         $c = $this->model->config;
         $perToken = 4 * (8 * $this->model->hiddenSize() + 4 * (int)($c['intermediate_size'] ?? 4 * $this->model->hiddenSize()));   // (Float32 activations of a layer, a few alive at once)
@@ -653,6 +684,10 @@ final class Generator
         if ($slots < 1) {
             throw new \Skein\DoesNotFitException(sprintf('Not one slot of %d tokens (%.1f MB of states) fits next to the weights', $this->maxLen, $this->slotBytes() / 1e6));
         }
+        // (compiler round 4, item 0) a model with a padded form on one device: prompts in chunks of 1,024 by default (pieces padded to a few compiled
+        // sizes: a larger chunk costs no plans per length; max_batch_tokens still bounds it); the padded graph is made with the step graph (paddedGraph())
+        $this->padMade = $tokensFor === null && $backend !== 'pjrt' && $this->embedInGraph ? [$this->model, $slots, $this->model->padded($this->cacheLen, true, $this->sampleK, $slots)] : null;
+        if (!$chunkGiven && ($this->padMade[2] ?? null) !== null) $this->chunkAsked = 1024;
         $this->slotsSetting = $setting;
         $this->slotArgs = [$backend, $opts];
         $this->slots = $slots;
@@ -737,6 +772,7 @@ final class Generator
         $want = $this->source->setting('slots');
         if ($want !== null && $want !== $this->slotsSetting && count($this->freeSlots) === $this->slots && !$this->slotWaiters) {   // a new number of slots: the pools again (none is held)
             $this->initSlots($want, ...$this->slotArgs);
+            $this->compileChunk();
         }
         $this->sync();
         if ($n > $this->slots) {
@@ -855,6 +891,7 @@ final class Generator
             }
             if ($maxNew <= 0) return;
             $feed = $this->nextInSlot($seq, array_slice($prompt, $i), $sampler);   // the token the next step reads (host memory)
+            $this->leavePieces($seq);
             $this->decoding++;
             $decoding = true;
             yield $feed;
@@ -900,6 +937,7 @@ final class Generator
             // (round 104) the batcher stops expecting this sequence's caller back at once: unsaid, the others waited for it until its guard
             // (10 to 60 ms) each time a sequence ended
             if (isset($seq) && ($seq->batched ?? false)) $this->project->leave($this->graph);
+            if (isset($seq)) $this->leavePieces($seq);
             if ($failed ?? false) $this->clearSlots([$slot]);
             $this->releaseSlots([$slot]);
         }
@@ -1037,6 +1075,7 @@ final class Generator
                     $this->runInSlot($seq, array_slice($p, $i, $t), 'none');
                     $i += $t;
                 }
+                $this->leavePieces($seq);
                 $pos[$k] = $seq->position;
             }
             $pipe = $this->devicePipelined(null);
@@ -1145,6 +1184,23 @@ final class Generator
         // (round 88) a sequence's inputs and destinations are made once and its scalars written in place: per call only what a row needs (a batched decode
         // built two arrays of about 50 states and three tensors per token)
         $seq->posT[0] = $seq->position;
+        if ($n > 1 && $n <= $this->chunk && $this->embedInGraph && $this->paddedGraph() !== null) {
+            // (compiler round 4, item 0) a prompt's piece padded to a compiled size (padTo()): one plan for its outputs, whatever the piece wants
+            $sz = self::padTo($n, $this->pieceSizes, $this->chunk, $this->cacheLen - $seq->position);
+            $alone = $this->active === 1 && $this->decoding === 0;
+            $t0 = hrtime(true);
+            $this->project->computeInto($this->pgraph, $this->pieceInto($seq), $this->pieceInputs($seq, $tokens, $sz));
+            $ms = (hrtime(true) - $t0) / 1e6;
+            $seq->batchedP = true;   // (leavePieces() when its prompt is done)
+            if (in_array($sz, $this->pieceList, true)) {   // (not a piece near the end of the context, run at its own length)
+                if (!in_array($sz, $this->pieceSizes, true)) $this->pieceSizes[] = $sz;   // (the run compiled it: the chunk, after the graph was made again)
+                if ($alone) $this->pieceTimed($sz, $ms);
+            }
+            if ($this->measureTokens && $sz >= min(self::PIECE, $this->chunkAsked)) $this->measureBatchTokens($sz, $this->pgraph);
+            if ($want === 'logits') $seq->logitsT = $seq->logitsDev->buffer->device->hostAccessible ? $seq->logitsDev : $seq->logitsDev->to(\Buffers\CpuDevice::get());
+            $seq->position += $n;
+            return $want === 'next' ? (int)$seq->nextT[0] : 0;
+        }
         if ($this->embedInGraph && $n === 1) {
             if (!isset($seq->ins)) {
                 $tok = new Buffer(8);
@@ -1195,6 +1251,15 @@ final class Generator
         $seq->batched = true;   // (its caller is expected back with its next call: leave() when it ends)
         $seq->position += $n;
         return $want === 'next' ? (int)$seq->nextT[0] : 0;
+    }
+
+    /** (compiler round 4, item 0) the sequence makes no more padded pieces (its prompt is done): it leaves their graph's dynamic batching */
+    private function leavePieces(object $seq): void
+    {
+        if (($seq->batchedP ?? false) && $this->pgraph !== null) {
+            $seq->batchedP = false;
+            $this->project->leave($this->pgraph);
+        }
     }
 
     private static function scalar(int $v, int $n = 1): Tensor
@@ -1442,6 +1507,9 @@ final class Generator
     private function piece(int $left): int
     {
         $t = min($this->chunk, $left);
+        if ($this->paddedGraph() !== null) {   // (compiler round 4, item 0) any number of tokens: the run pads them (pieceSize())
+            return $this->pauseMs > 0 && $this->decoding > 0 && $t > self::PIECE ? min($t, $this->turnPiece()) : $t;
+        }
         if ($this->bucketed) {
             $p = 1;
             while ($p * 2 <= $t) $p *= 2;
@@ -1449,6 +1517,158 @@ final class Generator
         }
         if ($this->pauseMs > 0 && $this->decoding > 0 && $t > self::PIECE) $t = min($t, $this->turnPiece());   // (no target: the stats are not read)
         return $t === $this->chunk || $t < self::PIECE ? $t : $t - $t % self::PIECE;
+    }
+
+    /**
+     * (compiler round 4, item 0) The size a piece of $n tokens runs as: the smallest of the compiled $sizes and the chunk that is at least $n and
+     * at most $room (the positions left in the sequence's cache: a padded token writes its key there); $n itself when none is (near the end of the
+     * context: a plan of that length). The one place the size is chosen.
+     */
+    public static function padTo(int $n, array $sizes, int $chunk, int $room): int
+    {
+        $best = null;
+        foreach ([$chunk, ...$sizes] as $s) {
+            if ($s >= $n && $s <= $chunk && $s <= $room && ($best === null || $s < $best)) $best = $s;
+        }
+        return $best ?? $n;
+    }
+
+    /** (compiler round 4, item 0) the sizes of padded pieces for a chunk of $chunk tokens in the order they are compiled: $chunk, $chunk/2 ... 2 (a piece of 1 token is the decode step's) */
+    public static function pieceOrder(int $chunk): array
+    {
+        $o = [];
+        for ($s = $chunk; $s >= 2; $s = intdiv($s, 2)) $o[] = $s;
+        return $o;
+    }
+
+    /**
+     * (compiler round 4, item 0) The list $sizes (largest first) less the sizes that are not worth their plan: the first size whose measured pass
+     * is no faster than the next larger one's ($ms: size => ms, measured passes only) is dropped, and every size below it (a smaller piece would pad
+     * to it and take as long). The device is then busy with the weights, not the tokens; the larger size is as fast.
+     */
+    public static function prunedSizes(array $sizes, array $ms): array
+    {
+        for ($i = 1; $i < count($sizes); $i++) {
+            if (isset($ms[$sizes[$i]], $ms[$sizes[$i - 1]]) && $ms[$sizes[$i]] >= $ms[$sizes[$i - 1]]) return array_slice($sizes, 0, $i);
+        }
+        return $sizes;
+    }
+
+    /** (compiler round 4, item 0) the padded step graph of prompt pieces (made again with the step graph), null: none (no padded form, a pipeline, pjrt, embeddings given) */
+    private function paddedGraph(): ?Graph
+    {
+        if ($this->pgraphOf !== $this->graph) {
+            $this->pgraphOf = $this->graph;
+            $this->pgraph = null;
+            $this->pieceSizes = $this->pieceList = $this->pieceRuns = $this->pieceBest = $this->pieceMs = [];
+            $this->pieceListFor = 0;
+            $made = $this->padMade;
+            $this->padMade = null;
+            if ($this->slots > 0 && $this->graph !== null && $this->embedInGraph && !$this->bucketed && !isset($this->where['options']['devices'])
+                && ($g = ($made[0] ?? null) === $this->model && $made[1] === $this->slots ? $made[2] : $this->model->padded($this->cacheLen, true, $this->sampleK, $this->slots)) !== null) {
+                $this->pgraph = $this->side($g->withDimensions(['batch' => $this->slots, 'seq' => $this->seqBound]));
+            }
+        }
+        if ($this->pgraph !== null && $this->pieceListFor !== $this->chunk) {   // (the chunk changed: the list of its sizes; the compiled ones stay)
+            $this->pieceListFor = $this->chunk;
+            $saved = ($f = $this->piecesFile()) && is_file($f) ? json_decode((string)file_get_contents($f), true) : null;
+            $this->pieceList = is_array($saved['sizes'] ?? null) && ($saved['sizes'][0] ?? null) === $this->chunk ? array_map('intval', $saved['sizes']) : self::pieceOrder($this->chunk);
+        }
+        return $this->pgraph;
+    }
+
+    /** (compiler round 4, item 0) the file of the list kept for this program (the model, its numerics, the step graph's form), device and build */
+    private function piecesFile(): ?string
+    {
+        if ($this->pgraph === null) return null;
+        $key = implode('|', [$this->model->tuneKey(), $this->model->numerics, $this->where['backend'], json_encode($this->where['options']), "slots {$this->slots}",
+            "cache {$this->cacheLen}", "sampleK {$this->sampleK}", "chunk {$this->chunk}", phpversion('skein'), \Skein\devices_fingerprint()]);
+        return \Skein\safetensors\Weights::cacheDir() . '/pieces/' . sha1($key) . '.json';
+    }
+
+    /** the inputs of a padded piece of $s tokens ($n valid) of the sequence $seq (its slot and position) */
+    private function pieceInputs(object $seq, array $tokens, int $s): array
+    {
+        $n = count($tokens);
+        return ['positions' => $seq->posT, 'slots' => $seq->slotT, 'tokens' => Buffer::fromString(pack('q*', ...array_pad($tokens, $s, 0)))->view(DType::Int64, [1, $s]),
+            'valid' => self::scalar($n)] + $this->state;
+    }
+
+    /** the outputs of every padded piece (one plan per size: the states in place, the next token, the logits on the device, the top K) */
+    private function pieceInto(object $seq): array
+    {
+        if (!isset($seq->pinto)) {
+            $into = [];
+            foreach ($this->state as $k => $t) $into["out.$k"] = $t;
+            $into['next'] = $seq->nextT;
+            $v = $this->model->vocabSize();
+            $l = (new Buffer(4 * $v))->view(DType::Float32, [1, $v]);
+            $into['logits'] = $seq->logitsDev ??= ($this->device && !$this->device->hostAccessible ? $l->to($this->device) : $l);
+            if ($this->sampleK > 0) {
+                $into['top.values'] = $seq->topV ??= (new Buffer(4 * $this->sampleK))->view(DType::Float32, [1, $this->sampleK]);
+                $into['top.indices'] = $seq->topI ??= (new Buffer(8 * $this->sampleK))->view(DType::Int64, [1, $this->sampleK]);
+            }
+            $seq->pinto = $into;
+        }
+        return $seq->pinto;
+    }
+
+    /** (compiler round 4, item 0) the padded piece of $s tokens compiled (Project::compile(): nothing runs), blocking */
+    private function compileSize(int $s): void
+    {
+        $seq = (object)['position' => 0, 'slotT' => self::scalar(0), 'posT' => self::scalar(0), 'nextT' => self::scalar(0)];
+        $t0 = hrtime(true);
+        $this->project->compile($this->pgraph, $this->pieceInputs($seq, [0], $s), array_keys($this->pieceInto($seq)));
+        $this->pieceCompileMs += (hrtime(true) - $t0) / 1e6;
+        if (!in_array($s, $this->pieceSizes, true)) $this->pieceSizes[] = $s;
+    }
+
+    /**
+     * (compiler round 4, item 0) When the Generator is made (and its pools again): the chunk's padded piece compiled, so a prompt's tail pads to it
+     * until smaller sizes are compiled; with the estimated max_batch_tokens, the compiled plan measures it (measureBatchTokens()), and the chunk it
+     * gives is compiled too. A chunk the device cannot hold is halved, as a run's would be.
+     */
+    private function compileChunk(): void
+    {
+        if ($this->paddedGraph() === null) return;
+        for (;;) {
+            try {
+                $c = $this->chunk;
+                $this->compileSize($c);
+                if ($this->measureTokens) {
+                    $this->measureBatchTokens($c, $this->pgraph);
+                    $this->sync();
+                    if ($this->paddedGraph() !== null && $this->chunk !== $c) $this->compileSize($this->chunk);
+                }
+                return;
+            } catch (\RuntimeException | \ValueError | \Skein\DoesNotFitException $e) {
+                if ($this->chunk < 4 || !self::halvingFits($e)) throw $e;
+                $this->chunk = $this->chunkAsked = intdiv($this->chunk, 2);
+                $this->paddedGraph();
+            }
+        }
+    }
+
+    /**
+     * (compiler round 4, item 0) a padded piece's pass alone took $ms: its time is the least of its passes after its first, once three are timed; the
+     * list pruned by those times, and saved when it changes
+     */
+    private function pieceTimed(int $s, float $ms): void
+    {
+        $this->pieceRuns[$s] = ($this->pieceRuns[$s] ?? 0) + 1;
+        if ($this->pieceRuns[$s] < 2) return;   // (its first pass: weights and buffers moved in, not the plan's time)
+        $this->pieceBest[$s] = min($this->pieceBest[$s] ?? INF, $ms);
+        if ($this->pieceRuns[$s] < 4) return;   // (one pass of a busy device decided nothing: ggml-cpu under load ran a pass of 32 tokens in 20 ms, of 64 in 15)
+        $this->pieceMs[$s] = $this->pieceBest[$s];
+        $kept = self::prunedSizes($this->pieceList, $this->pieceMs);
+        if ($kept === $this->pieceList) return;
+        $this->pieceList = $kept;
+        $this->pieceSizes = array_values(array_intersect($this->pieceSizes, $kept));
+        if ($f = $this->piecesFile()) {
+            @mkdir(dirname($f), 0777, true);
+            @file_put_contents("$f.tmp", json_encode(['sizes' => $kept, 'pass_ms' => $this->pieceMs]));
+            @rename("$f.tmp", $f);
+        }
     }
 
     /** (ternary round 12) the sequences of the pools past their prompt (decoding), and the batcher's pass times by tokens as last read */
@@ -1470,7 +1690,7 @@ final class Generator
         $now = hrtime(true);
         if ($now - $this->passAt > 250_000_000) {
             $this->passMs = [];
-            foreach ($this->project->stats($this->graph)['batching']['pass_ms'] ?? [] as $k => $ms) $this->passMs[(int)$k] = (float)$ms;
+            foreach ($this->project->stats($this->pgraph ?? $this->graph)['batching']['pass_ms'] ?? [] as $k => $ms) $this->passMs[(int)$k] = (float)$ms;   // (the pieces' graph: their passes)
             $this->passAt = $now;
         }
         return self::pieceForPause($this->passMs, $this->chunk, $this->pauseMs);
@@ -1525,6 +1745,7 @@ final class Generator
         if ($this->slots < 1 || $this->bucketed || !$this->prewarmOn || $this->prewarmed || \Skein\waiter() === null || \Fiber::getCurrent() === null) return 0;
         $this->prewarmed = true;
         $made = 0;
+        if ($this->paddedGraph() !== null) return $this->prewarmPieces();
         try {
             if ($this->measureTokens) {   // (the first piece of a prompt measures max_batch_tokens, and so the chunk: the set follows it)
                 if (!$this->prewarmRun(min(self::PIECE, $this->chunk))) return $made;
@@ -1548,6 +1769,35 @@ final class Generator
             // the caller, a cancellation of the fiber (thrown at the waiter) first: prewarmRun() has released the slot. It returned as if done, and a
             // server that stopped prewarm to unload the model went on as if it had ended
             if (!$e instanceof \Skein\DoesNotFitException && !self::halvingFits($e)) throw $e;
+        }
+        return $made;
+    }
+
+    /**
+     * (compiler round 4, item 0) prewarm() of a model with a padded form: the sizes of the list not compiled yet (C/2, C/4 ... 2, or the list kept),
+     * largest first, each compiled (Project::compile(): no run, no slot) only while no sequence is running or waiting, one at a time, and used by the
+     * next prompt as soon as it is there. A compile holds the thread (the fibers wait for it); a request that arrives waits for that one and no more.
+     */
+    private function prewarmPieces(): int
+    {
+        $made = 0;
+        try {
+            for (;;) {
+                while ($this->active > 0 || $this->slotWaiters) {   // (a request is here: wait until the Generator is idle)
+                    if (!$this->waitOnPair($this->idleWaiters, false)) return $made;
+                }
+                if ($this->paddedGraph() === null) return $made;
+                $next = null;
+                foreach ($this->pieceList as $sz) if (!in_array($sz, $this->pieceSizes, true) && $sz <= $this->maxLen) { $next = $sz; break; }
+                if ($next === null) return $made;
+                $this->compileSize($next);
+                $made++;
+                $this->prewarmPlans++;
+                $tmp = [];
+                if (!$this->waitOnPair($tmp, true)) return $made;   // (a turn for the fibers that run now)
+            }
+        } catch (\Throwable $e) {
+            if (!$e instanceof \Skein\DoesNotFitException && !self::halvingFits($e)) throw $e;   // (as prewarm()'s: a size the device cannot hold ends it)
         }
         return $made;
     }

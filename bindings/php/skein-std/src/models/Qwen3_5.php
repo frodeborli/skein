@@ -223,8 +223,15 @@ class Qwen3_5 extends CausalLM
         $eps = (float)($this->config['rms_norm_eps'] ?? 1e-6);
         [$mixed, $z, $b, $a] = $this->gdnInputs($x, $p, $nb, $t, $hv, $dv);                // [1,T,convDim], [1,T,hv,dv], [1,T,hv], [1,T,hv]
         // the short causal convolution over the last K tokens (the state holds K-1 of them), through silu
-        $conv = new CausalConv1d($mixed, $this->stateOf($state, "conv.$l"), new Reshape($this->w($p . 'conv1d.weight'), [$convDim, $ck]), true);   // [1,T,convDim]
+        $convIn = $this->stateOf($state, "conv.$l");
+        $conv = new CausalConv1d($mixed, $convIn, new Reshape($this->w($p . 'conv1d.weight'), [$convDim, $ck]), true);   // [1,T,convDim]
         $newConv = $conv->state;
+        if ($this->validIn !== null) {   // (padded rows: the last K-1 valid inputs of [state; x], row b's from valid[b], as speculative() takes them after m + 1 tokens)
+            $xin = new Permute($mixed, [0, 2, 1]);
+            if ($xin->dtype !== $convIn->dtype) $xin = new Cast($xin, $convIn->dtype);   // (the state's dtype, as the convolution keeps it)
+            $window = new Permute(new Concat([$convIn, $xin], 2), [0, 2, 1]);   // [B, K-1+T, convDim]
+            $newConv = new Permute($this->takeFrom($window, $this->validIn, $ck - 1, $nb, [$convDim]), [0, 2, 1]);   // [B, convDim, K-1]
+        }
         $q = new Reshape(new Slice($conv, [[null, null], [null, null], [0, $keyDim]]), [$nb, $t, $hk, $dk]);
         $k = new Reshape(new Slice($conv, [[null, null], [null, null], [$keyDim, 2 * $keyDim]]), [$nb, $t, $hk, $dk]);
         $v = new Reshape(new Slice($conv, [[null, null], [null, null], [2 * $keyDim, $convDim]]), [$nb, $t, $hv, $dv]);
@@ -232,6 +239,11 @@ class Qwen3_5 extends CausalLM
         $decay = $this->weights->has($this->prefix . $p . 'A') ? $this->weights->converted($this->prefix . $p . 'A', $f) : new Neg(new Exp($this->weights->converted($this->prefix . $p . 'A_log', $f)));
         $dtBias = $this->weights->converted($this->prefix . $p . 'dt_bias', $f);
         $g = $decay * new Softplus($this->cast($a, $f) + $dtBias);                                    // [1,T,hv]
+        if ($this->validIn !== null) {   // a padded token: no decay (g = 0, the log of the decay) and no update (beta = 0): the state goes through unchanged
+            $real = new Reshape($this->validMask($nb, $t), [$nb, $t, 1]);
+            $g = new Where($real, $g, 0.0);
+            $beta = new Where($real, $beta, 0.0);
+        }
         if (($this->config['linear_value_order'] ?? 'grouped') === 'tiled' && $hv !== $hk) {   // value head j reads key head j mod hk: the key heads repeated, one per value head
             $q = new Concat(array_fill(0, intdiv($hv, $hk), $q), 2);
             $k = new Concat(array_fill(0, intdiv($hv, $hk), $k), 2);
@@ -441,6 +453,17 @@ class Qwen3_5 extends CausalLM
     }
 
     /**
+     * (no recipe) a padded token of a row leaves the gated delta rule's state as it is (its decay 1, its update 0: g = 0,
+     * beta = 0, as speculative() treats its rejected drafts), the short convolution's state is the last K-1 valid inputs, a full attention layer's
+     * key and value of a padded token are written past the valid ones (the next run's tokens write over them; the causal mask hides them), and the
+     * logits are the last valid token's
+     */
+    public function padded(int $maxLen, bool $embedInGraph = true, int $sampleK = 0, int $slots = 0): ?Graph
+    {
+        return $this->recipe ? null : $this->decoderWithValid($maxLen, $embedInGraph, $sampleK, $slots);
+    }
+
+    /**
      * decoder() for prompts with images (Generator::generate() with a MultimodalPrompt): the T tokens' embeddings in (embeds [1, T, hidden]: the
      * images' spliced in), their M-RoPE positions rope_positions (Int64 [3, T]: time, row, column) and the position in the caches (position),
      * the states in and out as decoder()'s. The rotary frequency i takes its angle from the component mrope_section gives it: interleaved
@@ -566,9 +589,14 @@ class Qwen3_5 extends CausalLM
         if (!$head) {
             return $this->describe(new Graph($out));
         }
-        if ($sym) {   // the last token only
-            $x = new Take($x, new Reshape($t - 1, [1]), 1);
-            $pending = new Take($pending, new Reshape($t - 1, [1]), 1);
+        if ($sym) {   // the last token only: the last valid one (padded(): validIn)
+            if ($this->validIn !== null) {
+                $x = $this->takeFrom($x, $this->validIn - 1, 1, $this->rows, [$this->hiddenSize()]);
+                $pending = $this->takeFrom($pending, $this->validIn - 1, 1, $this->rows, [$this->hiddenSize()]);
+            } else {
+                $x = new Take($x, new Reshape($t - 1, [1]), 1);
+                $pending = new Take($pending, new Reshape($t - 1, [1]), 1);
+            }
             $t = $slots ? $this->rows : 1;   // (the batch form: one row of logits per sequence)
         }
         [$x] = $this->addNorm($x, $pending, 'norm.weight');

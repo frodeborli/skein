@@ -193,7 +193,9 @@ final class Qwen4Exp extends Qwen3_5
             $of = array_slice($ple['head_offsets'], ($g - 2) * $per, $per);
             $rows[] = new Remainder(new Reshape($mixed, [$nb, $t, 1]), Tensor::fromArray($sl, DType::Int64)) + Tensor::fromArray($of, DType::Int64);   // [B, T, per]
         }
-        $new = new Take($all, new Arange(0, $n - 1) + $t, $ax) - $eos;
+        if ($this->validIn === null) $new = new Take($all, new Arange(0, $n - 1) + $t, $ax) - $eos;
+        elseif ($flat) $new = new Take($all, new Arange(0, $n - 1) + new Reshape($this->validIn, [1]), 0) - $eos;   // (the last n-1 tokens up to the last valid one)
+        else $new = new Reshape($this->takeFrom($all, $this->validIn, $n - 1, $nb, []), [$nb, $n - 1]) - $eos;
         return [count($rows) > 1 ? new Concat($rows, 2) : $rows[0], $flat ? new Reshape($new, [1, $n - 1]) : $new];
     }
 
@@ -247,7 +249,8 @@ final class Qwen4Exp extends Qwen3_5
             $term = new Take($padded, $pos + $i * $dil, 1) * new Reshape(new Slice($w, [[null, null], [$i, $i + 1]]), [1, 1, $hc * $h]);
             $conv = $conv === null ? $term : $conv + $term;
         }
-        $new = $this->writeState($state, 'ple.conv', new Take($padded, new Arange(0, $hist) + $t, 1));
+        $last = $this->validIn === null ? new Take($padded, new Arange(0, $hist) + $t, 1) : $this->takeFrom($padded, $this->validIn, $hist, $nb, [$hc * $h]);   // (the last hist inputs up to the last valid token)
+        $new = $this->writeState($state, 'ple.conv', $last);
         return [$r + $gated + new Reshape(new Silu($conv), [$nb, $t, $hc, $h]), ['ple.conv' => $new]];
     }
 
@@ -262,6 +265,10 @@ final class Qwen4Exp extends Qwen3_5
             $this->slotsIn = $this->positionsIn = null;
         }
     }
+
+    // (compiler round 4, item 0) padded() is Qwen3_5's (the gated delta rule and its convolution); here the n-gram states are the last tokens and
+    // inputs up to the last valid token (ple.prev, ple.conv), the logits the last valid token's; the indexer's raw keys of a padded token are written
+    // past the valid ones (a block is selected only from its last token on: only once real tokens wrote over them)
 
     public function forward(int $seqLen, int $batch = 0): Graph
     {
@@ -320,7 +327,9 @@ final class Qwen4Exp extends Qwen3_5
             foreach ($state as $name => $st) if (str_starts_with($name, 'ik.')) $out["out.$name"] = new SetRows($st, $this->slotsIn, new Take($st, $this->slotsIn, 0));
         }
         // the last token only: a sum with a one-hot row (a take of the last row is the whole of the input for one token: a stage of a placement that holds nothing else is an alias of its input, which the placement refuses)
-        $r = new Sum($r * new Reshape(new Cast(new Equal(new Arange(0, $t), $t - 1), $this->dtype), [1, $t, 1, 1]), 1, true);
+        $last = $this->validIn === null ? new Reshape(new Cast(new Equal(new Arange(0, $t), $t - 1), $this->dtype), [1, $t, 1, 1])
+            : new Reshape(new Cast(new Equal(new Reshape(new Arange(0, $t), [1, $t]), new Reshape($this->validIn - 1, [$nb, 1])), $this->dtype), [$nb, $t, 1, 1]);   // (the last valid token's row)
+        $r = new Sum($r * $last, 1, true);
         [$x] = $this->hcMix($r, 'hc_head.', false);                                    // the output norm
         $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
         $logits = \Skein\tap($this->cast(new Reshape(new MatMul($this->act($x, $headName), new Permute($this->held($headName), [1, 0])), [$nb, $this->vocabSize()]), DType::Float32), 'logits');

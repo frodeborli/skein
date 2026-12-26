@@ -462,7 +462,9 @@ t('project: dynamic batching and slot pools in a project: a Generator with slots
         $m = $p ? $p->load(__DIR__ . '/data/llama-tiny', 'pool', options: $more) : load(__DIR__ . '/data/llama-tiny', project: P(), slots: 3, settings: ['prefer' => 'speed']);
         $g = new Skein\models\Generator($m, 32, $opts);
         [$res] = run_fibers(array_map(fn($k) => fn() => iterator_to_array($g->generate($prompts[$k], 6), false), array_keys($prompts)));
-        return [$res, $g->stats()['batching']];
+        $st = $g->stats();
+        foreach (['passes', 'rows'] as $k) $st['batching'][$k] += $st['pieces']['batching'][$k] ?? 0;   // (compiler round 4, item 0: prompt pieces run, and lease, on the padded graph)
+        return [$res, $st['batching']];
     };
     [$want] = $run(null);
     $p = new Project([$dev => ['budget' => '2G']], prefer: 'accuracy');

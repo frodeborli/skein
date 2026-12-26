@@ -673,7 +673,13 @@ t('round 101: generate() takes the first token from the prompt\'s last chunk (it
     $dir = __DIR__ . '/data/llama-tiny';
     $backend = isset(Skein\backends()['ggml']) ? 'ggml' : 'reference';
     $prompt = [5, 17, 3, 42, 8, 99, 1, 23, 7, 11, 2];
-    $runs = fn(Skein\Project $p) => max([0, ...array_column($p->memory()['graphs'], 'runs')]);   // (the decoder's: a device sampler is a graph of its own, a run a token)
+    // the runs of the graphs that hold the model's states (the decoder's; with slot pools also the padded graph of prompt pieces, compiler round 4,
+    // item 0, over the same pools): a device sampler is a graph of its own, a run a token, with a state of a few bytes
+    $runs = function (Skein\Project $p) {
+        $st = fn(array $gr) => max([0, ...array_column($gr['memory'], 'state')]);
+        $big = max([0, ...array_map($st, $p->memory()['graphs'])]);
+        return array_sum(array_map(fn($gr) => $st($gr) * 2 >= $big ? $gr['runs'] : 0, $p->memory()['graphs']));
+    };
     foreach ([null, 2] as $slots) {
         foreach ([[], ['temperature' => 0.8, 'seed' => 7]] as $sampling) {
             foreach ([4, 512] as $chunk) {   // (4: the prompt in chunks, the last one 3 tokens)
