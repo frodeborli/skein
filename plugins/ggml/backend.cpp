@@ -5208,6 +5208,7 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		for (int a = 0; a < s.ndim; a++) if (s.dims[a] < 0) NOC("philox: unknown dimensions");
 		return true;
 	case SKOP_CAUSAL_CONV1D:   /* ggml_ssm_conv: the taps summed in Float32 (the decomposition rounds after each in the dtype of x) */
+		if (s.noperands == 4) NOC("causal_conv1d over a flat token batch (starts): not lowered on ggml yet (the decomposition)");   /* (compiler 4, item 1+4) */
 		for (int j = 0; j < 3; j++) for (int a = 0; a < p->steps[s.operands[j]].ndim; a++) if (dim(s.operands[j], a) < 0) NOC("causal_conv1d: unknown dimensions");
 		if (!is_floatish(p->steps[s.operands[0]].dtype)) NOC("causal_conv1d of an integer");
 		return true;
@@ -5344,6 +5345,7 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		return true;
 	}
 	case SKOP_ATTENTION_KV: {
+		if (attr_i(s, "varlen", 0)) NOC("attention_kv over a flat token batch (varlen): not lowered on ggml yet (the decomposition)");   /* (compiler 4, item 1+4) */
 		const sk_step &pos = p->steps[s.operands[5]], &kc = p->steps[s.operands[3]];
 		const uint32_t nkv = s.noperands - (attr_i(s, "sinks", 0) ? 1 : 0);   /* (the sinks, a weight, the last operand) */
 		if (attr_i(s, "sinks", 0) && (p->steps[s.operands[s.noperands - 1]].dtype != SK_FLOAT32 || p->steps[s.operands[s.noperands - 1]].ndim != 1)) NOC("attention_kv: the sinks must be Float32 [heads]");
@@ -5376,6 +5378,7 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		return true;
 	}
 	case SKOP_GATED_DELTA_RULE: {
+		if (s.noperands == 7) NOC("gated_delta_rule over a flat token batch (starts): not lowered on ggml yet (the decomposition)");   /* (compiler 4, item 1+4) */
 		if (dim(s.operands[0], 3) != dim(s.operands[2], 3) || dim(s.operands[0], 3) < 1) NOC("gated_delta_rule: ggml's needs dk == dv");
 		{ int64_t d = dim(s.operands[2], 3); if (d != 16 && d != 32 && d != 64 && d != 128) NOC("gated_delta_rule: a head dimension of %lld (ggml-vulkan's kernel has 16, 32, 64, 128)", (long long)d);
 		  if (d % 32) for (const Dev &x : devs) if (x.metal) NOC("gated_delta_rule: a head dimension of %lld (ggml-metal's kernel needs a multiple of 32; claims hold for every device)", (long long)d); }

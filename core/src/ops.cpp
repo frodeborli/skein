@@ -760,7 +760,7 @@ static std::vector<Ref> causal_conv1d_varlen(Dec &b, const std::vector<Ref> &o, 
 	int64_t kk = b.known(b.dim(w, 1), "the number of taps"), k1 = kk - 1;
 	Seqs sq = seqs_of(b, o[3], ns, n);
 	Ref xf = b.reshape(x, { n, c });
-	Ref sf = b.reshape(b.permute(st, { 0, 2, 1 }), { Item(b.mul(ns.opd(), k1)), c });       /* [S * (K-1), C]: state row s * (K-1) + i */
+	Ref sf = b.reshape(b.permute(st, { 0, 2, 1 }), { ns.is_int ? Item(ns.v * k1) : Item(b.mul(ns.e, k1)), c });   /* [S * (K-1), C]: state row s * (K-1) + i */
 	Ref ti = b.iota(1, 0, n);
 	Ref r = b.sub(ti, b.take(sq.st0, sq.seq, 0));                                             /* [N]: the token's place in its sequence */
 	/* the input `rel` places before position `base` of a sequence: x where that is one of its tokens, else its state's entry (K-1) + rel */
