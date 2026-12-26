@@ -34,6 +34,9 @@ $want = (new Project(backend: 'reference'))->compute($g, $in);
 $bad = [];
 foreach (array_filter(Skein\backends()['ggml'], fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc') && !str_starts_with($d, 'ggml-metal')) as $dev) {
     $p = new Project(backend: 'ggml', options: ['device' => $dev]);
+    // (the device started first, by one tiny run: its start is not the table's. Since compiler 4 the device's start makes cuBLAS's handle and
+    // workspace at once, an error instead of ggml's abort on a full card, and cuBLAS's host side is about 18 MB of anonymous memory)
+    $p->compute(new Graph(['z' => new Input('w', DType::Float32, [4]) + 1.0]), ['w' => Tensor::fromArray([1.0, 2.0, 3.0, 4.0], DType::Float32)]);
     $a0 = $anon();
     for ($r = 0; $r < 3; $r++) $got = $p->compute($g, $in);
     $grew = $anon() - $a0;
