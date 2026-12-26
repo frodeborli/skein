@@ -24,6 +24,20 @@ foreach ($flatTargets as $backend) {
         $d = flat_against_slots(__DIR__ . '/data/qwen3_5-tiny', $p, null, $backend !== 'reference' ? ['matmulPrecision' => 'high'] : []);   // (ggml: Float32 products, as ModelsTest's mload())
         check($d <= 1e-4, sprintf('largest difference %.2e', $d));
     });
+    foreach (['llama-tiny' => 'llama.skein', 'qwen3_5-tiny' => 'qwen3_5.skein'] as $tiny => $file) {
+        t("flat batch (compiler 4, item 1+4): the shipped recipe models/llm/$file's flat step (flatDecoder(cfg): attentionFlat, causalConv1dFlat, gatedDeltaRuleFlat) on $tiny gives each sequence the logits the class's slot decoder gives on the reference backend, on $backend", function () use ($backend, $tiny, $file) {
+            $p = $backend === 'reference' ? Skein\internal\reference() : new Skein\Project(backend: 'ggml', options: ['device' => $backend]);
+            $d = flat_against_slots(__DIR__ . "/data/$tiny", $p, null, $backend !== 'reference' ? ['matmulPrecision' => 'high'] : [], null, dirname(__DIR__, 4) . "/models/llm/$file");
+            check($d <= 1e-4, sprintf('largest difference %.2e', $d));
+            // (each layer's flat call is libskein's named operation, not its definition token by token)
+            $m = load(__DIR__ . "/data/$tiny");
+            $named = $m->withRecipe()->recipe()->explain(true)['named'];
+            $types = $m->config['layer_types'] ?? array_fill(0, $m->config['num_hidden_layers'], 'full_attention');
+            $lin = count(array_filter($types, fn($t) => $t === 'linear_attention'));
+            $want = ['attentionFlat' => count($types) - $lin] + ($lin ? ['causalConv1dFlat' => $lin, 'gatedDeltaRuleFlat' => $lin] : []);
+            check(array_intersect_key($named, $want) == $want, 'named: ' . json_encode($named));
+        });
+    }
     t("flat batch (compiler 4, item 1+4): a tiny Gemma 3's flat decoder (local layers with a sliding window of 4, a global one, the sandwich norms) gives each sequence the logits its own slot decoder gives on the reference backend, on $backend", function () use ($backend) {
         $f = sys_get_temp_dir() . '/flat-gemma3-' . getmypid() . '.gguf';
         gemma3_tiny($f);
@@ -84,7 +98,8 @@ foreach ($flatTargets as $backend) {
 // (compiler 4, item 1+4) every builder with a flat decoder through a Generator of slot pools: sequences that come together share the flat batch's
 // passes (prompts and decode steps in one run) and each gets the tokens of its own run on a Generator without slots
 $flatModels = ['llama-tiny' => fn() => __DIR__ . '/data/llama-tiny', 'qwen3_5-tiny' => fn() => __DIR__ . '/data/qwen3_5-tiny', 'gemma3' => 'gemma3_tiny', 'gemma4' => 'gemma4_tiny',
-    'gpt-oss' => 'gptoss_tiny', 'lfm3' => 'lfm3_tiny', 'nemotron-h' => 'nemotronh_tiny'];
+    'gpt-oss' => 'gptoss_tiny', 'lfm3' => 'lfm3_tiny', 'nemotron-h' => 'nemotronh_tiny',
+    'llama.skein' => fn() => __DIR__ . '/data/llama-tiny', 'qwen3_5.skein' => fn() => __DIR__ . '/data/qwen3_5-tiny'];   // (the shipped recipes' flat steps: withRecipe())
 t("flat batch (compiler 4, item 1+4): a Generator of 3 slots over each builder's flat decoder (" . implode(', ', array_keys($flatModels)) . "), on ggml-cpu: 4 sequences of 2 to 11 prompt tokens at once (the fourth waits for a slot) share passes, and each gets the tokens of its run alone", function () use ($flatModels) {
     if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
     $opts = ['backend' => 'ggml', 'device' => 'ggml-cpu:0'];
@@ -97,7 +112,11 @@ t("flat batch (compiler 4, item 1+4): a Generator of 3 slots over each builder's
             $solo = new Skein\models\Generator(load($dir, DType::Float32, project: new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0'])), 64, $opts);
             $want = [];
             foreach ($prompts as $k => $pr) { $solo->reset(); $want[$k] = iterator_to_array($solo->generate($pr, 5), false); }
-            $g = new Skein\models\Generator(load($dir, DType::Float32, project: new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0']), slots: 3), 64, $opts);
+            // (every run returns to its fiber at once, async_min_ns 0: a tiny model's runs are short enough to run synchronously, and a fiber that
+            // never waits lets no other sequence join its passes)
+            $gp = new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0', 'async_min_ns' => 0]);
+            $gm = load($dir, DType::Float32, project: $gp, slots: 3, recipe: str_ends_with($name, '.skein') ? dirname(__DIR__, 4) . "/models/llm/$name" : null);   // (a .skein: a RecipeLM, the recipe alone)
+            $g = new Skein\models\Generator($gm, 64, $opts);
             $got = flat_fibers(array_map(fn($pr) => fn() => iterator_to_array($g->generate($pr, 5), false), $prompts));
             $fl = $g->stats()['flat'] ?? null;
             check($fl !== null && $fl['coalesced_passes'] > 0, "$name: the flat batch's passes of several sequences: " . json_encode($fl));
@@ -106,4 +125,20 @@ t("flat batch (compiler 4, item 1+4): a Generator of 3 slots over each builder's
             if ($f) @unlink($f);
         }
     }
+});
+
+// (compiler 4, item 1+4, regression) a pass's results wake every member's fiber, and the first back used to start the next pass alone: 8 decoding
+// streams ran 2 passes a step (80 passes for 40 steps, 27.8 ms between tokens at 16 streams on the 8B against 13.6 for one pass a step). Before a
+// pass the driver now yields while the sequences the last one gave a result come back (flatGather())
+t('flat batch (compiler 4, item 1+4): 8 sequences decoding together share one pass a step, on ggml-cpu', function () {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
+    $m = load(__DIR__ . '/data/llama-tiny', DType::Float32, project: new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0', 'async_min_ns' => 0]), slots: 8);
+    $g = new Skein\models\Generator($m, 128, ['backend' => 'ggml', 'device' => 'ggml-cpu:0']);
+    [$S, $T] = [8, 40];
+    flat_fibers(array_map(fn($k) => fn() => iterator_to_array($g->generate([1, 2, 3], 2), false), range(0, $S - 1)));   // (the plans made)
+    $a = $g->stats()['flat'];
+    flat_fibers(array_map(fn($k) => fn() => iterator_to_array($g->generate([1 + $k], $T), false), range(0, $S - 1)));
+    $b = $g->stats()['flat'];
+    [$passes, $rows] = [$b['passes'] - $a['passes'], $b['rows'] - $a['rows']];
+    check($rows === $S * $T && $passes <= $T + 4, "$passes passes of $rows sequences for $T steps of $S streams");
 });

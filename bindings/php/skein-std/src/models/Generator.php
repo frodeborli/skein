@@ -468,6 +468,10 @@ final class Generator
     /** @var list<object> */
     private array $flatQueue = [];
     private bool $flatDriving = false;
+    /** @var array<int, true> (compiler 4, item 1+4) the sequences the last pass gave a result, by spl_object_id(), until they queue again (flatGather()) */
+    private array $flatBack = [];
+    /** @var array<int, float> (compiler 4, item 1+4) a flat pass's time in ms by its prompt tokens, measured with sequences decoding (the pause target's) */
+    private array $flatPassMs = [];
     /** passes run and their tokens (stats()) */
     private int $flatPasses = 0;
     private int $flatTokens = 0;
@@ -1446,6 +1450,7 @@ final class Generator
     {
         $req = (object)['seq' => $seq, 'tokens' => $tokens, 'want' => $want, 'done' => 0, 'finished' => false, 'drive' => false, 'pair' => null, 'error' => null, 'result' => 0];
         $this->flatQueue[] = $req;
+        unset($this->flatBack[spl_object_id($seq)]);
         if ($this->flatDriving) {
             $waiter = \Skein\waiter();
             if ($waiter === null || \Fiber::getCurrent() === null) throw new \LogicException('Generator: a sequence joins the flat batch of others only inside a Fiber with a waiter (Skein\setup_async())');
@@ -1465,7 +1470,7 @@ final class Generator
         if (!$req->finished) {   // (it drives: until its own tokens have run, then the driving goes to the first still waiting)
             $this->flatDriving = true;
             try {
-                while (!$req->finished) $this->flatPass();
+                while (!$req->finished) { $this->flatGather(); $this->flatPass(); }
             } finally {
                 $this->flatDriving = false;
                 foreach ($this->flatQueue as $r) if ($r !== $req && !$r->finished) { $this->flatDriving = true; $r->drive = true; if ($r->pair) fwrite($r->pair[1], 'x'); break; }
@@ -1507,12 +1512,37 @@ final class Generator
         return [$in, $into];
     }
 
-    /** (compiler 4, item 1+4) one pass of the flat token batch: the queued sequences' decoding tokens first, then prompt tokens up to the chunk */
+    /**
+     * (compiler 4, item 1+4) Before a pass: the sequences the last pass gave a result are woken, and each queues its next token when its fiber runs.
+     * The driver yields to them (its waiter on a stream readable at once) while they come back, and stops at the first yield that brings none: a
+     * pass then holds every sequence that is ready, not only the first fiber back (8 decoding streams ran 2 passes a step without it)
+     */
+    private function flatGather(): void
+    {
+        $waiter = \Skein\waiter();
+        if ($waiter === null || \Fiber::getCurrent() === null) { $this->flatBack = []; return; }
+        while ($this->flatBack) {
+            $before = count($this->flatBack);
+            $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            fwrite($pair[1], 'x');
+            try { $waiter($pair[0]); } finally { fclose($pair[0]); fclose($pair[1]); }
+            if (count($this->flatBack) >= $before) break;
+        }
+        $this->flatBack = [];   // (one not back yet joins a later pass)
+    }
+
+    /** (compiler 4, item 1+4) one pass of the flat token batch: the queued sequences' decoding tokens first, then prompt tokens up to the chunk; with
+     *  a pause target (pauseMs) and sequences decoding, the prompt tokens whose measured pass is within it (pieceForPause() of the flat passes' times) */
     private function flatPass(): void
     {
         $budget = max(1, min($this->chunk, $this->flatBound - $this->poolRows));
         $members = []; $n = 0;
         foreach ($this->flatQueue as $q) if (!$q->finished && count($q->tokens) - $q->done === 1) { $members[] = [$q, 1]; $n++; }
+        $decode = $n;
+        if ($this->pauseMs > 0 && $decode > 0 && $budget - $decode > self::PIECE) {
+            $budget = $decode + self::pieceForPause($this->flatPassMs, $budget - $decode, $this->pauseMs);
+            $this->passAt = hrtime(true);   // (the pass times are read only with a target)
+        }
         foreach ($this->flatQueue as $q) {
             $left = count($q->tokens) - $q->done;
             if ($q->finished || $left === 1 || $n >= $budget) continue;
@@ -1525,7 +1555,9 @@ final class Generator
         $N = $n <= 16 ? $n : (int)(ceil($n / 16) * 16);   // (counts above 16 in steps of 16: each count's plan is made once)
         try {
             [$in, $into] = $this->flatIo($rows, $N - $n);
+            $t0 = hrtime(true);
             $this->project->computeInto($this->fgraph, $into, $in);
+            if ($this->pauseMs > 0 && $decode > 0 && $n > $decode) $this->flatPassMs[$n - $decode] = (hrtime(true) - $t0) / 1e6;
             $this->flatPasses++;
             $this->flatTokens += $n;
             $this->flatRows += count($members);
@@ -1539,6 +1571,7 @@ final class Generator
                 $q->seq->position += $take;
                 if ($q->done < count($q->tokens)) continue;
                 $q->finished = true;
+                $this->flatBack[spl_object_id($q->seq)] = true;
                 if ($q->want === 'next') $q->result = (int)$next[$j];
                 elseif ($q->want === 'top') {
                     $q->seq->topV = Buffer::fromString(pack('g*', ...$tv[$j]))->view(DType::Float32, [1, $this->sampleK]);
