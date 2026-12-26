@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: feecca6ca35ed1e6b323277fe3c9feb1d0215050 */
+ * Stub hash: 9334bde75244b067528f7109ba3777d2d5f77418 */
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_Reshape___construct, 0, 0, 2)
 	ZEND_ARG_OBJ_TYPE_MASK(0, x, Buffers\\TensorAggregate, MAY_BE_LONG|MAY_BE_DOUBLE|MAY_BE_BOOL|MAY_BE_STRING|MAY_BE_NULL, NULL)
@@ -255,6 +255,7 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_AttentionKv___construct, 0, 0, 8)
 	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, slots, Buffers\\TensorAggregate, 1, "null")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, softcap, IS_DOUBLE, 0, "0.0")
 	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, sinks, Buffers\\TensorAggregate, 1, "null")
+	ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, starts, Buffers\\TensorAggregate, 1, "null")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Skein_GatedDeltaRule___construct, 0, 0, 6)

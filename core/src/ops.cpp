@@ -40,7 +40,7 @@ const NOp &nop(int op)
 		{ "rope", 2, 3, 1, { { "theta", SK_ATTR_FLOAT, 0, true }, { "rotary_dim", SK_ATTR_INT, 0, false }, { "interleaved", SK_ATTR_BOOL, 0, false }, { "attn_factor", SK_ATTR_FLOAT, 1.0, false } } },
 		{ "rope_tables", 3, 3, 1, { { "rotary_dim", SK_ATTR_INT, 0, false }, { "interleaved", SK_ATTR_BOOL, 0, false } } },
 		{ "attention", 3, 5, 1, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "causal", SK_ATTR_BOOL, 0, false }, { "softcap", SK_ATTR_FLOAT, 0, false } } },
-		{ "attention_kv", 6, 8, 3, { { "heads", SK_ATTR_INT, 0, true }, { "kv_heads", SK_ATTR_INT, 0, true }, { "scale", SK_ATTR_FLOAT, AUTO, false }, { "window", SK_ATTR_INT, 0, false }, { "cache_layout", SK_ATTR_INT, 0, false }, { "softcap", SK_ATTR_FLOAT, 0, false }, { "sinks", SK_ATTR_BOOL, 0, false } } },
+		{ "attention_kv", 6, 9, 3, { { "heads", SK_ATTR_INT, 0, true }, { "kv_heads", SK_ATTR_INT, 0, true }, { "scale", SK_ATTR_FLOAT, AUTO, false }, { "window", SK_ATTR_INT, 0, false }, { "cache_layout", SK_ATTR_INT, 0, false }, { "softcap", SK_ATTR_FLOAT, 0, false }, { "sinks", SK_ATTR_BOOL, 0, false }, { "varlen", SK_ATTR_BOOL, 0, false } } },
 		{ "gated_delta_rule", 6, 6, 2, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "l2", SK_ATTR_BOOL, 1, false } } },
 		{ "causal_conv1d", 3, 3, 2, { { "silu", SK_ATTR_BOOL, 0, false } } },
 		{ "matmul_nbits", 3, 4, 1, { { "N", SK_ATTR_INT, 0, true }, { "K", SK_ATTR_INT, 0, true }, { "bits", SK_ATTR_INT, 4, false }, { "block_size", SK_ATTR_INT, 32, false } } },
@@ -246,10 +246,18 @@ bool infer_named(int op, sk_expr *const *in, uint32_t n, AttrList &at, std::vect
 		if (attr_i(at, "window") < 0) { fail(SK_E_VALUE, "attention_kv(): window %" PRId64 " is negative (0: no window)", attr_i(at, "window")); return false; }
 		if (attr_i(at, "cache_layout") != 0 && attr_i(at, "cache_layout") != 1) { fail(SK_E_VALUE, "attention_kv(): cache_layout 0 (heads: [B, Hk, MAX, D]) or 1 (positions: [B, MAX, Hk, D])"); return false; }
 		const bool sk = attr_i(at, "sinks") != 0;   /* the last operand: one sink logit per query head (gpt-oss) */
+		const bool vl = attr_i(at, "varlen") != 0;   /* (compiler 4, item 1+4) the flat token batch: q, k, v [1, N, ..], positions and slots per sequence, its starts */
+		const int64_t core_n = n - (sk ? 1 : 0);
 		if (sk && n < 7) { fail(SK_E_VALUE, "attention_kv(): sinks without the sink operand"); return false; }
-		if (!sk && n == 8) { fail(SK_E_VALUE, "attention_kv(): eight operands without sinks"); return false; }
+		if (vl ? core_n != 8 : core_n > 7) { fail(SK_E_VALUE, vl ? "attention_kv(): varlen takes q, k, v, the caches, positions, slots and starts (and the sinks)" : "attention_kv(): %d operands without sinks or varlen", (int)n); return false; }
+		if (vl) {   /* sequence s: the tokens starts[s] .. starts[s + 1] - 1, from position positions[s] of the slot slots[s] */
+			if (!rank(d, in[5], 1, "the positions (one per sequence)") || !rank(d, in[6], 1, "the slots (one per sequence)") || !rank(d, in[7], 1, "the starts (one per sequence and one past the last)")) return false;
+			for (int j = 5; j < 8; j++) if (in[j]->t.dtype >= 0 && !is_int(in[j]->t.dtype)) { fail(SK_E_TYPE, "attention_kv(): the positions, the slots and the starts must be integers"); return false; }
+			if (dim(in[0], 0) >= 0 && dim(in[0], 0) != 1) { fail(SK_E_SHAPE, "attention_kv(): varlen: q is [1, N, H*D], one row of all the tokens (%" PRId64 " rows)", dim(in[0], 0)); return false; }
+			for (int j = 5; j < 7; j++) if (dim(in[j], 0) >= 0 && dim(in[7], 0) >= 0 && dim(in[j], 0) + 1 != dim(in[7], 0)) { fail(SK_E_SHAPE, "attention_kv(): varlen: %" PRId64 " starts for %" PRId64 " %s (one more starts than sequences)", dim(in[7], 0), dim(in[j], 0), j == 5 ? "positions" : "slots"); return false; }
+		}
 		if (sk && (!rank(d, in[n - 1], 1, "the sinks") || (dim(in[n - 1], 0) >= 0 && dim(in[n - 1], 0) != h))) { fail(SK_E_SHAPE, "attention_kv(): the sinks must be [heads] (%" PRId64 ")", h); return false; }
-		if (n - (sk ? 1 : 0) == 7) {   /* slot pools: the caches [S, ...], per row b a position and a slot */
+		if (!vl && core_n == 7) {   /* slot pools: the caches [S, ...], per row b a position and a slot */
 			if (!rank(d, in[5], 1, "the positions (one per row, with slots)") || !rank(d, in[6], 1, "the slots")) return false;
 			for (int j = 5; j < 7; j++) if (in[j]->t.dtype >= 0 && !is_int(in[j]->t.dtype)) { fail(SK_E_TYPE, "attention_kv(): the positions and the slots must be integers"); return false; }
 			for (int j = 5; j < 7; j++) if (dim(in[j], 0) >= 0 && dim(in[0], 0) >= 0 && dim(in[j], 0) != dim(in[0], 0)) { fail(SK_E_SHAPE, "attention_kv(): %" PRId64 " rows, %" PRId64 " %s", dim(in[0], 0), dim(in[j], 0), j == 5 ? "positions" : "slots"); return false; }
@@ -613,6 +621,49 @@ std::vector<Ref> attention_kv_slots(Dec &b, const std::vector<Ref> &o, const Att
 	return { b.reshape(b.permute(a, { 0, 2, 1, 3 }), { bb, t, Item(h * d) }), b.apply("set_rows", { kp, slots, kc }), b.apply("set_rows", { vp, slots, vc }) };
 }
 
+/* (compiler 4, item 1+4) attention_kv over a flat token batch (FlashAttention's varlen, vLLM's flat batch): q, k, v [1, N, ..], the caches pools
+ * [S', Hk, MAX, D] (or [S', MAX, Hk, D]); sequence s is the tokens starts[s] .. starts[s + 1] - 1, from position positions[s] of the slot slots[s].
+ * Its slot's cache takes its keys and values at positions[s] .., each token attends causally over its own sequence's cache up to its position.
+ * The reference: the rows' caches written as attention_kv_slots's, then every token a row of one query over its sequence's cache */
+static std::vector<Ref> attention_kv_varlen(Dec &b, const std::vector<Ref> &o, const AttrList &at)
+{
+	const Ref &q = o[0], &k = o[1], &v = o[2], &kp = o[3], &vp = o[4], &slots = o[6];
+	Items qd = b.dims(q), cd = b.dims(kp), sd = b.dims(o[5]);
+	int64_t h = attr_i(at, "heads"), hk = attr_i(at, "kv_heads"), d = b.known(qd[2], "the feature dimension of q") / h;
+	bool bypos = attr_i(at, "cache_layout") == 1;
+	Item n = qd[1], ns = sd[0], mx = bypos ? cd[1] : cd[2];
+	Ref pos = b.cast(o[5], SK_INT64), st = b.cast(o[7], SK_INT64);
+	Ref st0 = b.slice(st, { bld::Range{ bld::Bound((int64_t)0), bld::Bound(ns), 1 } }), st1 = b.slice(st, { bld::Range{ bld::Bound((int64_t)1), bld::Bound(), 1 } });   /* [S]: each sequence's first token, and one past its last */
+	/* the caches: entry m of sequence s takes token starts[s] + m - positions[s], where that is one of its tokens */
+	Ref p = b.reshape(pos, { ns, 1 });
+	Ref rel = b.sub(b.iota(2, 1, mx), p);                                                            /* [S, MAX] */
+	Ref inw = b.bin("bitwise_and", b.less((int64_t)-1, rel), b.less(rel, b.reshape(b.sub(st1, st0), { ns, 1 })));
+	Ref src = b.add(b.reshape(st0, { ns, 1 }), b.where(inw, rel, (int64_t)0));                        /* [S, MAX]: its token of the N */
+	auto write = [&](const Ref &x, const Ref &pool) {
+		Ref c = b.take(pool, slots, 0);
+		Ref g = b.take(b.reshape(x, { n, hk, d }), b.where(inw, src, (int64_t)0), 0);                    /* [S, MAX, Hk, D] */
+		if (!bypos) g = b.permute(g, { 0, 2, 1, 3 });
+		Ref m = bypos ? b.reshape(inw, { ns, mx, 1, 1 }) : b.reshape(inw, { ns, 1, mx, 1 });
+		return b.where(m, g, c);
+	};
+	Ref kc = write(k, kp), vc = write(v, vp);
+	/* every token: its sequence (the starts after the first at or before it), its position */
+	Ref ti = b.iota(1, 0, n);                                                                            /* [N] */
+	Ref seq = b.sum1(b.cast(b.less(b.reshape(ti, { n, 1 }), b.reshape(st1, { 1, ns })) , SK_INT64), 1, false);   /* [N]: the sequences that end after it */
+	seq = b.sub(ns.opd(), seq);   /* (its sequence: those that end at or before it) */
+	Ref tpos = b.add(b.take(pos, seq, 0), b.sub(ti, b.take(st0, seq, 0)));                              /* [N] */
+	Ref kh = b.take(bypos ? b.permute(kc, { 0, 2, 1, 3 }) : kc, seq, 0), vh = b.take(bypos ? b.permute(vc, { 0, 2, 1, 3 }) : vc, seq, 0);   /* [N, Hk, MAX, D] */
+	Ref qp = b.reshape(tpos, { n, 1, 1, 1 }), km = b.iota(4, 3, mx);
+	Ref mask = b.less(qp, km);                                                                           /* [N, 1, 1, MAX] */
+	if (int64_t w = attr_i(at, "window")) mask = b.bin("bitwise_or", mask, b.less(km, b.sub(qp, w - 1)));
+	Ref q4 = b.reshape(q, { n, h, 1, d });
+	std::vector<sk_attr> sa{ Builder::a_float("scale", attr_f(at, "scale")), Builder::a_float("softcap", attr_f(at, "softcap")) };
+	std::vector<bld::Opd> ao{ q4, kh, vh, mask };
+	if (attr_i(at, "sinks")) ao.push_back(o.back());
+	Ref a = b.apply("attention", ao, sa);                                                                /* [N, H, 1, D] */
+	return { b.reshape(a, { Item(1), n, Item(h * d) }), b.apply("set_rows", { kp, slots, kc }), b.apply("set_rows", { vp, slots, vc }) };
+}
+
 std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const AttrList &at)
 {
 	switch (op) {
@@ -781,6 +832,7 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		return { b.where(b.reshape(any, cs), b.take(ext, b.maximum(j, (int64_t)0), 0), pool) };
 	}
 	case SKOP_ATTENTION_KV: {
+		if (attr_i(at, "varlen")) return attention_kv_varlen(b, o, at);
 		if (o.size() - (attr_i(at, "sinks") ? 1 : 0) > 6) return attention_kv_slots(b, o, at);
 		const Ref &q = o[0], &k = o[1], &v = o[2], &kc = o[3], &vc = o[4], &pos = o[5];
 		Items qd = b.dims(q), cd = b.dims(kc);

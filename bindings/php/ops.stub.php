@@ -912,7 +912,7 @@ final class Attention extends Operation
  */
 final class AttentionKv extends Operation
 {
-    public function __construct(\Buffers\TensorAggregate|string|null $q, \Buffers\TensorAggregate|string|null $k, \Buffers\TensorAggregate|string|null $v, \Buffers\TensorAggregate|string|null $kCache, \Buffers\TensorAggregate|string|null $vCache, \Buffers\TensorAggregate|string|null $position, int $heads, int $kvHeads, ?float $scale = null, int $window = 0, string $cacheLayout = 'heads', \Buffers\TensorAggregate|null $slots = null, float $softcap = 0.0, \Buffers\TensorAggregate|null $sinks = null) {}
+    public function __construct(\Buffers\TensorAggregate|string|null $q, \Buffers\TensorAggregate|string|null $k, \Buffers\TensorAggregate|string|null $v, \Buffers\TensorAggregate|string|null $kCache, \Buffers\TensorAggregate|string|null $vCache, \Buffers\TensorAggregate|string|null $position, int $heads, int $kvHeads, ?float $scale = null, int $window = 0, string $cacheLayout = 'heads', \Buffers\TensorAggregate|null $slots = null, float $softcap = 0.0, \Buffers\TensorAggregate|null $sinks = null, \Buffers\TensorAggregate|null $starts = null) {}
 }
 
 /**
