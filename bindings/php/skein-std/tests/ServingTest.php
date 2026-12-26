@@ -355,3 +355,34 @@ t('generator: the device loop is taken exactly where the device defers runs', fu
         if ($d['kind'] === 'cpu') check(!$loop, "{$d['name']}: a CPU device does not defer");
     }
 });
+
+/* (cleanup 5 fix 2) a one-device Generator's sizing probe is placed on the device alone, as its step graph is; the host joins only where the device
+ * cannot place it. Placed over the device and the host, the whole one-token probe went to the host wherever a run there is cheaper (black: ggml-cpu
+ * 4.3 us a run against ggml-cuda's 10 us), the device had no figures and max_batch_tokens was 64. Here a child process with a device profile that
+ * makes the host fast and every other device slow */
+t('generator: the sizing probe of one device stays on it when the host looks faster', function () {
+    $dev = null;
+    foreach (Skein\devices() as $d) if ($d['backend'] === 'ggml' && $d['kind'] === 'gpu') { $dev = $d['name']; break; }
+    if ($dev === null || !in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: needs a ggml GPU and ggml-cpu)\n"; return; }
+    $dir = sys_get_temp_dir() . '/skein-sizing-' . getmypid(); @mkdir($dir);
+    $fast = ['run_overhead_us' => 0.01, 'op_latency_us' => 0.01, 'bw_gbps' => 100000, 'matmul_gflops' => ['f32' => 1e7, 'f16' => 1e7, 'i8' => 1e7], 'link_gbps' => 0];
+    $slow = ['run_overhead_us' => 100000, 'op_latency_us' => 1000, 'bw_gbps' => 1, 'matmul_gflops' => ['f32' => 1, 'f16' => 1, 'i8' => 1], 'link_gbps' => 1];
+    $devs = [];
+    foreach (Skein\devices() as $d) $devs["{$d['backend']}:{$d['name']}"] = ['kind' => $d['name'], 'label' => "{$d['backend']} {$d['name']}", 'memory_bytes' => $d['memory_bytes'], 'unified' => $d['host_accessible']]
+        + ($d['backend'] === 'ggml' && $d['name'] === 'ggml-cpu:0' ? $fast : $slow);
+    file_put_contents("$dir/profile.json", json_encode(['version' => 1, 'created' => '2026-12-26T00:00:00+00:00', 'mode' => 'quick', 'fingerprint' => '', 'devices' => $devs]));
+    file_put_contents("$dir/child.php", '<?php require ' . var_export(dirname(__DIR__) . '/vendor/autoload.php', true) . ';
+        $m = Skein\models\load(' . var_export(__DIR__ . '/data/qwen3_5-tiny', true) . ', project: new Skein\Project([' . var_export($dev, true) . '], backend: "ggml"), slots: 2);
+        $g = new Skein\models\Generator($m, 256, ["backend" => "ggml", "device" => ' . var_export($dev, true) . ']);
+        $z = $g->memory()["sizing"];
+        echo json_encode(["devices" => array_keys($z["devices"]), "max_batch_tokens" => $z["max_batch_tokens"]]);');
+    $args = explode("\0", rtrim((string)file_get_contents('/proc/self/cmdline'), "\0"));
+    $php = [];
+    for ($i = 1; $i < count($args) && !str_ends_with($args[$i], '.php'); $i++) $php[] = escapeshellarg($args[$i]);
+    $out = (string)shell_exec('env SKEIN_PROFILE=' . escapeshellarg("$dir/profile.json") . ' SKEIN_CACHE_DIR=' . escapeshellarg($dir) . ' ' . escapeshellarg(PHP_BINARY) . ' ' . implode(' ', $php) . ' ' . escapeshellarg("$dir/child.php") . ' 2>&1');
+    array_map('unlink', glob("$dir/*")); @rmdir($dir);
+    $r = json_decode(substr($out, (int)strrpos($out, '{"devices"')), true);
+    check(is_array($r), 'the child ran: ' . substr($out, -400));
+    check(($r['devices'] ?? null) === ["ggml:$dev"], "the probe's figures are the device's: " . json_encode($r['devices'] ?? null));
+    check(($r['max_batch_tokens'] ?? 0) > 64, 'above the floor: ' . ($r['max_batch_tokens'] ?? 'none'));
+});

@@ -594,17 +594,19 @@ final class Generator
     private function sizing(int|string|null $setting, string $backend, array $opts): array
     {
         if (!isset($opts['devices']) && $this->device === null) return ['slots' => $setting === null || $setting === 'auto' ? 1 : (int)$setting, 'max_batch_tokens' => 4096, 'stages' => 1];
-        // (one device: placed over it and the host, which takes what the device's backend does not run, as the step graph's own plan does; the
-        // device's figures alone count. A placement, so that the project's budget on the device is its cap. The reference backend only where those
-        // two cannot place the step graph (an integer hash's product, which a run gives the lookup front): listed always, it was a target the step
-        // graph never has, and with device speeds that made a one-token run cheaper there (ggml-cpu's run cost learned under load, 6.7 ms) the
-        // one-token probe went to reference:cpu, the device had no figures and max_batch_tokens fell to its floor of 64 for every model)
+        // (one device: placed on it alone, as the step graph's own plan is; the host, then the reference backend, join only where the device cannot
+        // place it (an integer hash's product, which a run gives the lookup front). A placement, so that the project's budget on the device is its
+        // cap. Any other target listed from the start takes the whole one-token probe wherever a run there is cheaper, the device has no figures and
+        // max_batch_tokens falls to its floor of 64: reference:cpu under a ggml-cpu run cost learned under load (6.7 ms; cleanup 5 fix), and on
+        // black ggml-cpu itself, whose run costs 4.3 us against ggml-cuda's 10 us (cleanup 5 fix 2)
         $place = $opts;
         $only = null;
+        $wider = [];
         if (!isset($place['devices'])) {
             $only = $backend . ':' . $this->device->name;
             $host = in_array('ggml-cpu:0', \Skein\backends()['ggml'] ?? [], true) ? 'ggml:ggml-cpu:0' : 'reference:cpu';
-            $place['devices'] = array_values(array_unique([$only, $host]));
+            $place['devices'] = [$only];
+            $wider = array_values(array_diff(array_unique([$host, 'reference:cpu']), [$only]));
             unset($place['device']);
         }
         // (the project's own settings too: its prefer and precisions decide the numerics and the decompositions, so what each device runs)
@@ -645,13 +647,15 @@ final class Generator
             }
             return $dev;
         };
-        try {
-            $one = $per($probe(1));
-        } catch (\ValueError $e) {
-            if ($only === null || !preg_match('/No target of the placement can run|cannot run this graph/', $e->getMessage())) throw $e;   // (what the device and the host do not run)
-            $place['devices'][] = 'reference:cpu';
-            [$tmp, $tmpFree] = $made($place);
-            $one = $per($probe(1));
+        for (;;) {
+            try {
+                $one = $per($probe(1));
+                break;
+            } catch (\ValueError $e) {
+                if ($only === null || !$wider || !preg_match('/No target of the placement can run|cannot run this graph/', $e->getMessage())) throw $e;   // (what the targets so far do not run)
+                $place['devices'][] = array_shift($wider);
+                [$tmp, $tmpFree] = $made($place);
+            }
         }
         $freeOf = array_map(fn($d) => $d['available'], $per($probe(1, $tmpFree)));   // (per device: what it has for a plan without the caps)
         $n = max(2, min(64, $this->cacheLen));
