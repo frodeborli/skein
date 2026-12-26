@@ -21,10 +21,14 @@ class Weights
     private ?array $names = null;
     /** @var array<string, Tensor> */
     private array $cache = [];
+    /** (issue #31) cacheDir() when the weights were opened: derived() keeps its files there, also when a graph is made after the load, the
+     * environment changed since (a server that sets SKEIN_STD_CACHE_DIR around a model's load) */
+    private string $cacheDir;
 
     /** @param string $path a .safetensors file, or a directory with model.safetensors or model.safetensors.index.json; $entries: the directory of another file (a subclass) */
     public function __construct(public readonly string $path, ?array $entries = null)
     {
+        $this->cacheDir = self::cacheDir();
         if ($entries !== null) {
             $this->entries = $entries;
             $this->metadata = [];
@@ -358,7 +362,7 @@ class Weights
      */
     public function derived(string $name, string $kind, int $bytes, callable $make, bool $stored = false): Buffer
     {
-        $dir = self::cacheDir();
+        $dir = $this->cacheDir;
         $e = $this->entries[$name] ?? throw new \OutOfBoundsException("No tensor '$name' in {$this->path}");
         // kept from 4 KB up: the zero points of a 4-bit layer are under 1 MB, and repacking them for every layer took 80% of building a 27B graph (17 s)
         if ($bytes < 4096 || (!is_dir($dir) && !@mkdir($dir, 0777, true) && !is_dir($dir))) {

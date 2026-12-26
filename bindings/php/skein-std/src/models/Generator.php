@@ -103,6 +103,9 @@ final class Generator
      * (prunedSizes()); the list kept is saved per program, device and build in skein-std's cache dir, and a later Generator compiles that list.
      */
     private ?Graph $pgraph = null;
+    /** (issue #31) skein-std's cache directory when the Generator was made: the list of piece sizes is read from it then and written to it later
+     * (prunedSizes() after timed passes), also when the environment changed since (a server that sets SKEIN_STD_CACHE_DIR around a model's load) */
+    private string $cacheDir;
     /** the step graph the padded graph was made beside (made again with it); the padded graph initSlots() made for its model and slots (used once) */
     private ?Graph $pgraphOf = null;
     private ?array $padMade = null;
@@ -224,6 +227,7 @@ final class Generator
         if (isset($options['slots'])) {
             throw new \InvalidArgumentException("slots is a setting of the model: Skein\\models\\load(..., slots: n), Project::load(..., options: ['slots' => n])");
         }
+        $this->cacheDir = \Skein\safetensors\Weights::cacheDir();
         $this->source = $model;
         $this->project = $model->project();
         if (!isset($options['_trial'])) $options = $this->measuredPlacement($model, $maxLen, $options);
@@ -1586,7 +1590,7 @@ final class Generator
         if ($this->pgraph === null) return null;
         $key = implode('|', [$this->model->tuneKey(), $this->model->numerics, $this->where['backend'], json_encode($this->where['options']), "slots {$this->slots}",
             "cache {$this->cacheLen}", "sampleK {$this->sampleK}", "chunk {$this->chunk}", phpversion('skein'), \Skein\devices_fingerprint()]);
-        return \Skein\safetensors\Weights::cacheDir() . '/pieces/' . sha1($key) . '.json';
+        return $this->cacheDir . '/pieces/' . sha1($key) . '.json';
     }
 
     /** the inputs of a padded piece of $s tokens ($n valid) of the sequence $seq (its slot and position) */

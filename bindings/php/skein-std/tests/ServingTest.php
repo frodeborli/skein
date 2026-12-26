@@ -157,6 +157,40 @@ t('generator: a padded piece plans its values for one sequence, whatever the slo
     }
 });
 
+/* (issue #31) a server keeps each model's cache in its own directory by setting SKEIN_STD_CACHE_DIR around the load and the Generator: the
+ * list of piece sizes pruned later (during a request, the variable unset or another model's) is written where the Generator read it, and so are
+ * the weights' derived bytes of a graph made after the load. Before, both asked the environment at each use: the pruned list went to the other
+ * directory, the next load did not find it */
+t('generator: the cache directory of the load is kept for what is written later (pruned piece sizes, derived weights) (ggml-cpu)', function () {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
+    $was = getenv('SKEIN_STD_CACHE_DIR');
+    $base = sys_get_temp_dir() . '/skein-issue31-' . getmypid();
+    [$a, $b] = ["$base/a", "$base/b"];
+    $files = function (string $d) { return is_dir($d) ? array_values(array_filter(iterator_to_array(new RecursiveIteratorIterator(new RecursiveDirectoryIterator($d, FilesystemIterator::SKIP_DOTS))), fn($f) => $f->isFile())) : []; };
+    $make = function () {
+        $m = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', project: new Skein\Project(['ggml-cpu:0'], backend: 'ggml'), slots: 2);
+        return new Skein\models\Generator($m, 400, ['backend' => 'ggml', 'device' => 'ggml-cpu:0', 'prefillChunk' => 128, 'prewarm' => false]);
+    };
+    $list = fn(Skein\models\Generator $g) => (fn() => $this->pieceList)->call($g);
+    try {
+        putenv("SKEIN_STD_CACHE_DIR=$a");
+        $g = $make();
+        $w = new Skein\safetensors\Weights(__DIR__ . '/data/qwen3_5-tiny/model.safetensors');
+        putenv("SKEIN_STD_CACHE_DIR=$b");   // (the server's next model, or none)
+        $full = $list($g);
+        (function () { for ($i = 0; $i < 4; $i++) { $this->pieceTimed(128, 10.0); $this->pieceTimed(64, 12.0); } })->call($g);   // 64 no faster than 128: pruned
+        $w->converted('lm_head.weight', Buffers\DType::Float16);   // (32 KB: kept in the cache)
+        check($list($g) === [128] && count($full) > 1, 'the list pruned to [128] from ' . json_encode($full) . ': ' . json_encode($list($g)));
+        check($files($b) === [], 'nothing written to the directory set after the load: ' . json_encode(array_map(fn($f) => $f->getPathname(), $files($b))));
+        check(count(array_filter($files($a), fn($f) => str_contains($f->getPathname(), '/pieces/'))) === 1, 'the pruned list is in the load\'s directory');
+        putenv("SKEIN_STD_CACHE_DIR=$a");
+        check($list($make()) === [128], 'a Generator made again with that directory reads the pruned list: ' . json_encode($list($make())));
+    } finally {
+        $was === false ? putenv('SKEIN_STD_CACHE_DIR') : putenv("SKEIN_STD_CACHE_DIR=$was");
+        exec('rm -rf ' . escapeshellarg($base));
+    }
+});
+
 t('generator: prewarm() yields to a request: it waits for the Generator to be idle, and goes on after (ggml-cpu)', function () use ($prewarmLoop, $prewarmGen) {
     if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
     $g = $prewarmGen();
