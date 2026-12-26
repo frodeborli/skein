@@ -10,6 +10,7 @@ extern char **environ;   /* (POSIX: declared by no header on macOS) */
 #include "kernel.h"
 #include <algorithm>
 #include <set>
+#include <deque>
 #include <unordered_set>
 #include <functional>
 #include <cstddef>
@@ -2111,52 +2112,64 @@ static bool time_bounds(BackendRec *be, Policy pol, const std::string &device, B
 	return ok;
 }
 
-KCost kernel_measure(BackendRec *be, const sk_program *p, uint32_t i, const sk_expr *x, const std::string &device, std::string &fail_at)
+/* (compiler 4, item ii) what kernel_measure() reads of the program, copied: a measurement refused under load is kept with it (Pending) and timed
+ * later, when the program may be gone. Per operand: 0 the expression itself (a captured tensor or a constant), 1 a size of a value of type t,
+ * 2 a value of type t */
+struct KIn { size_t nres = 0; std::vector<int> mode; std::vector<Type> t; };
+static bool kin_of(const sk_program *p, uint32_t i, const sk_expr *x, KIn &k, std::string &fail_at)
+{
+	const sk_step &s = p->steps[i];
+	const sk_attr *re = kstep_attr(s, "row_elems");
+	if (!re || re->kind != SK_ATTR_INTS || x->n != s.noperands) { fail_at = "its step's operands"; return false; }
+	k.nres = re->u.ints.count;
+	for (uint32_t j = 0; j < x->n; j++) {
+		const sk_expr *u = x->in[j];
+		Type t;
+		if (u->n == 0 && u->op != SKOP_INPUT) { k.mode.push_back(0); k.t.push_back(t); continue; }
+		const sk_step &os = p->steps[s.operands[j]];
+		const bool dim = os.kind == SK_STEP_OP && os.op == SKOP_DIM && os.noperands == 1 && u->n == 1;
+		const sk_step &ts = dim ? p->steps[os.operands[0]] : os;
+		t.dtype = ts.dtype; t.ndim = ts.ndim;
+		bool ok = ts.dtype >= 0 && ts.ndim >= 0 && ts.ndim <= MAX_NDIM;
+		for (int a = 0; ok && a < ts.ndim; a++) { t.dims[a] = ts.dims[a]; if (ts.dims[a] < 0) ok = false; }
+		if (!ok) { fail_at = "operand " + std::to_string(j) + (dim ? ": a size not known" : " of sizes not known"); return false; }
+		k.mode.push_back(dim ? 1 : 2); k.t.push_back(t);
+	}
+	return true;
+}
+static Policy policy_of_prog(const sk_program *p)
+{
+	Policy pol;
+	pol.prio = p->prefer; pol.prec = p->matmul_precision; pol.det = p->deterministic; pol.fused = p->fused_kernels; pol.num = p->numerics; pol.device = p->device ? p->device : "";
+	return pol;
+}
+
+KCost kernel_measure(BackendRec *be, const KIn &kin, const sk_expr *x, const Policy &pol, const std::string &device, std::string &fail_at)
 {
 	KCost c;
-	const sk_step &s = p->steps[i];
 	sk_context *ctx = x->ctx;
-	const sk_attr *re = kstep_attr(s, "row_elems");
-	if (!re || re->kind != SK_ATTR_INTS || x->n != s.noperands) { fail_at = "its step's operands"; return c; }
 	std::vector<sk_expr *> ins, roots;
 	std::unique_ptr<Bound> bk, bd;
 	Bound *eb[2] = { nullptr, nullptr };
 	bool ok = true;
-	/* the operands: a captured tensor or a constant as it is (the plan holds it as the model's plan does), a computed value an input of its size */
+	/* the operands: a captured tensor or a constant as it is (the plan holds it as the model's plan does), a computed value an input of its size;
+	 * (a size of one of the program's values, which a reshape of the decomposition takes its sizes from: the size of an input of that value's
+	 * sizes, so that the plans know it as the model's plan does) */
 	for (uint32_t j = 0; j < x->n && ok; j++) {
 		sk_expr *u = x->in[j];
-		if (u->n == 0 && u->op != SKOP_INPUT) { ins.push_back(retain(u)); continue; }
-		const sk_step &os = p->steps[s.operands[j]];
-		/* (a size of one of the program's values, which a reshape of the decomposition takes its sizes from: the size of an input of that
-		 * value's sizes, so that the plans know it as the model's plan does) */
-		if (os.kind == SK_STEP_OP && os.op == SKOP_DIM && os.noperands == 1 && u->n == 1) {
-			const sk_step &ds = p->steps[os.operands[0]];
-			Type t;
-			t.dtype = ds.dtype; t.ndim = ds.ndim;
-			if (ds.dtype < 0 || ds.ndim < 0 || ds.ndim > MAX_NDIM) ok = false;
-			for (int a = 0; ok && a < ds.ndim; a++) { t.dims[a] = ds.dims[a]; if (ds.dims[a] < 0) ok = false; }
-			if (!ok) { fail_at = "operand " + std::to_string(j) + ": a size not known"; break; }
-			sk_expr *in = expr_new(ctx, SKOP_INPUT, t, nullptr, 0, nullptr, 0, 0);
-			in->name = strdup(("kd" + std::to_string(j)).c_str());
-			std::vector<sk_expr *> one{ in };
-			sk_expr *d = rebuild(ctx, u, one);
-			release(in);
-			if (!d) { ok = false; fail_at = "operand " + std::to_string(j) + ": its size"; break; }
-			ins.push_back(d);
-			continue;
-		}
-		Type t;
-		t.dtype = os.dtype; t.ndim = os.ndim;
-		if (os.dtype < 0 || os.ndim < 0 || os.ndim > MAX_NDIM) ok = false;
-		for (int a = 0; ok && a < os.ndim; a++) { t.dims[a] = os.dims[a]; if (os.dims[a] < 0) ok = false; }
-		if (!ok) { fail_at = "operand " + std::to_string(j) + " of sizes not known"; break; }
-		sk_expr *in = expr_new(ctx, SKOP_INPUT, t, nullptr, 0, nullptr, 0, 0);
-		in->name = strdup(("k" + std::to_string(j)).c_str());
-		ins.push_back(in);
+		if (kin.mode[j] == 0) { ins.push_back(retain(u)); continue; }
+		sk_expr *in = expr_new(ctx, SKOP_INPUT, kin.t[j], nullptr, 0, nullptr, 0, 0);
+		in->name = strdup(((kin.mode[j] == 1 ? "kd" : "k") + std::to_string(j)).c_str());
+		if (kin.mode[j] == 2) { ins.push_back(in); continue; }
+		std::vector<sk_expr *> one{ in };
+		sk_expr *d = rebuild(ctx, u, one);
+		release(in);
+		if (!d) { ok = false; fail_at = "operand " + std::to_string(j) + ": its size"; break; }
+		ins.push_back(d);
 	}
 	sk_expr *y = ok ? rebuild(ctx, x, ins) : nullptr;
 	if (ok && !y) fail_at = std::string("the kernel's node: ") + (last_error()->message ? last_error()->message : "");
-	for (size_t k = 0; y && k < re->u.ints.count; k++) {
+	for (size_t k = 0; y && k < kin.nres; k++) {
 		sk_expr *r = nullptr;
 		if (sk_expr_result(y, k, &r) != SK_OK || !r) { ok = false; break; }
 		/* (the program's result is one element of each: a model reads a kernel's results where they are, and so does the reader of the
@@ -2176,8 +2189,6 @@ KCost kernel_measure(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
 		if (bk) { std::set<const sk_expr *> nodes{ y }; bd.reset(bound_expand(ctx, bk.get(), nodes)); }
 	}
 	if (bk && bd) {
-		Policy pol;
-		pol.prio = p->prefer; pol.prec = p->matmul_precision; pol.det = p->deterministic; pol.fused = p->fused_kernels; pol.num = p->numerics; pol.device = p->device ? p->device : "";
 		eb[0] = for_backend(ctx, bk.get(), be, false, pol, nullptr, false);
 		eb[1] = for_backend(ctx, bd.get(), be, false, pol, nullptr, false);
 		ok = eb[0] && eb[1] && fused_kernels_in(eb[0]) == 1 && fused_kernels_in(eb[1]) == 0;
@@ -2218,7 +2229,7 @@ int acost_best(const ACost &c)
 	for (int w = 1; w < 3; w++) if (c.t[w] > 0 && c.t[0] > 0 && c.t[w] < 0.95 * c.t[0] && (!best || c.t[w] < c.t[best])) best = w;
 	return best;
 }
-ACost attention_measure(BackendRec *be, const sk_program *p, const sk_expr *x, const int64_t *qd, const int64_t *kd, const int64_t *vd, const std::string &device, std::string &fail_at)
+ACost attention_measure(BackendRec *be, const Policy &pol, const sk_expr *x, const int64_t *qd, const int64_t *kd, const int64_t *vd, const std::string &device, std::string &fail_at)
 {
 	ACost c;
 	sk_context *ctx = x->ctx;
@@ -2255,8 +2266,6 @@ ACost attention_measure(BackendRec *be, const sk_program *p, const sk_expr *x, c
 	std::unique_ptr<Bound> b[6];
 	Bound *eb[6] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
 	int which[6], n = 0;
-	Policy pol;
-	pol.prio = p->prefer; pol.prec = p->matmul_precision; pol.det = p->deterministic; pol.fused = p->fused_kernels; pol.num = p->numerics; pol.device = p->device ? p->device : "";
 	bool unformed = false;
 	for (int ci = 0; root && ci < (int)cands.size(); ci++) {
 		const int w = cands[(size_t)ci].w;
@@ -2299,6 +2308,78 @@ ACost attention_measure(BackendRec *be, const sk_program *p, const sk_expr *x, c
 	return c;
 }
 } // namespace
+
+std::atomic<uint64_t> g_timed{0};   /* the measurements made (kernel_measure(), attention_measure() whose time was kept) */
+/* a measurement's answer kept: in <cache>/kernels/<hash>.cost (written whole, then renamed) and, for attention, in the process (kernels: the caller) */
+static void cost_file(const std::string &path, const std::string &text)
+{
+	const std::string dir = path.substr(0, path.rfind('/'));
+	mkdir(std::string(host_cache_dir()).c_str(), 0777);
+	mkdir(dir.c_str(), 0777);
+	std::string tmp = path + ".tmp" + std::to_string(getpid());
+	if (FILE *f = fopen(tmp.c_str(), "wb")) {
+		bool ok = fputs(text.c_str(), f) >= 0;
+		ok = fclose(f) == 0 && ok;
+		if (!ok || rename(tmp.c_str(), path.c_str()) != 0) unlink(tmp.c_str());
+	}
+}
+static void kcost_keep(const std::string &key, const std::string &path, const KCost &c, bool disk)
+{
+	(void)key;
+	if (c.k > 0) g_timed++;
+	if (c.k > 0 && disk) { char b[100]; snprintf(b, sizeof b, "%.3f %.3f %.3f\n", c.k, c.d, c.r); cost_file(path, b); }
+}
+static void acost_keep(const std::string &key, const std::string &path, const ACost &c, bool disk)
+{
+	if (c.t[0] > 0) g_timed++;
+	if ((c.t[0] > 0 || c.none) && disk) {
+		char b[200];
+		snprintf(b, sizeof b, "%.3f %.3f %.3f %d %d%s\n", c.t[0], c.t[1], c.t[2], c.tpp, c.ft, c.none ? " none" : "");
+		cost_file(path, b + c.note);
+	}
+	std::lock_guard<std::mutex> lk(g_acost_mu);
+	if (g_acost.size() >= 4096) g_acost.clear();
+	g_acost[key] = c;
+}
+
+/* (compiler 4, item ii) the measurements refused under load, to be timed when no run is live (retime_one(), on the compile thread): each with a copy
+ * of what it reads of its program, its node held. Once per key: a formation that finds its key here keeps the default as the first did */
+struct Pending {
+	bool attention = false;
+	BackendRec *be = nullptr;
+	sk_expr *x = nullptr;
+	KIn kin;
+	int64_t d[3][4] = {};
+	Policy pol;
+	std::string device, key, path, what;
+	bool disk = true;
+};
+std::mutex g_pend_mu;
+std::deque<Pending> g_pend;
+std::set<std::string> g_pend_keys;
+static void pend(Pending &&e)
+{
+	{
+		std::lock_guard<std::mutex> l(g_pend_mu);
+		if (!g_pend_keys.insert(e.key).second) return;
+		if (getenv("SKEIN_TIMING") || getenv("SKEIN_FUSE_DEBUG")) fprintf(stderr, "%s on %s not timed while other runs run: the default kept, to be timed when none is\n", e.what.c_str(), e.device.c_str());
+		e.x = retain(const_cast<sk_expr *>(e.x));
+		g_pend.push_back(std::move(e));
+	}
+	compile_thread_wake();
+}
+static void pend_kernel(BackendRec *be, const KIn &kin, const sk_expr *x, const Policy &pol, const std::string &device, const std::string &key, const std::string &path, bool disk, const std::string &what)
+{
+	Pending e;
+	e.be = be; e.x = const_cast<sk_expr *>(x); e.kin = kin; e.pol = pol; e.device = device; e.key = key; e.path = path; e.disk = disk; e.what = "fusion: kernel " + what;
+	pend(std::move(e));
+}
+static void pend_attention(BackendRec *be, const Policy &pol, const sk_expr *x, const int64_t (&d)[3][4], const std::string &device, const std::string &key, const std::string &path, bool disk)
+{
+	Pending e;
+	e.attention = true; e.be = be; e.x = const_cast<sk_expr *>(x); memcpy(e.d, d, sizeof e.d); e.pol = pol; e.device = device; e.key = key; e.path = path; e.disk = disk; e.what = "attention";
+	pend(std::move(e));
+}
 
 int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_expr *x, char *why, size_t whylen, std::vector<std::string> *declined)
 {
@@ -2364,31 +2445,17 @@ int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
 	if (!known) {
 		auto t0 = std::chrono::steady_clock::now();
 		std::string fail_at;
-		const int64_t live0 = runs_live.load();   /* (item ii: as kernel_cost_declines(): timed only while nothing else runs, else the backend's kept, unremembered) */
+		/* (item ii: as kernel_cost_declines(): under load not tried, the backend's kept, and the measurement marked to be timed when no run is live) */
+		if (runs_live.load() != 0) { pend_attention(be, policy_of_prog(p), x, d, device, key, path, disk); return 0; }
 		const uint64_t starts0 = run_starts.load();
-		c = attention_measure(be, p, x, d[0], d[1], d[2], device, fail_at);
-		if (live0 != 0 || runs_live.load() != 0 || run_starts.load() != starts0) {
-			if (getenv("SKEIN_TIMING") || getenv("SKEIN_FUSE_DEBUG")) fprintf(stderr, "attention on %s timed while other runs ran: not used (the backend's kept, timed again at a later compile)\n", device.c_str());
-			return 0;
-		}
+		c = attention_measure(be, policy_of_prog(p), x, d[0], d[1], d[2], device, fail_at);
+		if (runs_live.load() != 0 || run_starts.load() != starts0) { pend_attention(be, policy_of_prog(p), x, d, device, key, path, disk); return 0; }
 		if (getenv("SKEIN_TIMING") || getenv("SKEIN_FUSE_DEBUG"))
 			fprintf(stderr, "attention: %" PRId64 " heads over %" PRId64 ", %" PRId64 " queries over %" PRId64 " keys on %s measured in %.1f ms: the backend's %.1f us, flashAttention %.1f us, flashDecoding %.1f us%s\n",
 				d[0][1], d[1][1], d[0][2], d[1][2], device.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), c.t[0], c.t[1], c.t[2],
 				c.t[0] <= 0 ? (" (not measured, the backend's kept: " + fail_at + ")").c_str() : (std::string(": ") + names[acost_best(c)]).c_str());
 		if (getenv("SKEIN_TIMING") || getenv("SKEIN_FUSE_DEBUG")) for (size_t a = 0, e; (e = c.note.find('\n', a)) != std::string::npos; a = e + 1) fprintf(stderr, "attention: measured without its kernel: %s\n", c.note.substr(a, e - a).c_str());
-		if ((c.t[0] > 0 || c.none) && disk) {   /* (written whole, then renamed) */
-			mkdir(std::string(host_cache_dir()).c_str(), 0777);
-			mkdir(dir.c_str(), 0777);
-			std::string tmp = path + ".tmp" + std::to_string(getpid());
-			if (FILE *f = fopen(tmp.c_str(), "wb")) {
-				bool ok = fprintf(f, "%.3f %.3f %.3f %d %d%s\n%s", c.t[0], c.t[1], c.t[2], c.tpp, c.ft, c.none ? " none" : "", c.note.c_str()) > 0;
-				ok = fclose(f) == 0 && ok;
-				if (!ok || rename(tmp.c_str(), path.c_str()) != 0) unlink(tmp.c_str());
-			}
-		}
-		std::lock_guard<std::mutex> lk(g_acost_mu);
-		if (g_acost.size() >= 4096) g_acost.clear();
-		g_acost[key] = c;
+		acost_keep(key, path, c, disk);
 	}
 	if (declined) for (size_t a = 0, e; (e = c.note.find('\n', a)) != std::string::npos; a = e + 1) {
 		const std::string ln = c.note.substr(a, e - a);   /* (the kernel is the measurement's: of the first sizes seen of the shape class) */
@@ -2464,29 +2531,27 @@ bool kernel_cost_declines(BackendRec *be, const sk_program *p, uint32_t i, const
 		auto t0 = std::chrono::steady_clock::now();
 		std::string fail_at;
 		/* (compiler 4, item ii) timed only while nothing else runs: a compile on the compile thread times kernels beside the serving runs (decode on the
-		 * same device), and a time taken under load chose a lowering by the load (placement's learned costs, 295d6136). Under load: not measured,
-		 * the kernel kept (formed), nothing remembered, so that a later compile in a quiet moment measures it */
-		const int64_t live0 = runs_live.load();
-		const uint64_t starts0 = run_starts.load();
-		c = kernel_measure(be, p, i, x, device, fail_at);
-		if (live0 != 0 || runs_live.load() != 0 || run_starts.load() != starts0) {
-			if (getenv("SKEIN_TIMING") || getenv("SKEIN_FUSE_DEBUG"))
-				fprintf(stderr, "fusion: kernel %s at %" PRId64 " rows on %s timed while other runs ran: not used (kept, timed again at a later compile)\n", kgen::kernel_id(s).c_str(), rows, device.c_str());
+		 * same device), and a time taken under load chose a lowering by the load (placement's learned costs, 295d6136). Under load not even tried
+		 * (on the 35B every new shape formed its kernels again under load and timed each: 3,827 measuring compiles in one round of 16 streams, each
+		 * holding the device, TTFT 47 s against 9 s): the kernel kept (formed) and the measurement marked to be timed (Pending: once per key),
+		 * which retime_one() does when no run is live */
+		KIn kin;
+		if (!kin_of(p, i, x, kin, fail_at)) c = KCost();
+		else if (runs_live.load() != 0) {
+			pend_kernel(be, kin, x, policy_of_prog(p), device, key, path, disk, kgen::kernel_id(s) + " at " + std::to_string(rows) + " rows");
 			return false;
+		} else {
+			const uint64_t starts0 = run_starts.load();
+			c = kernel_measure(be, kin, x, policy_of_prog(p), device, fail_at);
+			if (runs_live.load() != 0 || run_starts.load() != starts0) {   /* (a run began meanwhile: the time is not used) */
+				pend_kernel(be, kin, x, policy_of_prog(p), device, key, path, disk, kgen::kernel_id(s) + " at " + std::to_string(rows) + " rows");
+				return false;
+			}
 		}
 		if (getenv("SKEIN_TIMING") || getenv("SKEIN_FUSE_DEBUG"))
 			fprintf(stderr, "fusion: kernel %s at %" PRId64 " rows on %s measured in %.1f ms: %.1f us (twice, %.1f us apart), its operations %.1f us%s\n", kgen::kernel_id(s).c_str(), rows, device.c_str(),
 				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), c.k, c.r, c.d, c.k <= 0 ? (" (not measured, kept: " + fail_at + ")").c_str() : kcost_faster(c) ? "" : ": not formed");
-		if (c.k > 0 && disk) {   /* (written whole, then renamed) */
-			mkdir(std::string(host_cache_dir()).c_str(), 0777);
-			mkdir(dir.c_str(), 0777);
-			std::string tmp = path + ".tmp" + std::to_string(getpid());
-			if (FILE *f = fopen(tmp.c_str(), "wb")) {
-				bool ok = fprintf(f, "%.3f %.3f %.3f\n", c.k, c.d, c.r) > 0;
-				ok = fclose(f) == 0 && ok;
-				if (!ok || rename(tmp.c_str(), path.c_str()) != 0) unlink(tmp.c_str());
-			}
-		}
+		kcost_keep(key, path, c, disk);
 	}
 	{
 		std::lock_guard<std::mutex> lk(g_kcost_mu);
@@ -2496,6 +2561,49 @@ bool kernel_cost_declines(BackendRec *be, const sk_program *p, uint32_t i, const
 	if (why && whylen) snprintf(why, whylen, "measured slower than its operations on %s at %" PRId64 " rows: %.1f us against %.1f us", device.c_str(), rows, c.k, c.d);
 	return true;
 }
+
+/* (compiler 4, item ii) one measurement refused under load timed now, if no run is live (the compile thread, idle): kept as any other (memory and
+ * disk), so later formations, and the next processes, use it. One whose time a run disturbed waits for the next quiet moment. True while any wait */
+bool retime_one()
+{
+	Pending e;
+	{
+		std::lock_guard<std::mutex> l(g_pend_mu);
+		if (g_pend.empty()) return false;
+		if (runs_live.load() != 0) return true;
+		e = std::move(g_pend.front());
+		g_pend.pop_front();
+	}
+	const uint64_t starts0 = run_starts.load();
+	std::string fail_at;
+	auto t0 = std::chrono::steady_clock::now();
+	KCost kc;
+	ACost ac;
+	if (e.attention) ac = attention_measure(e.be, e.pol, e.x, e.d[0], e.d[1], e.d[2], e.device, fail_at);
+	else kc = kernel_measure(e.be, e.kin, e.x, e.pol, e.device, fail_at);
+	clear_error();
+	if (runs_live.load() != 0 || run_starts.load() != starts0) {
+		std::lock_guard<std::mutex> l(g_pend_mu);
+		g_pend.push_back(std::move(e));
+		return true;
+	}
+	if (getenv("SKEIN_TIMING") || getenv("SKEIN_FUSE_DEBUG"))
+		fprintf(stderr, "%s on %s timed when no run was live, in %.1f ms: %s\n", e.what.c_str(), e.device.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+			e.attention ? (std::to_string(ac.t[0]) + " us the backend's, " + std::to_string(ac.t[1]) + " flashAttention, " + std::to_string(ac.t[2]) + " flashDecoding").c_str()
+			            : (std::to_string(kc.k) + " us, its operations " + std::to_string(kc.d) + (kc.k > 0 && !kcost_faster(kc) ? ": not formed from now on" : "")).c_str());
+	if (e.attention) acost_keep(e.key, e.path, ac, e.disk);
+	else {
+		kcost_keep(e.key, e.path, kc, e.disk);
+		std::lock_guard<std::mutex> lk(g_kcost_mu);
+		g_kcost[e.key] = kc;
+	}
+	release(e.x);
+	std::lock_guard<std::mutex> l(g_pend_mu);
+	g_pend_keys.erase(e.key);
+	return !g_pend.empty();
+}
+bool retime_waiting() { std::lock_guard<std::mutex> l(g_pend_mu); return !g_pend.empty(); }
+void timing_counts(uint64_t *timed, uint64_t *waiting) { std::lock_guard<std::mutex> l(g_pend_mu); *timed = g_timed.load(); *waiting = g_pend.size(); }
 
 std::set<const sk_expr *> q8_1_readbacks(const Bound *b)
 {
@@ -3203,7 +3311,7 @@ static bool memo_same_ranks(const std::vector<const DLManagedTensorVersioned *> 
 bool prepare_hit(sk_graph *g, const sk_binding *bindings, size_t nb, const std::vector<uint32_t> &req, RunPrep &rp)
 {
 	const uint64_t gen = options_gen(g);
-	if (!gen || gen != options_gen(g)) return false;
+	if (!gen) return false;
 	std::lock_guard<std::mutex> hl(g->hit_mu);
 	for (size_t h = g->hits.size(); h-- > 0;) {
 		sk_graph::Hit &e = g->hits[h];
@@ -3226,7 +3334,8 @@ bool prepare_hit(sk_graph *g, const sk_binding *bindings, size_t nb, const std::
 		rp.params = e.params;
 		rp.b = e.eb;
 		rp.ctx = g->ctx;
-		rp.c = e.c;
+		rp.c = e.c.lock();
+		if (!rp.c) { rp.params.clear(); rp.names.clear(); rp.b = nullptr; continue; }   /* (its plan trimmed: prepared again) */
 		if (g->last_req != req) g->last_req = req;
 		return true;
 	}
@@ -3234,7 +3343,8 @@ bool prepare_hit(sk_graph *g, const sk_binding *bindings, size_t nb, const std::
 	return false;
 }
 
-/* (compiler 4, item ii) whether g's runs can be hits at all (prepare_hit()): not a placed graph's, whose options carry its project's budgets */
+/* (compiler 4, item ii) whether g's runs can be hits at all (prepare_hit()): not a placed graph's, whose options carry its project's budgets (hits
+ * for them, keyed by the project's generation, measured slower on the 35B: B 105 against 98 ms a token) */
 bool hits_possible(const sk_graph *g) { return options_gen(g) != 0; }
 
 /* (compiler 4, item ii) the prepared runs forgotten: a Bound they point into is replaced or freed (g->mu held) */

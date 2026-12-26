@@ -165,7 +165,11 @@ int32_t numerics_for(int32_t num, int32_t prio, BackendRec *be, const std::strin
 /* does the backend claim step i of p (a named operation or an external node)? why: the reason when not */
 bool backend_claims(BackendRec *be, const sk_program *p, uint32_t i, char *why, size_t whylen);
 int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_expr *x, char *why, size_t whylen, std::vector<std::string> *declined = nullptr);   /* (compiler round 4) 0: the backend's attention; 1, 2: the standard library's flashAttention, flashDecoding, measured faster on the program's device */
-bool kernel_cost_declines(BackendRec *be, const sk_program *p, uint32_t i, const sk_expr *x, char *why, size_t whylen, bool known_only);   /* (compiler round 4) fusion's cost model: the kernel of step i is measured slower than its operations on the program's device */
+bool kernel_cost_declines(BackendRec *be, const sk_program *p, uint32_t i, const sk_expr *x, char *why, size_t whylen, bool known_only);
+bool retime_one();                 /* (compiler 4, item ii) a measurement refused under load timed now, if no run is live; true while any wait */
+bool retime_waiting();
+void timing_counts(uint64_t *timed, uint64_t *waiting);   /* (explain()) measurements made, and waiting (Pending), in this process */
+void compile_thread_wake();        /* (run.cpp) the compile thread started if it is not, and woken: it times the waiting measurements when idle */   /* (compiler round 4) fusion's cost model: the kernel of step i is measured slower than its operations on the program's device */
 bool backend_runs_kernels(BackendRec *be, const char *device);   /* whether fusion groups are worth forming for a program on be's device (sk_backend.runs_kernels; a backend that claims nothing: no) */
 /* what the decomposition of the node x (a named operation or a decomposable external node) costs for operands of the types `in`, down to primitives:
  * its operations, the bytes of their results, the largest of them */
@@ -261,7 +265,7 @@ struct sk_graph {
 		bool any_shape = false;                  /* the plan is not per shape (the backend's plan of the symbolic program): the key's sizes are not compared */
 		std::vector<const DLManagedTensorVersioned *> params;
 		sk::Bound *eb = nullptr;                 /* (owned by cache: the list is cleared wherever a Bound of it is replaced or freed) */
-		std::shared_ptr<sk::Compiled> c;
+		std::weak_ptr<sk::Compiled> c;           /* (not held: plans_trim() frees a plan only its cache holds) */
 	};
 	std::vector<Hit> hits;                     /* most recent last; at most 64 */
 	std::vector<uint32_t> last_req;            /* the outputs the last run computed (placement() reports that run's plan) */

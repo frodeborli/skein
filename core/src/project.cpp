@@ -2640,6 +2640,15 @@ SK_API sk_status sk_project_explain(sk_project *p, const sk_graph *recipe, char 
 			s += "  from one device to another's run, through host memory: " + std::string(b) + "\n";
 		}
 	}
+	{   /* (compiler 4, item ii) the kernels and attentions timed on the devices to choose a lowering, and those refused while runs ran, to be timed
+		 * when none does: one measurement a key (backend, device, builds, kernel or shape class), however many steps share it */
+		uint64_t timed = 0, waiting = 0;
+		timing_counts(&timed, &waiting);
+		if (timed || waiting) {
+			snprintf(b, sizeof b, "%" PRIu64 " measured, %" PRIu64 " waiting for a moment no run runs", timed, waiting);
+			s += "\nLowerings timed on the devices (this process)\n  " + std::string(b) + "\n";
+		}
+	}
 	s += "\nEvents\n";
 	if (p->events.empty()) s += "  none: nothing was moved, nothing waited long, nothing was refused\n";
 	for (auto &e : p->events) {

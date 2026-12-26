@@ -2049,7 +2049,14 @@ void compile_loop()
 		{
 			CompileQueue &c = cqs();
 			std::unique_lock<std::mutex> l(c.mu);
-			c.cv.wait(l, [&] { return !c.q.empty(); });
+			/* (idle: the measurements refused under load are timed here, one at a time, when no run is live: retime_one()) */
+			while (c.q.empty()) {
+				if (!sk::retime_waiting()) { c.cv.wait(l, [&] { return !c.q.empty() || sk::retime_waiting(); }); continue; }
+				if (c.cv.wait_for(l, std::chrono::milliseconds(200), [&] { return !c.q.empty(); })) break;
+				l.unlock();
+				sk::retime_one();
+				l.lock();
+			}
 			/* a run waiting for its plan before any compile asked ahead (sk_graph_compile_async(): a Generator's piece sizes): FIFO within each.
 			 * On the 35B, 16 streams' first decode step waited behind five queued piece sizes (TTFT 51 s against 14 s compiling on the caller) */
 			auto it = std::find_if(c.q.begin(), c.q.end(), [](const std::shared_ptr<sk::CompileTask> &x) { return !x->only; });
@@ -2088,18 +2095,30 @@ void compile_loop()
 	}
 }
 
-void compile_queue(const std::shared_ptr<sk::CompileTask> &t)
+static void compile_thread_start(CompileQueue &c)   /* (c.mu held) */
 {
-	CompileQueue &c = cqs();
-	std::lock_guard<std::mutex> l(c.mu);
 	if (c.pid != my_pid()) {   /* (first use, or a child after fork(): the parent's thread is not here) */
 		c.q.clear();
 		c.pid = my_pid();
 		std::thread(compile_loop).detach();
 	}
+}
+
+void compile_queue(const std::shared_ptr<sk::CompileTask> &t)
+{
+	CompileQueue &c = cqs();
+	std::lock_guard<std::mutex> l(c.mu);
+	compile_thread_start(c);
 	c.q.push_back(t);
 	c.cv.notify_one();
 }
+}
+void sk::compile_thread_wake()
+{
+	CompileQueue &c = cqs();
+	std::lock_guard<std::mutex> l(c.mu);
+	compile_thread_start(c);
+	c.cv.notify_one();
 }
 
 /* (compiler 4, item ii) the compile thread's task of job j: its bindings' names copied (the tensors stay the caller's, borrowed until the job ends) */
@@ -2327,6 +2346,11 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 		j->compile_wait = true;
 		j->async = true;
 		register_job(g->ctx, j);
+		if (getenv("SKEIN_TIMING")) {
+			std::string sh;
+			for (size_t i = 0; i < ninputs; i++) if ((inputs[i].value.kind == SK_OPERAND_TENSOR ? inputs[i].value.u.tensor : nullptr)) { sh += " "; sh += inputs[i].name ? inputs[i].name : "?"; sh += "["; for (int a = 0; a < inputs[i].value.u.tensor->dl_tensor.ndim; a++) sh += (a ? "," : "") + std::to_string(inputs[i].value.u.tensor->dl_tensor.shape[a]); sh += "]"; }
+			fprintf(stderr, "[timing] libskein: a run of graph %p handed to the compile thread (no plan for it yet):%s\n", (void *)g, sh.c_str());
+		}
 		compile_queue(t);
 		*out = j;
 		return SK_OK;
