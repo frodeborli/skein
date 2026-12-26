@@ -11202,6 +11202,12 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 		ggml_backend_dev_t d = ggml_backend_dev_get(i);
 		enum ggml_backend_dev_type ty = ggml_backend_dev_type(d);
 		if (ty != GGML_BACKEND_DEVICE_TYPE_GPU && ty != GGML_BACKEND_DEVICE_TYPE_CPU) continue;
+		/* A device starts at its first buffer-type query: ggml-vulkan creates its VkDevice there. That fails when the GPU or the process is short of
+		 * memory, and ggml-vulkan throws. Uncaught, it aborted the process at load (control.phpt under the ggml suite's load:
+		 * vk::InitializationFailedError). Query it here, so that a device that does not start is left out; dev_list stays in devs' order */
+		try { (void)ggml_backend_dev_buffer_type(d); }
+		catch (const std::exception &e) { fprintf(stderr, "ggml plugin: %s did not start (%s); it is left out\n", ggml_backend_dev_name(d), e.what()); continue; }
+		catch (...) { fprintf(stderr, "ggml plugin: %s did not start; it is left out\n", ggml_backend_dev_name(d)); continue; }
 		Dev x;
 		std::string n = ggml_backend_dev_name(d), kind = ty == GGML_BACKEND_DEVICE_TYPE_CPU ? "cpu" : n.rfind("Vulkan", 0) == 0 ? "vulkan" : n.rfind("CUDA", 0) == 0 ? "cuda"
 			: n.rfind("ROCm", 0) == 0 || n.rfind("HIP", 0) == 0 ? "hip" : n.rfind("MTL", 0) == 0 || n.rfind("Metal", 0) == 0 ? "metal" : n.rfind("RPC", 0) == 0 ? "rpc" : "gpu";
