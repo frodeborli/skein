@@ -315,6 +315,7 @@ struct PPlan {
 	bool keep_apart = true;                    /* option keep_apart: weights, tables and state may live on another device than the main work */
 	std::vector<uint32_t> dc_ops;              /* the planner's costs of decompositions (decomp_costs) */
 	std::vector<uint64_t> dc_bytes, dc_peak, dc_scratch, dc_graph, dc_own;   /* (dc_graph, dc_own: per device, step_workspace()'s graph_bytes and own_bytes) */
+	bool dc_unknown = false;                   /* (cleanup 4 fix) an operation whose step_workspace() answer is "not known" on a device that answers */
 	std::vector<uint8_t> resident;            /* (archs round 9) targets x params: held on the target for another graph of the project (project_resident()) */
 	std::vector<uint8_t> dequant;             /* (archs round 10) targets x params: a block-quantised captured tensor the target holds dequantised (weight_as_is()) */
 	std::vector<uint64_t> made_caps;   /* (compiler round 8) the devices' limits the compiled plan (out) was made within */
@@ -871,7 +872,7 @@ static void decomp_costs(PPlan *pl, AllowCtx &ac, const std::vector<int64_t> &dm
 			graph[d] = gb;
 			own[d] = ob;
 			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: %s: the whole program's values laid out in %" PRIu64 " bytes\n", ac.devs[d]->name, gb);
-			for (uint32_t i = 0; i < p->nsteps; i++) { stepws[(size_t)i * nd + d] = one[i]; scratch[(size_t)i * nd + d] = sc[i]; }
+			for (uint32_t i = 0; i < p->nsteps; i++) { stepws[(size_t)i * nd + d] = one[i]; scratch[(size_t)i * nd + d] = sc[i]; pl->dc_unknown |= one[i] == UINT64_MAX && p->steps[i].kind == SK_STEP_OP; }
 			if (getenv("SKEIN_PLACE_DEBUG"))
 				for (uint32_t i = 0; i < p->nsteps; i++) if (one[i] || sc[i]) fprintf(stderr, "placement: %s step %u (%s): workspace %s, scratch %" PRIu64 "\n", ac.devs[d]->name, i, p->steps[i].op_name ? p->steps[i].op_name : "?", one[i] == UINT64_MAX ? "not known" : std::to_string(one[i]).c_str(), sc[i]);
 		}
@@ -1225,8 +1226,9 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 		}
 		if (any) in.resident = (const bool *)pl->resident.data();
 	}
+	pl->dc_unknown = false;
 	decomp_costs(pl, ac, dmax, dtyp, pl->dc_ops, pl->dc_bytes, pl->dc_peak, pl->dc_scratch, pl->dc_graph, pl->dc_own);
-	in.decomp_ops = pl->dc_ops.data(); in.decomp_bytes = pl->dc_bytes.data(); in.decomp_peak = pl->dc_peak.data(); in.step_scratch = pl->dc_scratch.data(); in.graph_bytes = pl->dc_graph.data(); in.own_bytes = pl->dc_own.data();
+	in.decomp_ops = pl->dc_ops.data(); in.decomp_bytes = pl->dc_bytes.data(); in.decomp_peak = pl->dc_peak.data(); in.step_scratch = pl->dc_scratch.data(); in.graph_bytes = pl->dc_graph.data(); in.own_bytes = pl->dc_own.data(); in.step_unknown = pl->dc_unknown;
 	char err[1500], err0[1500] = "";
 	char *detail0 = nullptr;
 	memset(&out, 0, sizeof out);

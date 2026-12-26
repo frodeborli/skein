@@ -142,6 +142,9 @@ typedef struct {
 	                                    * figure); NULL: none known */
 	const uint64_t *graph_bytes;       /* (widen round 12) per device: what its backend's allocator lays the whole program's values out in (0: not known); a
 	                                    * stage of the whole program needs at least that and its scratch */
+	bool step_unknown;                 /* (cleanup 4 fix) a device whose backend answers step_workspace() said "not known" for an operation of the program
+	                                    * (a step its check translation does not make: the chosen experts of a mixture gathered under the numerics exact on
+	                                    * ggml-cuda): the rules' margins are counted (pctx.rules), as for a backend that does not answer */
 	/* (widen round 13) optional: blocks whose own program a backend's allocator has laid out (placement.cpp's fit check, after a plan): a target's
 	 * index, the program steps of the block's first and last operation, and that figure (with the stage's scratch). It is the block's working
 	 * memory, in place of the walk's (compiler round 8, decision 45: the layout of the stage as it will be compiled; it had been max(the walk, the

@@ -321,6 +321,7 @@ static void pctx_init(pctx *c, const pl_place_in *in)
 		c->align = al;
 		c->rules = false;
 		for (uint32_t d = 0; d < in->ndev; d++) if (in->devs[d] && !in->devs[d]->answers) c->rules = true;
+		if (in->step_unknown) c->rules = true;   /* (cleanup 4 fix: an answer that is "not known" is no answer) */
 		for (uint32_t k = 0; k < p->nparams; k++) c->param_bytes[k] = (c->param_bytes[k] + al - 1) / al * al;   /* (a weight's tensor too: a 4-byte constant takes 32 on ggml-cpu) */
 		for (uint32_t q = 0; q < c->n; q++) {
 			const sk_step *s = &p->steps[c->op_step[q]];
@@ -988,6 +989,20 @@ static bool block_allowed(const dpc *x, int d, uint32_t i, uint32_t j)
 }
 
 /* the memory of the block between candidates i and j on device d (d = nd: the host's gathers in place) */
+/* what the decompositions of the block need beyond its walk on device d, as the walk counts it (blk_x() less the figures that hold it) */
+static uint64_t blk_xraw(const dpc *x, int d, size_t i, size_t j)
+{
+	return x->xmem && !(d >= 0 && d < (int)x->nd && x->relaxed[d]) ? x->xmem[((size_t)d * x->M + i) * x->M + j] : 0;
+}
+/* (decision 45; cleanup 4 fix) the block has no figure of its own on device d and a laid-out block that contains it is smaller than its walk and its
+ * decompositions' needs together: that layout bounds both (a layout holds its decompositions' values and its scratch). It bounded the walk alone and
+ * blk_x() added the needs on top, bounded against the walk: once the rules' margins were out of the walk where every device answers (cleanup 4b), a
+ * part of a training step was charged up to the whole program's figure (SplitTest: the fast card ran nothing, 1.16 s a step on the CPU for 0.02 s) */
+static bool blk_capped(const dpc *x, int d, size_t i, size_t j)
+{
+	if (!x->xcap || d < 0 || d >= (int)x->nd || x->relaxed[d] || (x->xfig && x->xfig[((size_t)d * x->M + i) * x->M + j] != UINT64_MAX)) return false;
+	return x->xcap[((size_t)d * x->M + i) * x->M + j] < x->macts[i * x->M + j] + blk_xraw(x, d, i, j);
+}
 static uint64_t blk_mem(const dpc *x, int d, size_t i, size_t j)
 {
 	uint64_t v;
@@ -1001,7 +1016,7 @@ static uint64_t blk_mem(const dpc *x, int d, size_t i, size_t j)
 		const uint64_t g = x->macts[i * x->M + j];
 		v = v - (g < v ? g : v) + x->xfig[((size_t)d * x->M + i) * x->M + j];
 	}
-	else if (v != UINT64_MAX && x->xcap && d >= 0 && d < (int)x->nd && x->xcap[((size_t)d * x->M + i) * x->M + j] < x->macts[i * x->M + j])
+	else if (v != UINT64_MAX && blk_capped(x, d, i, j))
 		v = v - (x->macts[i * x->M + j] < v ? x->macts[i * x->M + j] : v) + x->xcap[((size_t)d * x->M + i) * x->M + j];
 	return v;
 }
@@ -1010,7 +1025,8 @@ static uint64_t blk_mem(const dpc *x, int d, size_t i, size_t j)
 static uint64_t blk_x(const dpc *x, int d, size_t i, size_t j)
 {
 	if (x->xfig && d >= 0 && d < (int)x->nd && x->xfig[((size_t)d * x->M + i) * x->M + j] != UINT64_MAX) return 0;   /* (the figure holds its decompositions' values and its scratch) */
-	return x->xmem && !(d >= 0 && d < (int)x->nd && x->relaxed[d]) ? x->xmem[((size_t)d * x->M + i) * x->M + j] : 0;
+	if (blk_capped(x, d, i, j)) return 0;   /* (cleanup 4 fix: so does the layout that bounds it) */
+	return blk_xraw(x, d, i, j);
 }
 
 /* (cleanup 7) of blk_mem() + blk_x(), what only a run of the block holds: its activations as blk_mem() counts them (the figure of its layout, the
@@ -1022,7 +1038,7 @@ static uint64_t blk_run(const dpc *x, int d, size_t i, size_t j)
 	uint64_t a;
 	if (v == UINT64_MAX || d < 0 || d >= (int)x->nd || x->relaxed[d]) return 0;   /* (relaxed: blk_mem() has none of it) */
 	if (x->xfig && x->xfig[((size_t)d * x->M + i) * x->M + j] != UINT64_MAX) a = x->xfig[((size_t)d * x->M + i) * x->M + j];
-	else if (x->xcap && x->xcap[((size_t)d * x->M + i) * x->M + j] < x->macts[i * x->M + j]) a = x->xcap[((size_t)d * x->M + i) * x->M + j];
+	else if (blk_capped(x, d, i, j)) a = x->xcap[((size_t)d * x->M + i) * x->M + j];
 	else a = x->macts[i * x->M + j];
 	return (a < v ? a : v) + blk_x(x, d, i, j);
 }
