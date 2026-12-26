@@ -3520,7 +3520,7 @@ static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings
 			if (hs[h].req == g->last_req && hs[h].nb == nb && hs[h].map == m.map && (hs[h].key == m.key || (hs[h].any_shape && rp.any_shape && hs[h].eb == m.eb))) { hs.erase(hs.begin() + (long)h); break; }
 		if (hs.size() >= 64) hs.erase(hs.begin());
 		sk_graph::Hit e;
-		e.req = g->last_req; e.gen = og; e.nb = nb; e.name_ptrs = m.name_ptrs; e.map = m.map; e.key = m.key; e.params = m.params; e.eb = m.eb; e.c = m.c; e.any_shape = rp.any_shape;
+		e.req = g->last_req; e.gen = og; e.nb = nb; e.name_ptrs = m.name_ptrs; e.map = m.map; e.key = m.key; e.params = m.params; e.eb = m.eb; e.c = m.c; e.any_shape = rp.any_shape; e.bounded = rp.bounded;
 		hs.push_back(std::move(e));
 	}
 	return st;
@@ -3680,7 +3680,17 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 				});
 			}
 		}
-		if (!(be = select_backend(g, b, rp.params, rp.ins, &eb, sc.sig.empty() ? nullptr : &sc, bsc.bounded ? &bsc : nullptr))) return last_status();
+		be = select_backend(g, b, rp.params, rp.ins, &eb, sc.sig.empty() ? nullptr : &sc, bsc.bounded ? &bsc : nullptr);
+		if (!be && bsc.bounded) {   /* (compiler 4, item 1+4) a decomposition that needs a size the bound leaves free (gated_delta_rule's tokens, where the backend
+			                         * does not claim it): the plan per shape, as for a program that is not bounded */
+			b->unbounded_why = last_error() && last_error()->message ? last_error()->message : "a decomposition needs the count";
+			if (getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] libskein: a plan per shape: %s\n", b->unbounded_why.c_str());
+			clear_error();
+			bsc.bounded = false;
+			eb = b;
+			be = select_backend(g, b, rp.params, rp.ins, &eb, sc.sig.empty() ? nullptr : &sc, nullptr);
+		}
+		if (!be) return last_status();
 		bounded = bsc.bounded && (be->b.flags & SK_BACKEND_BOUNDED_SHAPES);
 		if (bounded && eb != b) {   /* (compiler round 4) the program as the backend runs it (decomposed and fused for every count): is it one for its bound?
 			                         * If not, it is decomposed and fused again for this run's sizes (the per-shape plan), as before */
@@ -3756,7 +3766,7 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 			}
 			b->spec[BK] = c;
 		}
-		if (c) { rp.c = c; rp.any_shape = !tl_shape_keyed; return SK_OK; }   /* (compiler 4, item 1+4: every count up to the bound: a hit for any size) */
+		if (c) { rp.c = c; rp.any_shape = !tl_shape_keyed; rp.bounded = true; return SK_OK; }   /* (compiler 4, item 1+4: every count up to the bound: a hit for any size) */
 	}
 	if (spec && !empty) {   /* the program specialised to these input shapes, compiled once per shape signature */
 		std::shared_ptr<Compiled> c = specialised(g, b, be, rp);
@@ -3858,6 +3868,10 @@ bool prepare_hit(sk_graph *g, const sk_binding *bindings, size_t nb, const std::
 		if (e.any_shape) {   /* (other sizes: the declared shapes and bounds; outside them prepare() says so) */
 			bool fits = check_dims(g, bindings, nb);
 			for (size_t i = 0; i < rp.ins.size() && fits; i++) fits = check_input(e.eb->prog->steps[e.eb->in_step[i]], e.eb->names[i], rp.ins[i]);
+			for (size_t i = 0; i < rp.ins.size() && fits && e.bounded; i++) {   /* (a count of 1 is not the bound's: its own plan) */
+				const sk_step &st = e.eb->prog->steps[e.eb->in_step[i]];
+				for (int a = 0; a < st.ndim && a < rp.ins[i]->dl_tensor.ndim; a++) if (st.dims[a] < 0 && rp.ins[i]->dl_tensor.shape[a] == 1) fits = false;
+			}
 			if (!fits) { clear_error(); continue; }
 		}
 		rp.g = g;

@@ -286,6 +286,7 @@ struct sk_graph {
 		std::vector<int> map;
 		std::vector<int64_t> key;                /* memo_key(): dtypes, devices and shapes of the inputs */
 		bool any_shape = false;                  /* the plan is not per shape (the backend's plan of the symbolic program): the key's sizes are not compared */
+		bool bounded = false;                    /* (compiler 4, item 1+4) the plan of a bound: every count from 2 (a count of 1 has a plan of its own) */
 		std::vector<const DLManagedTensorVersioned *> params;
 		sk::Bound *eb = nullptr;                 /* (owned by cache: the list is cleared wherever a Bound of it is replaced or freed) */
 		std::weak_ptr<sk::Compiled> c;           /* (not held: the plan lives as long as the graphs that use it) */
@@ -351,6 +352,7 @@ struct RunPrep {
 	std::shared_ptr<struct FrontRun> fr;       /* a run through a lookup front: the backend's arrays and the rows looked up (held until the run completes) */
 	bool defer = false;                        /* (round 96) SK_RUN_DEFER: the backend's run_deferred */
 	bool any_shape = false;                    /* (item ii) the plan and bound are those of every shape of these dtypes and ranks (prepare_hit()) */
+	bool bounded = false;                      /* (compiler 4, item 1+4) the plan of a bound (ones_specialised() has the count 1's) */
 };
 const BatchInfo &batch_info(sk_graph *g);
 bool batch_policy(sk_graph *g, int64_t *max_rows, int64_t *max_tokens = nullptr, int stage = 0, const char *device = nullptr);
