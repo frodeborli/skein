@@ -9,6 +9,7 @@ SKEIN_PROFILE=none
 use Buffers\{Buffer, DType};
 use Skein\{Exp, Graph, Input, Project, Sum};
 
+// VmHWM, not RssFile: the old code's snapshot pages were released again before placement() returned, so RssFile looked unchanged afterwards.
 function peak_mb(): int {
     preg_match('/VmHWM:\s+(\d+)/', file_get_contents('/proc/self/status'), $m);
     return intdiv((int)$m[1], 1024);
