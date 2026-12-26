@@ -2,46 +2,7 @@
 use Buffers\DType;
 use function Skein\models\load;
 
-/** (compiler 4, item 1+4) a model's flat decoder (flatDecoder(): every sequence's tokens in one row) on $p against its slot decoder (decoder()
- *  with slots, one sequence a call) on the reference backend: two sequences of 7 and 3 prompt tokens in slots 1 and 3 of 5, padding rows at the spare slot 4, then three
- *  decode steps of both together. Returns the largest difference of the logits. $padSlot: the padding rows' slot (default the spare one) */
-function flat_against_slots(string $dir, Skein\Project $p, ?int $padSlot = null, array $settings = []): float
-{
-    $m = load($dir, project: $p, settings: $settings);
-    $ref = Skein\internal\reference();
-    $mr = load($dir, project: $ref);
-    [$R, $P, $max] = [4, 5, 32];
-    $flat = $m->flatDecoder($max, $R, $P)->withDimensions(['tokens' => 16]);
-    $slot = $mr->decoder($max, true, 0, $P);
-    $spec = [];
-    foreach ($m->stateSpec($max) as $n => [$dt, $sh]) { $sh[0] = $P; $spec[$n] = [$dt, $sh]; }
-    [$sf, $ss] = [$m->newState($max, $spec, []), $mr->newState($max, $spec, [])];
-    $host = fn($t) => $t->to(Buffers\CpuDevice::get())->toArray();
-    $seqs = [['slot' => 1, 'toks' => [5, 17, 3, 42, 8, 99, 1], 'pos' => 0], ['slot' => 3, 'toks' => [23, 7, 61], 'pos' => 0]];
-    $worst = 0.0;
-    for ($round = 0; $round < 4; $round++) {
-        $toks = $tpos = $pos = $sl = $last = []; $st = [0];
-        foreach ($seqs as $s) {
-            foreach ($s['toks'] as $i => $t) { $toks[] = $t; $tpos[] = $s['pos'] + $i; }
-            $pos[] = $s['pos']; $sl[] = $s['slot']; $st[] = count($toks); $last[] = count($toks) - 1;
-        }
-        for ($r = count($seqs); $r < $R; $r++) { $pos[] = 0; $sl[] = $padSlot ?? $P - 1; $st[] = count($toks); $last[] = 0; }
-        $N = count($toks);
-        $res = array_combine(array_keys($flat->outputs), $p->compute($flat, ['tokens' => I($toks, [1, $N]), 'tpos' => I($tpos, [1, $N]), 'positions' => I($pos), 'slots' => I($sl), 'starts' => I($st), 'last' => I($last)] + $sf));
-        $lf = $host($res['logits']);
-        foreach (array_keys($sf) as $k) $sf[$k] = $res["out.$k"];
-        foreach ($seqs as $j => $s) {
-            $n = count($s['toks']);
-            $r2 = array_combine(array_keys($slot->outputs), $ref->compute($slot, ['tokens' => I($s['toks'], [1, $n]), 'positions' => I([$s['pos']]), 'slots' => I([$s['slot']])] + $ss));
-            foreach (array_keys($ss) as $k) $ss[$k] = $r2["out.$k"];
-            $ls = $host($r2['logits'])[0];
-            foreach ($ls as $v => $x) $worst = max($worst, abs($x - $lf[$j][$v]));
-            $seqs[$j]['pos'] += $n;
-            $seqs[$j]['toks'] = [array_search(max($ls), $ls)];
-        }
-    }
-    return $worst;
-}
+require_once __DIR__ . '/flat.inc';
 
 $flatTargets = ['reference', 'ggml-cpu:0'];   // (ggml-cuda: the plugin's own kernels of the flat forms: varlen attention, the slot kernels of the gated delta rule and the convolution)
 if (in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) $flatTargets[] = 'ggml-cuda:0';
@@ -63,4 +24,86 @@ foreach ($flatTargets as $backend) {
         $d = flat_against_slots(__DIR__ . '/data/qwen3_5-tiny', $p, null, $backend !== 'reference' ? ['matmulPrecision' => 'high'] : []);   // (ggml: Float32 products, as ModelsTest's mload())
         check($d <= 1e-4, sprintf('largest difference %.2e', $d));
     });
+    t("flat batch (compiler 4, item 1+4): a tiny Gemma 3's flat decoder (local layers with a sliding window of 4, a global one, the sandwich norms) gives each sequence the logits its own slot decoder gives on the reference backend, on $backend", function () use ($backend) {
+        $f = sys_get_temp_dir() . '/flat-gemma3-' . getmypid() . '.gguf';
+        gemma3_tiny($f);
+        try {
+            $p = $backend === 'reference' ? Skein\internal\reference() : new Skein\Project(backend: 'ggml', options: ['device' => $backend]);
+            $d = flat_against_slots($f, $p, null, $backend !== 'reference' ? ['matmulPrecision' => 'high'] : [], DType::Float32);
+            check($d <= 1e-4, sprintf('largest difference %.2e', $d));
+        } finally {
+            @unlink($f);
+        }
+    });
+    t("flat batch (compiler 4, item 1+4): a tiny Gemma 4's flat decoder (sliding and global layers of two head widths, a layer reading an earlier one's keys and values, per-layer embeddings) gives each sequence the logits its own slot decoder gives on the reference backend, on $backend", function () use ($backend) {
+        $f = sys_get_temp_dir() . '/flat-gemma4-' . getmypid() . '.gguf';
+        gemma4_tiny($f);
+        try {
+            $p = $backend === 'reference' ? Skein\internal\reference() : new Skein\Project(backend: 'ggml', options: ['device' => $backend]);
+            $d = flat_against_slots($f, $p, null, $backend !== 'reference' ? ['matmulPrecision' => 'high'] : [], DType::Float32);
+            check($d <= 1e-4, sprintf('largest difference %.2e', $d));
+        } finally {
+            @unlink($f);
+        }
+    });
+    t("flat batch (compiler 4, item 1+4): a tiny gpt-oss's flat decoder (attention sinks, a sliding window of 4 on every other layer, biases, the chosen experts of each token) gives each sequence the logits its own slot decoder gives on the reference backend, on $backend", function () use ($backend) {
+        $f = sys_get_temp_dir() . '/flat-gptoss-' . getmypid() . '.gguf';
+        gptoss_tiny($f);
+        try {
+            $p = $backend === 'reference' ? Skein\internal\reference() : new Skein\Project(backend: 'ggml', options: ['device' => $backend]);
+            $d = flat_against_slots($f, $p, null, $backend !== 'reference' ? ['matmulPrecision' => 'high'] : [], DType::Float32);
+            check($d <= 1e-4, sprintf('largest difference %.2e', $d));
+        } finally {
+            @unlink($f);
+        }
+    });
+    t("flat batch (compiler 4, item 1+4): a tiny LFM3's flat decoder (short convolutions read in each token's own sequence, gated sliding and global attention) gives each sequence the logits its own slot decoder gives on the reference backend, on $backend", function () use ($backend) {
+        $f = sys_get_temp_dir() . '/flat-lfm3-' . getmypid() . '.gguf';
+        lfm3_tiny($f);
+        try {
+            $p = $backend === 'reference' ? Skein\internal\reference() : new Skein\Project(backend: 'ggml', options: ['device' => $backend]);
+            $d = flat_against_slots($f, $p, null, $backend !== 'reference' ? ['matmulPrecision' => 'high'] : [], DType::Float32);
+            check($d <= 1e-4, sprintf('largest difference %.2e', $d));
+        } finally {
+            @unlink($f);
+        }
+    });
+    t("flat batch (compiler 4, item 1+4): a tiny Nemotron-H's flat decoder (Mamba2 mixers whose convolution and state space scan read each token's own sequence, attention, an MLP) gives each sequence the logits its own slot decoder gives on the reference backend, on $backend", function () use ($backend) {
+        $f = sys_get_temp_dir() . '/flat-nemotronh-' . getmypid() . '.gguf';
+        nemotronh_tiny($f);
+        try {
+            $p = $backend === 'reference' ? Skein\internal\reference() : new Skein\Project(backend: 'ggml', options: ['device' => $backend]);
+            $d = flat_against_slots($f, $p, null, $backend !== 'reference' ? ['matmulPrecision' => 'high'] : [], DType::Float32);
+            check($d <= 1e-4, sprintf('largest difference %.2e', $d));
+        } finally {
+            @unlink($f);
+        }
+    });
 }
+
+// (compiler 4, item 1+4) every builder with a flat decoder through a Generator of slot pools: sequences that come together share the flat batch's
+// passes (prompts and decode steps in one run) and each gets the tokens of its own run on a Generator without slots
+$flatModels = ['llama-tiny' => fn() => __DIR__ . '/data/llama-tiny', 'qwen3_5-tiny' => fn() => __DIR__ . '/data/qwen3_5-tiny', 'gemma3' => 'gemma3_tiny', 'gemma4' => 'gemma4_tiny',
+    'gpt-oss' => 'gptoss_tiny', 'lfm3' => 'lfm3_tiny', 'nemotron-h' => 'nemotronh_tiny'];
+t("flat batch (compiler 4, item 1+4): a Generator of 3 slots over each builder's flat decoder (" . implode(', ', array_keys($flatModels)) . "), on ggml-cpu: 4 sequences of 2 to 11 prompt tokens at once (the fourth waits for a slot) share passes, and each gets the tokens of its run alone", function () use ($flatModels) {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
+    $opts = ['backend' => 'ggml', 'device' => 'ggml-cpu:0'];
+    foreach ($flatModels as $name => $make) {
+        $f = null;
+        if (is_string($make)) { $f = sys_get_temp_dir() . "/flat-gen-$name-" . getmypid() . '.gguf'; $make($f); $dir = $f; } else $dir = $make();
+        try {
+            $v = load($dir, DType::Float32, project: new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0']))->vocabSize();
+            $prompts = array_map(fn($k) => array_map(fn($i) => (3 + 7 * $i + 13 * $k) % $v, range(0, [2, 11, 5, 8][$k] - 1)), range(0, 3));
+            $solo = new Skein\models\Generator(load($dir, DType::Float32, project: new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0'])), 64, $opts);
+            $want = [];
+            foreach ($prompts as $k => $pr) { $solo->reset(); $want[$k] = iterator_to_array($solo->generate($pr, 5), false); }
+            $g = new Skein\models\Generator(load($dir, DType::Float32, project: new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0']), slots: 3), 64, $opts);
+            $got = flat_fibers(array_map(fn($pr) => fn() => iterator_to_array($g->generate($pr, 5), false), $prompts));
+            $fl = $g->stats()['flat'] ?? null;
+            check($fl !== null && $fl['coalesced_passes'] > 0, "$name: the flat batch's passes of several sequences: " . json_encode($fl));
+            foreach ($got as $k => $tk) check($tk === $want[$k], "$name: sequence $k " . json_encode($tk) . ', alone ' . json_encode($want[$k]));
+        } finally {
+            if ($f) @unlink($f);
+        }
+    }
+});

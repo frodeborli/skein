@@ -58,6 +58,18 @@ class Gemma4 extends CausalLM
     public function decoder(int $maxLen, bool $embedInGraph = true, int $sampleK = 0, int $slots = 0): Graph
     {
         if (!$embedInGraph) throw new \LogicException('Gemma 4 needs the token ids inside the graph (its per-layer embeddings are looked up by token)');
+        return $this->build($maxLen, $sampleK, $slots);
+    }
+
+    /** (compiler 4, item 1+4) the flat token batch: Llama::flatDecoder()'s inputs and results */
+    public function flatDecoder(int $maxLen, int $rows, int $pool, int $sampleK = 0): Graph
+    {
+        return $this->build($maxLen, $sampleK, $pool, $rows);
+    }
+
+    /** $slots > 0: the batch form over slot pools; $flat > 0: the flat token batch of $flat sequences over pools of $slots rows */
+    private function build(int $maxLen, int $sampleK, int $slots, int $flat = 0): Graph
+    {
         $eps = (float)$this->cfg('rms_norm_eps', 1e-6);
         $off = (bool)$this->cfg('norm_offset', false);
         $h = (int)$this->cfg('num_attention_heads');
@@ -67,10 +79,11 @@ class Gemma4 extends CausalLM
         $pl = (int)$this->cfg('hidden_size_per_layer_input');
         $window = (int)$this->cfg('sliding_window', 0);
         $norm = fn($x, string $w) => new RmsNorm($x, $this->w($w), $eps, $off);
-        $position = new Input($slots ? 'positions' : 'position', DType::Int64, [$slots ? 'batch' : 1]);
-        $slotsIn = $slots ? new Input('slots', DType::Int64, ['batch']) : null;
-        if ($slots) {
-            $token = new Input('tokens', DType::Int64, ['batch', 'seq']);
+        $position = new Input($slots ? 'positions' : 'position', DType::Int64, [$flat ?: ($slots ? 'batch' : 1)]);
+        $slotsIn = $slots ? new Input('slots', DType::Int64, [$flat ?: 'batch']) : null;
+        $startsIn = $flat ? new Input('starts', DType::Int64, [$flat + 1]) : null;
+        if ($slots) {   // (the flat token batch: tokens [1, N], one row of every sequence's tokens)
+            $token = $flat ? new Input('tokens', DType::Int64, [1, 'tokens']) : new Input('tokens', DType::Int64, ['batch', 'seq']);
             [$b, $t] = [$token->shape[0], $token->shape[1]];
             $x = $this->widen(new Take($this->weights->converted($this->embeddingName(), $this->weightDtype), $token, 0));
             $tl = $this->widen(new Take($this->weights->converted($this->prefix . 'embed_tokens_per_layer.weight', $this->weightDtype), $token, 0));
@@ -90,7 +103,8 @@ class Gemma4 extends CausalLM
             if ($slots) $shape[0] = $slots;
             $state[$name] = new Input($name, $dt, $shape);
         }
-        $positions = $slots ? new Reshape(new Reshape($position, [$b, 1]) + new Arange(0, $t), [$b, 1, $t]) : new Reshape($position, [1]) + new Arange(0, $t);
+        $positions = $flat ? new Reshape(new Input('tpos', DType::Int64, [1, 'tokens']), [1, 1, $t])   // (each token's own position)
+            : ($slots ? new Reshape(new Reshape($position, [$b, 1]) + new Arange(0, $t), [$b, 1, $t]) : new Reshape($position, [1]) + new Arange(0, $t));
         $ropeFreqs = $this->weights->has($this->prefix . 'rope_freqs.weight') ? $this->weights->get($this->prefix . 'rope_freqs.weight') : null;
         $out = [];
         $kv = [];   // the keys and values (rotated, normalised) of each layer with its own, for the layers that share them
@@ -114,7 +128,7 @@ class Gemma4 extends CausalLM
             } else {
                 [$k, $v] = $kv[$src];
             }
-            $a = new AttentionKv($q, $this->toCache($k), $this->toCache($v), $state["k.$src"], $state["v.$src"], $position, $h, $hk, 1.0, $sliding ? $window : 0, $this->cacheLayout, $slotsIn);
+            $a = new AttentionKv($q, $this->toCache($k), $this->toCache($v), $state["k.$src"], $state["v.$src"], $position, $h, $hk, 1.0, $sliding ? $window : 0, $this->cacheLayout, $slotsIn, starts: $startsIn);
             if ($src === $l) [$out["out.k.$l"], $out["out.v.$l"]] = [$a->kCache, $a->vCache];
             $x = $x + $this->label($norm($this->linear($this->label($a, $l, 'attention'), $p . 'self_attn.o_proj'), $p . 'post_attention_layernorm.weight'), $l, 'attn');
             $n = $this->label($norm($x, $p . 'pre_feedforward_layernorm.weight'), $l, 'mlp_norm');
@@ -128,8 +142,13 @@ class Gemma4 extends CausalLM
             if ($this->weights->has($this->real($this->prefix . $p . 'layer_scalar.weight'))) $x = $x * $this->w($p . 'layer_scalar.weight');
             $x = $this->label($x, $l, 'out');
         }
-        $x = new Take($x, new Reshape($t - 1, [1]), 1);
-        $t = $b;
+        if ($flat) {   // each sequence's last token: [R, hidden]
+            $x = new Take(new Reshape($x, [$t, $hid]), new Input('last', DType::Int64, [$flat]), 0);
+            $t = $flat;
+        } else {
+            $x = new Take($x, new Reshape($t - 1, [1]), 1);
+            $t = $b;
+        }
         $x = \Skein\tap($norm($x, 'norm.weight'), 'norm');
         $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
         $headW = $this->held($headName);

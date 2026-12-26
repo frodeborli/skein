@@ -1,6 +1,7 @@
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{DType, Tensor};
 use function Skein\models\load;
+require_once __DIR__ . '/flat.inc';
 
 /**
  * Qwen4 (llama.cpp's qwen4exp): a tiny model written as a GGUF with the real file's tensor names (random weights from a seed), 4 layers (the 4th full attention), 2
@@ -328,3 +329,17 @@ t('qwen4exp: the sizing\'s probe asks for the outputs the program is compiled fo
         @unlink($f);
     }
 });
+
+foreach (['reference', 'ggml'] as $backend) {   // (ggml: its default devices, the n-gram hash on the host as in the test above)
+    t("qwen4exp (compiler 4, item 1+4): the flat decoder (the n-gram history and its convolution read in each token's own sequence) gives each sequence the logits its own slot decoder gives on the reference backend, on $backend", function () use ($backend) {
+        $f = sys_get_temp_dir() . '/q4flat' . getmypid() . '.gguf';
+        q4_tiny($f);
+        try {
+            $p = $backend === 'reference' ? Skein\internal\reference() : new Skein\Project(backend: 'ggml');
+            $d = flat_against_slots($f, $p, null, $backend !== 'reference' ? ['matmulPrecision' => 'high'] : [], DType::Float32);
+            check($d <= 1e-4, sprintf('largest difference %.2e', $d));
+        } finally {
+            @unlink($f);
+        }
+    });
+}

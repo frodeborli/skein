@@ -161,6 +161,35 @@ final class Qwen4Exp extends Qwen3_5
         return [$mixed, $inj === null ? null : new Reshape(new Sigmoid($inj) * 2.0, [$nb, $t, $hc, 1])];
     }
 
+    /** (compiler 4, item 1+4) the flat token batch: each token's sequence and its index in it ([N] each), and each sequence's length ([R]) */
+    private ?array $flatIdx = null;
+    private function flatIndex(int|Expression $t): array
+    {
+        if ($this->flatIdx !== null) return $this->flatIdx;
+        $R = $this->flatRows;
+        $i = new Arange(0, $t);
+        $ends = new Slice($this->startsIn, [[1, null]]);
+        $seq = new Sum(new Cast(new LessEqual(new Reshape($ends, [1, $R]), new Reshape($i, [$t, 1])), DType::Int64), 1);   // (the sequences that end at or before it)
+        $rel = $i - new Take($this->startsIn, $seq, 0);
+        $len = $ends - new Slice($this->startsIn, [[0, $R]]);
+        return $this->flatIdx = [$i, $seq, $rel, $len];
+    }
+    /**
+     * (compiler 4, item 1+4) the flat token batch's history: the rows of concat(state [R * H, ...], new [N, ...]) that a token reads $b back in its own sequence
+     * (from its state where the sequence's tokens do not reach), [N]; and with $b null, each sequence's new state, its last H rows, [R, H]
+     */
+    private function flatHistory(int $H, ?int $b, int|Expression $t): Expression
+    {
+        [$i, $seq, $rel, $len] = $this->flatIndex($t);
+        $R = $this->flatRows;
+        if ($b !== null) return new Where(new \Skein\GreaterEqual($rel, $b), $i - $b + $R * $H, $seq * $H + ($H - $b) + $rel);
+        $j = new Reshape(new Arange(0, $H), [1, $H]);
+        $l = new Reshape($len, [$R, 1]);
+        $r = $l - $H + $j;   // (the row's index in its sequence's tokens; below 0: its state's row H + r)
+        $start = new Reshape(new Slice($this->startsIn, [[0, $R]]), [$R, 1]);
+        return new Where(new \Skein\GreaterEqual($r, 0), $start + $r + $R * $H, new Reshape(new Arange(0, $R) * $H, [$R, 1]) + $H + $r);
+    }
+
     /** the rows of the n-gram table that every token's heads read: Int64 [B, T, heads], and the new ple.prev */
     private function pleIndices(Expression|Tensor $tokens, Expression|Tensor $prev, int|Expression $t): array
     {
@@ -172,12 +201,14 @@ final class Qwen4Exp extends Qwen3_5
         // one sequence ($tokens [T]): everything on one axis, so that no operation of the graph is a bare reshape of an input; a pool of sequences ($tokens [B, T]): on the second axis
         $flat = !is_int($nb) ? false : $tokens->ndim === 1;
         $ax = $flat ? 0 : 1;
-        $all = new Concat([($flat ? new Reshape($prev, [$n - 1]) : $prev) + $eos, $tokens], $ax);   // the tokens before the first, then the tokens
+        $fr = $this->flatRows;   // (compiler 4, item 1+4: the flat token batch, each token's history in its own sequence)
+        $all = $fr ? new Concat([new Reshape($prev + $eos, [$fr * ($n - 1)]), new Reshape($tokens, [$t])], 0)
+            : new Concat([($flat ? new Reshape($prev, [$n - 1]) : $prev) + $eos, $tokens], $ax);   // the tokens before the first, then the tokens
         $pos = new Arange(0, $t);
         $ctx = [$tokens];
         $cut = null;
         for ($s = 1; $s < $n; $s++) {   // the token s positions back; an end-of-text token among those closer (or itself, for s >= 2) cuts it and everything older: the end-of-text token instead
-            $tok = new Take($all, $pos + ($n - 1 - $s), $ax);
+            $tok = $fr ? new Reshape(new Take($all, $this->flatHistory($n - 1, $s, $t), 0), [1, $t]) : new Take($all, $pos + ($n - 1 - $s), $ax);
             $ctx[] = $cut === null ? $tok : new Where($cut, new Full([], $eos, DType::Int64), $tok);
             $is = new Equal($tok, $eos);
             $cut = $cut === null ? $is : new \Skein\LogicalOr($cut, $is);
@@ -193,10 +224,11 @@ final class Qwen4Exp extends Qwen3_5
             $of = array_slice($ple['head_offsets'], ($g - 2) * $per, $per);
             $rows[] = new Remainder(new Reshape($mixed, [$nb, $t, 1]), Tensor::fromArray($sl, DType::Int64)) + Tensor::fromArray($of, DType::Int64);   // [B, T, per]
         }
-        if ($this->validIn === null) $new = new Take($all, new Arange(0, $n - 1) + $t, $ax) - $eos;
+        if ($fr) $new = new Take($all, $this->flatHistory($n - 1, null, $t), 0) - $eos;   // [R, n - 1]
+        elseif ($this->validIn === null) $new = new Take($all, new Arange(0, $n - 1) + $t, $ax) - $eos;
         elseif ($flat) $new = new Take($all, new Arange(0, $n - 1) + new Reshape($this->validIn, [1]), 0) - $eos;   // (the last n-1 tokens up to the last valid one)
         else $new = new Reshape($this->takeFrom($all, $this->validIn, $n - 1, $nb, []), [$nb, $n - 1]) - $eos;
-        return [count($rows) > 1 ? new Concat($rows, 2) : $rows[0], $flat ? new Reshape($new, [1, $n - 1]) : $new];
+        return [count($rows) > 1 ? new Concat($rows, 2) : $rows[0], $flat && !$fr ? new Reshape($new, [1, $n - 1]) : $new];
     }
 
     /** the table rows of the tokens' heads, for the tests: [T][heads] */
@@ -241,13 +273,20 @@ final class Qwen4Exp extends Qwen3_5
         $k = $ple['conv_kernel'];
         $dil = $ple['ngram'];
         $hist = ($k - 1) * $dil;
-        $padded = new Concat([$this->stateOf($state, 'ple.conv'), $norm], 1);          // [B, hist + T, hc H]
+        $fr = $this->flatRows;   // (compiler 4, item 1+4: the flat token batch, the rows of each token's own sequence)
+        $padded = $fr ? new Concat([new Reshape($this->stateOf($state, 'ple.conv'), [$fr * $hist, $hc * $h]), new Reshape($norm, [$t, $hc * $h])], 0)
+            : new Concat([$this->stateOf($state, 'ple.conv'), $norm], 1);          // [B, hist + T, hc H]
         $w = $this->weights->converted($this->prefix . $p . 'conv1d.weight', $this->dtype);   // [hc H, K]
         $pos = new Arange(0, $t);
         $conv = null;
         for ($i = 0; $i < $k; $i++) {
-            $term = new Take($padded, $pos + $i * $dil, 1) * new Reshape(new Slice($w, [[null, null], [$i, $i + 1]]), [1, 1, $hc * $h]);
+            $rowsOf = $fr ? new Reshape(new Take($padded, $this->flatHistory($hist, ($k - 1 - $i) * $dil, $t), 0), [1, $t, $hc * $h]) : new Take($padded, $pos + $i * $dil, 1);
+            $term = $rowsOf * new Reshape(new Slice($w, [[null, null], [$i, $i + 1]]), [1, 1, $hc * $h]);
             $conv = $conv === null ? $term : $conv + $term;
+        }
+        if ($fr) {
+            $new = $this->writeState($state, 'ple.conv', new Take($padded, $this->flatHistory($hist, null, $t), 0));   // [R, hist, hc H]
+            return [$r + $gated + new Reshape(new Silu($conv), [$nb, $t, $hc, $h]), ['ple.conv' => $new]];
         }
         $last = $this->validIn === null ? new Take($padded, new Arange(0, $hist) + $t, 1) : $this->takeFrom($padded, $this->validIn, $hist, $nb, [$hc * $h]);   // (the last hist inputs up to the last valid token)
         $new = $this->writeState($state, 'ple.conv', $last);
@@ -275,17 +314,38 @@ final class Qwen4Exp extends Qwen3_5
         throw new \LogicException('Qwen4Exp::forward(): training is not implemented');
     }
 
+    /** (compiler 4, item 1+4) the flat token batch's decoder: as Qwen3_5::flatDecoder(); the n-gram states read each token's history in its own sequence */
+    public function flatDecoder(int $maxLen, int $rows, int $pool, int $sampleK = 0): Graph
+    {
+        if ($this->recipe || $this->validIn !== null) throw new \LogicException('flatDecoder(): not for a recipe or a padded decoder');
+        $this->flatRows = $rows;
+        try {
+            return $this->build($maxLen, $sampleK, $pool);
+        } finally {
+            $this->rows = 1;
+            $this->flatRows = 0;
+            $this->flatIdx = null;
+            $this->slotsIn = $this->positionsIn = $this->startsIn = null;
+        }
+    }
+
     private function build(int $maxLen, int $sampleK, int $slots): Graph
     {
-        $position = $slots ? new Input('positions', DType::Int64, ['batch']) : new Input('position', DType::Int64, [1]);
+        $fr = $this->flatRows;
+        $position = $slots ? new Input('positions', DType::Int64, [$fr ?: 'batch']) : new Input('position', DType::Int64, [1]);
         if ($slots) {
-            $this->slotsIn = new Input('slots', DType::Int64, ['batch']);
+            $this->slotsIn = new Input('slots', DType::Int64, [$fr ?: 'batch']);
             $this->positionsIn = $position;
         }
         $h = $this->hiddenSize();
         $hc = $this->hc();
-        $token = new Input('tokens', DType::Int64, $slots ? ['batch', 'seq'] : ['seq']);
-        if ($slots) {
+        $token = new Input('tokens', DType::Int64, $fr ? [1, 'tokens'] : ($slots ? ['batch', 'seq'] : ['seq']));
+        if ($fr) {   // (the flat token batch: one row of every sequence's tokens)
+            $this->startsIn = new Input('starts', DType::Int64, [$fr + 1]);
+            $this->rows = 1;
+            $t = $token->shape[1];
+            $tokens = $token;
+        } elseif ($slots) {
             $this->rows = $token->shape[0];
             $t = $token->shape[1];
             $tokens = $token;
@@ -301,7 +361,8 @@ final class Qwen4Exp extends Qwen3_5
             $state[$name] = new Input($name, $dt, $shape);
         }
         [$d, $rd, $theta] = $this->rope();
-        $positions = $slots ? new Reshape(new Reshape($position, [$nb, 1]) + new Arange(0, $t), [$nb, 1, $t]) : new Reshape($position, [1]) + new Arange(0, $t);
+        $positions = $fr ? new Reshape(new Input('tpos', DType::Int64, [1, 'tokens']), [1, 1, $t])   // (each token's own position)
+            : ($slots ? new Reshape(new Reshape($position, [$nb, 1]) + new Arange(0, $t), [$nb, 1, $t]) : new Reshape($position, [1]) + new Arange(0, $t));
         $out = [];
         $this->indexerState = [];
         $r = new Reshape(new \Skein\BroadcastTo(new Reshape($x, [$nb, $t, 1, $h]), [$nb, $t, $hc, $h]), [$nb, $t, $hc, $h]);   // hc equal streams
@@ -327,9 +388,14 @@ final class Qwen4Exp extends Qwen3_5
             foreach ($state as $name => $st) if (str_starts_with($name, 'ik.')) $out["out.$name"] = new SetRows($st, $this->slotsIn, new Take($st, $this->slotsIn, 0));
         }
         // the last token only: a sum with a one-hot row (a take of the last row is the whole of the input for one token: a stage of a placement that holds nothing else is an alias of its input, which the placement refuses)
+        if ($fr) {   // each sequence's last token (vLLM's logits_indices): [R, 1, hc, hidden]
+            $r = new Reshape(new Take(new Reshape($r, [$t, $hc, $h]), new Input('last', DType::Int64, [$fr]), 0), [$fr, 1, $hc, $h]);
+            $this->rows = $nb = $fr;
+        } else {
         $last = $this->validIn === null ? new Reshape(new Cast(new Equal(new Arange(0, $t), $t - 1), $this->dtype), [1, $t, 1, 1])
             : new Reshape(new Cast(new Equal(new Reshape(new Arange(0, $t), [1, $t]), new Reshape($this->validIn - 1, [$nb, 1])), $this->dtype), [$nb, $t, 1, 1]);   // (the last valid token's row)
         $r = new Sum($r * $last, 1, true);
+        }
         [$x] = $this->hcMix($r, 'hc_head.', false);                                    // the output norm
         $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
         $logits = \Skein\tap($this->cast(new Reshape(new MatMul($this->act($x, $headName), new Permute($this->held($headName), [1, 0])), [$nb, $this->vocabSize()]), DType::Float32), 'logits');

@@ -60,16 +60,29 @@ class NemotronH extends CausalLM
 
     public function decoder(int $maxLen, bool $embedInGraph = true, int $sampleK = 0, int $slots = 0): Graph
     {
+        return $this->build($maxLen, $embedInGraph, $sampleK, $slots);
+    }
+
+    /** (compiler 4, item 1+4) the flat token batch: Llama::flatDecoder()'s inputs and results (no tpos: no layer rotates) */
+    public function flatDecoder(int $maxLen, int $rows, int $pool, int $sampleK = 0): Graph
+    {
+        return $this->build($maxLen, true, $sampleK, $pool, $rows);
+    }
+
+    /** $slots > 0: the batch form over slot pools; $flat > 0: the flat token batch of $flat sequences over pools of $slots rows */
+    private function build(int $maxLen, bool $embedInGraph, int $sampleK, int $slots, int $flat = 0): Graph
+    {
         $eps = (float)$this->cfg('rms_norm_eps', 1e-5);
         $h = (int)$this->cfg('num_attention_heads');
         $hid = $this->hiddenSize();
         $nl = (int)$this->cfg('num_hidden_layers');
         $d = (int)$this->cfg('head_dim');
         $norm = fn($x, string $w) => new RmsNorm($x, $this->w($w), $eps, false);
-        $position = new Input($slots ? 'positions' : 'position', DType::Int64, [$slots ? 'batch' : 1]);
-        $slotsIn = $slots ? new Input('slots', DType::Int64, ['batch']) : null;
-        if ($embedInGraph) {
-            $token = new Input('tokens', DType::Int64, $slots ? ['batch', 'seq'] : ['seq']);
+        $position = new Input($slots ? 'positions' : 'position', DType::Int64, [$flat ?: ($slots ? 'batch' : 1)]);
+        $slotsIn = $slots ? new Input('slots', DType::Int64, [$flat ?: 'batch']) : null;
+        $startsIn = $flat ? new Input('starts', DType::Int64, [$flat + 1]) : null;
+        if ($embedInGraph) {   // (the flat token batch: tokens [1, N], one row of every sequence's tokens)
+            $token = new Input('tokens', DType::Int64, $flat ? [1, 'tokens'] : ($slots ? ['batch', 'seq'] : ['seq']));
             if ($slots) {
                 [$b, $t] = [$token->shape[0], $token->shape[1]];
                 $x = $this->widen(new Take($this->weights->converted($this->embeddingName(), $this->weightDtype), $token, 0));
@@ -96,7 +109,7 @@ class NemotronH extends CausalLM
                     $q = $this->linear($n, $p . 'self_attn.q_proj');
                     $k = $this->linear($n, $p . 'self_attn.k_proj');
                     $v = $this->linear($n, $p . 'self_attn.v_proj');
-                    $a = new AttentionKv($q, $this->toCache($k), $this->toCache($v), $state["k.$l"], $state["v.$l"], $position, $h, $hk, null, 0, $this->cacheLayout, $slotsIn);
+                    $a = new AttentionKv($q, $this->toCache($k), $this->toCache($v), $state["k.$l"], $state["v.$l"], $position, $h, $hk, null, 0, $this->cacheLayout, $slotsIn, starts: $startsIn);
                     [$out["out.k.$l"], $out["out.v.$l"]] = [$a->kCache, $a->vCache];
                     $mix = $this->linear($this->label($a, $l, 'attention'), $p . 'self_attn.o_proj');
                     break;
@@ -108,14 +121,19 @@ class NemotronH extends CausalLM
                     $mix = $this->moe($n, $p . 'mlp.', $b, $t);
                     break;
                 default:
-                    [$mix, $conv, $ssm] = $this->mamba($l, $n, $state, $b, $t, $slotsIn, $position);
+                    [$mix, $conv, $ssm] = $this->mamba($l, $n, $state, $b, $t, $slotsIn, $position, $startsIn, $flat);
                     $out["out.conv.$l"] = $conv;
                     $out["out.ssm.$l"] = $ssm;
             }
             $x = $this->label($x + $mix, $l, 'out');
         }
-        $x = new Take($x, new Reshape($t - 1, [1]), 1);
-        $t = $b;
+        if ($flat) {   // each sequence's last token: [R, hidden]
+            $x = new Take(new Reshape($x, [$t, $hid]), new Input('last', DType::Int64, [$flat]), 0);
+            $t = $flat;
+        } else {
+            $x = new Take($x, new Reshape($t - 1, [1]), 1);
+            $t = $b;
+        }
         $x = \Skein\tap($norm($x, 'norm.weight'), 'norm');
         $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
         $headW = $this->held($headName);
@@ -125,8 +143,8 @@ class NemotronH extends CausalLM
         return $this->describe(new Graph(['logits' => $logits, 'next' => new Argmax($logits, -1)] + $extra + $out));
     }
 
-    /** the Mamba2 mixer of layer $l over x [B, T, hidden]: [output, new conv state, new ssm state] */
-    private function mamba(int $l, $x, array $state, $b, $t, $slotsIn, $position): array
+    /** the Mamba2 mixer of layer $l over x [B, T, hidden]: [output, new conv state, new ssm state]; $starts: the flat token batch's ($flat sequences) */
+    private function mamba(int $l, $x, array $state, $b, $t, $slotsIn, $position, ?Input $starts = null, int $flat = 0): array
     {
         $p = "layers.$l.mixer.";
         $inner = (int)$this->cfg('ssm_inner');
@@ -144,17 +162,17 @@ class NemotronH extends CausalLM
         $ss = $state["ssm.$l"];
         if ($slotsIn !== null) {   // the slots' rows of the pools; a row at position 0 starts from nothing
             $fresh = new Equal($position, 0);
-            $cs = new Where(new Reshape($fresh, [$b, 1, 1]), 0.0, new Take($cs, $slotsIn, 0));
-            $ss = new Where(new Reshape($fresh, [$b, 1, 1, 1]), 0.0, new Take($ss, $slotsIn, 0));
+            $cs = new Where(new Reshape($fresh, [$flat ?: $b, 1, 1]), 0.0, new Take($cs, $slotsIn, 0));
+            $ss = new Where(new Reshape($fresh, [$flat ?: $b, 1, 1, 1]), 0.0, new Take($ss, $slotsIn, 0));
         }
-        $conv = new CausalConv1d($xbc, $cs, $this->w($p . 'conv1d.weight'), false);
+        $conv = new CausalConv1d($xbc, $cs, $this->w($p . 'conv1d.weight'), false, $starts);
         $xbc = new Silu($conv + $this->w($p . 'conv1d.bias'));
         $newConv = $slotsIn !== null ? new SetRows($state["conv.$l"], $slotsIn, $conv->state) : $conv->state;
         $xs = new Cast(new Slice($xbc, [[null, null], [null, null], [0, $inner]]), $f);
         $B = new Cast(new Slice($xbc, [[null, null], [null, null], [$inner, $inner + $groups * $dState]]), $f);
         $C = new Cast(new Slice($xbc, [[null, null], [null, null], [$inner + $groups * $dState, $cc]]), $f);
         $scan = new SsmScan(new Reshape($xs, [$b, $t, $heads, $hd]), new Cast($dtRaw, $f) + $this->w($p . 'dt_bias'), new Reshape($this->w($p . 'A'), [$heads]),
-            new Reshape($B, [$b, $t, $groups, $dState]), new Reshape($C, [$b, $t, $groups, $dState]), $ss);   // the recurrence (dt through softplus inside); y [B, T, H, P]
+            new Reshape($B, [$b, $t, $groups, $dState]), new Reshape($C, [$b, $t, $groups, $dState]), $ss, $starts);   // the recurrence (dt through softplus inside); y [B, T, H, P]
         $newSsm = $slotsIn !== null ? new SetRows($state["ssm.$l"], $slotsIn, $scan->state) : $scan->state;
         $y = $scan + new Reshape($xs, [$b, $t, $heads, $hd]) * new Reshape($this->w($p . 'D'), [1, 1, $heads, 1]);
         $y = new Reshape($y, [$b, $t, $inner]) * new Silu(new Cast($z, $f));

@@ -42,8 +42,15 @@ class Gemma3 extends CausalLM
         return $this->build($maxLen, $embedInGraph, $sampleK, $slots);
     }
 
-    /** T symbolic: the logits of the last token. $slots > 0: the batch form over slot pools (CausalLM::decoder()) */
-    private function build(int $maxLen, bool $embedInGraph, int $sampleK = 0, int $slots = 0): Graph
+    /** (compiler 4, item 1+4) the flat token batch: Llama::flatDecoder()'s inputs and results */
+    public function flatDecoder(int $maxLen, int $rows, int $pool, int $sampleK = 0): Graph
+    {
+        return $this->build($maxLen, true, $sampleK, $pool, $rows);
+    }
+
+    /** T symbolic: the logits of the last token. $slots > 0: the batch form over slot pools (CausalLM::decoder()); $flat > 0: the flat token
+     * batch of $flat sequences over pools of $slots rows */
+    private function build(int $maxLen, bool $embedInGraph, int $sampleK = 0, int $slots = 0, int $flat = 0): Graph
     {
         $window = (int)$this->cfg('sliding_window', 0);
         $eps = (float)$this->cfg('rms_norm_eps', 1e-6);
@@ -58,10 +65,15 @@ class Gemma3 extends CausalLM
         $attnCap = (float)$this->cfg('attn_logit_softcapping', 0.0);
         $finalCap = (float)$this->cfg('final_logit_softcapping', 0.0);
         $norm = fn($x, string $w) => new RmsNorm($x, $this->w($w), $eps, $off);   // in Float32, scaled, then the model's dtype
-        $position = new Input($slots ? 'positions' : 'position', DType::Int64, [$slots ? 'batch' : 1]);
-        $slotsIn = $slots ? new Input('slots', DType::Int64, ['batch']) : null;
+        $position = new Input($slots ? 'positions' : 'position', DType::Int64, [$flat ?: ($slots ? 'batch' : 1)]);
+        $slotsIn = $slots ? new Input('slots', DType::Int64, [$flat ?: 'batch']) : null;
+        $startsIn = $flat ? new Input('starts', DType::Int64, [$flat + 1]) : null;
         $b = 1;
-        if ($embedInGraph && $slots) {
+        if ($flat) {   // (the flat token batch: one row of every sequence's tokens)
+            $token = new Input('tokens', DType::Int64, [1, 'tokens']);
+            $t = $token->shape[1];
+            $x = $this->embedding($token);   // [1, N, hidden]
+        } elseif ($embedInGraph && $slots) {
             $token = new Input('tokens', DType::Int64, ['batch', 'seq']);
             [$b, $t] = [$token->shape[0], $token->shape[1]];
             $x = $this->embedding($token);   // [B, T, hidden]
@@ -80,8 +92,9 @@ class Gemma3 extends CausalLM
             if ($slots) $shape[0] = $slots;   // a pool: one row per slot
             $state[$name] = new Input($name, $dt, $shape);
         }
-        $positions = $slots ? new Reshape(new Reshape($position, [$b, 1]) + new Arange(0, $t), [$b, 1, $t])   // per row, [B, 1, T]
-            : new Reshape($position, [1]) + new Arange(0, $t);   // [T]
+        $positions = $flat ? new Reshape(new Input('tpos', DType::Int64, [1, 'tokens']), [1, 1, $t])   // each token's own position, [1, 1, N]
+            : ($slots ? new Reshape(new Reshape($position, [$b, 1]) + new Arange(0, $t), [$b, 1, $t])   // per row, [B, 1, T]
+            : new Reshape($position, [1]) + new Arange(0, $t));   // [T]
         $thetas = ['global' => (float)$this->cfg('rope_theta', 1e6), 'local' => (float)$this->cfg('rope_local_base_freq', 10000.0)];
         $globalFactors = rope_freq_factors($d, $thetas['global'], $this->cfg('rope_scaling'));
         $out = [];
@@ -101,7 +114,7 @@ class Gemma3 extends CausalLM
             $q = new Reshape(new Permute(new Rope(new Permute($q, [0, 2, 1, 3]), $positions, $theta, 0, false, $scaling), [0, 2, 1, 3]), [$b, $t, $h * $d]);
             $k = new Reshape(new Permute(new Rope(new Permute($k, [0, 2, 1, 3]), $positions, $theta, 0, false, $scaling), [0, 2, 1, 3]), [$b, $t, $hk * $d]);
             $a = new AttentionKv($q, $this->toCache($k), $this->toCache($v), $state["k.$l"], $state["v.$l"], $position, $h, $hk,
-                (float)$this->cfg('query_pre_attn_scalar', $d) ** -0.5, $global ? 0 : $window, $this->cacheLayout, $slotsIn, softcap: $attnCap);
+                (float)$this->cfg('query_pre_attn_scalar', $d) ** -0.5, $global ? 0 : $window, $this->cacheLayout, $slotsIn, softcap: $attnCap, starts: $startsIn);
             [$out["out.k.$l"], $out["out.v.$l"]] = [$a->kCache, $a->vCache];
             $o = $this->linear($this->label($a, $l, 'attention'), $p . 'self_attn.o_proj');
             $x = $x + $this->label($g1 ? $o : $norm($o, $p . 'post_attention_layernorm.weight'), $l, 'attn');
@@ -109,8 +122,13 @@ class Gemma3 extends CausalLM
             $m = $this->linear(new Gelu($this->linear($n, $p . 'mlp.gate_proj'), true) * $this->linear($n, $p . 'mlp.up_proj'), $p . 'mlp.down_proj');
             $x = $this->label($x + $this->label($g1 ? $m : $norm($m, $p . 'post_feedforward_layernorm.weight'), $l, 'mlp'), $l, 'out');
         }
-        $x = new Take($x, new Reshape($t - 1, [1]), 1);   // the last token (of each row)
-        $t = $b;
+        if ($flat) {   // each sequence's last token: [R, hidden]
+            $x = new Take(new Reshape($x, [$t, $hid]), new Input('last', DType::Int64, [$flat]), 0);
+            $t = $flat;
+        } else {
+            $x = new Take($x, new Reshape($t - 1, [1]), 1);   // the last token (of each row)
+            $t = $b;
+        }
         $x = \Skein\tap($norm($x, 'norm.weight'), 'norm');
         $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
         $headW = $this->held($headName);
