@@ -88,6 +88,7 @@ ZEND_BEGIN_MODULE_GLOBALS(skein)
 	HashTable leaves;                 /* Tensor object -> the sk_expr that captures it (not counted) */
 	HashTable snapshots;              /* Tensor object -> its latest snapshot (the captured DLPack tensor, which holds the Tensor); the request's */
 	bool snapshots_on;
+	bool by_reference;                /* Project::placement(): tensors are bound where they are (placement reads shapes, never data: no snapshot copy) */
 	HashTable devbufs;                /* device memory a result Buffer wraps (its base address) -> the result's ps_devbuf (tensor.c), for host copies */
 	bool devbufs_on;
 	uint32_t devcopies;               /* of them, those PHP read (a host copy that PHP may write: uploaded before a run, ps_upload_dirty()) */

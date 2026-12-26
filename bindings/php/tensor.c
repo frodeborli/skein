@@ -142,6 +142,7 @@ sk_expr *ps_tensor_leaf(zend_object *tensor)
 
 	if (buffers_tensor_get_info(tensor, &ti) == FAILURE || buffers_buffer_get_info(ti.buffer, &bi) == FAILURE) return NULL;
 	/* held as it is: device memory, and read-only memory (ext-buffers' constants: a mapped file, fromString(..., false)); a copy: writable host memory */
+	if (PSG(by_reference)) return capture(tensor, false);   /* (a snapshot would read every byte of it) */
 	if (!bi.host_accessible || !bi.writable) return capture(tensor, true);
 	if (PSG(snapshots_on)) {   /* its last snapshot, while the numbers have not changed: one leaf for $t * $t, and grad() with respect to $t finds it */
 		zval *z = zend_hash_index_find(&PSG(snapshots), PKEY(tensor));

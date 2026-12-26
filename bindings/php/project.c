@@ -414,8 +414,11 @@ PHP_METHOD(Skein_Project, placement)
 	ZEND_PARSE_PARAMETERS_START(1, 3) Z_PARAM_OBJ(recipe) Z_PARAM_OPTIONAL Z_PARAM_ARRAY_HT(inputs) Z_PARAM_ARRAY_HT_OR_NULL(into) ZEND_PARSE_PARAMETERS_END();
 	sk_graph *rt = recipe_runtime(ZEND_THIS, recipe);
 	if (!rt) RETURN_THROWS();
-	if (inputs && !ps_bindings(inputs, &b, &n, &names, &ops)) { sk_graph_release(rt); RETURN_THROWS(); }
-	if (into && !ps_bindings(into, &ib, &ni, &inames, &iops)) { if (inputs) ps_bindings_free(b, n, names, ops); sk_graph_release(rt); RETURN_THROWS(); }
+	PSG(by_reference) = true;   /* a placement plans from shapes and never reads tensor data */
+	bool bound = !inputs || ps_bindings(inputs, &b, &n, &names, &ops);
+	if (bound && into && !ps_bindings(into, &ib, &ni, &inames, &iops)) { if (inputs) ps_bindings_free(b, n, names, ops); bound = false; }
+	PSG(by_reference) = false;
+	if (!bound) { sk_graph_release(rt); RETURN_THROWS(); }
 	sk_status st = sk_graph_placement_into(rt, b, n, ib, ni, &json);
 	if (inputs) ps_bindings_free(b, n, names, ops);
 	if (into) ps_bindings_free(ib, ni, inames, iops);
