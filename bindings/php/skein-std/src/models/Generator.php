@@ -708,18 +708,17 @@ final class Generator
         $growStep = $growN; $manyStep = $many; $tokenStep = $token;
         for (;;) {
             // (cleanup, the 35B on the 3090) the tokens of a run are those of the program a prompt's piece runs: in slot pools with a padded form, the
-            // padded piece (Generator::paddedGraph(): batch = slots, seq = the piece's tokens), whose activations grew per slot x token where the
-            // one-row step graph's grow per token (qwen3_5-tiny at 4 slots: 297 KB a token against 68.6 KB; the 35B's piece of 128 tokens at 16
-            // slots asked 0.37 GB, and its compile at load found no memory for the weights). The pools and the room stay the step graph's: the
+            // padded piece (Generator::paddedGraph(): batch 1, seq = the piece's tokens), whose activations grow with its tokens faster than the
+            // one-row step graph's (the 35B's piece of 128 tokens asked 0.37 GB, and its compile at load found no memory for the weights). The pools and the room stay the step graph's: the
             // padded piece's growth is counted from the step graph's one-token figures, which the room has taken out already
             $pad = $setting !== null && !isset($opts['devices']) && $backend !== 'pjrt' && $this->embedInGraph ? $this->model->padded($this->cacheLen, true, $this->sampleK, $slots) : null;
             $token = $tokenStep;
             $many = $manyStep;
             $base = $one;
             if ($pad !== null) {
-                $probe = function (int $seq, ?\Skein\Project $in = null) use (&$tmp, $pad, $slots) {
+                $probe = function (int $seq, ?\Skein\Project $in = null) use (&$tmp, $pad) {
                     $in ??= $tmp;
-                    $g = $pad->withDimensions(['batch' => $slots, 'seq' => $seq]);
+                    $g = $pad->withDimensions(['batch' => 1, 'seq' => $seq]);   // (a piece is one sequence's: batch 1, as the piece is compiled (paddedGraph()))
                     $in->add($g, ...['numerics' => $this->model->numerics] + $this->model->graphSettings());
                     // (pools of one slot: the piece's activations do not depend on the pools' rows (the same figures with 4 slots' pools or 1), and pools of
                     // $slots slots were host memory of their size touched by the placement: 750 MB for 32 slots of 32768, issue #24)
