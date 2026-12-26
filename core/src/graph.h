@@ -245,8 +245,25 @@ struct sk_graph {
 	std::vector<std::string> metadata;         /* sk_graph_with_metadata(): "key=value" (not part of plans: a description) */
 	std::vector<const char *> metadata_view;
 	std::vector<sk::DimBound> dims;
-	std::recursive_mutex mu;
+	std::recursive_mutex mu;                   /* its bound programs and their plans (cache below): held by a compile, and by what reads the plans */
 	std::map<std::vector<uint32_t>, std::unique_ptr<sk::Bound>> cache;
+	/* (compiler 4, item ii) what a run of a shape compiled before needs, read without mu (a compile holds mu for seconds, on libskein's compile
+	 * thread or another fiber's): the prepared runs (hits), last_req, the in-place answer, batch, batcher and pipeline. Written under both locks
+	 * where mu is held too (mu first, then hit_mu) */
+	std::mutex hit_mu;
+	struct Hit {
+		std::vector<uint32_t> req;
+		uint64_t gen = 0;                        /* options_gen() it was prepared at (0: never a hit: a placed graph's options carry its budgets) */
+		size_t nb = 0;
+		std::vector<const char *> name_ptrs;     /* (as Bound::Memo's) */
+		std::vector<int> map;
+		std::vector<int64_t> key;                /* memo_key(): dtypes, devices and shapes of the inputs */
+		bool any_shape = false;                  /* the plan is not per shape (the backend's plan of the symbolic program): the key's sizes are not compared */
+		std::vector<const DLManagedTensorVersioned *> params;
+		sk::Bound *eb = nullptr;                 /* (owned by cache: the list is cleared wherever a Bound of it is replaced or freed) */
+		std::shared_ptr<sk::Compiled> c;
+	};
+	std::vector<Hit> hits;                     /* most recent last; at most 64 */
 	std::vector<uint32_t> last_req;            /* the outputs the last run computed (placement() reports that run's plan) */
 	std::vector<char> last_in_place;           /* (widen round 10) per output of that run's program: written into the memory of one of its inputs */
 	std::set<std::string> last_in_place_on;    /* (the devices of that memory, device_name_of()) */
@@ -306,6 +323,7 @@ struct RunPrep {
 	std::vector<const char *> names;           /* requested output names, for messages (the graph's strings) */
 	std::shared_ptr<struct FrontRun> fr;       /* a run through a lookup front: the backend's arrays and the rows looked up (held until the run completes) */
 	bool defer = false;                        /* (round 96) SK_RUN_DEFER: the backend's run_deferred */
+	bool any_shape = false;                    /* (item ii) the plan and bound are those of every shape of these dtypes and ranks (prepare_hit()) */
 };
 const BatchInfo &batch_info(sk_graph *g);
 bool batch_policy(sk_graph *g, int64_t *max_rows, int64_t *max_tokens = nullptr, int stage = 0, const char *device = nullptr);
@@ -315,6 +333,9 @@ void batch_counts(sk_graph *g, uint64_t *runs, uint64_t *calls, uint64_t *passes
 std::string batch_detail(sk_graph *g, std::vector<sk_graph *> *composed);
 sk_graph *graph_with_outputs(const sk_graph *g, std::vector<std::string> names, std::vector<sk_expr *> outs);
 sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, RunPrep &rp);
+bool prepare_hit(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, RunPrep &rp);   /* (item ii) a prepared run, without g->mu */
+void hits_clear(sk_graph *g);
+bool hits_possible(const sk_graph *g);
 sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorVersioned **outs, bool *wrote);   /* dst/outs per program output; *wrote: the backend wrote into dst */
 /* control.cpp: a graph with a while_loop or cond that its backend does not claim, run in parts (synchronously) */
 bool graph_has_ctl(sk_graph *g);
@@ -347,6 +368,10 @@ std::string project_cache(const sk_graph *g);   /* an explicit project's own cac
 std::vector<std::string> project_policy(const sk_graph *g);
 /* (round 88) bumped by every change of a project's or a graph's settings (sk_project_set_setting, sk_graph_config) */
 extern std::atomic<uint64_t> settings_gen;
+/* (compiler 4, item ii) runs started and not yet freed in this process (run.cpp: run_start() to job_free()), and runs started: a kernel timed while
+ * either moved was timed beside other work and does not choose a lowering (kernel_cost_declines()) */
+extern std::atomic<int64_t> runs_live;
+extern std::atomic<uint64_t> run_starts;
 void devices_rpc_env();                   /* SKEIN_DEVICES' rpc:// servers into SKEIN_GGML_RPC, before the plugins load */   /* the policy settings of the project g runs in, "key=value" (round 60) */
 
 /* placement (placement.cpp) */

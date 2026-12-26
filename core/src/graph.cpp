@@ -1022,6 +1022,8 @@ std::vector<std::string> graph_options(const sk_graph *g)
 /* how sk_run batches g's runs: coalescing on (batching 'dynamic' and not deterministic: a run's numerics would depend on its company), rows and tokens
  * per run: the graph's settings, then what is configured for its stage `stage` (its index, or its device) */
 std::atomic<uint64_t> settings_gen{1};
+std::atomic<int64_t> runs_live{0};
+std::atomic<uint64_t> run_starts{0};
 
 /* (round 88) the generation of the settings a graph's options are made of, 0 when they are not only those (a placed graph's options carry its
  * project's budgets) */
@@ -2362,7 +2364,13 @@ int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
 	if (!known) {
 		auto t0 = std::chrono::steady_clock::now();
 		std::string fail_at;
+		const int64_t live0 = runs_live.load();   /* (item ii: as kernel_cost_declines(): timed only while nothing else runs, else the backend's kept, unremembered) */
+		const uint64_t starts0 = run_starts.load();
 		c = attention_measure(be, p, x, d[0], d[1], d[2], device, fail_at);
+		if (live0 != 0 || runs_live.load() != 0 || run_starts.load() != starts0) {
+			if (getenv("SKEIN_TIMING") || getenv("SKEIN_FUSE_DEBUG")) fprintf(stderr, "attention on %s timed while other runs ran: not used (the backend's kept, timed again at a later compile)\n", device.c_str());
+			return 0;
+		}
 		if (getenv("SKEIN_TIMING") || getenv("SKEIN_FUSE_DEBUG"))
 			fprintf(stderr, "attention: %" PRId64 " heads over %" PRId64 ", %" PRId64 " queries over %" PRId64 " keys on %s measured in %.1f ms: the backend's %.1f us, flashAttention %.1f us, flashDecoding %.1f us%s\n",
 				d[0][1], d[1][1], d[0][2], d[1][2], device.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), c.t[0], c.t[1], c.t[2],
@@ -2455,7 +2463,17 @@ bool kernel_cost_declines(BackendRec *be, const sk_program *p, uint32_t i, const
 	if (!known) {
 		auto t0 = std::chrono::steady_clock::now();
 		std::string fail_at;
+		/* (compiler 4, item ii) timed only while nothing else runs: a compile on the compile thread times kernels beside the serving runs (decode on the
+		 * same device), and a time taken under load chose a lowering by the load (placement's learned costs, 295d6136). Under load: not measured,
+		 * the kernel kept (formed), nothing remembered, so that a later compile in a quiet moment measures it */
+		const int64_t live0 = runs_live.load();
+		const uint64_t starts0 = run_starts.load();
 		c = kernel_measure(be, p, i, x, device, fail_at);
+		if (live0 != 0 || runs_live.load() != 0 || run_starts.load() != starts0) {
+			if (getenv("SKEIN_TIMING") || getenv("SKEIN_FUSE_DEBUG"))
+				fprintf(stderr, "fusion: kernel %s at %" PRId64 " rows on %s timed while other runs ran: not used (kept, timed again at a later compile)\n", kgen::kernel_id(s).c_str(), rows, device.c_str());
+			return false;
+		}
 		if (getenv("SKEIN_TIMING") || getenv("SKEIN_FUSE_DEBUG"))
 			fprintf(stderr, "fusion: kernel %s at %" PRId64 " rows on %s measured in %.1f ms: %.1f us (twice, %.1f us apart), its operations %.1f us%s\n", kgen::kernel_id(s).c_str(), rows, device.c_str(),
 				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), c.k, c.r, c.d, c.k <= 0 ? (" (not measured, kept: " + fail_at + ")").c_str() : kcost_faster(c) ? "" : ": not formed");
@@ -2877,6 +2895,7 @@ static bool memo_same(const std::vector<const DLManagedTensorVersioned *> &ins, 
 
 static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bindings, size_t nb, RunPrep &rp);
 
+static thread_local bool tl_shape_keyed = false;   /* (item ii) this preparation took a bound made for the run's shapes (a decomposition per shape) */
 static std::string policy_key_of(sk_graph *g, bool *ok)   /* (g->mu held) */
 {
 	const uint64_t gen = options_gen(g);
@@ -2916,6 +2935,7 @@ static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings
 	/* (ternary round 6) the dimensions' bounds checked here: a call as the memo's has the shapes of a call that passed them (7 us a call of the 27B's) */
 	if (!check_dims(g, bindings, nb)) return last_status();
 	uint64_t gen = sk::selection_gen.load();
+	tl_shape_keyed = false;
 	sk_status st = prepare_bound_full(g, b, bindings, nb, rp);
 	if (st != SK_OK || !rp.c || placement_requested(g->options) || rp.b->names.size() != nb) return st;   /* (every binding an input: an unknown name is an error each time) */
 	/* remembered: where each input of the bound that runs is among the bindings */
@@ -2934,6 +2954,16 @@ static sk_status prepare_bound(sk_graph *g, Bound *b, const sk_binding *bindings
 	m.c = rp.c;
 	m.gen = gen;
 	m.valid = true;
+	if (const uint64_t og = options_gen(g)) {   /* (compiler 4, item ii) and in the graph's prepared runs, which a run reads without g->mu */
+		std::lock_guard<std::mutex> hl(g->hit_mu);
+		auto &hs = g->hits;
+		for (size_t h = 0; h < hs.size(); h++)
+			if (hs[h].req == g->last_req && hs[h].nb == nb && hs[h].map == m.map && (hs[h].key == m.key || (hs[h].any_shape && rp.any_shape && hs[h].eb == m.eb))) { hs.erase(hs.begin() + (long)h); break; }
+		if (hs.size() >= 64) hs.erase(hs.begin());
+		sk_graph::Hit e;
+		e.req = g->last_req; e.gen = og; e.nb = nb; e.name_ptrs = m.name_ptrs; e.map = m.map; e.key = m.key; e.params = m.params; e.eb = m.eb; e.c = m.c; e.any_shape = rp.any_shape;
+		hs.push_back(std::move(e));
+	}
 	return st;
 }
 
@@ -3032,7 +3062,7 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 			pol.device.clear();
 			Bound *eb = for_backend(ctx, b, one, kernels_required(po), pol, &sc, false);
 			if (!eb) return last_status();
-			if (eb != b) return prepare_bound_full(g, eb, bindings, nb, rp);
+			if (eb != b) { tl_shape_keyed = true; return prepare_bound_full(g, eb, bindings, nb, rp); }
 		}
 	} else {
 		Bound *eb = b;
@@ -3049,7 +3079,7 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 			};
 		}
 		if (!(be = select_backend(g, b, rp.params, rp.ins, &eb, sc.sig.empty() ? nullptr : &sc))) return last_status();
-		if (eb != b) return prepare_bound_full(g, eb, bindings, nb, rp);   /* the named operations it does not claim, decomposed: inputs and params as that bound has them */
+		if (eb != b) { if (!sc.sig.empty()) tl_shape_keyed = true; return prepare_bound_full(g, eb, bindings, nb, rp); }   /* the named operations it does not claim, decomposed: inputs and params as that bound has them */
 	}
 	std::string pkey;
 	bool det = false;
@@ -3088,6 +3118,7 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 	bool empty = false;   /* an input with a zero-length dimension: a backend that only specialises for speed runs its general plan (which passes such a run on) */
 	if (spec && be != &placer_rec && !(be->b.flags & SK_BACKEND_STATIC_SHAPES))
 		for (const DLManagedTensorVersioned *t : rp.ins) for (int a = 0; t && a < t->dl_tensor.ndim; a++) if (t->dl_tensor.shape[a] == 0) empty = true;
+	rp.any_shape = !spec && !tl_shape_keyed;
 	if (spec && !empty) {   /* the program specialised to these input shapes, compiled once per shape signature */
 		std::shared_ptr<Compiled> c = specialised(g, b, be, rp);
 		if (!c) return last_status();
@@ -3118,6 +3149,7 @@ static sk_status default_fall_back(sk_graph *g, Bound *b, const sk_binding *inpu
 	g->default_stage++;
 	if (g->default_stage == 2 && g->default_cpu.empty()) g->default_stage = 3;
 	g->options.clear();
+	hits_clear(g);
 	std::string to;
 	if (g->default_stage == 1) {
 		g->backend = "";
@@ -3152,16 +3184,79 @@ thread_local bool tl_report = false;
 /* (tp round 1) the graph whose plans this thread compiles (sk_host_api.device_memory_left: its project's budgets) */
 thread_local const sk_graph *tl_compiling = nullptr;
 
+/* (item ii) memo_same() without the sizes: the dtypes, devices and ranks */
+static bool memo_same_ranks(const std::vector<const DLManagedTensorVersioned *> &ins, const std::vector<int64_t> &key)
+{
+	size_t at = 0;
+	for (const DLManagedTensorVersioned *t : ins) {
+		const DLTensor &d = t->dl_tensor;
+		if (at + 3 + (size_t)std::max(d.ndim, 0) > key.size()) return false;
+		if (key[at] != (((int64_t)d.dtype.code << 32) | ((int64_t)d.dtype.bits << 16) | d.dtype.lanes)
+			|| key[at + 1] != (((int64_t)d.device.device_type << 32) | (uint32_t)d.device.device_id) || key[at + 2] != d.ndim) return false;
+		at += 3 + (size_t)d.ndim;
+	}
+	return at == key.size();
+}
+
+/* (compiler 4, item ii) a run as one prepared before (the same outputs, the same names in the same places, the same dtypes, devices and shapes, the
+ * same settings generation): rp filled as prepare() would, without g->mu, which a compile of another shape may hold for seconds. false: prepare() */
+bool prepare_hit(sk_graph *g, const sk_binding *bindings, size_t nb, const std::vector<uint32_t> &req, RunPrep &rp)
+{
+	const uint64_t gen = options_gen(g);
+	if (!gen || gen != options_gen(g)) return false;
+	std::lock_guard<std::mutex> hl(g->hit_mu);
+	for (size_t h = g->hits.size(); h-- > 0;) {
+		sk_graph::Hit &e = g->hits[h];
+		if (e.gen != gen || e.nb != nb || e.req != req) continue;
+		bool same = true;
+		rp.ins.assign(e.map.size(), nullptr);
+		for (size_t i = 0; i < e.map.size() && same; i++) {
+			const sk_binding &z = bindings[e.map[i]];
+			if (!z.name || (z.name != e.name_ptrs[i] && strcmp(z.name, e.eb->names[i].c_str())) || z.value.kind != SK_OPERAND_TENSOR || !z.value.u.tensor) same = false;
+			else rp.ins[i] = z.value.u.tensor;
+		}
+		if (!same || !(e.any_shape ? memo_same_ranks(rp.ins, e.key) : memo_same(rp.ins, e.key))) continue;
+		if (e.any_shape) {   /* (other sizes: the declared shapes and bounds; outside them prepare() says so) */
+			bool fits = check_dims(g, bindings, nb);
+			for (size_t i = 0; i < rp.ins.size() && fits; i++) fits = check_input(e.eb->prog->steps[e.eb->in_step[i]], e.eb->names[i], rp.ins[i]);
+			if (!fits) { clear_error(); continue; }
+		}
+		rp.g = g;
+		for (uint32_t i : req) rp.names.push_back(g->out_names[i].c_str());
+		rp.params = e.params;
+		rp.b = e.eb;
+		rp.ctx = g->ctx;
+		rp.c = e.c;
+		if (g->last_req != req) g->last_req = req;
+		return true;
+	}
+	rp.ins.clear();
+	return false;
+}
+
+/* (compiler 4, item ii) whether g's runs can be hits at all (prepare_hit()): not a placed graph's, whose options carry its project's budgets */
+bool hits_possible(const sk_graph *g) { return options_gen(g) != 0; }
+
+/* (compiler 4, item ii) the prepared runs forgotten: a Bound they point into is replaced or freed (g->mu held) */
+void hits_clear(sk_graph *g)
+{
+	std::lock_guard<std::mutex> hl(g->hit_mu);
+	g->hits.clear();
+}
+
 sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, RunPrep &rp)
 {
+	if (prepare_hit(g, inputs, ninputs, req, rp)) return SK_OK;
 	struct Compiling { const sk_graph *was; Compiling(const sk_graph *g) : was(tl_compiling) { tl_compiling = g; } ~Compiling() { tl_compiling = was; } } compiling(g);
 	std::lock_guard<std::recursive_mutex> lock(g->mu);
+	if (prepare_hit(g, inputs, ninputs, req, rp)) return SK_OK;   /* (another thread compiled it while this one waited for the lock: one compile per shape) */
 	rp.g = g;
 	std::unique_ptr<Bound> &slot = g->cache[req];
-	g->last_req = req;
+	{ std::lock_guard<std::mutex> hl(g->hit_mu); g->last_req = req; }
 
 	const int q8l = quantised_level(g);
 	if (!slot || slot->q8_level != q8l) {   /* (cleanup round 1: a numerics setting that asks for other activation quantisations binds it again) */
+		if (slot) hits_clear(g);
 		std::vector<sk_expr *> roots;
 		std::vector<sk_dim_range> ranges;
 
@@ -3624,6 +3719,7 @@ bool pipeline_split(sk_graph *g, const sk_binding *inputs, size_t n, Pipeline &p
 	if (!slot || slot->q8_level != q8l) {
 		std::vector<sk_dim_range> ranges;
 		for (const DimBound &d : g->dims) ranges.push_back({ d.name.c_str(), d.min, d.typical, d.max });
+		hits_clear(g);
 		slot.reset(bound_graph(g->outs, ranges, q8l));
 		if (!slot) { g->cache.erase(req); return false; }
 	}
@@ -3800,6 +3896,7 @@ SK_API void sk_graph_release(sk_graph *g)
 	bool model = !g->proj_name.empty();   /* (round 100: in the default project too, where g->project is null: a dropped Generator's model kept its
 	                                        * weights on the device through the cached plan until a compile ran out of memory) */
 	if (g->project) sk_project_release(g->project);
+	hits_clear(g);
 	g->cache.clear();
 	if (model) plans_trim(g->ctx);   /* (a named model of a project (or the default one) gone: the cached plans no graph uses go, and the device memory they hold. Not for
 	                                  * every graph of a project: round 60, where a project runs every graph, a Graph made per call compiled each time) */
@@ -3994,7 +4091,7 @@ SK_API sk_status sk_graph_config_json(sk_graph *g, char **json_out)
 	std::map<std::string, std::map<std::string, std::string>> stages;
 	std::shared_ptr<Pipeline> pl;
 	{
-		std::lock_guard<std::recursive_mutex> lk(g->mu);
+		std::lock_guard<std::mutex> lk(g->hit_mu);
 		pl = g->pipeline;
 	}
 	for (size_t k = 0; pl && k < pl->st.size(); k++) {
@@ -4173,7 +4270,7 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 	}
 	{   /* the pipeline: its stages (graphs of their own, each with its queue), or why a placed graph runs as one stage */
 		std::shared_ptr<Pipeline> pl;
-		{ std::lock_guard<std::recursive_mutex> l(g->mu); pl = g->pipeline; }
+		{ std::lock_guard<std::mutex> l(g->hit_mu); pl = g->pipeline; }
 		if (pl && (pl->st.size() > 1 || pl->st[0].own || !pl->why.empty())) {
 			s += "\"pipeline\":{\"stages\":[";
 			for (size_t i = 0; i < pl->st.size(); i++) {
@@ -4287,7 +4384,9 @@ SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, 
 		}
 	} else {
 		for (uint32_t i = 0; i < g->outs.size(); i++) req.push_back(i);
-		if (!g->last_req.empty() && g->cache.count(g->last_req)) req = g->last_req;   /* the plan of the last run (computeInto() of some outputs): the hand-over counts are its */
+		std::vector<uint32_t> last;
+		{ std::lock_guard<std::mutex> hl(g->hit_mu); last = g->last_req; }
+		if (!last.empty() && g->cache.count(last)) req = last;   /* the plan of the last run (computeInto() of some outputs): the hand-over counts are its */
 	}
 	std::unique_ptr<Bound> &slot = g->cache[req];
 	if (!slot || slot->q8_level != quantised_level(g)) {
@@ -4299,6 +4398,7 @@ SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, 
 		 * but the tensor to write it to has shape [8]"), and the in-place marks below were read against the wrong outputs */
 		std::vector<sk_expr *> roots;
 		for (uint32_t i : req) roots.push_back(g->outs[i]);
+		hits_clear(g);
 		slot.reset(bound_graph(roots, ranges, quantised_level(g)));
 		if (!slot) { g->cache.erase(req); return last_status(); }
 	}
@@ -4338,8 +4438,15 @@ SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, 
 		a.first = of;
 	}
 	std::string json;
-	sk_status st = ninto ? placement_json(c->plan, n ? ins.data() : nullptr, b->names, json, &ip, &ip_on, &ip_at)
-		: placement_json(c->plan, n ? ins.data() : nullptr, b->names, json, req == g->last_req ? &g->last_in_place : nullptr, &g->last_in_place_on, &g->last_in_place_at);
+	bool last_ip = ninto;
+	if (!ninto) {   /* (the last run's answer, copied: a run writes it under hit_mu, item ii) */
+		std::lock_guard<std::mutex> hl(g->hit_mu);
+		last_ip = req == g->last_req;
+		if (last_ip) ip = g->last_in_place;
+		ip_on = g->last_in_place_on;
+		ip_at = g->last_in_place_at;
+	}
+	sk_status st = placement_json(c->plan, n ? ins.data() : nullptr, b->names, json, last_ip ? &ip : nullptr, &ip_on, &ip_at);
 	if (st == SK_OK && !json.empty() && json[0] == '{') json = "{\"metadata\":" + metadata_json(g) + ",\"policy\":" + (c->policy.empty() ? "null" : c->policy) + "," + json.substr(1);   /* (what describes the plan: the model's numerics, the resolved policy) */
 	if (st != SK_OK) return st;
 	project_placed(g, c);

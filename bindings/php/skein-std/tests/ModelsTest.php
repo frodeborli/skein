@@ -416,13 +416,17 @@ t('generator: slot pools: a slot is reused by the next sequence; 7 concurrent se
     $one = new Skein\models\Generator(mload($dir, $backend, slots: 1), 32, ['backend' => $backend]);
     foreach ([0, 1, 0] as $k) check(iterator_to_array($one->generate($prompts[$k], 6), false) === $want[$k], "slot reused by sequence $k");
     // 7 fibers over 3 slots, prefer 'speed' (dynamic batching): the first three start, the others wait for a slot, in the order they came
+    // (compiler 4, item ii) twice, the order read in the second: in the first, a sequence whose run is of a shape not compiled yet waits for its
+    // compile on the compile thread while a later one whose shape is compiled goes on, so its first token can come later than the next one's
     $g = new Skein\models\Generator(mload($dir, $backend, slots: 3, settings: ['prefer' => 'speed']), 32, ['backend' => $backend]);
-    $first = new ArrayObject();
-    [$res] = run_fibers(array_map(fn($k) => function () use ($g, $prompts, $k, $first) {
-        $out = [];
-        foreach ($g->generate($prompts[$k], 6) as $t) { if (!$out) $first[] = $k; $out[] = $t; }
-        return $out;
-    }, range(0, 6)));
+    foreach ([1, 2] as $round) {
+        $first = new ArrayObject();
+        [$res] = run_fibers(array_map(fn($k) => function () use ($g, $prompts, $k, $first) {
+            $out = [];
+            foreach ($g->generate($prompts[$k], 6) as $t) { if (!$out) $first[] = $k; $out[] = $t; }
+            return $out;
+        }, range(0, 6)));
+    }
     $first = $first->getArrayCopy();
     // regression (round 46): step() and feed() on a pool's Generator failed with 'Typed property ... $positionT must not be accessed before initialization'
     try { $g->step(1); check(false, 'step() on a slot pool'); } catch (LogicException $e) { check(str_contains($e->getMessage(), 'a model loaded without slots'), $e->getMessage()); }
@@ -438,7 +442,7 @@ t('generator: slot pools: a slot is reused by the next sequence; 7 concurrent se
     };
     $alone($res);
     check(array_values(array_filter($first, fn($k) => $k >= 3)) === [3, 4, 5, 6], 'the waiting sequences start in the order they came: ' . json_encode($first));
-    check($g->admitted === 7, 'every sequence took a slot');
+    check($g->admitted === 14, 'every sequence took a slot, in both rounds');
     $st = $g->stats()['batching'];
     if ($backend === 'ggml') check($st['enabled'] && $st['coalesced_calls'] > $st['coalesced_runs'], 'coalesced: ' . json_encode($st));
     check($g->stats()['plans'][0]['policy']['prefer'] === 'speed', 'the model\'s prefer');

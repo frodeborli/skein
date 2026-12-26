@@ -19,7 +19,7 @@ echo S((new Skein\Project(backend: 'test'))->compute((new Graph(['y' => $e])), [
 // the registry: the backend structure is copied; names are unique
 echo E(fn() => new Skein\Project(backend: 'Reference')), "\n";
 --EXPECTF--
-{"reference":["cpu"],"test":["cpu","test:0"],"testc":["cpu","test:0"]}
+{"reference":["cpu"],"test":["cpu","test:0"],"testc":["cpu","test:0"],"test_static":["cpu","test:0"]}
 Float64[7.0,9.0] 0
 Float64[3.0,1.0,0.0] 1
 ValueError: new Project(): no backend 'Reference' (%s)

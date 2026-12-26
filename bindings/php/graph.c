@@ -513,6 +513,101 @@ out:
 	return ok;
 }
 
+/* ---- Skein\Compiling (compiler 4, item ii): Project::compileInBackground(), a compile on libskein's compile thread (sk_graph_compile_async) ----
+ * It holds the inputs (borrowed by the job until it ends: their shapes; values are not read) and the job. */
+zend_class_entry *ps_ce_compiling;
+static zend_object_handlers compiling_handlers;
+
+typedef struct {
+	sk_job *job;
+	run_inputs ri;
+	HashTable *bindings;                 /* held: the inputs as the compile sees them */
+	zend_object std;
+} ps_compiling;
+
+static ps_compiling *compiling_from(zend_object *o) { return (ps_compiling *)((char *)o - XtOffsetOf(ps_compiling, std)); }
+
+static zend_object *compiling_create(zend_class_entry *ce)
+{
+	ps_compiling *c = zend_object_alloc(sizeof(ps_compiling), ce);
+	zend_object_std_init(&c->std, ce);
+	c->std.handlers = &compiling_handlers;
+	return &c->std;
+}
+
+static void compiling_free(zend_object *o)
+{
+	ps_compiling *c = compiling_from(o);
+	if (c->job) { sk_job_cancel(c->job); sk_job_release(c->job); }   /* (not begun: dropped; begun: its end waited for) */
+	run_inputs_free(&c->ri);
+	if (c->bindings) zend_array_release(c->bindings);
+	zend_object_std_dtor(o);
+}
+
+/* Project::compileInBackground(): the inputs bound as a run binds them, the compile queued; false after throwing */
+bool ps_compiling_new(sk_graph *g, HashTable *bindings, const char *const *names, uint32_t n, zval *return_value)
+{
+	zend_object *o = compiling_create(ps_ce_compiling);
+	ps_compiling *c = compiling_from(o);
+	ZVAL_OBJ(return_value, o);
+	HashTable *withp = NULL;
+	if (!ps_bindings_with_parameters(g, bindings, true, &withp)) goto fail;
+	c->bindings = withp ? withp : zend_array_dup(bindings);
+	if (!run_inputs_make(c->bindings, g, &c->ri)) goto fail;
+	if (sk_graph_compile_async(g, c->ri.b, c->ri.n, names, n, &c->job) != SK_OK) { c->job = NULL; ps_throw(); goto fail; }
+	return true;
+fail:
+	zval_ptr_dtor(return_value);
+	ZVAL_UNDEF(return_value);
+	return false;
+}
+
+/* whether it has ended: true, or the compile's error thrown; false while it runs */
+static bool compiling_poll(ps_compiling *c, bool *ended)
+{
+	sk_job_state state;
+	*ended = false;
+	if (!c->job) { zend_throw_error(NULL, "This Skein\\Compiling was not made by Project::compileInBackground()"); return false; }
+	if (sk_job_poll(c->job, &state) != SK_OK && state != SK_JOB_RUNNING) { ps_throw(); return false; }
+	*ended = state != SK_JOB_RUNNING;
+	return true;
+}
+
+PHP_METHOD(Skein_Compiling, __construct)
+{
+	zend_throw_error(NULL, "A Skein\\Compiling is made by Skein\\Project::compileInBackground()");
+}
+
+PHP_METHOD(Skein_Compiling, done)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+	bool ended;
+	if (!compiling_poll(compiling_from(Z_OBJ_P(ZEND_THIS)), &ended)) RETURN_THROWS();
+	RETURN_BOOL(ended);
+}
+
+PHP_METHOD(Skein_Compiling, wait)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+	ps_compiling *c = compiling_from(Z_OBJ_P(ZEND_THIS));
+	bool ended;
+	if (!compiling_poll(c, &ended)) RETURN_THROWS();
+	if (!ended) {
+		zval *waiter = ps_waiter();
+		sk_job_state state;
+		if (waiter && EG(active_fiber)) { if (!ps_job_wait_with(c->job, waiter)) RETURN_THROWS(); }
+		else if (sk_job_wait(c->job, -1, &state) != SK_OK && state != SK_JOB_RUNNING) { ps_throw(); RETURN_THROWS(); }
+		if (!compiling_poll(c, &ended)) RETURN_THROWS();
+	}
+}
+
+PHP_METHOD(Skein_Compiling, cancel)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+	ps_compiling *c = compiling_from(Z_OBJ_P(ZEND_THIS));
+	if (c->job) sk_job_cancel(c->job);
+}
+
 void ps_run_recipe(zend_object *o, sk_graph *rt, HashTable *bindings, zval *names, int nnames, zval *into, zval *return_value)
 {
 	zval unused;
@@ -1386,4 +1481,12 @@ void ps_graph_minit(void)
 	ps_ce_call = zend_register_internal_class_ex(&ce, NULL);
 	ps_ce_call->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE;
 	ps_ce_call->create_object = call_create;
+	memcpy(&compiling_handlers, &std_object_handlers, sizeof compiling_handlers);
+	compiling_handlers.offset = XtOffsetOf(ps_compiling, std);
+	compiling_handlers.free_obj = compiling_free;
+	compiling_handlers.clone_obj = NULL;
+	INIT_CLASS_ENTRY(ce, "Skein\\Compiling", class_Skein_Compiling_methods);
+	ps_ce_compiling = zend_register_internal_class_ex(&ce, NULL);
+	ps_ce_compiling->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE;
+	ps_ce_compiling->create_object = compiling_create;
 }

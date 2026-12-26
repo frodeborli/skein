@@ -493,6 +493,12 @@ final class Project implements \JsonSerializable
      */
     public function compile(Graph|Expression $recipe, array $inputs = [], ?array $outputs = null): void {}
     /**
+     * (compiler 4, item ii) compile() on libskein's compile thread: the calling thread goes on at once. The compile thread runs its compiles one
+     * at a time, in the order they were asked for. The inputs are held (their shapes are read, not their values) until it has ended. A run of the
+     * same input shapes and outputs that comes before the plan is there waits for it (or compiles it itself, outside a fiber).
+     */
+    public function compileInBackground(Graph|Expression $recipe, array $inputs = [], ?array $outputs = null): Compiling {}
+    /**
      * The plans the recipe has compiled and run here: `['plans' => [['backend', 'outputs', 'operations', 'compile_ms', 'plan_cache_hits', 'runs',
      * 'ms_per_run', 'policy' (the resolved settings), 'backend_info'], ...], 'batching' => [...]]`.
      */
@@ -602,6 +608,19 @@ final class Project implements \JsonSerializable
      * then on (models(), save()); $path may be the name of a model it refers to (an opened folder's): its path, rank and devices then.
      */
     public function load(string $path, ?string $name = null, ?string $rank = null, array $options = [], ?string $devices = null): \Skein\models\CausalLM {}
+}
+
+/** (compiler 4, item ii) A compile on libskein's compile thread: Project::compileInBackground(). */
+final class Compiling
+{
+    /** @internal Project::compileInBackground() makes them */
+    public function __construct() {}
+    /** Whether it has ended: true when the plan is there. A compile that failed throws its error here (Skein\DoesNotFitException ...). */
+    public function done(): bool {}
+    /** Waits until it has ended (in a fiber with a waiter, the fiber waits there; else the thread), then as done(), without the result. */
+    public function wait(): void {}
+    /** Drops it if the compile thread has not begun it (done() then throws that it was cancelled); one that has begun ends first. */
+    public function cancel(): void {}
 }
 
 /** (ternary round 9) A computeInto() made once: Project::prepare(). */

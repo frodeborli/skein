@@ -307,6 +307,9 @@ void plans_clear(sk_context *ctx);
 bool plans_trim(sk_context *ctx);   /* frees the cached plans no graph uses (a compile out of device memory) */
 /* the context whose hint function receives plugins' log messages on this thread (set for the duration of sk_run()) */
 extern thread_local sk_context *tl_hint_ctx;
+/* (compiler 4, item ii) set on libskein's compile thread: hints (host_log, hint()) are collected there, and the caller's thread gives them to its
+ * context's hint function (a binding's, PHP's, which only its own thread may call) */
+extern thread_local std::vector<std::pair<int, std::string>> *tl_hint_sink;
 /* bumped by whatever can change which backend and plan a run gets (a context option, a backend registered): a remembered preparation (Bound::Memo) is checked against it */
 extern std::atomic<uint64_t> selection_gen;
 void hint(int level, const char *message);   /* a warning or notice (sk_hint_level) for the context of the running sk_run() */

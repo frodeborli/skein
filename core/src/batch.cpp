@@ -239,8 +239,9 @@ struct Walk {
 /* the batch axes of g (computed once): of every input (-1: shared by the rows) and every output; or why the rows of g are not independent */
 const BatchInfo &batch_info(sk_graph *g)
 {
+	{ std::lock_guard<std::mutex> hl(g->hit_mu); if (g->batch) return *g->batch; }   /* (item ii: without g->mu, which a compile may hold) */
 	std::lock_guard<std::recursive_mutex> lock(g->mu);
-	if (g->batch) return *g->batch;
+	{ std::lock_guard<std::mutex> hl(g->hit_mu); if (g->batch) return *g->batch; }
 	auto bi = std::make_shared<BatchInfo>();
 	Walk w;
 	std::vector<std::pair<const sk_expr *, uint32_t>> st;
@@ -273,6 +274,7 @@ const BatchInfo &batch_info(sk_graph *g)
 	bi->ok = ok;
 	bi->declared = declared;
 	bi->reason = ok ? "" : w.reason;
+	std::lock_guard<std::mutex> hl(g->hit_mu);
 	g->batch = bi;
 	return *bi;
 }

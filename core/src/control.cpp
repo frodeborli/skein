@@ -777,13 +777,14 @@ void tv_release(void *p) { delete (TV *)p; }
 
 bool graph_has_ctl(sk_graph *g)
 {
+	{ std::lock_guard<std::mutex> hl(g->hit_mu); if (g->ctl >= 0) return g->ctl > 0; }   /* (item ii: every run asks; not under g->mu, which a compile may hold) */
 	std::lock_guard<std::recursive_mutex> l(g->mu);
-	if (g->ctl < 0) {
-		std::unordered_map<const sk_expr *, bool> memo;
-		g->ctl = 0;
-		for (sk_expr *e : topo(g->outs)) if (SKOP_IS_NAMED(e->op) && (e->op == SKOP_WHILE_LOOP || e->op == SKOP_COND || e->op == SKOP_CALLBACK || ((e->op == SKOP_SCAN || e->op == SKOP_CUSTOM_VJP) && ctl_inside(e, memo)))) { g->ctl = 1; break; }
-	}
-	return g->ctl > 0;
+	int ctl = 0;
+	std::unordered_map<const sk_expr *, bool> memo;
+	for (sk_expr *e : topo(g->outs)) if (SKOP_IS_NAMED(e->op) && (e->op == SKOP_WHILE_LOOP || e->op == SKOP_COND || e->op == SKOP_CALLBACK || ((e->op == SKOP_SCAN || e->op == SKOP_CUSTOM_VJP) && ctl_inside(e, memo)))) { ctl = 1; break; }
+	std::lock_guard<std::mutex> hl(g->hit_mu);
+	g->ctl = ctl;
+	return ctl > 0;
 }
 
 sk_status ctl_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, const sk_run_options *opts, sk_job **out)

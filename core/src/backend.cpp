@@ -47,6 +47,7 @@ void host_log(int level, const char *message)
 {
 	sk_context *c = tl_hint_ctx;
 
+	if (tl_hint_sink) { tl_hint_sink->emplace_back(level, message ? message : ""); return; }   /* (item ii: the compile thread's, given to the caller's thread) */
 	if (c && c->hint) c->hint(c->hint_user_data, (sk_hint_level)level, "backend", message, nullptr, 0);
 	else if (getenv("SKEIN_DEBUG")) fprintf(stderr, "skein[%d]: %s\n", level, message);
 }
@@ -124,6 +125,7 @@ const char *host_cache_dir()
 }
 
 thread_local sk_context *tl_hint_ctx = nullptr;
+thread_local std::vector<std::pair<int, std::string>> *tl_hint_sink = nullptr;
 void hint(int level, const char *message) { host_log(level, message); }
 
 void complete_from_host(sk_completion *c, sk_status status, const char *message);

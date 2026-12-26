@@ -47,7 +47,7 @@ bgt_set_supports(true);
 echo bgt_stats()['label'], ' ', E(fn() => (new Skein\Project(backend: 'test', options: ['fail' => 1]))->compute($g, ['x' => $tx])), "\n";
 echo E(fn() => (new Skein\Project(backend: 'test', options: ['fail' => 1]))->compute($g, ['x' => $tx])), "\n";
 --EXPECTF--
-{"test":["cpu","test:0"],"testc":["cpu","test:0"],"reference":["cpu"]}
+{"test":["cpu","test:0"],"testc":["cpu","test:0"],"test_static":["cpu","test:0"],"reference":["cpu"]}
 Float64[3.0,1.0,0.0] {"compiles":1,"runs":1,"frees":0,"ninputs":1,"nparams":0,"nsteps":5,"params_seen":-1}
 Float64[103.0,1.0,1.0] {"compiles":2,"runs":2,"frees":0,"ninputs":1,"nparams":1,"nsteps":4,"params_seen":-1}
 ["Float64[4.0,5.0]"] ["Float64[3.0,1.0,0.0]"] ["Float64[3.0,1.0,0.0]"]

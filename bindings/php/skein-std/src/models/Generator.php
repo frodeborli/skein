@@ -96,8 +96,9 @@ final class Generator
     /**
      * (compiler round 4, item 0) A model with a padded form (CausalLM::padded()) in slot pools on one device runs a prompt's pieces through that graph:
      * a prompt goes in chunks of C tokens (the chunk: 1,024 by default, at most max_batch_tokens), and its last piece of n tokens is padded to the
-     * smallest compiled size at or above n (pieceSize()). C is compiled when the Generator is made; prewarm() compiles C/2, C/4 ... 2 in idle time,
-     * largest first, each used as soon as it is there (a piece of 1 token is the decode step's). So a prompt of a new length compiles nothing, and
+     * smallest compiled size at or above n (pieceSize()). C is compiled when the Generator is made; C/2, C/4 ... 2 are then queued on libskein's
+     * compile thread (Project::compileInBackground(), compiler 4 item ii), largest first, each used as soon as it is there (a piece of 1 token is
+     * the decode step's): no fiber or loop of the application's is needed, and the thread serves requests meanwhile. prewarm() waits for them. So a prompt of a new length compiles nothing, and
      * the plans are about log2(C) of them, not one per length. Decode steps keep decoder()'s graph: no mask in them.
      * Optionally pruned by real passes: a size whose pass alone measures no faster than the next larger one's is dropped, with every size below it
      * (prunedSizes()); the list kept is saved per program, device and build in skein-std's cache dir, and a later Generator compiles that list.
@@ -119,6 +120,8 @@ final class Generator
     private array $pieceBest = [];
     private array $pieceMs = [];
     private float $pieceCompileMs = 0.0;
+    /** (compiler 4, item ii) size => Skein\Compiling: the sizes queued on the compile thread and not landed yet (landSizes()); freed (so cancelled) with the Generator */
+    private array $pieceQueued = [];
     private int $cacheLen;   /* the positions the caches hold: maxLen, on ggml from 256 on rounded up to a multiple of 256 */
     /** the backend compiles per shape (pjrt): T only from a few sizes (the chunk, powers of two, 1) */
     private bool $bucketed = false;
@@ -463,7 +466,7 @@ final class Generator
     public function stats(): array
     {
         return $this->project->stats($this->graph) + ($this->trial ? ['placement_trial' => $this->trial] : [])
-            + ($this->pgraph ? ['pieces' => ['sizes' => $this->pieceSizes, 'list' => $this->pieceList, 'compile_ms' => $this->pieceCompileMs, 'pass_ms' => $this->pieceMs]
+            + ($this->pgraph ? ['pieces' => ['sizes' => $this->pieceSizes, 'queued' => array_keys($this->pieceQueued), 'list' => $this->pieceList, 'compile_ms' => $this->pieceCompileMs, 'pass_ms' => $this->pieceMs]
                 + array_intersect_key($this->project->stats($this->pgraph), ['plans' => 1, 'batching' => 1]) + ['plans' => []]] : []);
     }
 
@@ -1190,6 +1193,7 @@ final class Generator
         $seq->posT[0] = $seq->position;
         if ($n > 1 && $n <= $this->chunk && $this->embedInGraph && $this->paddedGraph() !== null) {
             // (compiler round 4, item 0) a prompt's piece padded to a compiled size (padTo()): one plan for its outputs, whatever the piece wants
+            $this->landSizes();
             $sz = self::padTo($n, $this->pieceSizes, $this->chunk, $this->cacheLen - $seq->position);
             $alone = $this->active === 1 && $this->decoding === 0;
             $t0 = hrtime(true);
@@ -1564,7 +1568,8 @@ final class Generator
         if ($this->pgraphOf !== $this->graph) {
             $this->pgraphOf = $this->graph;
             $this->pgraph = null;
-            $this->pieceSizes = $this->pieceList = $this->pieceRuns = $this->pieceBest = $this->pieceMs = [];
+            foreach ($this->pieceQueued as $c) $c->cancel();   // (the step graph made again: the sizes of the old one are not wanted)
+            $this->pieceSizes = $this->pieceList = $this->pieceRuns = $this->pieceBest = $this->pieceMs = $this->pieceQueued = [];
             $this->pieceListFor = 0;
             $made = $this->padMade;
             $this->padMade = null;
@@ -1631,6 +1636,44 @@ final class Generator
     }
 
     /**
+     * (compiler 4, item ii) The sizes of the list not compiled yet (largest first, at most maxLen) queued on libskein's compile thread
+     * (Project::compileInBackground()): each lands in pieceSizes when it is there (landSizes()). The calling thread goes on.
+     */
+    private function queueSizes(): void
+    {
+        if ($this->paddedGraph() === null || !$this->prewarmOn) return;   // (the option prewarm => false: no sizes but the chunk)
+        $seq = (object)['position' => 0, 'slotT' => self::scalar(0), 'posT' => self::scalar(0), 'nextT' => self::scalar(0)];
+        $outs = array_keys($this->pieceInto($seq));
+        foreach ($this->pieceList as $sz) {
+            if ($sz > $this->maxLen || in_array($sz, $this->pieceSizes, true) || isset($this->pieceQueued[$sz])) continue;
+            $this->pieceQueued[$sz] = $this->project->compileInBackground($this->pgraph, $this->pieceInputs($seq, [0], $sz), $outs);
+        }
+    }
+
+    /**
+     * (compiler 4, item ii) The queued sizes whose compile has ended, in pieceSizes. A size the device cannot hold ends the queue quietly, as
+     * prewarm() did (the sizes after it are dropped); any other failure goes to the caller. $wait: wait for each (prewarm()). @return int the sizes landed
+     */
+    private function landSizes(bool $wait = false): int
+    {
+        $n = 0;
+        foreach ($this->pieceQueued as $sz => $c) {
+            try {
+                if ($wait) $c->wait();
+                if (!$c->done()) continue;
+            } catch (\Throwable $e) {
+                if (!$e instanceof \Skein\DoesNotFitException && !self::halvingFits($e)) { unset($this->pieceQueued[$sz]); throw $e; }
+                foreach ($this->pieceQueued as $q) $q->cancel();
+                $this->pieceQueued = [];
+                return $n;
+            }
+            unset($this->pieceQueued[$sz]);
+            if (in_array($sz, $this->pieceList, true) && !in_array($sz, $this->pieceSizes, true)) { $this->pieceSizes[] = $sz; $n++; $this->prewarmPlans++; }
+        }
+        return $n;
+    }
+
+    /**
      * (compiler round 4, item 0) When the Generator is made (and its pools again): the chunk's padded piece compiled, so a prompt's tail pads to it
      * until smaller sizes are compiled; with the estimated max_batch_tokens, the compiled plan measures it (measureBatchTokens()), and the chunk it
      * gives is compiled too. A chunk the device cannot hold is halved, as a run's would be.
@@ -1647,6 +1690,7 @@ final class Generator
                     $this->sync();
                     if ($this->paddedGraph() !== null && $this->chunk !== $c) $this->compileSize($this->chunk);
                 }
+                $this->queueSizes();
                 return;
             } catch (\RuntimeException | \ValueError | \Skein\DoesNotFitException $e) {
                 if ($this->chunk < 4 || !self::halvingFits($e)) throw $e;
@@ -1746,13 +1790,17 @@ final class Generator
      *
      * Once for the Generator; turned off by the option prewarm => false. Without a fiber with a waiter it
      * cannot yield and does nothing. @return int the plans prepared by this call
+     *
+     * (compiler 4, item ii) A model with a padded form (slot pools on one device): its piece sizes are compiled on libskein's compile thread from
+     * when the Generator is made, with no fiber or loop of the application's; prewarm() waits for them (in a fiber with a waiter, the fiber waits)
+     * and returns the sizes that landed. The option prewarm => false: no sizes but the chunk are compiled.
      */
     public function prewarm(): int
     {
+        if ($this->slots > 0 && $this->paddedGraph() !== null) return $this->landSizes(true);   // (compiler 4, item ii: the sizes compile on their own: it waits for them)
         if ($this->slots < 1 || $this->bucketed || !$this->prewarmOn || $this->prewarmed || \Skein\waiter() === null || \Fiber::getCurrent() === null) return 0;
         $this->prewarmed = true;
         $made = 0;
-        if ($this->paddedGraph() !== null) return $this->prewarmPieces();
         try {
             if ($this->measureTokens) {   // (the first piece of a prompt measures max_batch_tokens, and so the chunk: the set follows it)
                 if (!$this->prewarmRun(min(self::PIECE, $this->chunk))) return $made;
@@ -1776,35 +1824,6 @@ final class Generator
             // the caller, a cancellation of the fiber (thrown at the waiter) first: prewarmRun() has released the slot. It returned as if done, and a
             // server that stopped prewarm to unload the model went on as if it had ended
             if (!$e instanceof \Skein\DoesNotFitException && !self::halvingFits($e)) throw $e;
-        }
-        return $made;
-    }
-
-    /**
-     * (compiler round 4, item 0) prewarm() of a model with a padded form: the sizes of the list not compiled yet (C/2, C/4 ... 2, or the list kept),
-     * largest first, each compiled (Project::compile(): no run, no slot) only while no sequence is running or waiting, one at a time, and used by the
-     * next prompt as soon as it is there. A compile holds the thread (the fibers wait for it); a request that arrives waits for that one and no more.
-     */
-    private function prewarmPieces(): int
-    {
-        $made = 0;
-        try {
-            for (;;) {
-                while ($this->active > 0 || $this->slotWaiters) {   // (a request is here: wait until the Generator is idle)
-                    if (!$this->waitOnPair($this->idleWaiters, false)) return $made;
-                }
-                if ($this->paddedGraph() === null) return $made;
-                $next = null;
-                foreach ($this->pieceList as $sz) if (!in_array($sz, $this->pieceSizes, true) && $sz <= $this->maxLen) { $next = $sz; break; }
-                if ($next === null) return $made;
-                $this->compileSize($next);
-                $made++;
-                $this->prewarmPlans++;
-                $tmp = [];
-                if (!$this->waitOnPair($tmp, true)) return $made;   // (a turn for the fibers that run now)
-            }
-        } catch (\Throwable $e) {
-            if (!$e instanceof \Skein\DoesNotFitException && !self::halvingFits($e)) throw $e;   // (as prewarm()'s: a size the device cannot hold ends it)
         }
         return $made;
     }

@@ -13,6 +13,7 @@
 #include <ext/buffers/php_buffers_api.h>
 #include <ext/skein/php_skein_api.h>
 #include "skein_plugin.h"
+#include <unistd.h>
 
 static zend_long compiles, runs, frees, last_ninputs, last_nparams, last_nsteps, last_params_seen, payloads_freed;
 static zend_long ini_priority = -1;
@@ -42,6 +43,7 @@ static sk_status t_compile(void *state, const sk_program *p, const char *const *
 			if (l >= 2 && v[0] == '"') { snprintf(last_label, sizeof last_label, "%.*s", (int)(l - 2), v + 1); has_label = true; }
 		}
 		if (!strncmp(options[i], "fail=", 5)) return host->fail(SK_E_BACKEND, "the test backend was asked to fail");
+		if (!strncmp(options[i], "compile_ms=", 11)) usleep((useconds_t)atoi(options[i] + 11) * 1000);   /* (compiler 4, item ii: a slow compile) */
 	}
 	plan_t *pl = malloc(sizeof *pl);
 	pl->p = p;
@@ -162,6 +164,11 @@ PHP_SKEIN_API sk_status skein_plugin_init(const sk_host_api *h, sk_register_back
 	b.name = "testc";
 	b.priority = (int32_t)ini_priority - 1;
 	b.flags = SK_BACKEND_CONST_PARAMS;
+	if ((st = reg(&b)) != SK_OK) return st;
+	/* (compiler 4, item ii) and with static shapes: a plan per input shape, compiled at the first run of each */
+	b.name = "test_static";
+	b.priority = (int32_t)ini_priority - 2;
+	b.flags = SK_BACKEND_STATIC_SHAPES;
 	return reg(&b);
 }
 

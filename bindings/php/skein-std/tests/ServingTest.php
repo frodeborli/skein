@@ -96,10 +96,11 @@ t('generator: no pause target by default (pauseMs 0: a prompt runs in chunks whi
     check($s->pauseMs === 150.0, "pauseMs => 150: {$s->pauseMs}");
 });
 
-/* (issue #7) prewarm(): the plans of a prompt's pieces prepared in idle time, in a fiber, one at a time. The tiny model on ggml-cpu, 2 slots, a chunk of 128.
- * (compiler round 4, item 0) Qwen3.5 has a padded form (CausalLM::padded()): the chunk's piece is compiled when the Generator is made, and prewarm()
- * compiles 64, 32, 16, 8, 4 and 2 (the decode step's single token is not a piece): 6 plans, 7 sizes in all. (No size is run alone twice next to a
- * larger one measured: nothing is pruned, and no list is saved) */
+/* (issue #7) prewarm(): the plans of a prompt's pieces prepared ahead. The tiny model on ggml-cpu, 2 slots, a chunk of 128.
+ * (compiler round 4, item 0) Qwen3.5 has a padded form (CausalLM::padded()): the chunk's piece is compiled when the Generator is made, and
+ * 64, 32, 16, 8, 4 and 2 (the decode step's single token is not a piece): 6 plans, 7 sizes in all. (compiler 4, item ii) Those 6 are queued on
+ * libskein's compile thread when the Generator is made; prewarm() waits for them and returns those that landed. (No size is run alone twice next
+ * to a larger one measured: nothing is pruned, and no list is saved) */
 $prewarmLoop = function (array $fibers) {   // (a plain scheduler: a fiber waits by suspending with its stream; started in the given order)
     $fib = $streams = [];
     foreach ($fibers as $k => $f) { $fib[$k] = $f; $streams[$k] = $f->start(); if ($f->isTerminated()) unset($fib[$k], $streams[$k]); }
@@ -122,7 +123,7 @@ t('generator: prewarm() prepares the plans of the pieces; a prompt of a new leng
     $g = $prewarmGen();
     Skein\setup_async(fn($s) => Fiber::suspend($s));
     $made = 0;
-    check($g->stats()['pieces']['sizes'] === [128] && count($g->stats()['pieces']['plans']) === 1, 'the chunk\'s piece compiled when the Generator is made: ' . json_encode($g->stats()['pieces']['sizes']));
+    check($g->stats()['pieces']['sizes'] === [128] && $g->stats()['pieces']['queued'] === [64, 32, 16, 8, 4, 2], 'the chunk\'s piece compiled when the Generator is made, the others queued: ' . json_encode($g->stats()['pieces']));
     $prewarmLoop([new Fiber(function () use ($g, &$made) { $made = $g->prewarm(); })]);
     $plans = count($g->stats()['pieces']['plans']);
     $sizes = $g->stats()['pieces']['sizes'];
@@ -191,29 +192,33 @@ t('generator: the cache directory of the load is kept for what is written later 
     }
 });
 
-t('generator: prewarm() yields to a request: it waits for the Generator to be idle, and goes on after (ggml-cpu)', function () use ($prewarmLoop, $prewarmGen) {
+/* (compiler 4, item ii) the piece sizes compile on libskein's compile thread from when the Generator is made, with no fiber, loop or prewarm() of the
+ * application's (on ef39002a they compiled only in prewarm(), on the application's loop: without it every short prompt was padded to the chunk).
+ * Here no setup_async(): the sizes land while nothing else runs, and a prompt of 5 tokens then runs as a piece of 8 */
+t('generator: the piece sizes compile in the background without a loop of the application\'s; a short prompt then runs on a small size (ggml-cpu)', function () use ($prewarmGen) {
     if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
     $g = $prewarmGen();
-    Skein\setup_async(fn($s) => Fiber::suspend($s));
-    $at = [];
-    $made = 0;
-    $pre = new Fiber(function () use ($g, &$made) { $made = $g->prewarm(); });
-    $req = new Fiber(function () use ($g, &$at) {   // (arrives when prewarm() has made 3 plans: it holds the Generator until its last token)
-        $at['start'] = $g->prewarmPlans;
-        foreach ($g->generate(array_map(fn($i) => 5 + ($i * 7) % 90, range(1, 100)), 6) as $_) $at['last'] = $g->prewarmPlans;
-        $at['end'] = $g->prewarmPlans;
-    });
-    // prewarm() runs its first plans; the request's fiber is started by the loop below once 3 are made
-    $fib = ['pre' => $pre]; $streams = ['pre' => $pre->start()];
-    while ($fib) {
-        if (!isset($at['start']) && $g->prewarmPlans >= 3) { $fib['req'] = $req; $streams['req'] = $req->start(); }
-        $r = $streams; $w = $e = null;
-        if ($r && !stream_select($r, $w, $e, 60)) throw new RuntimeException('timeout');
-        foreach ($r as $k => $_) { $s = $fib[$k]->resume(); if ($fib[$k]->isTerminated()) unset($fib[$k], $streams[$k]); else $streams[$k] = $s; }
-    }
-    Skein\reset_async();
-    check(isset($at['end']) && $at['end'] - $at['start'] <= 1, 'while the request ran prewarm() made at most the plan it was in: ' . json_encode($at));
-    check($made === 6 && $g->prewarmPlans === $made, "and it went on when the Generator was idle again: $made plans in all");
+    $land = fn() => (fn() => $this->landSizes())->call($g);
+    for ($t = 0; $t < 600 && $g->stats()['pieces']['queued']; $t++) { $land(); usleep(50000); }
+    check($g->stats()['pieces']['queued'] === [] && $g->stats()['pieces']['sizes'] === [128, 64, 32, 16, 8, 4, 2], 'every size compiled and landed: ' . json_encode($g->stats()['pieces']));
+    iterator_to_array($g->generate([5, 6, 7, 8, 9], 2), false);
+    $runs = (new ReflectionProperty($g, 'pieceRuns'))->getValue($g);
+    check($runs === [8 => 1], 'the prompt of 5 tokens ran as a piece of 8: ' . json_encode($runs));
+});
+
+/* (compiler 4, item ii) a request while the sizes compile is served at once (its prompt pads to the chunk or to a size landed by then); the
+ * compiles go on, and its tokens are those of a Generator whose sizes were all there */
+t('generator: a request while the piece sizes compile in the background is served, and the sizes land after (ggml-cpu)', function () use ($prewarmGen) {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
+    $prompt = array_map(fn($i) => 5 + ($i * 7) % 90, range(1, 100));
+    $warm = $prewarmGen();
+    $warm->prewarm();   // (outside a fiber: it waits for the sizes on this thread)
+    $want = iterator_to_array($warm->generate($prompt, 6), false);
+    $g = $prewarmGen();
+    $got = iterator_to_array($g->generate($prompt, 6), false);
+    $made = $g->prewarm();
+    check($got === $want, 'the tokens are those of a Generator whose sizes were there: ' . json_encode([$got, $want]));
+    check($g->stats()['pieces']['sizes'] === [128, 64, 32, 16, 8, 4, 2] && $g->stats()['pieces']['queued'] === [] && $made <= 6, 'and the sizes landed: ' . json_encode($g->stats()['pieces']) . ", $made by prewarm()");
 });
 
 t('generator: prewarm is off with the option prewarm => false (ggml-cpu)', function () use ($prewarmLoop, $prewarmGen) {
@@ -229,7 +234,8 @@ t('generator: prewarm is off with the option prewarm => false (ggml-cpu)', funct
 /* (issue #25, regression) a cancelled prewarm(): the fiber that runs it is cancelled at its wait (Fiber::throw(), as phasync::cancel() does: at the
  * wait and at every later one). prewarm() swallowed it with every other Throwable and returned as if it had ended; now it passes it on after the
  * slot is released. Six cycles, cancelled at the 1st to the 6th wait: the cancellation reaches the caller, both slots are free, and the
- * Generator is freed once its caller drops it */
+ * Generator is freed once its caller drops it. (compiler 4, item ii) prewarm() now waits for sizes that compile on their own: a cycle whose
+ * sizes had all landed before its i-th wait ends with their count, not cancelled; every cycle that was cancelled passes it on */
 t('generator: a cancelled prewarm() passes the cancellation on and holds nothing (ggml-cpu)', function () use ($prewarmGen) {
     if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
     $seen = [];
@@ -252,7 +258,8 @@ t('generator: a cancelled prewarm() passes the cancellation on and holds nothing
         gc_collect_cycles();
         $seen[] = [$out, $free, $ref->get() === null];
     }
-    check($seen === array_fill(0, 6, ['cancelled', 2, true]), 'per cycle the outcome, the free slots, and whether the Generator was freed: ' . json_encode($seen));
+    check(count(array_filter($seen, fn($c) => ($c[0] === 'cancelled' || is_int($c[0])) && $c[1] === 2 && $c[2])) === 6 && $seen[0][0] === 'cancelled',
+        'per cycle the outcome (cancelled, or the sizes it waited for), the free slots, and whether the Generator was freed (the first cycle cancelled at its first wait): ' . json_encode($seen));
 });
 
 /* (issue #7, regression) without a pause target (pauseMs 0, the default) a prompt that runs while others decode does not read the batcher's pass

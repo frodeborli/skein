@@ -67,6 +67,24 @@ struct Piece {
 
 struct Pipeline;
 
+/* (compiler 4, item ii) a run whose preparation compiles, handed to libskein's compile thread (compile_loop()) so that the caller's thread goes on
+ * (a fiber waits on the job's channel; the other fibers run). The thread prepares the job's RunPrep under the graph's lock; the caller's thread,
+ * polling the job, does the rest of sk_run (compile_pump()) */
+struct CompileTask {
+	sk_job *j = nullptr;
+	std::mutex mu;
+	std::condition_variable cv;
+	int state = 0;                          /* 0 queued, 1 compiling, 2 compiled (j->rp written), 3 dropped before it began (the job cancelled or freed) */
+	bool signalled = false;                 /* the job's channel written after state 2 (the job is not freed before) */
+	sk_status st = SK_OK;
+	std::string msg, detail;
+	std::vector<std::pair<int, std::string>> hints;   /* (given to the context's hint function on the caller's thread) */
+	std::vector<uint32_t> req;
+	bool only = false;                      /* sk_graph_compile_async(): compiled, nothing run (the job ends when the plan is there) */
+	std::string name_buf;                   /* the bindings' names, NUL after each (binds[i].name points into it); the tensors are the caller's */
+	std::vector<sk_binding> binds;
+};
+
 }
 
 struct sk_job {
@@ -129,6 +147,10 @@ struct sk_job {
 	int64_t min_ns = 0;
 	int64_t t_start = 0;                                /* (round 103) a run's start (steady ns) and its rows and tokens: the pass its batcher measures */
 	int64_t pass_rows = 0, pass_tokens = 0;
+	/* (compiler 4, item ii) a run handed to the compile thread: compile_wait until compile_pump() has finished sk_run's part on the caller's thread */
+	std::shared_ptr<sk::CompileTask> compile;
+	bool compile_wait = false;
+	bool live_counted = false;         /* (item ii) counted in runs_live from run_start() until job_free() */
 };
 
 namespace sk {
@@ -564,7 +586,7 @@ SK_API sk_status sk_graph_batch_leave(sk_graph *g)
 {
 	if (!g) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_batch_leave: no graph");
 	std::shared_ptr<Batcher> b;
-	{ std::lock_guard<std::recursive_mutex> gl(g->mu); b = g->batcher; }
+	{ std::lock_guard<std::mutex> gl(g->hit_mu); b = g->batcher; }
 	if (!b) return SK_OK;
 	std::lock_guard<std::recursive_mutex> bl(b->mu);
 	/* (the one this thread's last results taken made, if it is still expected: a caller a step ahead of the others left, the newest of theirs went
@@ -704,6 +726,12 @@ static void register_job(sk_context *ctx, sk_job *j)
 
 static void job_free(sk_job *j)
 {
+	if (j->compile) {   /* (item ii) queued: dropped; compiling: its end waited for, the thread writes the job until it has signalled it */
+		std::unique_lock<std::mutex> l(j->compile->mu);
+		if (j->compile->state == 0) j->compile->state = 3;
+		j->compile->cv.wait(l, [&] { return j->compile->state == 3 || j->compile->signalled; });
+	}
+	if (j->live_counted) runs_live--;
 	if (j->lease_tok) lease_unwait(j->graph, j->lease_tok);
 	if (j->lease.p) lease_end(j->lease, j->graph);
 	for (DLManagedTensorVersioned *o : j->outs) if (o && o->deleter) o->deleter(o);
@@ -730,9 +758,11 @@ namespace sk { static void pipe_pump(sk_job *j); static void owe_next(sk_job *m,
 static void lease_pump(sk_job *j);
 static void lease_fail(sk_job *j, sk_status st, const char *msg, const char *detail);
 
+static void compile_pump(sk_job *j);
 static void job_wait_done(sk_job *j)
 {
 	while (!job_done(j)) {
+		if (j->compile_wait) { compile_pump(j); if (job_done(j)) break; }
 		if (j->lease_wait) { lease_pump(j); if (job_done(j)) break; }
 		if (j->queued) { member_pump(j); if (job_done(j)) break; }
 		if (j->pipe) { pipe_pump(j); if (job_done(j)) break; }
@@ -743,6 +773,13 @@ static void job_wait_done(sk_job *j)
 
 static void job_cancel(sk_job *j)
 {
+	if (j->compile_wait && !job_done(j) && j->pid == my_pid()) {   /* (item ii) not compiled yet: dropped if it has not begun; else it fails when the compile ends */
+		bool dropped;
+		{ std::lock_guard<std::mutex> l(j->compile->mu); dropped = j->compile->state == 0; if (dropped) j->compile->state = 3; }
+		j->cancelled = true;
+		if (dropped) { j->compile_wait = false; lease_fail(j, SK_E_CANCELLED, "cancelled before its plan was compiled", nullptr); }
+		return;
+	}
 	if (j->lease_wait && !job_done(j) && j->pid == my_pid()) { lease_fail(j, SK_E_CANCELLED, "cancelled while it waited for its lease", nullptr); return; }
 	if (j->async && !job_done(j) && !j->cancelled && j->rp.c && j->rp.c->be->b.cancel && j->pid == my_pid()) {
 		j->cancelled = true;
@@ -1200,7 +1237,7 @@ static void member_pump(sk_job *j)
 			if (!c || !c->pipe || !m->piece || m->piece->stage + 1 >= c->pipe->st.size()) continue;
 			sk_graph *gn = c->pipe->st[m->piece->stage + 1].g;
 			std::shared_ptr<Batcher> bn;
-			{ std::lock_guard<std::recursive_mutex> gl(gn->mu); bn = gn->batcher; }
+			{ std::lock_guard<std::mutex> gl(gn->hit_mu); bn = gn->batcher; }
 			if (!bn) continue;
 			std::lock_guard<std::recursive_mutex> bl(bn->mu);
 			if (m->piece->owed_to == bn) { auto it = bn->owe_at.find(m->piece); if (it != bn->owe_at.end()) it->second.eta = now_ns(); continue; }   /* (expected since its pass started) */
@@ -1241,7 +1278,7 @@ namespace sk {
 void batch_counts(sk_graph *g, uint64_t *runs, uint64_t *calls, uint64_t *passes, uint64_t *rows)
 {
 	std::shared_ptr<Batcher> b;
-	{ std::lock_guard<std::recursive_mutex> gl(g->mu); b = g->batcher; }
+	{ std::lock_guard<std::mutex> gl(g->hit_mu); b = g->batcher; }
 	*runs = *calls = 0;
 	if (passes) *passes = 0;
 	if (rows) *rows = 0;
@@ -1261,7 +1298,7 @@ namespace sk {
 std::string batch_detail(sk_graph *g, std::vector<sk_graph *> *composed)
 {
 	std::shared_ptr<Batcher> b;
-	{ std::lock_guard<std::recursive_mutex> gl(g->mu); b = g->batcher; }
+	{ std::lock_guard<std::mutex> gl(g->hit_mu); b = g->batcher; }
 	if (!b) return "";
 	std::lock_guard<std::recursive_mutex> bl(b->mu);
 	if (composed) for (auto &e : b->graphs) { sk_graph_retain(e.second); composed->push_back(e.second); }
@@ -1322,11 +1359,13 @@ static std::string option_value(const sk_graph *g, const char *key)
 /* g's pipeline, made at its first batched call (the inputs decide a placement's unknown sizes): the stages of its placement, or g itself */
 static std::shared_ptr<Pipeline> pipeline_of(sk_graph *g, const sk_binding *inputs, size_t n)
 {
+	{ std::lock_guard<std::mutex> hl(g->hit_mu); if (g->pipeline) return g->pipeline; }   /* (item ii: without g->mu, which a compile may hold) */
 	std::lock_guard<std::recursive_mutex> lk(g->mu);
-	if (g->pipeline) return g->pipeline;
+	{ std::lock_guard<std::mutex> hl(g->hit_mu); if (g->pipeline) return g->pipeline; }
 	auto pl = std::make_shared<Pipeline>();
 	if (placement_requested(g->options) && !pipeline_split(g, inputs, n, *pl)) return nullptr;
 	if (pl->st.empty()) pl->st.push_back(PStage{ g, false, option_value(g, "device") });
+	std::lock_guard<std::mutex> hl(g->hit_mu);
 	g->pipeline = pl;
 	return pl;
 }
@@ -1398,13 +1437,13 @@ static void owe_next(sk_job *m, int64_t eta)
 	if (!c || !c->pipe || !m->piece || m->piece->stage + 1 >= c->pipe->st.size() || m->piece->owed_to) return;
 	sk_graph *gn = c->pipe->st[m->piece->stage + 1].g;
 	std::shared_ptr<Batcher> bn;
-	{ std::lock_guard<std::recursive_mutex> gl(gn->mu); bn = gn->batcher; }
+	{ std::lock_guard<std::mutex> gl(gn->hit_mu); bn = gn->batcher; }
 	if (!bn) return;
 	std::lock_guard<std::recursive_mutex> bl(bn->mu);
 	if (bn->prev.expired()) {
 		sk_graph *gs = c->pipe->st[m->piece->stage].g;
 		std::shared_ptr<Batcher> bs;
-		{ std::lock_guard<std::recursive_mutex> gl(gs->mu); bs = gs->batcher; }
+		{ std::lock_guard<std::mutex> gl(gs->hit_mu); bs = gs->batcher; }
 		bn->prev = bs;
 		if (bs && bs.get() != bn.get() && bs->mu.try_lock()) { bs->next = bn; bs->mu.unlock(); }
 	}
@@ -1467,7 +1506,7 @@ static sk_status piece_submit(sk_job *j, Piece *p, bool queue)
 	if (st == SK_OK) p->sub->piece = p;
 	if (st == SK_OK && !p->sub->queued) {   /* (round 103) it runs now: the next stage expects its rows when its pass ends */
 		std::shared_ptr<Batcher> b;
-		{ std::lock_guard<std::recursive_mutex> gl(sg->mu); b = sg->batcher; }
+		{ std::lock_guard<std::mutex> gl(sg->hit_mu); b = sg->batcher; }
 		double t = 0;
 		if (b) { std::lock_guard<std::recursive_mutex> bl(b->mu); t = b->est(p->sub->tokens > 0 ? p->sub->tokens : p->rows); }
 		owe_next(p->sub, now_ns() + (int64_t)t);
@@ -1480,7 +1519,7 @@ static sk_status piece_submit(sk_job *j, Piece *p, bool queue)
 static int64_t auto_rows(sk_graph *g)
 {
 	std::shared_ptr<Batcher> b;
-	{ std::lock_guard<std::recursive_mutex> gl(g->mu); b = g->batcher; }
+	{ std::lock_guard<std::mutex> gl(g->hit_mu); b = g->batcher; }
 	if (!b) return 8;
 	std::lock_guard<std::recursive_mutex> bl(b->mu);
 	return b->cap();
@@ -1678,13 +1717,13 @@ static void pipe_pump(sk_job *j)
 				 * other through the stages and never join again (Batcher::owed, across the pipeline) */
 				sk_graph *g0 = j->pipe->st[0].g;
 				std::shared_ptr<Batcher> b0;
-				{ std::lock_guard<std::recursive_mutex> gl(g0->mu); b0 = g0->batcher; }
+				{ std::lock_guard<std::mutex> gl(g0->hit_mu); b0 = g0->batcher; }
 				if (b0) {   /* (round 103) expected back when it has been through the later stages (their measured passes) and its caller's turnaround */
 					double rest = 0;
 					for (size_t s = 1; s < S; s++) {
 						sk_graph *gs = j->pipe->st[s].g;
 						std::shared_ptr<Batcher> bs;
-						{ std::lock_guard<std::recursive_mutex> gl(gs->mu); bs = gs->batcher; }
+						{ std::lock_guard<std::mutex> gl(gs->hit_mu); bs = gs->batcher; }
 						if (bs) { std::lock_guard<std::recursive_mutex> bl(bs->mu); rest += bs->est(j->tokens); }
 					}
 					std::lock_guard<std::recursive_mutex> bl(b0->mu);
@@ -1750,7 +1789,7 @@ static sk_status pipe_start(sk_graph *g, const sk_binding *inputs, size_t ninput
 	if (pl->st.size() > 1) {   /* (round 103) a caller back: the oldest call expected back is here (its turnaround measured) */
 		sk_graph *g0 = pl->st[0].g;
 		std::shared_ptr<Batcher> b0;
-		{ std::lock_guard<std::recursive_mutex> gl(g0->mu); b0 = g0->batcher; }
+		{ std::lock_guard<std::mutex> gl(g0->hit_mu); b0 = g0->batcher; }
 		if (b0) {
 			std::lock_guard<std::recursive_mutex> bl(b0->mu);
 			if (!b0->back_q.empty()) {
@@ -1797,6 +1836,7 @@ extern "C" {
  * set, or an error before anything started (the job is not freed) */
 static sk_status run_start(sk_job *j)
 {
+	if (!j->live_counted) { j->live_counted = true; runs_live++; run_starts++; }   /* (item ii: kernel timing waits for a quiet moment) */
 	sk_graph *g = j->graph;
 	std::shared_ptr<Batcher> hold = j->lease_hold;
 	int64_t min_ns = j->min_ns;
@@ -1916,6 +1956,208 @@ static void lease_wake_job(void *p)
 static const bool lease_wake_set = (sk::lease_wake = lease_wake_job, true);
 }
 
+extern "C++" {
+/* (ternary round 9) the destinations a backend writes as they are, and which results go into the memory of the inputs (item ii: a function of the
+ * job, so that a run prepared on the compile thread places them on the caller's thread too) */
+static void place_dst(sk_graph *g, sk_job *j)
+{
+	uint32_t nc = j->rp.c->prog->p.noutputs;
+	if (!j->into.empty()) {
+		Compiled *cc = j->rp.c.get();
+		std::call_once(cc->out_once, [cc] {
+			const sk_program &pp = cc->prog->p;
+			cc->out_types.resize(pp.noutputs);
+			for (uint32_t k = 0; k < pp.noutputs; k++) {
+				const sk_step &os = pp.steps[pp.outputs[k]];
+				Compiled::OutType &t = cc->out_types[k];
+				t.dtype = os.dtype; t.ndim = os.ndim;
+				/* (the DLPack dtype that names this dtype: one that names another first never matches, as type_of_tensor() found) */
+				bool named = os.dtype >= 0 && dtype_from_dlpack(desc(os.dtype).dlpack_code, desc(os.dtype).bits, 1) == os.dtype;
+				t.code = named ? desc(os.dtype).dlpack_code : 0xff; t.bits = named ? desc(os.dtype).bits : 0;
+				for (int a = 0; a < os.ndim && a < SK_MAX_NDIM; a++) t.dims[a] = os.dims[a];
+			}
+		});
+		for (size_t i = 0; i < j->rp.b->amap.size(); i++) {
+			const Alias &al = j->rp.b->amap[i];
+			if (al.kind != ALIAS_COMPUTED || j->dst[al.idx]) continue;
+			/* a backend writes a destination it is given as it is: only one of the result's dtype and shape (else the result is copied, and the copy
+			 * says how they differ) */
+			const Compiled::OutType &os = cc->out_types[(size_t)al.idx];
+			const DLTensor *dt = j->into[i] ? &j->into[i]->dl_tensor : nullptr;   /* (its DLPack dtype and shape compared as they are: type_of_tensor() per output cost more) */
+			bool same = dt && os.code != 0xff && dt->dtype.code == os.code && dt->dtype.bits == os.bits && dt->dtype.lanes == 1 && dt->ndim == os.ndim && dt->ndim <= SK_MAX_NDIM;
+			for (int a = 0; same && a < dt->ndim; a++) same = dt->shape[a] == os.dims[a];
+			if (same) j->dst[al.idx] = j->into[i];
+		}
+	}
+	{   /* (widen round 10) which results this run writes into the memory of its inputs: placement() of a graph run on one device counts them
+		 * as the inputs' memory, not state of their own (computeInto() with a state as its own destination: a training step's new weights) */
+		std::lock_guard<std::mutex> gl(g->hit_mu);   /* (item ii: not g->mu, which a compile may hold) */
+		/* (ternary round 6) the same memory as the last call's inputs and destinations (a Generator's states, every step): the same answer */
+		using At = std::tuple<const char *, int32_t, int32_t>;
+		std::vector<At> key;
+		key.reserve(j->rp.ins.size() + nc + 1);
+		for (const DLManagedTensorVersioned *in : j->rp.ins)
+			key.emplace_back(in ? (const char *)in->dl_tensor.data + in->dl_tensor.byte_offset : nullptr, in ? (int32_t)in->dl_tensor.device.device_type : -1, in ? in->dl_tensor.device.device_id : -1);
+		key.emplace_back(nullptr, -2, -2);
+		for (uint32_t k = 0; k < nc; k++) {
+			const DLManagedTensorVersioned *o = j->dst[k];
+			key.emplace_back(o ? (const char *)o->dl_tensor.data + o->dl_tensor.byte_offset : nullptr, o ? (int32_t)o->dl_tensor.device.device_type : -1, o ? o->dl_tensor.device.device_id : -1);
+		}
+		if (g->last_in_place.size() != nc || key != g->in_place_key) {
+			g->last_in_place.assign(nc, 0);
+			g->last_in_place_on.clear();
+			g->last_in_place_at.assign(nc, { -1, std::string() });
+			/* the inputs by address, sorted: each destination looked up, not compared with every input (129 x 131 a call of the 27B's) */
+			std::vector<std::pair<At, int32_t>> at;   /* (and which input: compiler round 14) */
+			for (size_t q = 0; q < j->rp.ins.size(); q++) at.emplace_back(key[q], (int32_t)q);
+			std::sort(at.begin(), at.end());
+			int32_t named_type = -1, named_id = -1;
+			std::string named;
+			for (uint32_t k = 0; k < nc; k++) {
+				const DLManagedTensorVersioned *o = j->dst[k];
+				if (!o || !o->dl_tensor.data) continue;
+				const At &ok = key[j->rp.ins.size() + 1 + k];
+				auto it = std::lower_bound(at.begin(), at.end(), std::make_pair(ok, (int32_t)-1));
+				if (it == at.end() || it->first != ok) continue;
+				g->last_in_place[k] = 1;
+				if (std::get<1>(ok) != named_type || std::get<2>(ok) != named_id) {   /* (a device's name once, not once per output: 128 strings made and inserted) */
+					named = device_name_of(o->dl_tensor.device);
+					g->last_in_place_on.insert(named);
+					named_type = std::get<1>(ok); named_id = std::get<2>(ok);
+				}
+				g->last_in_place_at[k] = { it->second, named };
+			}
+			g->in_place_key.swap(key);
+		}
+	}
+}
+
+/* (compiler 4, item ii) libskein's compile thread: one per process, started at its first task, runs the queued preparations in order (one compile at a
+ * time: a second run of the same shape queued behind the first finds its plan made, prepare()'s caches). Inductor compiles in workers off the main
+ * thread and torch.compile's guarded cache is read per call; vLLM and SGLang never let a compile stop decode steps. Here the caller's thread keeps
+ * running its other fibers: a run of a shape compiled before is a hit read without the graph's lock (prepare_hit()) */
+namespace {
+/* (never destroyed: the thread waits on them until the process ends, and glibc's destruction of a condition variable waits for its waiters, so the
+ * process hung at exit) */
+struct CompileQueue { std::mutex mu; std::condition_variable cv; std::deque<std::shared_ptr<sk::CompileTask>> q; pid_t pid = 0; };
+CompileQueue &cqs() { static CompileQueue *q = new CompileQueue(); return *q; }
+
+void compile_loop()
+{
+	for (;;) {
+		std::shared_ptr<sk::CompileTask> t;
+		{
+			CompileQueue &c = cqs();
+			std::unique_lock<std::mutex> l(c.mu);
+			c.cv.wait(l, [&] { return !c.q.empty(); });
+			t = c.q.front();
+			c.q.pop_front();
+		}
+		{
+			std::lock_guard<std::mutex> l(t->mu);
+			if (t->state == 3) { t->cv.notify_all(); continue; }
+			t->state = 1;
+		}
+		sk_job *j = t->j;
+		sk_graph *g = j->graph;
+		std::vector<std::pair<int, std::string>> hints;
+		tl_hint_sink = &hints;
+		clear_error();
+		sk_status st;
+		/* (as sk_run's: the plans of graphs that are gone freed, an idle model's weights moved off, a few times at most) */
+		for (int tries = 0; (st = prepare(g, t->binds.data(), t->binds.size(), t->req, j->rp)) == SK_E_OUT_OF_MEMORY && tries < 4 && (plans_trim(g->ctx) || project_make_room(g)); tries++) j->rp = RunPrep();
+		if (st != SK_OK) { st = project_compile_failed(g, st); j->rp = RunPrep(); }
+		tl_hint_sink = nullptr;
+		{
+			std::lock_guard<std::mutex> l(t->mu);
+			t->st = st;
+			if (st != SK_OK) { t->msg = last_error() && last_error()->message ? last_error()->message : "the compile failed"; t->detail = last_error() && last_error()->detail ? last_error()->detail : ""; }
+			t->hints = std::move(hints);
+			t->state = 2;
+		}
+		chan_signal(j);
+		{
+			std::lock_guard<std::mutex> l(t->mu);
+			t->signalled = true;
+		}
+		t->cv.notify_all();
+	}
+}
+
+void compile_queue(const std::shared_ptr<sk::CompileTask> &t)
+{
+	CompileQueue &c = cqs();
+	std::lock_guard<std::mutex> l(c.mu);
+	if (c.pid != my_pid()) {   /* (first use, or a child after fork(): the parent's thread is not here) */
+		c.q.clear();
+		c.pid = my_pid();
+		std::thread(compile_loop).detach();
+	}
+	c.q.push_back(t);
+	c.cv.notify_one();
+}
+}
+
+/* (compiler 4, item ii) the compile thread's task of job j: its bindings' names copied (the tensors stay the caller's, borrowed until the job ends) */
+static std::shared_ptr<sk::CompileTask> compile_task(sk_job *j, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req)
+{
+	auto t = std::make_shared<sk::CompileTask>();
+	t->j = j;
+	t->req = req;
+	size_t nbuf = 0;
+	for (size_t i = 0; i < ninputs; i++) nbuf += (inputs[i].name ? strlen(inputs[i].name) : 0) + 1;
+	t->name_buf.reserve(nbuf);
+	for (size_t i = 0; i < ninputs; i++) { const char *nm = inputs[i].name ? inputs[i].name : ""; t->name_buf.append(nm, strlen(nm) + 1); }
+	t->binds.assign(inputs, inputs + ninputs);
+	for (size_t i = 0, at = 0; i < ninputs; i++) { const bool named = inputs[i].name != nullptr; t->binds[i].name = named ? t->name_buf.data() + at : nullptr; at += (named ? strlen(inputs[i].name) : 0) + 1; }
+	return t;
+}
+
+/* (compiler 4, item ii) a job whose preparation the compile thread has finished: the rest of sk_run, on the caller's thread (its hints given to
+ * its context's hint function there; then the destinations, the lease and the run, as sk_run does for a run that is not batched) */
+static void compile_pump(sk_job *j)
+{
+	if (!j->compile_wait || job_done(j)) return;
+	sk::CompileTask *t = j->compile.get();
+	{
+		std::lock_guard<std::mutex> l(t->mu);
+		if (t->state != 2) return;
+	}
+	chan_drain(j);
+	j->compile_wait = false;
+	if (!t->hints.empty()) {
+		HintScope hs(j->ctx);
+		for (auto &h : t->hints) hint(h.first, h.second.c_str());
+		t->hints.clear();
+	}
+	if (j->cancelled) { j->rp = RunPrep(); lease_fail(j, SK_E_CANCELLED, "cancelled while its plan was compiled", nullptr); return; }
+	if (t->st != SK_OK) { lease_fail(j, t->st, t->msg.c_str(), t->detail.empty() ? nullptr : t->detail.c_str()); return; }
+	if (t->only) {   /* (sk_graph_compile_async(): the plan is there; nothing runs) */
+		j->rp = RunPrep();
+		j->finished = true;
+		j->state = SK_JOB_DONE;
+		j->done.store(1, std::memory_order_release);
+		chan_signal(j);
+		return;
+	}
+	sk_graph *g = j->graph;
+	j->rp.defer = false;   /* (a deferred run is not handed off: its caller does not wait in a fiber) */
+	j->backend = j->rp.c->be->name;
+	const uint32_t nc = j->rp.c->prog->p.noutputs;
+	j->dst.assign(nc, nullptr);
+	j->outs.assign(nc, nullptr);
+	place_dst(g, j);
+	bool wait = false;
+	sk_status st = lease_begin(g, j->rp, j->lease, j, &j->lease_tok, &wait);
+	if (st != SK_OK) { lease_fail(j, st, last_error()->message, last_error()->detail); return; }
+	if (wait) { j->lease_wait = true; return; }   /* (its channel is open: lease_pump() starts it) */
+	st = run_start(j);
+	if (st != SK_OK) { if (j->lease.p) lease_end(j->lease, g); lease_fail(j, st, last_error()->message, last_error()->detail); return; }
+	if (j->finished) lease_settled(j);   /* (it ran here) */
+}
+
+}
+
 SK_API sk_status sk_graph_compile(sk_graph *g, const sk_binding *inputs, size_t ninputs, const char *const *outputs, size_t noutputs)
 {
 	if (!g || (ninputs && !inputs) || (noutputs && !outputs)) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_compile(): NULL argument");
@@ -1937,6 +2179,40 @@ SK_API sk_status sk_graph_compile(sk_graph *g, const sk_binding *inputs, size_t 
 	/* (as sk_run's: the plans of graphs that are gone freed, an idle model's weights moved off, a few times at most) */
 	for (int tries = 0; (st = prepare(g, inputs, ninputs, req, rp)) == SK_E_OUT_OF_MEMORY && tries < 4 && (plans_trim(g->ctx) || project_make_room(g)); tries++) rp = RunPrep();
 	return st == SK_OK ? SK_OK : project_compile_failed(g, st);
+}
+
+SK_API sk_status sk_graph_compile_async(sk_graph *g, const sk_binding *inputs, size_t ninputs, const char *const *outputs, size_t noutputs, sk_job **out)
+{
+	if (!g || !out || (ninputs && !inputs) || (noutputs && !outputs)) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_compile_async(): NULL argument");
+	*out = nullptr;
+	std::vector<uint32_t> req;
+	if (noutputs) {
+		std::lock_guard<std::mutex> l(g->out_ix_mu);
+		if (g->out_ix.empty()) for (uint32_t k = g->out_names.size(); k-- > 0;) g->out_ix[g->out_names[k]] = k;
+		for (size_t i = 0; i < noutputs; i++) {
+			auto it = outputs[i] ? g->out_ix.find(outputs[i]) : g->out_ix.end();
+			if (it == g->out_ix.end()) return fail(SK_E_VALUE, "Unknown output '%s'", outputs[i] ? outputs[i] : "(null)");
+			req.push_back(it->second);
+		}
+	} else {
+		for (uint32_t k = 0; k < g->outs.size(); k++) req.push_back(k);
+	}
+	sk_job *j = new sk_job;
+	j->ctx = g->ctx;
+	sk_context_retain(g->ctx);
+	j->pid = my_pid();
+	j->graph = g;
+	sk_graph_retain(g);
+	if (!chan_open(j)) { job_free(j); return fail(SK_E_IO, "Cannot create the completion channel of a job"); }
+	auto t = compile_task(j, inputs, ninputs, req);
+	t->only = true;
+	j->compile = t;
+	j->compile_wait = true;
+	j->async = true;
+	register_job(g->ctx, j);
+	compile_queue(t);
+	*out = j;
+	return SK_OK;
 }
 
 SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const sk_run_options *opts, sk_job **out)
@@ -2029,8 +2305,32 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 	/* (the plans of graphs that are gone freed; then, in a project, an idle model's weights moved off; compiled again. Round 103: a few times at
 	 * most. Unbounded, a run whose memory never came free (the 3090 out of memory under a Generator of 64 slots of Qwen3.8-27B, after the
 	 * placement trial's candidates over the same weights) moved weights off and compiled again for 2.5 days) */
-	for (int tries = 0; (st = prepare(g, inputs, ninputs, req, j->rp)) == SK_E_OUT_OF_MEMORY && tries < 4 && (plans_trim(g->ctx) || project_make_room(g)); tries++) j->rp = RunPrep();
-	if (st != SK_OK) { st = project_compile_failed(g, st); j->rp = RunPrep(); job_free(j); return st; }
+	/* (compiler 4, item ii) a caller that may get its job back unfinished (a fiber with a waiter: async_min_ns is not INT64_MAX), a run that is not
+	 * batched, of a graph whose runs are found without its lock: a shape not prepared before is handed to the compile thread, and the thread goes on
+	 * with its other fibers. Batched calls, pipelines, placed graphs (their options carry the project's budgets) and synchronous callers prepare
+	 * here, as before */
+	if (min_ns != INT64_MAX && !j->bat && !direct && !tl_call && !tl_queue && hits_possible(g) && !prepare_hit(g, inputs, ninputs, req, j->rp)) {
+		for (size_t i = 0; i < into.size(); i++) if (into[i] && (into[i]->flags & DLPACK_FLAG_BITMASK_READ_ONLY)) {
+			std::string nm = i < req.size() ? g->out_names[req[i]] : std::string("result");
+			job_free(j);
+			return fail(SK_E_STATE, "output '%s' cannot be written: the buffer of the tensor is read-only", nm.c_str());
+		}
+		if (!chan_open(j)) { job_free(j); return fail(SK_E_IO, "Cannot create the completion channel of a job"); }
+		auto t = compile_task(j, inputs, ninputs, req);
+		j->into = into;
+		j->min_ns = min_ns;
+		j->compile = t;
+		j->compile_wait = true;
+		j->async = true;
+		register_job(g->ctx, j);
+		compile_queue(t);
+		*out = j;
+		return SK_OK;
+	}
+	if (!j->rp.c) {
+		for (int tries = 0; (st = prepare(g, inputs, ninputs, req, j->rp)) == SK_E_OUT_OF_MEMORY && tries < 4 && (plans_trim(g->ctx) || project_make_room(g)); tries++) j->rp = RunPrep();
+		if (st != SK_OK) { st = project_compile_failed(g, st); j->rp = RunPrep(); job_free(j); return st; }
+	}
 	j->rp.defer = min_ns == INT64_MAX && opts && opts->struct_size >= offsetof(sk_run_options, flags) + sizeof(uint32_t) && (opts->flags & SK_RUN_DEFER);
 	j->backend = j->rp.c->be->name;
 	{
@@ -2049,84 +2349,13 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 	/* (ternary round 9) the destinations a backend writes as they are, and which results go into the memory of the inputs: for a run of the
 	 * call's own. A call that queues for a batched run takes neither (that run finds its own), but the in-place answer the first time: 7 of
 	 * 8 calls of a decode step queue, and this was about 25 us of each */
-	auto place_dst = [&]() {
-		uint32_t nc = j->rp.c->prog->p.noutputs;
-		if (!into.empty()) {
-			Compiled *cc = j->rp.c.get();
-			std::call_once(cc->out_once, [cc] {
-				const sk_program &pp = cc->prog->p;
-				cc->out_types.resize(pp.noutputs);
-				for (uint32_t k = 0; k < pp.noutputs; k++) {
-					const sk_step &os = pp.steps[pp.outputs[k]];
-					Compiled::OutType &t = cc->out_types[k];
-					t.dtype = os.dtype; t.ndim = os.ndim;
-					/* (the DLPack dtype that names this dtype: one that names another first never matches, as type_of_tensor() found) */
-					bool named = os.dtype >= 0 && dtype_from_dlpack(desc(os.dtype).dlpack_code, desc(os.dtype).bits, 1) == os.dtype;
-					t.code = named ? desc(os.dtype).dlpack_code : 0xff; t.bits = named ? desc(os.dtype).bits : 0;
-					for (int a = 0; a < os.ndim && a < SK_MAX_NDIM; a++) t.dims[a] = os.dims[a];
-				}
-			});
-			for (size_t i = 0; i < j->rp.b->amap.size(); i++) {
-				const Alias &al = j->rp.b->amap[i];
-				if (al.kind != ALIAS_COMPUTED || j->dst[al.idx]) continue;
-				/* a backend writes a destination it is given as it is: only one of the result's dtype and shape (else the result is copied, and the copy
-				 * says how they differ) */
-				const Compiled::OutType &os = cc->out_types[(size_t)al.idx];
-				const DLTensor *dt = j->into[i] ? &j->into[i]->dl_tensor : nullptr;   /* (its DLPack dtype and shape compared as they are: type_of_tensor() per output cost more) */
-				bool same = dt && os.code != 0xff && dt->dtype.code == os.code && dt->dtype.bits == os.bits && dt->dtype.lanes == 1 && dt->ndim == os.ndim && dt->ndim <= SK_MAX_NDIM;
-				for (int a = 0; same && a < dt->ndim; a++) same = dt->shape[a] == os.dims[a];
-				if (same) j->dst[al.idx] = j->into[i];
-			}
-		}
-		{   /* (widen round 10) which results this run writes into the memory of its inputs: placement() of a graph run on one device counts them
-			 * as the inputs' memory, not state of their own (computeInto() with a state as its own destination: a training step's new weights) */
-			std::lock_guard<std::recursive_mutex> gl(g->mu);
-			/* (ternary round 6) the same memory as the last call's inputs and destinations (a Generator's states, every step): the same answer */
-			using At = std::tuple<const char *, int32_t, int32_t>;
-			std::vector<At> key;
-			key.reserve(j->rp.ins.size() + nc + 1);
-			for (const DLManagedTensorVersioned *in : j->rp.ins)
-				key.emplace_back(in ? (const char *)in->dl_tensor.data + in->dl_tensor.byte_offset : nullptr, in ? (int32_t)in->dl_tensor.device.device_type : -1, in ? in->dl_tensor.device.device_id : -1);
-			key.emplace_back(nullptr, -2, -2);
-			for (uint32_t k = 0; k < nc; k++) {
-				const DLManagedTensorVersioned *o = j->dst[k];
-				key.emplace_back(o ? (const char *)o->dl_tensor.data + o->dl_tensor.byte_offset : nullptr, o ? (int32_t)o->dl_tensor.device.device_type : -1, o ? o->dl_tensor.device.device_id : -1);
-			}
-			if (g->last_in_place.size() != nc || key != g->in_place_key) {
-				g->last_in_place.assign(nc, 0);
-				g->last_in_place_on.clear();
-				g->last_in_place_at.assign(nc, { -1, std::string() });
-				/* the inputs by address, sorted: each destination looked up, not compared with every input (129 x 131 a call of the 27B's) */
-				std::vector<std::pair<At, int32_t>> at;   /* (and which input: compiler round 14) */
-				for (size_t q = 0; q < j->rp.ins.size(); q++) at.emplace_back(key[q], (int32_t)q);
-				std::sort(at.begin(), at.end());
-				int32_t named_type = -1, named_id = -1;
-				std::string named;
-				for (uint32_t k = 0; k < nc; k++) {
-					const DLManagedTensorVersioned *o = j->dst[k];
-					if (!o || !o->dl_tensor.data) continue;
-					const At &ok = key[j->rp.ins.size() + 1 + k];
-					auto it = std::lower_bound(at.begin(), at.end(), std::make_pair(ok, (int32_t)-1));
-					if (it == at.end() || it->first != ok) continue;
-					g->last_in_place[k] = 1;
-					if (std::get<1>(ok) != named_type || std::get<2>(ok) != named_id) {   /* (a device's name once, not once per output: 128 strings made and inserted) */
-						named = device_name_of(o->dl_tensor.device);
-						g->last_in_place_on.insert(named);
-						named_type = std::get<1>(ok); named_id = std::get<2>(ok);
-					}
-					g->last_in_place_at[k] = { it->second, named };
-				}
-				g->in_place_key.swap(key);
-			}
-		}
-	};
 	std::shared_ptr<Batcher> hold;   /* dynamic batching: this run holds the device while it runs asynchronously */
 	{
 		int64_t max_rows = 0, max_tokens = 0;
 		bool off = false;
 		if (!j->bat && (tl_call || direct) && batching_on(g, req, into, &max_rows, &max_tokens, &off, direct ? 0 : tl_stage, direct ? direct_dev : tl_device)) {   /* a piece of a pipeline call, in its stage (or a direct call) */
 			{
-				std::lock_guard<std::recursive_mutex> gl(g->mu);
+				std::lock_guard<std::mutex> hl(g->hit_mu);
 				if (!g->batcher) g->batcher = std::make_shared<Batcher>();
 				hold = g->batcher;
 			}
@@ -2161,7 +2390,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 				 * known from the first piece that comes, not only from a pass queued there) */
 				sk_graph *gp = tl_call->pipe->st[(size_t)tl_stage - 1].g;
 				std::shared_ptr<Batcher> pb;
-				{ std::lock_guard<std::recursive_mutex> pl(gp->mu); pb = gp->batcher; }
+				{ std::lock_guard<std::mutex> pl(gp->hit_mu); pb = gp->batcher; }
 				if (pb && pb != hold) hold->prev = pb;
 			}
 			/* (round 104) a graph on one device: a caller back, its turnaround measured (the oldest rows expected back are its); callers expected back
@@ -2181,7 +2410,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			}
 			if (hold->busy || hold->gathering > 0 || !hold->q.empty() || hold->owed > 0 || tl_queue || gather || (tl_call && hold->up_pending()) || expected) {   /* the device is taken (or a group of pieces): this call waits for the next batch */
 				if (rows >= 0 && (min_ns != INT64_MAX || tl_queue)) {
-					{ std::lock_guard<std::recursive_mutex> gl(g->mu); if (g->last_in_place.size() != j->dst.size()) place_dst(); }
+					{ bool fresh; { std::lock_guard<std::mutex> hl(g->hit_mu); fresh = g->last_in_place.size() != j->dst.size(); } if (fresh) place_dst(g, j); }
 					if (!chan_open(j)) { job_free(j); return fail(SK_E_IO, "Cannot create the completion channel of a job"); }
 					static std::atomic<uint64_t> serials{ 0 };
 					j->serial = ++serials;
@@ -2217,7 +2446,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 			}
 		}
 	}
-	place_dst();
+	place_dst(g, j);
 	j->lease_hold = hold;
 	j->min_ns = min_ns;
 	if (hold) {
@@ -2263,6 +2492,10 @@ static sk_status check_pid(sk_job *j)
 SK_API sk_status sk_job_poll(sk_job *job, sk_job_state *state)
 {
 	if (check_pid(job) != SK_OK) return last_status();
+	if (job->compile_wait) {
+		compile_pump(job);
+		if (job->compile_wait) { *state = SK_JOB_RUNNING; return SK_OK; }
+	}
 	if (job->lease_wait) {
 		lease_pump(job);
 		if (job->lease_wait) { *state = SK_JOB_RUNNING; return SK_OK; }
@@ -2295,6 +2528,7 @@ SK_API sk_status sk_job_wait(sk_job *job, int64_t timeout_ns, sk_job_state *stat
 	if (check_pid(job) != SK_OK) return last_status();
 	while (job->async && !job_done(job)) {
 		int64_t left = -1;
+		if (job->compile_wait) { compile_pump(job); if (job_done(job)) break; }
 		if (job->lease_wait) { lease_pump(job); if (job_done(job)) break; }
 		if (job->queued) { member_pump(job); if (job_done(job)) break; }
 		if (job->pipe) { pipe_pump(job); if (job_done(job)) break; }

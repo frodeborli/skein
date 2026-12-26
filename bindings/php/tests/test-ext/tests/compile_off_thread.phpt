@@ -1,0 +1,64 @@
+--TEST--
+(compiler 4, item ii) A run whose shape is not compiled yet, from a fiber with a waiter, is compiled on libskein's compile thread: the fiber waits there and the PHP thread goes on with the other fibers. A run of a shape compiled before finishes while the new shape compiles (it is found without the graph's lock), and two fibers asking for the same new shape at once make one compile. The test backend test_static has static shapes (a plan per shape) and its option compile_ms makes each compile take that long. Before, the compile ran on the calling thread under the graph's lock and every fiber waited for it
+--SKIPIF--
+<?php if (!extension_loaded('skein_test')) die('skip needs the skein_test extension'); ?>
+--FILE--
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
+use Buffers\{Buffer, DType};
+use Skein\{Graph, Input, Project, Add, Mul};
+use function Skein\setup_async;
+
+$p = new Project(backend: 'test_static', options: ['compile_ms' => 1000]);
+$g = new Graph(['y' => new Add(new Mul(new Input('x', DType::Float64, ['n']), 2), 1)]);
+$in = fn(int $n) => ['x' => Buffer::fromString(pack('e*', ...range(1, $n)))->view(DType::Float64, [$n])];
+$ok = fn($r, int $n) => $r->toArray() == [1.0, 1.0, 0.0];   // (the test backend: [the sum of the first elements of the inputs, the inputs, the params])
+$p->compute($g, $in(4));   // (n = 4 compiled here: no fiber, on this thread)
+$c0 = bgt_stats()['compiles'];
+
+setup_async(fn($s) => Fiber::suspend($s));
+$t0 = hrtime(true);
+$ms = fn() => intdiv(hrtime(true) - $t0, 1000000);
+$end = $right = [];
+$work = [
+    'new' => fn() => $ok($p->compute($g, $in(8))[0], 8),
+    'same new' => fn() => $ok($p->compute($g, $in(8))[0], 8),
+    'compiled' => function () use ($p, $g, $in, $ok) { $all = true; for ($i = 0; $i < 5; $i++) $all = $all && $ok($p->compute($g, $in(4))[0], 4); return $all; },
+];
+$fibers = $streams = [];
+foreach ($work as $k => $f) {
+    $fibers[$k] = new Fiber(function () use ($k, $f, &$end, &$right, $ms) { $right[$k] = $f(); $end[$k] = $ms(); });
+    $s = $fibers[$k]->start();
+    if (!$fibers[$k]->isTerminated()) $streams[$k] = $s;
+}
+while ($streams) {
+    $r = $streams; $w = $e = null;
+    if (!stream_select($r, $w, $e, 30)) { echo "timeout\n"; break; }
+    foreach ($r as $k => $_) { $s = $fibers[$k]->resume(); if ($fibers[$k]->isTerminated()) unset($streams[$k]); else $streams[$k] = $s; }
+}
+echo "every result right: ", count($right) === 3 && !in_array(false, $right, true) ? 'yes' : json_encode($right), "\n";
+echo "the compiled shape's runs ended before the new shape's compile: ", $end['compiled'] < 500 && $end['compiled'] < $end['new'] ? 'yes' : json_encode($end), "\n";
+echo "the new shape's runs waited for its compile: ", $end['new'] >= 950 && $end['same new'] >= 950 ? 'yes' : json_encode($end), "\n";
+echo "compiles for the new shape: ", bgt_stats()['compiles'] - $c0, "\n";
+\Skein\reset_async();
+
+// Project::compileInBackground(): the calling thread goes on; a compile not begun yet is dropped by cancel(); a run of a compiled shape compiles nothing
+$c1 = bgt_stats()['compiles'];
+$t1 = hrtime(true);
+$a = $p->compileInBackground($g, $in(32));
+$b = $p->compileInBackground($g, $in(64));
+$b->cancel();
+echo "returned at once: ", (hrtime(true) - $t1) / 1e6 < 500 && !$a->done() ? 'yes' : 'no', "\n";
+$a->wait();
+echo "the first compiled: ", $a->done() ? 'yes' : 'no', "; the cancelled one: ";
+try { $b->wait(); echo "no error\n"; } catch (Throwable $e) { echo get_class($e), ": ", $e->getMessage(), "\n"; }
+$p->compute($g, $in(32));
+echo "compiles: ", bgt_stats()['compiles'] - $c1, "\n";
+?>
+--EXPECT--
+every result right: yes
+the compiled shape's runs ended before the new shape's compile: yes
+the new shape's runs waited for its compile: yes
+compiles for the new shape: 1
+returned at once: yes
+the first compiled: yes; the cancelled one: Error: cancelled before its plan was compiled
+compiles: 1
