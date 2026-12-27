@@ -1609,11 +1609,14 @@ final class Generator
     {
         $this->flatReady = $this->flatReadying = $this->flatReadyFailed = [];
         for ($c = 1, $sizes = []; $c <= $this->flatBound; $c = $c < 16 ? $c * 2 : $c + 16) $sizes[] = $c;
+        // (the decode counts, up to the slots', with their runs: their CUDA graphs captured. The counts above them only come with prompt tokens, and
+        // their passes are long enough that a graph saves little: their plans only. With runs at every count, Qwen4-35B-A3B's Generator held 2.4 GB
+        // more than serving ever needed)
+        $decode = self::flatCount($this->slots, $this->flatBound);
         foreach ($sizes as $c) {
             [$in, $into] = $this->flatIo([], $c);
-            $this->flatReadying[] = [$c, $this->project->readyInBackground($this->fgraph, $into, $in)];
+            $this->flatReadying[] = [$c, $this->project->readyInBackground($this->fgraph, $into, $in, $c <= $decode)];
         }
-        $decode = self::flatCount($this->slots, $this->flatBound);
         foreach ($this->flatReadying as [$c, $job]) if ($c <= $decode) try { $job->wait(); } catch (\Throwable) {}   // (its error: flatLanded())
         $this->flatLanded();
     }

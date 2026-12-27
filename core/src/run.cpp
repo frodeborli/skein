@@ -82,6 +82,7 @@ struct CompileTask {
 	std::vector<uint32_t> req;
 	bool only = false;                      /* sk_graph_compile_async(): compiled, nothing run (the job ends when the plan is there) */
 	bool ready = false;                     /* (compiler 4) sk_graph_ready_async(): then the backend's preparation of runs of these sizes (ready_runs()) */
+	bool plan_only = false;                 /* (compiler 4) SK_READY_PLAN_ONLY: the preparation without its runs, at once (no quiet moment needed) */
 	bool compiled = false;                  /* (its plan prepared: queued again for its preparation, which waits for a quiet moment) */
 	std::chrono::steady_clock::time_point deferred{};   /* (when it was first queued again so: after 2 s it runs anyway, a caller waiting for it never waits forever) */
 	std::string name_buf;                   /* the bindings' names, NUL after each (binds[i].name points into it); the tensors are the caller's */
@@ -2111,6 +2112,7 @@ void compile_loop()
 		if (!t->compiled)
 			for (int tries = 0; (st = prepare(g, t->binds.data(), t->binds.size(), t->req, j->rp)) == SK_E_OUT_OF_MEMORY && tries < 4 && project_make_room(g); tries++) j->rp = RunPrep();
 		if (st != SK_OK) { st = project_compile_failed(g, st); j->rp = RunPrep(); }
+		else if (t->ready && t->plan_only) st = ready_runs(g, j, false);
 		else if (t->ready) {
 			/* (compiler 4) the preparation's runs take the device: background work, run at a quiet moment (no run live, none begun for 50 ms), as the
 			 * measurements retime_one() takes. Until then the task waits at the queue's end, and a run's compile goes first. Made at once, the 8B's 70
@@ -2325,7 +2327,7 @@ SK_API sk_status sk_graph_compile(sk_graph *g, const sk_binding *inputs, size_t 
 
 /* sk_graph_compile_async(), and sk_graph_ready_async() with ready_into (its destinations, parallel to the outputs; NULL: none) and ready set */
 static sk_status compile_async(sk_graph *g, const sk_binding *inputs, size_t ninputs, const char *const *outputs, size_t noutputs, sk_job **out, bool ready,
-                               DLManagedTensorVersioned *const *ready_into)
+                               DLManagedTensorVersioned *const *ready_into, bool plan_only = false)
 {
 	if (!g || !out || (ninputs && !inputs) || (noutputs && !outputs)) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_compile_async(): NULL argument");
 	*out = nullptr;
@@ -2351,6 +2353,7 @@ static sk_status compile_async(sk_graph *g, const sk_binding *inputs, size_t nin
 	auto t = compile_task(j, inputs, ninputs, req);
 	t->only = true;
 	t->ready = ready;
+	t->plan_only = plan_only;
 	if (ready_into) j->into.assign(ready_into, ready_into + noutputs);
 	j->compile = t;
 	j->compile_wait = true;
@@ -2369,7 +2372,8 @@ SK_API sk_status sk_graph_compile_async(sk_graph *g, const sk_binding *inputs, s
 SK_API sk_status sk_graph_ready_async(sk_graph *g, const sk_binding *inputs, size_t ninputs, const sk_run_options *opts, sk_job **out)
 {
 	if (!opts || (opts->ninto && opts->ninto != opts->noutputs)) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_ready_async(): the destinations (into) parallel to the outputs");
-	return compile_async(g, inputs, ninputs, opts->outputs, opts->noutputs, out, true, opts->ninto ? opts->into : nullptr);
+	const bool plan_only = opts->struct_size >= offsetof(sk_run_options, flags) + sizeof(uint32_t) && (opts->flags & SK_READY_PLAN_ONLY);
+	return compile_async(g, inputs, ninputs, opts->outputs, opts->noutputs, out, true, opts->ninto ? opts->into : nullptr, plan_only);
 }
 
 SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const sk_run_options *opts, sk_job **out)

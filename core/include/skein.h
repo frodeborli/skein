@@ -730,6 +730,10 @@ typedef struct sk_run_options {
  * sk_job_gather_end() runs the queued calls as one. Ignored for runs that do not batch, synchronous runs, pipelines of several stages, and when
  * the device is busy or others wait already (they coalesce anyway) */
 #define SK_RUN_GATHER 2u
+/* (compiler 4) sk_graph_ready_async() only: the backend's preparation without its runs (sk_backend.ready with runs 0: on ggml, the plan of the count,
+ * no CUDA graph). For sizes whose graphs would hold memory that their runs do not need: a Generator's prompt counts on Qwen4-35B-A3B made ready with
+ * their runs held 2.4 GB more than serving ever needed */
+#define SK_READY_PLAN_ONLY 4u
 /* (round 96) a waitable readable once the deferred runs that write t are done (out->handle -1: nothing to wait for; else the caller closes it), so
  * that a fiber can wait for a device tensor's value without blocking its thread */
 SK_API sk_status sk_tensor_ready(sk_context *ctx, const DLManagedTensorVersioned *t, sk_waitable *out);
@@ -763,7 +767,7 @@ SK_API sk_status sk_graph_compile_async(sk_graph *g, const sk_binding *inputs, s
 /* (compiler 4) sk_graph_compile_async(), then the runs of these inputs and destinations made as fast from the first as later ones: the backend's own
  * preparation for their sizes (sk_backend.ready: the plan of a run's count of a plan for a bound; on ggml-cuda the runs that capture its CUDA graph).
  * It may run the graph with these inputs and destinations (opts: outputs and into as sk_run's), so the caller gives ones whose runs change nothing it
- * reads (a flat batch's padding rows). On libskein's compile thread (the backend orders its runs with others); the job ends (SK_JOB_DONE) when the runs are ready, or
+ * reads (a flat batch's padding rows); SK_READY_PLAN_ONLY in opts->flags: without its runs. On libskein's compile thread (the backend orders its runs with others); the job ends (SK_JOB_DONE) when the runs are ready, or
  * fails with the error. The inputs and destinations are borrowed until it ends. The compile's hints are given on the caller's thread as
  * sk_graph_compile_async()'s are */
 SK_API sk_status sk_graph_ready_async(sk_graph *g, const sk_binding *inputs, size_t ninputs, const sk_run_options *opts, sk_job **out);

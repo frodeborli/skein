@@ -164,7 +164,7 @@ t('flat batch (compiler 4, item 1+4): sequences ending at different steps leave 
 // Before, a count's first pass made its plan and ran directly, its second captured: 16 streams' first decode passes at a count new to them took
 // 7.6 and 9.0 ms against 5.9 (the 8B's ITL max). (Timed here, llama-tiny's first passes take 0.6 to 1.3 ms with readiness, 2.5 to 3.8 without,
 // and a pass after another count's 0.4 to 0.9: too close to check by time)
-if (in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) t('flat batch (compiler 4): after the counts are ready, the first passes of single tokens at the counts of the ladder up to 16 replay CUDA graphs made before (none is captured, no plan of a count is made), on ggml-cuda', function () {
+if (in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) t('flat batch (compiler 4): after the counts are ready, the first passes of single tokens at the counts of the ladder up to 16 replay CUDA graphs made before (none is captured, no plan of a count is made), and only those decode counts hold CUDA graphs (the counts above them their plans only), on ggml-cuda', function () {
     $m = load(__DIR__ . '/data/llama-tiny', project: new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0']), slots: 16);
     $g = new Skein\models\Generator($m, 256, ['backend' => 'ggml', 'device' => 'ggml-cuda:0']);
     (function () { foreach ($this->flatReadying as [, $job]) $job->wait(); $this->flatLanded(); })->call($g);
@@ -182,6 +182,10 @@ if (in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) t('flat batch
         return (hrtime(true) - $t0) / 1e6;
     })->call($g);
     $a = $info();
+    // (the counts above the decode counts made ready as plans only, no CUDA graph: with graphs at all 70 counts, Qwen4-35B-A3B's Generator held 2.4 GB
+    // more than serving ever needed)
+    $decode = count(array_filter($g->stats()['flat']['ready'], fn($c) => $c <= 16));
+    check($a !== null && $a['count_plans'] > $decode && $a['count_run_graph_captures'] <= $decode, 'graphs only at the decode counts: ' . json_encode([$a['count_plans'] ?? null, $a['count_run_graph_captures'] ?? null, $decode]));
     $ms = [];
     foreach ([2, 4, 8, 16] as $c) $ms[$c] = round($pass($c), 2);
     $b = $info();

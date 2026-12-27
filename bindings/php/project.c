@@ -487,7 +487,8 @@ PHP_METHOD(Skein_Project, readyInBackground)
 {
 	zend_object *recipe;
 	HashTable *into, *inputs = NULL;
-	ZEND_PARSE_PARAMETERS_START(2, 3) Z_PARAM_OBJ(recipe) Z_PARAM_ARRAY_HT(into) Z_PARAM_OPTIONAL Z_PARAM_ARRAY_HT(inputs) ZEND_PARSE_PARAMETERS_END();
+	bool runs = true;
+	ZEND_PARSE_PARAMETERS_START(2, 4) Z_PARAM_OBJ(recipe) Z_PARAM_ARRAY_HT(into) Z_PARAM_OPTIONAL Z_PARAM_ARRAY_HT(inputs) Z_PARAM_BOOL(runs) ZEND_PARSE_PARAMETERS_END();
 	const uint32_t n = zend_hash_num_elements(into);
 	const char **on = ecalloc(n + 1, sizeof *on);
 	zend_object **dst = ecalloc(n + 1, sizeof *dst);
@@ -503,7 +504,7 @@ PHP_METHOD(Skein_Project, readyInBackground)
 	if (!rt) { efree(on); efree(dst); RETURN_THROWS(); }
 	HashTable empty;
 	zend_hash_init(&empty, 0, NULL, NULL, 0);
-	bool ok = ps_ready_new(rt, inputs ? inputs : &empty, on, dst, n, return_value);
+	bool ok = ps_ready_new(rt, inputs ? inputs : &empty, on, dst, n, runs, return_value);
 	zend_hash_destroy(&empty);
 	efree(on); efree(dst);
 	sk_graph_release(rt);

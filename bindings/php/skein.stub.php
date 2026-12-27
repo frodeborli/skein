@@ -503,9 +503,10 @@ final class Project implements \JsonSerializable
      * backend needs for their sizes (the plan of a bounded graph's count; on ggml-cuda the runs that capture its CUDA graph). To do that it may
      * run the graph with these inputs and destinations ($into: output names to Buffers\Tensor objects, as computeInto()'s), so give ones whose
      * runs change nothing that is read (a flat batch's padding rows). On libskein's compile thread; the inputs and
-     * destinations are held until it has ended. Its hints are given at done() or wait().
+     * destinations are held until it has ended. Its hints are given at done() or wait(). $runs false: the backend's preparation without its
+     * runs (the plan of the count, no CUDA graph), at once: for sizes whose graphs would hold memory their runs never need.
      */
-    public function readyInBackground(Graph $recipe, array $into, array $inputs = []): Compiling {}
+    public function readyInBackground(Graph $recipe, array $into, array $inputs = [], bool $runs = true): Compiling {}
     /**
      * The plans the recipe has compiled and run here: `['plans' => [['backend', 'outputs', 'operations', 'compile_ms', 'plan_cache_hits', 'runs',
      * 'ms_per_run', 'policy' (the resolved settings), 'backend_info'], ...], 'batching' => [...]]`.

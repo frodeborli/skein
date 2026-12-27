@@ -571,7 +571,7 @@ fail:
 }
 
 /* (compiler 4) Project::readyInBackground(): as ps_compiling_new(), the destinations held and given as the runs' (sk_graph_ready_async) */
-bool ps_ready_new(sk_graph *g, HashTable *bindings, const char *const *names, zend_object *const *into, uint32_t n, zval *return_value)
+bool ps_ready_new(sk_graph *g, HashTable *bindings, const char *const *names, zend_object *const *into, uint32_t n, bool runs, zval *return_value)
 {
 	zend_object *o = compiling_create(ps_ce_compiling);
 	ps_compiling *c = compiling_from(o);
@@ -595,6 +595,7 @@ bool ps_ready_new(sk_graph *g, HashTable *bindings, const char *const *names, ze
 	ro.struct_size = sizeof ro;
 	ro.outputs = names; ro.noutputs = n;
 	ro.into = c->dlp; ro.ninto = n;
+	ro.flags = runs ? 0 : SK_READY_PLAN_ONLY;
 	if (sk_graph_ready_async(g, c->ri.b, c->ri.n, &ro, &c->job) != SK_OK) { c->job = NULL; ps_throw(); goto fail; }
 	return true;
 fail:
