@@ -2455,7 +2455,8 @@ PendState &pends() { static PendState *s = new PendState(); return *s; }
 std::atomic<bool> g_exiting{false};
 /* (at exit: no measurement begins, and one under way ends first: the plugins' and CUDA's state is torn down after). Also from sk_shutdown(), before
  * the backends shut down: PHP's module shutdown runs before the process's exit handlers, and a measurement still running on the compile thread ran
- * a plan of a backend already shut down (estimate_own_tensors.phpt: GGML_ASSERT(device >= 0) in ggml_cuda_set_device at the process's end) */
+ * a plan of a backend already shut down (estimate_own_tensors.phpt: GGML_ASSERT(device >= 0) in ggml_cuda_set_device at the process's end), or read
+ * a function's static already destroyed by an exit handler registered after this one (pending_measure_exit.phpt: skein_gen_device()'s map) */
 void timing_stop() { g_exiting = true; std::lock_guard<std::mutex> l(pends().timing); }
 static void retime_at_exit() { timing_stop(); }
 static void pend(Pending &&e)
