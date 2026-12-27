@@ -2131,7 +2131,8 @@ struct Bits {
 } // namespace
 
 void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const sk_expr *, sk_expr *> &replace, std::vector<std::string> &notes,
-	const std::map<const sk_expr *, std::vector<int64_t>> *sizes, const std::set<const sk_expr *> *leave, std::map<const void *, std::vector<const sk_expr *>> *formed)
+	const std::map<const sk_expr *, std::vector<int64_t>> *sizes, const std::set<const sk_expr *> *leave, std::map<const void *, std::vector<const sk_expr *>> *formed,
+	const std::vector<std::vector<const sk_expr *>> *replay)
 {
 	/* the nodes, operands first */
 	std::vector<const sk_expr *> order;
@@ -2240,6 +2241,18 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 			rin.set((size_t)g);
 		}
 		reach[i] = rin;
+	}
+	/* (cleanup 12) the groups of an earlier plan of the class, as they were: not the groups formed again from the nodes it kept (left out, the nodes
+	 * of declined groups changed how the rest joined: another partition, other kernels, other rounding) */
+	if (replay) {
+		members.clear(); parent.clear();
+		for (const auto &g : *replay) {
+			std::vector<size_t> m;
+			for (const sk_expr *e : g) { auto it = pos.find(e); if (it != pos.end()) m.push_back(it->second); }
+			std::sort(m.begin(), m.end());
+			parent.push_back((int)members.size());
+			members.push_back(std::move(m));
+		}
 	}
 	/* the reach sets name first ids; a group's members' reach holds its own first ids too (that is not a cycle: the checks above skip members) */
 	/* each group: its outputs (members read from outside it, or roots), formed into one kernel */
@@ -2458,7 +2471,7 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 		}
 		for (sk_expr *o : outs) release(o);
 	};
-	for (size_t gi = 0; gi < members.size(); gi++) if (!members[gi].empty() && find((int)gi) == (int)gi) try_group(members[gi], 0);
+	for (size_t gi = 0; gi < members.size(); gi++) if (!members[gi].empty() && find((int)gi) == (int)gi) try_group(members[gi], replay ? 8 : 0);   /* (a replayed group is not split) */
 }
 
 } // namespace kgen

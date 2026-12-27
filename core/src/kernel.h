@@ -34,7 +34,8 @@ bool form_joined(sk_context *ctx, const std::vector<JoinPart> &parts, uint64_t s
 void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const sk_expr *, sk_expr *> &replace, std::vector<std::string> &notes,
 	const std::map<const sk_expr *, std::vector<int64_t>> *sizes = nullptr,   /* sizes: per node its dimensions at a run's sizes (kernels made for them) */
 	const std::set<const sk_expr *> *leave = nullptr,   /* leave: nodes no group takes (what the backend computes inside operations of its own: sk_backend.own_steps) */
-	std::map<const void *, std::vector<const sk_expr *>> *formed = nullptr);   /* formed: per kernel formed (by its node's ext), the graph's nodes it computes */
+	std::map<const void *, std::vector<const sk_expr *>> *formed = nullptr,   /* formed: per kernel formed (by its node's ext), the graph's nodes it computes */
+	const std::vector<std::vector<const sk_expr *>> *replay = nullptr);   /* replay: the groups of an earlier plan of the same class, formed as they are, none split: fusion's cache */
 
 /* a generated kernel step's id: the first 8 hex digits of its source's hash, as SKEIN_FUSE_DEBUG's notes name it ("kernel d315c1ff: ..."); ""
  * for a step without a source */

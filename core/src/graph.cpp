@@ -1059,6 +1059,16 @@ bool batch_policy(sk_graph *g, int64_t *max_rows, int64_t *max_tokens, int stage
 	return on;
 }
 
+/* the kernels formed (per kernel, its nodes) are exactly the groups asked for: the same members, not only as many (fusion's cache replays) */
+static bool same_groups(const std::vector<std::vector<const sk_expr *>> &want, const std::map<const void *, std::vector<const sk_expr *>> &got)
+{
+	if (want.size() != got.size()) return false;
+	std::set<std::set<const sk_expr *>> have;
+	for (const auto &kv : got) have.insert(std::set<const sk_expr *>(kv.second.begin(), kv.second.end()));
+	for (const auto &g : want) if (!have.count(std::set<const sk_expr *>(g.begin(), g.end()))) return false;
+	return true;
+}
+
 static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require, const Policy &pol, const ShapeCtx *sc = nullptr, bool fuse = true);
 static bool specialises(const BackendRec *be);
 static bool has_symbolic(const sk_program &p);
@@ -1600,16 +1610,15 @@ thread_local bool tl_cost_assumed = false;
 bool fusion_wanted() { const char *e = getenv("SKEIN_FUSE"); return !e || !*e || atoi(e) > 0; }
 
 /* b with its fusion groups formed into generated kernels (kernel.cpp, kgen::fuse); null when none was formed (or after an error) */
-/* only: the nodes groups may be made of (the kernels another plan of the same shape class kept: fusion's cache); members: per kernel formed, its nodes */
-Bound *bound_fused(sk_context *ctx, Bound *b, const std::map<const sk_expr *, std::vector<int64_t>> *sizes, BackendRec *be, const sk_program *sized, const std::set<const sk_expr *> *only,
+/* groups: the groups another plan of the same shape class kept, formed as they are (fusion's cache); members: per kernel formed, its nodes */
+Bound *bound_fused(sk_context *ctx, Bound *b, const std::map<const sk_expr *, std::vector<int64_t>> *sizes, BackendRec *be, const sk_program *sized, const std::vector<std::vector<const sk_expr *>> *groups,
 	std::map<const void *, std::vector<const sk_expr *>> *members)
 {
 	std::map<const sk_expr *, sk_expr *> repl;
 	std::vector<std::string> notes;
 	/* (compiler round 4) the steps the backend computes inside operations of its own (sk_backend.own_steps): no group takes them */
 	std::set<const sk_expr *> leave;
-	if (only) { for (const sk_expr *e : b->prog->step_expr) if (e && !only->count(e)) leave.insert(e); }
-	else if (be && be->b.struct_size >= offsetof(sk_backend, own_steps) + sizeof be->b.own_steps && be->b.own_steps) {
+	if (!groups && be && be->b.struct_size >= offsetof(sk_backend, own_steps) + sizeof be->b.own_steps && be->b.own_steps) {
 		const sk_program *p = sized ? sized : &b->prog->p;
 		std::vector<uint8_t> taken(p->nsteps, 0);
 		if (be->b.own_steps(be->b.state, p, taken.data()))
@@ -1617,7 +1626,7 @@ Bound *bound_fused(sk_context *ctx, Bound *b, const std::map<const sk_expr *, st
 		clear_error();
 		if (getenv("SKEIN_FUSE_DEBUG") && !leave.empty()) fprintf(stderr, "fusion: %zu steps left to %s's own operations\n", leave.size(), be->name.c_str());
 	}
-	kgen::fuse(ctx, b->roots, repl, notes, sizes, leave.empty() ? nullptr : &leave, members);
+	kgen::fuse(ctx, b->roots, repl, notes, sizes, leave.empty() ? nullptr : &leave, members, groups);
 	if (getenv("SKEIN_FUSE_DEBUG")) for (const std::string &n : notes) fprintf(stderr, "fusion: %s\n", n.c_str());
 	if (repl.empty()) { clear_error(); return nullptr; }
 	/* a kernel runs where its operands are made, and each of its results where the value it stands for was (rebuild_placed() keeps these places) */
@@ -2709,7 +2718,7 @@ static void sized_steps(const Bound *cur, const ShapeCtx &sc, std::vector<int64_
 /* the bound backend `be` runs: the steps it does not claim replaced by their decompositions, again on the result until it claims every
  * named step left. require: the decomposition of a named operation is an error (require_kernels). Cached per backend. */
 static std::mutex g_fuse_class_mu;
-struct FuseClass { std::vector<uint32_t> kept; std::vector<std::string> declined; };
+struct FuseClass { std::vector<std::vector<uint32_t>> groups; std::vector<std::string> declined; };   /* groups: per kernel kept, the steps it computes */
 static std::map<std::string, FuseClass> g_fuse_class;   /* (compiler round 4) fusion's cache: program, backend, device, policy and shape class -> the steps of the kernels kept */
 
 static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool require, const Policy &pol, const ShapeCtx *sc, bool fuse)
@@ -2829,7 +2838,7 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 		 * few, or none. Kept by the program's structure (Bound::key: a decomposition made again for other sizes is another Bound of the same
 		 * steps), as the steps the kept kernels compute */
 		std::string ckey;
-		std::vector<uint32_t> kept;
+		std::vector<std::vector<uint32_t>> kept;
 		std::vector<std::string> declined;   /* (the groups that are not kernels, and why: the plan's "kernels_declined") */
 		bool known = false;
 		Bound *const unfused = cur;
@@ -2852,11 +2861,22 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 			{
 				std::lock_guard<std::mutex> lk(g_fuse_class_mu);
 				auto it = g_fuse_class.find(ckey);
-				if (it != g_fuse_class.end()) { kept = it->second.kept; declined = it->second.declined; known = true; }
+				if (it != g_fuse_class.end()) { kept = it->second.groups; declined = it->second.declined; known = true; }
 			}
-			std::set<const sk_expr *> only;
-			for (uint32_t k : kept) if (k < cur->prog->step_expr.size() && cur->prog->step_expr[k]) only.insert(cur->prog->step_expr[k]);
-			if (!known || !only.empty()) { if ((slot.reset(bound_fused(ctx, cur, sc ? &hint : nullptr, be, &sp, known ? &only : nullptr, &members)), slot)) slot->fused = true; }
+			/* a known class: its kept groups formed as they were, or, if one of them no longer forms here (another peak), the plan fused from scratch, and
+			 * the entry replaced: never part of the groups */
+			if (known && !kept.empty()) {
+				std::vector<std::vector<const sk_expr *>> replay;
+				bool whole = true;
+				for (const std::vector<uint32_t> &g : kept) {
+					replay.emplace_back();
+					for (uint32_t k : g) { if (k < cur->prog->step_expr.size() && cur->prog->step_expr[k]) replay.back().push_back(cur->prog->step_expr[k]); else whole = false; }
+				}
+				std::map<const void *, std::vector<const sk_expr *>> again;
+				if (whole && (slot.reset(bound_fused(ctx, cur, sc ? &hint : nullptr, be, &sp, &replay, &again)), slot) && same_groups(replay, again)) slot->fused = true;
+				else { slot.reset(); known = false; declined.clear(); kept.clear(); }
+			}
+			if (!known) { if ((slot.reset(bound_fused(ctx, cur, sc ? &hint : nullptr, be, &sp, nullptr, &members)), slot)) slot->fused = true; }
 		}
 		auto ts = std::chrono::steady_clock::now();
 		if (slot) {
@@ -2880,7 +2900,7 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 				const sk_expr *e = cur->prog->step_expr[k];
 				if (q.kind != SK_STEP_OP || q.op != SKOP_EXTERNAL || !q.name || strcmp(q.name, kgen::KERNEL_NAME) || !e || !e->ext) continue;
 				auto it = members.find(e->ext.get());
-				if (it != members.end()) for (const sk_expr *m : it->second) { auto a = at.find(m); if (a != at.end()) kept.push_back(a->second); }
+				if (it != members.end()) { kept.emplace_back(); for (const sk_expr *m : it->second) { auto a = at.find(m); if (a != at.end()) kept.back().push_back(a->second); } }
 			}
 			std::lock_guard<std::mutex> lk(g_fuse_class_mu);
 			if (g_fuse_class.size() >= 4096) g_fuse_class.clear();
