@@ -121,26 +121,23 @@ t('padded pieces (compiler round 4, item 0): pruning from measured passes: a siz
     check(Generator::prunedSizes($l, [1024 => 80.0, 512 => 41.0, 256 => 22.0, 128 => 12.0, 64 => 7.0, 32 => 5.0]) === $l, 'each faster than the next larger: all kept');
 });
 
-/* A server's stream of prompt lengths: once the sizes are compiled, 200 prompts of random lengths compile no plan (pieces and decode steps), and their
- * tokens are those of the single form. A size measured no faster than the one above it is pruned, the list is saved, and a later Generator
- * compiles exactly that list. In a cache dir of its own (the saved list) */
-t('padded pieces (compiler round 4, item 0): 200 prompts of random lengths compile nothing once the sizes are compiled; the list kept is saved and compiled by a later Generator (ggml-cpu)', function () {
+/* A server's stream of prompt lengths: once the counts of the flat batch are ready, 200 prompts of random lengths make no plan (of a count, or of a
+ * graph), and their tokens are those of the single form. (compiler 4: the claim of the padded pieces, moved to the flat batch that replaces them; the
+ * pruned and saved list of piece sizes went with the pieces) */
+t('flat batch (compiler 4, from padded pieces, compiler round 4, item 0): 200 prompts of random lengths make no plan once the counts are ready, with the single form\'s tokens (ggml-cpu)', function () {
     if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
-    $old = getenv('SKEIN_STD_CACHE_DIR');
-    $dir = sys_get_temp_dir() . '/skein-pieces-test-' . getmypid();
-    putenv("SKEIN_STD_CACHE_DIR=$dir");
+    require_once __DIR__ . '/flat.inc';
     $loop = function (callable $fn) {
         $f = new Fiber($fn);
         $s = $f->start();
         while (!$f->isTerminated()) { $r = [$s]; $w = $e = null; if (!stream_select($r, $w, $e, 60)) throw new RuntimeException('timeout'); $s = $f->resume(); }
     };
-    $make = fn() => new Generator(load(__DIR__ . '/data/qwen3_5-tiny', project: new Skein\Project(['ggml-cpu:0'], backend: 'ggml'), slots: 2, settings: ['maxBatchTokens' => 64]),
-        200, ['backend' => 'ggml', 'device' => 'ggml-cpu:0', 'prefillChunk' => 64]);
     try {
         Skein\setup_async(fn($s) => Fiber::suspend($s));
-        $g = $make();
+        $g = new Generator(load(__DIR__ . '/data/qwen3_5-tiny', project: new Skein\Project(['ggml-cpu:0'], backend: 'ggml'), slots: 2, settings: ['maxBatchTokens' => 64]),
+            200, ['backend' => 'ggml', 'device' => 'ggml-cpu:0', 'prefillChunk' => 64]);
         $loop(fn() => $g->prewarm());
-        check($g->stats()['pieces']['sizes'] === [64, 32, 16, 8, 4, 2], 'compiled: ' . json_encode($g->stats()['pieces']['sizes']));
+        check(!$g->stats()['flat']['readying'] && !$g->stats()['flat']['ready_failed'], 'ready: ' . json_encode($g->stats()['flat']['ready']));
         $prompt = fn($n, $seed) => array_map(fn($i) => 5 + ($i * 7 + $seed * 13) % 90, range(1, $n));
         mt_srand(11);
         $lens = [];
@@ -149,33 +146,18 @@ t('padded pieces (compiler round 4, item 0): 200 prompts of random lengths compi
         $loop(function () use ($g, $prompt, $lens, &$first) {
             foreach ($lens as $i => $n) {
                 iterator_to_array($g->generate($prompt($n, $i), 2), false);
-                if ($i === 0) $first = [count($g->stats()['plans']), count($g->stats()['pieces']['plans'])];
+                if ($i === 0) $first = [count($g->stats()['plans']), flat_count_plans($g)];
             }
         });
-        $after = [count($g->stats()['plans']), count($g->stats()['pieces']['plans'])];
-        check($after === $first && $first[1] === 6, 'after the first prompt, 199 more made no plan: decode steps and pieces ' . json_encode($first) . ' then ' . json_encode($after));
-        // the tokens: those of the single form (no slots, no padding) for a few of the lengths
+        $after = [count($g->stats()['plans']), flat_count_plans($g)];
+        check($after === $first, 'after the first prompt, 199 more made no plan: plans and plans of counts ' . json_encode($first) . ' then ' . json_encode($after));
         $one = new Generator(load(__DIR__ . '/data/qwen3_5-tiny', project: new Skein\Project(['ggml-cpu:0'], backend: 'ggml')), 200, ['backend' => 'ggml', 'device' => 'ggml-cpu:0', 'prefillChunk' => 64]);
         $got = $want = [];
         $loop(function () use ($g, $one, $prompt, &$got, &$want) {
             foreach ([2, 3, 9, 17, 64, 65, 100, 190] as $n) { $got[$n] = iterator_to_array($g->generate($prompt($n, 1), 3), false); $one->reset(); $want[$n] = iterator_to_array($one->generate($prompt($n, 1), 3), false); }
         });
-        check($got === $want, 'the tokens of padded pieces are the single form\'s: ' . json_encode($got) . ' against ' . json_encode($want));
-        // pruning and the saved list: the list as pruned, if a size was measured no faster; a later Generator compiles exactly it
-        $kept = $g->stats()['pieces']['list'];
-        $files = glob("$dir/pieces/*.json");
-        check(($kept !== [64, 32, 16, 8, 4, 2]) === (count($files) === 1), 'a list pruned is saved, one unpruned is not: ' . json_encode($kept) . ', ' . count($files) . ' file(s)');
-        if ($files) {
-            check(json_decode(file_get_contents($files[0]), true)['sizes'] === $kept, 'the file holds the list kept');
-            $h = $make();
-            $loop(fn() => $h->prewarm());
-            check($h->stats()['pieces']['sizes'] === $kept, 'a later Generator compiles the list kept: ' . json_encode($h->stats()['pieces']['sizes']) . ' against ' . json_encode($kept));
-        }
+        check($got === $want, 'the tokens of the flat batch are the single form\'s: ' . json_encode($got) . ' against ' . json_encode($want));
     } finally {
         Skein\reset_async();
-        $old === false ? putenv('SKEIN_STD_CACHE_DIR') : putenv("SKEIN_STD_CACHE_DIR=$old");
-        foreach (glob("$dir/pieces/*") ?: [] as $f) @unlink($f);
-        @rmdir("$dir/pieces");
-        @rmdir($dir);
     }
 });

@@ -221,3 +221,11 @@ function flat_fibers(array $fns): array
         Skein\reset_async();
     }
 }
+
+/** (compiler 4) the plans of counts a Generator's flat batch has made (its bound plan's, Plan::Bounded) */
+function flat_count_plans(Skein\models\Generator $g): int
+{
+    $n = 0;
+    foreach ($g->stats()['flat']['plans'] ?? [] as $p) $n = max($n, (int)($p['backend_info']['run_count_plans'] ?? 0));
+    return $n;
+}

@@ -159,13 +159,7 @@ t('generator: no pause target by default (pauseMs 0: a prompt runs in chunks whi
  * 64, 32, 16, 8, 4 and 2 (the decode step's single token is not a piece): 6 plans, 7 sizes in all. (compiler 4, item ii) Those 6 are queued on
  * libskein's compile thread when the Generator is made; prewarm() waits for them and returns those that landed. (No size is run alone twice next
  * to a larger one measured: nothing is pruned, and no list is saved) */
-/** (compiler 4) the plans of counts a Generator's flat batch has made (its bound plan's, Plan::Bounded) */
-function flat_count_plans(Skein\models\Generator $g): int
-{
-    $n = 0;
-    foreach ($g->stats()['flat']['plans'] ?? [] as $p) $n = max($n, (int)($p['backend_info']['count_plans'] ?? 0));
-    return $n;
-}
+require_once __DIR__ . '/flat.inc';   // (flat_count_plans())
 $prewarmLoop = function (array $fibers) {   // (a plain scheduler: a fiber waits by suspending with its stream; started in the given order)
     $fib = $streams = [];
     foreach ($fibers as $k => $f) { $fib[$k] = $f; $streams[$k] = $f->start(); if ($f->isTerminated()) unset($fib[$k], $streams[$k]); }
