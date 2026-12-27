@@ -4343,6 +4343,28 @@ bool Tr::step(uint32_t i)
 		const int64_t *xd = x.dims;
 		int64_t dims2[SK_MAX_NDIM];
 		ggml_tensor *src = f32(O(0).t);
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		{   /* (compiler 4) ggml-cuda, the reduced axes the leading ones (outermost in memory), the kept ones the rest: the plugin's sum of the rows where
+			 * the value lies (VIS_COLSUM), no copy. Below, the reduced axes were made innermost by a transposing copy of the whole value, then summed
+			 * as rows: every bias's and broadcast's gradient in a training step (a 12-layer encoder at 8,192 tokens: 51 copies of 1,888 MB, 12.4 ms of
+			 * its 108 ms step) */
+			int lead = 0;
+			while (lead < xn && red[lead]) lead++;
+			bool rest_kept = lead > 0 && lead < xn;
+			for (int a = lead; a < xn && rest_kept; a++) rest_kept = !red[a];
+			if (cuda && rest_kept && ggml_is_contiguous(src) && ggml_nelements(src) > 0) {
+				int64_t rows = 1, cols = 1;
+				for (int a = 0; a < xn; a++) (a < lead ? rows : cols) *= x.dims[a];
+				VisOp op;
+				op.kind = VIS_COLSUM; op.N = rows; op.C = cols;
+				pl->vis_ops.push_back(op);
+				pl->own_ops = true;
+				ggml_tensor *args[1] = { src };
+				r = as_dt(shaped(ggml_custom_4d(g, GGML_TYPE_F32, cols, 1, 1, 1, args, 1, own_op_cpu, 1, &pl->vis_ops.back()), ne), dt);
+				break;
+			}
+		}
+#endif
 		{
 			int tail = 0;
 			while (tail < xn && red[xn - 1 - tail]) tail++;

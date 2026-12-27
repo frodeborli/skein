@@ -725,6 +725,28 @@ __global__ void vis_gelu_grad(const float *dy, const float *x, float *dx, int64_
 }
 
 /* y [N][C][H s][W s]: each value of x [N][C][H][W] repeated s times along H and W */
+/* (compiler 4) the sum of the rows of x [n][c]: a block of 32 columns x 8 parts of the rows; a warp reads 32 adjacent columns of a row (one 128-byte
+ * line), each part its rows in order, the 8 parts added in order (deterministic). A sum over a value's leading axes, a bias's gradient: it took a
+ * transposing copy of the whole value first, then ggml's sum of rows (51 copies a training step of a 12-layer encoder, 12.4 of its 108 ms) */
+__global__ void __launch_bounds__(256) vis_colsum(const float *x, float *y, int64_t n, int64_t c)
+{
+	__shared__ float part[8][33];
+	const int lane = threadIdx.x & 31, g = threadIdx.x >> 5;
+	const int64_t col = (int64_t)blockIdx.x * 32 + lane;
+	float acc = 0.0f;
+	if (col < c) {
+		const int64_t per = (n + 7) / 8, r0 = g * per, r1 = r0 + per < n ? r0 + per : n;
+		for (int64_t r = r0; r < r1; r++) acc += x[r * c + col];
+	}
+	part[g][lane] = acc;
+	__syncthreads();
+	if (g == 0 && col < c) {
+		float s = 0.0f;
+		for (int k = 0; k < 8; k++) s += part[k][lane];
+		y[col] = s;
+	}
+}
+
 __global__ void vis_erf(const float *x, float *y, int64_t n)
 {
 	const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1616,6 +1638,10 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		break;
 	case VIS_LINEAR:
 		rc = linear(ctx, *op, (const float *)t->src[0]->data, t->src[1]->data, (float *)t->data);
+		break;
+	case VIS_COLSUM:
+		vis_colsum<<<(unsigned)((op->C + 31) / 32), 256, 0, ctx->stream()>>>((const float *)t->src[0]->data, (float *)t->data, op->N, op->C);
+		rc = 0;
 		break;
 	case VIS_ERF:
 		vis_erf<<<blocks(op->N), 256, 0, ctx->stream()>>>((const float *)t->src[0]->data, (float *)t->data, op->N);

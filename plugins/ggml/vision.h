@@ -9,7 +9,7 @@
 struct ggml_backend;
 struct ggml_tensor;
 
-enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6, VIS_GEGLU = 7, VIS_ATTENTION_GRAD = 8, VIS_CROSS_ENTROPY = 9, VIS_CROSS_ENTROPY_GRAD = 10, VIS_CONV2D_GRAD = 11, VIS_BATCH_NORM = 12, VIS_BATCH_NORM_GRAD = 13, VIS_ERF = 14, VIS_LAYER_NORM_GRAD = 15, VIS_GELU_GRAD = 16, VIS_MATMUL = 17 };
+enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6, VIS_GEGLU = 7, VIS_ATTENTION_GRAD = 8, VIS_CROSS_ENTROPY = 9, VIS_CROSS_ENTROPY_GRAD = 10, VIS_CONV2D_GRAD = 11, VIS_BATCH_NORM = 12, VIS_BATCH_NORM_GRAD = 13, VIS_ERF = 14, VIS_LAYER_NORM_GRAD = 15, VIS_GELU_GRAD = 16, VIS_MATMUL = 17, VIS_COLSUM = 18 };
 enum { VIS_W_F16 = 0, VIS_W_BF16 = 1, VIS_W_F32 = 2 };   /* (VIS_W_F32, widen round 11: a Float32 weight as it is, conv2d's staged path; exact: Float32 products, else TF32) */
 
 struct VisOp {
@@ -35,6 +35,7 @@ struct VisOp {
 	/* upsample: src x [N, C, H, W] (Float32); the result [N, C, H scale, W scale], each value repeated */
 	int64_t scale = 1;
 	/* erf (widen round 12): src x (Float32, contiguous), N elements; the result erf(x) (CUDA's erff, within 2 ulp) */
+	/* colsum (compiler 4): src x [N rows][C] (Float32, contiguous); the result [C], the sum of the rows, each column's in row order in 8 parts */
 	/* gelu_grad (widen round 13): srcs dy, x (Float32, contiguous), N elements; the result dy gelu'(x) (tanh_form: the tanh approximation's) */
 	bool tanh_form = false;
 	/* layer_norm_grad (widen round 13): srcs dy, x [N rows][D], weight [D] (Float32, contiguous); eps; the result one buffer [dx | dweight | dbias] */
