@@ -4018,7 +4018,10 @@ static sk_status run_reference(RunPrep &rp, DLManagedTensorVersioned **outs)
  * knows the tensor's object) the device it should move to. Nothing is moved here: the caller's buffer is the caller's. */
 namespace {
 struct ResEntry { const Compiled *plan; uint64_t run; int streak; sk_context *ctx; };
-struct ResPromo { uintptr_t p; sk_context *ctx; sk_residency r; };
+struct ResPromo { uintptr_t p; sk_context *ctx; sk_residency r; std::shared_ptr<std::atomic<uint64_t>> ctr; };
+std::map<uint64_t, std::pair<std::shared_ptr<std::atomic<uint64_t>>, uint64_t>> res_tokens;   /* handed out by sk_residency_take(): the project's count and the bytes, until charged */
+uint64_t res_next_token = 1;
+struct ResCharge { std::shared_ptr<std::atomic<uint64_t>> ctr; uint64_t bytes; };
 std::mutex res_mu;
 std::unordered_map<uintptr_t, ResEntry> res_ledger;
 std::vector<ResPromo> res_promos;
@@ -4038,34 +4041,65 @@ void residency_note(const RunPrep &rp, DLManagedTensorVersioned *const *dst, uin
 {
 	const Compiled *c = rp.c.get();
 	if (c->dev_type < 0 || device_is_host(DLDevice{ (DLDeviceType)c->dev_type, c->dev_id }) || !moved.empty()) return;
+	const std::string target = c->be->name + ":" + device_name_of(DLDevice{ (DLDeviceType)c->dev_type, c->dev_id });
 	const uint64_t run = c->runs.load();
+	std::vector<uintptr_t> flagged;
 	auto note = [&](const DLManagedTensorVersioned *t, int32_t directions) {
 		uint64_t bytes;
 		if (!t || !res_whole_host(t->dl_tensor, &bytes) || !bytes) return;
 		const uintptr_t p = (uintptr_t)t->dl_tensor.data;
 		ResEntry &e = res_ledger[p];
-		if (e.plan == c && e.ctx == rp.ctx && e.run + 1 == run) { if (e.streak < 1000000 && ++e.streak >= 2) res_promos.push_back({ p, rp.ctx, { DLDevice{ (DLDeviceType)c->dev_type, c->dev_id }, run_ns, directions } }); }
+		if (e.plan == c && e.ctx == rp.ctx && e.run + 1 == run) { if (e.streak < 1000000 && ++e.streak >= 2 && std::none_of(res_promos.begin(), res_promos.end(), [&](const ResPromo &q) { return q.p == p && q.ctx == rp.ctx; })) { res_promos.push_back({ p, rp.ctx, { DLDevice{ (DLDeviceType)c->dev_type, c->dev_id }, run_ns, directions, bytes, UINT64_MAX, 0 }, nullptr }); flagged.push_back(p); } }
 		else if (e.plan == c && e.ctx == rp.ctx && e.run == run) { /* the same run twice (an input bound to two names) */ }
 		else e.streak = 1;
 		e.plan = c; e.run = run; e.ctx = rp.ctx;
 	};
-	std::lock_guard<std::mutex> l(res_mu);
-	if (res_ledger.size() > 4096) res_ledger.clear();
-	if (res_promos.size() > 256) res_promos.clear();
-	for (const DLManagedTensorVersioned *in : rp.ins) note(in, 1);
-	if (dst) for (uint32_t i = 0; i < nc; i++) note(dst[i], 2);   /* (a destination is read back: its crossing is the other way) */
+	{
+		std::lock_guard<std::mutex> l(res_mu);
+		if (res_ledger.size() > 4096) res_ledger.clear();
+		if (res_promos.size() > 256) res_promos.clear();
+		for (const DLManagedTensorVersioned *in : rp.ins) note(in, 1);
+		if (dst) for (uint32_t i = 0; i < nc; i++) note(dst[i], 2);   /* (a destination is read back: its crossing is the other way) */
+	}
+	for (uintptr_t p : flagged) {   /* (the room the project gives it, asked without the ledger's lock: it takes the project's) */
+		std::shared_ptr<std::atomic<uint64_t>> ctr;
+		const uint64_t room = project_promote_room(rp.g, target, &ctr);
+		std::lock_guard<std::mutex> l(res_mu);
+		for (ResPromo &q : res_promos) if (q.p == p && q.ctx == rp.ctx && !q.ctr) { q.r.room = room; q.ctr = ctr; }
+	}
 }
+}
+extern "C" SK_API void *sk_residency_charge(uint64_t token)
+{
+	std::lock_guard<std::mutex> l(res_mu);
+	auto it = res_tokens.find(token);
+	if (it == res_tokens.end()) return nullptr;
+	ResCharge *c = new ResCharge{ it->second.first, it->second.second };
+	res_tokens.erase(it);
+	*c->ctr += c->bytes;
+	return c;
+}
+extern "C" SK_API void sk_residency_release(void *charge)
+{
+	ResCharge *c = (ResCharge *)charge;
+	if (!c) return;
+	*c->ctr -= c->bytes;
+	delete c;
 }
 extern "C" SK_API size_t sk_residency_take(sk_context *ctx, const DLManagedTensorVersioned *const *tensors, size_t n, sk_residency *out)
 {
 	size_t got = 0;
 	std::lock_guard<std::mutex> l(res_mu);
 	for (size_t i = 0; i < n; i++) {
-		out[i] = sk_residency{ DLDevice{ (DLDeviceType)0, 0 }, 0, 0 };
+		out[i] = sk_residency{ DLDevice{ (DLDeviceType)0, 0 }, 0, 0, 0, 0, 0 };
 		if (!tensors[i] || res_promos.empty()) continue;
 		const uintptr_t p = (uintptr_t)tensors[i]->dl_tensor.data;
 		for (size_t k = 0; k < res_promos.size(); k++)
-			if (res_promos[k].p == p && res_promos[k].ctx == ctx) { out[i] = res_promos[k].r; res_promos.erase(res_promos.begin() + (long)k); got++; break; }
+			if (res_promos[k].p == p && res_promos[k].ctx == ctx) {
+				out[i] = res_promos[k].r;
+				if (res_promos[k].ctr) { if (res_tokens.size() > 64) res_tokens.clear(); out[i].token = res_next_token++; res_tokens[out[i].token] = { res_promos[k].ctr, res_promos[k].r.bytes }; }
+				res_promos.erase(res_promos.begin() + (long)k); got++; break;
+			}
 	}
 	return got;
 }

@@ -741,7 +741,17 @@ typedef struct sk_run_options {
  * moves nothing: the tensor's owner (a binding that knows its object) makes the device copy, times it, and keeps the copy as the tensor's memory
  * when what a run spends crossing the link with it (the copy's time, times the directions: 1 an input, 2 a destination the run writes) is a
  * meaningful share (1/16) of the run's own time, run_ns (the plan's measured average). Call it after a run is done, with the tensors it was bound to */
-typedef struct sk_residency { DLDevice device; uint64_t run_ns; int32_t directions; } sk_residency;
+typedef struct sk_residency {
+	DLDevice device; uint64_t run_ns; int32_t directions;
+	uint64_t bytes;   /* the tensor's size */
+	uint64_t room;    /* what the device may still give it under its project's budget (UINT64_MAX: no budget): promote only if bytes <= room */
+	uint64_t token;   /* for sk_residency_charge() */
+} sk_residency;
+/* The tensor was made resident: the project counts its bytes on that device (they reduce the room of the next promotion and of the project's graphs)
+ * until sk_residency_release(charge) is called, which the tensor's storage does when it is freed (buffers_buffer_on_release): from whichever thread
+ * frees it, it is one atomic subtraction. NULL: the token is gone (nothing to count) */
+SK_API void *sk_residency_charge(uint64_t token);
+SK_API void sk_residency_release(void *charge);
 SK_API size_t sk_residency_take(sk_context *ctx, const DLManagedTensorVersioned *const *tensors, size_t n, sk_residency *out);
 SK_API sk_status sk_tensor_ready(sk_context *ctx, const DLManagedTensorVersioned *t, sk_waitable *out);
 

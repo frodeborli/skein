@@ -277,6 +277,7 @@ struct sk_project {
 	std::map<std::string, uint64_t> spilled;   /* "<name>|<rank>|<phys>": bytes of a model's weights written to the spill directory, until they come back */
 	struct Away { uint64_t bytes = 0; std::string phys; BackendRec *be = nullptr; };
 	std::map<const void *, Away> st_away;      /* step 7: state tensors moved to host memory (their next lease brings them back) */
+	std::map<std::string, std::shared_ptr<std::atomic<uint64_t>>> promoted;   /* (residency) per physical device: the bytes of host tensors made resident there (released as their storage is freed) */
 	uint64_t state_moves = 0;
 	/* step 8: graphs placed over several devices, arranged together (who gets the fast devices, by how often they run) */
 	struct Target { std::string name, phys; uint64_t total = 0, cap = 0; bool host = false; };
@@ -1656,6 +1657,32 @@ uint64_t device_memory_left_api(const char *backend, const char *device)
 	uint64_t cap = p->cap(phys);
 	Held h = held_on(p, phys, nullptr);
 	uint64_t held = h.weights + h.state;   /* (memory limits are guidance: what stays; the working memory of the graphs is temporary) */
+	return held >= cap ? 0 : cap - held;
+}
+
+/* (residency) what a host tensor made resident on `target` ("backend:device") may take: the device's budget under the graph's project less what the project holds
+ * there, the promoted tensors included (UINT64_MAX: no budget). *ctr: the project's count of them on that device, to be charged */
+uint64_t project_promote_room(const sk_graph *g, const std::string &target, std::shared_ptr<std::atomic<uint64_t>> *ctr)
+{
+	sk_project *p = project_of(g);
+	std::string phys;
+	{
+		std::lock_guard<std::mutex> l(p->mu);
+		for (const auto &d : p->devs) if (d.target == target) { phys = d.phys; break; }
+		if (phys.empty()) return UINT64_MAX;
+		auto &c = p->promoted[phys];
+		if (!c) c = std::make_shared<std::atomic<uint64_t>>(0);
+		*ctr = c;
+		if (!p->budgets.load() || p->cap(phys) == UINT64_MAX) return UINT64_MAX;
+	}
+	refresh(p);
+	std::lock_guard<std::mutex> l(p->mu);
+	const uint64_t cap = p->cap(phys);
+	Held h = held_on(p, phys, nullptr);
+	/* (a promoted tensor a live graph reads is in that graph's row as state already; counted again here it makes the room smaller than it is, which
+	 * errs towards leaving a tensor on the host. One that outlives its graph is counted only here) */
+	const uint64_t held = h.weights + h.state + (*ctr)->load();
+	if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: room on %s: cap %" PRIu64 ", weights %" PRIu64 ", state %" PRIu64 ", promoted %" PRIu64 "\n", target.c_str(), cap, h.weights, h.state, (*ctr)->load());
 	return held >= cap ? 0 : cap - held;
 }
 
