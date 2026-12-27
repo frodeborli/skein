@@ -61,7 +61,8 @@ t('generator: a host lookup table in a fiber: the sequence waits and others run 
     $aloneA = iterator_to_array($g->generate($pa, 16), false);
     $aloneB = iterator_to_array($g->generate($pb, 8), false);
     $front = false;
-    foreach ($p->stats((fn() => $this->graph)->call($g))['plans'] as $pl) foreach ($pl['lookups'] ?? [] as $lk) $front = $front || $lk['where'] === 'host';
+    // (compiler 4, item 1+4: with the flat batch its plans are the ones that run; the step graph's never do)
+    foreach ($p->stats((fn() => $this->flatGraph() ?? $this->graph)->call($g))['plans'] as $pl) foreach ($pl['lookups'] ?? [] as $lk) $front = $front || $lk['where'] === 'host';
     check($front, 'the step plans keep the table on the host (the case this tests)');
     check($g->deviceSteps > 0, 'outside a fiber: the device loop (' . $g->deviceSteps . ' steps queued)');
     Skein\setup_async(fn($s) => Fiber::suspend($s));

@@ -1072,15 +1072,18 @@ final class Generator
                     // at the next token (they coalesce with its steps); here again when it is alone
                     // (ternary round 10) the sequence's two device tokens, their [1, 1] views and a host token are made once: each step's
                     // prepared call (queueInSlot()) is the one of its pair of tensors
-                    $seq->tk ??= [$this->deviceToken(), $this->deviceToken()];
+                    // (compiler 4, item 1+4) with the flat batch, its pass of one token: the next token is row 0 of the pass's [R] tokens, which the
+                    // next pass reads as its [1, 1] tokens (the first 8 bytes)
+                    $flat = $this->flatGraph() !== null;
+                    $seq->tk ??= $flat ? [$this->deviceToken($this->poolRows), $this->deviceToken($this->poolRows)] : [$this->deviceToken(), $this->deviceToken()];
                     $seq->tkIn ??= [$seq->tk[0]->buffer->view(DType::Int64, [1, 1]), $seq->tk[1]->buffer->view(DType::Int64, [1, 1])];
                     if (!isset($seq->tokH)) { $seq->tokHFlat = self::scalar(0); $seq->tokH = $seq->tokHFlat->buffer->view(DType::Int64, [1, 1]); }
                     $tk = $seq->tk;
                     $seq->tokHFlat[0] = $feed;
-                    $this->queueInSlot($seq, $seq->tokH, $tk[0], $sampler);
+                    $flat ? $this->queueFlat($seq, $seq->tokH, $tk[0], $sampler) : $this->queueInSlot($seq, $seq->tokH, $tk[0], $sampler);
                     for ($a = 0;; $a = 1 - $a) {
                         $more = $i + 1 < $maxNew && $this->active === 1;
-                        if ($more) $this->queueInSlot($seq, $seq->tkIn[$a], $tk[1 - $a], $sampler);
+                        if ($more) $flat ? $this->queueFlat($seq, $seq->tkIn[$a], $tk[1 - $a], $sampler) : $this->queueInSlot($seq, $seq->tkIn[$a], $tk[1 - $a], $sampler);
                         \Skein\ready($tk[$a]);   // (in a fiber with a waiter: the fiber waits, the thread runs the others)
                         $next = (int)$tk[$a]->to(\Buffers\CpuDevice::get())[0];
                         yield $next;
@@ -1128,7 +1131,7 @@ final class Generator
     private function noHostLookups(): bool
     {
         if ($this->frontless !== null) return $this->frontless;
-        $plans = $this->project->stats($this->graph)['plans'] ?? [];
+        $plans = $this->project->stats($this->flatGraph() ?? $this->graph)['plans'] ?? [];   // (compiler 4, item 1+4: with the flat batch, its plans: the step graph's never run)
         if (!$plans) return false;
         foreach ($plans as $pl) foreach ($pl['lookups'] ?? [] as $lk) if (($lk['where'] ?? 'host') === 'host') return $this->frontless = false;
         return $this->frontless = true;
@@ -1152,10 +1155,63 @@ final class Generator
         return $this->sampleK === 0 && $this->defersRuns();
     }
 
-    /** a token id on the device (Int64 [1]) */
-    private function deviceToken(): Tensor
+    /** a token id on the device (Int64 [1]); $n: [n] (a flat pass's tokens, one a pool row) */
+    private function deviceToken(int $n = 1): Tensor
     {
-        return self::scalar(0)->to($this->device);
+        return self::scalar(0, $n)->to($this->device);
+    }
+
+    /**
+     * (compiler 4, item 1+4) queueInSlot() through the flat batch: a pass of one token, $seq's, its token read from $tok ([1, 1], host or device),
+     * the pool rows' next tokens written into $next ([R] there; row 0 the sequence's). Its inputs are made once a sequence and its position written
+     * in place, a prepared call per pair of token tensors. Main's slot step queued this way had the GPU busy from one token to the next; the flat
+     * pass, the token read by the host before the next pass was launched, left it idle about 0.15 ms a token (the 8B: 4.2 ms against 4.1)
+     */
+    private function queueFlat(object $seq, Tensor $tok, Tensor $next, ?Sampler $sampler = null): void
+    {
+        $seq->batched = false;
+        $this->sync();
+        if ($seq->position + 1 > $this->maxLen) {
+            throw new \OverflowException("The context of {$this->maxLen} tokens is full: reset() the Generator, or make it with a larger maxLen (its second argument)");
+        }
+        $R = $this->poolRows;
+        if (($seq->fqOf ?? null) !== $this->fgraph) {   // (row 0 the sequence's, the others the spare row's with no tokens, as flatIo() pads)
+            $I = fn(array $v) => Buffer::fromString(pack('q*', ...$v))->view(DType::Int64, [count($v)]);
+            $sl = array_fill(0, $R, $this->slots); $sl[0] = (int)$seq->slotT[0];
+            $seq->fqPos = $I(array_fill(0, $R, 0));
+            $seq->fqTpos = $I([0]);
+            $seq->fqIn = ['tpos' => $seq->fqTpos->buffer->view(DType::Int64, [1, 1]), 'positions' => $seq->fqPos, 'slots' => $I($sl), 'starts' => $I(array_merge([0], array_fill(0, $R, 1))),
+                'last' => $I(array_fill(0, $R, 0))];
+            $seq->fqCalls = [];
+            $seq->fqOf = $this->fgraph;
+        }
+        $seq->fqPos[0] = $seq->position;
+        $seq->fqTpos[0] = $seq->position;
+        $key = spl_object_id($tok) . ($sampler === null ? '>' . spl_object_id($next) : '>logits');
+        $call = $seq->fqCalls[$key] ?? null;
+        $was = \Skein\defer_runs(true);
+        try {
+            if ($call === null) {
+                $into = [];
+                foreach ($this->state as $k => $t) $into["out.$k"] = $t;
+                $into['next'] = $next;
+                if ($sampler !== null) {   // (the pass's logits [R, V]; the sampler reads row 0's)
+                    $V = $this->model->vocabSize();
+                    $seq->logitsFlat ??= (new Buffer(4 * $R * $V))->view(DType::Float32, [$R, $V])->to($this->device);
+                    $into['logits'] = $seq->logitsFlat;
+                    $seq->logitsDev = $seq->logitsFlat->buffer->view(DType::Float32, [1, $V]);
+                }
+                $in = array_intersect_key(['tokens' => $tok] + $seq->fqIn, $this->fgraph->inputs) + $this->state;
+                $call = $seq->fqCalls[$key] = $this->project->prepare($this->fgraph, $into, $in);
+                $this->prepared++;
+            }
+            $call->run();
+            if ($sampler !== null) $this->sampleOnDevice($seq, $sampler, $next, $seq->position);
+        } finally {
+            \Skein\defer_runs($was);
+        }
+        $seq->position++;
+        $this->deviceSteps++;
     }
 
     /** (round 96) the device's samplers (Sampler::deviceGraph(), sorting or not) in the model's project, where the model runs */
