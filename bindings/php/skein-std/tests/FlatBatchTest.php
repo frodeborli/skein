@@ -170,7 +170,7 @@ if (in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) t('flat batch
     (function () { foreach ($this->flatReadying as [, $job]) $job->wait(); $this->flatLanded(); })->call($g);
     check(array_slice($g->stats()['flat']['ready'], 0, 5) === [1, 2, 4, 8, 16] && !$g->stats()['flat']['ready_failed'], 'ready: ' . json_encode($g->stats()['flat']));
     $info = function () use ($g) {   // (the bounded plan's: its plans of counts and their CUDA graphs)
-        foreach ($g->stats()['flat']['plans'] ?? [] as $p) if (isset($p['backend_info']['count_plans']) && $p['backend_info']['count_plans'] > 0) return $p['backend_info'];
+        foreach ($g->stats()['flat']['plans'] ?? [] as $p) if (isset($p['backend_info']['run_count_plans']) && $p['backend_info']['run_count_plans'] > 0) return $p['backend_info'];
         return null;
     };
     $pass = fn(int $c) => (function () use ($c) {
@@ -185,12 +185,12 @@ if (in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) t('flat batch
     // (the counts above the decode counts made ready as plans only, no CUDA graph: with graphs at all 70 counts, Qwen4-35B-A3B's Generator held 2.4 GB
     // more than serving ever needed)
     $decode = count(array_filter($g->stats()['flat']['ready'], fn($c) => $c <= 16));
-    check($a !== null && $a['count_plans'] > $decode && $a['count_run_graph_captures'] <= $decode, 'graphs only at the decode counts: ' . json_encode([$a['count_plans'] ?? null, $a['count_run_graph_captures'] ?? null, $decode]));
+    check($a !== null && $a['run_count_plans'] > $decode && $a['run_count_graph_captures'] <= $decode, 'graphs only at the decode counts: ' . json_encode([$a['run_count_plans'] ?? null, $a['run_count_graph_captures'] ?? null, $decode]));
     $ms = [];
     foreach ([2, 4, 8, 16] as $c) $ms[$c] = round($pass($c), 2);
     $b = $info();
-    check($a !== null && $b['count_plans'] === $a['count_plans'] && $b['count_run_graph_captures'] === $a['count_run_graph_captures'] && $b['count_run_graph_replays'] === $a['count_run_graph_replays'] + 4,
-        'the first passes (ms ' . json_encode($ms) . '): plans of counts, captures and replays ' . json_encode([$a['count_plans'] ?? null, $a['count_run_graph_captures'] ?? null, $a['count_run_graph_replays'] ?? null]) . ' then ' . json_encode([$b['count_plans'] ?? null, $b['count_run_graph_captures'] ?? null, $b['count_run_graph_replays'] ?? null]));
+    check($a !== null && $b['run_count_plans'] === $a['run_count_plans'] && $b['run_count_graph_captures'] === $a['run_count_graph_captures'] && $b['run_count_graph_replays'] === $a['run_count_graph_replays'] + 4,
+        'the first passes (ms ' . json_encode($ms) . '): plans of counts, captures and replays ' . json_encode([$a['run_count_plans'] ?? null, $a['run_count_graph_captures'] ?? null, $a['run_count_graph_replays'] ?? null]) . ' then ' . json_encode([$b['run_count_plans'] ?? null, $b['run_count_graph_captures'] ?? null, $b['run_count_graph_replays'] ?? null]));
 });
 
 // (compiler 4, regression) each plan of a count made from the bound's held its own output rows of the flat attention ([D * H, N + 1] Float32 a

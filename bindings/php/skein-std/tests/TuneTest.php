@@ -175,7 +175,7 @@ t('autoTune and deterministic (round 99, ggml-cuda): a deterministic Generator k
         $b = $tune($m, $f, false);
         check($b['max_batch'] !== $a['max_batch'] && ($b['mmq_from'] ?? []) !== ($a['mmq_from'] ?? []) && ($s1['ggml-cuda:0']['max_batch'] ?? null) === $a['max_batch'], 'the two conclusions differ: ' . json_encode([$a, $b, $s1]));
         $t1b = iterator_to_array($g->generate($prompt, 6), false);
-        check(($g->settings()['stages'] ?? null) === $s1 && $t1b === $t1 && $p->plan($g->graph())['fingerprint'] === $rec['fingerprint'], 'frozen: ' . json_encode([$s1, $g->settings()['stages'] ?? null]));
+        check(($g->settings()['stages'] ?? null) === $s1 && $t1b === $t1 && $p->plan($g->graph())['fingerprint'] === $rec['fingerprint'], 'frozen: ' . json_encode([$s1, $g->settings()['stages'] ?? null, $t1, $t1b, $rec['fingerprint'], $p->plan($g->graph())['fingerprint']]));
         // (b) a new process's view: the cache now says (B); a Generator of a freshly loaded model replays the record: (A)'s kernels, the same tokens
         $q = new Skein\Project();
         $g2 = new Skein\models\Generator(Skein\models\load($file, project: $q), 32, ['backend' => 'ggml', 'device' => 'ggml-cuda:0']);
