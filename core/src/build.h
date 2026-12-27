@@ -119,6 +119,9 @@ struct Range { Bound start, stop; int64_t step = 1; };
  * specialises (SK_BACKEND_STATIC_SHAPES, SK_BACKEND_SPECIALIZE_SYMBOLIC) has its named operations decomposed for one shape signature, so that
  * a decomposition that depends on a size (the number of tokens of gated_delta_rule) sees it (graph.cpp, for_backend) */
 extern thread_local std::map<const sk_expr *, std::vector<int64_t>> *tl_dim_hint;
+/* (compiler 4) a plan made for a bound: each step's largest size of an axis over the counts it serves (-1: not known), for a decomposition whose form
+ * depends on the sizes (attention_kv over a flat batch: the per-token gather while it stays within 32-bit indices) */
+extern thread_local std::map<const sk_expr *, std::vector<int64_t>> *tl_dim_max;
 
 struct Builder {
 	sk_context *ctx;

@@ -22,7 +22,7 @@ extern char **environ;   /* (POSIX: declared by no header on macOS) */
 #include <dlfcn.h>
 
 namespace sk {
-namespace bld { extern thread_local std::map<const sk_expr *, std::vector<int64_t>> *tl_dim_hint; }
+namespace bld { extern thread_local std::map<const sk_expr *, std::vector<int64_t>> *tl_dim_hint, *tl_dim_max; }
 /* a node that substitute() made anew in place of x has x's known sizes (the hint of a decomposition per shape) */
 static void hint_follow(const sk_expr *x, const sk_expr *nv)
 {
@@ -1083,7 +1083,7 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 static bool specialises(const BackendRec *be);
 static bool has_symbolic(const sk_program &p);
 static void sized_steps(const Bound *cur, const ShapeCtx &sc, std::vector<int64_t> &sdims, std::vector<std::vector<int64_t>> &sivs, std::vector<sk_step> &ssteps,
-                        std::map<const sk_expr *, std::vector<int64_t>> &hint);
+                        std::map<const sk_expr *, std::vector<int64_t>> &hint, std::map<const sk_expr *, std::vector<int64_t>> *hmax = nullptr);
 
 /* the backend that runs b: the named one, else by the device of the tensors, the default backend and priority, the first that supports
  * the program it would get (its bound: the named operations it does not claim decomposed). *eb: that bound. */
@@ -1780,11 +1780,12 @@ static Bound *decomposed_chain(sk_context *ctx, Bound *b, const ShapeCtx *sc = n
 			std::vector<int64_t> sdims;
 			std::vector<std::vector<int64_t>> sivs;
 			std::vector<sk_step> ssteps;
-			std::map<const sk_expr *, std::vector<int64_t>> hint;
-			if (sc) sized_steps(cur, *sc, sdims, sivs, ssteps, hint);
+			std::map<const sk_expr *, std::vector<int64_t>> hint, hmax;
+			if (sc) sized_steps(cur, *sc, sdims, sivs, ssteps, hint, &hmax);
 			bld::tl_dim_hint = sc ? &hint : nullptr;
+			bld::tl_dim_max = sc && sc->bounded ? &hmax : nullptr;
 			slot.reset(bound_expand(ctx, cur, nodes));
-			bld::tl_dim_hint = nullptr;
+			bld::tl_dim_hint = bld::tl_dim_max = nullptr;
 			if (!slot) return nullptr;
 		}
 		cur = slot.get();
@@ -2738,7 +2739,7 @@ std::set<const sk_expr *> q8_1_readbacks(const Bound *b)
  * step; ssteps point into sdims and sivs), and hint: each step's expression -> those sizes (bld::tl_dim_hint, for decompositions that need a
  * size: gated_delta_rule's number of tokens) */
 static void sized_steps(const Bound *cur, const ShapeCtx &sc, std::vector<int64_t> &sdims, std::vector<std::vector<int64_t>> &sivs, std::vector<sk_step> &ssteps,
-                        std::map<const sk_expr *, std::vector<int64_t>> &hint)
+                        std::map<const sk_expr *, std::vector<int64_t>> &hint, std::map<const sk_expr *, std::vector<int64_t>> *hmax)
 {
 	const sk_program *p = &cur->prog->p;
 	std::vector<const DLManagedTensorVersioned *> prm;
@@ -2770,6 +2771,12 @@ static void sized_steps(const Bound *cur, const ShapeCtx &sc, std::vector<int64_
 		if (sc.bounded) for (int a = 0; a < (int)h.size(); a++) {
 			if (dims2.empty()) h[a] = -1;
 			for (const std::vector<int64_t> &d2 : dims2) if (d2.size() < (size_t)(i + 1) * SK_MAX_NDIM || d2[(size_t)i * SK_MAX_NDIM + a] != h[a]) h[a] = -1;
+		}
+		if (hmax && sc.bounded) {   /* (compiler 4) the largest size of each axis over the counts the plan serves (the bound among them; -1: not known) */
+			std::vector<int64_t> m(d, d + (s.ndim > 0 ? s.ndim : 0));
+			for (int a = 0; a < (int)m.size(); a++)
+				for (const std::vector<int64_t> &d2 : dims2) { const int64_t v = d2.size() >= (size_t)(i + 1) * SK_MAX_NDIM ? d2[(size_t)i * SK_MAX_NDIM + a] : -1; m[a] = v < 0 || m[a] < 0 ? -1 : std::max(m[a], v); }
+			(*hmax)[cur->prog->step_expr[i]] = m;
 		}
 		hint[cur->prog->step_expr[i]] = h;
 	}
@@ -2810,9 +2817,9 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 		std::vector<sk_step> ssteps;
 		std::vector<int64_t> sdims;
 		std::vector<std::vector<int64_t>> sivs;
-		std::map<const sk_expr *, std::vector<int64_t>> hint;
+		std::map<const sk_expr *, std::vector<int64_t>> hint, hmax;
 		if (sc) {
-			sized_steps(cur, *sc, sdims, sivs, ssteps, hint);
+			sized_steps(cur, *sc, sdims, sivs, ssteps, hint, &hmax);
 			sp = *p;
 			sp.steps = ssteps.data();
 			p = &sp;
@@ -2874,10 +2881,11 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 		std::unique_ptr<Bound> &slot = cur->expanded[be->name + (sc ? sc->sig : std::string())];
 		if (!slot) {
 			bld::tl_dim_hint = sc && (!sc->bounded || !sc->others.empty()) ? &hint : nullptr;   /* (bounded: the sizes that do not follow the count) */
+			bld::tl_dim_max = sc && sc->bounded && !sc->others.empty() ? &hmax : nullptr;   /* (and their largest) */
 			tl_attention_impl = attn.empty() ? nullptr : &attn;
 			slot.reset(bound_expand(ctx, cur, nodes));
 			tl_attention_impl = nullptr;
-			bld::tl_dim_hint = nullptr;
+			bld::tl_dim_hint = bld::tl_dim_max = nullptr;
 			if (!slot) return nullptr;
 			slot->decomposed = cur->decomposed;
 			slot->decomposed.insert(slot->decomposed.end(), why_all.begin(), why_all.end());

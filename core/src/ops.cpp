@@ -642,7 +642,7 @@ std::vector<Ref> attention_kv_slots(Dec &b, const std::vector<Ref> &o, const Att
 /* (compiler 4, item 1+4) attention_kv over a flat token batch (FlashAttention's varlen, vLLM's flat batch): q, k, v [1, N, ..], the caches pools
  * [S', Hk, MAX, D] (or [S', MAX, Hk, D]); sequence s is the tokens starts[s] .. starts[s + 1] - 1, from position positions[s] of the slot slots[s].
  * Its slot's cache takes its keys and values at positions[s] .., each token attends causally over its own sequence's cache up to its position.
- * The reference: the rows' caches written as attention_kv_slots's, then every token a row of one query over its sequence's cache */
+ * The reference: the rows' caches written as attention_kv_slots's, then the tokens in blocks of one sequence, a block's queries over its cache */
 static std::vector<Ref> attention_kv_varlen(Dec &b, const std::vector<Ref> &o, const AttrList &at)
 {
 	const Ref &q = o[0], &k = o[1], &v = o[2], &kp = o[3], &vp = o[4], &slots = o[6];
@@ -665,21 +665,60 @@ static std::vector<Ref> attention_kv_varlen(Dec &b, const std::vector<Ref> &o, c
 		return b.where(m, g, c);
 	};
 	Ref kc = write(k, kp), vc = write(v, vp);
-	/* every token: its sequence (the starts after the first at or before it), its position */
+	/* every token: its sequence (those that end at or before it) */
 	Ref ti = b.iota(1, 0, n);                                                                            /* [N] */
-	Ref seq = b.sum1(b.cast(b.less(b.reshape(ti, { n, 1 }), b.reshape(st1, { 1, ns })) , SK_INT64), 1, false);   /* [N]: the sequences that end after it */
-	seq = b.sub(ns.opd(), seq);   /* (its sequence: those that end at or before it) */
-	Ref tpos = b.add(b.take(pos, seq, 0), b.sub(ti, b.take(st0, seq, 0)));                              /* [N] */
-	Ref kh = b.take(bypos ? b.permute(kc, { 0, 2, 1, 3 }) : kc, seq, 0), vh = b.take(bypos ? b.permute(vc, { 0, 2, 1, 3 }) : vc, seq, 0);   /* [N, Hk, MAX, D] */
-	Ref qp = b.reshape(tpos, { n, 1, 1, 1 }), km = b.iota(4, 3, mx);
-	Ref mask = b.less(qp, km);                                                                           /* [N, 1, 1, MAX] */
-	if (int64_t w = attr_i(at, "window")) mask = b.bin("bitwise_or", mask, b.less(km, b.sub(qp, w - 1)));
-	Ref q4 = b.reshape(q, { n, h, 1, d });
+	Ref seq = b.sub(ns.opd(), b.sum1(b.cast(b.less(b.reshape(ti, { n, 1 }), b.reshape(st1, { 1, ns })), SK_INT64), 1, false));
 	std::vector<sk_attr> sa{ Builder::a_float("scale", attr_f(at, "scale")), Builder::a_float("softcap", attr_f(at, "softcap")) };
+	/* every token a row of one query over its sequence's cache: [N, Hk, MAX, D] gathered. Where that is 2^31 elements or more (a 32-bit index's
+	 * reach: qwen3_5-tiny's pass of 1,072 tokens at 32,768 positions, issue #24's Generator, refused on ggml) the blocks below instead */
+	/* (the token count's largest value: the plan's bound where the plan serves a range of counts) */
+	int64_t nmax = n.is_int ? n.v : -1;
+	if (!n.is_int && bld::tl_dim_max) { auto it = bld::tl_dim_max->find(q.p); if (it != bld::tl_dim_max->end() && it->second.size() > 1) nmax = it->second[1]; }
+	if (!mx.is_int || nmax < 0 || (double)nmax * (double)mx.v * (double)(hk * d) < 2147483648.0) {
+		Ref tpos = b.add(b.take(pos, seq, 0), b.sub(ti, b.take(st0, seq, 0)));                          /* [N] */
+		Ref kh = b.take(bypos ? b.permute(kc, { 0, 2, 1, 3 }) : kc, seq, 0), vh = b.take(bypos ? b.permute(vc, { 0, 2, 1, 3 }) : vc, seq, 0);   /* [N, Hk, MAX, D] */
+		Ref qp = b.reshape(tpos, { n, 1, 1, 1 }), km = b.iota(4, 3, mx);
+		Ref mask = b.less(qp, km);                                                                       /* [N, 1, 1, MAX] */
+		if (int64_t w = attr_i(at, "window")) mask = b.bin("bitwise_or", mask, b.less(km, b.sub(qp, w - 1)));
+		std::vector<bld::Opd> ao{ b.reshape(q, { n, h, 1, d }), kh, vh, mask };
+		if (attr_i(at, "sinks")) ao.push_back(o.back());
+		Ref a = b.apply("attention", ao, sa);                                                            /* [N, H, 1, D] */
+		return { b.reshape(a, { Item(1), n, Item(h * d) }), b.apply("set_rows", { kp, slots, kc }), b.apply("set_rows", { vp, slots, vc }) };
+	}
+	/* (compiler 4) the tokens in blocks of VB of one sequence each, a block a row of VB queries over its sequence's cache (the plugin's form on
+	 * ggml-cuda, FlashAttention varlen's tiles): a sequence of L tokens takes ceil(L / VB) blocks, so NB = ceil(N / VB) + S blocks hold any
+	 * batch: [NB, Hk, MAX, D] gathered, 100 blocks for that pass. Its count of blocks is no polynomial of N: a plan for a bound is not made of it,
+	 * a plan per count is (the per-token form keeps one) */
+	constexpr int64_t VB = 16;
+	const Item nb = n.is_int && ns.is_int ? Item((n.v + VB - 1) / VB + ns.v) : Item(b.add(b.bin("floor_divide", b.add(n.opd(), VB - 1), VB), ns.opd()));
+	Ref len = b.sub(st1, st0);                                                                           /* [S] */
+	Ref nbs = b.bin("floor_divide", b.add(len, VB - 1), VB);                                             /* [S]: its blocks */
+	Ref upto = b.cast(b.less(b.iota(2, 1, ns), b.add(b.iota(2, 0, ns), 1)), SK_INT64);                /* [S, S']: s' <= s */
+	Ref cbe = b.sum1(b.mul(upto, b.reshape(nbs, { Item(1), ns })), 1, false), cb0 = b.sub(cbe, nbs);   /* [S]: its blocks' end and start */
+	Ref bj = b.iota(1, 0, nb);                                                                           /* [NB] */
+	Ref bseq = b.sum1(b.cast(b.less(b.reshape(cbe, { Item(1), ns }), b.add(b.reshape(bj, { nb, 1 }), 1)), SK_INT64), 1, false);   /* [NB]: the sequences whose blocks end at or before it */
+	Ref bok = b.less(bseq, ns.opd());
+	Ref bs = b.where(bok, bseq, (int64_t)0);
+	Ref bfirst = b.add(b.take(st0, bs, 0), b.mul(b.sub(bj, b.take(cb0, bs, 0)), VB));                 /* [NB]: its first token */
+	Ref tk = b.add(b.reshape(bfirst, { nb, Item(1) }), b.iota(2, 1, Item(VB)));                       /* [NB, VB] */
+	Ref tok = b.bin("bitwise_and", b.reshape(bok, { nb, Item(1) }), b.less(tk, b.reshape(b.take(st1, bs, 0), { nb, Item(1) })));
+	Ref tki = b.where(tok, tk, (int64_t)0);
+	/* its tokens' positions (a block's padding at 0: a key to attend to, its rows read by no token) */
+	Ref tpos = b.where(tok, b.add(b.reshape(b.take(pos, bs, 0), { nb, Item(1) }), b.sub(tk, b.reshape(b.take(st0, bs, 0), { nb, Item(1) }))), (int64_t)0);
+	Ref kh = b.take(bypos ? b.permute(kc, { 0, 2, 1, 3 }) : kc, bs, 0), vh = b.take(bypos ? b.permute(vc, { 0, 2, 1, 3 }) : vc, bs, 0);   /* [NB, Hk, MAX, D] */
+	Ref qp = b.reshape(tpos, { nb, Item(1), Item(VB), Item(1) }), km = b.iota(4, 3, mx);
+	Ref mask = b.less(qp, km);                                                                           /* [NB, 1, VB, MAX] */
+	if (int64_t w = attr_i(at, "window")) mask = b.bin("bitwise_or", mask, b.less(km, b.sub(qp, w - 1)));
+	Item nbv = nb.is_int ? Item(nb.v * VB) : Item(b.mul(nb.opd(), VB));
+	Ref qb = b.take(b.reshape(q, { n, Item(h * d) }), b.reshape(tki, { nbv }), 0);                     /* [NB * VB, H * D] */
+	Ref q4 = b.permute(b.reshape(qb, { nb, Item(VB), Item(h), Item(d) }), { 0, 2, 1, 3 });             /* [NB, H, VB, D] */
 	std::vector<bld::Opd> ao{ q4, kh, vh, mask };
 	if (attr_i(at, "sinks")) ao.push_back(o.back());
-	Ref a = b.apply("attention", ao, sa);                                                                /* [N, H, 1, D] */
-	return { b.reshape(a, { Item(1), n, Item(h * d) }), b.apply("set_rows", { kp, slots, kc }), b.apply("set_rows", { vp, slots, vc }) };
+	Ref a = b.reshape(b.permute(b.apply("attention", ao, sa), { 0, 2, 1, 3 }), { nbv, Item(h * d) });   /* [NB * VB, H * D] */
+	/* every token: its block and place there */
+	Ref within = b.sub(ti, b.take(st0, seq, 0));
+	Ref at_ = b.add(b.mul(b.add(b.take(cb0, seq, 0), b.bin("floor_divide", within, VB)), VB), b.bin("remainder", within, VB));
+	return { b.reshape(b.take(a, at_, 0), { Item(1), n, Item(h * d) }), b.apply("set_rows", { kp, slots, kc }), b.apply("set_rows", { vp, slots, vc }) };
 }
 
 /* (compiler 4, item 1+4) the flat token batch's sequences: starts [S + 1] -> each sequence's first token st0 and one past its last st1 [S],
@@ -1595,4 +1634,4 @@ RopeMemoScope::RopeMemoScope() : outer(tl_rope_memo == nullptr) { if (outer) tl_
 RopeMemoScope::~RopeMemoScope() { if (outer) { delete tl_rope_memo; tl_rope_memo = nullptr; } }
 }
 
-namespace sk { namespace bld { thread_local std::map<const sk_expr *, std::vector<int64_t>> *tl_dim_hint = nullptr; } }
+namespace sk { namespace bld { thread_local std::map<const sk_expr *, std::vector<int64_t>> *tl_dim_hint = nullptr, *tl_dim_max = nullptr; } }
