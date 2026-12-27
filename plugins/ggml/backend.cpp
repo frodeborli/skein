@@ -721,6 +721,15 @@ struct GT {
 };
 static inline void gt_written(GT *g) { if (g) { g->written = true; g->wver++; g->zero = false; g->ranged = false; } }   /* (compiler 4: and its range unknown; a run's result sets it again, set_range()) */
    /* (its host copy stays while it lives: plans and weight caches name it by address) */
+/* (cleanup 11) the weights a plan makes on the host from a device tensor's host copy (transposed, converted, dequantised: param_bytes()) are baked:
+ * what a write to the tensor afterwards changes, they must be made again. While a plan is translated, param_bytes() notes the device tensors it
+ * read (tl_bake_srcs); host_weight() names them as the sources of the weight it makes next, and keeps the fill that made it (bake_reg, by the
+ * weight's cache key: a plan that shares the weight finds it too). A run refills every baked weight whose source was written since (refresh_baked()) */
+thread_local std::vector<GT *> tl_bake_srcs;
+struct BakeEntry { std::vector<GT *> srcs; HostFill fill; };
+std::mutex bake_mu;
+std::map<std::string, BakeEntry> bake_reg;
+std::atomic<uint64_t> bake_fills{0};   /* the weights refilled so far (a test counts them: Skein\ggml\... no: plan_info) */
 struct GEv { ggml_backend_event_t e = nullptr; ~GEv() { if (e) ggml_backend_event_free(e); } };
 void gt_wait_w(GT *g) { if (g && g->ev) { std::shared_ptr<GEv> e = std::move(g->ev); ggml_backend_event_synchronize(e->e); } }   /* (before reading it) */
 void gt_wait(GT *g) { gt_wait_w(g); if (g && g->ev_r) { std::shared_ptr<GEv> e = std::move(g->ev_r); ggml_backend_event_synchronize(e->e); } }   /* (before writing or freeing it) */
@@ -743,6 +752,7 @@ void gt_destroy(GT *g)
 	{
 		std::lock_guard<std::mutex> lk(gt_mu);
 		gt_live.erase(g);
+		{ std::lock_guard<std::mutex> bk(bake_mu); for (auto it = bake_reg.begin(); it != bake_reg.end();) { auto &v = it->second.srcs; if (std::find(v.begin(), v.end(), g) != v.end()) it = bake_reg.erase(it); else ++it; } }
 		size_t sz = g->buf ? ggml_backend_buffer_get_size(g->buf) : 0;
 		if (g->buf && pooled + sz <= POOL_MAX) { pool.insert({ { g->dev, sz }, g->buf }); pooled += sz; g->buf = nullptr; }
 	}
@@ -1403,6 +1413,10 @@ struct Plan {
 	 * when a run or a copy wrote it since (a training step's parameters, updated in place, then read by another plan: it read the first values) */
 	struct DevParam { GT *g; ggml_tensor *w; uint64_t ver; };
 	std::vector<DevParam> dev_params;
+	/* (cleanup 11) the weights made on the host from device tensors' host copies, and those tensors' writes then (GT::wver): refilled before a run when one moved */
+	struct Baked { std::string key; ggml_tensor *w; std::vector<std::pair<GT *, uint64_t>> srcs; };
+	std::vector<Baked> baked;
+	uint64_t refilled = 0;   /* (the weights this plan refilled: plan_info weights_refilled) */
 	std::set<const ggml_tensor *> pinned_w;   /* (cleanup 10) the weights of it bound in place: the owner's memory, not counted as the plan's (plan_need()) */
 	std::vector<GT *> pinned;   /* (cleanup 10) the captured device tensors of this plan's device that its weights are, bound where they are (pins held until it goes) */
 	std::map<ggml_tensor *, std::string> wkey;   /* weights that other plans may have made already: what they are made of (a captured tensor, how) */
@@ -2857,6 +2871,7 @@ struct Tr {
 		if (depth > 16 || s.ndim < 0 || s.ndim > SK_MAX_NDIM) return "";
 		for (int a = 0; a < s.ndim; a++) if (s.dims[a] < 0) return "";
 		if (s.kind == SK_STEP_PARAM) {
+			if (param_gt(p, k)) return "";   /* (cleanup 11) a device tensor is not folded: its values are read when it runs, as a write to it changes them (the fold is made once, from bytes) */
 			const uint8_t *b = param_bytes(p, k);
 			if (!b && !check) return "";
 			char key[48];
@@ -2996,6 +3011,7 @@ struct Tr {
 	/* a host-made weight of the plan (Float32, or a GGUF block type), shape ne, bytes */
 	/* whether the device holds this host-made weight already (another plan of the same weights made it): its bytes need not be made again (a
 	 * dequantised 1B model: 10 s a plan). The entry is held, so the plan finds it when it is compiled */
+	bool bake_ok = true;
 	bool have_weight(ggml_type type, const int64_t ne[4], const std::string &key)
 	{
 		if (check || key.empty()) return false;
@@ -3012,13 +3028,27 @@ struct Tr {
 	{
 		HostFill f;
 		if (!bytes.empty()) { auto h = std::make_shared<HostBytes>(std::move(bytes)); f = [h](uint8_t *d) { memcpy(d, h->data(), h->size()); HostBytes().swap(*h); }; }
-		return host_weight(type, ne, std::move(f), key);
+		bake_ok = false;   /* (its bytes were made already: no fill that can make them again) */
+		ggml_tensor *r = host_weight(type, ne, std::move(f), key);
+		bake_ok = true;
+		return r;
 	}
 	/* a weight written by fill when it is uploaded (large ones: dequantised, widened, repacked); fill captures what it reads by value */
 	ggml_tensor *host_weight(ggml_type type, const int64_t ne[4], HostFill &&fill, const std::string &key = "")
 	{
 		ggml_tensor *t = ggml_new_tensor_4d(w, type, ne[0], ne[1], ne[2], ne[3]);
 		if (!key.empty() && !check) pl->wkey[t] = std::to_string(pl->dev) + "|" + key + "|" + std::to_string((int)type) + "|" + std::to_string(ggml_nelements(t));
+		if (!check && !tl_bake_srcs.empty() && bake_ok && !key.empty()) {   /* (cleanup 11) baked from device tensors: named, to be made again when they are written */
+			const std::string &wk = pl->wkey[t];
+			Plan::Baked b{ wk, t, {} };
+			for (GT *g : tl_bake_srcs) b.srcs.push_back({ g, g->wver });
+			{
+				std::lock_guard<std::mutex> bk(bake_mu);
+				if (fill && !bake_reg.count(wk)) bake_reg[wk] = { tl_bake_srcs, fill };   /* (a weight a plan found made already: that plan's fill) */
+			}
+			pl->baked.push_back(std::move(b));
+		}
+		tl_bake_srcs.clear();
 		pl->wdata.emplace_back((int32_t)pl->wdata.size(), check ? HostFill() : std::move(fill));
 		ggml_set_name(t, ("w" + std::to_string(pl->wdata.size() - 1)).c_str());
 		return t;
@@ -5477,6 +5507,7 @@ const uint8_t *param_bytes(const sk_program *p, int32_t slot)
 		get_held(g->t, g->dt, h->data(), last_dim(t->dl_tensor), g->dev);
 		g->host = h;
 	}
+	if (std::find(tl_bake_srcs.begin(), tl_bake_srcs.end(), g) == tl_bake_srcs.end()) tl_bake_srcs.push_back(g);
 	return g->host->data();
 }
 
@@ -5774,8 +5805,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				const uint8_t *wb = param_bytes(p, s.operands[1]);
 				if (wb && st(1).dtype == SK_FLOAT32 && hd == SK_FLOAT32) {
 					int64_t n = st(1).dims[st(1).ndim - 1], ne[4] = { n, 1, 1, 1 };
-					HostBytes b((size_t)n * 4);
-					for (int64_t k = 0; k < n; k++) { float f; memcpy(&f, wb + 4 * k, 4); f = f + 1.0f; memcpy(b.data() + 4 * k, &f, 4); }
+					HostFill b = [n, wb](uint8_t *d) { for (int64_t k = 0; k < n; k++) { float f; memcpy(&f, wb + 4 * k, 4); f = f + 1.0f; memcpy(d + 4 * k, &f, 4); } };   /* (made when uploaded, and again from the same bytes when their device tensor was written) */
 					char key[48]; snprintf(key, sizeof key, "w+1:%p", (const void *)wb);
 					wv = host_weight(GGML_TYPE_F32, ne, std::move(b), key);
 				} else wv = f32(as_dt(ggml_scale_bias(g, wv, 1.0f, 1.0f), hd));
@@ -7626,6 +7656,7 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 
 bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t whylen)
 {
+	tl_bake_srcs.clear();
 	tl_translating = true; tl_translating_step = -1; tl_translating_at = nullptr;
 	try {
 		bool ok = translate_impl(pl, p0, check, why, whylen);
@@ -9124,6 +9155,34 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 	}
 	if (host_ops) xf.finish();
 	else for (OutSpec &o : pl->outs) if (o.into && o.t->src[1] == o.into) { o.into->data = o.t->data; o.into->buffer = o.t->buffer; }   /* (the copy's view: where the node computes this run) */
+	for (Plan::Baked &b : pl->baked) {   /* (cleanup 11) a weight made on the host from a device tensor that was written since: made again, where the plan keeps it */
+		bool stale = false;
+		for (auto &sv : b.srcs) {
+			bool live;
+			{ std::lock_guard<std::mutex> lk(gt_mu); live = gt_live.count(sv.first) > 0; }
+			if (live && sv.first->wver != sv.second) stale = true;
+		}
+		if (!stale || !b.w->buffer) continue;
+		HostFill fill;
+		std::vector<GT *> srcs;
+		{ std::lock_guard<std::mutex> bk(bake_mu); auto it = bake_reg.find(b.key); if (it != bake_reg.end()) { fill = it->second.fill; srcs = it->second.srcs; } }
+		if (!fill) continue;
+		for (GT *g : srcs) {   /* (the host copy the fill reads, read again in place: the fill names it by address) */
+			bool live;
+			{ std::lock_guard<std::mutex> lk(gt_mu); live = gt_live.count(g) > 0; }
+			if (!live || !g->host) continue;
+			gt_wait_w(g);
+			if (g->away) gt_home(g);
+			if (g->layout != LAYOUT_PLAIN) { gt_wait(g); heads_transpose(g->t, g->dev); g->layout = LAYOUT_PLAIN; }
+			get_held(g->t, g->dt, g->host->data(), last_dim(g->m.dl_tensor), g->dev);
+		}
+		HostBytes hb(ggml_nbytes(b.w));
+		fill(hb.data());
+		ggml_backend_tensor_set(b.w, hb.data(), 0, hb.size());
+		bake_fills++;
+		pl->refilled++;
+		for (auto &sv : b.srcs) sv.second = sv.first->wver;
+	}
 	for (Plan::DevParam &d : pl->dev_params) {   /* (0.1.0-beta2) a captured device tensor written since the plan copied it: copied again */
 		bool live;
 		{ std::lock_guard<std::mutex> lk(gt_mu); live = gt_live.count(d.g) > 0; }
@@ -10413,8 +10472,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 		if (!o && !no_op(t) && !in) parts++;
 		if (o) in = false; else if (!no_op(t)) in = true;
 	}
-	snprintf(buf, n, "{\"nodes\":%d,\"computing_nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"temp_bytes\":%" PRIu64 ",\"temp_fixed_bytes\":%" PRIu64 ",\"temporaries\":%lld,\"fixed_bytes\":%lld,\"held_bytes\":%" PRIu64 ",\"run_graph_exec_bytes\":%" PRIu64 ",\"run_graph_held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_graph_fails\":%lld,\"run_graph_skips\":%lld,\"run_graph_lets\":%lld,\"run_memory_reads\":%lld,\"run_ggml_graphs_off\":%s,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"gen_kernels\":%d,\"gen_fused\":%d,\"gen_split\":%d,\"gen_result_nodes\":%d}", nodes, computing, concats, view_copies, own, parts, pl->compute_bytes, vis_scratch(pl), pl->temp_bytes, pl->temp_fixed, plan_temps(pl) == UINT64_MAX ? -1LL : (long long)plan_temps(pl), devs[pl->dev].fixed == UINT64_MAX ? -1LL : (long long)devs[pl->dev].fixed, plan_need(pl) - plan_values(pl), devs[pl->dev].cuda ? graph_bytes(pl) : (uint64_t)0, graph_held(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
-		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->rg_fails, (long long)pl->graph_skips, (long long)pl->graph_lets, (long long)pl->mem_reads, pl->ggml_graphs_off || pl->ggml_short ? "true" : "false", (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->gen_kernels, pl->gen_fused, pl->gen_split, pl->gen_result_nodes);
+	snprintf(buf, n, "{\"nodes\":%d,\"computing_nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"temp_bytes\":%" PRIu64 ",\"temp_fixed_bytes\":%" PRIu64 ",\"temporaries\":%lld,\"fixed_bytes\":%lld,\"held_bytes\":%" PRIu64 ",\"run_graph_exec_bytes\":%" PRIu64 ",\"run_graph_held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_graph_fails\":%lld,\"run_graph_skips\":%lld,\"run_graph_lets\":%lld,\"run_memory_reads\":%lld,\"run_ggml_graphs_off\":%s,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"weights_refilled\":%" PRIu64 ",\"gen_kernels\":%d,\"gen_fused\":%d,\"gen_split\":%d,\"gen_result_nodes\":%d}", nodes, computing, concats, view_copies, own, parts, pl->compute_bytes, vis_scratch(pl), pl->temp_bytes, pl->temp_fixed, plan_temps(pl) == UINT64_MAX ? -1LL : (long long)plan_temps(pl), devs[pl->dev].fixed == UINT64_MAX ? -1LL : (long long)devs[pl->dev].fixed, plan_need(pl) - plan_values(pl), devs[pl->dev].cuda ? graph_bytes(pl) : (uint64_t)0, graph_held(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
+		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->rg_fails, (long long)pl->graph_skips, (long long)pl->graph_lets, (long long)pl->mem_reads, pl->ggml_graphs_off || pl->ggml_short ? "true" : "false", (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->refilled, pl->gen_kernels, pl->gen_fused, pl->gen_split, pl->gen_result_nodes);
 	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
 	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */
 	std::string k = "\"kernels\":{\"mmq_from\":{";
