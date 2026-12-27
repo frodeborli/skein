@@ -202,6 +202,7 @@ void backends_shutdown()
 
 	if (done) return;
 	done = true;
+	timing_stop();   /* (compiler 4, item ii: the compile thread's measurements run the backends' plans) */
 	for (size_t i = registry.size(); i-- > 0;) if (registry[i]->b.shutdown) registry[i]->b.shutdown(registry[i]->b.state);
 }
 static std::vector<void *> &plugin_handles() { return handles; }

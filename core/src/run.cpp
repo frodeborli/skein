@@ -1838,7 +1838,7 @@ extern "C" {
  * set, or an error before anything started (the job is not freed) */
 static sk_status run_start(sk_job *j)
 {
-	if (!j->live_counted) { j->live_counted = true; runs_live++; run_starts++; }   /* (item ii: kernel timing waits for a quiet moment) */
+	if (!tl_measuring && !j->live_counted) { j->live_counted = true; runs_live++; run_starts++; }   /* (item ii: kernel timing waits for a quiet moment; a measurement's own runs are not other work) */
 	sk_graph *g = j->graph;
 	std::shared_ptr<Batcher> hold = j->lease_hold;
 	int64_t min_ns = j->min_ns;
@@ -2403,6 +2403,26 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 		j->min_ns = min_ns;
 		j->compile_direct = direct;
 		if (direct_dev) j->compile_dev = direct_dev;
+		/* (SK_RUN_GATHER, sk_run's rule below: a direct call that finds the device idle and does not fill a run alone holds it while its caller gathers
+		 * others, here while its plan is made. Without it a call handed to the compile thread never gathered: the calls made meanwhile ran without
+		 * it, and setup_async.phpt's throwing gather closure was never called) */
+		if (direct && opts && opts->struct_size >= offsetof(sk_run_options, flags) + sizeof(uint32_t) && (opts->flags & SK_RUN_GATHER)) {
+			int64_t max_rows = 0, max_tokens = 0;
+			bool off = false;
+			if (batching_on(g, req, into, &max_rows, &max_tokens, &off, 0, direct_dev)) {
+				std::shared_ptr<Batcher> hold;
+				{
+					std::lock_guard<std::mutex> hl(g->hit_mu);
+					if (!g->batcher) g->batcher = std::make_shared<Batcher>();
+					hold = g->batcher;
+				}
+				std::lock_guard<std::recursive_mutex> bl(hold->mu);
+				hold->policy_rows = max_rows;   /* (as sk_run's: 0, 'auto': measured) */
+				std::vector<sk_binding> bs(inputs, inputs + ninputs);
+				const int64_t rows = call_rows(g, bs);
+				if (rows > 0 && rows < hold->cap() && !hold->busy && hold->gathering == 0 && hold->q.empty() && hold->owed == 0) { j->bat = hold; j->gathering = true; hold->gathering++; }
+			}
+		}
 		j->compile = t;
 		j->compile_wait = true;
 		j->async = true;

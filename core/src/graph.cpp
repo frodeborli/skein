@@ -1024,6 +1024,7 @@ std::vector<std::string> graph_options(const sk_graph *g)
  * per run: the graph's settings, then what is configured for its stage `stage` (its index, or its device) */
 std::atomic<uint64_t> settings_gen{1};
 std::atomic<int64_t> runs_live{0};
+thread_local bool tl_measuring = false;
 std::atomic<uint64_t> run_starts{0};
 
 /* (round 88) the generation of the settings a graph's options are made of, 0 when they are not only those (a placed graph's options carry its
@@ -2359,8 +2360,11 @@ struct Pending {
 struct PendState { std::mutex mu; std::deque<Pending> q; std::set<std::string> keys; std::mutex timing; };
 PendState &pends() { static PendState *s = new PendState(); return *s; }
 std::atomic<bool> g_exiting{false};
-/* (at exit: no measurement begins, and one under way ends first: the plugins' and CUDA's state is torn down after) */
-static void retime_at_exit() { g_exiting = true; std::lock_guard<std::mutex> l(pends().timing); }
+/* (at exit: no measurement begins, and one under way ends first: the plugins' and CUDA's state is torn down after). Also from sk_shutdown(), before
+ * the backends shut down: PHP's module shutdown runs before the process's exit handlers, and a measurement still running on the compile thread ran
+ * a plan of a backend already shut down (estimate_own_tensors.phpt: GGML_ASSERT(device >= 0) in ggml_cuda_set_device at the process's end) */
+void timing_stop() { g_exiting = true; std::lock_guard<std::mutex> l(pends().timing); }
+static void retime_at_exit() { timing_stop(); }
 static void pend(Pending &&e)
 {
 	{
@@ -2454,7 +2458,9 @@ int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
 		/* (item ii: as kernel_cost_declines(): under load not tried, the backend's kept, and the measurement marked to be timed when no run is live) */
 		if (runs_live.load() != 0) { pend_attention(be, policy_of_prog(p), x, d, device, key, path, disk); return 0; }
 		const uint64_t starts0 = run_starts.load();
+		tl_measuring = true;
 		c = attention_measure(be, policy_of_prog(p), x, d[0], d[1], d[2], device, fail_at);
+		tl_measuring = false;
 		if (runs_live.load() != 0 || run_starts.load() != starts0) { pend_attention(be, policy_of_prog(p), x, d, device, key, path, disk); return 0; }
 		if (getenv("SKEIN_TIMING") || getenv("SKEIN_FUSE_DEBUG"))
 			fprintf(stderr, "attention: %" PRId64 " heads over %" PRId64 ", %" PRId64 " queries over %" PRId64 " keys on %s measured in %.1f ms: the backend's %.1f us, flashAttention %.1f us, flashDecoding %.1f us%s\n",
@@ -2548,7 +2554,9 @@ bool kernel_cost_declines(BackendRec *be, const sk_program *p, uint32_t i, const
 			return false;
 		} else {
 			const uint64_t starts0 = run_starts.load();
+			tl_measuring = true;
 			c = kernel_measure(be, kin, x, policy_of_prog(p), device, fail_at);
+			tl_measuring = false;
 			if (runs_live.load() != 0 || run_starts.load() != starts0) {   /* (a run began meanwhile: the time is not used) */
 				pend_kernel(be, kin, x, policy_of_prog(p), device, key, path, disk, kgen::kernel_id(s) + " at " + std::to_string(rows) + " rows");
 				return false;
@@ -2587,8 +2595,10 @@ bool retime_one()
 	auto t0 = std::chrono::steady_clock::now();
 	KCost kc;
 	ACost ac;
+	tl_measuring = true;
 	if (e.attention) ac = attention_measure(e.be, e.pol, e.x, e.d[0], e.d[1], e.d[2], e.device, fail_at);
 	else kc = kernel_measure(e.be, e.kin, e.x, e.pol, e.device, fail_at);
+	tl_measuring = false;
 	clear_error();
 	if (runs_live.load() != 0 || run_starts.load() != starts0) {
 		std::lock_guard<std::mutex> l(pends().mu);

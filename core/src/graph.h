@@ -376,6 +376,10 @@ extern std::atomic<uint64_t> settings_gen;
  * either moved was timed beside other work and does not choose a lowering (kernel_cost_declines()) */
 extern std::atomic<int64_t> runs_live;
 extern std::atomic<uint64_t> run_starts;
+/* (compiler 4, item ii) this thread is timing a kernel or an attention (kernel_measure(), attention_measure()): the runs it starts are the measurement's
+ * own, not other work beside it (run_start() counts them in neither) */
+extern thread_local bool tl_measuring;
+void timing_stop();                       /* (compiler 4, item ii) no measurement begins from now on, and one under way has ended (sk_shutdown(), exit) */
 void devices_rpc_env();                   /* SKEIN_DEVICES' rpc:// servers into SKEIN_GGML_RPC, before the plugins load */   /* the policy settings of the project g runs in, "key=value" (round 60) */
 
 /* placement (placement.cpp) */
