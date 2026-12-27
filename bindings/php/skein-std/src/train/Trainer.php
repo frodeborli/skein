@@ -404,13 +404,13 @@ final class Trainer
             project: $project, settings: $c->settings());   /* (the recorded settings: the same run as before) */
         if ($t->model instanceof CausalLM) {
             $p = $t->values();
-            foreach ($c->values as $k => $v) if (isset($p[$k])) $t->model->weights->values[$k] = $v;
+            foreach ($c->values as $k => $v) if (isset($p[$k])) $t->model->weights->values[$k] = \Skein\nn\internal\placed_like($v, $p[$k]);
         } else {
             $saved = $c->values;
             foreach ($c->state as $k => $v) if (str_starts_with($k, 'buffer.')) $saved[substr($k, 7)] = $v;
             \Skein\nn\load_into($t->parameters + $t->buffers, $saved);
         }
-        foreach ($c->state as $k => $v) if (isset($t->state[$k])) $t->state[$k] = $v;
+        foreach ($c->state as $k => $v) if (isset($t->state[$k])) $t->state[$k] = \Skein\nn\internal\placed_like($v, $t->state[$k]);
         $t->steps = $c->step;
         $t->precisionWhy = "Training precision: {$t->precision->name} (recorded in the checkpoint).";
         return $t;

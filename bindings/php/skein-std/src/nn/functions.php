@@ -76,7 +76,7 @@ function load_state_dict(Expression|Graph|array $of, array|string $values, bool 
 
 /**
  * Sets the numbers of the Parameters $params (name => Parameter) from $values (name => Tensor) or a safetensors file (a PyTorch state_dict saved
- * with safetensors), each copied into memory of its own in the Parameter's dtype. $strict: every Parameter given a value, and no value without one.
+ * with safetensors), each copied into memory of its own in the Parameter's dtype, on the device the Parameter's value is on. $strict: every Parameter given a value, and no value without one.
  */
 function load_into(array $params, array|string $values, bool $strict = true): void
 {
@@ -91,6 +91,6 @@ function load_into(array $params, array|string $values, bool $strict = true): vo
         $p = $params[$n];
         $want = $p->value->shape->toArray();
         if ($t->shape->toArray() !== $want) throw new \ValueError("load(): '$n' is [" . implode(', ', $t->shape->toArray()) . '], the Parameter [' . implode(', ', $want) . ']');
-        $p->assign(\Buffers\Buffer::fromString((new Cast(new Contiguous($t), $p->value->dtype))->compute()->buffer->toString())->view($p->value->dtype, $want));
+        $p->assign(internal\placed_like(\Buffers\Buffer::fromString((new Cast(new Contiguous($t), $p->value->dtype))->compute()->buffer->toString())->view($p->value->dtype, $want), $p->value));
     }
 }
