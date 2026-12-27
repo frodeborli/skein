@@ -6,6 +6,7 @@
 #include "core.h"
 #include "place/json.h"
 #include <set>
+#include <deque>
 #include <map>
 #include <functional>
 #include <unordered_map>
@@ -184,7 +185,11 @@ struct DimBound { std::string name; int64_t min, typical, max; };
 
 struct PlanCache {
 	std::mutex mu;
-	std::map<std::string, std::shared_ptr<sk::Compiled>> m;
+	std::map<std::string, std::weak_ptr<sk::Compiled>> m;   /* (not held: a plan lives as long as the graphs that use it; cleanup 12) */
+	/* the plans that hold nothing on a device and no captured tensors (the reference backend's, a backend's that keeps only its own bookkeeping), the last 512 made: they
+	 * are held, so that a graph made again for the same structure (a Graph built in a loop, a test's temporary one) finds its plan instead of compiling it again.
+	 * A plan with device memory is not: it goes with its graphs (plans_released_with_project.phpt) */
+	std::deque<std::shared_ptr<sk::Compiled>> keep;
 };
 
 struct JobList {

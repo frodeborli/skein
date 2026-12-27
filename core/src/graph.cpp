@@ -1133,27 +1133,17 @@ static BackendRec *select_backend(sk_graph *g, Bound *b, const std::vector<const
 
 void plans_clear(sk_context *ctx)
 {
-	std::map<std::string, std::shared_ptr<Compiled>> drop;   /* released outside the lock: freeing plans may take time */
 	if (!ctx->plans) return;
-	{
-		std::lock_guard<std::mutex> g(ctx->plans->mu);
-		drop.swap(ctx->plans->m);
-	}
+	std::lock_guard<std::mutex> g(ctx->plans->mu);
+	ctx->plans->m.clear();
+	ctx->plans->keep.clear();
 }
 
-/* a compile ran out of device memory: the cached plans no graph uses any more (graphs that are gone; a plan of a backend that bakes its weights
- * holds them on the device) are freed. True when there were any */
-bool plans_trim(sk_context *ctx)
+/* (cleanup 12) the cache does not hold plans: a plan lives as long as the graphs that use it, and goes with the last of them (its weights, the tensors
+ * it captured, its device memory). Nothing cached is left to free when a compile runs out of device memory: false */
+bool plans_trim(sk_context *)
 {
-	std::vector<std::shared_ptr<Compiled>> drop;   /* released outside the lock */
-	if (!ctx->plans) return false;
-	{
-		std::lock_guard<std::mutex> g(ctx->plans->mu);
-		for (auto it = ctx->plans->m.begin(); it != ctx->plans->m.end();)
-			if (it->second.use_count() == 1) { drop.push_back(std::move(it->second)); it = ctx->plans->m.erase(it); }
-			else ++it;
-	}
-	return !drop.empty();
+	return false;
 }
 
 static void tensor_identity(std::string &k, const DLManagedTensorVersioned *m)
@@ -1431,7 +1421,10 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 	{
 		std::lock_guard<std::mutex> g(ctx->plans->mu);
 		auto it = ctx->plans->m.find(key);
-		if (it != ctx->plans->m.end()) { it->second->hits++; return it->second; }
+		if (it != ctx->plans->m.end()) {
+			if (std::shared_ptr<Compiled> live = it->second.lock()) { live->hits++; return live; }
+			ctx->plans->m.erase(it);   /* (its last graph is gone) */
+		}
 	}
 	bool asked;
 	{   /* (a backend that may bake the captured tensors sees them when asked too: their values may decide, e.g. ggml's integer ranges) */
@@ -1523,11 +1516,17 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		}
 	}
 	{
-		std::map<std::string, std::shared_ptr<Compiled>> drop;
 		std::lock_guard<std::mutex> g(ctx->plans->mu);
-
-		if (ctx->plans->m.size() >= 512) drop.swap(ctx->plans->m);   /* bounded: plans that are still in use survive through their references */
+		if (ctx->plans->m.size() >= 512)   /* bounded: the entries of plans that are gone */
+			for (auto it = ctx->plans->m.begin(); it != ctx->plans->m.end();) it = it->second.expired() ? ctx->plans->m.erase(it) : std::next(it);
 		ctx->plans->m[key] = c;
+		/* (a plan with nothing on a device, no tables kept in host memory and no captured tensors of its own is held: see PlanCache::keep) */
+		uint64_t dev_bytes = 0;
+		const bool has_mem = be->b.struct_size >= offsetof(sk_backend, plan_memory) + sizeof be->b.plan_memory && be->b.plan_memory;
+		if (be != &placer_rec && !c->front && c->held.empty() && !(has_mem && be->b.plan_memory(be->b.state, c->plan, &dev_bytes) == SK_OK && dev_bytes > 0)) {
+			ctx->plans->keep.push_back(c);
+			if (ctx->plans->keep.size() > 512) ctx->plans->keep.pop_front();
+		}
 	}
 	return c;
 }

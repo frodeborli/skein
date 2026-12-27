@@ -13,9 +13,14 @@ $x = new Input('x', DType::Float64, [2]);
 $w1 = T(DType::Float64, [2], [1, 2]);
 $w2 = T(DType::Float64, [2], [3, 4]);
 $in = ['x' => T(DType::Float64, [2], [5, 6])];
-$run = function (Buffers\Tensor $w, string $backend = 'test') use ($x, $in): int {
+// (the graphs stay alive: a plan lives as long as the graphs that use it (cleanup 12), so that plan is found again by a graph made while another of the
+// same tensor is in use. Before, the context held every plan for the life of the process and a temporary graph found it again later: it also held
+// the tensors a baking backend captured, and the device memory they were uploaded to)
+$alive = [];
+$run = function (Buffers\Tensor $w, string $backend = 'test') use ($x, $in, &$alive): int {
     $c0 = bgt_stats()['compiles'];
-    (new Skein\Project(backend: $backend))->compute((new Graph(['y' => new Add(new Mul($x, $w), 1)])), $in);
+    $alive[] = $g = new Graph(['y' => new Add(new Mul($x, $w), 1)]);
+    (new Skein\Project(backend: $backend))->compute($g, $in);
     return bgt_stats()['compiles'] - $c0;
 };
 

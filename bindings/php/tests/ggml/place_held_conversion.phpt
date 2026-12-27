@@ -31,9 +31,13 @@ $b = new Graph(['y' => new Tanh(new MatMul(new Tanh(new MatMul($x, new Cast($q, 
 $p->compute($a, $in);
 $y = @$p->compute($b, $in);   /* (without the fix: the warning that the products run on the CPU) */
 $y = is_array($y) ? reset($y) : $y;
-foreach (['first' => $a, 'second' => $b] as $k => $g) {
-    $st = array_filter($p->placement($g)['stages'], fn($s) => $s['operations'] > 0);
-    printf("%s graph: %s\n", $k, implode(' > ', array_column($st, 'target')));
+// where each graph ran: the devices that hold its plan (the project's memory rows). placement() of a graph with no inputs, as this asked, plans it at unknown
+// sizes: a plan no run uses, which the context's plan cache used to give back from the runs' (the plan of a graph lived on after it, cleanup 12), and which says
+// the CPU
+$rows = $p->memory()['graphs'];
+foreach (['first', 'second'] as $i => $k) {
+    $on = array_keys(array_filter($rows[$i]['memory'] ?? [], fn($m) => $m['total'] > 0));
+    printf("%s graph: %s\n", $k, $on ? implode(' > ', $on) : 'reference:cpu');
 }
 printf("y: %s\n", abs($y->toArray()[1][1535]) > 0 ? 'computed' : 'wrong');
 ?>
