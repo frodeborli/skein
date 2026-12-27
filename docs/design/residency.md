@@ -29,9 +29,12 @@ A bound tensor that crosses the link on every run becomes resident on that devic
 1. **Count.** The core keeps, per context, a ledger of the host tensors bound to runs of a plan on a device: its identity (below), bytes,
    runs it was uploaded in (as an input) and downloaded in (as a destination, a result written into it). A new batch is a new tensor every
    run and never reaches the threshold; weights, optimizer state, a KV cache, an Rng counter do.
-2. **Promote** when it was bound in two runs in a row, and the crossing it costs per run (bytes x directions / the link's measured rate)
-   is more than a run's noise (the plan's own measured run time x 1/16), and the device has room in its budget for it (the project's cap, else
-   the card's free memory less a margin). Nothing is configured.
+2. **Promote** when it was bound in two runs in a row, and the crossing it costs per run is a meaningful share of the run: the binding makes
+   the device copy and times it (the real figure for that tensor, not a profile's), and keeps the copy as the tensor's memory when
+   copy time x directions (1 for an input, 2 for a destination the run writes back) x 16 is at least the run's own time (that run's backend time,
+   not the running average, which carries the first runs' compile and allocation), and the device has room in its budget for it (the project's
+   cap, else the card's free memory). 16 is the one policy constant: a crossing under 1/16 of a run is inside the run-to-run noise (about
+   6%) and gains nothing a measurement could show; above it, it is a cost the run pays every time. Nothing is configured.
 3. **Home.** The device copy is the tensor from then on, in place: the caller's `Tensor` object stays, its buffer is device memory. A write
    by a plan goes there; a read from PHP (`toString()`, `to(CpuDevice)`, `jsonSerialize()`) goes through the buffer's host copy that
    ext-buffers already keeps for device buffers (`buffers_register_host_access`, invalidated by device writes).
