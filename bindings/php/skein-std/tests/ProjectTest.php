@@ -538,13 +538,7 @@ t('project: two real models placed over the 3090 and the CPU, over the card\'s b
     // (SKEIN_ARRANGE_MEASURED=0), from a fixed device profile in the project's own cache (a quiet host's: the 3090 of the quick profile; the
     // CPU at 60 GB/s, which puts the estimate of the background model's runs there at 116 ms, where its quiet runs measured 99 ms); the
     // window it counts runs in is the project's last 256 leases (not 30 s), so a slow machine no longer drops the early ones either
-    $cache = sys_get_temp_dir() . '/skein-arrange-' . getmypid();
-    @mkdir($cache);
-    $dev = fn(string $kind, float $bw, float $f32, float $over, float $link, bool $unified) => ['kind' => $kind, 'unified' => $unified, 'run_overhead_us' => $over,
-        'op_latency_us' => $unified ? 9.0 : 1.9, 'bw_gbps' => $bw, 'matmul_gflops' => ['f32' => $f32, 'f16' => $f32, 'i8' => $f32], 'link_gbps' => $link] + ($unified ? [] : ['hop_latency_us' => 20.0]);
-    file_put_contents("$cache/profile.json", json_encode(['version' => 1, 'mode' => 'quick', 'devices' => [
-        "ggml:$gpu[0]" => $dev('ggml-cuda', 842.2, 25632.9, 35.6, 2.19, false), 'ggml:ggml-cpu:0' => $dev('ggml-cpu', 60.0, 480.2, 40.0, 0.0, true),
-        'reference:cpu' => $dev('reference', 15.0, 3.0, 3.0, 0.0, true)]], JSON_PRETTY_PRINT));
+    $cache = project_fixed_profile($gpu[0]);
     // (widen round 3) $SKEIN_PROFILE, where set (a runner's SKEIN_PROFILE=none, a profile of its own), comes before a project's own cache: it
     // made the arrangement use other numbers than these and the test's outcome depend on the runner's environment. Unset for this test.
     $envProfile = getenv('SKEIN_PROFILE');
@@ -573,6 +567,36 @@ t('project: two real models placed over the 3090 and the CPU, over the card\'s b
         @rmdir($cache);
     }
 });
+/** a project cache directory with a fixed device profile (a quiet host's: the 3090 of the quick profile; the CPU at 60 GB/s, which puts the estimate of a
+ *  background model's runs there at 116 ms, where its quiet runs measured 99 ms), for the arrangements that must decide by the estimates alone
+ *  (SKEIN_ARRANGE_MEASURED=0): the same CPU run measured 3.5 s in one process and 2.3 s in another, and the swap or the CPU was chosen by that */
+function project_fixed_profile(string $gpu, float $cpuGflops = 480.2): string
+{
+    $cache = sys_get_temp_dir() . '/skein-arrange-' . getmypid();
+    @mkdir($cache);
+    $dev = fn(string $kind, float $bw, float $f32, float $over, float $link, bool $unified) => ['kind' => $kind, 'unified' => $unified, 'run_overhead_us' => $over,
+        'op_latency_us' => $unified ? 9.0 : 1.9, 'bw_gbps' => $bw, 'matmul_gflops' => ['f32' => $f32, 'f16' => $f32, 'i8' => $f32], 'link_gbps' => $link] + ($unified ? [] : ['hop_latency_us' => 20.0]);
+    file_put_contents("$cache/profile.json", json_encode(['version' => 1, 'mode' => 'quick', 'devices' => [
+        "ggml:$gpu" => $dev('ggml-cuda', 842.2, 25632.9, 35.6, 2.19, false), 'ggml:ggml-cpu:0' => $dev('ggml-cpu', 60.0, $cpuGflops, 40.0, 0.0, true),
+        'reference:cpu' => $dev('reference', 15.0, 3.0, 3.0, 0.0, true)]], JSON_PRETTY_PRINT));
+    return $cache;
+}
+/** what a model's graphs hold on a card, weights and state, as the project reports it (every graph of the model: its name is its identity in the project, and a
+ *  Generator's zero-state and padded piece graphs carry it too, listed in no fixed order) */
+function project_card_held(Project $q, string $card, string $name): int
+{
+    $n = 0;
+    foreach ($q->memory()['graphs'] as $h) if ($h['name'] === $name) $n += (int)($h['memory']["ggml:$card"]['weights'] ?? 0) + (int)($h['memory']["ggml:$card"]['state'] ?? 0);
+    return $n;
+}
+/** a card budget that two models do not fit together but each fits alone, from what each holds on the card when it is placed over the card and the CPU (a table
+ *  only looked up in stays in host memory, so that is less than what a model holds on the card alone). 90% of the two together: the pair is over it by 10%, however
+ *  the arrangement splits a model between the card and the CPU (that moves with the measured run costs), and each is far under it (a size as a string: an int is a TypeError) */
+function project_budget_for_pair(array $held): string
+{
+    check(min($held) > 0 && 1.1 * max($held) <= 0.9 * array_sum($held), 'measured on the card: ' . json_encode($held));
+    return sprintf('%dM', intdiv((int)(0.9 * array_sum($held)), 1 << 20));
+}
 t('project: arranging weighs the costs per round: a model that runs once per round with a long prompt is swapped onto the card rather than run on the CPU, and explain() gives the numbers behind the choice (real models, step 8)', function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
     $dirs = ['chat' => project_models() . '/qwen3-0.6b', 'encoder' => project_models() . '/qwen2.5-0.5b'];
@@ -581,23 +605,30 @@ t('project: arranging weighs the costs per round: a model that runs once per rou
     $row = []; for ($i = 0; $i <= 512; $i++) $row[] = ($i * 7 + 3) % 1000;
     $in = ['tokens' => next_token_batch($row)['tokens']];
     $want = project_flat(project_on('ggml', $gpu[0])->compute(load($dirs['encoder'])->forward(512), $in, 'logits')[0]);
-    // either's weights and state fit, not both (memory limits are guidance: a run's temporary memory is not counted): the budget from what each holds
-    // on the card alone, measured (a constant 2500M went stale when a device's plans stopped counting their shared activations twice, cleanup 7:
-    // both then fitted on the 3090, 2.26 GB, and nothing was swapped)
+    // either's weights and state fit, not both (memory limits are guidance: a run's temporary memory is not counted): the budget from what each holds on the
+    // card when placed over the card and the CPU, measured here (a constant 2500M went stale when a device's plans stopped counting their shared activations
+    // twice, cleanup 7; a budget from what each holds alone on the card went stale when the chat's table stayed in host memory: both then fitted)
+    $placedAlone = ['devices' => ["ggml:$gpu[0]", 'ggml:ggml-cpu:0']];
     $alone = [];
     foreach (['chat', 'encoder'] as $n) {
-        $q = new Project([$gpu[0]], prefer: 'accuracy');
-        if ($n === 'chat') { $gq = new Skein\models\Generator($q->load($dirs['chat'], 'chat', 'interactive'), 512, ['backend' => 'ggml', 'device' => $gpu[0]]); project_tokens($gq, [9707, 11, 1879], 1); }
-        else { $eq = load($dirs['encoder'])->forward(512); $q->add($eq, name: 'encoder', backend: 'ggml', options: ['device' => $gpu[0]]); $q->compute($eq, $in, 'logits'); }
-        // (every graph of the model: its name is its identity in the project, and a Generator's zero-state and padded piece graphs carry it too, listed
-        // in no fixed order: the first is not the step graph, which holds the weights)
-        $alone[$n] = 0;
-        foreach ($q->memory()['graphs'] as $h) if ($h['name'] === $n) $alone[$n] += (int)($h['memory']["ggml:$gpu[0]"]['weights'] ?? 0) + (int)($h['memory']["ggml:$gpu[0]"]['state'] ?? 0);
+        $q = new Project([$gpu[0], 'ggml:ggml-cpu:0'], prefer: 'accuracy');
+        if ($n === 'chat') { $gq = new Skein\models\Generator($q->load($dirs['chat'], 'chat', 'interactive'), 512, ['backend' => 'auto'] + $placedAlone); project_tokens($gq, [9707, 11, 1879], 1); }
+        else { $eq = load($dirs['encoder'])->forward(512); $q->add($eq, name: 'encoder', backend: 'auto', options: $placedAlone); $q->compute($eq, $in, 'logits'); }
+        $alone[$n] = project_card_held($q, $gpu[0], $n);
         unset($gq, $eq, $q);
     }
-    check(min($alone) > 0, 'measured alone: ' . json_encode($alone));
-    $budget = sprintf('%dM', intdiv(max($alone) + intdiv(min($alone), 2), 1 << 20));   // (a size as a string: an int is a TypeError)
-    $p = new Project([$gpu[0] => ['budget' => $budget], 'ggml:ggml-cpu:0'], prefer: 'accuracy');
+    // (not project_budget_for_pair(): the encoder alone holds all 2.1 GB of it on the card, next to the chat only 1.4 GB, so 90% of the alone figures' sum was
+    // over the real pair and both fitted.) 15% over the larger one alone: each fits alone with margin, and the pair, at least the larger and a good part of the
+    // other, is over it by far, however the arrangement splits the models; the swap is forced by memory alone
+    check(1.15 * max($alone) <= 0.9 * array_sum($alone) && min($alone) > 0, 'measured on the card: ' . json_encode($alone));
+    $budget = sprintf('%dM', intdiv((int)(1.15 * max($alone)), 1 << 20));
+    // the CPU at 150 GFLOPS: its run of 512 tokens then costs about 3.5 s, what it measured on a quiet machine (the 3090's link 2.19 GB/s: the swap about 2 s)
+    $cache = project_fixed_profile($gpu[0], 150.0);
+    $envProfile = getenv('SKEIN_PROFILE');
+    putenv('SKEIN_PROFILE');
+    putenv('SKEIN_ARRANGE_MEASURED=0');
+    try {
+    $p = new Project([$gpu[0] => ['budget' => $budget], 'ggml:ggml-cpu:0'], prefer: 'accuracy', cache: $cache);
     $p->setRunsPerRound('chat', 30);      // a conversation's tokens
     $p->setRunsPerRound('encoder', 1);    // once per round, 512 tokens at a time
     $placed = ['devices' => ["ggml:$gpu[0]", 'ggml:ggml-cpu:0']];
@@ -617,6 +648,12 @@ t('project: arranging weighs the costs per round: a model that runs once per rou
     echo preg_replace('/^/m', '     | ', rtrim($x)), "\n";
     check(preg_match("/'encoder' \\(normal, 1 run per round \\(given\\)\\): [^\\n]*On ggml-cpu:0: about [^\\n]* more per round[^\\n]*Swapping: about [^\\n]*Chose swapping/", $x) === 1, "the encoder was not swapped, with the numbers:\n$x");
     check(str_contains($x, "moved 'chat'") && str_contains($x, "brought 'chat' back"), "the models were not swapped:\n$x");
+    } finally {
+        putenv('SKEIN_ARRANGE_MEASURED');
+        putenv($envProfile === false ? 'SKEIN_PROFILE' : "SKEIN_PROFILE=$envProfile");
+        array_map('unlink', glob("$cache/*") ?: []);
+        @rmdir($cache);
+    }
 });
 t('project: models made for one device are arranged when the user allows it (load(..., devices: \'any\'), or new Project(movable: true)); without it they keep their device and explain() gives the hint (real models, step 8)', function () {
     $gpu = array_values(array_filter(project_ggml_devices(), fn($d) => str_starts_with($d, 'ggml-cuda')));
@@ -627,8 +664,16 @@ t('project: models made for one device are arranged when the user allows it (loa
     $opts = ['backend' => 'ggml', 'device' => $gpu[0]];
     $alone = [];
     foreach ($dirs as $n => $d) $alone[$n] = project_tokens(new Skein\models\Generator(load($d, project: project_speed()), 512, $opts), $prompt, 6);
+    // the budget from what each model holds on the card when placed over the card and the CPU with no budget, measured here: the pair is over it by 10%
+    // however the arrangement splits a model between the card and the CPU (a constant 3200M left the swap to about 0.5 GB of that split, which moves with
+    // the measured run costs)
+    $q = new Project([$gpu[0], 'ggml:ggml-cpu:0'], movable: true, prefer: 'speed');
+    $gq = ['chat' => new Skein\models\Generator($q->load($dirs['chat'], 'chat', 'interactive'), 512, $opts), 'batch' => new Skein\models\Generator($q->load($dirs['batch'], 'batch', 'background'), 512, $opts)];
+    foreach ($gq as $x) project_tokens($x, $prompt, 1);
+    $budget = project_budget_for_pair(['chat' => project_card_held($q, $gpu[0], 'chat'), 'batch' => project_card_held($q, $gpu[0], 'batch')]);
+    unset($gq, $q);
     foreach (['per model', 'project-wide'] as $how) {
-        $p = $how === 'project-wide' ? new Project([$gpu[0] => ['budget' => '3200M'], 'ggml:ggml-cpu:0'], movable: true, prefer: 'speed') : new Project([$gpu[0] => ['budget' => '3200M'], 'ggml:ggml-cpu:0'], prefer: 'speed');
+        $p = $how === 'project-wide' ? new Project([$gpu[0] => ['budget' => $budget], 'ggml:ggml-cpu:0'], movable: true, prefer: 'speed') : new Project([$gpu[0] => ['budget' => $budget], 'ggml:ggml-cpu:0'], prefer: 'speed');
         $any = $how === 'project-wide' ? null : 'any';
         $g = ['chat' => new Skein\models\Generator($p->load($dirs['chat'], 'chat', 'interactive', devices: $any), 512, $opts),
               'batch' => new Skein\models\Generator($p->load($dirs['batch'], 'batch', 'background', devices: $any), 512, $opts)];
@@ -639,7 +684,7 @@ t('project: models made for one device are arranged when the user allows it (loa
         unset($g, $p);
     }
     // pinned (the default): they take turns on the card, and explain() says how to avoid it
-    $p = new Project([$gpu[0] => ['budget' => '3200M']], prefer: 'speed');
+    $p = new Project([$gpu[0] => ['budget' => $budget]], prefer: 'speed');
     $g = ['chat' => new Skein\models\Generator($p->load($dirs['chat'], 'chat', 'interactive'), 512, $opts), 'batch' => new Skein\models\Generator($p->load($dirs['batch'], 'batch', 'background'), 512, $opts)];
     for ($round = 0; $round < 3; $round++) foreach ($g as $x) project_tokens($x, $prompt, 6);
     check(str_contains($p->explain(), 'Each of them runs on one device; placed over several'), "no hint:\n" . $p->explain());
