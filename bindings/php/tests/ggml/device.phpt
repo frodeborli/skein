@@ -29,7 +29,7 @@ foreach (Skein\backends()['ggml'] as $name) {
     try {
         (new Project(backend: 'ggml', options: ['device' => $name]))->compute((new Graph(['o' => new Cast(new BitwiseLeftShift(new Cast($x, DType::Int32), 1), DType::Float32)])), ['x' => Buffer::fromString(str_repeat("\0", 40))->view(DType::Float32, [1, 10])]);
         echo "  no error\n";
-    } catch (Throwable $e) { echo '  ', get_class($e), ': ', preg_replace('/^.*step/', 'step', $e->getMessage()), "\n"; }
+    } catch (Throwable $e) { echo '  ', get_class($e), $e->getCode() === Skein\E_UNSUPPORTED ? ' (E_UNSUPPORTED)' : ' (code ' . $e->getCode() . ')', ': ', preg_replace('/^.*step/', 'step', $e->getMessage()), "\n"; }
 }
 ?>
 --EXPECTF--
@@ -39,5 +39,5 @@ foreach (Skein\backends()['ggml'] as $name) {
   argmax [0,0,0,0,0,0,0,0,0,0]: 0 as the reference
   argmax [-1,-3,-1,-9,-2,-1,-5,-6,-7,-8]: 0 as the reference
   argmax [0,0,0,0,0,0,0,0,0,7]: 9 as the reference
-  ValueError: step %d (bitwise_left_shift): bitwise_left_shift is not translated. To run it anyway%s
+  Error (E_UNSUPPORTED): step %d (bitwise_left_shift): bitwise_left_shift is not translated. To run it anyway%s
 %A

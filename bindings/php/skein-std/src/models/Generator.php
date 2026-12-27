@@ -529,7 +529,7 @@ final class Generator
                 $steps = array_slice($times, -4);   // (the first steps: the prompts and the compiles)
                 $rate[$name] = count($steps) > 1 ? round($n * (count($steps) - 1) / ((end($steps) - $steps[0]) / 1e9), 1) : 0.0;
                 unset($g);
-            } catch (\Skein\DoesNotFitException | \RuntimeException | \ValueError $e) {
+            } catch (\Skein\DoesNotFitException | \RuntimeException | \Error $e) {
                 // (a candidate that does not hold the model or cannot run it is not a choice; any other failure is a bug and surfaces)
                 if (!$e instanceof \Skein\DoesNotFitException && !in_array($e->getCode(), [\Skein\E_UNSUPPORTED, \Skein\E_OUT_OF_MEMORY], true)) throw $e;
                 $rate[$name] = 0.0;   // (it does not hold the model, or cannot run it: not a choice)
@@ -658,7 +658,7 @@ final class Generator
             try {
                 $one = $per($probe(1));
                 break;
-            } catch (\ValueError $e) {
+            } catch (\Error $e) {
                 // (what the targets so far do not run: no target runs a step, or a value of it is too large for the device: the next target joins)
                 $tooLarge = $e instanceof \Skein\DoesNotFitException && ($e->breakdown['too_large'] ?? false);
                 if ($only === null || !$wider || !($e->getCode() === \Skein\E_UNSUPPORTED || $tooLarge)) throw $e;

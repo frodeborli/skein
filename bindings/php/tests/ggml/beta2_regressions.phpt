@@ -30,8 +30,9 @@ foreach (Skein\backends()['ggml'] as $name) {
         try {
             $got = array_map('S', $p->compute($g, array_intersect_key($in, $g->inputs)));
             $r = $got === $want ? 'as the reference' : 'DIFFERENT: ' . implode(' ', $got) . ' (the reference: ' . implode(' ', $want) . ')';
-        } catch (ValueError $e) {
-            $r = str_contains($e->getMessage(), 'cannot run this graph') ? 'as the reference' : 'ValueError: ' . $e->getMessage();   /* (declined: placement runs it elsewhere) */
+        } catch (Error $e) {   /* (declined: placement runs it elsewhere: an unsupported operation, Error with libskein's status as its code, not a ValueError) */
+            $declined = !$e instanceof ValueError && $e->getCode() === Skein\E_UNSUPPORTED && str_contains($e->getMessage(), 'cannot run this graph');
+            $r = $declined ? 'as the reference' : get_class($e) . ' (code ' . $e->getCode() . '): ' . $e->getMessage();
         }
         echo "$name: $what: $r\n";
     }
