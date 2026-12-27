@@ -61,7 +61,7 @@ function lt_run(string $backend, array $options, ?string $device): void
         }
     }
     echo $res['host'] === $res['device'] ? "results: identical bit for bit\n" : "results: DIFFER\n";
-    if ($mem['device'] > 0) echo "weights on the device: ", $mem['device'] - $mem['host'], " bytes fewer (E1: 256000)\n";
+    if ($mem['device'] > 0) echo "weights on the device: ", $mem['device'] - $mem['host'], " bytes more with E1 in device memory (cleanup 10: the plan reads that table where it is, it is the owner's: no copy of its 256000 bytes)\n";
     else echo "weights on the device: the backend does not say its plans' memory\n";
     // (cleanup 6) the option that kept the tables on the device is gone: refused
     try { (new Project(backend: $backend, options: ['lookup_tables' => 'device'] + $options))->compute($g, $in); echo "lookup_tables: accepted\n"; }

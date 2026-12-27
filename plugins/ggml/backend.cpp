@@ -712,6 +712,8 @@ struct GT {
 	std::shared_ptr<std::vector<uint8_t>> host;
 	uint64_t serial = 0;    /* (never reused, as its address is: what names a weight converted from its host copy) */
 	uint64_t wver = 0;      /* (0.1.0-beta2) its writes so far (gt_written()): a plan that copied it as a weight copies it again when this moved */
+	int pins = 0;          /* (cleanup 10) plans that read it in place as a weight: its memory outlives its owner's release (dead) until they are gone */
+	bool dead = false;      /* its owner let go while pinned: no longer found (gt_live), freed by the last gt_unpin() */
 	bool zero = false;      /* (ternary round 2) its values are zeros, as a plan's constant output wrote them (a Generator's states reset): in either layout, so a
 	                         * plan that reads it in another one takes it without turning it around (48 transposes, 96 stream synchronisations a
 	                         * prefill of the 27B). Any other write clears it (gt_written()) */
@@ -735,11 +737,9 @@ constexpr size_t POOL_MAX = (size_t)256 << 20;
 std::multimap<std::pair<int, size_t>, ggml_backend_buffer_t> pool;
 size_t pooled = 0;
 
-void gt_deleter(DLManagedTensorVersioned *m)
+/* the memory of g and g itself (its owner let go, and no plan reads it in place any more) */
+void gt_destroy(GT *g)
 {
-	std::lock_guard<std::recursive_mutex> lk(g_mu);
-	GT *g = (GT *)m->manager_ctx;
-	gt_wait(g);   /* (a run in flight reads or writes it) */
 	{
 		std::lock_guard<std::mutex> lk(gt_mu);
 		gt_live.erase(g);
@@ -749,6 +749,27 @@ void gt_deleter(DLManagedTensorVersioned *m)
 	if (g->buf) ggml_backend_buffer_free(g->buf);
 	if (g->ctx) ggml_free(g->ctx);
 	delete g;
+}
+
+void gt_deleter(DLManagedTensorVersioned *m)
+{
+	std::lock_guard<std::recursive_mutex> lk(g_mu);
+	GT *g = (GT *)m->manager_ctx;
+	gt_wait(g);   /* (a run in flight reads or writes it) */
+	if (g->pins > 0) {   /* (cleanup 10) a plan reads it in place as a weight: the memory stays until the plan goes (gt_unpin()); no tensor finds it any more */
+		g->dead = true;
+		std::lock_guard<std::mutex> lk2(gt_mu);
+		gt_live.erase(g);
+		return;
+	}
+	gt_destroy(g);
+}
+
+/* a plan that read g in place goes: the last one frees what its owner let go of */
+void gt_unpin(GT *g)
+{
+	std::lock_guard<std::recursive_mutex> lk(g_mu);
+	if (--g->pins == 0 && g->dead) { gt_wait(g); gt_destroy(g); }
 }
 
 bool contiguous(const DLTensor &t);
@@ -924,6 +945,7 @@ sk_status g_tensor_reside(void *, const void *data, int where, uint64_t *bytes)
 	DevLock dl(g->dev);
 	std::lock_guard<std::recursive_mutex> lk(g_mu);
 	gt_wait(g);
+	if (g->pins > 0 && where != SK_RESIDE_DEVICE) return SK_OK;   /* (cleanup 10) a plan reads it in place as a weight: it stays on the device */
 	if (where == SK_RESIDE_DEVICE) {
 		size_t n = g->kept.size();
 		if (!gt_home(g)) return fail(SK_E_OUT_OF_MEMORY, "ggml: no memory on %s to bring a state back (%zu bytes)", devs[g->dev].name.c_str(), n);
@@ -1381,6 +1403,8 @@ struct Plan {
 	 * when a run or a copy wrote it since (a training step's parameters, updated in place, then read by another plan: it read the first values) */
 	struct DevParam { GT *g; ggml_tensor *w; uint64_t ver; };
 	std::vector<DevParam> dev_params;
+	std::set<const ggml_tensor *> pinned_w;   /* (cleanup 10) the weights of it bound in place: the owner's memory, not counted as the plan's (plan_need()) */
+	std::vector<GT *> pinned;   /* (cleanup 10) the captured device tensors of this plan's device that its weights are, bound where they are (pins held until it goes) */
 	std::map<ggml_tensor *, std::string> wkey;   /* weights that other plans may have made already: what they are made of (a captured tensor, how) */
 	std::map<ggml_tensor *, std::vector<int32_t>> wjoined;   /* weights that are captured tensors (their slots) as they are, one after another (Tr::join_products()) */
 	std::vector<std::shared_ptr<struct WBuf>> held;   /* the weight memory of the plans whose weights this one uses, and its own */
@@ -1409,6 +1433,7 @@ struct Plan {
 		for (ggml_backend_buffer_t b : lbufs) ggml_backend_buffer_free(b);
 		if (lctx) ggml_free(lctx);
 		if (wctx) ggml_free(wctx);
+		for (GT *g : pinned) gt_unpin(g);   /* (after the weights that name its memory are gone) */
 		if (xctx) ggml_free(xctx);
 	}
 };
@@ -9328,6 +9353,7 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 		if (ev->e) {
 			ggml_backend_event_record(ev->e, pl->be);
 			for (InSpec &is : pl->ins) if (GT *g = gt_of(inputs[is.index])) g->ev_r = ev;
+			for (GT *g : pl->pinned) g->ev_r = ev;   /* (cleanup 10) weights read in place: a write waits for this run) */
 			for (size_t k = 0; k < pl->outs.size(); k++) if (GT *g = gt_of(outputs[k])) g->ev = ev;
 			xf.pending = false;
 			xf.keep.clear();
@@ -10104,6 +10130,25 @@ static sk_status compile_back(std::unique_ptr<Plan> &pl)
 			fprintf(stderr, "weights read in place %.1f MiB, copied %.1f MiB (%.1f MiB of them not from a mapped file)\n", in / 1048576.0, out / 1048576.0, nofile / 1048576.0);
 		}
 	}
+	/* (cleanup 10) a weight that is a captured tensor of this plan's own device, as the plan wants it (the same type and bytes, contiguous, plainly
+	 * laid out), is read where it is: no copy of it next to the owner's (a table moved to the card before the model was made was held twice: 296.8 MB
+	 * of 593.5 for qwen3-0.6b's embedding, any weight handed in resident was). The plan pins its memory (GT::pins) so that the owner's release
+	 * cannot free it under the plan, and a deferred run holds its event on it (ev_r), so that a write waits for the run. Another device's tensor, a
+	 * strided one, another layout or type: copied as before (dev_params) */
+	if (p->params) {
+		for (auto &wp : pl->wparams) {
+			ggml_tensor *w = wp.second;
+			const DLManagedTensorVersioned *t = p->params[wp.first];
+			if (!t || w->data || w->view_src || shared.count(w) || in_place_w.count(w) || t->dl_tensor.byte_offset || !contiguous(t->dl_tensor)) continue;
+			GT *g = gt_of(t);
+			if (!g || g->dev != pl->dev || g->layout != LAYOUT_PLAIN || g->away || !g->t->data || g->t->type != w->type || ggml_nbytes(g->t) != ggml_nbytes(w) || !ggml_is_contiguous(g->t)) continue;
+			w->data = g->t->data; w->buffer = g->t->buffer;
+			g->pins++;
+			pl->pinned.push_back(g);
+			pl->pinned_w.insert(w);
+			in_place_w.insert(w);
+		}
+	}
 	std::vector<ggml_tensor *> own_t;   /* the weights this plan places on the device itself */
 	for (ggml_tensor *t = ggml_get_first_tensor(pl->wctx); t; t = ggml_get_next_tensor(pl->wctx, t)) if (!t->data && !t->view_src) own_t.push_back(t);
 	bool any_own = !own_t.empty();
@@ -10184,7 +10229,7 @@ static sk_status compile_back(std::unique_ptr<Plan> &pl)
 	for (auto &wp : pl->wparams) {
 		const DLManagedTensorVersioned *t = p->params ? p->params[wp.first] : nullptr;
 		GT *gt = t ? gt_of(t) : nullptr;
-		if (gt && (gt->dev == pl->dev || (gt->layout == LAYOUT_PLAIN && gt->t->type == wp.second->type && ggml_nbytes(gt->t) == ggml_nbytes(wp.second) && contiguous(t->dl_tensor))))
+		if (gt && !in_place_w.count(wp.second) && (gt->dev == pl->dev || (gt->layout == LAYOUT_PLAIN && gt->t->type == wp.second->type && ggml_nbytes(gt->t) == ggml_nbytes(wp.second) && contiguous(t->dl_tensor))))
 			pl->dev_params.push_back({ gt, wp.second, gt->wver });   /* (a shared one too: this plan may run without its owner; another device's: through the host) */
 		if (shared.count(wp.second) || in_place_w.count(wp.second)) continue;
 		if (!t) return fail(SK_E_INVALID_ARGUMENT, "ggml: the plan needs the captured tensors (SK_BACKEND_CONST_PARAMS)");
@@ -10764,7 +10809,7 @@ uint64_t plan_need(const Plan *pl)
 	uint64_t b = plan_values(pl);   /* (not its temporaries: the pools hold them for every plan of the device, plan_temps(); plan_memory_kinds() reports them apart) */
 	for (ggml_context *c : { pl->wctx, pl->ictx })
 		for (ggml_tensor *t = c ? ggml_get_first_tensor(c) : nullptr; t; t = ggml_get_next_tensor(c, t)) {
-			if (t->data == lazy_mark) continue;
+			if (t->data == lazy_mark || pl->pinned_w.count(t)) continue;
 			/* (widen round 13) what the tensor takes in its buffer (padded_size()) */
 			if (t->buffer) b += padded_size(ggml_backend_buffer_get_type(t->buffer), t);
 			else if (pl->begun && pl->be) b += padded_size(ggml_backend_get_default_buffer_type(pl->be), t);   /* (views too: a view has its source's buffer once that is allocated, and is counted above) */   /* (decision 45: a plan begun, its tensors in no buffer yet: as the device's buffer will hold them) */
@@ -11051,7 +11096,7 @@ sk_status g_plan_memory_kinds(void *, void *plan, sk_plan_memory *out)
 	 * aside, which is atomic) */
 	thread_local std::vector<uint64_t> ids, bytes, drop, host;   /* (valid until this thread's next call) */
 	uint64_t w = 0;
-	if (pl->wctx) for (ggml_tensor *t = ggml_get_first_tensor(pl->wctx); t; t = ggml_get_next_tensor(pl->wctx, t)) if (t->data != lazy_mark) w += ggml_nbytes(t);
+	if (pl->wctx) for (ggml_tensor *t = ggml_get_first_tensor(pl->wctx); t; t = ggml_get_next_tensor(pl->wctx, t)) if (t->data != lazy_mark && !pl->pinned_w.count(t)) w += ggml_nbytes(t);   /* (cleanup 10: a weight read in the owner's tensor is the owner's) */
 	out->device = devs[pl->dev].name.c_str();
 	out->weights = w;
 	out->working = plan_need(pl) - w;

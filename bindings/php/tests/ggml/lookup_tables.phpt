@@ -25,7 +25,7 @@ foreach (Skein\backends()['ggml'] as $d) {
     $prev = $o;
 }
 if (!$ran) {   // (no device with memory of its own: the expected lines, so that the test says the same on every machine)
-    echo "1 table on the host: 1000 x 64 Float32, 256000 bytes, its rows as the runs read them\nexplain: E1 in host memory\nexplain: E2 with the work (also read otherwise)\nexplain: E3 with the work (computed indices)\n0 tables on the host with E1 in device memory; explain says so\nresults: identical bit for bit\nweights on the device: 256000 bytes fewer (E1: 256000)\nlookup_tables: ValueError naming it\nindices on the device: the same\nValueError: take(): index 1000 is out of range for an axis of 1000\nquantised: 1 table on the host: 1000 x 64 Q8_0, 68000 bytes, 12 rows read, 1536 bytes sent (Float16 rows)\nquantised: the table also read by a product stays with the work\nquantised: as the reference bit for bit\n";
+    echo "1 table on the host: 1000 x 64 Float32, 256000 bytes, its rows as the runs read them\nexplain: E1 in host memory\nexplain: E2 with the work (also read otherwise)\nexplain: E3 with the work (computed indices)\n0 tables on the host with E1 in device memory; explain says so\nresults: identical bit for bit\nweights on the device: 0 bytes more with E1 in device memory (cleanup 10: the plan reads that table where it is, it is the owner's: no copy of its 256000 bytes)\nlookup_tables: ValueError naming it\nindices on the device: the same\nValueError: take(): index 1000 is out of range for an axis of 1000\nquantised: 1 table on the host: 1000 x 64 Q8_0, 68000 bytes, 12 rows read, 1536 bytes sent (Float16 rows)\nquantised: the table also read by a product stays with the work\nquantised: as the reference bit for bit\n";
 }
 // the CPU: host memory, no front (nothing to keep out)
 $p = new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0']);
@@ -60,7 +60,7 @@ explain: E2 with the work (also read otherwise)
 explain: E3 with the work (computed indices)
 0 tables on the host with E1 in device memory; explain says so
 results: identical bit for bit
-weights on the device: 256000 bytes fewer (E1: 256000)
+weights on the device: 0 bytes more with E1 in device memory (cleanup 10: the plan reads that table where it is, it is the owner's: no copy of its 256000 bytes)
 lookup_tables: ValueError naming it
 indices on the device: the same
 ValueError: take(): index 1000 is out of range for an axis of 1000
