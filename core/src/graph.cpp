@@ -4012,6 +4012,66 @@ static sk_status run_reference(RunPrep &rp, DLManagedTensorVersioned **outs)
 	return reference_backend.run(nullptr, plan, params.data(), ins.data(), rb->scalars.data(), outs);
 }
 
+/* ---- residency (docs/design/residency.md): a host tensor a plan on a device reads (or writes) in every run, run after run, is better off there ----
+ * The ledger notes, per run of a plan on a device, the caller's host tensors it was bound to (as inputs, or as destinations the backend wrote); a tensor
+ * seen in two runs of the same plan in a row, large enough to be a transfer and not a call, is promoted: sk_residency_take() hands the binding (which
+ * knows the tensor's object) the device it should move to. Nothing is moved here: the caller's buffer is the caller's. */
+namespace {
+const uint64_t RES_MIN_BYTES = 64 * 1024;   /* below it a crossing is a call, not a cost (a counter, a scalar, a batch of ids) */
+struct ResEntry { const Compiled *plan; uint64_t run; int streak; sk_context *ctx; };
+struct ResPromo { uintptr_t p; sk_context *ctx; DLDevice dev; };
+std::mutex res_mu;
+std::unordered_map<uintptr_t, ResEntry> res_ledger;
+std::vector<ResPromo> res_promos;
+bool res_whole_host(const DLTensor &t, uint64_t *bytes)
+{
+	if (!device_is_host(t.device) || t.byte_offset || !t.data) return false;
+	uint64_t n = 1, stride = 1;
+	for (int d = t.ndim - 1; d >= 0; d--) {
+		if (t.strides && t.shape[d] > 1 && t.strides[d] != (int64_t)stride) return false;
+		stride *= (uint64_t)t.shape[d];
+		n *= (uint64_t)t.shape[d];
+	}
+	*bytes = (n * t.dtype.bits + 7) / 8;
+	return true;
+}
+void residency_note(const RunPrep &rp, DLManagedTensorVersioned *const *dst, uint32_t nc, const std::vector<DLManagedTensorVersioned *> &moved)
+{
+	const Compiled *c = rp.c.get();
+	if (c->dev_type < 0 || device_is_host(DLDevice{ (DLDeviceType)c->dev_type, c->dev_id }) || !moved.empty()) return;
+	const uint64_t run = c->runs.load();
+	auto note = [&](const DLManagedTensorVersioned *t) {
+		uint64_t bytes;
+		if (!t || !res_whole_host(t->dl_tensor, &bytes) || bytes < RES_MIN_BYTES) return;
+		const uintptr_t p = (uintptr_t)t->dl_tensor.data;
+		ResEntry &e = res_ledger[p];
+		if (e.plan == c && e.ctx == rp.ctx && e.run + 1 == run) { if (e.streak < 1000000 && ++e.streak >= 2) res_promos.push_back({ p, rp.ctx, DLDevice{ (DLDeviceType)c->dev_type, c->dev_id } }); }
+		else if (e.plan == c && e.ctx == rp.ctx && e.run == run) { /* the same run twice (an input bound to two names) */ }
+		else e.streak = 1;
+		e.plan = c; e.run = run; e.ctx = rp.ctx;
+	};
+	std::lock_guard<std::mutex> l(res_mu);
+	if (res_ledger.size() > 4096) res_ledger.clear();
+	if (res_promos.size() > 256) res_promos.clear();
+	for (const DLManagedTensorVersioned *in : rp.ins) note(in);
+	if (dst) for (uint32_t i = 0; i < nc; i++) note(dst[i]);
+}
+}
+extern "C" SK_API size_t sk_residency_take(sk_context *ctx, const DLManagedTensorVersioned *const *tensors, size_t n, DLDevice *out)
+{
+	size_t got = 0;
+	std::lock_guard<std::mutex> l(res_mu);
+	for (size_t i = 0; i < n; i++) {
+		out[i].device_type = (DLDeviceType)0;
+		out[i].device_id = 0;
+		if (!tensors[i] || res_promos.empty()) continue;
+		const uintptr_t p = (uintptr_t)tensors[i]->dl_tensor.data;
+		for (size_t k = 0; k < res_promos.size(); k++)
+			if (res_promos[k].p == p && res_promos[k].ctx == ctx) { out[i] = res_promos[k].dev; res_promos.erase(res_promos.begin() + (long)k); got++; break; }
+	}
+	return got;
+}
+
 sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorVersioned **outs, bool *wrote)
 {
 	Compiled *c = rp.c.get();
@@ -4065,6 +4125,7 @@ sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorV
 	else
 	st = c->be->b.run(c->be->b.state, c->plan, rp.params.data(), rp.ins.data(), rp.b->scalars.data(), outs);
 	if (st == SK_OK) { c->runs++; if (!rp.defer) c->run_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tr).count(); }   /* (a deferred run's time is not its work's) */
+	if (st == SK_OK && !builtin) residency_note(rp, *wrote ? dst : nullptr, nc, moved);
 	if (st == SK_E_UNSUPPORTED && !builtin) {
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "run: backend '%s' does not run this (%s); the reference backend instead\n", c->be->name.c_str(), last_error()->message);
 		/* (compiler 4) the reference backend computes in host memory, every value in 8 bytes an element (16 complex): an input in device memory it

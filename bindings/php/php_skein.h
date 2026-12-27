@@ -172,7 +172,9 @@ typedef struct {
 } ps_buffers4_api;
 extern ps_buffers4_api ps_b4;
 zend_result ps_buffer_host_copy(zend_object *buffer, void **data, void (**dtor)(void *));
-void ps_tensor_written(zend_object *tensor);   /* a run or a copy wrote the tensor's memory: its buffer's host copy is stale */
+void ps_tensor_written(zend_object *tensor);
+void ps_residency_rshutdown(void);
+void ps_tensor_promote(zend_object *tensor, const DLDevice *dev);   /* (residency) a host Tensor a plan on a device crosses with in every run: its memory becomes the device's */   /* a run or a copy wrote the tensor's memory: its buffer's host copy is stale */
 /* the host copies made and the uploads of PHP writes (this process): for explain() */
 typedef struct { uint64_t downloads, download_bytes, uploads, upload_bytes; } ps_host_counts;
 ps_host_counts ps_host_counts_get(void);

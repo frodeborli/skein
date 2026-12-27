@@ -461,6 +461,23 @@ out:
 			if (Z_TYPE_P(bv) == IS_OBJECT && buffers_is_tensor(Z_OBJ_P(bv))) ps_tensor_written(Z_OBJ_P(bv));
 		} ZEND_HASH_FOREACH_END();
 	}
+	if (job && !PSG(defer_runs) && !EG(exception)) {   /* (residency: the run is done, its tensors the caller's again) */
+		const DLManagedTensorVersioned *ts[64];
+		zend_object *os[64];
+		DLDevice ds[64];
+		size_t n = 0;
+		uint32_t i = 0;
+		zval *bv;
+
+		if (bindings) ZEND_HASH_FOREACH_VAL(bindings, bv) {
+			ZVAL_DEREF(bv);
+			if (i < ri.n && n < 64 && ri.b[i].value.kind == SK_OPERAND_TENSOR) { ts[n] = ri.b[i].value.u.tensor; os[n++] = Z_OBJ_P(bv); }
+			i++;
+		} ZEND_HASH_FOREACH_END();
+		if (dst) for (i = 0; i < nreq && n < 64; i++) if (into[i]) { ts[n] = &dst[i].m; os[n++] = into[i]; }
+		if (n && sk_residency_take(ps_ctx(), ts, n, ds))
+			for (size_t q = 0; q < n; q++) if (ds[q].device_type) ps_tensor_promote(os[q], &ds[q]);
+	}
 	run_inputs_free(&ri);
 	if (withp) zend_array_release(withp);
 	if (dst) efree(dst);

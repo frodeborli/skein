@@ -100,6 +100,7 @@ static void captured_deleter(DLManagedTensorVersioned *m)
 
 void ps_snapshots_rshutdown(void)
 {
+	ps_residency_rshutdown();
 	PSG(snapshots_on) = false;
 	zend_hash_destroy(&PSG(snapshots));
 	ps_devbufs_rshutdown();
@@ -440,6 +441,45 @@ void ps_tensor_written(zend_object *tensor)
 	if (!ps_b4.invalidate) return;
 	if (buffers_tensor_get_info(tensor, &ti) == FAILURE) { zend_clear_exception(); return; }
 	ps_b4.invalidate(ti.buffer);
+}
+
+/* (residency) libskein found this host Tensor read or written by a plan on a device in run after run (sk_residency_take: it went by the data's
+ * address, which a new tensor of the same size can have after the old one is freed, a batch every step). So the first time it is only held here
+ * (the object stays alive, its address is not given out again), and the run after that, where libskein finds it again, it is the same Tensor: its
+ * memory becomes the device's (the object stays, its buffer is the device's; PHP reads go through the buffer's host copy). Not a Tensor an
+ * expression captured (its plan may read the host memory where it is), not one whose buffer anything else holds (buffers_tensor_rehome() says
+ * so), and nothing if the device has no room or no class here: it stays where it is */
+extern zend_object *(*ps_device_object)(const DLDevice *d);
+#define RES_PENDING 16
+static zend_object *res_pending[RES_PENDING];
+
+void ps_residency_rshutdown(void)
+{
+	for (int i = 0; i < RES_PENDING; i++) if (res_pending[i]) { OBJ_RELEASE(res_pending[i]); res_pending[i] = NULL; }
+}
+
+void ps_tensor_promote(zend_object *tensor, const DLDevice *dev)
+{
+	zend_object *dev_obj, *there;
+	int free_slot = -1;
+
+	if (zend_hash_index_find(&PSG(leaves), PKEY(tensor)) || (PSG(snapshots_on) && zend_hash_index_find(&PSG(snapshots), PKEY(tensor)))) return;
+	for (int i = 0; i < RES_PENDING; i++) {
+		if (res_pending[i] == tensor) { free_slot = -2; OBJ_RELEASE(tensor); res_pending[i] = NULL; break; }
+		if (!res_pending[i] && free_slot < 0) free_slot = i;
+	}
+	if (free_slot != -2) {   /* the first time: held until libskein finds it again */
+		if (free_slot < 0) { free_slot = 0; OBJ_RELEASE(res_pending[0]); }
+		GC_ADDREF(tensor);
+		res_pending[free_slot] = tensor;
+		return;
+	}
+	if (!ps_device_object || !(dev_obj = ps_device_object(dev))) return;
+	there = buffers_tensor_to(tensor, dev_obj);
+	OBJ_RELEASE(dev_obj);
+	if (!there) { zend_clear_exception(); return; }
+	(void)buffers_tensor_rehome(tensor, there);
+	OBJ_RELEASE(there);
 }
 
 typedef struct { DLManagedTensorVersioned m; int64_t shape[SK_MAX_NDIM], strides[SK_MAX_NDIM]; sk_expr *e; } leaf_view;
