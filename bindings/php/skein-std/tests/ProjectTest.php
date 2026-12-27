@@ -589,8 +589,10 @@ t('project: arranging weighs the costs per round: a model that runs once per rou
         $q = new Project([$gpu[0]], prefer: 'accuracy');
         if ($n === 'chat') { $gq = new Skein\models\Generator($q->load($dirs['chat'], 'chat', 'interactive'), 512, ['backend' => 'ggml', 'device' => $gpu[0]]); project_tokens($gq, [9707, 11, 1879], 1); }
         else { $eq = load($dirs['encoder'])->forward(512); $q->add($eq, name: 'encoder', backend: 'ggml', options: ['device' => $gpu[0]]); $q->compute($eq, $in, 'logits'); }
-        $r = array_values($q->memory()['graphs'])[0]['memory']["ggml:$gpu[0]"] ?? [];
-        $alone[$n] = (int)($r['weights'] ?? 0) + (int)($r['state'] ?? 0);
+        // (every graph of the model: its name is its identity in the project, and a Generator's zero-state and padded piece graphs carry it too, listed
+        // in no fixed order: the first is not the step graph, which holds the weights)
+        $alone[$n] = 0;
+        foreach ($q->memory()['graphs'] as $h) if ($h['name'] === $n) $alone[$n] += (int)($h['memory']["ggml:$gpu[0]"]['weights'] ?? 0) + (int)($h['memory']["ggml:$gpu[0]"]['state'] ?? 0);
         unset($gq, $eq, $q);
     }
     check(min($alone) > 0, 'measured alone: ' . json_encode($alone));
