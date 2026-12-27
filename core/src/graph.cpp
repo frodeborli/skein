@@ -1140,11 +1140,7 @@ void plans_clear(sk_context *ctx)
 }
 
 /* (cleanup 12) the cache does not hold plans: a plan lives as long as the graphs that use it, and goes with the last of them (its weights, the tensors
- * it captured, its device memory). Nothing cached is left to free when a compile runs out of device memory: false */
-bool plans_trim(sk_context *)
-{
-	return false;
-}
+ * it captured, its device memory) */
 
 static void tensor_identity(std::string &k, const DLManagedTensorVersioned *m)
 {
@@ -4095,13 +4091,9 @@ SK_API void sk_graph_release(sk_graph *g)
 	if (!g || g->rc.fetch_sub(1) != 1) return;
 	project_forget_recipe(g);
 	project_forget(g);
-	bool model = !g->proj_name.empty();   /* (round 100: in the default project too, where g->project is null: a dropped Generator's model kept its
-	                                        * weights on the device through the cached plan until a compile ran out of memory) */
 	if (g->project) sk_project_release(g->project);
 	hits_clear(g);
 	g->cache.clear();
-	if (model) plans_trim(g->ctx);   /* (a named model of a project (or the default one) gone: the cached plans no graph uses go, and the device memory they hold. Not for
-	                                  * every graph of a project: round 60, where a project runs every graph, a Graph made per call compiled each time) */
 	for (sk_expr *e : g->outs) release(e);
 	for (sk_expr *e : g->ins) release(e);
 	sk_context *ctx = g->ctx;

@@ -270,7 +270,7 @@ struct sk_graph {
 		bool any_shape = false;                  /* the plan is not per shape (the backend's plan of the symbolic program): the key's sizes are not compared */
 		std::vector<const DLManagedTensorVersioned *> params;
 		sk::Bound *eb = nullptr;                 /* (owned by cache: the list is cleared wherever a Bound of it is replaced or freed) */
-		std::weak_ptr<sk::Compiled> c;           /* (not held: plans_trim() frees a plan only its cache holds) */
+		std::weak_ptr<sk::Compiled> c;           /* (not held: the plan lives as long as the graphs that use it) */
 	};
 	std::vector<Hit> hits;                     /* most recent last; at most 64 */
 	std::vector<uint32_t> last_req;            /* the outputs the last run computed (placement() reports that run's plan) */

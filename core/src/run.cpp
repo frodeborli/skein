@@ -2078,7 +2078,7 @@ void compile_loop()
 		clear_error();
 		sk_status st;
 		/* (as sk_run's: the plans of graphs that are gone freed, an idle model's weights moved off, a few times at most) */
-		for (int tries = 0; (st = prepare(g, t->binds.data(), t->binds.size(), t->req, j->rp)) == SK_E_OUT_OF_MEMORY && tries < 4 && (plans_trim(g->ctx) || project_make_room(g)); tries++) j->rp = RunPrep();
+		for (int tries = 0; (st = prepare(g, t->binds.data(), t->binds.size(), t->req, j->rp)) == SK_E_OUT_OF_MEMORY && tries < 4 && project_make_room(g); tries++) j->rp = RunPrep();
 		if (st != SK_OK) { st = project_compile_failed(g, st); j->rp = RunPrep(); }
 		tl_hint_sink = nullptr;
 		{
@@ -2258,7 +2258,7 @@ SK_API sk_status sk_graph_compile(sk_graph *g, const sk_binding *inputs, size_t 
 	RunPrep rp;
 	sk_status st;
 	/* (as sk_run's: the plans of graphs that are gone freed, an idle model's weights moved off, a few times at most) */
-	for (int tries = 0; (st = prepare(g, inputs, ninputs, req, rp)) == SK_E_OUT_OF_MEMORY && tries < 4 && (plans_trim(g->ctx) || project_make_room(g)); tries++) rp = RunPrep();
+	for (int tries = 0; (st = prepare(g, inputs, ninputs, req, rp)) == SK_E_OUT_OF_MEMORY && tries < 4 && project_make_room(g); tries++) rp = RunPrep();
 	return st == SK_OK ? SK_OK : project_compile_failed(g, st);
 }
 
@@ -2437,7 +2437,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 		return SK_OK;
 	}
 	if (!j->rp.c) {
-		for (int tries = 0; (st = prepare(g, inputs, ninputs, req, j->rp)) == SK_E_OUT_OF_MEMORY && tries < 4 && (plans_trim(g->ctx) || project_make_room(g)); tries++) j->rp = RunPrep();
+		for (int tries = 0; (st = prepare(g, inputs, ninputs, req, j->rp)) == SK_E_OUT_OF_MEMORY && tries < 4 && project_make_room(g); tries++) j->rp = RunPrep();
 		if (st != SK_OK) { st = project_compile_failed(g, st); j->rp = RunPrep(); job_free(j); return st; }
 	}
 	j->rp.defer = min_ns == INT64_MAX && opts && opts->struct_size >= offsetof(sk_run_options, flags) + sizeof(uint32_t) && (opts->flags & SK_RUN_DEFER);

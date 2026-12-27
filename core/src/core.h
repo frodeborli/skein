@@ -312,7 +312,6 @@ struct sk_context {
 
 namespace sk {
 void plans_clear(sk_context *ctx);
-bool plans_trim(sk_context *ctx);   /* frees the cached plans no graph uses (a compile out of device memory) */
 /* the context whose hint function receives plugins' log messages on this thread (set for the duration of sk_run()) */
 extern thread_local sk_context *tl_hint_ctx;
 /* (compiler 4, item ii) set on libskein's compile thread: hints (host_log, hint()) are collected there, and the caller's thread gives them to its
