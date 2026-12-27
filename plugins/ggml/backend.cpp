@@ -6916,7 +6916,12 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		};
 		ggml_tensor *rows = aux_of(AUX_VL_ROWS);
 		auto write = [&](int j, ggml_tensor *pool) {   /* the N tokens' keys (values) into the pool, as rows of D * Hk (positions) or D (heads) */
-			ggml_tensor *x = cont(O(j).t);   /* [Hk * D, N, 1] */
+			/* (a Float32 key or value cast to a Float16 pool, the cast read by nothing else: set_rows converts it, no copy node, as the slot path's
+			 * write below. The 8B's pass of one token launched 72 such copies, two a layer) */
+			const sk_step &c = p->steps[s.operands[j]];
+			const bool as_f32_src = c.kind == SK_STEP_OP && c.op == SKOP_CAST && c.dtype == SK_FLOAT16 && uses[s.operands[j]] == 1 && p->steps[c.operands[0]].dtype == SK_FLOAT32
+				&& st(j + 2).dtype == SK_FLOAT16 && v[c.operands[0]].t && v[c.operands[0]].t->type == GGML_TYPE_F32 && !getenv("SKEIN_GGML_SLOT_CAST_COPY");
+			ggml_tensor *x = cont(as_f32_src ? v[c.operands[0]].t : O(j).t);   /* [Hk * D, N, 1] */
 			ggml_tensor *src = bypos ? ggml_reshape_2d(g, x, D * Hk, N) : ggml_reshape_2d(g, x, D, Hk * N);
 			ggml_tensor *a = bypos ? ggml_reshape_2d(g, pool, D * Hk, MAX * S) : ggml_reshape_2d(g, pool, D, Hk * MAX * S);
 			ggml_tensor *r = runs(ggml_set_rows(g, a, (src->type == GGML_TYPE_F16 && a->type == GGML_TYPE_F16) || src->type == GGML_TYPE_F32 ? src : f32(src), rows));
@@ -6938,6 +6943,14 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				pl->own_ops = true;
 				return ggml_reshape_2d(g, ggml_custom_4d(g, GGML_TYPE_F32, D * H, T, B, 1, args, 4, own_op_cpu, 1, &pl->ad_ops.back()), D * H, T * B);
 			};
+			if (N == 1) {   /* (a pass of one token: one decode row, the token's own; no gathers, no blocks, no output rows to place: the 8B's
+			                 * pass of one token launched 7 more nodes a layer than the slot path's step, 4.4 ms a token against 4.1) */
+				od = own(qa, 1, 1, aux_of(AUX_VL_DSP));
+				res[i] = { { as_dt(ggml_reshape_4d(g, od, D * H, N, 1, 1), dt), dt }, { ggml_reshape_4d(g, kc, O(3).t->ne[0], O(3).t->ne[1], O(3).t->ne[2], O(3).t->ne[3]), st(3).dtype },
+					{ ggml_reshape_4d(g, vc, O(4).t->ne[0], O(4).t->ne[1], O(4).t->ne[2], O(4).t->ne[3]), st(4).dtype } };
+				for (InSpec &is : pl->ins) if (is.step == s.operands[3] || is.step == s.operands[4]) is.alias_target = true;
+				return true;
+			}
 			od = own(ggml_get_rows(g, qa, aux_of(AUX_VL_DIDX)), 1, DR, aux_of(AUX_VL_DSP));
 			ggml_tensor *pq = ggml_get_rows(g, qa, aux_of(AUX_VL_PIDX));
 			op2 = own(pq, VB, NB, aux_of(AUX_VL_PSP));
