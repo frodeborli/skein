@@ -6909,6 +6909,12 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			               : kind == AUX_VL_FOUT ? ggml_new_tensor_1d(in, GGML_TYPE_I64, N)
 			               : kind == AUX_VL_PMASK ? fa_leaf(MAX, VB * NB, VB) : kind == AUX_VL_FMASK ? fa_leaf(MAX, N, N) : fa_leaf(MAX, DR, 1);
 			ggml_set_input(t);
+			/* (compiler 4) a plan of a count below its bound: its layers' output rows in the bound plan's (rows of each pass are written before they are
+			 * read; the two plans never run at once). Each plan of a count held its own, [D * H, N + 1] Float32 a layer in its inputs' memory: the 8B's
+			 * 70 counts of a Generator's ladder held 19.5 GB of them */
+			if (kind == AUX_VL_ZERO && pl->from)
+				for (const Aux &x : pl->from->aux)
+					if (x.kind == AUX_VL_ZERO && x.row == row && x.t->ne[0] == t->ne[0] && x.t->ne[1] >= t->ne[1] && x.t->data) { t->data = x.t->data; t->buffer = x.t->buffer; break; }
 			Aux a; a.kind = kind; a.pos_step = s.operands[5]; a.slot_step = s.operands[6]; a.starts_step = s.operands[7]; a.t = t; a.T = VB; a.MAX = MAX; a.N = N; a.R = R; a.NB = NB; a.S = S; a.D = DR; a.fa_first = fa1;
 			a.hk = bypos ? 1 : Hk; a.bypos = bypos; a.window = w; a.row = row;
 			pl->aux.push_back(a);

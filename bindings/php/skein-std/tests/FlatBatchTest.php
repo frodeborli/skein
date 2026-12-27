@@ -159,6 +159,26 @@ t('flat batch (compiler 4, item 1+4): sequences ending at different steps leave 
     check($rows === array_sum($lens) && $passes <= max($lens) + 3, "$passes passes of $rows sequences for " . max($lens) . ' steps (6 sequences ending at 6 steps)');
 });
 
+// (compiler 4, regression) each plan of a count made from the bound's held its own output rows of the flat attention ([D * H, N + 1] Float32 a
+// layer, in its inputs' memory): a Generator's ladder of 70 counts on Qwen3-8B held 19.5 GB of them. They are the bound plan's now (its rows hold
+// a smaller count's; the two never run at once). Qwen2.5 0.5B (24 layers of 896): per count they would take 84 KiB a token, 2.6 GB for these
+t('flat batch (compiler 4, regression): the plans of a Generator\'s counts share the bound plan\'s output rows: prompts at 60 counts add a fraction of what rows of their own would take (ggml-cuda, nvidia-smi, Qwen2.5 0.5B)', function () {
+    $dir = rtrim(getenv('SKEIN_MODELS') ?: getenv('HOME') . '/models', '/') . '/qwen2.5-0.5b';
+    if (!in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true) || !is_dir($dir) || @shell_exec('command -v nvidia-smi') === null) { echo "     (skipped: it needs ggml-cuda, nvidia-smi and ~/models/qwen2.5-0.5b)\n"; return; }
+    ini_set('memory_limit', '-1');
+    $mine = function () { foreach (explode("\n", trim((string)shell_exec('nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits'))) as $l) { $f = array_map('trim', explode(',', $l)); if ((int)$f[0] === getmypid()) return (int)($f[1] ?? 0); } return 0; };
+    $m = load($dir, project: new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0']), slots: 4);
+    $g = new Skein\models\Generator($m, 2048, ['backend' => 'ggml', 'device' => 'ggml-cuda:0']);
+    $prompt = fn(int $n) => array_map(fn($i) => 100 + ($i * 37) % 5000, range(1, $n));
+    iterator_to_array($g->generate($prompt(5), 1), false);   // (the device's pools and libraries: held before the measurement)
+    $before = $mine();
+    $tokens = 0;
+    for ($n = 17; $n <= 961; $n += 16) { iterator_to_array($g->generate($prompt($n), 1), false); $tokens += $n + 16; }   // (a prompt pass at each count of 16 more)
+    $grew = $mine() - $before;
+    $own = (int)($tokens * 896 * 4 * 24 / 1048576);
+    check($grew < $own / 4, sprintf('prompts at 60 counts: the device memory grew by %d MiB (rows of their own: %d MiB)', $grew, $own));
+});
+
 // (compiler 4, item 1+4) prompts of any length make a bounded number of plans: with a bounded plan (llama-tiny on ggml-cpu) one for every count
 // above 1 and the count 1's; where the plans are per count (qwen3_5-tiny's gated delta rule on ggml-cpu: its decomposition needs the count) the
 // counts above 1 in steps of 16, each made once. After the first prompts no fusion pass, no kernel compiled and no plan made
