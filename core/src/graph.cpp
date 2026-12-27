@@ -2374,6 +2374,11 @@ static void pend(Pending &&e)
 		std::call_once(once, [] { atexit(retime_at_exit); });
 		if (getenv("SKEIN_TIMING") || getenv("SKEIN_FUSE_DEBUG")) fprintf(stderr, "%s on %s not timed while other runs run: the default kept, to be timed when none is\n", e.what.c_str(), e.device.c_str());
 		e.x = retain(const_cast<sk_expr *>(e.x));
+		/* (and its context: the measurement builds graphs in it. Released by its owner first (PHP's module shutdown releases the context, then
+		 * sk_shutdown() stops the timing), a measurement under way retained a freed context: heap-use-after-free under ASan, "corrupted
+		 * double-linked list" without; released by retime_one() once measured, inside the timing lock, so before the backends are shut down.
+		 * One never measured (the process ending) keeps it, reachable from the queue, as it keeps its node) */
+		if (e.x->ctx) sk_context_retain(e.x->ctx);
 		pends().q.push_back(std::move(e));
 	}
 	compile_thread_wake();
@@ -2615,7 +2620,9 @@ bool retime_one()
 		std::lock_guard<std::mutex> lk(g_kcost_mu);
 		g_kcost[e.key] = kc;
 	}
+	sk_context *ctx = e.x->ctx;
 	release(e.x);
+	if (ctx) sk_context_release(ctx);
 	std::lock_guard<std::mutex> l(pends().mu);
 	pends().keys.erase(e.key);
 	return !pends().q.empty();
