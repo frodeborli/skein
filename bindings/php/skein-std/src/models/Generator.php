@@ -955,7 +955,7 @@ final class Generator
                     $row[0] = 1;
                     $out["out.$k"] = new SetRows(new Input($k, $t->dtype, $shape), $slot, new Full($row, 0, $t->dtype));
                 }
-                $this->clearGraph = $this->model->addTo(new Graph($out), ['name' => $this->model->graphName() . ' clear'] + $this->where);
+                $this->clearGraph = $this->model->addTo(new Graph($out), $this->where);
             }
             $into = [];
             foreach ($this->state as $k => $t) $into["out.$k"] = $t;
@@ -1120,7 +1120,7 @@ final class Generator
 
     private function samplerGraph(bool $sorted): Graph
     {
-        return $this->samplerGs[(int)$sorted] ??= $this->model->addTo(Sampler::deviceGraph($this->model->vocabSize(), $sorted), ['name' => $this->model->graphName() . ' sampler'] + $this->where);
+        return $this->samplerGs[(int)$sorted] ??= $this->model->addTo(Sampler::deviceGraph($this->model->vocabSize(), $sorted), $this->where);
     }
 
     /** (round 96) the device sampler's run: the logits of $seq's last step on the device into token $next (host or device memory); its uniform number Sampler::uniform(seed, $counter) */
@@ -1415,7 +1415,7 @@ final class Generator
             // the run in flight there). (ternary round 2) Every model on a device, not only one in a project of its own: a copy per state
             // (128 on the 27B: two per layer) was a synchronous upload each, 128 of a prefill's 230 stream synchronisations
             $this->zeroGraph ??= $this->model->addTo(new Graph(array_map(fn(Tensor $t) => new Full($t->shape->toArray(), 0, $t->dtype), $this->state)),
-                ['name' => $this->model->graphName() . ' zero', 'backend' => $this->device instanceof \Skein\pjrt\Device ? 'pjrt' : ($this->device instanceof \Skein\node\Device ? 'node' : 'ggml'), 'options' => ['device' => $this->device->name]]);
+                ['backend' => $this->device instanceof \Skein\pjrt\Device ? 'pjrt' : ($this->device instanceof \Skein\node\Device ? 'node' : 'ggml'), 'options' => ['device' => $this->device->name]]);
             $this->project->computeInto($this->zeroGraph, $this->state, []);
             return;
         }
@@ -1465,10 +1465,9 @@ final class Generator
 
     /** (widen round 3) a graph run beside the step graph (an image prompt's): placed as it is, with the settings sync() gave the step graph
      * (numerics, the tuning's kernels; without them its numerics were the defaults', and a near-tie could give another token) */
-    private function side(Graph $g, ?string $part = null): Graph
+    private function side(Graph $g): Graph
     {
-        // ($part: a graph of its own beside the step graph, named for what it is: "chat piece 512", not a second "chat" in memory() and explain())
-        $g = $this->model->addTo($g, $part === null ? $this->where : ['name' => $this->model->graphName() . ' ' . $part] + $this->where);
+        $g = $this->model->addTo($g, $this->where);
         if ($this->applied && ($args = self::addArgs($this->applied))) $this->project->add($g, ...$args);
         return $g;
     }
@@ -1687,7 +1686,7 @@ final class Generator
                 // (a piece is one sequence's [1, s] tokens: batch 1. The plan sizes each value at its dimensions' maximum, so a bound of the slots
                 // planned a piece's values for slots x s tokens: 83 MB against 19.7 MB at 256 tokens with 4 slots of qwen3_5-tiny, and C = 64 on the
                 // 35B with 16 slots. The state pools are inputs as before; pieces of two prompts no longer coalesce into one pass)
-                $this->pgraph = $this->side($g->withDimensions(['batch' => 1, 'seq' => $this->seqBound]), 'piece ' . $this->chunk);
+                $this->pgraph = $this->side($g->withDimensions(['batch' => 1, 'seq' => $this->seqBound]));
             }
         }
         if ($this->pgraph !== null && $this->pieceListFor !== $this->chunk) {   // (the chunk changed: the list of its sizes; the compiled ones stay)
