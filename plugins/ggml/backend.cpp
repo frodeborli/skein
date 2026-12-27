@@ -3423,29 +3423,54 @@ bool Tr::argmax(uint32_t i)
  * host, the pool an input read by nothing else and written back by set_rows(pool, slots, ...): a recurrent state of a slot pool, zero for a sequence
  * that starts in its slot. The rows whose x equals k are filled in the pool before the run (SlotReset; the set_rows writes them anyway), and the where
  * is the take: no copy of the states per step (a select is a copy of both sides, of every row, every step) */
-bool Tr::slot_reset(uint32_t i)
+/* slot_reset's form, from the program alone (no translation: claims and check mode ask it too): step i is where(c, fill, take(pool, slots, 0)) as
+ * slot_reset takes it. chain (or null): the steps the plugin computes as one there, the where, the take and c's reshapes and equal; x and k: the
+ * equal's operands (the host input and the constant) */
+static bool reset_form(const sk_program *p, uint32_t i, std::vector<int32_t> *chain, int32_t *x_out = nullptr, int32_t *k_out = nullptr)
 {
 	auto at = [&](int32_t k) -> const sk_step & { return p->steps[k]; };
 	auto is = [&](int32_t k, int op) { return at(k).kind == SK_STEP_OP && at(k).op == op; };
 	const sk_step &s = p->steps[i];
-	if (check || s.noperands != 3) return false;
+	if (!is((int32_t)i, SKOP_WHERE) || s.noperands != 3) return false;
 	int32_t c = s.operands[0], fill = s.operands[1], tk = s.operands[2];
-	if (!is(fill, SKOP_CONSTANT) || at(fill).ndim != 0 || !is(tk, SKOP_TAKE) || at(tk).iv[0] != 0 || uses[tk] != 1 || !v[tk].t) return false;
+	if (!is(fill, SKOP_CONSTANT) || at(fill).ndim != 0 || !is(tk, SKOP_TAKE) || at(tk).iv[0] != 0) return false;
 	int32_t pool = at(tk).operands[0], slots = at(tk).operands[1];
 	const sk_step &ps = at(pool), &ss = at(slots);
-	if (ps.kind != SK_STEP_INPUT || uses[pool] != 2 || ss.ndim != 1 || !host_readable(p, slots) || ps.ndim < 1) return false;
+	if (ps.kind != SK_STEP_INPUT || ss.ndim != 1 || !host_readable(p, slots) || ps.ndim < 1) return false;
 	int64_t B = ss.dims[0];
 	const sk_step &cs = at(c);
 	if (cs.ndim < 1 || cs.dims[0] != B) return false;
 	for (int d = 1; d < cs.ndim; d++) if (cs.dims[d] != 1) return false;
-	while (is(c, SKOP_RESHAPE)) c = at(c).operands[0];
+	std::vector<int32_t> ch{ (int32_t)i, tk };
+	while (is(c, SKOP_RESHAPE)) { ch.push_back(c); c = at(c).operands[0]; }
 	if (!is(c, SKOP_EQUAL)) return false;
+	ch.push_back(c);
 	int32_t x = at(c).operands[0], k = at(c).operands[1];
 	if (is(x, SKOP_CONSTANT)) std::swap(x, k);
 	if (!is(k, SKOP_CONSTANT) || at(k).ndim != 0 || !host_readable(p, x) || at(x).ndim != 1 || at(x).dims[0] != B || (at(x).dtype != SK_INT64 && at(x).dtype != SK_INT32)) return false;
 	bool written = false;
 	for (uint32_t j = i + 1; j < p->nsteps && !written; j++) if (is((int32_t)j, SKOP_SET_ROWS) && at(j).operands[0] == pool && at(j).operands[1] == slots) written = true;
 	if (!written) return false;
+	if (chain) *chain = ch;
+	if (x_out) *x_out = x;
+	if (k_out) *k_out = k;
+	return true;
+}
+
+bool Tr::slot_reset(uint32_t i)
+{
+	const sk_step &s = p->steps[i];
+	std::vector<int32_t> chain;
+	int32_t x = -1, k = -1;
+	if (!reset_form(p, i, &chain, &x, &k)) return false;
+	/* (compiler 4, item 1+4) asked for its own steps (check mode): the where, the take and the condition are the plugin's, so that fusion leaves
+	 * them (a generated kernel had taken them: the state then a kernel's result, no slot pool for the slot kernels, the flat token batch's
+	 * convolution and gated delta rule ran as their decompositions on ggml-cuda) */
+	if (check) { for (int32_t q : chain) own_step(q); return false; }
+	const int32_t fill = s.operands[1], tk = s.operands[2], pool = p->steps[tk].operands[0], slots = p->steps[tk].operands[1];
+	if (uses[tk] != 1 || !v[tk].t || uses[pool] != 2) return false;
+	const sk_step &ps = p->steps[pool];
+	auto at = [&](int32_t q) -> const sk_step & { return p->steps[q]; };
 	ggml_tensor *leaf = nullptr;
 	for (InSpec &q : pl->ins) if (q.step == pool) leaf = q.leaf;
 	if (!leaf || (leaf->type != GGML_TYPE_F32 && leaf->type != GGML_TYPE_F16 && leaf->type != GGML_TYPE_BF16)) return false;
@@ -5176,12 +5201,17 @@ static bool varlen_pooled(const sk_program *p, uint32_t i, int j, char *why, siz
 	const sk_step &s = p->steps[i];
 	auto is = [&](int32_t k, int op) { return p->steps[k].kind == SK_STEP_OP && p->steps[k].op == op; };
 #ifdef SKEIN_GGML_CUDA_KERNELS
-	for (const Dev &d : devs) if (!d.cuda) NOC("%s over a flat token batch on %s: the decomposition (the plugin's kernels for it are ggml-cuda's)", s.op_name ? s.op_name : "?", d.name.c_str());
+	/* the device the program is asked about (core asks per device: compiler round 1); a program that names none, every device. (Every device
+	 * alone was never ggml-cuda: ggml-cpu is always one, so the flat batch's convolution and gated delta rule were decomposed on ggml-cuda) */
+	if (const int d = p->device ? dev_by_name(p->device) : -1; d >= 0) { if (!devs[d].cuda) NOC("%s over a flat token batch on %s: the decomposition (the plugin's kernels for it are ggml-cuda's)", s.op_name ? s.op_name : "?", devs[d].name.c_str()); }
+	else for (const Dev &d : devs) if (!d.cuda) NOC("%s over a flat token batch on %s: the decomposition (the plugin's kernels for it are ggml-cuda's)", s.op_name ? s.op_name : "?", d.name.c_str());
 #else
 	NOC("%s over a flat token batch: the decomposition (the plugin is built without its CUDA kernels)", s.op_name ? s.op_name : "?");
 #endif
 	int32_t tk = s.operands[j];
-	if (is(tk, SKOP_WHERE) && p->steps[tk].noperands == 3) tk = p->steps[tk].operands[2];
+	/* (a sequence that starts in its slot: where(positions == 0, 0, take(pool, slots)), which slot_reset makes the take, its rows zeroed before the
+	 * run; the slot kernels read the pool as it is, so no other where) */
+	if (is(tk, SKOP_WHERE)) { if (!reset_form(p, (uint32_t)tk, nullptr)) NOC("%s over a flat token batch: its state a where() that is not a slot's reset", s.op_name); tk = p->steps[tk].operands[2]; }
 	if (!is(tk, SKOP_TAKE) || p->steps[tk].iv[0] != 0) NOC("%s over a flat token batch: its state not taken from a slot pool", s.op_name);
 	const int32_t pool = p->steps[tk].operands[0], slots = p->steps[tk].operands[1];
 	if (p->steps[pool].kind != SK_STEP_INPUT || !host_readable(p, slots)) NOC("%s over a flat token batch: the pool must be an input and the slots read on the host", s.op_name);
@@ -5940,6 +5970,8 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				return true;
 			}
 		}
+		/* (compiler 4) check mode: the claim checked the form (as gated_delta_rule's) */
+		if (varlen && check) { ggml_tensor *o = ggml_new_tensor_4d(g, GGML_TYPE_F32, C, T, B, 1); res[i] = { { as_dt(o, xs.dtype), xs.dtype }, { O(1).t, ss.dtype } }; return true; }   /* (the new state as the old: the set_rows checks its shape) */
 #endif
 		if (s.noperands == 4) return no("causal_conv1d over a flat token batch: not in the form the slot kernel takes");
 		if (x0->type == s0->type && x0->type == GGML_TYPE_F16) {   /* the window in the dtype of x and the state: the new state is a part of it, exactly */
@@ -7258,7 +7290,9 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			int32_t k5 = s.operands[5], tk = k5;
 			const sk_step &w5 = p->steps[k5];
 			auto ones = [&](const sk_step &x, int from) { for (int d = from; d < x.ndim; d++) if (x.dims[d] != 1) return false; return true; };
-			if (w5.kind == SK_STEP_OP && w5.op == SKOP_WHERE && uses[k5] == 1 && ones(p->steps[w5.operands[0]], 1) && ones(p->steps[w5.operands[1]], 0)) tk = w5.operands[2];
+			/* (compiler 4) a where only as slot_reset made it (the take itself, the starting rows zeroed before the run): the slot kernel reads the pool
+			 * as it is, so any other where would be left out */
+			if (w5.kind == SK_STEP_OP && w5.op == SKOP_WHERE && uses[k5] == 1 && ones(p->steps[w5.operands[0]], 1) && ones(p->steps[w5.operands[1]], 0) && v[k5].t && v[k5].t == v[w5.operands[2]].t) tk = w5.operands[2];
 			const sk_step &t = p->steps[tk];
 			int32_t pool = t.kind == SK_STEP_OP && t.op == SKOP_TAKE && t.iv[0] == 0 && uses[tk] == 1 ? t.operands[0] : -1;
 			if (pool >= 0 && p->steps[pool].kind == SK_STEP_INPUT && (p->steps[pool].dtype == SK_FLOAT32 || p->steps[pool].dtype == SK_FLOAT16) && uses[pool] == 2) {
@@ -7299,6 +7333,9 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				return true;
 			}
 		}
+		/* (compiler 4) asked whether it translates (check mode: the pool's form above is looked for only when the plan is made): the claim checked
+		 * the form, so the results' shapes. This was never asked before the claim held on ggml-cuda (the program had every device) */
+		if (varlen && check) { ggml_tensor *o = ggml_new_tensor_4d(g, GGML_TYPE_F32, dv, Hv, T, B); res[i] = { { o, SK_FLOAT32 }, { O(5).t, ss.dtype } }; return true; }
 #endif
 		if (s.noperands == 7) return no("gated_delta_rule over a flat token batch: not in the form the slot kernel takes");
 		const int st_dt = ss.dtype == SK_FLOAT16 ? SK_FLOAT16 : SK_FLOAT32;

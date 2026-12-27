@@ -1,5 +1,5 @@
 --TEST--
-ggml (compiler 4, item 1+4): gated_delta_rule, causal_conv1d and attention_kv of a flat token batch over slot pools, as a model's flat decoder writes them (the state taken from its pool, zero for a sequence at position 0, written back with set_rows), equal the reference backend's; on ggml-cuda each runs as the plugin's own kernel (no decomposition)
+ggml (compiler 4, item 1+4): gated_delta_rule, causal_conv1d and attention_kv of a flat token batch over slot pools, as a model's flat decoder writes them (the state taken from its pool, zero for a sequence at position 0, written back with set_rows), on ggml-cuda as the plugin's kernels (require_kernels; fusion had taken the state's where, and the claim had asked every device to be ggml-cuda) equal the reference backend's; on ggml-cuda each runs as the plugin's own kernel (no decomposition)
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin'); ?>
 --FILE--
@@ -50,16 +50,15 @@ foreach ($cases as $name => [$g, $x, $pools, $tol]) {
     $args = fn() => $x + $common + (is_array($p = $pools()) ? $p : ['pool' => $p]);
     $want = array_map('slots_flat', (new Skein\Project(backend: 'reference'))->compute($g, $args()));
     foreach ($devs as $label => $dv) {
-        $p = new Skein\Project(backend: 'ggml', options: ['device' => $dv]);
-        $got = array_map('slots_flat', $p->compute($g, $args()));
+        // (on ggml-cuda: require_kernels, a decomposition an error. The count of own nodes said "the plugin's own kernel" while the where of the
+        // state had become a generated kernel (an own node too) and the operation ran as its decomposition)
+        $cuda = str_starts_with($label, 'ggml-cuda');
+        $p = new Skein\Project(backend: 'ggml', options: ['device' => $dv] + ($cuda ? ['require_kernels' => true] : []));
+        try { $got = array_map('slots_flat', $p->compute($g, $args())); }
+        catch (\ValueError $e) { echo "$name $label: ", preg_replace('/ in stage .*/', '', $e->getMessage()), "\n"; continue; }
         $ok = true;
         foreach ($want as $k => $w) $ok = $ok && $close($got[$k], $w, $tol);
-        $line = "$name $label: " . ($ok ? 'equal' : 'OFF');
-        if (str_starts_with($label, 'ggml-cuda')) {
-            $bi = $p->stats($g)['plans'][0]['backend_info'];
-            $line .= ($bi['own_nodes'] ?? 0) > 0 ? ', the plugin\'s own kernel' : ', NOT the plugin\'s own kernel';
-        }
-        echo $line, "\n";
+        echo "$name $label: ", $ok ? 'equal' : 'OFF', $cuda ? ', the plugin\'s own kernel' : '', "\n";
     }
 }
 ?>
