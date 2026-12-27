@@ -460,6 +460,44 @@ t('generator: a bug in a sizing probe surfaces; it is not a smaller max_batch_to
     }
 });
 
+/* (cleanup, the Error change) an operation the first target cannot run is an Error with libskein's status (Skein\E_UNSUPPORTED) as its code, no longer
+ * a ValueError: the sizing's probe widens to the next target (the reference backend) on that code, and a bug in the probe (a ValueError of the
+ * model's own) is still rethrown. The probe's catch was `\ValueError`, so the first case failed at the probe ("No target of the placement can run the
+ * operation 'pow'") instead of at the Generator's own compile ("Backend 'ggml' cannot run this graph"): the sizing had not widened */
+t('generator: the sizing widens to the next target where the first cannot run a step (E_UNSUPPORTED, an Error), and still rethrows a bug in a probe (ggml-cpu)', function () {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
+    $base = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', project: new Skein\Project(), slots: 2);
+    $m = new class($base->weights, $base->config, $base->dtype, $base->weights->has('model.language_model.embed_tokens.weight') ? 'model.language_model.' : 'model.', null, 'exact', new Skein\Project(), null, 'normal', 2) extends Skein\models\Qwen3_5 {
+        public static bool $boom = false;
+        public function decoder(int $maxLen, bool $embedInGraph = true, int $sampleK = 0, int $slots = 0): Skein\Graph
+        {
+            if (self::$boom) throw new ValueError('a bug in the probe');
+            $g = parent::decoder($maxLen, $embedInGraph, $sampleK, $slots);
+            // an integer power: ggml declines it ("pow() of integers"), the reference backend runs it; it feeds the logits, which every probe asks for
+            $bad = new Skein\Sum(new Skein\Cast(new Skein\Pow(new Skein\Cast($g->inputs['tokens'], Buffers\DType::Int32), -1), Buffers\DType::Float32));
+            $outs = $g->outputs;
+            $outs['logits'] = $outs['logits'] + $bad * 0.0;
+            return new Skein\Graph($outs);
+        }
+    };
+    $opts = ['backend' => 'ggml', 'device' => 'ggml-cpu:0', 'prewarm' => false];
+    try {
+        new Skein\models\Generator($m, 256, $opts);
+        echo "     (the step graph ran on ggml-cpu: nothing to widen)\n";
+    } catch (Error $e) {
+        check($e->getCode() === Skein\E_UNSUPPORTED && str_contains($e->getMessage(), 'cannot run this graph') && !str_contains($e->getMessage(), 'No target of the placement'),
+            'the sizing did not widen, or the error is not the unsupported step: ' . get_class($e) . ' code ' . $e->getCode() . ': ' . $e->getMessage());
+        check(!$e instanceof ValueError, 'an unsupported step is an Error, not a ValueError');
+    }
+    $m::$boom = true;
+    try {
+        new Skein\models\Generator($m, 256, $opts);
+        check(false, 'the bug in the probe was swallowed');
+    } catch (ValueError $e) {
+        check($e->getMessage() === 'a bug in the probe', 'the bug surfaces: ' . $e->getMessage());
+    }
+});
+
 /* (cleanup 9) a Generator whose caller named no backend and no device runs on the device libskein picks for work that names none (Skein\devices()
  * 'preferred': the default project's), with its states there; it chose ggml's first device by its own rule */
 t('generator: with no backend or device named, the states live on the device libskein picked (devices() preferred)', function () {
