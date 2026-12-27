@@ -55,8 +55,10 @@ foreach (['with a gather closure' => true, 'without' => false] as $what => $gath
         $st['coalesced_runs'] - $before['coalesced_runs'], $st['coalesced_calls'] - $before['coalesced_calls'], $same ? 'yes' : 'no');
 }
 
-// a throwing gather closure: its call fails, the call queued behind it still runs
+// a throwing gather closure: its call fails, the call queued behind it still runs. (compiler 4, item ii) The shape is run once first, outside fibers:
+// a fiber's call of a shape not compiled yet is handed to the compile thread and runs alone once its plan is made, with no gather
 $p = new Project(backend: 'ggml', options: $opts, maxBatch: 8);
+$p->compute($g, ['x' => $row(0)]);
 Skein\setup_async(fn($s) => Fiber::suspend($s), function () { Fiber::suspend('gather'); throw new RuntimeException('gather failed'); });
 $res = run_fibers([
     function () use ($p, $g, $row, $read) { try { $p->compute($g, ['x' => $row(0)]); return 'ran'; } catch (RuntimeException $e) { return $e->getMessage(); } },

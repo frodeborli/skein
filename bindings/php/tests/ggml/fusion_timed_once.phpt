@@ -1,7 +1,7 @@
 --TEST--
 ggml-cuda (compiler 4, item ii): fusion's cost model times a kernel once a key (backend, device, builds, row bucket, its source), however many steps share it: a graph of 8 layers alike, 9 generated kernels of 3 sources, makes 3 measurements. While another run is live (a fiber's run waiting on the device) nothing is timed: the groups are formed unmeasured and their 3 keys wait (explain(): "waiting"), once each; the compile thread times them when no run runs. Before: under load each was timed, thrown away and timed again at the next step with the same key, 360 times one kernel in one formation of the 35B
 --SKIPIF--
-<?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin');
+<?php if (getenv('SKEIN_PHPT_PARALLEL')) die('skip runs in the serial pass: its measurements need the device free of other processes (in a -j8 run one failed for want of memory, measured 5 of 6)'); if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin');
 $c = false; foreach (Skein\backends()['ggml'] as $d) if (str_starts_with($d, 'ggml-cuda')) $c = true; if (!$c) die('skip needs ggml-cuda'); ?>
 --ENV--
 SKEIN_FUSE=1
