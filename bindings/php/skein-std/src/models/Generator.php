@@ -472,9 +472,13 @@ final class Generator
     private array $flatBack = [];
     /** @var array<int, float> (compiler 4, item 1+4) a flat pass's time in ms by its prompt tokens, measured with sequences decoding (the pause target's) */
     private array $flatPassMs = [];
-    /** (compiler 4, item 1+4) the flat graph's plans are per count (no bounded plan: a decomposition needs the count, the gated delta rule on
-     *  ggml-cpu): null until a pass of several tokens has shown it */
-    private ?bool $flatPerCount = null;
+    /** @var array<int, true> (compiler 4) the counts whose passes are ready (Project::readyInBackground()), ascending; a pass pads to the smallest
+     *  of them at or above its tokens, else to its count of the ladder (flatCount()) */
+    private array $flatReady = [];
+    /** @var list<array{int, \Skein\Compiling}> the counts being made ready, in the order asked (the compile thread's) */
+    private array $flatReadying = [];
+    /** @var array<int, string> counts whose preparation failed, and why (stats(); their passes make their plan at their first run) */
+    private array $flatReadyFailed = [];
     /** passes run and their tokens (stats()) */
     private int $flatPasses = 0;
     private int $flatTokens = 0;
@@ -505,7 +509,7 @@ final class Generator
         return $st + ($this->trial ? ['placement_trial' => $this->trial] : [])
             + ($this->pgraph ? ['pieces' => ['sizes' => $this->pieceSizes, 'queued' => array_keys($this->pieceQueued), 'list' => $this->pieceList, 'compile_ms' => $this->pieceCompileMs, 'pass_ms' => $this->pieceMs]
                 + array_intersect_key($this->project->stats($this->pgraph), ['plans' => 1, 'batching' => 1]) + ['plans' => []]] : [])
-            + ($this->fgraph ? ['flat' => ['passes' => $this->flatPasses, 'tokens' => $this->flatTokens, 'rows' => $this->flatRows, 'coalesced_passes' => $this->flatCoalesced, 'bound' => $this->flatBound] + array_intersect_key($this->project->stats($this->fgraph), ['plans' => 1])] : []);
+            + ($this->fgraph ? ['flat' => ['passes' => $this->flatPasses, 'tokens' => $this->flatTokens, 'rows' => $this->flatRows, 'coalesced_passes' => $this->flatCoalesced, 'bound' => $this->flatBound, 'ready' => array_keys($this->flatReady), 'ready_failed' => $this->flatReadyFailed] + array_intersect_key($this->project->stats($this->fgraph), ['plans' => 1])] : []);
     }
 
     /** (round 103) the measured choice of devices: per candidate its tokens a second ('placed': the placement's own plan), the one taken, cached or not */
@@ -1495,7 +1499,7 @@ final class Generator
         if (!$this->flatMade || $this->graph === null) return null;
         if ($this->fgraphOf !== $this->graph) {
             $this->fgraphOf = $this->graph;
-            $this->flatPerCount = null;
+            $this->flatReady = $this->flatReadying = $this->flatReadyFailed = [];
             try {
                 $this->fgraph = $this->side($this->model->flatDecoder($this->cacheLen, $this->poolRows, $this->poolRows, $this->sampleK)->withDimensions(['tokens' => $this->flatBound]));
             } catch (\LogicException) {   // (a recipe or another form without it: the step graph's runs, the spare row unused)
@@ -1550,6 +1554,7 @@ final class Generator
      */
     private function flatIo(array $rows, int $pad = 0): array
     {
+        $spare = $this->poolRows - count($rows);
         $R = $this->poolRows;
         $toks = $tpos = $pos = $sl = $last = []; $st = [0];
         $logits = false;
@@ -1558,8 +1563,13 @@ final class Generator
             $pos[] = $r->pos; $sl[] = $r->slot; $st[] = count($toks); $last[] = count($toks) - 1;
             $logits = $logits || $r->logits;
         }
-        for ($k = count($rows); $k < $R; $k++) {   // (padding: the spare row from position 0; its writes land there)
-            if ($k === count($rows)) for ($i = 0; $i < $pad; $i++) { $toks[] = 0; $tpos[] = $i; }
+        // (padding: rows at the spare row from position 0, its writes land there; one token a row, the rest in the last row. A pass of decoding rows
+        // padded so is one of single tokens, as an unpadded one: the attention of a prompt's tokens is cut from it (LenView::prompts), and its CUDA
+        // graph is the one Project::readyInBackground() made for that count)
+        for ($k = 0; $k < $spare; $k++) {
+            $take = $k < $spare - 1 ? min(1, $pad) : $pad;
+            for ($i = 0; $i < $take; $i++) { $toks[] = 0; $tpos[] = $i; }
+            $pad -= $take;
             $pos[] = 0; $sl[] = $this->slots; $st[] = count($toks); $last[] = 0;
         }
         $N = count($toks);
@@ -1574,6 +1584,54 @@ final class Generator
         }
         if ($logits) $into['logits'] = (new Buffer(4 * $R * $this->model->vocabSize()))->view(DType::Float32, [$R, $this->model->vocabSize()]);
         return [$in, $into];
+    }
+
+    /**
+     * (compiler 4) The count a pass of $n tokens runs at: the ladder 1, 2, 4, 8, 16, then multiples of 16, at most $bound (the flat graph's, a
+     * multiple of 16). Few counts, each with its plan made (and on ggml-cuda its CUDA graph captured) once, before its first pass where possible
+     * (flatReadyAll()); the padding a pass runs is at most its tokens up to 16, and 15 tokens above
+     */
+    public static function flatCount(int $n, int $bound): int
+    {
+        if ($n > 16) return min($bound, (int)(ceil($n / 16) * 16));
+        for ($c = 1; $c < $n; $c *= 2);
+        return min($bound, $c);
+    }
+
+    /**
+     * (compiler 4) The counts of the ladder made ready in the background (Project::readyInBackground(), with passes of padding only: the spare row's,
+     * whose writes nothing reads), ascending: a decode step's counts first, the most likely. Those up to the slots' count are waited for (a decode
+     * pass of any number of streams fast from its first; small passes, a few ms each); the others land later (flatLanded()), libskein running their
+     * preparations when its device is quiet. Inside libskein the backend does what makes a count fast from its first pass (its plan made; on
+     * ggml-cuda its CUDA graph captured)
+     */
+    private function flatReadyAll(): void
+    {
+        $this->flatReady = $this->flatReadying = $this->flatReadyFailed = [];
+        for ($c = 1, $sizes = []; $c <= $this->flatBound; $c = $c < 16 ? $c * 2 : $c + 16) $sizes[] = $c;
+        foreach ($sizes as $c) {
+            [$in, $into] = $this->flatIo([], $c);
+            $this->flatReadying[] = [$c, $this->project->readyInBackground($this->fgraph, $into, $in)];
+        }
+        $decode = self::flatCount($this->slots, $this->flatBound);
+        foreach ($this->flatReadying as [$c, $job]) if ($c <= $decode) try { $job->wait(); } catch (\Throwable) {}   // (its error: flatLanded())
+        $this->flatLanded();
+    }
+
+    /** (compiler 4) the counts made ready since the last look, in the order asked (the compile thread's) */
+    private function flatLanded(): void
+    {
+        while ($this->flatReadying) {
+            [$c, $job] = $this->flatReadying[0];
+            try {
+                if (!$job->done()) break;
+                $this->flatReady[$c] = true;
+            } catch (\Throwable $e) {   // (not ready: its first pass makes its plan, as without the preparation)
+                $this->flatReadyFailed[$c] = $e->getMessage();
+            }
+            array_shift($this->flatReadying);
+        }
+        ksort($this->flatReady);
     }
 
     /**
@@ -1619,15 +1677,13 @@ final class Generator
         $rows = [];
         foreach ($members as [$q, $take]) $rows[] = (object)['slot' => (int)$q->seq->slotT[0], 'pos' => $q->seq->position, 'tokens' => array_slice($q->tokens, $q->done, $take),
             'logits' => $q->want === 'logits' && $q->done + $take === count($q->tokens)];
-        // (counts above 16 in steps of 16; where the plans are per count, every count above 1 too: at most one plan per 16 tokens, each made once)
-        $N = $n === 1 || ($n <= 16 && !$this->flatPerCount) ? $n : (int)(ceil($n / 16) * 16);
+        $this->flatLanded();
+        $N = self::flatCount($n, $this->flatBound);
+        if (!isset($this->flatReady[$N])) foreach ($this->flatReady as $c => $_) if ($c >= $n) { $N = $c; break; }   // (one being made ready: a larger ready one meanwhile)
         try {
             [$in, $into] = $this->flatIo($rows, $N - $n);
             $t0 = hrtime(true);
             $this->project->computeInto($this->fgraph, $into, $in);
-            if ($this->flatPerCount === null && $N > 1) {   // (once: the stats are a document of every plan)
-                $this->flatPerCount = !array_filter($this->project->stats($this->fgraph)['plans'] ?? [], fn($p) => $p['bounded'] ?? false);
-            }
             if ($this->pauseMs > 0 && $decode > 0 && $n > $decode) $this->flatPassMs[$n - $decode] = (hrtime(true) - $t0) / 1e6;
             $this->flatPasses++;
             $this->flatTokens += $n;
@@ -2071,6 +2127,7 @@ final class Generator
             $t0 = hrtime(true);
             [$in, $into] = $this->flatIo([(object)['slot' => $this->slots, 'pos' => 0, 'tokens' => array_fill(0, 8, 0), 'logits' => false]]);
             $this->project->compile($this->fgraph, $in, array_keys($into));
+            $this->flatReadyAll();
             $this->pieceCompileMs += (hrtime(true) - $t0) / 1e6;
             return;
         }

@@ -159,6 +159,36 @@ t('flat batch (compiler 4, item 1+4): sequences ending at different steps leave 
     check($rows === array_sum($lens) && $passes <= max($lens) + 3, "$passes passes of $rows sequences for " . max($lens) . ' steps (6 sequences ending at 6 steps)');
 });
 
+// (compiler 4) a Generator makes the counts of its flat passes ready in the background (Project::readyInBackground(): the plan of the count made
+// from the bound's, the CUDA graph of a pass of single tokens captured): once ready, the first pass of a count's decoding rows replays its graph.
+// Before, a count's first pass made its plan and ran directly, its second captured: 16 streams' first decode passes at a count new to them took
+// 7.6 and 9.0 ms against 5.9 (the 8B's ITL max). (Timed here, llama-tiny's first passes take 0.6 to 1.3 ms with readiness, 2.5 to 3.8 without,
+// and a pass after another count's 0.4 to 0.9: too close to check by time)
+if (in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) t('flat batch (compiler 4): after the counts are ready, the first passes of single tokens at the counts of the ladder up to 16 replay CUDA graphs made before (none is captured, no plan of a count is made), on ggml-cuda', function () {
+    $m = load(__DIR__ . '/data/llama-tiny', project: new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0']), slots: 16);
+    $g = new Skein\models\Generator($m, 256, ['backend' => 'ggml', 'device' => 'ggml-cuda:0']);
+    (function () { foreach ($this->flatReadying as [, $job]) $job->wait(); $this->flatLanded(); })->call($g);
+    check(array_slice($g->stats()['flat']['ready'], 0, 5) === [1, 2, 4, 8, 16] && !$g->stats()['flat']['ready_failed'], 'ready: ' . json_encode($g->stats()['flat']));
+    $info = function () use ($g) {   // (the bounded plan's: its plans of counts and their CUDA graphs)
+        foreach ($g->stats()['flat']['plans'] ?? [] as $p) if (isset($p['backend_info']['count_plans']) && $p['backend_info']['count_plans'] > 0) return $p['backend_info'];
+        return null;
+    };
+    $pass = fn(int $c) => (function () use ($c) {
+        $rows = array_map(fn($k) => (object)['slot' => $k, 'pos' => 3, 'tokens' => [7 + $k], 'logits' => false], range(0, $c - 1));
+        [$in, $into] = $this->flatIo($rows);
+        $t0 = hrtime(true);
+        $this->project->computeInto($this->fgraph, $into, $in);
+        $into['next']->jsonSerialize();   // (its run done)
+        return (hrtime(true) - $t0) / 1e6;
+    })->call($g);
+    $a = $info();
+    $ms = [];
+    foreach ([2, 4, 8, 16] as $c) $ms[$c] = round($pass($c), 2);
+    $b = $info();
+    check($a !== null && $b['count_plans'] === $a['count_plans'] && $b['count_run_graph_captures'] === $a['count_run_graph_captures'] && $b['count_run_graph_replays'] === $a['count_run_graph_replays'] + 4,
+        'the first passes (ms ' . json_encode($ms) . '): plans of counts, captures and replays ' . json_encode([$a['count_plans'] ?? null, $a['count_run_graph_captures'] ?? null, $a['count_run_graph_replays'] ?? null]) . ' then ' . json_encode([$b['count_plans'] ?? null, $b['count_run_graph_captures'] ?? null, $b['count_run_graph_replays'] ?? null]));
+});
+
 // (compiler 4, regression) each plan of a count made from the bound's held its own output rows of the flat attention ([D * H, N + 1] Float32 a
 // layer, in its inputs' memory): a Generator's ladder of 70 counts on Qwen3-8B held 19.5 GB of them. They are the bound plan's now (its rows hold
 // a smaller count's; the two never run at once). Qwen2.5 0.5B (24 layers of 896): per count they would take 84 KiB a token, 2.6 GB for these
@@ -180,13 +210,15 @@ t('flat batch (compiler 4, regression): the plans of a Generator\'s counts share
 });
 
 // (compiler 4, item 1+4) prompts of any length make a bounded number of plans: with a bounded plan (llama-tiny on ggml-cpu) one for every count
-// above 1 and the count 1's; where the plans are per count (qwen3_5-tiny's gated delta rule on ggml-cpu: its decomposition needs the count) the
-// counts above 1 in steps of 16, each made once. After the first prompts no fusion pass, no kernel compiled and no plan made
-t('flat batch (compiler 4, item 1+4): prompts of random lengths make at most one plan per 16 tokens, all made once: none after the first 200 prompts, on ggml-cpu', function () {
+// above 1 and the count 1's; where the plans are per count (qwen3_5-tiny's gated delta rule on ggml-cpu: its decomposition needs the count) one
+// for each count of the ladder up to the bound (1, 2, 4, 8, 16, then multiples of 16: Generator::flatCount()), each made once. After the first
+// prompts no fusion pass, no kernel compiled and no plan made
+t('flat batch (compiler 4, item 1+4): prompts of random lengths make at most one plan per count of the ladder, all made once: none after the first 200 prompts, on ggml-cpu', function () {
     if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
-    foreach (['llama-tiny' => 2, 'qwen3_5-tiny' => 1 + 256 / 16] as $tiny => $most) {
+    foreach (['llama-tiny' => 2, 'qwen3_5-tiny' => null] as $tiny => $most) {
         $m = load(__DIR__ . "/data/$tiny", project: new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0']), slots: 4);
         $g = new Skein\models\Generator($m, 256, ['backend' => 'ggml', 'device' => 'ggml-cpu:0']);
+        if ($most === null) for ($c = 1, $most = 0, $bound = $g->stats()['flat']['bound']; $c <= $bound; $c = $c < 16 ? $c * 2 : $c + 16) $most++;
         $v = $m->vocabSize();
         $counts = function () use ($g) {
             $ex = (fn() => $this->project->explain())->call($g);
