@@ -15,10 +15,15 @@ function oom_hog(int $left): array
 {
     $p = new Project(['ggml:ggml-cuda:0']);
     $held = [];
+    $steps = [[2 ** 14, 2 ** 14], [2 ** 12, 2 ** 13], [2 ** 10, 2 ** 8]];   // 1 GB steps, then 128 MB, then 1 MB
+    $level = 0;
     for ($i = 0; ($room = oom_free() - $left) > 0 && $i < 600; $i++) {
-        $shape = $room > (3 << 30) ? [2 ** 14, 2 ** 14] : ($room > (192 << 20) ? [2 ** 12, 2 ** 13] : [2 ** 10, 2 ** 8]);   // 1 GB steps, then 128 MB, then 1 MB
-        try { $held[] = $p->compute(new Graph(['y' => new Full($shape, 1.0 + $i, DType::Float32)]))[0]; }
-        catch (Skein\DoesNotFitException) { break; }   // (the card is full enough)
+        while ($level < 2 && $room <= ($level == 0 ? 3 << 30 : 192 << 20)) $level++;
+        try { $held[] = $p->compute(new Graph(['y' => new Full($steps[$level], 1.0 + $i, DType::Float32)]))[0]; }
+        catch (Skein\DoesNotFitException) {   // (the card is full enough for this step: a smaller one; plans no longer outlive their graph, so the working memory of the last step is not kept warm for the next)
+            if ($level == 2) break;
+            $level++;
+        }
     }
     return $held;
 }
