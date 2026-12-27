@@ -482,6 +482,34 @@ PHP_METHOD(Skein_Project, compileInBackground)
 	if (!ok) RETURN_THROWS();
 }
 
+/* (compiler 4) readyInBackground(): compileInBackground(), then runs of these inputs and destinations made ready (sk_graph_ready_async); a Skein\Compiling */
+PHP_METHOD(Skein_Project, readyInBackground)
+{
+	zend_object *recipe;
+	HashTable *into, *inputs = NULL;
+	ZEND_PARSE_PARAMETERS_START(2, 3) Z_PARAM_OBJ(recipe) Z_PARAM_ARRAY_HT(into) Z_PARAM_OPTIONAL Z_PARAM_ARRAY_HT(inputs) ZEND_PARSE_PARAMETERS_END();
+	const uint32_t n = zend_hash_num_elements(into);
+	const char **on = ecalloc(n + 1, sizeof *on);
+	zend_object **dst = ecalloc(n + 1, sizeof *dst);
+	uint32_t i = 0;
+	zend_string *k;
+	zval *z;
+	ZEND_HASH_FOREACH_STR_KEY_VAL(into, k, z) {
+		ZVAL_DEREF(z);
+		if (!k || Z_TYPE_P(z) != IS_OBJECT || !buffers_is_tensor(Z_OBJ_P(z))) { efree(on); efree(dst); zend_argument_type_error(2, "must map output names to Buffers\\Tensor objects"); RETURN_THROWS(); }
+		on[i] = ZSTR_VAL(k); dst[i] = Z_OBJ_P(z); i++;
+	} ZEND_HASH_FOREACH_END();
+	sk_graph *rt = recipe_runtime(ZEND_THIS, recipe);
+	if (!rt) { efree(on); efree(dst); RETURN_THROWS(); }
+	HashTable empty;
+	zend_hash_init(&empty, 0, NULL, NULL, 0);
+	bool ok = ps_ready_new(rt, inputs ? inputs : &empty, on, dst, n, return_value);
+	zend_hash_destroy(&empty);
+	efree(on); efree(dst);
+	sk_graph_release(rt);
+	if (!ok) RETURN_THROWS();
+}
+
 PHP_METHOD(Skein_Project, stats)
 {
 	zend_object *recipe;

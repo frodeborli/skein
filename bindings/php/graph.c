@@ -522,6 +522,10 @@ typedef struct {
 	sk_job *job;
 	run_inputs ri;
 	HashTable *bindings;                 /* held: the inputs as the compile sees them */
+	uint32_t ninto;                      /* (compiler 4, readyInBackground()) the destinations, held, and their DLPack views */
+	zend_object **into;
+	ps_dl *dl;
+	DLManagedTensorVersioned **dlp;
 	zend_object std;
 } ps_compiling;
 
@@ -539,6 +543,10 @@ static void compiling_free(zend_object *o)
 {
 	ps_compiling *c = compiling_from(o);
 	if (c->job) { sk_job_cancel(c->job); sk_job_release(c->job); }   /* (not begun: dropped; begun: its end waited for) */
+	for (uint32_t i = 0; i < c->ninto; i++) if (c->into[i]) OBJ_RELEASE(c->into[i]);
+	if (c->into) efree(c->into);
+	if (c->dl) efree(c->dl);
+	if (c->dlp) efree(c->dlp);
 	run_inputs_free(&c->ri);
 	if (c->bindings) zend_array_release(c->bindings);
 	zend_object_std_dtor(o);
@@ -555,6 +563,39 @@ bool ps_compiling_new(sk_graph *g, HashTable *bindings, const char *const *names
 	c->bindings = withp ? withp : zend_array_dup(bindings);
 	if (!run_inputs_make(c->bindings, g, &c->ri)) goto fail;
 	if (sk_graph_compile_async(g, c->ri.b, c->ri.n, names, n, &c->job) != SK_OK) { c->job = NULL; ps_throw(); goto fail; }
+	return true;
+fail:
+	zval_ptr_dtor(return_value);
+	ZVAL_UNDEF(return_value);
+	return false;
+}
+
+/* (compiler 4) Project::readyInBackground(): as ps_compiling_new(), the destinations held and given as the runs' (sk_graph_ready_async) */
+bool ps_ready_new(sk_graph *g, HashTable *bindings, const char *const *names, zend_object *const *into, uint32_t n, zval *return_value)
+{
+	zend_object *o = compiling_create(ps_ce_compiling);
+	ps_compiling *c = compiling_from(o);
+	ZVAL_OBJ(return_value, o);
+	HashTable *withp = NULL;
+	if (!ps_bindings_with_parameters(g, bindings, true, &withp)) goto fail;
+	c->bindings = withp ? withp : zend_array_dup(bindings);
+	if (!run_inputs_make(c->bindings, g, &c->ri)) goto fail;
+	c->into = ecalloc(n ? n : 1, sizeof(zend_object *));
+	c->dl = ecalloc(n ? n : 1, sizeof(ps_dl));
+	c->dlp = ecalloc(n ? n : 1, sizeof(DLManagedTensorVersioned *));
+	for (uint32_t i = 0; i < n; i++) {
+		GC_ADDREF(into[i]);
+		c->into[i] = into[i];
+		c->ninto = i + 1;
+		if (!ps_tensor_dlpack(into[i], &c->dl[i])) goto fail;
+		c->dlp[i] = &c->dl[i].m;
+	}
+	sk_run_options ro;
+	memset(&ro, 0, sizeof ro);
+	ro.struct_size = sizeof ro;
+	ro.outputs = names; ro.noutputs = n;
+	ro.into = c->dlp; ro.ninto = n;
+	if (sk_graph_ready_async(g, c->ri.b, c->ri.n, &ro, &c->job) != SK_OK) { c->job = NULL; ps_throw(); goto fail; }
 	return true;
 fail:
 	zval_ptr_dtor(return_value);

@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: e20a6404fc8569510426673bf240d10c479334dc */
+ * Stub hash: 071246cdb9ba39cc065fc9cb46f168243120c43f */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_setup_async, 0, 1, IS_VOID, 0)
 	ZEND_ARG_OBJ_INFO(0, readableSuspendFn, Closure, 0)
@@ -335,6 +335,12 @@ ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Project_compileInBack
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, outputs, IS_ARRAY, 1, "null")
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Skein_Project_readyInBackground, 0, 2, Skein\\Compiling, 0)
+	ZEND_ARG_OBJ_INFO(0, recipe, Skein\\Graph, 0)
+	ZEND_ARG_TYPE_INFO(0, into, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, inputs, IS_ARRAY, 0, "[]")
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Skein_Project_stats, 0, 1, IS_ARRAY, 0)
 	ZEND_ARG_OBJ_TYPE_MASK(0, recipe, Skein\\Graph|Skein\\Expression, 0, NULL)
 ZEND_END_ARG_INFO()
@@ -501,6 +507,7 @@ ZEND_METHOD(Skein_Project, prepare);
 ZEND_METHOD(Skein_Project, placement);
 ZEND_METHOD(Skein_Project, compile);
 ZEND_METHOD(Skein_Project, compileInBackground);
+ZEND_METHOD(Skein_Project, readyInBackground);
 ZEND_METHOD(Skein_Project, stats);
 ZEND_METHOD(Skein_Project, leave);
 ZEND_METHOD(Skein_Project, plan);
@@ -726,6 +733,7 @@ static const zend_function_entry class_Skein_Project_methods[] = {
 	ZEND_ME(Skein_Project, placement, arginfo_class_Skein_Project_placement, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, compile, arginfo_class_Skein_Project_compile, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, compileInBackground, arginfo_class_Skein_Project_compileInBackground, ZEND_ACC_PUBLIC)
+	ZEND_ME(Skein_Project, readyInBackground, arginfo_class_Skein_Project_readyInBackground, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, stats, arginfo_class_Skein_Project_stats, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, leave, arginfo_class_Skein_Project_leave, ZEND_ACC_PUBLIC)
 	ZEND_ME(Skein_Project, plan, arginfo_class_Skein_Project_plan, ZEND_ACC_PUBLIC)

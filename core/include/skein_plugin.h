@@ -494,6 +494,13 @@ typedef struct sk_backend {
 	 * device's figures, no plan needed; SK_MEMORY_UNKNOWN where the backend cannot say). libskein's room for a plan (memory.cpp device_room()) is
 	 * what is free and what the plan's own stages there give back; without the function, the device's memory */
 	sk_status (*device_memory)(void *state, const char *device, uint64_t *free_now, uint64_t *temporaries, uint64_t *fixed);
+	/* Optional (compiler 4): make the plan's runs of these sizes fast from the first one (sk_graph_ready_async()), with the arguments of run().
+	 * What a backend needs for that is its own: the plan of a run's count made (a plan for a bound, SK_BACKEND_BOUNDED_SHAPES), and where runs are
+	 * captured and replayed (CUDA graphs) the runs that capture it. It may run the plan with these arguments: libskein's caller gives inputs and
+	 * destinations whose runs change nothing it reads; with runs 0 it runs nothing (only what it makes without running: a count's plan). Without
+	 * the function libskein only compiles the plan. Errors as run()'s */
+	sk_status (*ready)(void *state, void *plan, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs,
+	                   const sk_scalar *scalars, DLManagedTensorVersioned **outputs, int runs);
 } sk_backend;
 
 typedef struct sk_plan_memory {

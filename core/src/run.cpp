@@ -81,6 +81,9 @@ struct CompileTask {
 	std::vector<HintRec> hints;   /* (given to the context's hint function on the caller's thread) */
 	std::vector<uint32_t> req;
 	bool only = false;                      /* sk_graph_compile_async(): compiled, nothing run (the job ends when the plan is there) */
+	bool ready = false;                     /* (compiler 4) sk_graph_ready_async(): then the backend's preparation of runs of these sizes (ready_runs()) */
+	bool compiled = false;                  /* (its plan prepared: queued again for its preparation, which waits for a quiet moment) */
+	std::chrono::steady_clock::time_point deferred{};   /* (when it was first queued again so: after 2 s it runs anyway, a caller waiting for it never waits forever) */
 	std::string name_buf;                   /* the bindings' names, NUL after each (binds[i].name points into it); the tensors are the caller's */
 	std::vector<sk_binding> binds;
 };
@@ -2044,6 +2047,31 @@ namespace {
 struct CompileQueue { std::mutex mu; std::condition_variable cv; std::deque<std::shared_ptr<sk::CompileTask>> q; pid_t pid = 0; };
 CompileQueue &cqs() { static CompileQueue *q = new CompileQueue(); return *q; }
 
+/* (compiler 4) sk_graph_ready_async()'s part after the compile, on the compile thread: the backend's ready() with the
+ * arguments a run of the job's inputs and destinations would have (a backend without it: nothing more). Results the backend makes, for outputs
+ * without a destination, are freed. A plan whose tables are looked up on the host (a lookup front: the 35B's) gets its rows looked up for these
+ * inputs, as a run's are */
+static sk_status ready_runs(sk_graph *g, sk_job *j, bool runs)
+{
+	Compiled *c = j->rp.c.get();
+	if (!c || c->be->b.struct_size < offsetof(sk_backend, ready) + sizeof c->be->b.ready || !c->be->b.ready) return SK_OK;
+	const uint32_t nc = c->prog->p.noutputs;
+	j->dst.assign(nc, nullptr);
+	place_dst(g, j);
+	std::vector<DLManagedTensorVersioned *> outs(j->dst.begin(), j->dst.end());
+	clear_error();
+	const auto t0 = std::chrono::steady_clock::now();
+	sk_status st;
+	if (c->front) {
+		std::shared_ptr<FrontRun> fr;
+		if ((st = lookup_front_prepare(c->front, j->rp.params.data(), j->rp.ins.data(), j->rp.b->scalars.data(), fr)) == SK_OK)
+			st = c->be->b.ready(c->be->b.state, c->plan, fr->params.data(), fr->ins.data(), fr->scalars.data(), outs.data(), runs);
+	} else st = c->be->b.ready(c->be->b.state, c->plan, j->rp.params.data(), j->rp.ins.data(), j->rp.b->scalars.data(), outs.data(), runs);
+	for (uint32_t k = 0; k < nc; k++) if (outs[k] && outs[k] != j->dst[k] && outs[k]->deleter) outs[k]->deleter(outs[k]);
+	if (getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] libskein: runs made ready on %s in %.1f ms%s\n", c->be->name.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), runs ? "" : " (the plan only: the device was busy)");
+	return st;
+}
+
 void compile_loop()
 {
 	for (;;) {
@@ -2062,6 +2090,8 @@ void compile_loop()
 			/* a run waiting for its plan before any compile asked ahead (sk_graph_compile_async(): a Generator's piece sizes): FIFO within each.
 			 * On the 35B, 16 streams' first decode step waited behind five queued piece sizes (TTFT 51 s against 14 s compiling on the caller) */
 			auto it = std::find_if(c.q.begin(), c.q.end(), [](const std::shared_ptr<sk::CompileTask> &x) { return !x->only; });
+			/* (compiler 4) then the compiles asked ahead, then the preparations waiting for a quiet moment (each look at one waits up to 50 ms) */
+			if (it == c.q.end()) it = std::find_if(c.q.begin(), c.q.end(), [](const std::shared_ptr<sk::CompileTask> &x) { return !x->compiled; });
 			if (it == c.q.end()) it = c.q.begin();
 			t = *it;
 			c.q.erase(it);
@@ -2076,16 +2106,47 @@ void compile_loop()
 		std::vector<HintRec> hints;
 		tl_hint_sink = &hints;
 		clear_error();
-		sk_status st;
+		sk_status st = SK_OK;
 		/* (as sk_run's: the plans of graphs that are gone freed, an idle model's weights moved off, a few times at most) */
-		for (int tries = 0; (st = prepare(g, t->binds.data(), t->binds.size(), t->req, j->rp)) == SK_E_OUT_OF_MEMORY && tries < 4 && project_make_room(g); tries++) j->rp = RunPrep();
+		if (!t->compiled)
+			for (int tries = 0; (st = prepare(g, t->binds.data(), t->binds.size(), t->req, j->rp)) == SK_E_OUT_OF_MEMORY && tries < 4 && project_make_room(g); tries++) j->rp = RunPrep();
 		if (st != SK_OK) { st = project_compile_failed(g, st); j->rp = RunPrep(); }
+		else if (t->ready) {
+			/* (compiler 4) the preparation's runs take the device: background work, run at a quiet moment (no run live, none begun for 50 ms), as the
+			 * measurements retime_one() takes. Until then the task waits at the queue's end, and a run's compile goes first. Made at once, the 8B's 70
+			 * counts of a Generator's ladder stalled the first 16 streams' passes (ITL p99 119 to 143 ms; 79 without the preparations, 8.2 with them made
+			 * at quiet moments). A device busy without a pause for 2 s: the backend's preparation without its runs (the plan of the count, 4 ms on the
+			 * 8B: its captures come at the count's first passes, as without it), so that a caller waiting for it does not wait forever. Run then, a
+			 * preparation of the 8B's largest count held the device 177 to 246 ms, and the 16 streams' passes waited for it. (A window of 5 ms
+			 * was taken for quiet between decode passes: a deferred run is not live once queued, and passes begin about 6 ms apart) */
+			const uint64_t s0 = sk::run_starts.load();
+			bool quiet = false, late = false;
+			{
+				CompileQueue &c = cqs();
+				std::unique_lock<std::mutex> l(c.mu);
+				auto run_queued = [&] { return std::any_of(c.q.begin(), c.q.end(), [](const std::shared_ptr<sk::CompileTask> &x) { return !x->only || !x->compiled; }); };
+				c.cv.wait_for(l, std::chrono::milliseconds(50), run_queued);
+				quiet = !run_queued() && sk::runs_live.load() == 0 && sk::run_starts.load() == s0;
+				if (!quiet && t->compiled && std::chrono::steady_clock::now() - t->deferred > std::chrono::seconds(2) && !run_queued()) late = true;
+				if (!quiet && !late) {
+					tl_hint_sink = nullptr;
+					std::lock_guard<std::mutex> tl(t->mu);
+					for (auto &h : hints) t->hints.push_back(std::move(h));
+					if (!t->compiled) t->deferred = std::chrono::steady_clock::now();
+					t->compiled = true;
+					t->state = 0;   /* (queued again: a job cancelled or freed meanwhile drops it) */
+					c.q.push_back(t);
+					continue;
+				}
+			}
+			st = ready_runs(g, j, quiet);
+		}
 		tl_hint_sink = nullptr;
 		{
 			std::lock_guard<std::mutex> l(t->mu);
 			t->st = st;
 			if (st != SK_OK) { t->msg = last_error() && last_error()->message ? last_error()->message : "the compile failed"; t->detail = last_error() && last_error()->detail ? last_error()->detail : ""; }
-			t->hints = std::move(hints);
+			for (auto &h : hints) t->hints.push_back(std::move(h));
 			t->state = 2;
 		}
 		chan_signal(j);
@@ -2262,7 +2323,9 @@ SK_API sk_status sk_graph_compile(sk_graph *g, const sk_binding *inputs, size_t 
 	return st == SK_OK ? SK_OK : project_compile_failed(g, st);
 }
 
-SK_API sk_status sk_graph_compile_async(sk_graph *g, const sk_binding *inputs, size_t ninputs, const char *const *outputs, size_t noutputs, sk_job **out)
+/* sk_graph_compile_async(), and sk_graph_ready_async() with ready_into (its destinations, parallel to the outputs; NULL: none) and ready set */
+static sk_status compile_async(sk_graph *g, const sk_binding *inputs, size_t ninputs, const char *const *outputs, size_t noutputs, sk_job **out, bool ready,
+                               DLManagedTensorVersioned *const *ready_into)
 {
 	if (!g || !out || (ninputs && !inputs) || (noutputs && !outputs)) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_compile_async(): NULL argument");
 	*out = nullptr;
@@ -2287,6 +2350,8 @@ SK_API sk_status sk_graph_compile_async(sk_graph *g, const sk_binding *inputs, s
 	if (!chan_open(j)) { job_free(j); return fail(SK_E_IO, "Cannot create the completion channel of a job"); }
 	auto t = compile_task(j, inputs, ninputs, req);
 	t->only = true;
+	t->ready = ready;
+	if (ready_into) j->into.assign(ready_into, ready_into + noutputs);
 	j->compile = t;
 	j->compile_wait = true;
 	j->async = true;
@@ -2294,6 +2359,17 @@ SK_API sk_status sk_graph_compile_async(sk_graph *g, const sk_binding *inputs, s
 	compile_queue(t);
 	*out = j;
 	return SK_OK;
+}
+
+SK_API sk_status sk_graph_compile_async(sk_graph *g, const sk_binding *inputs, size_t ninputs, const char *const *outputs, size_t noutputs, sk_job **out)
+{
+	return compile_async(g, inputs, ninputs, outputs, noutputs, out, false, nullptr);
+}
+
+SK_API sk_status sk_graph_ready_async(sk_graph *g, const sk_binding *inputs, size_t ninputs, const sk_run_options *opts, sk_job **out)
+{
+	if (!opts || (opts->ninto && opts->ninto != opts->noutputs)) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_ready_async(): the destinations (into) parallel to the outputs");
+	return compile_async(g, inputs, ninputs, opts->outputs, opts->noutputs, out, true, opts->ninto ? opts->into : nullptr);
 }
 
 SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, const sk_run_options *opts, sk_job **out)

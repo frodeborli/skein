@@ -11116,8 +11116,11 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 		if (!o && !no_op(t) && !in) parts++;
 		if (o) in = false; else if (!no_op(t)) in = true;
 	}
-	snprintf(buf, n, "{\"nodes\":%d,\"computing_nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"temp_bytes\":%" PRIu64 ",\"temp_fixed_bytes\":%" PRIu64 ",\"temporaries\":%lld,\"fixed_bytes\":%lld,\"held_bytes\":%" PRIu64 ",\"run_graph_exec_bytes\":%" PRIu64 ",\"run_graph_held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_graph_fails\":%lld,\"run_graph_skips\":%lld,\"run_graph_lets\":%lld,\"run_memory_reads\":%lld,\"run_ggml_graphs_off\":%s,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"weights_refilled\":%" PRIu64 ",\"gen_kernels\":%d,\"gen_fused\":%d,\"gen_split\":%d,\"gen_result_nodes\":%d}", nodes, computing, concats, view_copies, own, parts, pl->compute_bytes, vis_scratch(pl), pl->temp_bytes, pl->temp_fixed, plan_temps(pl) == UINT64_MAX ? -1LL : (long long)plan_temps(pl), devs[pl->dev].fixed == UINT64_MAX ? -1LL : (long long)devs[pl->dev].fixed, plan_need(pl) - plan_values(pl), devs[pl->dev].cuda ? graph_bytes(pl) : (uint64_t)0, graph_held(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
-		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->rg_fails, (long long)pl->graph_skips, (long long)pl->graph_lets, (long long)pl->mem_reads, pl->ggml_graphs_off || pl->ggml_short ? "true" : "false", (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->refilled, pl->gen_kernels, pl->gen_fused, pl->gen_split, pl->gen_result_nodes);
+	/* (compiler 4) the plans of counts made from a bound's (Plan::Bounded), and their CUDA graphs: captured, replayed */
+	long long cplans = 0, ccaps = 0, creps = 0;
+	if (pl->bounded) for (auto &kv : pl->bounded->at) { cplans++; ccaps += kv.second->rg_captures; creps += kv.second->rg_replays; }
+	snprintf(buf, n, "{\"nodes\":%d,\"computing_nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"temp_bytes\":%" PRIu64 ",\"temp_fixed_bytes\":%" PRIu64 ",\"temporaries\":%lld,\"fixed_bytes\":%lld,\"held_bytes\":%" PRIu64 ",\"run_graph_exec_bytes\":%" PRIu64 ",\"run_graph_held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"count_plans\":%lld,\"count_run_graph_captures\":%lld,\"count_run_graph_replays\":%lld,\"run_graph_fails\":%lld,\"run_graph_skips\":%lld,\"run_graph_lets\":%lld,\"run_memory_reads\":%lld,\"run_ggml_graphs_off\":%s,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"weights_refilled\":%" PRIu64 ",\"gen_kernels\":%d,\"gen_fused\":%d,\"gen_split\":%d,\"gen_result_nodes\":%d}", nodes, computing, concats, view_copies, own, parts, pl->compute_bytes, vis_scratch(pl), pl->temp_bytes, pl->temp_fixed, plan_temps(pl) == UINT64_MAX ? -1LL : (long long)plan_temps(pl), devs[pl->dev].fixed == UINT64_MAX ? -1LL : (long long)devs[pl->dev].fixed, plan_need(pl) - plan_values(pl), devs[pl->dev].cuda ? graph_bytes(pl) : (uint64_t)0, graph_held(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
+		(long long)pl->rg_captures, (long long)pl->rg_replays, cplans, ccaps, creps, (long long)pl->rg_fails, (long long)pl->graph_skips, (long long)pl->graph_lets, (long long)pl->mem_reads, pl->ggml_graphs_off || pl->ggml_short ? "true" : "false", (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->refilled, pl->gen_kernels, pl->gen_fused, pl->gen_split, pl->gen_result_nodes);
 	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
 	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */
 	std::string k = "\"kernels\":{\"mmq_from\":{";
@@ -11180,6 +11183,35 @@ sk_status g_run(void *, void *plan, const DLManagedTensorVersioned *const *, con
 	Plan *ip = nullptr;
 	if (sk_status st = instance((Plan *)plan, inputs, &ip); st != SK_OK) return st;
 	return run_plan(ip, inputs, scalars, outputs);
+}
+/* (compiler 4) sk_backend.ready: the plan of these inputs' count made (instance()); on a CUDA device the plan run until a run is replayed from its CUDA
+ * graph or has captured it (the plugin's run graph: a new key computed directly, captured at its next run), three runs at most; a plan without
+ * the plugin's run graph runs twice (ggml-cuda's own graphs: captured at the second run of unchanged nodes). Elsewhere nothing runs. A graph is made
+ * ready only within the device's graph budget as it stands (and with runs 0, only the plan): a preparation never lets go of a graph that is held (graph_make_room() lets go of the
+ * least recently run; a Generator's 70 counts of the 8B's ladder, made ready smallest first, let its decode counts' graphs go for its largest) */
+sk_status g_ready(void *, void *plan, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs, int runs)
+{
+	Plan *ip = nullptr;
+	{
+		DevLock dl(((Plan *)plan)->dev);
+		std::lock_guard<std::recursive_mutex> lk(g_mu);
+		if (sk_status st = instance((Plan *)plan, inputs, &ip); st != SK_OK) return st;
+		if (!devs[ip->dev].cuda || !runs) return SK_OK;
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		if (!ip->rg_exec[0] && !ip->rg_exec[1]) {
+			std::lock_guard<std::mutex> gl(graph_mu);
+			uint64_t held = 0;
+			for (Plan *o : graph_plans) if (o->dev == ip->dev) held += graph_held(o);
+			if (held + graph_bytes(ip) > (ip->graph_budget ? ip->graph_budget : GRAPH_BUDGET)) return SK_OK;
+		}
+#endif
+	}
+	for (int k = 0; k < 3; k++) {
+		const int64_t was = ip->rg_captures + ip->rg_replays;
+		if (sk_status st = g_run(nullptr, plan, params, inputs, scalars, outputs); st != SK_OK) return st;
+		if (ip->rg_captures + ip->rg_replays > was || (ip->rg_ok <= 0 && k == 1)) break;
+	}
+	return SK_OK;
 }
 sk_status g_run_deferred(void *, void *plan, const DLManagedTensorVersioned *const *, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs)
 {
@@ -12179,6 +12211,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	b.run = g_run;
 	b.run_async = g_run_async;
 	b.run_deferred = g_run_deferred;
+	b.ready = g_ready;
 	b.tensor_ready = g_tensor_ready;
 	b.transfer = g_transfer;
 	b.copy = g_copy;

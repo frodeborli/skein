@@ -760,6 +760,13 @@ SK_API sk_status sk_graph_compile(sk_graph *g, const sk_binding *inputs, size_t 
  * drops it if it has not begun (a compile that has begun ends first); sk_job_release() of a job that has not ended waits for a compile that has
  * begun. */
 SK_API sk_status sk_graph_compile_async(sk_graph *g, const sk_binding *inputs, size_t ninputs, const char *const *outputs, size_t noutputs, sk_job **out);
+/* (compiler 4) sk_graph_compile_async(), then the runs of these inputs and destinations made as fast from the first as later ones: the backend's own
+ * preparation for their sizes (sk_backend.ready: the plan of a run's count of a plan for a bound; on ggml-cuda the runs that capture its CUDA graph).
+ * It may run the graph with these inputs and destinations (opts: outputs and into as sk_run's), so the caller gives ones whose runs change nothing it
+ * reads (a flat batch's padding rows). On libskein's compile thread (the backend orders its runs with others); the job ends (SK_JOB_DONE) when the runs are ready, or
+ * fails with the error. The inputs and destinations are borrowed until it ends. The compile's hints are given on the caller's thread as
+ * sk_graph_compile_async()'s are */
+SK_API sk_status sk_graph_ready_async(sk_graph *g, const sk_binding *inputs, size_t ninputs, const sk_run_options *opts, sk_job **out);
 
 typedef enum sk_job_state { SK_JOB_RUNNING, SK_JOB_NEEDS_HOST, SK_JOB_DONE, SK_JOB_FAILED, SK_JOB_CANCELLED } sk_job_state;
 
