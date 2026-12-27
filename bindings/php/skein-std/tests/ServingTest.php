@@ -460,6 +460,23 @@ t('generator: a bug in a sizing probe surfaces; it is not a smaller max_batch_to
     }
 });
 
+/* (cleanup) a padded piece's graph (and the Generator's zero, clear and sampler graphs) is a graph of its own beside the step graph and is named so:
+ * "<model> piece <chunk>", "<model> zero", not a second graph with the model's name (Project::memory() and explain() listed two "chat", the first of them the piece's, with no weights of its own: a test that took the
+ * model's row as graphs[0] measured 0 bytes for the model) */
+t('generator: the side graphs of a Generator (the padded piece, zero, clear, sampler) have names of their own in the project (ggml-cpu)', function () {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
+    $p = new Skein\Project(['ggml-cpu:0'], backend: 'ggml');
+    $m = $p->load(__DIR__ . '/data/qwen3_5-tiny', 'chat', options: ['slots' => 2, 'settings' => ['maxBatchTokens' => 128]]);
+    $g = new Skein\models\Generator($m, 400, ['backend' => 'ggml', 'device' => 'ggml-cpu:0', 'prefillChunk' => 128, 'prewarm' => false]);
+    iterator_to_array($g->generate([5, 12, 19], 2), false);
+    $names = array_column($p->memory()['graphs'], 'name');
+    sort($names);
+    check(count($names) === count(array_unique($names)) && in_array('chat', $names, true) && in_array('chat piece 128', $names, true), 'the project lists the model, its piece and its helper graphs (zero, clear, sampler) by names of their own: ' . json_encode($names));
+    $rows = array_column($p->memory()['graphs'], 'memory', 'name');
+    $w = fn($r) => array_sum(array_column($r ?? [], 'weights'));
+    check($w($rows['chat'] ?? null) > 0, "the model's row is the step graph's, with weights: " . json_encode($rows['chat'] ?? null));
+});
+
 /* (cleanup, the Error change) an operation the first target cannot run is an Error with libskein's status (Skein\E_UNSUPPORTED) as its code, no longer
  * a ValueError: the sizing's probe widens to the next target (the reference backend) on that code, and a bug in the probe (a ValueError of the
  * model's own) is still rethrown. The probe's catch was `\ValueError`, so the first case failed at the probe ("No target of the placement can run the

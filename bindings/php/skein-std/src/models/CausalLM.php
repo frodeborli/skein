@@ -261,13 +261,19 @@ abstract class CausalLM
         return $this->settings->version;
     }
 
+    /** the name its graphs have in a project (its setting 'name', else its model type): Project::memory(), stats() and explain() list its graphs by it */
+    public function graphName(): string
+    {
+        return (string)($this->settings->values['name'] ?? $this->config['model_type'] ?? static::class);
+    }
+
     /**
      * $g added to the model's project under its name and rank, with the model's settings, its numerics and $more (Project::add()'s named
      * arguments: a Generator's backend, options, stages ...): the graph the project runs for it
      */
     public function addTo(Graph $g, array $more = []): Graph
     {
-        $this->project()->add($g, ...['name' => $this->settings->values['name'] ?? (string)($this->config['model_type'] ?? static::class), 'rank' => $this->settings->values['rank'] ?? 'normal']
+        $this->project()->add($g, ...['name' => $more['name'] ?? $this->graphName(), 'rank' => $this->settings->values['rank'] ?? 'normal']
             + $more + $this->graphSettings() + ['numerics' => $this->numerics]);
         return $g;
     }

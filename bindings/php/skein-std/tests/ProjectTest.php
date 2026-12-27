@@ -589,7 +589,7 @@ t('project: arranging weighs the costs per round: a model that runs once per rou
         $q = new Project([$gpu[0]], prefer: 'accuracy');
         if ($n === 'chat') { $gq = new Skein\models\Generator($q->load($dirs['chat'], 'chat', 'interactive'), 512, ['backend' => 'ggml', 'device' => $gpu[0]]); project_tokens($gq, [9707, 11, 1879], 1); }
         else { $eq = load($dirs['encoder'])->forward(512); $q->add($eq, name: 'encoder', backend: 'ggml', options: ['device' => $gpu[0]]); $q->compute($eq, $in, 'logits'); }
-        $r = array_values($q->memory()['graphs'])[0]['memory']["ggml:$gpu[0]"] ?? [];
+        $r = array_column($q->memory()['graphs'], 'memory', 'name')[$n]["ggml:$gpu[0]"] ?? [];   // (by name: a Generator's padded piece graph is listed beside its model, "chat piece 512")
         $alone[$n] = (int)($r['weights'] ?? 0) + (int)($r['state'] ?? 0);
         unset($gq, $eq, $q);
     }
