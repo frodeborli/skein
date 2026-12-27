@@ -225,6 +225,37 @@ t('Trainer on one GPU (widen round 5): the Parameters and the optimizer\'s state
     check(count($st) === 1 && $st[0]['temporary_source'] === 'measured', 'a one-device Trainer\'s plan after a step: ' . json_encode(array_column($st, 'temporary_source')));
 });
 
+t('Trainer::resume() on one GPU: the Parameters (or a CausalLM\'s weights) and the optimizer\'s state are in the device\'s memory as before save(), and stay there through the steps after it (the checkpoint\'s numbers were put in host memory, and went up and down with every step: 94 to 128 ms/step on a chess model)', function () {
+    $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));
+    if (!$gpu) { echo "     (skipped: no GPU of the ggml plugin)\n"; return; }
+    $host = fn(array $ts) => array_keys(array_filter($ts, fn($v) => $v->buffer->device->hostAccessible));
+    $state = fn(Trainer $t) => (fn() => $this->state)->call($t);
+    $dir = sys_get_temp_dir() . '/skein-resume-gpu-' . getmypid();
+    $loss = ['loss' => fn($s, $b) => new CrossEntropy($s, $b['labels'])];
+    $data = Skein\data\two_moons(n: 64, noise: 0.1, seed: 1);
+    $rng = new Skein\train\Rng(seed: 7);
+    $m = new Skein\nn\Linear(16, 2, new Tanh(new Skein\nn\Linear(2, 16, 'points', rng: $rng, name: 'l1')), rng: $rng, name: 'l2');
+    $a = new Trainer($m, ...$loss + ['optimizer' => new AdamW(lr: 0.05), 'devices' => ["ggml:$gpu[0]"], 'project' => P()]);
+    $a->step($data); $a->step($data);
+    $a->save($dir);
+    $rng = new Skein\train\Rng(seed: 7);
+    $m = new Skein\nn\Linear(16, 2, new Tanh(new Skein\nn\Linear(2, 16, 'points', rng: $rng, name: 'l1')), rng: $rng, name: 'l2');
+    $b = Trainer::resume($dir, $loss['loss'], $m, devices: ["ggml:$gpu[0]"], project: P());
+    check(!$host($b->values()) && !$host($state($b)), 'after resume(), in host memory: ' . json_encode([$host($b->values()), $host($state($b))]));
+    $b->step($data); $b->step($data);
+    check(!$host($b->values()) && !$host($state($b)), 'after two steps, in host memory: ' . json_encode([$host($b->values()), $host($state($b))]));
+    $c = new Trainer(load(__DIR__ . '/data/llama-tiny'), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-2), precision: DType::Float32, devices: ["ggml:$gpu[0]"], project: P());
+    $batch = next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 5]);
+    $c->step($batch);
+    $c->save("$dir/lm");
+    $d = Trainer::resume("$dir/lm", trainer_loss(), devices: ["ggml:$gpu[0]"], project: P());
+    check(!$host($d->values()) && !$host($state($d)), 'a CausalLM after resume(), in host memory: ' . json_encode([$host($d->values()), $host($state($d))]));
+    $d->step($batch);
+    check(!$host($d->values()) && !$host($state($d)), 'a CausalLM after a step, in host memory: ' . json_encode([$host($d->values()), $host($state($d))]));
+    array_map('unlink', array_filter(array_merge(glob("$dir/lm/*") ?: [], glob("$dir/*") ?: []), 'is_file'));
+    @rmdir("$dir/lm"); @rmdir($dir);
+});
+
 t('Trainer in Float16 on a GPU (widen round 6): activation checkpointing changes the losses only within Float16\'s rounding, under prefer \'speed\' and \'accuracy\'. It decides which values a layer keeps for the backward pass, and so where the plugin rounds to Float16 (a value kept is rounded; one read once may be read as computed: ggml\'s GLU, under fused kernels). Round 5 saw 12.28 against 11.98 after 13 AdamW steps of SmolLM2; one step\'s gradients with and without differ by 0.6% at most, each as far from Float32\'s (2.6% to 2.7% for the embedding) as the other', function () {
     $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));
     if (!$gpu) { echo "     (skipped: it needs a GPU of the ggml plugin)\n"; return; }
