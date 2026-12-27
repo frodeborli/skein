@@ -1109,6 +1109,10 @@ final class Generator
             // (round 104) the batcher stops expecting this sequence's caller back at once: unsaid, the others waited for it until its guard
             // (10 to 60 ms) each time a sequence ended
             if (isset($seq) && ($seq->batched ?? false)) $this->project->leave($this->graph);
+            // (compiler 4, item 1+4) nor does the flat batch's gather: a sequence that ended is not back for the next pass. Expected, the first
+            // fiber back ran its pass alone whenever others ended at that step (16 streams: the last tokens of three waited 14 ms, an N = 1 pass
+            // and then theirs)
+            if (isset($seq)) unset($this->flatBack[spl_object_id($seq)]);
             if (isset($seq)) $this->leavePieces($seq);
             if ($failed ?? false) $this->clearSlots([$slot]);
             $this->releaseSlots([$slot]);
@@ -1581,12 +1585,15 @@ final class Generator
     {
         $waiter = \Skein\waiter();
         if ($waiter === null || \Fiber::getCurrent() === null) { $this->flatBack = []; return; }
-        while ($this->flatBack) {
+        // (two yields in a row that bring none: the event loop may resume this fiber first in the round that wakes the others, and its first
+        // yield then returns before they ran: the pass after it held its driver alone, the others a pass later; with 8 streams ending at
+        // different steps, 37 passes for 30 steps)
+        for ($empty = 0; $this->flatBack && $empty < 2;) {
             $before = count($this->flatBack);
             $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
             fwrite($pair[1], 'x');
             try { $waiter($pair[0]); } finally { fclose($pair[0]); fclose($pair[1]); }
-            if (count($this->flatBack) >= $before) break;
+            $empty = count($this->flatBack) >= $before ? $empty + 1 : 0;
         }
         $this->flatBack = [];   // (one not back yet joins a later pass)
     }

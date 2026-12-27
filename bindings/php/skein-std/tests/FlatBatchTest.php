@@ -143,6 +143,22 @@ t('flat batch (compiler 4, item 1+4): 8 sequences decoding together share one pa
     check($rows === $S * $T && $passes <= $T + 4, "$passes passes of $rows sequences for $T steps of $S streams");
 });
 
+// (compiler 4, item 1+4, regression) a sequence that ends is not waited for: the pass after it holds the others still decoding. The gather
+// expected every member of the last pass back, the ended ones too; the first fiber back then ran its pass alone each time others ended (16
+// streams on the 8B: the last tokens of three waited 14 ms, a pass of one and then theirs)
+t('flat batch (compiler 4, item 1+4): sequences ending at different steps leave the others in one pass a step, on ggml-cpu', function () {
+    if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
+    $m = load(__DIR__ . '/data/llama-tiny', DType::Float32, project: new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cpu:0', 'async_min_ns' => 0]), slots: 8);
+    $g = new Skein\models\Generator($m, 128, ['backend' => 'ggml', 'device' => 'ggml-cpu:0']);
+    $lens = [6, 8, 10, 12, 14, 16, 30, 30];
+    flat_fibers(array_map(fn($k) => fn() => iterator_to_array($g->generate([1, 2, 3], 2), false), range(0, 7)));   // (the plans made)
+    $a = $g->stats()['flat'];
+    flat_fibers(array_map(fn($k) => fn() => iterator_to_array($g->generate([1 + $k], $lens[$k]), false), range(0, 7)));
+    $b = $g->stats()['flat'];
+    [$passes, $rows] = [$b['passes'] - $a['passes'], $b['rows'] - $a['rows']];
+    check($rows === array_sum($lens) && $passes <= max($lens) + 3, "$passes passes of $rows sequences for " . max($lens) . ' steps (6 sequences ending at 6 steps)');
+});
+
 // (compiler 4, item 1+4) prompts of any length make a bounded number of plans: with a bounded plan (llama-tiny on ggml-cpu) one for every count
 // above 1 and the count 1's; where the plans are per count (qwen3_5-tiny's gated delta rule on ggml-cpu: its decomposition needs the count) the
 // counts above 1 in steps of 16, each made once. After the first prompts no fusion pass, no kernel compiled and no plan made
