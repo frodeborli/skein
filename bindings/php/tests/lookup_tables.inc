@@ -61,7 +61,10 @@ function lt_run(string $backend, array $options, ?string $device): void
         }
     }
     echo $res['host'] === $res['device'] ? "results: identical bit for bit\n" : "results: DIFFER\n";
-    if ($mem['device'] > 0) echo "weights on the device: ", $mem['device'] - $mem['host'], " bytes more with E1 in device memory (cleanup 10: the plan reads that table where it is, it is the owner's: no copy of its 256000 bytes)\n";
+    if ($mem['device'] > 0) {   // (cleanup 10) the table in device memory is the owner's tensor, read where it is: owner + plan holds it once (a plan's copy of it: 512000)
+        $owner = 1000 * 64 * 4;
+        echo "E1 in device memory is held ", ($mem['device'] + $owner) - $mem['host'] === $owner ? "once" : "as " . (($mem['device'] + $owner) - $mem['host']) . " bytes next to the host mode's weights", " (the owner's ", $owner, " bytes, the plan's weights ", $mem['device'] - $mem['host'], " more than with E1 on the host)\n";
+    }
     else echo "weights on the device: the backend does not say its plans' memory\n";
     // (cleanup 6) the option that kept the tables on the device is gone: refused
     try { (new Project(backend: $backend, options: ['lookup_tables' => 'device'] + $options))->compute($g, $in); echo "lookup_tables: accepted\n"; }

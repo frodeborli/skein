@@ -1,5 +1,5 @@
 --TEST--
-ggml-cuda (cleanup 10): a weight that is a captured tensor already on the plan's own device (a table the graph takes rows of) is read where it is, not copied into a weight buffer of the plan's own: the card holds it once (it was held twice, 593.5 MB for qwen3-0.6b's 296.8 MB embedding); freeing the owner's PHP handle while the plan exists does not free the memory under it; a write between runs (a run into it, PHP) is what the next run reads
+ggml-cuda (cleanup 10): a weight that is a captured tensor already on the plan's own device (a table the graph takes rows of) is read where it is, not copied into a weight buffer of the plan's own: the card holds it once (it was held twice, 593.5 MB for qwen3-0.6b's 296.8 MB embedding); freeing the owner's PHP handle while the plan exists does not free the memory under it (the pin's release when the plan goes cannot be tested from PHP: a plan and the tensors it captured outlive the project, the graph and the handles in this process, with the copy as before the change: 1383 -> 1383 MiB on the old build, 999 -> 999 now); a write between runs (a run into it, PHP) is what the next run reads
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) die('skip needs ggml-cuda:0'); ?>
 --ENV--
