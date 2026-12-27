@@ -509,7 +509,7 @@ final class Generator
         return $st + ($this->trial ? ['placement_trial' => $this->trial] : [])
             + ($this->pgraph ? ['pieces' => ['sizes' => $this->pieceSizes, 'queued' => array_keys($this->pieceQueued), 'list' => $this->pieceList, 'compile_ms' => $this->pieceCompileMs, 'pass_ms' => $this->pieceMs]
                 + array_intersect_key($this->project->stats($this->pgraph), ['plans' => 1, 'batching' => 1]) + ['plans' => []]] : [])
-            + ($this->fgraph ? ['flat' => ['passes' => $this->flatPasses, 'tokens' => $this->flatTokens, 'rows' => $this->flatRows, 'coalesced_passes' => $this->flatCoalesced, 'bound' => $this->flatBound, 'ready' => array_keys($this->flatReady), 'ready_failed' => $this->flatReadyFailed] + array_intersect_key($this->project->stats($this->fgraph), ['plans' => 1])] : []);
+            + ($this->fgraph ? ['flat' => ['passes' => $this->flatPasses, 'tokens' => $this->flatTokens, 'rows' => $this->flatRows, 'coalesced_passes' => $this->flatCoalesced, 'bound' => $this->flatBound, 'ready' => array_keys($this->flatReady), 'readying' => array_column($this->flatReadying, 0), 'ready_failed' => $this->flatReadyFailed] + array_intersect_key($this->project->stats($this->fgraph), ['plans' => 1])] : []);
     }
 
     /** (round 103) the measured choice of devices: per candidate its tokens a second ('placed': the placement's own plan), the one taken, cached or not */
@@ -799,6 +799,7 @@ final class Generator
                 if ($t <= 64) { $fits = false; break; }
             }
             $tokens = max(64, $tokens);
+            $tokens -= $tokens % 16;   // (compiler 4: a count of the flat batch's ladder, down: a pass of its tokens pads nothing)
             // ('auto': even the floor of 64 tokens did not fit beside this many slots: fewer, by what was short)
             if ($fits || $setting !== 'auto' || $slots <= 1) break;
             $slots = max(1, $slots - max(1, (int)ceil($short / $slot)));
@@ -1613,6 +1614,7 @@ final class Generator
         // their passes are long enough that a graph saves little: their plans only. With runs at every count, Qwen4-35B-A3B's Generator held 2.4 GB
         // more than serving ever needed)
         $decode = self::flatCount($this->slots, $this->flatBound);
+        if (!$this->prewarmOn) $sizes = array_values(array_filter($sizes, fn($c) => $c <= $decode));   // (the option prewarm => false: the decode counts only)
         foreach ($sizes as $c) {
             [$in, $into] = $this->flatIo([], $c);
             $this->flatReadying[] = [$c, $this->project->readyInBackground($this->fgraph, $into, $in, $c <= $decode)];
@@ -2236,6 +2238,21 @@ final class Generator
      */
     public function prewarm(): int
     {
+        if ($this->fgraph !== null) {   // (compiler 4) a flat batch: its counts are made ready on their own (flatReadyAll()); it waits for them
+            $before = count($this->flatReady);
+            foreach ($this->flatReadying as [, $job]) {
+                try {
+                    $job->wait();
+                } catch (\Throwable $e) {   // (the count's own error: flatLanded(); anything else, a cancellation of the waiting fiber (issue #25), passes on)
+                    $ended = true;
+                    try { $ended = $job->done(); } catch (\Throwable) {}
+                    if (!$ended) throw $e;
+                }
+            }
+            $this->flatLanded();
+            $this->prewarmPlans += $n = count($this->flatReady) - $before;
+            return $n;
+        }
         if ($this->slots > 0 && $this->paddedGraph() !== null) return $this->landSizes(true);   // (compiler 4, item ii: the sizes compile on their own: it waits for them)
         if ($this->slots < 1 || $this->bucketed || !$this->prewarmOn || $this->prewarmed || \Skein\waiter() === null || \Fiber::getCurrent() === null) return 0;
         $this->prewarmed = true;

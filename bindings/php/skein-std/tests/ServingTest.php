@@ -25,6 +25,7 @@ t('generator: the default max_batch_tokens is the placement\'s from the start; a
     check($a1 === $b1 && $a4 === $b4, "the same after a prompt ran: $a1, $a4");
     check($c4 === min(1024, 256, $a4), "the prompt's chunk follows it: $c4 (1,024 asked, maxLen 256)");
     check(($z4['max_batch_tokens'] ?? null) === $b4 && ($z4['room'] ?? 0) > 0 && ($z4['token_bytes'] ?? 0) > 0, 'memory() says the sizing: ' . json_encode($z4));
+    check($a4 % 16 === 0, "the tokens a run are a multiple of 16 (compiler 4: a count of the flat batch's ladder, as a piece of the bounded set was before): $a4");
     check($t4 === $t1, 'the same tokens');
 });
 
@@ -158,6 +159,13 @@ t('generator: no pause target by default (pauseMs 0: a prompt runs in chunks whi
  * 64, 32, 16, 8, 4 and 2 (the decode step's single token is not a piece): 6 plans, 7 sizes in all. (compiler 4, item ii) Those 6 are queued on
  * libskein's compile thread when the Generator is made; prewarm() waits for them and returns those that landed. (No size is run alone twice next
  * to a larger one measured: nothing is pruned, and no list is saved) */
+/** (compiler 4) the plans of counts a Generator's flat batch has made (its bound plan's, Plan::Bounded) */
+function flat_count_plans(Skein\models\Generator $g): int
+{
+    $n = 0;
+    foreach ($g->stats()['flat']['plans'] ?? [] as $p) $n = max($n, (int)($p['backend_info']['count_plans'] ?? 0));
+    return $n;
+}
 $prewarmLoop = function (array $fibers) {   // (a plain scheduler: a fiber waits by suspending with its stream; started in the given order)
     $fib = $streams = [];
     foreach ($fibers as $k => $f) { $fib[$k] = $f; $streams[$k] = $f->start(); if ($f->isTerminated()) unset($fib[$k], $streams[$k]); }
@@ -171,7 +179,8 @@ $prewarmGen = function (array $opts = []) {
     $m = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', project: new Skein\Project(['ggml-cpu:0'], backend: 'ggml'), slots: 2, settings: ['maxBatchTokens' => 128]);
     return new Skein\models\Generator($m, 400, ['backend' => 'ggml', 'device' => 'ggml-cpu:0', 'prefillChunk' => 128] + $opts);
 };
-t('generator: prewarm() prepares the plans of the pieces; a prompt of a new length then makes none, with the tokens it has without (ggml-cpu)', function () use ($prewarmLoop, $prewarmGen) {
+t('generator: prewarm() waits for the counts of the flat batch made ready; a prompt of a new length then makes no plan of a count, with the tokens it has without (ggml-cpu)', function () use ($prewarmLoop, $prewarmGen) {
+    // (compiler 4: the flat batch replaces the pieces; the claim moved to it: its counts, made ready in the background from when the Generator is made)
     if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
     $prompt = fn($n) => array_map(fn($i) => 5 + ($i * 7) % 90, range(1, $n));
     $cold = $prewarmGen();
@@ -180,38 +189,42 @@ t('generator: prewarm() prepares the plans of the pieces; a prompt of a new leng
     $g = $prewarmGen();
     Skein\setup_async(fn($s) => Fiber::suspend($s));
     $made = 0;
-    check($g->stats()['pieces']['sizes'] === [128] && $g->stats()['pieces']['queued'] === [64, 32, 16, 8, 4, 2], 'the chunk\'s piece compiled when the Generator is made, the others queued: ' . json_encode($g->stats()['pieces']));
     $prewarmLoop([new Fiber(function () use ($g, &$made) { $made = $g->prewarm(); })]);
-    $plans = count($g->stats()['pieces']['plans']);
-    $sizes = $g->stats()['pieces']['sizes'];
+    $st = $g->stats()['flat'];
+    $plans = flat_count_plans($g);
     $got = [];
     $prewarmLoop([new Fiber(function () use ($g, $prompt, &$got) { foreach ([77, 150, 301] as $n) $got[$n] = iterator_to_array($g->generate($prompt($n), 4), false); })]);
     Skein\reset_async();
-    check($made === $g->prewarmPlans && $made === 6 && $sizes === [128, 64, 32, 16, 8, 4, 2] && $plans === 7, "prewarm() prepared $made plans (64 down to 2): sizes " . json_encode($sizes) . ", $plans plans");
-    check(count($g->stats()['pieces']['plans']) === $plans, 'prompts of 77, 150 and 301 tokens made no plan of a piece: ' . (count($g->stats()['pieces']['plans']) - $plans));
-    check($got === $want, 'the tokens are those of a Generator that did not prewarm (its pieces all padded to 128)');
-    check($g->prewarm() === 0, 'prewarm() is done once');
+    $ladder = []; for ($c = 1; $c <= $st['bound']; $c = $c < 16 ? $c * 2 : $c + 16) $ladder[] = $c;
+    check($st['ready'] === $ladder && !$st['ready_failed'] && $made === $g->prewarmPlans, "prewarm() waited for the ladder's counts ($made landed): " . json_encode($st));
+    check(flat_count_plans($g) === $plans, 'prompts of 77, 150 and 301 tokens made no plan of a count: ' . (flat_count_plans($g) - $plans));
+    check($got === $want, 'the tokens are those of a Generator that did not prewarm');
+    check($g->prewarm() === 0, 'prewarm() again: nothing more to wait for');
 });
 
 /* (compiler round 4, item 0 fix) a padded piece is one sequence's tokens: the values its plan is placed with (placement(), what the fit is decided on)
  * grow with the slots by no more than the pools themselves (their views), whatever the chunk. Before, the piece graph's batch was bounded by the
  * slots, and placement sized each value at its dimensions' maximum, slots x tokens: 88 MB at a chunk of 256 with 16 slots against 5.3 MB with 1 */
-t('generator: a padded piece plans its values for one sequence, whatever the slots (ggml-cpu)', function () {
+t('generator: the flat batch plans its values by its tokens, whatever the slots (ggml-cpu)', function () {
+    // (compiler 4: the claim of the padded piece moved to the flat batch that replaces it: its values grow with the slots by no more than the pools)
     if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
     $f = [];
     foreach ([64, 256] as $chunk) foreach ([1, 16] as $slots) {
         $m = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', project: new Skein\Project(['ggml-cpu:0'], backend: 'ggml'), slots: $slots);
         $g = new Skein\models\Generator($m, 400, ['backend' => 'ggml', 'device' => 'ggml-cpu:0', 'prefillChunk' => $chunk, 'prewarm' => false]);
         $f[$chunk][$slots] = (function () use ($chunk) {
-            $seq = (object)['position' => 0, 'slotT' => self::scalar(0), 'posT' => self::scalar(0), 'nextT' => self::scalar(0)];
-            $st = $this->project->placement($this->paddedGraph(), $this->pieceInputs($seq, [0], $chunk))['stages'];
-            return ['values' => array_sum(array_map(fn($s) => (int)($s['activations'] ?? 0), $st)), 'pools' => array_sum(array_map(fn($s) => (int)($s['state'] ?? 0), $st))];
+            [$in] = $this->flatIo([(object)['slot' => 0, 'pos' => 0, 'tokens' => array_fill(0, $chunk, 5), 'logits' => false]]);
+            $st = $this->project->placement($this->fgraph, $in)['stages'];
+            return ['values' => array_sum(array_map(fn($s) => (int)($s['activations'] ?? 0), $st)), 'pools' => array_sum(array_map(fn($s) => (int)($s['state'] ?? 0), $st)), 'bound' => $this->flatBound];
         })->call($g);
     }
     foreach ([64, 256] as $c) {
         [$one, $many] = [$f[$c][1], $f[$c][16]];
-        check($one['values'] > 0 && $many['pools'] > $one['pools'] && $many['values'] - $one['values'] <= $many['pools'] - $one['pools'],
-            sprintf('chunk %d: values %.2f MB with 1 slot, %.2f MB with 16; the pools %.2f MB and %.2f MB', $c, $one['values'] / 2**20, $many['values'] / 2**20, $one['pools'] / 2**20, $many['pools'] / 2**20));
+        // (the bound is the chunk and a row per slot: the values grow with the bound's tokens, not with slots x tokens as the padded piece's did before
+        // its fix: 88 MB at a chunk of 256 with 16 slots against 5.3 MB with 1)
+        // (and its rows': a row per slot carries its logits and its state's reads)
+        check($one['values'] > 0 && $many['pools'] > $one['pools'] && $many['values'] < 2 * $one['values'],
+            sprintf('chunk %d: values %.2f MB with 1 slot (bound %d), %.2f MB with 16 (bound %d); the pools %.2f MB and %.2f MB', $c, $one['values'] / 2**20, $one['bound'], $many['values'] / 2**20, $many['bound'], $one['pools'] / 2**20, $many['pools'] / 2**20));
     }
 });
 
@@ -219,7 +232,7 @@ t('generator: a padded piece plans its values for one sequence, whatever the slo
  * list of piece sizes pruned later (during a request, the variable unset or another model's) is written where the Generator read it, and so are
  * the weights' derived bytes of a graph made after the load. Before, both asked the environment at each use: the pruned list went to the other
  * directory, the next load did not find it */
-t('generator: the cache directory of the load is kept for what is written later (pruned piece sizes, derived weights) (ggml-cpu)', function () {
+t('generator: the cache directory of the load is kept for what is written later (derived weights) (ggml-cpu)', function () {
     if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
     $was = getenv('SKEIN_STD_CACHE_DIR');
     $base = sys_get_temp_dir() . '/skein-issue31-' . getmypid();
@@ -229,63 +242,56 @@ t('generator: the cache directory of the load is kept for what is written later 
         $m = Skein\models\load(__DIR__ . '/data/qwen3_5-tiny', project: new Skein\Project(['ggml-cpu:0'], backend: 'ggml'), slots: 2);
         return new Skein\models\Generator($m, 400, ['backend' => 'ggml', 'device' => 'ggml-cpu:0', 'prefillChunk' => 128, 'prewarm' => false]);
     };
-    $list = fn(Skein\models\Generator $g) => (fn() => $this->pieceList)->call($g);
     try {
         putenv("SKEIN_STD_CACHE_DIR=$a");
         $g = $make();
         $w = new Skein\safetensors\Weights(__DIR__ . '/data/qwen3_5-tiny/model.safetensors');
         putenv("SKEIN_STD_CACHE_DIR=$b");   // (the server's next model, or none)
-        $full = $list($g);
-        (function () { for ($i = 0; $i < 4; $i++) { $this->pieceTimed(128, 10.0); $this->pieceTimed(64, 12.0); } })->call($g);   // 64 no faster than 128: pruned
         $w->converted('lm_head.weight', Buffers\DType::Float16);   // (32 KB: kept in the cache)
-        check($list($g) === [128] && count($full) > 1, 'the list pruned to [128] from ' . json_encode($full) . ': ' . json_encode($list($g)));
         check($files($b) === [], 'nothing written to the directory set after the load: ' . json_encode(array_map(fn($f) => $f->getPathname(), $files($b))));
-        check(count(array_filter($files($a), fn($f) => str_contains($f->getPathname(), '/pieces/'))) === 1, 'the pruned list is in the load\'s directory');
-        putenv("SKEIN_STD_CACHE_DIR=$a");
-        check($list($make()) === [128], 'a Generator made again with that directory reads the pruned list: ' . json_encode($list($make())));
+        check(count($files($a)) > 0, 'the derived weight is in the load\'s directory (compiler 4: the pruned piece sizes went with the pieces)');
     } finally {
         $was === false ? putenv('SKEIN_STD_CACHE_DIR') : putenv("SKEIN_STD_CACHE_DIR=$was");
         exec('rm -rf ' . escapeshellarg($base));
     }
 });
 
-/* (compiler 4, item ii) the piece sizes compile on libskein's compile thread from when the Generator is made, with no fiber, loop or prewarm() of the
- * application's (on ef39002a they compiled only in prewarm(), on the application's loop: without it every short prompt was padded to the chunk).
- * Here no setup_async(): the sizes land while nothing else runs, and a prompt of 5 tokens then runs as a piece of 8 */
-t('generator: the piece sizes compile in the background without a loop of the application\'s; a short prompt then runs on a small size (ggml-cpu)', function () use ($prewarmGen) {
+/* (compiler 4) the counts of the flat batch are made ready on libskein's compile thread from when the Generator is made, with no fiber, loop or
+ * prewarm() of the application's (the claim of the piece sizes, moved to the flat batch that replaces them): they land while nothing else runs */
+t('generator: the counts of the flat batch are made ready in the background without a loop of the application\'s; a short prompt then makes no plan (ggml-cpu)', function () use ($prewarmGen) {
     if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
     $g = $prewarmGen();
-    $land = fn() => (fn() => $this->landSizes())->call($g);
-    for ($t = 0; $t < 600 && $g->stats()['pieces']['queued']; $t++) { $land(); usleep(50000); }
-    check($g->stats()['pieces']['queued'] === [] && $g->stats()['pieces']['sizes'] === [128, 64, 32, 16, 8, 4, 2], 'every size compiled and landed: ' . json_encode($g->stats()['pieces']));
+    $land = fn() => (fn() => $this->flatLanded())->call($g);
+    for ($t = 0; $t < 600 && $g->stats()['flat']['readying']; $t++) { $land(); usleep(50000); }
+    $st = $g->stats()['flat'];
+    check($st['readying'] === [] && count($st['ready']) > 5 && !$st['ready_failed'], 'every count landed: ' . json_encode($st));
+    $plans = flat_count_plans($g);
     iterator_to_array($g->generate([5, 6, 7, 8, 9], 2), false);
-    $runs = (new ReflectionProperty($g, 'pieceRuns'))->getValue($g);
-    check($runs === [8 => 1], 'the prompt of 5 tokens ran as a piece of 8: ' . json_encode($runs));
+    check(flat_count_plans($g) === $plans, 'the prompt of 5 tokens made no plan of a count: ' . (flat_count_plans($g) - $plans));
 });
 
-/* (compiler 4, item ii) a request while the sizes compile is served at once (its prompt pads to the chunk or to a size landed by then); the
- * compiles go on, and its tokens are those of a Generator whose sizes were all there */
-t('generator: a request while the piece sizes compile in the background is served, and the sizes land after (ggml-cpu)', function () use ($prewarmGen) {
+/* (compiler 4) a request while the counts are made ready is served at once; the readiness goes on, and its tokens are those of a Generator whose
+ * counts were all ready */
+t('generator: a request while the counts of the flat batch are made ready is served, and the counts land after (ggml-cpu)', function () use ($prewarmGen) {
     if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
     $prompt = array_map(fn($i) => 5 + ($i * 7) % 90, range(1, 100));
     $warm = $prewarmGen();
-    $warm->prewarm();   // (outside a fiber: it waits for the sizes on this thread)
+    $warm->prewarm();   // (outside a fiber: it waits for the counts on this thread)
     $want = iterator_to_array($warm->generate($prompt, 6), false);
     $g = $prewarmGen();
     $got = iterator_to_array($g->generate($prompt, 6), false);
-    $made = $g->prewarm();
-    check($got === $want, 'the tokens are those of a Generator whose sizes were there: ' . json_encode([$got, $want]));
-    check($g->stats()['pieces']['sizes'] === [128, 64, 32, 16, 8, 4, 2] && $g->stats()['pieces']['queued'] === [] && $made <= 6, 'and the sizes landed: ' . json_encode($g->stats()['pieces']) . ", $made by prewarm()");
+    $g->prewarm();
+    $st = $g->stats()['flat'];
+    check($got === $want, 'the tokens are those of a Generator whose counts were ready: ' . json_encode([$got, $want]));
+    check($st['ready'] === $warm->stats()['flat']['ready'] && !$st['ready_failed'], 'and the counts landed: ' . json_encode($st));
 });
 
-t('generator: prewarm is off with the option prewarm => false (ggml-cpu)', function () use ($prewarmLoop, $prewarmGen) {
+t('generator: prewarm is off with the option prewarm => false: only the decode counts of the flat batch are made ready (ggml-cpu)', function () use ($prewarmLoop, $prewarmGen) {
     if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
     $off = $prewarmGen(['prewarm' => false]);
-    Skein\setup_async(fn($s) => Fiber::suspend($s));
-    $made = [];
-    $prewarmLoop([new Fiber(function () use ($off, &$made) { $made = [$off->prewarm()]; })]);
-    Skein\reset_async();
-    check($made === [0] && $off->prewarmPlans === 0 && !$off->stats()['plans'] && count($off->stats()['pieces']['plans']) === 1, 'no plan prepared (the chunk\'s piece only, compiled when it was made): ' . json_encode($made));
+    $off->prewarm();
+    $ready = $off->stats()['flat']['ready'];
+    check($ready === [1, 2], 'the counts made ready: the decode counts of 2 slots, [1, 2]: ' . json_encode($ready));
 });
 
 /* (issue #25, regression) a cancelled prewarm(): the fiber that runs it is cancelled at its wait (Fiber::throw(), as phasync::cancel() does: at the
@@ -297,7 +303,13 @@ t('generator: a cancelled prewarm() passes the cancellation on and holds nothing
     if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu)\n"; return; }
     $seen = [];
     for ($i = 1; $i <= 6; $i++) {
+        // (compiler 4: prewarm() waits for the flat batch's counts. On ggml-cpu they are all ready before it is called, so a count still being made
+        // ready is given it: a job whose wait() suspends the fiber three times, as a Skein\Compiling's does in a fiber with a waiter)
         $g = $prewarmGen();
+        [$sa, $sb] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+        fwrite($sb, 'x');
+        $pending = new class($sa) { public int $waits = 0; public function __construct(public $s) {} public function wait(): void { while ($this->waits < 3) { $this->waits++; Fiber::suspend($this->s); } } public function done(): bool { return $this->waits >= 3; } };
+        (function () use ($pending) { $this->flatReadying[] = [9999, $pending]; })->call($g);
         Skein\setup_async(fn($s) => Fiber::suspend($s));
         $out = null;
         $f = new Fiber(function () use ($g, &$out) { try { $out = $g->prewarm(); } catch (LogicException $e) { $out = $e->getMessage(); } });
