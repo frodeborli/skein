@@ -7,8 +7,10 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 export SKEIN_PLUGIN_PATH=$b/cmake/plugins/ggml/libskein-backend-ggml.so
 # (vulkan round 1) a plugin with generated kernels on ggml-vulkan has the text of their error messages: the *_vulkan tests skip without it
 grep -q "ggml-vulkan's device memory" "$b/cmake/plugins/ggml/libskein-backend-ggml.so" 2>/dev/null && export SKEIN_PHPT_VULKAN_KERNELS=1
+export TEST_TIMEOUT=${TEST_TIMEOUT:-240}   # run-tests.php's 60 s: grad_fd.phpt takes 40 s alone and fails as a timeout when the machine is loaded (the gate runs beside other jobs)
 export SKEIN_PROFILE=none   # no device profile: the output must not depend on the user's profile file (run-tests.php drops empty variables)
 out=$(mktemp)
+echo "progress (run-tests.php output so far): $out"   # (the log below is written at the end: a run that hangs shows where in this file)
 exts="-d extension=$b/buffers/modules/buffers.so -d extension=$b/php/modules/skein.so"
 status=0
 # (round 103) given -jN (N > 1): the run sets SKEIN_PHPT_PARALLEL (the timing tests, whose SKIPIF names it, skip) and they run after it

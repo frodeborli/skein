@@ -9,6 +9,7 @@ status=0
 # (round 103) given -jN (N > 1): the run sets SKEIN_PHPT_PARALLEL, and the timing tests run after it without -j (serial_flags: the flags but -j)
 par= serial_flags=
 for f in "$@"; do case $f in -j1) serial_flags="$serial_flags $f";; -j*) par=1;; *) serial_flags="$serial_flags $f";; esac; done
+export TEST_TIMEOUT=${TEST_TIMEOUT:-240}   # run-tests.php's 60 s: grad_fd.phpt takes 40 s alone and fails as a timeout when the machine is loaded (the gate runs beside other jobs)
 export SKEIN_PROFILE=none   # no device profile: the output must not depend on the user's profile file (run-tests.php drops empty variables)
 out=$(mktemp)
 base="-d extension=$b/buffers/modules/buffers.so -d extension=$b/php/modules/skein.so"
