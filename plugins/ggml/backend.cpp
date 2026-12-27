@@ -1168,7 +1168,10 @@ struct SlotView { ggml_tensor *view; int32_t slot_step; int64_t b; size_t stride
  * rows' positions (slots: the largest) */
 /* (round 93) the plugin's decode attention over slot pools (attn_decode.cu): its shape, the custom node's userdata (Plan::ad_ops) */
 struct AdOp { int D, H, Hk, T, window; int64_t MAX, s_slot, s_pos, s_head; float scale; bool f16; };
-struct LenView { ggml_tensor *t; int axis; int32_t pos_step; bool rows; int64_t T, MAX; int32_t starts_step = -1; };   /* (starts_step: a flat token batch's first sequence of 2+ tokens, up to its end) */
+struct LenView { ggml_tensor *t; int axis; int32_t pos_step; bool rows; int64_t T, MAX; int32_t starts_step = -1; int64_t prompts = 0; };   /* (starts_step: a flat token batch's first sequence of 2+ tokens, up to its end) */
+/* (compiler 4, item 4) prompts > 0: a member of a flat token batch's attention that only a pass with at least that many sequences of two or more
+ * tokens uses (the prompt chunks' flash attention, their blocks): MAX in such a pass, else 0, so that ggml skips it (an empty node). A pass of
+ * decoding tokens ran both at their full size, their results dropped: 1.4 ms of the 8B's 7.4 a step of 16 streams, where the slot path took 5.9 */
 
 /* ggml_argmax, the index never -1: ggml-cuda starts from -FLT_MAX with -1 and keeps only a larger value, so a row of -inf (or of -FLT_MAX) gave
  * index -1, and a take at it read the row before (min() of a row of +inf on ggml-cuda: another row's value); every value of such a row is
@@ -6936,7 +6939,13 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				return ggml_reshape_2d(g, ggml_custom_4d(g, GGML_TYPE_F32, D * H, T, B, 1, args, 4, own_op_cpu, 1, &pl->ad_ops.back()), D * H, T * B);
 			};
 			od = own(ggml_get_rows(g, qa, aux_of(AUX_VL_DIDX)), 1, DR, aux_of(AUX_VL_DSP));
-			op2 = own(ggml_get_rows(g, qa, aux_of(AUX_VL_PIDX)), VB, NB, aux_of(AUX_VL_PSP));
+			ggml_tensor *pq = ggml_get_rows(g, qa, aux_of(AUX_VL_PIDX));
+			op2 = own(pq, VB, NB, aux_of(AUX_VL_PSP));
+			/* (the blocks: only in a pass with a sequence of two or more tokens the flash member below does not take) */
+			const int64_t need = fa1 ? 2 : 1;
+			for (auto [t, axis] : { std::pair<ggml_tensor *, int>{ pq, 1 }, { op2->src[0] ? op2->src[0] : op2, 2 }, { op2, 1 } }) {
+				LenView lv{ t, axis, s.operands[5], true, 0, t->ne[axis] }; lv.starts_step = s.operands[7]; lv.prompts = need; pl->len_views.push_back(lv);
+			}
 		}
 		ggml_tensor *of = nullptr;   /* [D * H, N]: the first prompt sequence's tokens (fa1) */
 		if (od && fa1) {
@@ -6961,6 +6970,9 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			ggml_flash_attn_ext_set_prec(ob, GGML_PREC_F32);   /* [D, H, N, 1] */
 			if (!ggml_backend_supports_op(backend_of(pl->dev), ob)) return false;   /* (ggml-cuda has it for these head sizes; the blocks were made without that sequence) */
 			of = ggml_reshape_2d(g, ob, D * H, N);
+			for (auto [t, axis] : { std::pair<ggml_tensor *, int>{ ob, 2 }, { of, 1 } }) {   /* (only in a pass with a sequence of two or more tokens) */
+				LenView lv{ t, axis, s.operands[5], true, 0, N }; lv.starts_step = s.operands[7]; lv.prompts = 1; pl->len_views.push_back(lv);
+			}
 		}
 #endif
 		if (!od) {   /* flash attention over gathered slots: R rows of one query, NB blocks of VB, each with its own mask */
@@ -8708,6 +8720,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 			if (op) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
 				const int64_t B = t->ne[2];
+				if (B == 0) continue;   /* (a member the pass does not use, LenView::prompts) */
 				if (skein_attn_decode(pl->be, (const float *)t->src[0]->data, t->src[1]->data, t->src[2]->data, (const int32_t *)t->src[3]->data, (float *)t->data, (int)B, op->T,
 				                      op->H, op->Hk, op->D, op->MAX, op->s_slot, op->s_pos, op->s_head, op->f16, op->scale, op->window) != 0) return GGML_STATUS_FAILED;
 				continue;
@@ -9055,6 +9068,13 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 	};
 	for (LenView &lv : pl->len_views) {   /* (round 91) flash attention over the positions in use, rounded up to 256 (the checks of the positions: below) */
 		int64_t end = 0;
+		if (lv.prompts > 0) {
+			const std::vector<int64_t> &sts = row_values(lv.starts_step);
+			int64_t k = 0;
+			for (size_t r = 0; r + 1 < sts.size(); r++) k += sts[r + 1] - sts[r] >= 2;
+			lv.t->ne[lv.axis] = k >= lv.prompts ? lv.MAX : 0;
+			continue;
+		}
 		if (lv.starts_step >= 0) {   /* (a flat token batch's first sequence of two or more tokens: to its end) */
 			const std::vector<int64_t> &ps = row_values(lv.pos_step), &sts = row_values(lv.starts_step);
 			for (size_t r = 0; r + 1 < sts.size() && r < ps.size(); r++) if (sts[r + 1] - sts[r] >= 2) { end = ps[r] + sts[r + 1] - sts[r]; break; }
