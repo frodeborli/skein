@@ -1215,7 +1215,8 @@ final class Generator
                 $this->prepared++;
             }
             $call->run();
-            if ($sampler !== null) $this->sampleOnDevice($seq, $sampler, $next, $seq->position);
+            $this->flatPasses++; $this->flatTokens++; $this->flatRows++;   // (a pass of the flat batch, one row: in its stats as the batcher's passes are, a run and a lease each)
+            if ($sampler !== null) $this->sampleOnDevice($seq, $sampler, $next->buffer->view(DType::Int64, [1]), $seq->position);   // (the sampled token: row 0 of the pass's [R] tokens, which the next pass reads)
         } finally {
             \Skein\defer_runs($was);
         }
