@@ -1157,18 +1157,18 @@ int64_t attr_i(const sk_step &s, const char *n, int64_t d);
 double attr_f(const sk_step &s, const char *n, double d);
 
 struct Aux { int kind; int32_t pos_step; bool filled = false; ggml_tensor *t = nullptr; int64_t T = 0, MAX = 0, pad = 0, window = 0; int32_t slot_step = -1; int64_t B = 1, hk = 1, row = -1; bool bypos = false;
-             int32_t starts_step = -1; int64_t N = 0, R = 0, NB = 0, S = 0; };   /* (compiler 4, item 1+4: AUX_VL_*, the flat token batch's: N tokens, R sequences, NB blocks of T, S slots) */
+             int32_t starts_step = -1; int64_t N = 0, R = 0, NB = 0, S = 0, D = 0; bool fa_first = false; };   /* (compiler 4, item 1+4: AUX_VL_*, the flat token batch's: N tokens, R sequences, NB blocks of T, S slots) */
 enum { AUX_ROWS, AUX_MASK, AUX_POS32, AUX_SLOT_ROWS, AUX_SLOT_MASK, AUX_SLOT_IDX, AUX_CAUSAL, AUX_SLOT_POS,
-       AUX_VL_ROWS, AUX_VL_DIDX, AUX_VL_DSP, AUX_VL_DOUT, AUX_VL_PIDX, AUX_VL_PSP, AUX_VL_POUT, AUX_VL_ZERO, AUX_VL_PSLOT, AUX_VL_PMASK, AUX_VL_DSLOT, AUX_VL_DMASK };   /* (AUX_SLOT_POS: I32 [B][2], slot and position a row: the own decode attention) */   /* (AUX_CAUSAL: attention's causal mask, filled once) */   /* (AUX_POS32: positions p .. p + T - 1 as an I32 leaf, what ggml's ROPE and its fusions want;
+       AUX_VL_ROWS, AUX_VL_DIDX, AUX_VL_DSP, AUX_VL_DOUT, AUX_VL_PIDX, AUX_VL_PSP, AUX_VL_POUT, AUX_VL_ZERO, AUX_VL_PSLOT, AUX_VL_PMASK, AUX_VL_DSLOT, AUX_VL_DMASK, AUX_VL_FMASK, AUX_VL_FOUT };   /* (AUX_SLOT_POS: I32 [B][2], slot and position a row: the own decode attention) */   /* (AUX_CAUSAL: attention's causal mask, filled once) */   /* (AUX_POS32: positions p .. p + T - 1 as an I32 leaf, what ggml's ROPE and its fusions want;
                                                                         * AUX_SLOT_*: attention_kv with slots, per row b its slot and position) */
 /* attention_kv with slots: a view of a pool at row b's slot, its offset set before each run (slot * stride) */
-struct SlotView { ggml_tensor *view; int32_t slot_step; int64_t b; size_t stride; };
+struct SlotView { ggml_tensor *view; int32_t slot_step; int64_t b; size_t stride; int32_t starts_step = -1; };   /* (starts_step: a flat token batch's, the slot of its first sequence of 2+ tokens) */
 /* (round 91) attention_kv's keys, values and mask as flash attention reads them, cut to the positions in use: before each run ne[axis] is set to the
  * filled length rounded up to 256 (ggml-cuda's key stride: its fast paths want a multiple), at most MAX. pos_step: the position (one sequence) or the
  * rows' positions (slots: the largest) */
 /* (round 93) the plugin's decode attention over slot pools (attn_decode.cu): its shape, the custom node's userdata (Plan::ad_ops) */
 struct AdOp { int D, H, Hk, T, window; int64_t MAX, s_slot, s_pos, s_head; float scale; bool f16; };
-struct LenView { ggml_tensor *t; int axis; int32_t pos_step; bool rows; int64_t T, MAX; };
+struct LenView { ggml_tensor *t; int axis; int32_t pos_step; bool rows; int64_t T, MAX; int32_t starts_step = -1; };   /* (starts_step: a flat token batch's first sequence of 2+ tokens, up to its end) */
 
 /* ggml_argmax, the index never -1: ggml-cuda starts from -FLT_MAX with -1 and keeps only a larger value, so a row of -inf (or of -FLT_MAX) gave
  * index -1, and a take at it read the row before (min() of a row of +inf on ggml-cuda: another row's value); every value of such a row is
@@ -6839,31 +6839,45 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		const bool bypos = attr_i(s, "cache_layout", 0) == 1;
 		const int64_t VB = 16;
 		const int64_t N = qs.dims[1], H = attr_i(s, "heads", 1), Hk = attr_i(s, "kv_heads", 1), D = qs.dims[2] / H, S = cs.dims[0], MAX = bypos ? cs.dims[1] : cs.dims[2];
-		const int64_t R = st(5).dims[0], NB = (N + VB - 1) / VB + R;
+		/* (D rows of one query: at most one a token; NB blocks: the tokens' own and one more for each sequence of two or more, at most N / 2 of them.
+		 * A pass of one decoding token is one row and one block, not R of each) */
+		const int64_t R = st(5).dims[0], DR = std::min(R, N), NB = (N + VB - 1) / VB + std::min(R, N / 2);
 		const int dt = qs.dtype;
 		const int64_t window = attr_i(s, "window", 0);
 		const float scale = (float)attr_f(s, "scale", 1.0 / std::sqrt((double)D));
+		/* (compiler 4, item 1+4: the 8B's prompt of 8,192 tokens took 2,258 ms in blocks of 16 queries, 1,826 ms in pieces through flash attention)
+		 * ggml-cuda: the first sequence of two or more tokens (a prompt's chunk) through ggml's flash attention over its own slot (a view whose offset is
+		 * set before each run, its keys cut to the positions in use), every other token masked to one key and its result dropped; the decode attention's
+		 * blocks take the rest. A pass's prompt chunk is mostly one sequence's */
+		bool fa1 = false;
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		/* (only where the decode rows and blocks are the plugin's own kernel, below: its cache types. With BFloat16 caches (Qwen4-35B-A3B's) the
+		 * blocks are ggml's flash attention over gathered slots, the member was not made, and its sequence's rows were never written) */
+		fa1 = cuda && pl->attn_decode && N >= 2 && (D == 64 || D == 128 || D == 256) && H % Hk == 0 && O(3).t->type == O(4).t->type
+		      && (O(3).t->type == GGML_TYPE_F16 || O(3).t->type == GGML_TYPE_F32);
+#endif
 		auto aux_of = [&](int kind) -> ggml_tensor * {
-			const int64_t w = kind == AUX_VL_PMASK || kind == AUX_VL_DMASK ? window : 0;
+			const int64_t w = kind == AUX_VL_PMASK || kind == AUX_VL_DMASK || kind == AUX_VL_FMASK ? window : 0;
 			const int64_t row = kind == AUX_VL_ZERO ? (int64_t)i : -1;   /* (the output's rows: each layer its own, written in place) */
-			for (Aux &x : pl->aux) if (x.kind == kind && x.pos_step == s.operands[5] && x.slot_step == s.operands[6] && x.starts_step == s.operands[7] && x.N == N && x.MAX == MAX && x.hk == (bypos ? 1 : Hk) && x.window == w && x.T == VB && x.row == row
+			for (Aux &x : pl->aux) if (x.kind == kind && x.pos_step == s.operands[5] && x.slot_step == s.operands[6] && x.starts_step == s.operands[7] && x.N == N && x.MAX == MAX && x.hk == (bypos ? 1 : Hk) && x.window == w && x.T == VB && x.fa_first == fa1 && x.row == row
 				&& (kind != AUX_VL_ZERO || x.t->ne[0] == D * H))
-				return kind == AUX_VL_PMASK ? fa_rows(x.t, VB, NB) : kind == AUX_VL_DMASK ? fa_rows(x.t, 1, R) : x.t;
+				return kind == AUX_VL_PMASK ? fa_rows(x.t, VB, NB) : kind == AUX_VL_DMASK ? fa_rows(x.t, 1, DR) : kind == AUX_VL_FMASK ? fa_rows(x.t, N, 1) : x.t;
 			ggml_tensor *t = kind == AUX_VL_ROWS ? ggml_new_tensor_1d(in, GGML_TYPE_I64, N * (bypos ? 1 : Hk))
-			               : kind == AUX_VL_DIDX || kind == AUX_VL_DSLOT ? ggml_new_tensor_1d(in, GGML_TYPE_I32, R)
-			               : kind == AUX_VL_DSP ? ggml_new_tensor_1d(in, GGML_TYPE_I32, 2 * R)
-			               : kind == AUX_VL_DOUT ? ggml_new_tensor_1d(in, GGML_TYPE_I64, R)
+			               : kind == AUX_VL_DIDX || kind == AUX_VL_DSLOT ? ggml_new_tensor_1d(in, GGML_TYPE_I32, DR)
+			               : kind == AUX_VL_DSP ? ggml_new_tensor_1d(in, GGML_TYPE_I32, 2 * DR)
+			               : kind == AUX_VL_DOUT ? ggml_new_tensor_1d(in, GGML_TYPE_I64, DR)
 			               : kind == AUX_VL_PIDX ? ggml_new_tensor_1d(in, GGML_TYPE_I32, NB * VB)
 			               : kind == AUX_VL_PSLOT ? ggml_new_tensor_1d(in, GGML_TYPE_I32, NB)
 			               : kind == AUX_VL_PSP ? ggml_new_tensor_1d(in, GGML_TYPE_I32, 2 * NB)
 			               : kind == AUX_VL_POUT ? ggml_new_tensor_1d(in, GGML_TYPE_I64, NB * VB)
 			               : kind == AUX_VL_ZERO ? ggml_new_tensor_2d(in, GGML_TYPE_F32, D * H, N + 1)
-			               : kind == AUX_VL_PMASK ? fa_leaf(MAX, VB * NB, VB) : fa_leaf(MAX, R, 1);
+			               : kind == AUX_VL_FOUT ? ggml_new_tensor_1d(in, GGML_TYPE_I64, N)
+			               : kind == AUX_VL_PMASK ? fa_leaf(MAX, VB * NB, VB) : kind == AUX_VL_FMASK ? fa_leaf(MAX, N, N) : fa_leaf(MAX, DR, 1);
 			ggml_set_input(t);
-			Aux a; a.kind = kind; a.pos_step = s.operands[5]; a.slot_step = s.operands[6]; a.starts_step = s.operands[7]; a.t = t; a.T = VB; a.MAX = MAX; a.N = N; a.R = R; a.NB = NB; a.S = S;
+			Aux a; a.kind = kind; a.pos_step = s.operands[5]; a.slot_step = s.operands[6]; a.starts_step = s.operands[7]; a.t = t; a.T = VB; a.MAX = MAX; a.N = N; a.R = R; a.NB = NB; a.S = S; a.D = DR; a.fa_first = fa1;
 			a.hk = bypos ? 1 : Hk; a.bypos = bypos; a.window = w; a.row = row;
 			pl->aux.push_back(a);
-			return kind == AUX_VL_PMASK ? fa_rows(t, VB, NB) : kind == AUX_VL_DMASK ? fa_rows(t, 1, R) : t;
+			return kind == AUX_VL_PMASK ? fa_rows(t, VB, NB) : kind == AUX_VL_DMASK ? fa_rows(t, 1, DR) : kind == AUX_VL_FMASK ? fa_rows(t, N, 1) : t;
 		};
 		ggml_tensor *rows = aux_of(AUX_VL_ROWS);
 		auto write = [&](int j, ggml_tensor *pool) {   /* the N tokens' keys (values) into the pool, as rows of D * Hk (positions) or D (heads) */
@@ -6889,8 +6903,32 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				pl->own_ops = true;
 				return ggml_reshape_2d(g, ggml_custom_4d(g, GGML_TYPE_F32, D * H, T, B, 1, args, 4, own_op_cpu, 1, &pl->ad_ops.back()), D * H, T * B);
 			};
-			od = own(ggml_get_rows(g, qa, aux_of(AUX_VL_DIDX)), 1, R, aux_of(AUX_VL_DSP));
+			od = own(ggml_get_rows(g, qa, aux_of(AUX_VL_DIDX)), 1, DR, aux_of(AUX_VL_DSP));
 			op2 = own(ggml_get_rows(g, qa, aux_of(AUX_VL_PIDX)), VB, NB, aux_of(AUX_VL_PSP));
+		}
+		ggml_tensor *of = nullptr;   /* [D * H, N]: the first prompt sequence's tokens (fa1) */
+		if (od && fa1) {
+			const size_t es = ggml_element_size(kc), slot_bytes = (size_t)(MAX * Hk * D) * es;
+			auto sview = [&](ggml_tensor *c) {   /* [D, MAX, Hk, 1] of that sequence's slot */
+				ggml_tensor *vw = bypos ? ggml_view_4d(g, c, D, MAX, Hk, 1, (size_t)(D * Hk) * es, (size_t)D * es, slot_bytes, 0)
+				                        : ggml_view_4d(g, c, D, MAX, Hk, 1, (size_t)D * es, (size_t)(MAX * D) * es, slot_bytes, 0);
+				SlotView sv; sv.view = vw; sv.slot_step = s.operands[6]; sv.b = 0; sv.stride = slot_bytes; sv.starts_step = s.operands[7];
+				pl->slot_views.push_back(sv);
+				return vw;
+			};
+			ggml_tensor *fk = sview(kc), *fv = sview(vc), *fm = aux_of(AUX_VL_FMASK);
+			if (pl->attn_len && MAX > 256) {   /* (the keys in use: up to the sequence's end, rounded up to 256) */
+				fk = ggml_view_4d(g, fk, fk->ne[0], fk->ne[1], fk->ne[2], fk->ne[3], fk->nb[1], fk->nb[2], fk->nb[3], 0);
+				fv = ggml_view_4d(g, fv, fv->ne[0], fv->ne[1], fv->ne[2], fv->ne[3], fv->nb[1], fv->nb[2], fv->nb[3], 0);
+				fm = ggml_view_4d(g, fm, fm->ne[0], fm->ne[1], fm->ne[2], fm->ne[3], fm->nb[1], fm->nb[2], fm->nb[3], 0);
+				for (ggml_tensor *t : { fk, fv }) { LenView lv{ t, 1, s.operands[5], true, 0, MAX }; lv.starts_step = s.operands[7]; pl->len_views.push_back(lv); }
+				LenView lm{ fm, 0, s.operands[5], true, 0, MAX }; lm.starts_step = s.operands[7]; pl->len_views.push_back(lm);
+			}
+			ggml_tensor *q4 = ggml_reshape_4d(g, qa, D, H, N, 1);
+			ggml_tensor *ob = ggml_flash_attn_ext(g, ggml_permute(g, q4, 0, 2, 1, 3), fk, fv, fm, scale, 0.0f, 0.0f);
+			ggml_flash_attn_ext_set_prec(ob, GGML_PREC_F32);   /* [D, H, N, 1] */
+			if (!ggml_backend_supports_op(backend_of(pl->dev), ob)) return false;   /* (ggml-cuda has it for these head sizes; the blocks were made without that sequence) */
+			of = ggml_reshape_2d(g, ob, D * H, N);
 		}
 #endif
 		if (!od) {   /* flash attention over gathered slots: R rows of one query, NB blocks of VB, each with its own mask */
@@ -6905,11 +6943,14 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				ggml_flash_attn_ext_set_prec(o, GGML_PREC_F32);   /* [D, H, T, B] */
 				return ggml_reshape_2d(g, o, D * H, T * B);
 			};
-			od = flash(ggml_get_rows(g, qa, aux_of(AUX_VL_DIDX)), 1, R, aux_of(AUX_VL_DSLOT), aux_of(AUX_VL_DMASK));
+			od = flash(ggml_get_rows(g, qa, aux_of(AUX_VL_DIDX)), 1, DR, aux_of(AUX_VL_DSLOT), aux_of(AUX_VL_DMASK));
 			op2 = flash(ggml_get_rows(g, qa, aux_of(AUX_VL_PIDX)), VB, NB, aux_of(AUX_VL_PSLOT), aux_of(AUX_VL_PMASK));
 		}
 		ggml_tensor *o = ggml_set_rows(g, aux_of(AUX_VL_ZERO), od, aux_of(AUX_VL_DOUT));
 		o = ggml_set_rows(g, o, op2, aux_of(AUX_VL_POUT));
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		if (of) o = ggml_set_rows(g, o, of, aux_of(AUX_VL_FOUT));
+#endif
 		o = ggml_view_2d(g, o, D * H, N, o->nb[1], 0);
 		res[i] = { { as_dt(ggml_reshape_4d(g, cont(o), D * H, N, 1, 1), dt), dt }, { ggml_reshape_4d(g, kc, O(3).t->ne[0], O(3).t->ne[1], O(3).t->ne[2], O(3).t->ne[3]), st(3).dtype },
 			{ ggml_reshape_4d(g, vc, O(4).t->ne[0], O(4).t->ne[1], O(4).t->ne[2], O(4).t->ne[3]), st(4).dtype } };
@@ -8977,7 +9018,10 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 	};
 	for (LenView &lv : pl->len_views) {   /* (round 91) flash attention over the positions in use, rounded up to 256 (the checks of the positions: below) */
 		int64_t end = 0;
-		if (lv.rows) { for (int64_t q : row_values(lv.pos_step)) end = std::max(end, q + lv.T); }
+		if (lv.starts_step >= 0) {   /* (a flat token batch's first sequence of two or more tokens: to its end) */
+			const std::vector<int64_t> &ps = row_values(lv.pos_step), &sts = row_values(lv.starts_step);
+			for (size_t r = 0; r + 1 < sts.size() && r < ps.size(); r++) if (sts[r + 1] - sts[r] >= 2) { end = ps[r] + sts[r + 1] - sts[r]; break; }
+		} else if (lv.rows) { for (int64_t q : row_values(lv.pos_step)) end = std::max(end, q + lv.T); }
 		else {
 			if (!posv.count(lv.pos_step)) for (InSpec &is : pl->ins) if (is.step == lv.pos_step) posv[lv.pos_step] = read_i64(inputs[is.index]);
 			end = posv[lv.pos_step] + lv.T;
@@ -8985,7 +9029,7 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 		lv.t->ne[lv.axis] = std::min(lv.MAX, std::max<int64_t>(256, (end + 255) / 256 * 256));
 	}
 	for (Aux &a : pl->aux) {
-		if (a.kind >= AUX_VL_ROWS && a.kind <= AUX_VL_DMASK) {   /* (compiler 4, item 1+4) the flat token batch: from each sequence's position, slot and start */
+		if (a.kind >= AUX_VL_ROWS && a.kind <= AUX_VL_FOUT) {   /* (compiler 4, item 1+4) the flat token batch: from each sequence's position, slot and start */
 			if (a.kind == AUX_VL_ZERO) {   /* (the output's rows before the attention's are written: every token's is, the row past them takes what is not used) */
 				if (!a.filled) { xf.set_vec(a.t, std::vector<float>((size_t)a.t->ne[0] * (size_t)a.t->ne[1], 0.0f)); a.filled = true; }
 				continue;
@@ -9015,14 +9059,37 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 			}
 			/* the rows (the sequences of one token, in order) and the blocks (the others', VB consecutive queries; a block that would pass the end of the
 			 * cache starts earlier, its queries before the sequence's tokens unused) */
-			std::vector<int32_t> didx((size_t)R, 0), dsl((size_t)R, (int32_t)ss[0]), dsp((size_t)(2 * R), 0), pidx((size_t)(a.NB * VB), 0), psl((size_t)a.NB, (int32_t)ss[0]), psp((size_t)(2 * a.NB), 0);
-			std::vector<int64_t> dout((size_t)R, N), pout((size_t)(a.NB * VB), N), dpos((size_t)R, 0), ppos((size_t)a.NB, 0);
-			for (int64_t r = 0; r < R; r++) dsp[(size_t)(2 * r)] = (int32_t)ss[0];
+			const int64_t D = a.D;
+			std::vector<int32_t> didx((size_t)D, 0), dsl((size_t)D, (int32_t)ss[0]), dsp((size_t)(2 * D), 0), pidx((size_t)(a.NB * VB), 0), psl((size_t)a.NB, (int32_t)ss[0]), psp((size_t)(2 * a.NB), 0);
+			std::vector<int64_t> dout((size_t)D, N), pout((size_t)(a.NB * VB), N), dpos((size_t)D, 0), ppos((size_t)a.NB, 0);
+			for (int64_t r = 0; r < D; r++) dsp[(size_t)(2 * r)] = (int32_t)ss[0];
 			for (int64_t b = 0; b < a.NB; b++) psp[(size_t)(2 * b)] = (int32_t)ss[0];
-			int64_t nd = 0, nb = 0;
+			int64_t nd = 0, nb = 0, fr = -1;   /* fr: the sequence flash attention takes (fa_first: the first of two or more tokens) */
+			if (a.fa_first) for (int64_t r = 0; r < R && fr < 0; r++) if (sts[r + 1] - sts[r] >= 2) fr = r;
+			if (a.kind == AUX_VL_FOUT || a.kind == AUX_VL_FMASK) {
+				const int64_t f0 = fr < 0 ? 0 : sts[fr], f1 = fr < 0 ? 0 : sts[fr + 1];
+				if (a.kind == AUX_VL_FOUT) {
+					std::vector<int64_t> fo((size_t)N, N);
+					for (int64_t i = f0; i < f1; i++) fo[(size_t)i] = i;
+					xf.set_vec(a.t, fo);
+				} else {   /* its tokens see their sequence's keys up to their positions (within the window); the others key 0 alone (a result dropped) */
+					const int64_t rows_n = a.t->ne[1];
+					std::vector<ggml_fp16_t> m((size_t)(a.MAX * rows_n), ggml_fp32_to_fp16(-INFINITY));
+					const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
+					for (int64_t i = 0; i < N; i++) {
+						if (i < f0 || i >= f1) { m[(size_t)(i * a.MAX)] = zero; continue; }
+						const int64_t q = ps[fr] + i - f0;
+						for (int64_t c = a.window ? std::max<int64_t>(0, q - a.window + 1) : 0; c <= q; c++) m[(size_t)(i * a.MAX + c)] = zero;
+					}
+					xf.set_vec(a.t, m);
+				}
+				continue;
+			}
 			for (int64_t r = 0; r < R; r++) {
 				const int64_t len = sts[r + 1] - sts[r];
+				if (r == fr) continue;   /* (flash attention's) */
 				if (len == 1) {
+					if (nd >= D) return bad("more sequences of one token than the plan has rows", (long long)nd);
 					didx[(size_t)nd] = (int32_t)sts[r]; dsl[(size_t)nd] = (int32_t)ss[r]; dsp[(size_t)(2 * nd)] = (int32_t)ss[r]; dsp[(size_t)(2 * nd + 1)] = (int32_t)ps[r]; dpos[(size_t)nd] = ps[r]; dout[(size_t)nd] = sts[r];
 					nd++;
 				} else for (int64_t k = 0; k < len; k += VB) {
@@ -9050,7 +9117,7 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 			case AUX_VL_POUT: xf.set_vec(a.t, pout); break;
 			default: {   /* the masks: row t of row (block) b sees the keys up to its position (and within the window) */
 				const bool pm = a.kind == AUX_VL_PMASK;
-				const int64_t B = pm ? a.NB : R, T = pm ? VB : 1, rows_n = a.t->ne[1];
+				const int64_t B = pm ? a.NB : D, T = pm ? VB : 1, rows_n = a.t->ne[1];
 				std::vector<ggml_fp16_t> m((size_t)(a.MAX * rows_n), ggml_fp32_to_fp16(-INFINITY));
 				const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
 				for (int64_t b = 0; b < B; b++) for (int64_t t = 0; t < T; t++) {
@@ -9302,7 +9369,12 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 	for (SlotView &sv : pl->slot_views) {   /* slot pools (attention_kv, take): each row's view at its slot this run */
 		const std::vector<int64_t> &ss = row_values(sv.slot_step);
 		const int64_t rows = (int64_t)(ggml_nbytes(sv.view->view_src) / sv.stride);
-		int64_t slot = (int64_t)ss.size() > sv.b ? ss[sv.b] : -rows - 1;
+		int64_t b = sv.b;
+		if (sv.starts_step >= 0) {   /* (a flat token batch: its first sequence of two or more tokens; none: the first sequence's, its results dropped) */
+			const std::vector<int64_t> &sts = row_values(sv.starts_step);
+			for (size_t r = 0; r + 1 < sts.size(); r++) if (sts[r + 1] - sts[r] >= 2) { b = (int64_t)r; break; }
+		}
+		int64_t slot = (int64_t)ss.size() > b ? ss[b] : -rows - 1;
 		if (slot < 0) slot += rows;   /* (take(): a negative index counts from the end) */
 		if (slot < 0 || slot >= rows) {
 			for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
