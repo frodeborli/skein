@@ -1169,6 +1169,7 @@ static void tensor_identity(std::string &k, const DLManagedTensorVersioned *m)
 	k.push_back((m->flags & DLPACK_FLAG_BITMASK_READ_ONLY) ? 1 : 0);
 }
 
+std::string project_graph_name(const sk_graph *g);   /* (project.cpp) */
 static thread_local bool tl_plan_declined;   /* plan_for() failed because the backend does not run the program */
 
 /* ---- (round 99) recorded plans: what a deterministic graph planned, fixed and replayed (sk_graph_plan_json) ---- */
@@ -1293,7 +1294,7 @@ static std::vector<std::string> front_names(const Compiled *c, const std::vector
 }
 
 static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec *be, const std::string &opt_key, const std::vector<std::string> &options_in,
-	std::shared_ptr<Prog> sprog = nullptr, const std::string &spec_key = "")
+	std::shared_ptr<Prog> sprog = nullptr, const std::string &spec_key = "", const sk_graph *g = nullptr)
 {
 	std::vector<std::string> options = options_in;
 	tl_plan_declined = false;
@@ -1488,6 +1489,29 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		}
 		c = std::make_shared<Compiled>();
 		c->compile_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
+		{   /* every compile is a hint (code "compile"), here where it happens: on the caller's thread or on libskein's compile thread (which hands it to the caller's) */
+			std::vector<std::string> shapes;
+			for (const sk_step &s : prog->steps) {
+				if (s.kind != SK_STEP_INPUT) continue;
+				std::string sh = std::string((size_t)s.index < b->names.size() ? b->names[s.index] : "?") + "[";
+				for (int a = 0; a < s.ndim && a < SK_MAX_NDIM; a++) sh += (a ? "," : "") + (s.dims[a] >= 0 ? std::to_string(s.dims[a]) : std::string("?"));
+				shapes.push_back(sh + "]");
+			}
+			const sk_backend_device *bd = be != &placer_rec && be->b.run != reference_backend.run ? backend_device(be, options) : nullptr;
+			std::string m = "compile: " + (g ? project_graph_name(g) : std::string("graph")) + " on " + be->name + (bd && bd->name ? std::string(":") + bd->name : std::string()) + ", " + std::to_string(prog->p.nsteps) + " steps, inputs";
+			for (const std::string &sh : shapes) m += " " + sh;
+			char tm[48];
+			snprintf(tm, sizeof tm, ", %.2f s", c->compile_ms / 1e3);
+			m += tm;
+			if (!b->last_shapes.empty()) {   /* the graph has been compiled before: what is different now */
+				std::string ch;
+				for (size_t i = 0; i < shapes.size() && i < b->last_shapes.size(); i++) if (shapes[i] != b->last_shapes[i]) ch += (ch.empty() ? "" : "; ") + b->last_shapes[i] + " -> " + shapes[i];
+				m += ch.empty() ? ", compiled again, same shapes" : ", shape changed: " + ch;
+			}
+			b->last_shapes = shapes;
+			HintScope hs(tl_hint_sink ? tl_hint_ctx : ctx);
+			hint_code(SK_HINT_HINT, "compile", m.c_str());
+		}
 		c->policy = pol.json();
 		c->rkey = rkey;
 		c->opts = options;
@@ -2986,7 +3010,7 @@ static std::shared_ptr<Compiled> specialised(sk_graph *g, Bound *b, BackendRec *
 			std::vector<std::string> opts = graph_options(g);
 			std::string key = g->opt_key;
 			if (be == &placer_rec) { opts.push_back("__backend=\"" + g->backend + "\""); key += g->backend; }
-			if (!(b->compiled = plan_for(g->ctx, b, be, key, opts))) return nullptr;
+			if (!(b->compiled = plan_for(g->ctx, b, be, key, opts, nullptr, "", g))) return nullptr;
 		}
 		b->spec[sig] = b->compiled;
 		return b->compiled;
@@ -3019,7 +3043,7 @@ static std::shared_ptr<Compiled> specialised(sk_graph *g, Bound *b, BackendRec *
 	std::vector<std::string> opts = graph_options(g);
 	std::string key = g->opt_key;
 	if (be == &placer_rec) { opts.push_back("__backend=\"" + g->backend + "\""); key += g->backend; }
-	std::shared_ptr<Compiled> c = plan_for(g->ctx, b, be, key, opts, sp, sig);
+	std::shared_ptr<Compiled> c = plan_for(g->ctx, b, be, key, opts, sp, sig, g);
 	if (c) b->spec[sig] = c;
 	return c;
 }
@@ -3298,7 +3322,7 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 			std::vector<std::string> opts = graph_options(g);
 			std::string key = g->opt_key;
 			if (be == &placer_rec) { opts.push_back("__backend=\"" + g->backend + "\""); key += g->backend; }
-			c = plan_for(ctx, b, be, key, opts);
+			c = plan_for(ctx, b, be, key, opts, nullptr, "", g);
 			if (!c) return last_status();
 		}
 		b->compiled = c;
@@ -3321,7 +3345,7 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 	} else if (!rp.c || (be == &placer_rec && !det && b->caps != project_caps(g))) {   /* (placed: made again when the project's budgets changed; not
 		                                                                                * when deterministic, round 99: its plan is fixed once made) */
 		b->caps = project_caps(g);
-		std::shared_ptr<Compiled> c = plan_for(ctx, b, be, g->opt_key, graph_options(g));
+		std::shared_ptr<Compiled> c = plan_for(ctx, b, be, g->opt_key, graph_options(g), nullptr, "", g);
 		if (!c) return last_status();
 		b->compiled = rp.c = c;
 	}
@@ -3922,7 +3946,7 @@ bool pipeline_split(sk_graph *g, const sk_binding *inputs, size_t n, Pipeline &p
 	Bound *b = slot.get();
 	std::vector<std::string> opts = graph_options(g);
 	opts.push_back("__backend=\"" + g->backend + "\"");
-	std::shared_ptr<Compiled> c = plan_for(g->ctx, b, &placer_rec, g->opt_key + g->backend, opts);
+	std::shared_ptr<Compiled> c = plan_for(g->ctx, b, &placer_rec, g->opt_key + g->backend, opts, nullptr, "", g);
 	if (!c) return false;
 	/* planned for one row of one token (the decode step a pipeline is for: the same plan whatever the first call is, and placement() for such inputs
 	 * says where the states go), unless the graph has bounds: the symbolic dimensions of the inputs as 1 (shapes only: never read) */
@@ -4650,10 +4674,10 @@ SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, 
 		std::string sig = "report:";
 		for (const DLManagedTensorVersioned *t : ins) { for (int a = 0; a < t->dl_tensor.ndim; a++) sig += std::to_string(t->dl_tensor.shape[a]) + ","; sig += ";"; }
 		std::shared_ptr<Prog> sp = prog_specialised(b, [&](const sk_step &s, int a) -> int64_t { const DLManagedTensorVersioned *t = ins[s.index]; return t && a < t->dl_tensor.ndim ? t->dl_tensor.shape[a] : -1; }, nullptr);
-		if (sp) c = plan_for(g->ctx, b, &placer_rec, g->opt_key + g->backend, opts, sp, sig);
+		if (sp) c = plan_for(g->ctx, b, &placer_rec, g->opt_key + g->backend, opts, sp, sig, g);
 		else clear_error();
 	}
-	if (!c) c = plan_for(g->ctx, b, &placer_rec, g->opt_key + g->backend, opts);
+	if (!c) c = plan_for(g->ctx, b, &placer_rec, g->opt_key + g->backend, opts, nullptr, "", g);
 	if (!c) return last_status();
 	for (auto &a : ip_at) {   /* (the binding's index -> the program's input of that name) */
 		int32_t of = -1;

@@ -95,6 +95,7 @@ struct Bound {
 	std::map<std::string, std::unique_ptr<Bound>> expanded;   /* per backend: the steps it does not claim decomposed ("*": all of them) */
 	std::map<std::string, Bound *> resolved;  /* per backend: the bound it runs (this one, or the end of the chain of expansions) */
 	std::vector<std::string> decomposed;      /* this bound as an expansion: "op on backend: reason" for every named step it decomposed */
+	std::vector<std::string> last_shapes;      /* the input shapes of the last compile of this program ("x[1,4]", per input; empty: not compiled yet): the compile hint says which changed */
 	std::vector<std::string> kernels_declined; /* (compiler round 4) the fusion groups formed for this bound that are not kernels in it: "<what the group is> on <backend>: <why>" (the backend did not claim it, or it was measured slower than its operations) */
 	std::map<std::string, std::shared_ptr<Compiled>> spec;   /* SK_BACKEND_STATIC_SHAPES: per input shape signature */
 	std::vector<bool> spec_sread; bool spec_sread_known = false;   /* the scalars that shape values are computed from (structural: found once) */

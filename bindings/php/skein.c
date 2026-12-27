@@ -6,6 +6,7 @@
 #include "zend_exceptions.h"
 #ifndef _WIN32
 #include <dlfcn.h>
+#include <unistd.h>
 #endif
 #include "ext/json/php_json.h"
 #include "skein_arginfo.h"
@@ -55,6 +56,7 @@ static void ps_hint(void *user, sk_hint_level level, const char *code, const cha
 	(void)user; (void)code; (void)file; (void)line;
 	if (level == SK_HINT_WARNING) php_error_docref(NULL, E_WARNING, "%s", message);
 	else if (level == SK_HINT_INFO) php_error_docref(NULL, E_NOTICE, "%s", message);
+	else if (isatty(2)) fprintf(stderr, "skein: %s\n", message);   /* (SK_HINT_HINT, as skein.h says: stderr when it is a terminal) */
 }
 
 sk_context *ps_ctx(void)

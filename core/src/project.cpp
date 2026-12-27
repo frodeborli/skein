@@ -816,6 +816,7 @@ void move_state(sk_project *p, const StateMove &m, const std::string &phys, cons
 } // namespace
 
 namespace sk {
+std::string project_graph_name(const sk_graph *g) { return graph_name(g); }   /* (for the compile hint: graph_name is in this file's unnamed namespace) */
 
 void (*lease_wake)(void *job) = nullptr;
 

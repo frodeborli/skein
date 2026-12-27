@@ -78,7 +78,7 @@ struct CompileTask {
 	bool signalled = false;                 /* the job's channel written after state 2 (the job is not freed before) */
 	sk_status st = SK_OK;
 	std::string msg, detail;
-	std::vector<std::pair<int, std::string>> hints;   /* (given to the context's hint function on the caller's thread) */
+	std::vector<HintRec> hints;   /* (given to the context's hint function on the caller's thread) */
 	std::vector<uint32_t> req;
 	bool only = false;                      /* sk_graph_compile_async(): compiled, nothing run (the job ends when the plan is there) */
 	std::string name_buf;                   /* the bindings' names, NUL after each (binds[i].name points into it); the tensors are the caller's */
@@ -2073,7 +2073,7 @@ void compile_loop()
 		}
 		sk_job *j = t->j;
 		sk_graph *g = j->graph;
-		std::vector<std::pair<int, std::string>> hints;
+		std::vector<HintRec> hints;
 		tl_hint_sink = &hints;
 		clear_error();
 		sk_status st;
@@ -2183,7 +2183,7 @@ static void compile_pump(sk_job *j)
 	j->compile_wait = false;
 	if (!t->hints.empty()) {
 		HintScope hs(j->ctx);
-		for (auto &h : t->hints) hint(h.first, h.second.c_str());
+		for (auto &h : t->hints) hint_code(h.level, h.code.c_str(), h.msg.c_str());
 		t->hints.clear();
 	}
 	if (j->cancelled) { j->rp = RunPrep(); lease_fail(j, SK_E_CANCELLED, "cancelled while its plan was compiled", nullptr); return; }

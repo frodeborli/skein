@@ -43,14 +43,7 @@ sk_status register_backend(const sk_backend *b)
 }
 
 /* a plugin's warning or notice: the hint function of the context whose sk_run() is on this thread's stack, else (SKEIN_DEBUG) stderr */
-void host_log(int level, const char *message)
-{
-	sk_context *c = tl_hint_ctx;
-
-	if (tl_hint_sink) { tl_hint_sink->emplace_back(level, message ? message : ""); return; }   /* (item ii: the compile thread's, given to the caller's thread) */
-	if (c && c->hint) c->hint(c->hint_user_data, (sk_hint_level)level, "backend", message, nullptr, 0);
-	else if (getenv("SKEIN_DEBUG")) fprintf(stderr, "skein[%d]: %s\n", level, message);
-}
+void host_log(int level, const char *message) { hint_code(level, "backend", message); }
 sk_status host_fail(sk_status st, const char *message) { return fail(st, "%s", message ? message : ""); }
 sk_status host_fail_detail(sk_status st, const char *message, const char *detail) { return fail_detail(st, message, detail); }
 
@@ -125,7 +118,15 @@ const char *host_cache_dir()
 }
 
 thread_local sk_context *tl_hint_ctx = nullptr;
-thread_local std::vector<std::pair<int, std::string>> *tl_hint_sink = nullptr;
+thread_local std::vector<HintRec> *tl_hint_sink = nullptr;
+void hint_code(int level, const char *code, const char *message)
+{
+	sk_context *c = tl_hint_ctx;
+
+	if (tl_hint_sink) { tl_hint_sink->push_back({ level, code, message ? message : "" }); return; }   /* (item ii: the compile thread's, given to the caller's thread) */
+	if (c && c->hint) c->hint(c->hint_user_data, (sk_hint_level)level, code, message, nullptr, 0);
+	else if (getenv("SKEIN_DEBUG")) fprintf(stderr, "skein[%d]: %s\n", level, message);
+}
 void hint(int level, const char *message) { host_log(level, message); }
 
 void complete_from_host(sk_completion *c, sk_status status, const char *message);
