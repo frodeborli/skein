@@ -114,9 +114,9 @@ void ps_throw_status(sk_status st, const char *msg)
 	if (EG(exception)) return;   /* a PHP callback (a decomposition) threw: that is the error */
 	switch (st) {
 	case SK_E_TYPE: ce = zend_ce_type_error; break;
-	case SK_E_VALUE: case SK_E_SHAPE: case SK_E_UNBOUND: case SK_E_UNSUPPORTED: case SK_E_INVALID_ARGUMENT: case SK_E_DOES_NOT_FIT: ce = zend_ce_value_error; break;
+	case SK_E_VALUE: case SK_E_SHAPE: case SK_E_UNBOUND: case SK_E_INVALID_ARGUMENT: case SK_E_DOES_NOT_FIT: ce = zend_ce_value_error; break;
 	case SK_E_BACKEND: case SK_E_DEVICE: case SK_E_IO: case SK_E_OUT_OF_MEMORY: ce = spl_ce_RuntimeException; break;
-	default: ce = zend_ce_error; break;
+	default: ce = zend_ce_error; break;   /* (SK_E_UNSUPPORTED too: an operation that cannot be done, not a bad value) */
 	}
 	if (st == SK_E_VALUE && msg && !strcmp(msg, SK_MSG_MODULO_BY_ZERO)) ce = zend_ce_division_by_zero_error;   /* (PHP's classes for its own errors) */
 	if (st == SK_E_VALUE && msg && !strcmp(msg, SK_MSG_NEGATIVE_SHIFT)) ce = zend_ce_arithmetic_error;

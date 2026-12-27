@@ -57,6 +57,6 @@ Float64[1.0,0.0,1.0] same
 Error: No backend can move this tensor (on test:0) to the host
 Float64[4.0,1.0,1.0]
 Float64[2.0,0.0,2.0]
-Float64[9.0,12.0] ValueError: Backend 'test' cannot run this graph Error: No backend can compute this graph on the device 'test:0'
+Float64[9.0,12.0] Error: Backend 'test' cannot run this graph Error: No backend can compute this graph on the device 'test:0'
 hello RuntimeException: the test backend was asked to fail
 RuntimeException: the test backend was asked to fail

@@ -84,7 +84,9 @@ echo J(Expression::of('x', fn(Tensor $t) => new Mul($t, $w))->compute(['x' => F(
 $y = new Sum(Expression::of(new Input('x', DType::Float32, [1]), new Mul(null, $w), fn(Tensor $t) => $t));
 [$gw] = Skein\grad($y, [$w]);
 echo J($gw->getTensor()), ' (zero: the gradient stops at the callback)', "\n";
-echo E(fn() => Skein\save(new Graph(['y' => $y]), sys_get_temp_dir() . '/r58_chain_' . getmypid() . '.skein')), "\n";
+// (an unsupported operation, not a bad value: Error, with libskein's status as its code)
+try { Skein\save(new Graph(['y' => $y]), sys_get_temp_dir() . '/r58_chain_' . getmypid() . '.skein'); echo "saved\n"; }
+catch (Throwable $e) { echo get_class($e), ' (code Skein\E_UNSUPPORTED: ', var_export($e->getCode() === Skein\E_UNSUPPORTED, true), '): ', $e->getMessage(), "\n"; }
 // unnamed holes: open at compute, an error that asks for a name; filled by a chain, or withInputs() by the Input itself
 $h = new Input();
 echo E(fn() => (new Add($h, 1))->compute()), "\n";
@@ -133,7 +135,7 @@ warning: The callback returned a recipe of the same structure 3 runs in a row: i
 warning: The callback returned an Expression that reads Parameters: they are not trained through a callback (gradients stop at it); build it as a stage of the chain instead
 [10]
 [0] (zero: the gradient stops at the callback)
-Error: save(): the graph has a callback (the program's own code): it cannot be saved
+Error (code Skein\E_UNSUPPORTED: true): save(): the graph has a callback (the program's own code): it cannot be saved
 ValueError: An unnamed Input is still open at compute: give the Input a name (new Input('x')) and fill it by that name, or fill it before: in a chain, or with withInputs() by the Input itself
 ValueError: getTensor(): the Expression has open holes (an unnamed Input: give the Input a name): fill them with compute([...]) or withInputs([...])
 [5] NULL

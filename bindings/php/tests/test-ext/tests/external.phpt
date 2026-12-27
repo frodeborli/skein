@@ -42,7 +42,7 @@ echo 'payloads freed: ', bgt_payloads_freed() >= 1 ? 'yes' : bgt_payloads_freed(
 External Float64[3] {"name":"bgt-model","decomposable":false} External [0,1] [0,1] 2
 x,w
 Float64[4.0,2.0,0.0]
-ValueError: Backend 'reference' cannot run this graph: it contains 'bgt-model', an external node that only a backend that claims it can run
+Error: Backend 'reference' cannot run this graph: it contains 'bgt-model', an external node that only a backend that claims it can run
 ran steps=8 ninputs=2
 x ["Float64","Float64"] nparams=1
 External Constant original intact
