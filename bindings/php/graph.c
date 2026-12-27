@@ -464,7 +464,7 @@ out:
 	if (job && !PSG(defer_runs) && !EG(exception)) {   /* (residency: the run is done, its tensors the caller's again) */
 		const DLManagedTensorVersioned *ts[64];
 		zend_object *os[64];
-		DLDevice ds[64];
+		sk_residency ds[64];
 		size_t n = 0;
 		uint32_t i = 0;
 		zval *bv;
@@ -476,7 +476,7 @@ out:
 		} ZEND_HASH_FOREACH_END();
 		if (dst) for (i = 0; i < nreq && n < 64; i++) if (into[i]) { ts[n] = &dst[i].m; os[n++] = into[i]; }
 		if (n && sk_residency_take(ps_ctx(), ts, n, ds))
-			for (size_t q = 0; q < n; q++) if (ds[q].device_type) ps_tensor_promote(os[q], &ds[q]);
+			for (size_t q = 0; q < n; q++) if (ds[q].device.device_type) ps_tensor_promote(os[q], &ds[q]);
 	}
 	run_inputs_free(&ri);
 	if (withp) zend_array_release(withp);

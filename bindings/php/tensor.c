@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /* Tensors at the boundary: ext-buffers Tensors as DLPack (captured, or borrowed for a call), DLPack results as Tensors, operands. */
+#include <time.h>
 #include "php_skein.h"
 #include "zend_exceptions.h"
 #include "zend_interfaces.h"
@@ -458,7 +459,7 @@ void ps_residency_rshutdown(void)
 	for (int i = 0; i < RES_PENDING; i++) if (res_pending[i]) { OBJ_RELEASE(res_pending[i]); res_pending[i] = NULL; }
 }
 
-void ps_tensor_promote(zend_object *tensor, const DLDevice *dev)
+void ps_tensor_promote(zend_object *tensor, const sk_residency *res)
 {
 	zend_object *dev_obj, *there;
 	int free_slot = -1;
@@ -474,11 +475,16 @@ void ps_tensor_promote(zend_object *tensor, const DLDevice *dev)
 		res_pending[free_slot] = tensor;
 		return;
 	}
-	if (!ps_device_object || !(dev_obj = ps_device_object(dev))) return;
+	if (!ps_device_object || !(dev_obj = ps_device_object(&res->device))) return;
+	struct timespec t0, t1;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
 	there = buffers_tensor_to(tensor, dev_obj);
+	clock_gettime(CLOCK_MONOTONIC, &t1);
 	OBJ_RELEASE(dev_obj);
 	if (!there) { zend_clear_exception(); return; }
-	(void)buffers_tensor_rehome(tensor, there);
+	/* the crossing as measured here (this copy: the same bytes the runs send) against the run: a share too small to matter stays on the host */
+	const uint64_t up_ns = (uint64_t)((t1.tv_sec - t0.tv_sec) * 1000000000LL + (t1.tv_nsec - t0.tv_nsec));
+	if (up_ns * (uint64_t)res->directions * 16 >= res->run_ns) (void)buffers_tensor_rehome(tensor, there);
 	OBJ_RELEASE(there);
 }
 

@@ -737,9 +737,12 @@ typedef struct sk_run_options {
 /* (round 96) a waitable readable once the deferred runs that write t are done (out->handle -1: nothing to wait for; else the caller closes it), so
  * that a fiber can wait for a device tensor's value without blocking its thread */
 /* (residency) The host tensors among these (the caller's, by their data) that a plan on a device has read or written in consecutive runs, run after
- * run, and is better kept there: out[i] is the device to make each live on (device_type 0: none; each is handed out once). libskein moves nothing:
- * the tensor's owner (a binding that knows its object) does, or does not. Call it after a run is done, with the tensors that run was bound to */
-SK_API size_t sk_residency_take(sk_context *ctx, const DLManagedTensorVersioned *const *tensors, size_t n, DLDevice *out);
+ * run: out[i].device is the device each could live on (device_type 0: not one); each is handed out once per run it is seen again in. libskein
+ * moves nothing: the tensor's owner (a binding that knows its object) makes the device copy, times it, and keeps the copy as the tensor's memory
+ * when what a run spends crossing the link with it (the copy's time, times the directions: 1 an input, 2 a destination the run writes) is a
+ * meaningful share (1/16) of the run's own time, run_ns (the plan's measured average). Call it after a run is done, with the tensors it was bound to */
+typedef struct sk_residency { DLDevice device; uint64_t run_ns; int32_t directions; } sk_residency;
+SK_API size_t sk_residency_take(sk_context *ctx, const DLManagedTensorVersioned *const *tensors, size_t n, sk_residency *out);
 SK_API sk_status sk_tensor_ready(sk_context *ctx, const DLManagedTensorVersioned *t, sk_waitable *out);
 
 /* Start a computation. Always yields a job; inputs (tensors: bindings of kind SK_OPERAND_TENSOR) are borrowed until the job finishes.
