@@ -1,6 +1,6 @@
 --TEST--
 placement (widen round 11): moving a value that lives on another device costs what moving it costs. An AdamW step whose weights and moments live
-in the card's memory, with the card too small to hold them all (a cap of what the card holds for ggml and 416 MB): the plan keeps the update on the CPU, and its estimate now counts
+in the card's memory, with the card too small to hold them all (a cap of what the card holds for ggml and room for the step with its update kept apart, not for the step whole): the plan keeps the update on the CPU, and its estimate now counts
 the state going to the host and back every step (round 10: Qwen3-0.6B's step kept 7.5 GB of state on a CPU stage of 2 operations, 1.56 s a
 run of hand-overs the estimate did not see). The same state in host memory costs no such move (only the input x's). SKEIN_PLACE_NO_HOME_COST=1: as before
 --SKIPIF--
@@ -28,10 +28,19 @@ $host = ['x' => $z([$T, $D]), 't' => Buffer::fromString(pack('g', 1))->view(DTyp
 foreach ($ws as $n => $w) foreach ([$n, "m.$n", "v.$n"] as $k) $host[$k] = $z([$D, $D]);
 $card = array_map(fn($v) => $v->to(new Skein\ggml\Device('ggml-cuda:0')), array_diff_key($host, ['t' => 1])) + ['t' => $host['t']];
 $s = [];
-// (cleanup 4) the cap is what the card holds for ggml (its fixed part and temporaries, measured: the stages' "workspace") and 416 MB for the plan,
-// the plan's room under the 960M cap when ggml's part was counted as 544 MB
-$ws = max(array_map(fn($st) => $st['target'] === 'ggml:ggml-cuda:0' ? $st['workspace'] : 0, (new Project(backend: 'auto', options: ['devices' => ['ggml:ggml-cuda:0', 'ggml:ggml-cpu:0']]))->placement($g, $host)['stages']));
-$cap = $ws + (416 << 20);
+// (cleanup 4) the cap is what the card holds for ggml (its fixed part and temporaries, measured: the stages' "workspace") and room for the plan.
+// (compiler 4) The room is derived from the plan's own figures, not a size tuned by hand (416 MB, then 320, broke with each change to the plan's
+// size): $whole is what the step takes on the card, all of it there (the card uncapped); $apart is what the card's stage takes with the update
+// kept on the CPU (the plan made for a room just short of $whole). The room is $apart and a margin of 10%, so the kept-apart form fits and the
+// step whole does not: the two figures must sit apart by more than twice the margin
+$card_stage = fn(array $p) => max(array_map(fn($st) => $st['target'] === 'ggml:ggml-cuda:0' ? $st['temporary'] : 0, $p['stages']));
+$free = (new Project(backend: 'auto', options: ['devices' => ['ggml:ggml-cuda:0', 'ggml:ggml-cpu:0']]))->placement($g, $card);
+$ws = max(array_map(fn($st) => $st['target'] === 'ggml:ggml-cuda:0' ? $st['workspace'] : 0, $free['stages']));
+$whole = $card_stage($free);
+$short = (new Project(backend: 'auto', options: ['devices' => ['ggml:ggml-cuda:0' => $ws + $whole - (1 << 20), 'ggml:ggml-cpu:0']]))->placement($g, $card);
+$apart = $short['kept_apart'] ? $card_stage($short) : $whole;
+if ($whole <= $apart * 1.2) echo "the step whole ($whole bytes on the card) and its update kept apart ($apart) are not 20% apart: no room tells them apart\n";
+$cap = $ws + (int)($apart * 1.1);
 foreach (['card' => $card, 'host' => $host] as $where => $in) foreach ([0, 1] as $off) {
     putenv($off ? 'SKEIN_PLACE_NO_HOME_COST=1' : 'SKEIN_PLACE_NO_HOME_COST');
     // (compiler round 8, decision 45: the cap was 1G, which the plan's own figures fit whole: its values are laid out in 187 MB where the
