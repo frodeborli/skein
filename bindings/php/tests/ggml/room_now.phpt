@@ -1,7 +1,7 @@
 --TEST--
 ggml-cuda (cleanup 4): a run's plan takes what is free on the card when it is made. A tensor of 1 GiB held on the card outside any plan lowers the next plan's room (its stage's "available") by 1 GiB before its first compile, and the room is back when the tensor goes. Before, the room was the card's memory x 0.96 less 544 MiB whatever else held it, and a plan learned the rest only from an allocation that failed (and its project remembered that figure until a graph was released)
 --SKIPIF--
-<?php if (!extension_loaded('skein') || !in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) die('skip needs ggml-cuda:0'); ?>
+<?php if (getenv('SKEIN_PHPT_PARALLEL')) die('skip reads the card\'s free memory: runs in the serial pass (other tests hold memory on the card meanwhile)'); if (!extension_loaded('skein') || !in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) die('skip needs ggml-cuda:0'); ?>
 --INI--
 memory_limit=-1
 --ENV--
@@ -26,9 +26,11 @@ $room = function () use ($K, $W, &$rows): int {
 };
 $d = new Skein\ggml\Device('ggml-cuda:0');
 $one = Buffer::fromString(str_repeat(pack('f', 0.0), 1 << 28))->view(DType::Float32, [1 << 28]);
-/* other processes may take or give back memory on the card meanwhile (the gates run tests side by side): up to five tries */
+/* other processes may take or give back memory on the card meanwhile (a training run beside, the gates' tests): tried again, for up to 60 s, until a
+ * try meets a quiet card. The claim stands in every try that does: what is asserted is the same, a bug fails them all */
+$last = '';
 $lowered = $back = false;
-for ($try = 0; $try < 5 && !($lowered && $back); $try++) {
+for ($try = 0, $t0 = microtime(true); microtime(true) - $t0 < 60 && !($lowered && $back); $try++) {
     $a = $room();
     $held = $one->to($d);
     $b = $room();
@@ -36,8 +38,9 @@ for ($try = 0; $try < 5 && !($lowered && $back); $try++) {
     $c = $room();
     $lowered = abs(($a - $b) - (1 << 30)) < (64 << 20);
     $back = abs($c - $a) < (64 << 20);
-    if (!($lowered && $back)) fprintf(STDERR, "try %d: %.0f, %.0f with the tensor, %.0f after (MiB)\n", $try, $a / 1048576, $b / 1048576, $c / 1048576);
+    if (!($lowered && $back)) $last = sprintf("try %d: %.0f, %.0f with the tensor, %.0f after (MiB)\n", $try, $a / 1048576, $b / 1048576, $c / 1048576);
 }
+if (!($lowered && $back)) fprintf(STDERR, "%s", $last);   /* (only the last try is told: a try that was disturbed is not a failure, and stderr is part of the output) */
 echo "1 GiB held on the card lowers the next plan's room by 1 GiB (within 64 MiB): ", $lowered ? 'yes' : 'no', "\n";
 echo "the room is back when it goes (within 64 MiB): ", $back ? 'yes' : 'no', "\n";
 ?>
