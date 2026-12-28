@@ -9050,8 +9050,13 @@ void group_own_ops(ggml_cgraph *gf)
 	};
 	const int n = ggml_graph_n_nodes(const_cast<ggml_cgraph *>(gf));
 	h[0] ^= (uint64_t)n;
+	/* (the tensors are scattered in memory, a structure of 336 bytes each: a run of 1800 nodes waited for some 5000 of them in turn. The lines of a node
+	 * eight ahead, and of the sources of the node four ahead, are asked for before they are read: many loads in flight at once) */
+	auto prefetch = [](const ggml_tensor *t) { const char *q = (const char *)t; for (size_t l = 0; l < sizeof(ggml_tensor) - 72; l += 64) __builtin_prefetch(q + l); };
 	for (int k = 0; k < n; k++) {
 		const ggml_tensor *t = ggml_graph_node(const_cast<ggml_cgraph *>(gf), k);
+		if (k + 8 < n) prefetch(ggml_graph_node(const_cast<ggml_cgraph *>(gf), k + 8));
+		if (k + 4 < n) { const ggml_tensor *u = ggml_graph_node(const_cast<ggml_cgraph *>(gf), k + 4); for (int j = 0; j < GGML_MAX_SRC; j++) if (u->src[j]) prefetch(u->src[j]); }
 		fold(t);
 		for (int j = 0; j < GGML_MAX_SRC; j++) if (t->src[j] && t->src[j]->op == GGML_OP_NONE) fold(t->src[j]);   /* (a leaf is not a node of the graph: its own fields too) */
 	}

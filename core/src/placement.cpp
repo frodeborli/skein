@@ -284,6 +284,9 @@ struct PPlan {
 	 * into is the same, and the work of finding it (a map of the inputs by address, a map of the pairs, 120 us of a Trainer's step) is not done) */
 	uint64_t in_place_sig = 0;
 	bool in_place_sig_ok = false;
+	/* (the program's inputs with a symbolic dimension, found once: observed_extent() looked at every step of the program in every run, some 25 us each of two calls) */
+	std::once_flag sym_once;
+	std::vector<uint32_t> sym_inputs;
 	/* (widen round 10) per step, a result whose destination at the first run was in a GPU's memory; per input and per target, made by plan_placement() */
 	std::unique_ptr<bool[]> out_away, input_away, host_dev;
 	/* (widen round 11) per program output step: the device of its destination at the first run ("" host memory); per input and per output step:
@@ -829,12 +832,14 @@ pl_target *find_target(void *ctx, const char *name)
 	return nullptr;
 }
 
-uint64_t observed_extent(const sk_program *p, const DLManagedTensorVersioned *const *inputs)
+uint64_t observed_extent(PPlan *pl, const DLManagedTensorVersioned *const *inputs)
 {
+	const sk_program *p = pl->prog;
+	std::call_once(pl->sym_once, [&] { for (uint32_t i = 0; i < p->nsteps; i++) if (p->steps[i].kind == SK_STEP_INPUT) for (int a = 0; a < p->steps[i].ndim; a++) if (p->steps[i].dims[a] < 0) { pl->sym_inputs.push_back(i); break; } });
 	uint64_t m = 1;
-	for (uint32_t i = 0; i < p->nsteps; i++) {
+	for (uint32_t i : pl->sym_inputs) {
 		const sk_step &s = p->steps[i];
-		if (s.kind != SK_STEP_INPUT || !inputs || !inputs[s.index]) continue;
+		if (!inputs || !inputs[s.index]) continue;
 		for (int a = 0; a < s.ndim && a < inputs[s.index]->dl_tensor.ndim; a++) if (s.dims[a] < 0 && (uint64_t)inputs[s.index]->dl_tensor.shape[a] > m) m = (uint64_t)inputs[s.index]->dl_tensor.shape[a];
 	}
 	return m;
@@ -1153,7 +1158,7 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 	in.find = find_target;
 	in.probe = probe_target;
 	in.ctx = &ac;
-	if (!in.ndims) { uint64_t o = observed_extent(pl->prog, inputs), e = 64; while (e < o * 2) e *= 2; in.extent = e; }
+	if (!in.ndims) { uint64_t o = observed_extent(pl, inputs), e = 64; while (e < o * 2) e *= 2; in.extent = e; }
 	{   /* the sizes of every step at the maximum and the typical sizes of the inputs */
 		auto bound = [&](const sk_step &s, int a, bool mx) -> int64_t {
 			if (s.dim_names && s.dim_names[a])
@@ -2902,7 +2907,7 @@ Stage *whole_program_stage(PPlan *pl, const DLManagedTensorVersioned *const *inp
 	auto no = [&](const char *why, long k = -1) -> Stage * { if (getenv("SKEIN_PLACE_DEBUG") && pl->runs < 3) fprintf(stderr, "placement: not the whole program of one stage: %s (%ld)\n", why, k); return nullptr; };
 	if (!pl->placed || pl->stages.size() != 1) return no("placed or stage count", (long)pl->stages.size());
 	const sk_program *p = pl->prog;
-	if (pl->dims.empty() && !p->ndim_ranges && observed_extent(p, inputs) > pl->planned_extent) return no("observed extent");   /* to plan again */
+	if (pl->dims.empty() && !p->ndim_ranges && observed_extent(pl, inputs) > pl->planned_extent) return no("observed extent");   /* to plan again */
 	Stage *st = pl->stages[0].get();
 	const SubProg &sp = st->sub;
 	if (st->host_take) return no("the host takes steps", (long)st->host_take);
@@ -3029,7 +3034,7 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 				need = true;
 			}
 		}
-		if (!need && pl->dims.empty() && !p->ndim_ranges && observed_extent(p, inputs) > pl->planned_extent) need = true;
+		if (!need && pl->dims.empty() && !p->ndim_ranges && observed_extent(pl, inputs) > pl->planned_extent) need = true;
 		if (need) { CompilingInRun cr; st = make_placement(pl, inputs, scalars); }
 		if (need && st != SK_OK) return st;
 		if (need && !pl->replay.empty()) {   /* (round 99) a recorded plan replayed: the stages it had, on the same targets */

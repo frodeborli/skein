@@ -115,6 +115,7 @@ struct Bound {
 	/* the last run's preparation (prepare_bound()): bindings of the same names in the same places, tensors of the same dtypes, shapes and devices,
 	 * the same policy: the same bound, backend and plan, found without going through the names, the backend's choice and the shapes again (a decode
 	 * step of a model with a hundred states: 0.5 ms a call) */
+	std::vector<int> place_map;   /* (prepare_bound_full(): where each input was among the bindings of the last run that made a table of them; a run with them there again makes none) */
 	struct Memo { bool valid = false; size_t nb = 0; uint64_t gen = 0; std::vector<const char *> name_ptrs; std::vector<int> map; std::vector<int64_t> key; std::vector<const DLManagedTensorVersioned *> params; Bound *eb = nullptr; std::shared_ptr<Compiled> c; std::string pkey; } memo[2];
 	int memo_next = 0;   /* (compiler round 4) two: a prompt's runs (a plan for a bound) and the decode steps between them (the program at size 1) take turns */
 	~Bound();

@@ -3838,12 +3838,21 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 	rp.ins.assign(b->names.size(), nullptr);
 	/* (perf2) the bindings by name, the last of a name as the search found it: searched for every input, a Trainer's step of 461 inputs compared
 	 * 212K names, 1.2 ms of every step (a placed graph's runs are prepared here each time: no memo) */
+	/* (the bindings where the last run with a table of them found them: the names compared, no table made. A name twice among the bindings is not
+	 * found so: the last of it is the table's, and the places held name each input once) */
+	bool ordered = nb == b->names.size() && b->place_map.size() == nb;
+	for (size_t i = 0; ordered && i < nb; i++) { const sk_binding &z0 = bindings[(size_t)b->place_map[i]]; ordered = z0.name && !strcmp(z0.name, b->names[i].c_str()); }
 	std::unordered_map<std::string_view, const sk_binding *> by_name;
-	by_name.reserve(nb);
-	for (size_t k = 0; k < nb; k++) if (bindings[k].name) by_name[bindings[k].name] = &bindings[k];
+	if (!ordered) {
+		by_name.reserve(nb);
+		for (size_t k = 0; k < nb; k++) if (bindings[k].name) by_name[bindings[k].name] = &bindings[k];
+	}
+	std::vector<int> found;
+	if (!ordered && nb == b->names.size()) found.assign(nb, -1);
 	for (size_t i = 0; i < b->names.size(); i++) {
-		auto zi = by_name.find(b->names[i]);
-		const sk_binding *z = zi == by_name.end() ? nullptr : zi->second;
+		const sk_binding *z = nullptr;
+		if (ordered) z = &bindings[(size_t)b->place_map[i]];
+		else { auto zi = by_name.find(b->names[i]); z = zi == by_name.end() ? nullptr : zi->second; if (z && !found.empty()) found[i] = (int)(z - bindings); }
 		if (!z) {
 			if (nb && !check_unknown(b, bindings, nb, &g->in_names)) return last_status();
 			return fail(SK_E_VALUE, "Missing input '%s'", b->names[i].c_str());
@@ -3852,6 +3861,7 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 		if (!check_input(b->prog->steps[b->in_step[i]], b->names[i], z->value.u.tensor)) return last_status();
 		rp.ins[i] = z->value.u.tensor;
 	}
+	if (!ordered && !found.empty() && std::find(found.begin(), found.end(), -1) == found.end()) b->place_map = found;
 	if (nb > b->names.size() && !check_unknown(b, bindings, nb, &g->in_names)) return last_status();
 	{   /* inputs of unknown type or rank (a hole without declared type: the usual one, round 58): the program made again with them typed as the run's
 		 * tensors (its dimensions still symbolic), once per type signature; before, the backends could not claim its operations and it ran on the reference */
