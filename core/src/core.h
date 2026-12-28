@@ -156,11 +156,13 @@ struct sk_expr {
 	/* a node of several results: its Result nodes, not owned (each holds the node; it takes itself out when it goes), so that a result asked for
 	 * again is the same node (sk_expr_result(); round 61: grad()'s attention_grad gave a new node for each read of a result) */
 	std::vector<sk_expr *> *results = nullptr;
+	bool grad = false;                /* (compiler 4) made by grad()'s backprop: a node of a training graph's backward pass (autocast's region) */
 };
 
 namespace sk {
 
 sk_expr *expr_new(sk_context *ctx, int op, const Type &t, sk_expr **operands, uint32_t n, const int64_t *iv, uint32_t niv, double fv);   /* takes the operand references */
+extern thread_local int backprop_depth;   /* (compiler 4) > 0 while grad()'s backprop builds: the nodes it makes are sk_expr::grad */
 sk_expr *constant_new(sk_context *ctx, int kind, int64_t i, double d, int dtype);
 uint64_t expr_serial_now();   /* the serial of the last node made: a node made later has a larger one (compiler round 1: a foreach's part of a graph) */    /* kind 1 bool, 2 int, 3 float */
 sk_expr *tensor_new(sk_context *ctx, DLManagedTensorVersioned *t);                   /* takes the tensor */

@@ -609,6 +609,7 @@ bool grad_seeds(sk_context *ctx, const std::vector<std::pair<sk_expr *, sk_expr 
 		G b(ctx);
 		std::vector<std::pair<sk_expr *, Ref>> sd;
 		for (auto &s : seeds) sd.push_back({ s.first, Ref::borrow(s.second) });
+		struct In { In() { backprop_depth++; } ~In() { backprop_depth--; } } in;   /* (the nodes made: sk_expr::grad) */
 		std::vector<Ref> r = backprop(b, sd, wrt, {});
 		for (size_t i = 0; i < wrt.size(); i++) { out[i] = r[i].p; r[i].p = nullptr; }
 		return true;
@@ -649,6 +650,7 @@ extern "C" SK_API sk_status sk_grad(sk_context *ctx, sk_expr *y, sk_expr *seed, 
 		Ref root = Ref::borrow(y);
 		Ref g0 = seed ? Ref::borrow(seed) : b.full(b.dims(root), 1.0, grad_dtype(y->t.dtype));
 		std::vector<sk_expr *> w(wrt, wrt + n);
+		struct In { In() { backprop_depth++; } ~In() { backprop_depth--; } } in;   /* (the nodes made: sk_expr::grad) */
 		std::vector<Ref> r = backprop(b, { { y, g0 } }, w, {});
 		for (size_t i = 0; i < n; i++) {
 			Ref ri = r[i].p ? r[i] : b.full(b.dims(Ref::borrow(wrt[i])), 0.0, grad_dtype(wrt[i]->t.dtype < 0 ? SK_FLOAT32 : wrt[i]->t.dtype));

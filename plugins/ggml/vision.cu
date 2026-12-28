@@ -728,19 +728,29 @@ __global__ void vis_ln_grad_finish(const double *part, float *dw, float *db, int
 
 /* (widen round 13) gelu's gradient in one pass: dy (Phi(x) + x phi(x)); the tanh form's: dy (0.5 (1 + t) + 0.5 x (1 - t^2) c (1 + 3 k x^2)),
  * t = tanh(c (x + k x^3)). The gradient of the decomposition was about ten passes (erf's own since round 12) */
-template <typename X> __device__ __forceinline__ float vis_in(const X *x, int64_t i) { return (float)x[i]; }
-template <> __device__ __forceinline__ float vis_in<nv_bfloat16>(const nv_bfloat16 *x, int64_t i) { return __bfloat162float(x[i]); }
-template <typename X> __global__ void vis_gelu_grad(const float *dy, const X *x, float *dx, int64_t n, bool tanh_form)
+__global__ void vis_gelu_grad(const void *dy_, const void *x_, void *dx_, int64_t n, bool tanh_form, int io16)
 {
 	const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
 	if (i >= n) return;
-	const float v = vis_in(x, i);
+	const float v = io16 & 2 ? __bfloat162float(((const nv_bfloat16 *)x_)[i]) : ((const float *)x_)[i];
+	const float g = io16 & 1 ? __bfloat162float(((const nv_bfloat16 *)dy_)[i]) : ((const float *)dy_)[i];
 	float d;
 	if (tanh_form) {
 		const float c = 0.7978845608028654f, k = 0.044715f, t = tanhf(c * (v + k * v * v * v));
 		d = 0.5f * (1.0f + t) + 0.5f * v * (1.0f - t * t) * c * (1.0f + 3.0f * k * v * v);
 	} else d = normcdff(v) + v * 0.3989422804014327f * expf(-0.5f * v * v);
-	dx[i] = dy[i] * d;
+	if (io16 & 4) ((nv_bfloat16 *)dx_)[i] = __float2bfloat16(g * d); else ((float *)dx_)[i] = g * d;
+}
+
+/* (compiler 4, autocast) gelu of a BFloat16 or Float32 value (io16 2: x BFloat16, 4: the result), in Float32: x Phi(x), or the tanh form
+ * 0.5 x (1 + tanh(c (x + k x^3))). ggml's gelu reads Float32 only: a BFloat16 activation was widened and the result rounded, two passes more */
+__global__ void vis_gelu(const void *x_, void *y_, int64_t n, bool tanh_form, int io16)
+{
+	const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+	if (i >= n) return;
+	const float v = io16 & 2 ? __bfloat162float(((const nv_bfloat16 *)x_)[i]) : ((const float *)x_)[i];
+	const float y = tanh_form ? 0.5f * v * (1.0f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v))) : v * normcdff(v);
+	if (io16 & 4) ((nv_bfloat16 *)y_)[i] = __float2bfloat16(y); else ((float *)y_)[i] = y;
 }
 
 /* y [N][C][H s][W s]: each value of x [N][C][H][W] repeated s times along H and W */
@@ -943,7 +953,14 @@ __global__ void vis_absmax(const float *x, int64_t sb, int64_t sh, int64_t sr, i
 }
 
 /* (each of q, k, v and the result as [B][H][rows][D], or as [B][rows][H][D], the layout before a model's permute: the element strides of a head and of a row) */
-struct AttnArgs { const float *q, *k, *v; float *out; int H, Hk, T, S; float scale_log2; int qsh, qsr, ksh, ksr, vsh, vsr, osh, osr; int64_t qsb, ksb, vsb; int causal; const float *vc; };   /* (compiler 4: batch strides, causal, v's scale) */
+struct AttnArgs { const void *q, *k, *v; void *out; int H, Hk, T, S; float scale_log2; int qsh, qsr, ksh, ksr, vsh, vsr, osh, osr; int64_t qsb, ksb, vsb; int causal; const float *vc;
+	int in16, out16; };   /* (compiler 4: batch strides, causal, v's scale; autocast: q, k, v in BFloat16 (in16), the result written in BFloat16 (out16)) */
+/* (compiler 4, autocast) two adjacent values of an operand, element i, Float32 or BFloat16 (h) */
+__device__ __forceinline__ float2 at_ld2(const void *p, int64_t i, int h)
+{
+	if (h) return __bfloat1622float2(*(const nv_bfloat162 *)((const nv_bfloat16 *)p + i));
+	return *(const float2 *)((const float *)p + i);
+}
 
 constexpr int AT_KT = 32;   /* (the warps of a block, 16 queries each: 8 from 256 queries on, a tile of keys staged once per 128 queries; else 4) */
 
@@ -953,8 +970,8 @@ template <int NV, int AT_WARPS, bool BF> __global__ void __launch_bounds__(AT_WA
 	const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, g = lane / 4, t = lane % 4;
 	const int qblocks = (a.T + 16 * AT_WARPS - 1) / (16 * AT_WARPS);
 	const int qb = blockIdx.x % qblocks, bh = blockIdx.x / qblocks, h = bh % a.H, b = bh / a.H, hk = h / (a.H / a.Hk);
-	const float *q = a.q + (int64_t)b * a.qsb + (int64_t)h * a.qsh;
-	const float *k = a.k + (int64_t)b * a.ksb + (int64_t)hk * a.ksh, *v = a.v + (int64_t)b * a.vsb + (int64_t)hk * a.vsh;
+	const int64_t q = (int64_t)b * a.qsb + (int64_t)h * a.qsh;   /* (element offsets: the operands' dtype is a.in16's) */
+	const int64_t k = (int64_t)b * a.ksb + (int64_t)hk * a.ksh, v = (int64_t)b * a.vsb + (int64_t)hk * a.vsh;
 	const int ksr = a.ksr, vsr = a.vsr;   /* (32-bit row strides: a head's rows are within 2^31 values, checked by the host) */
 	__shared__ __align__(16) typename AtE<BF>::T sk[AT_KT * KR];
 	__shared__ __align__(16) typename AtE<BF>::T sv[D * VR];
@@ -967,7 +984,7 @@ template <int NV, int AT_WARPS, bool BF> __global__ void __launch_bounds__(AT_WA
 		for (int e = 0; e < 4; e++) {
 			const int row = e & 1 ? r1 : r0, d = 16 * ks + 2 * t + (e & 2 ? 8 : 0);
 			float x0 = 0.0f, x1 = 0.0f;
-			if (row < a.T && d < D) { const float2 f = *(const float2 *)(q + row * a.qsr + d); const float sq = BF ? 1.0f : a.scale_log2; x0 = f.x * sq; x1 = f.y * sq; }   /* (BF: as flash, q rounded as it is, the scores scaled in Float32) */
+			if (row < a.T && d < D) { const float2 f = at_ld2(a.q, q + row * a.qsr + d, a.in16); const float sq = BF ? 1.0f : a.scale_log2; x0 = f.x * sq; x1 = f.y * sq; }   /* (BF: as flash, q rounded as it is, the scores scaled in Float32) */
 			qa[ks][e] = at_h2<BF>(x0, x1);
 		}
 	}
@@ -987,7 +1004,7 @@ template <int NV, int AT_WARPS, bool BF> __global__ void __launch_bounds__(AT_WA
 		for (int i = threadIdx.x; i < AT_KT * D / 2; i += AT_WARPS * 32) {   /* two values a load; keys past S: zeros */
 			const int key = i / (D / 2), d = (i % (D / 2)) * 2;
 			float2 kv = make_float2(0.0f, 0.0f), vv = make_float2(0.0f, 0.0f);
-			if (kt + key < a.S) { kv = *(const float2 *)(k + (kt + key) * ksr + d); vv = *(const float2 *)(v + (kt + key) * vsr + d); }
+			if (kt + key < a.S) { kv = at_ld2(a.k, k + (int64_t)(kt + key) * ksr + d, a.in16); vv = at_ld2(a.v, v + (int64_t)(kt + key) * vsr + d, a.in16); }
 			*(uint32_t *)&sk[key * KR + d] = at_h2<BF>(kv.x, kv.y);
 			sv[d * VR + key] = at_1<BF>(vv.x * cv); sv[(d + 1) * VR + key] = at_1<BF>(vv.y * cv);
 		}
@@ -1033,11 +1050,17 @@ template <int NV, int AT_WARPS, bool BF> __global__ void __launch_bounds__(AT_WA
 	l0 += __shfl_xor_sync(0xffffffffu, l0, 1); l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
 	l1 += __shfl_xor_sync(0xffffffffu, l1, 1); l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
 	l0 *= cv; l1 *= cv;
-	float *out = a.out + (int64_t)b * a.H * a.T * D + (int64_t)h * a.osh;
+	const int64_t ob = (int64_t)b * a.H * a.T * D + (int64_t)h * a.osh;
 #pragma unroll
 	for (int n = 0; n < NV; n++) {
-		if (r0 < a.T) *(float2 *)(out + r0 * a.osr + 8 * n + 2 * t) = make_float2(o[n][0] / l0, o[n][1] / l0);
-		if (r1 < a.T) *(float2 *)(out + r1 * a.osr + 8 * n + 2 * t) = make_float2(o[n][2] / l1, o[n][3] / l1);
+		const int64_t i0 = ob + (int64_t)r0 * a.osr + 8 * n + 2 * t, i1 = ob + (int64_t)r1 * a.osr + 8 * n + 2 * t;
+		if (a.out16) {
+			if (r0 < a.T) *(nv_bfloat162 *)((nv_bfloat16 *)a.out + i0) = __floats2bfloat162_rn(o[n][0] / l0, o[n][1] / l0);
+			if (r1 < a.T) *(nv_bfloat162 *)((nv_bfloat16 *)a.out + i1) = __floats2bfloat162_rn(o[n][2] / l1, o[n][3] / l1);
+		} else {
+			if (r0 < a.T) *(float2 *)((float *)a.out + i0) = make_float2(o[n][0] / l0, o[n][1] / l0);
+			if (r1 < a.T) *(float2 *)((float *)a.out + i1) = make_float2(o[n][2] / l1, o[n][3] / l1);
+		}
 	}
 }
 
@@ -1064,6 +1087,7 @@ int attention(ggml_backend_cuda_context *ctx, const VisOp &o, const float *q, co
 	if (o.lay[2][0]) { if (o.lay[2][1] > INT32_MAX || o.lay[2][2] > INT32_MAX) return 1; a.vsb = o.lay[2][0]; a.vsh = (int)o.lay[2][1]; a.vsr = (int)o.lay[2][2]; }
 	cudaStream_t st = ctx->stream();
 	a.causal = o.causal ? 1 : 0;
+	a.in16 = o.attn_bf16 && (o.io16 & 1); a.out16 = o.attn_bf16 && (o.io16 & 4);
 	if (o.causal && o.Sk < o.T) return 1;
 	if (o.v_scale && !o.attn_bf16) {   /* (compiler 4) v's scale: its largest magnitude per sample and key head, in the operation's scratch */
 		size_t need[SCRATCH_SLOTS];
@@ -1105,11 +1129,14 @@ int attention(ggml_backend_cuda_context *ctx, const VisOp &o, const float *q, co
 /* (widen round 14) where a tensor's rows are: row r of head h of sample b at b sb + h sh + r sr floats (D contiguous). [B, H, T, D] as it is, or the
  * model's [B, T, H, D] before its permute to heads first (and the gradients' after the permute back): read and written there, no copies */
 struct AgLay { int64_t sb, sh, sr; };
-struct AgArgs { const float *q, *k, *v, *dy; float *dq, *dk, *dv, *lse, *dr, *cs; int H, Hk, T, S, causal; float scale_log2, scale; AgLay lq, lk, lv, ldy, ldq, ldk, ldv;
-	int gs; float *pk; int64_t nk; const float *cv; };   /* (widen round 14) gs > 1: pass 2's blocks split a key head's query heads gs ways, each its own partial dk and dv in pk
+struct AgArgs { const void *q, *k, *v, *dy; float *dq, *dk, *dv, *lse, *dr, *cs; int H, Hk, T, S, causal; float scale_log2, scale; AgLay lq, lk, lv, ldy, ldq, ldk, ldv;
+	int gs; float *pk; int64_t nk; const float *cv; int in16, r16; };   /* (in16, compiler 4 autocast: q, k, v and dy in BFloat16) */   /* (widen round 14) gs > 1: pass 2's blocks split a key head's query heads gs ways, each its own partial dk and dv in pk
 	                                     * ([gs][dk, dv][B, Hk, S, D], nk = B Hk S D), summed in order by vag_sum */
 __device__ __forceinline__ int64_t ag_at(const AgLay &l, int b, int h) { return (int64_t)b * l.sb + (int64_t)h * l.sh; }
 
+
+/* (compiler 4, autocast) r16: the gradients of BFloat16 q, k and v are BFloat16 values, as torch's (held in Float32: rounded as they are written) */
+__device__ __forceinline__ float ag_r16(float x, int r16) { return r16 ? __bfloat162float(__float2bfloat16(x)) : x; }
 
 __global__ void vag_scale(const AgArgs a, int D)   /* a sample's key head: its query heads' dy, G T D values, in AG_SPLIT pieces */
 {
@@ -1118,7 +1145,7 @@ __global__ void vag_scale(const AgArgs a, int D)   /* a sample's key head: its q
 	float m = 0.0f;
 	for (int64_t i = from + threadIdx.x; i < to; i += blockDim.x) {
 		const int64_t row = i / D;
-		m = fmaxf(m, fabsf(a.dy[ag_at(a.ldy, b, hk * G + (int)(row / a.T)) + row % a.T * a.ldy.sr + i % D]));
+		m = fmaxf(m, fabsf(((const float *)a.dy)[ag_at(a.ldy, b, hk * G + (int)(row / a.T)) + row % a.T * a.ldy.sr + i % D]));
 	}
 	float *part = a.cs;
 	for (int o = 16; o; o /= 2) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
@@ -1140,7 +1167,7 @@ template <int NV, bool DQ, bool BF> __global__ void __launch_bounds__(128) vag_r
 	const int qblocks = (a.T + 63) / 64;
 	const int qb = blockIdx.x % qblocks, bh = blockIdx.x / qblocks, h = bh % a.H, b = bh / a.H, hk = h / (a.H / a.Hk);
 	const int64_t qo = ((int64_t)b * a.H + h) * a.T;
-	const float *q = a.q + ag_at(a.lq, b, h), *dy = a.dy + ag_at(a.ldy, b, h), *k = a.k + ag_at(a.lk, b, hk), *v = a.v + ag_at(a.lv, b, hk);
+	const int64_t q = ag_at(a.lq, b, h), dy = ag_at(a.ldy, b, h), k = ag_at(a.lk, b, hk), v = ag_at(a.lv, b, hk);   /* (element offsets) */
 	const float c = BF ? 1.0f : vag_c(a.cs + (int64_t)(b * a.Hk + hk) * AG_SPLIT);   /* (BF: no scale of dy) */
 	const float cvv = !BF && a.cv ? vag_c(a.cv + (int64_t)(b * a.Hk + hk) * AG_SPLIT) : 1.0f;   /* (compiler 4: v's power of two, as the forward's) */
 	__shared__ __align__(16) typename AtE<BF>::T sk[AT_KT * KR];
@@ -1154,7 +1181,7 @@ template <int NV, bool DQ, bool BF> __global__ void __launch_bounds__(128) vag_r
 		for (int e = 0; e < 4; e++) {
 			const int row = e & 1 ? r1 : r0, d = 16 * ks + 2 * t + (e & 2 ? 8 : 0);
 			float2 x = make_float2(0.0f, 0.0f), y = x;
-			if (row < a.T && d < D) { x = *(const float2 *)(q + row * a.lq.sr + d); y = *(const float2 *)(dy + row * a.ldy.sr + d); }
+			if (row < a.T && d < D) { x = at_ld2(a.q, q + row * a.lq.sr + d, a.in16); y = at_ld2(a.dy, dy + row * a.ldy.sr + d, a.in16); }
 			qa[ks][e] = at_h2<BF>(x.x, x.y); da[ks][e] = at_h2<BF>(y.x * c, y.y * c);
 		}
 	}
@@ -1173,7 +1200,7 @@ template <int NV, bool DQ, bool BF> __global__ void __launch_bounds__(128) vag_r
 		for (int i = threadIdx.x; i < AT_KT * D / 2; i += 128) {
 			const int key = i / (D / 2), d = (i % (D / 2)) * 2;
 			float2 kv = make_float2(0.0f, 0.0f), vv = kv;
-			if (kt + key < a.S) { kv = *(const float2 *)(k + (kt + key) * a.lk.sr + d); vv = *(const float2 *)(v + (kt + key) * a.lv.sr + d); }
+			if (kt + key < a.S) { kv = at_ld2(a.k, k + (kt + key) * a.lk.sr + d, a.in16); vv = at_ld2(a.v, v + (kt + key) * a.lv.sr + d, a.in16); }
 			*(uint32_t *)&sk[key * KR + d] = at_h2<BF>(kv.x, kv.y);
 			*(uint32_t *)&sv[key * KR + d] = at_h2<BF>(vv.x * cvv, vv.y * cvv);
 			if (DQ) { skt[d * VR + key] = at_1<BF>(kv.x); skt[(d + 1) * VR + key] = at_1<BF>(kv.y); }
@@ -1247,8 +1274,8 @@ template <int NV, bool DQ, bool BF> __global__ void __launch_bounds__(128) vag_r
 		float *dq = a.dq + ag_at(a.ldq, b, h);
 #pragma unroll
 		for (int n = 0; n < (DQ ? NV : 1); n++) {
-			if (r0 < a.T) *(float2 *)(dq + r0 * a.ldq.sr + 8 * n + 2 * t) = make_float2(o[n][0] * f, o[n][1] * f);
-			if (r1 < a.T) *(float2 *)(dq + r1 * a.ldq.sr + 8 * n + 2 * t) = make_float2(o[n][2] * f, o[n][3] * f);
+			if (r0 < a.T) *(float2 *)(dq + r0 * a.ldq.sr + 8 * n + 2 * t) = make_float2(ag_r16(o[n][0] * f, a.r16), ag_r16(o[n][1] * f, a.r16));
+			if (r1 < a.T) *(float2 *)(dq + r1 * a.ldq.sr + 8 * n + 2 * t) = make_float2(ag_r16(o[n][2] * f, a.r16), ag_r16(o[n][3] * f, a.r16));
 		}
 	}
 }
@@ -1278,7 +1305,7 @@ template <int NV, bool BF> __global__ void __launch_bounds__(128) vag_cols(const
 		for (int e = 0; e < 4; e++) {
 			const int row = e & 1 ? k1 : k0, d = 16 * ks + 2 * t + (e & 2 ? 8 : 0);
 			float2 x = make_float2(0.0f, 0.0f), y = x;
-			if (row < a.S && d < D) { x = *(const float2 *)(a.k + ag_at(a.lk, b, hk) + row * a.lk.sr + d); y = *(const float2 *)(a.v + ag_at(a.lv, b, hk) + row * a.lv.sr + d); }
+			if (row < a.S && d < D) { x = at_ld2(a.k, ag_at(a.lk, b, hk) + row * a.lk.sr + d, a.in16); y = at_ld2(a.v, ag_at(a.lv, b, hk) + row * a.lv.sr + d, a.in16); }
 			ka[ks][e] = at_h2<BF>(x.x, x.y); va[ks][e] = at_h2<BF>(y.x * cvv, y.y * cvv);
 		}
 	}
@@ -1288,13 +1315,13 @@ template <int NV, bool BF> __global__ void __launch_bounds__(128) vag_cols(const
 	const int q0 = a.causal ? max(0, kb * 64 - off) / AG_QT * AG_QT : 0;   /* (the first query that sees one of the block's keys) */
 	for (int hh = h0; hh < h1; hh++) {
 		const int64_t qo = ((int64_t)b * a.H + (int64_t)hk * G + hh) * a.T;
-		const float *q = a.q + ag_at(a.lq, b, hk * G + hh), *dy = a.dy + ag_at(a.ldy, b, hk * G + hh);
+		const int64_t q = ag_at(a.lq, b, hk * G + hh), dy = ag_at(a.ldy, b, hk * G + hh);
 		for (int qt = q0; qt < a.T; qt += AG_QT) {
 			__syncthreads();
 			for (int i = threadIdx.x; i < AG_QT * D / 2; i += 128) {
 				const int row = i / (D / 2), d = (i % (D / 2)) * 2;
 				float2 x = make_float2(0.0f, 0.0f), y = x;
-				if (qt + row < a.T) { x = *(const float2 *)(q + (qt + row) * a.lq.sr + d); y = *(const float2 *)(dy + (qt + row) * a.ldy.sr + d); y.x *= c; y.y *= c; }
+				if (qt + row < a.T) { x = at_ld2(a.q, q + (qt + row) * a.lq.sr + d, a.in16); y = at_ld2(a.dy, dy + (qt + row) * a.ldy.sr + d, a.in16); y.x *= c; y.y *= c; }
 				*(uint32_t *)&sq[row * KR + d] = at_h2<BF>(x.x, x.y);
 				*(uint32_t *)&sd[row * KR + d] = at_h2<BF>(y.x, y.y);
 				sqt[d * QR + row] = at_1<BF>(x.x); sqt[(d + 1) * QR + row] = at_1<BF>(x.y);
@@ -1349,10 +1376,11 @@ template <int NV, bool BF> __global__ void __launch_bounds__(128) vag_cols(const
 	const bool parts = a.gs > 1;
 	float *dko = parts ? a.pk + 2 * split * a.nk + ag_at(pl, b, hk) : a.dk + ag_at(a.ldk, b, hk), *dvo = parts ? a.pk + (2 * split + 1) * a.nk + ag_at(pl, b, hk) : a.dv + ag_at(a.ldv, b, hk);
 	const int64_t rk = parts ? D : a.ldk.sr, rv = parts ? D : a.ldv.sr;
+	const int r16 = parts ? 0 : a.r16;   /* (partials: rounded once summed, vag_sum) */
 #pragma unroll
 	for (int n = 0; n < NV; n++) {
-		if (k0 < a.S) { *(float2 *)(dko + k0 * rk + 8 * n + 2 * t) = make_float2(dk[n][0] * fk, dk[n][1] * fk); *(float2 *)(dvo + k0 * rv + 8 * n + 2 * t) = make_float2(dv[n][0] * fv, dv[n][1] * fv); }
-		if (k1 < a.S) { *(float2 *)(dko + k1 * rk + 8 * n + 2 * t) = make_float2(dk[n][2] * fk, dk[n][3] * fk); *(float2 *)(dvo + k1 * rv + 8 * n + 2 * t) = make_float2(dv[n][2] * fv, dv[n][3] * fv); }
+		if (k0 < a.S) { *(float2 *)(dko + k0 * rk + 8 * n + 2 * t) = make_float2(ag_r16(dk[n][0] * fk, r16), ag_r16(dk[n][1] * fk, r16)); *(float2 *)(dvo + k0 * rv + 8 * n + 2 * t) = make_float2(ag_r16(dv[n][0] * fv, r16), ag_r16(dv[n][1] * fv, r16)); }
+		if (k1 < a.S) { *(float2 *)(dko + k1 * rk + 8 * n + 2 * t) = make_float2(ag_r16(dk[n][2] * fk, r16), ag_r16(dk[n][3] * fk, r16)); *(float2 *)(dvo + k1 * rv + 8 * n + 2 * t) = make_float2(ag_r16(dv[n][2] * fv, r16), ag_r16(dv[n][3] * fv, r16)); }
 	}
 }
 
@@ -1366,7 +1394,7 @@ __global__ void vag_sum(const AgArgs a, int D)
 	float acc = 0.0f;
 	for (int sp = 0; sp < a.gs; sp++) acc += a.pk[(2 * sp + which) * a.nk + e];
 	const AgLay &l = which ? a.ldv : a.ldk;
-	(which ? a.dv : a.dk)[ag_at(l, bh / a.Hk, bh % a.Hk) + r * l.sr + e % D] = acc;
+	(which ? a.dv : a.dk)[ag_at(l, bh / a.Hk, bh % a.Hk) + r * l.sr + e % D] = ag_r16(acc, a.r16);
 }
 
 template <int NV, bool BF> void attention_grad_launch_t(const AgArgs &a, int64_t B, cudaStream_t st)
@@ -1405,12 +1433,13 @@ int attention_grad(ggml_backend_cuda_context *ctx, const VisOp &o, const float *
 	scratch_need(o, need);
 	if (!scratch_parts(ctx->device, need, at)) return 1;
 	a.gs = ag_splits(o); a.pk = (float *)at[0]; a.nk = nk;
+	a.in16 = o.attn_bf16 && (o.io16 & 1); a.r16 = o.attn_bf16 && (o.io16 & 8);
 	if (a.gs > 1 && !a.pk) return 1;
 	cudaStream_t st = ctx->stream();
 	if (!o.attn_bf16) vag_scale<<<(unsigned)(o.B * o.Hk * AG_SPLIT), 256, 0, st>>>(a, (int)D);   /* (BF16: no scales) */
 	if (o.v_scale && !o.attn_bf16) {   /* (compiler 4) v's pieces after dy's in the result's last part */
 		float *cv = a.cs + o.B * o.Hk * AG_SPLIT;
-		vis_absmax<<<(unsigned)(o.B * o.Hk * AG_SPLIT), 256, 0, st>>>(a.v, a.lv.sb, a.lv.sh, a.lv.sr, (int)o.Hk, (int)o.Sk, (int)D, cv);
+		vis_absmax<<<(unsigned)(o.B * o.Hk * AG_SPLIT), 256, 0, st>>>((const float *)a.v, a.lv.sb, a.lv.sh, a.lv.sr, (int)o.Hk, (int)o.Sk, (int)D, cv);
 		a.cv = cv;
 	}
 	switch (o.D) {
@@ -1758,7 +1787,10 @@ int matmul_lt(ggml_backend_cuda_context *ctx, const VisOp &o, const ggml_tensor 
 	const cublasOperation_t ta = o.mm_ta ? CUBLAS_OP_T : CUBLAS_OP_N, tb = o.mm_tb ? CUBLAS_OP_T : CUBLAS_OP_N;
 	struct Lt { cublasLtMatmulDesc_t d = nullptr; cublasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr; cublasLtMatmulAlgo_t algo; bool ok = false; };
 	static std::map<std::vector<int64_t>, Lt> made;
-	const std::vector<int64_t> key{ ctx->device, o.O, o.N, o.C, o.mm_lda, o.mm_ldb, o.mm_ta, o.mm_tb, o.half, o.exact, o.mm_bias != 0, o.mm_acc != 0 };
+	/* (compiler 4, autocast) out16: the result (and the value added) in BFloat16; the bias Float32 or BFloat16 as it is */
+	const bool b16 = o.mm_bias && t->src[o.mm_bias]->type == GGML_TYPE_BF16;
+	const cudaDataType ot = o.out16 ? CUDA_R_16BF : CUDA_R_32F;
+	const std::vector<int64_t> key{ ctx->device, o.O, o.N, o.C, o.mm_lda, o.mm_ldb, o.mm_ta, o.mm_tb, o.half, o.exact, o.mm_bias != 0, o.mm_acc != 0, o.out16, b16 };
 	std::lock_guard<std::mutex> lk(mu);   /* (held to the call: the descriptor's bias pointer is set for it) */
 	Lt *l = &made[key];
 	{
@@ -1768,11 +1800,11 @@ int matmul_lt(ggml_backend_cuda_context *ctx, const VisOp &o, const ggml_tensor 
 			ok = ok && cublasLtMatmulDescSetAttribute(l->d, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof tb) == CUBLAS_STATUS_SUCCESS;
 			const cublasLtEpilogue_t ep = o.mm_bias ? CUBLASLT_EPILOGUE_BIAS : CUBLASLT_EPILOGUE_DEFAULT;
 			ok = ok && cublasLtMatmulDescSetAttribute(l->d, CUBLASLT_MATMUL_DESC_EPILOGUE, &ep, sizeof ep) == CUBLAS_STATUS_SUCCESS;
-			const cudaDataType bt = CUDA_R_32F;
+			const cudaDataType bt = b16 ? CUDA_R_16BF : CUDA_R_32F;
 			if (o.mm_bias) ok = ok && cublasLtMatmulDescSetAttribute(l->d, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bt, sizeof bt) == CUBLAS_STATUS_SUCCESS;
 			ok = ok && cublasLtMatrixLayoutCreate(&l->a, et, o.mm_ta ? o.C : o.O, o.mm_ta ? o.O : o.C, o.mm_lda) == CUBLAS_STATUS_SUCCESS;
 			ok = ok && cublasLtMatrixLayoutCreate(&l->b, et, o.mm_tb ? o.N : o.C, o.mm_tb ? o.C : o.N, o.mm_ldb) == CUBLAS_STATUS_SUCCESS;
-			ok = ok && cublasLtMatrixLayoutCreate(&l->c, CUDA_R_32F, o.O, o.N, o.O) == CUBLAS_STATUS_SUCCESS;
+			ok = ok && cublasLtMatrixLayoutCreate(&l->c, ot, o.O, o.N, o.O) == CUBLAS_STATUS_SUCCESS;
 			cublasLtMatmulPreference_t pr = nullptr;
 			size_t ws = MATMUL_LT_WS;
 			ok = ok && cublasLtMatmulPreferenceCreate(&pr) == CUBLAS_STATUS_SUCCESS;
@@ -1861,8 +1893,7 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		break;
 	}
 	case VIS_GELU_GRAD:
-		if (op->x_bf16) vis_gelu_grad<<<blocks(op->N), 256, 0, ctx->stream()>>>((const float *)t->src[0]->data, (const nv_bfloat16 *)t->src[1]->data, (float *)t->data, op->N, op->tanh_form);
-		else vis_gelu_grad<<<blocks(op->N), 256, 0, ctx->stream()>>>((const float *)t->src[0]->data, (const float *)t->src[1]->data, (float *)t->data, op->N, op->tanh_form);
+		vis_gelu_grad<<<blocks(op->N), 256, 0, ctx->stream()>>>(t->src[0]->data, t->src[1]->data, t->data, op->N, op->tanh_form, op->io16);
 		rc = 0;
 		break;
 	case VIS_LAYER_NORM: {
@@ -1947,6 +1978,10 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 	case VIS_WIDEN:
 		if (op->copy) CUDA_CHECK(cudaMemcpyAsync(t->data, t->src[1]->data, ggml_nbytes(t), cudaMemcpyDeviceToDevice, ctx->stream()));
 		else vis_widen<<<blocks(op->N), 256, 0, ctx->stream()>>>(t->src[0]->data, t->data, op->N, (int)op->C);
+		rc = 0;
+		break;
+	case VIS_GELU:
+		vis_gelu<<<blocks(op->N), 256, 0, ctx->stream()>>>(t->src[0]->data, t->data, op->N, op->tanh_form, op->io16);
 		rc = 0;
 		break;
 	case VIS_ERF:

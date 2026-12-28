@@ -2,7 +2,9 @@
 ggml (widen round 9): rms_norm_grad, softmax_grad, silu_grad and rope_grad of BFloat16 and Float16 operands run as ggml's backward kernels
 (require_kernels: the operands widened, the kernel in Float32, the results rounded once to their dtypes), within the reference's
 decomposition, which rounds every step. Before, they were claimed for Float32 only: SmolLM2's BFloat16 training step ran its 30 layers'
-silu_grad, rope_grad and rms_norm_grad as decompositions (1,002 multiplies, 183 row sums, 183 divisions of a step)
+silu_grad, rope_grad and rms_norm_grad as decompositions (1,002 multiplies, 183 row sums, 183 divisions of a step). (Compiler 4: at
+precision 'high', autocast's region off: at 'medium' the backward pass runs the norms and softmax in Float32, as torch's autocast does, and
+the operands these kernels meet are no longer BFloat16)
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? []) || !in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [])) die('skip needs ggml-cuda:0 and ggml-cpu:0'); ?>
 --FILE--
@@ -28,7 +30,7 @@ foreach ([DType::BFloat16, DType::Float16] as $dt) {
     foreach (Skein\backends()['ggml'] as $d) {
         if (!str_starts_with($d, 'ggml-cuda') && !str_starts_with($d, 'ggml-cpu')) continue;
         $name = preg_replace('/:\d+$/', '', $d);
-        try { $got = array_map(fn($t) => gfd_flat($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get())), (new Project(backend: 'ggml', options: ['device' => $d, 'require_kernels' => true]))->compute($g, $v)); }
+        try { $got = array_map(fn($t) => gfd_flat($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get())), (new Project(backend: 'ggml', options: ['device' => $d, 'require_kernels' => true], matmulPrecision: 'high'))->compute($g, $v)); }
         catch (Throwable $e) { $lines[$name] = "$name: " . substr($e->getMessage(), 0, 160); continue; }
         $bad = [];
         foreach ($want as $k => $wv) {

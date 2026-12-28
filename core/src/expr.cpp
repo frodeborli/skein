@@ -15,6 +15,7 @@ static std::mutex &results_mu() { static std::mutex m; return m; }
 
 static std::atomic<uint64_t> made{0};
 uint64_t expr_serial_now() { return made.load(); }
+thread_local int backprop_depth = 0;
 
 sk_expr *expr_new(sk_context *ctx, int op, const Type &t, sk_expr **operands, uint32_t n, const int64_t *iv, uint32_t niv, double fv)
 {
@@ -22,6 +23,7 @@ sk_expr *expr_new(sk_context *ctx, int op, const Type &t, sk_expr **operands, ui
 
 	x->serial = ++made;
 	x->made = x->serial;
+	x->grad = backprop_depth > 0;
 	x->ctx = ctx;
 	x->op = op;
 	x->t = t;

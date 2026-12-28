@@ -286,6 +286,53 @@ t('BF16 autocast, the default (widen round 14, Frode\'s decision; an opt-in in r
     check($d < 2e-2, sprintf('autocast off the Float32 opt-out by %.3g of the first loss', $d));
 });
 
+/** (compiler 4, autocast) the training step's stored dtypes summed over its plans' stats: [every value's, the products'] by dtype name, lower case */
+function fam_stored(Trainer $t): array
+{
+    $g = (fn() => end($this->graphs))->call($t);
+    $all = $mm = [];
+    foreach ($t->project->stats($g)['plans'] ?? [] as $pl) {
+        foreach ($pl['value_dtypes'] ?? [] as $k => $n) $all[strtolower($k)] = ($all[strtolower($k)] ?? 0) + $n;
+        foreach ($pl['product_dtypes'] ?? [] as $k => $n) $mm[strtolower($k)] = ($mm[strtolower($k)] ?? 0) + $n;
+    }
+    return [$all, $mm];
+}
+
+t('autocast (compiler 4): a training step on ggml-cuda at the default precision (\'medium\') stores the values between its operations as torch.autocast does: the products\' results (and the values computed from them element-wise) in BFloat16, the sensitive set (norms, softmax, the loss, the optimizer\'s weights and moments) in Float32; at \'high\' every value as written (Float32). An MLP and a small ViT (attention, layer norms, GELU), AdamW', function () {
+    if (!in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cuda:0)\n"; return; }
+    foreach (['mlp', 'vit'] as $fam) {
+        foreach (['default' => [], 'high' => ['matmulPrecision' => 'high']] as $label => $settings) {
+            [$model, $loss] = fam_model($fam);
+            $batch = array_map('fam_tensor', fam_ref()[$fam]['batch']);
+            $t = new Trainer($model, loss: $loss, optimizer: new AdamW(lr: 1e-2), backend: 'ggml', options: ['device' => 'ggml-cuda:0'], project: new Skein\Project(), settings: $settings);
+            for ($s = 0; $s < 2; $s++) $t->step($batch);
+            [$all, $mm] = fam_stored($t);
+            if (getenv('SHOW')) printf("     %s %s: values %s, products %s\n", $fam, $label, json_encode($all), json_encode($mm));
+            if ($label === 'default') {
+                check(($mm['bfloat16'] ?? 0) > 0 && ($all['bfloat16'] ?? 0) > ($mm['bfloat16'] ?? 0), "$fam: no BFloat16 products' or other values at the default: " . json_encode([$all, $mm]));
+                check(($all['float32'] ?? 0) > 0, "$fam: no Float32 values (the sensitive set) at the default: " . json_encode($all));
+            } else check(!isset($all['bfloat16']) && !isset($mm['bfloat16']), "$fam: BFloat16 values at 'high': " . json_encode([$all, $mm]));
+        }
+    }
+});
+
+t('autocast (compiler 4): the loss curve of a training step at the default precision is as far from torch\'s Float32 curve as torch.autocast(BFloat16)\'s is, within 1.5 times: an MLP, a small ViT and a BERT-style encoder, 20 AdamW steps (lr 1e-2) on ggml-cuda from the same initial values and batch as torch (tests/tools/autocast_torch.py: torch\'s BFloat16 and Float32 curves on CUDA, data/families-autocast-torch.json). The bound: 1.5 times the largest distance of torch\'s BFloat16 curve from its Float32 one (relative to the first loss), measured on black (RTX PRO 6000): MLP 2.2e-3, ViT 0.104, BERT 3.3e-3. (Not the distance to torch\'s BFloat16 curve: two BFloat16 computations each within the noise of Float32 can be twice it apart, the MLP\'s first losses 10.063 and 10.021 around Float32\'s 10.044)', function () {
+    if (!in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cuda:0)\n"; return; }
+    $ref = json_decode(file_get_contents(__DIR__ . '/data/families-autocast-torch.json'), true);
+    foreach (['mlp', 'vit', 'bert'] as $fam) {
+        [$model, $loss] = fam_model($fam);
+        $batch = array_map('fam_tensor', fam_ref()[$fam]['batch']);
+        $t = new Trainer($model, loss: $loss, optimizer: new AdamW(lr: $ref['lr']), backend: 'ggml', options: ['device' => 'ggml-cuda:0'], project: new Skein\Project());
+        $got = [];
+        for ($s = 0; $s < $ref['steps']; $s++) $got[] = $t->step($batch);
+        [$f32, $b16] = [$ref[$fam]['float32'], $ref[$fam]['bfloat16']];
+        $noise = 0.0; $d = 0.0;
+        foreach ($f32 as $i => $v) { $noise = max($noise, abs($b16[$i] - $v) / $f32[0]); $d = max($d, abs($got[$i] - $v) / $f32[0]); }
+        if (getenv('SHOW')) printf("     %s: %.5f .. %.5f (torch Float32 %.5f .. %.5f, BFloat16 %.5f .. %.5f), at most %.3g from Float32, torch's BFloat16 %.3g\n", $fam, $got[0], end($got), $f32[0], end($f32), $b16[0], end($b16), $d, $noise);
+        check($d <= 1.5 * $noise, sprintf('%s: %.3g from torch\'s Float32 curve (of the first loss), beyond 1.5 times torch\'s BFloat16 %.3g: %s', $fam, $d, $noise, json_encode($got)));
+    }
+});
+
 t('BF16 autocast, the default, on a small LLM (widen round 14): SmolLM2-135M (SMOL_DIR, a safetensors directory) fine-tuned 12 AdamW steps on ggml-cuda by the Trainer\'s default and with matmulPrecision \'high\': the default\'s losses are not the opt-out\'s bits (BFloat16 products ran), its products with the weights the optimizer updates read their BFloat16 copy (the plan\'s matmul_bf16_weights counter; 0 at \'high\'), the loss falls in both, and the largest step gap to the opt-out (relative to the first loss) within 1.5 times torch\'s bf16-autocast gap in the same setup (data/autocast-gap-smollm2.json)', function () {
     $dir = getenv('SMOL_DIR') ?: getenv('HOME') . '/models/smollm2-135m';
     if (!is_file("$dir/config.json")) { echo "     (skipped: set SMOL_DIR)\n"; return; }

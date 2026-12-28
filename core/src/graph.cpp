@@ -387,6 +387,7 @@ int quantised_level(const sk_graph *g)
 	return level;
 }
 
+
 /* (cleanup round 1) roots with the activation quantisations of quantised_level() written in (rebuilt per node, as cse()); false: none */
 static bool quantise_activations(const std::vector<sk_expr *> &roots, int level, std::vector<sk_expr *> &res)
 {
@@ -427,18 +428,172 @@ static bool quantise_activations(const std::vector<sk_expr *> &roots, int level,
 	return ok && any;
 }
 
-Bound *bound_graph(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges, int q8_level)
+/* (compiler 4, item A) Autocast of a training step, as torch's autocast (its op lists, torch/csrc/autograd/autocast_mode.cpp, PyTorch, BSD-3-Clause;
+ * mapped onto Skein's operations, not copied): the dtype of each value, decided here once for every backend.
+ * - lower precision (1): products, convolutions and attention (matmul, conv2d, attention and their gradients): float operands in the lower dtype (BFloat16;
+ *   Float16 for a model whose weights are Float16: sk_low_dtype()), the result too (Float32 sums);
+ * - Float32 (2), the sensitive set: exp, log, pow, reciprocal, sum, prod, softmax, the norms, the losses, AdamW (master weights and moments) and
+ *   their gradients: BFloat16 operands widened to Float32;
+ * - everything else (0) in its operands' dtype; mixed BFloat16 and Float32 operands promote to Float32, but for a linear layer's bias (a
+ *   Float32 value broadcast over a BFloat16 product's rows, as torch's linear casts its bias): the bias in BFloat16.
+ * Each value is cast once per dtype (a weight's BFloat16 copy shared by the forward product, dx and dW: autocast's weight cache). A product read
+ * only by its widening cast writes Float32 (the backend's: its sums are Float32). The graph's outputs keep their dtypes. Only a step that
+ * updates weights (an optimizer's update in the graph) or a graph of grad()'s (sk_expr::grad): torch's autocast region is the training step's
+ * forward and backward pass. One switch point: autocast_level() */
+static int autocast_class(const sk_expr *x)
 {
-	std::vector<sk_expr *> q, res;
+	if (SKOP_IS_NAMED(x->op) && x->ext) {
+		const std::string &n = x->ext->name;
+		if (n == "conv2d" || n == "conv2d_grad") return 1;
+		if (n == "softmax" || n == "softmax_grad" || n == "layer_norm" || n == "layer_norm_grad" || n == "rms_norm" || n == "rms_norm_grad" || n == "group_norm"
+			|| n == "group_norm_grad" || n == "batch_norm" || n == "batch_norm_grad" || n == "cross_entropy" || n == "cross_entropy_grad" || n == "adamw"
+			|| n == "softplus" || n == "log_softmax") return 2;
+		/* (attention and its gradient: lower precision, as torch's autocast lists scaled_dot_product_attention: q, k and v in BFloat16, a
+		 * fused qkv product and its bias stored so for the backward pass, half the bytes) */
+		if (n == "attention" || n == "attention_grad") return 1;
+		return 0;
+	}
+	switch (x->op) {
+	case SKOP_MATMUL: return x->iv.size() >= 1 && x->iv[0] == SK_PRECISION_HIGHEST ? 0 : 1;
+	case SKOP_ATTENTION: return 1;   /* (the primitive's forward: as the named one's) */
+	case SKOP_EXP: case SKOP_LOG: case SKOP_POW: case SKOP_RECIPROCAL: case SKOP_SUM: case SKOP_PROD: return 2;
+	default: return 0;
+	}
+}
+
+static bool autocast_values(const std::vector<sk_expr *> &roots, std::vector<sk_expr *> &res)
+{
+	Dfs d;
+	for (sk_expr *r : roots) d.visit(r);
+	d.by_creation();
+	bool training = false;
+	for (sk_expr *x : d.order) if (x->grad || (SKOP_IS_NAMED(x->op) && x->ext && x->ext->name == "adamw")) { training = true; break; }
+	if (!training) return false;
+	/* (the lower dtype: sk_low_dtype()'s rule over the graph's given values, Float16 for a model whose weights are Float16) */
+	bool f16 = false, b16 = false;
+	for (sk_expr *x : d.order) if (x->n == 0 && x->t.ndim >= 2) { f16 = f16 || x->t.dtype == SK_FLOAT16; b16 = b16 || x->t.dtype == SK_BFLOAT16; }
+	const int low = sk_low_dtype(f16, b16);
+	std::unordered_map<const sk_expr *, sk_expr *> memo;                       /* node -> its node after (held when it differs) */
+	std::map<std::pair<const sk_expr *, int>, sk_expr *> casts;               /* (value, dtype) -> its cast (held): each once */
+	auto floaty = [low](int dt) { return dt == SK_FLOAT32 || dt == low; };
+	/* widened: a value every reader of which computes in Float32 (the sensitive set, an output, or an operation whose own readers all do): an
+	 * operation of the other class computes it in Float32 too (a product's bias added where the sum goes on to attention or a norm), and a product
+	 * read only so writes Float32 (its widening cast is its only reader) */
+	std::unordered_map<const sk_expr *, std::vector<const sk_expr *>> readers;
+	for (sk_expr *x : d.order) for (uint32_t k = 0; k < x->n; k++) readers[x->in[k]].push_back(x);
+	std::unordered_set<const sk_expr *> root_set(roots.begin(), roots.end()), widened;
+	for (size_t i = d.order.size(); i-- > 0;) {
+		const sk_expr *x = d.order[i];
+		if (!floaty(x->t.dtype)) continue;
+		bool all = true, some = false;
+		if (root_set.count(x) && x->t.dtype == SK_FLOAT32) some = true;
+		else if (root_set.count(x)) all = false;
+		auto it = readers.find(x);
+		if (it != readers.end()) for (const sk_expr *c : it->second) {
+			some = true;
+			const int k = autocast_class(c);
+			if (!(k == 2 || (k == 0 && widened.count(c)))) { all = false; break; }
+		}
+		if (all && some) widened.insert(x);
+	}
+	/* (a rearrangement of a value, a weight's transpose: the value cast and rearranged again, its bytes converted in their own order, one copy for
+	 * every rearrangement of it: the forward's W^T and dx's W) */
+	auto moves = [](const sk_expr *v) { return !SKOP_IS_NAMED(v->op) && (v->op == SKOP_PERMUTE_DIMS || v->op == SKOP_RESHAPE || v->op == SKOP_BROADCAST_TO || v->op == SKOP_SLICE || v->op == SKOP_CONTIGUOUS) && v->n >= 1; };
+	/* (pushed through the rearrangements to the value rearranged, cast once in its bytes' order: a weight's BFloat16 copy shared by the forward's
+	 * product and dx's, an activation's by the forward's product and dW's (which then keeps the copy for the backward pass, not the Float32
+	 * value: autocast's saved BFloat16 input), and a widening to the value that is widened, which its producer can write in Float32 itself) */
+	auto pushed = [&](const sk_expr *, int) { return true; };
+	std::function<sk_expr *(sk_expr *, int)> cast_to = [&](sk_expr *v, int dt) -> sk_expr * {
+		sk_expr *&c = casts[{ v, dt }];
+		if (c) return c;
+		sk_expr *made = nullptr;
+		if (moves(v) && floaty(v->in[0]->t.dtype) && pushed(v, dt)) {
+			sk_expr *in0 = cast_to(v->in[0], dt);
+			if (!in0) return nullptr;
+			std::vector<sk_expr *> ops(v->in, v->in + v->n);
+			ops[0] = in0;
+			made = rebuild(v->ctx, v, ops);
+		} else { Operand o[1]; o[0].e = v; made = build(v->ctx, SKOP_CAST, o, 1, nullptr, 0, 0, dt); }
+		casts[{ v, dt }] = made;
+		return made;
+	};
+	auto elems = [](const sk_expr *v) { int64_t n = 1; for (int a = 0; a < v->t.ndim; a++) n = v->t.dims[a] < 0 ? -1 : n * v->t.dims[a]; return n; };
+	bool any = false, ok = true;
+	for (sk_expr *x : d.order) {
+		if (x->n == 0) continue;
+		std::vector<sk_expr *> ops(x->n);
+		bool changed = false;
+		for (uint32_t k = 0; k < x->n; k++) { auto it = memo.find(x->in[k]); ops[k] = it != memo.end() ? it->second : x->in[k]; if (ops[k] != x->in[k]) changed = true; }
+		/* (a cast to the dtype its operand had, an identity as written: the value as autocast made it, not a widening) */
+		if (!SKOP_IS_NAMED(x->op) && x->op == SKOP_CAST && x->n == 1 && x->t.dtype == x->in[0]->t.dtype && floaty(x->t.dtype) && ops[0] != x->in[0]) {
+			memo[x] = retain(ops[0]);
+			any = true;
+			continue;
+		}
+		int cls = autocast_class(x);
+		/* (a product of Float32 values that only Float32 readers read: as written, its backend rounds the operands to BFloat16 itself at this
+		 * precision and writes the Float32 sums where they are read, its bias added in its epilogue) */
+		if (cls == 1 && widened.count(x)) { bool f = true; for (uint32_t k = 0; k < x->n; k++) f = f && ops[k]->t.dtype != low; if (f) cls = 0; }
+		int want = cls == 1 ? low : cls == 2 ? SK_FLOAT32 : -1;
+		if (cls == 0 && x->n >= 2 && floaty(x->t.dtype)) {   /* (mixed float operands: promoted, but for a bias of a product's rows) */
+			int nb = 0, nf = 0;
+			for (uint32_t k = 0; k < x->n; k++) { if (ops[k]->t.dtype == low) nb++; else if (ops[k]->t.dtype == SK_FLOAT32) nf++; }
+			if (nb && nf) {
+				want = SK_FLOAT32;
+				if ((x->op == SKOP_ADD || x->op == SKOP_SUB) && x->n == 2 && !widened.count(x)) {
+					const int b = ops[0]->t.dtype == low ? 0 : 1;
+					const sk_expr *f = ops[1 - b];
+					const int64_t nfv = elems(f), nbv = elems(ops[b]);
+					if (nfv > 0 && nbv > 0 && nfv < nbv && f->t.ndim >= 1 && ops[b]->t.ndim >= 1 && nfv == f->t.dims[f->t.ndim - 1] && f->t.dims[f->t.ndim - 1] == ops[b]->t.dims[ops[b]->t.ndim - 1])
+						want = low;   /* (a linear layer's bias) */
+				}
+			}
+		}
+		if (want >= 0)
+			for (uint32_t k = 0; k < x->n; k++) {
+				if (!floaty(ops[k]->t.dtype) || ops[k]->t.dtype == want) continue;
+				if (x->op == SKOP_POW && k == 1) continue;
+				sk_expr *c = cast_to(ops[k], want);
+				if (!c) { ok = false; break; }
+				ops[k] = c;
+				changed = true;
+			}
+		if (!ok) break;
+		if (!changed) continue;
+		sk_expr *y = rebuild(x->ctx, x, ops);
+		if (!y) { ok = false; break; }
+		memo[x] = y;
+		any = true;
+	}
+	if (ok && any)
+		for (sk_expr *r : roots) {
+			auto it = memo.find(r);
+			sk_expr *v = it != memo.end() ? it->second : r;
+			if (v->t.dtype != r->t.dtype && floaty(v->t.dtype) && floaty(r->t.dtype)) { sk_expr *c = cast_to(v, r->t.dtype); if (!c) { ok = false; break; } res.push_back(retain(c)); }
+			else res.push_back(retain(v));
+		}
+	if (!ok) { for (sk_expr *r : res) release(r); res.clear(); }
+	for (auto &kv : memo) release(kv.second);
+	for (auto &kv : casts) if (kv.second) release(kv.second);
+	if (!ok) clear_error();
+	return ok && any;
+}
+
+Bound *bound_graph(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges, int q8_level, int autocast)
+{
+	std::vector<sk_expr *> q, ac, res;
 	bool quantised = q8_level > 0 && quantise_activations(roots, q8_level, q);
-	const std::vector<sk_expr *> &in = quantised ? q : roots;
+	const std::vector<sk_expr *> &in0 = quantised ? q : roots;
+	bool cast = autocast > 0 && autocast_values(in0, ac);
+	const std::vector<sk_expr *> &in = cast ? ac : in0;
 	Bound *b;
 	if (cse(in, res)) {   /* (compiler round 2) shared subexpressions once */
 		b = bound_build(res, ranges);
 		for (sk_expr *r : res) release(r);
 	} else b = bound_build(in, ranges);
 	for (sk_expr *r : q) release(r);
-	if (b) b->q8_level = q8_level;
+	for (sk_expr *r : ac) release(r);
+	if (b) { b->q8_level = q8_level; b->autocast = autocast; }
 	return b;
 }
 
@@ -1030,6 +1185,19 @@ std::vector<std::string> graph_options(const sk_graph *g)
 		if (!pc.empty()) o.push_back("project_cache=\"" + pc + "\"");
 	}
 	return o;
+}
+
+/* (compiler 4) the one switch point of autocast_values(): on (1) where the plan's matmul precision is 'medium' or lower, resolved as the plan's
+ * policy is (resolve_policy: the setting matmul_precision from any of the places a setting comes from, else what prefer implies: 'accuracy'
+ * 'highest', 'balance' 'high', 'speed' 'medium'); 'high' and 'highest' keep the values as written. Not on the reference backend: it computes
+ * the graph as written, the oracle of every other (torch's autocast is per device type, and off on the CPU unless asked for) */
+int autocast_level(const sk_graph *g)
+{
+	if (g->backend == "reference") return 0;
+	std::vector<std::string> o = graph_options(g);
+	Policy pol;
+	if (!resolve_policy(g->ctx, o, pol)) { clear_error(); return 0; }
+	return pol.prec <= SK_PRECISION_MEDIUM ? 1 : 0;
 }
 
 /* how sk_run batches g's runs: coalescing on (batching 'dynamic' and not deterministic: a run's numerics would depend on its company), rows and tokens
@@ -3989,8 +4157,8 @@ sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const s
 	std::unique_ptr<Bound> &slot = g->cache[req];
 	{ std::lock_guard<std::mutex> hl(g->hit_mu); g->last_req = req; }
 
-	const int q8l = quantised_level(g);
-	if (!slot || slot->q8_level != q8l) {   /* (cleanup round 1: a numerics setting that asks for other activation quantisations binds it again) */
+	const int q8l = quantised_level(g), acl = autocast_level(g);
+	if (!slot || slot->q8_level != q8l || slot->autocast != acl) {   /* (cleanup round 1: a numerics setting that asks for other activation quantisations binds it again; compiler 4: autocast too) */
 		if (slot) hits_clear(g);
 		std::vector<sk_expr *> roots;
 		std::vector<sk_dim_range> ranges;
@@ -3998,7 +4166,7 @@ sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const s
 		for (uint32_t i : req) roots.push_back(g->outs[i]);
 		for (const DimBound &d : g->dims) ranges.push_back({ d.name.c_str(), d.min, d.typical, d.max });
 		auto tb = std::chrono::steady_clock::now();
-		slot.reset(bound_graph(roots, ranges, q8l));
+		slot.reset(bound_graph(roots, ranges, q8l, acl));
 		if (!slot) { g->cache.erase(req); return last_status(); }
 		if (getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] libskein: program of %u steps %.2f s\n", slot->prog->p.nsteps, std::chrono::duration<double>(std::chrono::steady_clock::now() - tb).count());
 	}
@@ -4638,12 +4806,12 @@ bool pipeline_split(sk_graph *g, const sk_binding *inputs, size_t n, Pipeline &p
 	std::vector<uint32_t> req;
 	for (uint32_t i = 0; i < g->outs.size(); i++) req.push_back(i);
 	std::unique_ptr<Bound> &slot = g->cache[req];
-	const int q8l = quantised_level(g);
-	if (!slot || slot->q8_level != q8l) {
+	const int q8l = quantised_level(g), acl = autocast_level(g);
+	if (!slot || slot->q8_level != q8l || slot->autocast != acl) {
 		std::vector<sk_dim_range> ranges;
 		for (const DimBound &d : g->dims) ranges.push_back({ d.name.c_str(), d.min, d.typical, d.max });
 		hits_clear(g);
-		slot.reset(bound_graph(g->outs, ranges, q8l));
+		slot.reset(bound_graph(g->outs, ranges, q8l, acl));
 		if (!slot) { g->cache.erase(req); return false; }
 	}
 	Bound *b = slot.get();
@@ -5258,6 +5426,18 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 			for (const DLManagedTensorVersioned *t : c->prog->params) if (fold_recipe_of(t)) nf++;
 			s += ",\"folded\":" + std::to_string(nf);
 		}
+		if (c->prog) {   /* (compiler 4, autocast) the dtypes the program's values are stored in: its operations' and its products', by dtype name */
+			std::map<std::string, int> all, mm;
+			for (uint32_t k = 0; k < c->prog->p.nsteps; k++) {
+				const sk_step &st = c->prog->p.steps[k];
+				if (st.kind != SK_STEP_OP || st.dtype < 0) continue;
+				const char *nm = sk_dtype_name((sk_dtype)st.dtype);
+				all[nm]++;
+				if (st.op == SKOP_MATMUL) mm[nm]++;
+			}
+			auto obj = [](const std::map<std::string, int> &m) { std::string o = "{"; for (auto &kv : m) o += (o.size() > 1 ? "," : "") + json_str(kv.first) + ":" + std::to_string(kv.second); return o + "}"; };
+			s += ",\"value_dtypes\":" + obj(all) + ",\"product_dtypes\":" + obj(mm);
+		}
 		if (!c->policy.empty()) { s += ",\"policy\":"; s += c->policy; }
 		/* (compiler round 4) the generated kernels that run as their operations, and the attentions that run as an implementation of the
 		 * standard library, each with why: [what and why, how many] */
@@ -5343,7 +5523,7 @@ SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, 
 		if (!last.empty() && g->cache.count(last)) req = last;   /* the plan of the last run (computeInto() of some outputs): the hand-over counts are its */
 	}
 	std::unique_ptr<Bound> &slot = g->cache[req];
-	if (!slot || slot->q8_level != quantised_level(g)) {
+	if (!slot || slot->q8_level != quantised_level(g) || slot->autocast != autocast_level(g)) {
 		std::vector<sk_dim_range> ranges;
 		for (const DimBound &d : g->dims) ranges.push_back({ d.name.c_str(), d.min, d.typical, d.max });
 		/* (compiler round 16) the program of the outputs asked for, in the order asked, as a run makes it (prepare()): this slot is the run's
@@ -5353,7 +5533,7 @@ SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, 
 		std::vector<sk_expr *> roots;
 		for (uint32_t i : req) roots.push_back(g->outs[i]);
 		hits_clear(g);
-		slot.reset(bound_graph(roots, ranges, quantised_level(g)));
+		slot.reset(bound_graph(roots, ranges, quantised_level(g), autocast_level(g)));
 		if (!slot) { g->cache.erase(req); return last_status(); }
 	}
 	Bound *b = bound_folded(g->ctx, slot.get());   /* (ternary round 5: placed as it runs, its parts of only weights and constants folded into weights) */

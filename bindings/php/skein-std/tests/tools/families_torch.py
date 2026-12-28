@@ -160,20 +160,21 @@ def fams():
 
 def flat(t): return {'shape': list(t.shape), 'dtype': 'bool' if t.dtype == torch.bool else 'int64' if not t.is_floating_point() else 'float', 'data': t.flatten().tolist()}
 
-out = {'lr': LR, 'steps': STEPS, 'alpha_bar': ALPHA_BAR}
-for name, (fwd, p0, buf0, batch) in fams().items():
-    p = {k: v.clone().requires_grad_(True) for k, v in p0.items()}
-    buf = {k: v.clone() for k, v in buf0.items()}
-    opt = torch.optim.SGD(list(p.values()), lr=LR)
-    losses = []
-    for _ in range(STEPS):
-        opt.zero_grad()
-        _, loss = fwd(p, buf, batch, True)
-        loss.backward()
-        opt.step()
-        losses.append(loss.item())
-    with torch.no_grad():
-        outs, _ = fwd(p, buf, batch, False)
-    out[name] = {'params': {k: flat(v) for k, v in p0.items()}, 'buffers': {k: flat(v) for k, v in buf0.items()}, 'batch': {k: flat(v) for k, v in batch.items()},
-                 'losses': losses, 'outputs': {k: flat(v.detach()) for k, v in outs.items()}, 'final_buffers': {k: flat(v) for k, v in buf.items()}}
-json.dump(out, open(sys.argv[1], 'w'))
+if __name__ == '__main__':   # (autocast_torch.py imports the families)
+    out = {'lr': LR, 'steps': STEPS, 'alpha_bar': ALPHA_BAR}
+    for name, (fwd, p0, buf0, batch) in fams().items():
+        p = {k: v.clone().requires_grad_(True) for k, v in p0.items()}
+        buf = {k: v.clone() for k, v in buf0.items()}
+        opt = torch.optim.SGD(list(p.values()), lr=LR)
+        losses = []
+        for _ in range(STEPS):
+            opt.zero_grad()
+            _, loss = fwd(p, buf, batch, True)
+            loss.backward()
+            opt.step()
+            losses.append(loss.item())
+        with torch.no_grad():
+            outs, _ = fwd(p, buf, batch, False)
+        out[name] = {'params': {k: flat(v) for k, v in p0.items()}, 'buffers': {k: flat(v) for k, v in buf0.items()}, 'batch': {k: flat(v) for k, v in batch.items()},
+                     'losses': losses, 'outputs': {k: flat(v.detach()) for k, v in outs.items()}, 'final_buffers': {k: flat(v) for k, v in buf.items()}}
+    json.dump(out, open(sys.argv[1], 'w'))

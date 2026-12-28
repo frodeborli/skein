@@ -99,6 +99,7 @@ struct Bound {
 	bool fused = false;                        /* (compiler round 2) made by fusion, or a decomposition of such a bound: not fused again */
 	bool has_q8_1 = false;                     /* activation quantisations: a cast to Q8_1 read back by casts (the policy's numerics may remove them) */
 	int q8_level = 0;                          /* (cleanup round 1) the activation quantisations libskein inserted when it was bound: quantised_level() */
+	int autocast = 0;                          /* (compiler 4) autocast_level() when it was bound */
 	std::atomic<uint64_t> avg_ns{0};
 	std::atomic<uint32_t> nruns{0};
 	std::map<std::string, std::unique_ptr<Bound>> expanded;   /* per backend: the steps it does not claim decomposed ("*": all of them) */
@@ -160,7 +161,8 @@ Bound *bound_build(const std::vector<sk_expr *> &roots, const std::vector<sk_dim
  * through views, casts and takes, from a block-quantised tensor reads x as cast(cast(f32(x), Q8_1), x.dtype) (llama.cpp's integer products'
  * activation), once per x; the numerics resolved per device remove them again where they are exact (for_backend(), a placement's stages) */
 int quantised_level(const sk_graph *g);
-Bound *bound_graph(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges, int q8_level = 0);
+Bound *bound_graph(const std::vector<sk_expr *> &roots, const std::vector<sk_dim_range> &ranges, int q8_level = 0, int autocast = 0);
+int autocast_level(const sk_graph *g);   /* (compiler 4) 1: a training step's values in autocast's dtypes (autocast_values()); 0: as written (matmul_precision 'highest') */
 Bound *bound_decomposed(sk_context *ctx, Bound *b);   /* every named operation (and decomposable external node) replaced by primitives (NULL after the error) */
 Bound *bound_expand(sk_context *ctx, Bound *b, const std::set<const sk_expr *> &nodes);
 extern thread_local int tl_cost_known_only;              /* (compiler round 8) the cost model measures nothing (graph.cpp) */

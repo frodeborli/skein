@@ -1346,7 +1346,6 @@ struct Plan {
 	bool map_lookups = false;               /* (round 96) tables only looked up in are read where they are in host memory, mapped for the device (ggml-cuda) */
 	std::vector<ggml_context *> dctxs;      /* (ggml 1.0) the views that keep tensors allocated for a fused kernel (optimize_graph) */
 	std::unordered_set<const ggml_tensor *> keep_views;   /* (those views: not readers of what they keep, recount_uses()) */
-	std::unordered_set<const ggml_tensor *> saved16;      /* the BFloat16 copies of the activations a training step keeps for its backward pass */
 	ggml_context *mctx = nullptr;           /* those tables' tensors, their buffers (the host's memory) and the ranges mapped for them */
 	std::vector<ggml_backend_buffer_t> mbufs;
 	std::vector<std::pair<const void *, size_t>> hmaps;
@@ -1785,6 +1784,8 @@ bool philox_as_floats(const sk_program *p, uint32_t i)
 }
 bool host_readable(const sk_program *p, int32_t k);
 
+static thread_local std::vector<uint8_t> *tl_own_steps;
+static void own_step(int32_t k);   /* (below: the steps a translation computes inside an operation of its own) */
 struct Tr {
 	Plan *pl;
 	const sk_program *p;
@@ -1798,7 +1799,7 @@ struct Tr {
 	ggml_tensor *tp_last = nullptr;   /* (tp round 3) the last collective made: the next reads it too, so that ggml keeps their order on every device */
 	std::vector<uint32_t> uses;   /* per step: its readers (steps and outputs of the program) */
 	bool low16 = false;   /* (compiler 4) autocast's lower dtype is Float16 (sk_program_low_dtype(): a model of Float16 weights); else BFloat16 */
-	std::vector<char> res16;      /* per result step of a generated kernel: written in BFloat16 (a saved activation that only the backward pass reads) */
+	std::vector<char> to_f32;     /* (compiler 4) per step: read only by a cast to Float32 (autocast's widening of a product read in Float32): a product writes Float32 */
 	char why[300] = "";
 	std::vector<std::string> lazy;   /* per step not made: why (it fails the program only where a value of it is needed) */
 	bool float_qmm;   /* (Dev) */
@@ -2104,6 +2105,33 @@ struct Tr {
 		pl->tanh_own_used = true;
 		return ggml_custom_4d(g, GGML_TYPE_F32, x->ne[0], x->ne[1], x->ne[2], x->ne[3], args, 1, own_op_cpu, 1, &tanh_own);
 	}
+	/* (compiler 4, autocast) a contiguous value between Float32 and BFloat16 on ggml-cuda: the plugin's vectorised conversion (VIS_TO_BF16, which
+	 * fuse_bf16_casts() may let another node write; VIS_TO_F32), where ggml's element copy runs at a fraction of the memory's bandwidth. nullptr: not such */
+	ggml_tensor *own_convert(ggml_tensor *t, ggml_type to)
+	{
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		const bool down = t->type == GGML_TYPE_F32 && to == GGML_TYPE_BF16, up = t->type == GGML_TYPE_BF16 && to == GGML_TYPE_F32;
+		if (!cuda || (!down && !up) || ggml_nelements(t) / 4 >= (int64_t)UINT32_MAX * 256) return nullptr;
+		/* (a transposed or permuted view of contiguous bytes, a value read by dW's product: its bytes converted in their own order, the view taken again) */
+		if ((t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_PERMUTE) && t->src[0] && ggml_is_contiguous(t->src[0]) && ggml_nelements(t->src[0]) == ggml_nelements(t)) {
+			ggml_tensor *c = own_convert(t->src[0], to);
+			if (!c) return nullptr;
+			if (t->op == GGML_OP_TRANSPOSE) return ggml_transpose(g, c);
+			const int32_t *ax = (const int32_t *)t->op_params;
+			return ggml_permute(g, c, ax[0], ax[1], ax[2], ax[3]);
+		}
+		if (!ggml_is_contiguous(t)) return nullptr;
+		VisOp cv;
+		cv.kind = down ? VIS_TO_BF16 : VIS_TO_F32; cv.N = ggml_nelements(t);
+		pl->vis_ops.push_back(cv);
+		pl->own_ops = true;
+		ggml_tensor *a1[1] = { t };
+		return ggml_custom_4d(g, to, t->ne[0], t->ne[1], t->ne[2], t->ne[3], a1, 1, own_op_cpu, 1, &pl->vis_ops.back());
+#else
+		(void)t; (void)to;
+		return nullptr;
+#endif
+	}
 	ggml_tensor *f32(ggml_tensor *t)
 	{
 		if (t->type == GGML_TYPE_F32) return t;
@@ -2145,6 +2173,7 @@ struct Tr {
 			if (ggml_tensor *r = ix ? runs(get_rows(g, ggml_reshape_2d(g, t, t->ne[0], rows), ix)) : nullptr)
 				return c = ggml_reshape_4d(g, r, t->ne[0], t->ne[1], t->ne[2], t->ne[3]);
 		}
+		if (ggml_tensor *o = own_convert(t, GGML_TYPE_F32)) return c = o;
 		return c = ggml_cast(g, t, GGML_TYPE_F32);
 	}
 	/* a NaN of the bits 0x7fc00000, made on the host (arithmetic on a GPU makes 0x7fffffff), [1]: one per plan */
@@ -2171,7 +2200,8 @@ struct Tr {
 			t = select(nan01(t), qnan(), t, tne);
 		}
 		if (t->type == gt_) return t;
-		ggml_tensor *r = ggml_cast(g, t, gt_);
+		ggml_tensor *r = own_convert(t, gt_);
+		if (!r) r = ggml_cast(g, t, gt_);
 		/* (widen round 6) under fused_kernels a Float32 value rounded to Float16 or BFloat16 is read back by the readers that compute in Float32 as
 		 * it was, not rounded: a chain of element-wise operations keeps Float32 between its steps, as a fused kernel does (torch.compile's), and the
 		 * rounding is made only where a value is kept or read in its dtype. SmolLM2-135M's BFloat16 step at 4,096 tokens spent 135 ms of 722 in
@@ -2246,14 +2276,63 @@ struct Tr {
 		if (i != nx) return nullptr;
 		return ggml_view_4d(g, x->view_src, tn[0], tn[1], tn[2], tn[3], (size_t)tb[1], (size_t)tb[2], (size_t)tb[3], x->view_offs);
 	}
-	ggml_tensor *attn_view(ggml_tensor *t, int64_t lay[3])
+	ggml_tensor *attn_view(ggml_tensor *t, int64_t lay[3], ggml_type type = GGML_TYPE_F32)   /* (compiler 4, autocast: or BFloat16, type) */
 	{
 		ggml_tensor *c = t && t->op == GGML_OP_CONT ? t->src[0] : t;
-		if (!c || c->type != GGML_TYPE_F32 || c->nb[0] != sizeof(float) || memcmp(c->ne, t->ne, sizeof c->ne)) return nullptr;
-		for (int a = 1; a < 4; a++) if (c->nb[a] % (2 * sizeof(float))) return nullptr;
-		if (c->view_offs % (2 * sizeof(float))) return nullptr;
-		lay[0] = (int64_t)(c->nb[3] / sizeof(float)); lay[1] = (int64_t)(c->nb[2] / sizeof(float)); lay[2] = (int64_t)(c->nb[1] / sizeof(float));
+		const size_t es = ggml_type_size(type);
+		if (!c || c->type != type || c->nb[0] != es || memcmp(c->ne, t->ne, sizeof c->ne)) return nullptr;
+		for (int a = 1; a < 4; a++) if (c->nb[a] % (2 * es)) return nullptr;
+		if (c->view_offs % (2 * es)) return nullptr;
+		lay[0] = (int64_t)(c->nb[3] / es); lay[1] = (int64_t)(c->nb[2] / es); lay[2] = (int64_t)(c->nb[1] / es);
 		return c;
+	}
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	/* (compiler 4, autocast) the add of a BFloat16 product (autocast's, VIS_MATMUL writing BFloat16) and a bias of its rows or a value of its size,
+	 * that nothing else reads: the product's epilogue (cuBLASLt's, as PyTorch's addmm under autocast), where it was the product widened, a
+	 * Float32 add and a rounding again, or a generated kernel per slice of the sum (a fused qkv product's q, k and v: no longer views of one value,
+	 * so attention's gradient could not write them packed). The step is the backend's own (own_step: no generated kernel takes it).
+	 * nullptr: not such an add (fuse_matmul_adds() takes the Float32 ones after the translation) */
+	ggml_tensor *bf16_epilogue_add(uint32_t i, const int64_t ne[4])
+	{
+		const sk_step &s = p->steps[i];
+		if (!cuda || !pl->own_ops || s.dtype != SK_BFLOAT16 || s.noperands != 2) return nullptr;
+		for (int side = 0; side < 2; side++) {
+			int32_t k = s.operands[side];
+			bool alone = uses[k] == 1;
+			while (alone && p->steps[k].kind == SK_STEP_OP && p->steps[k].op == SKOP_RESHAPE) { k = p->steps[k].operands[0]; alone = uses[k] == 1; }
+			if (!alone || p->steps[k].kind != SK_STEP_OP || p->steps[k].op != SKOP_MATMUL || !v[k].t) continue;
+			ggml_tensor *m = v[k].t, *pv = v[s.operands[side]].t, *q = v[s.operands[1 - side]].t;
+			while (m && m->op == GGML_OP_RESHAPE && m->src[0]) m = m->src[0];   /* (the product's own node: own_matmul gives it reshaped) */
+			if (!own_op(m) || m->type != GGML_TYPE_BF16 || !q || !pv || !ggml_is_contiguous(pv) || ggml_nelements(pv) != ggml_nelements(m)) continue;
+			VisOp *mo = nullptr;
+			for (VisOp &x : pl->vis_ops) if ((const void *)&x == custom_params(m).userdata) mo = &x;
+			if (!mo || mo->kind != VIS_MATMUL || !mo->out16 || mo->mm_bias || mo->mm_acc) continue;
+			const int64_t pn = ne[0] * ne[1] * ne[2] * ne[3];
+			if (pn != ggml_nelements(m)) continue;
+			const bool bias = ggml_nelements(q) == mo->O && ne[0] == mo->O && (q->type == GGML_TYPE_F32 || q->type == GGML_TYPE_BF16);
+			const bool acc = !bias && ggml_nelements(q) == pn && q->ne[0] == ne[0] && q->type == GGML_TYPE_BF16;
+			if (!bias && !acc) continue;
+			int js = GGML_MAX_SRC - 1;
+			while (js >= 0 && !m->src[js]) js--;
+			if (++js >= GGML_MAX_SRC) continue;
+			m->src[js] = cont(q);
+			(bias ? mo->mm_bias : mo->mm_acc) = js;
+			own_step((int32_t)i);
+			if (!check) pl->matmul_adds++;
+			return ggml_reshape_4d(g, m, ne[0], ne[1], ne[2], ne[3]);
+		}
+		return nullptr;
+	}
+#endif
+	/* (compiler 4, autocast) an operand of the BFloat16 attention kernels where another is BFloat16 (autocast's q, k, v): BFloat16, converted
+	 * where it is Float32 (the kernels round it as they load it: the same numbers) */
+	ggml_tensor *bf16_of(ggml_tensor *t)
+	{
+		if (t->type == GGML_TYPE_BF16) return t;
+		if (ggml_tensor *o = own_convert(t, GGML_TYPE_BF16)) return o;   /* (a permuted view: its bytes converted in their order, the view again) */
+		ggml_tensor *c = cont(t);
+		if (ggml_tensor *o = own_convert(c, GGML_TYPE_BF16)) return o;
+		return ggml_cast(g, c, GGML_TYPE_BF16);
 	}
 #ifdef SKEIN_GGML_CUDA_KERNELS
 	/* (widen round 14) t, [B, heads, rows, D] in our order, as the permute (copied or not) of a Float32 [B, rows, heads, D]: that, contiguous (a
@@ -2309,7 +2388,7 @@ struct Tr {
 	 * graph): the product as they are, Float32 sums, the result BFloat16 (rounded once, as the cast of a Float32 result was), where the translation
 	 * widened both operands to Float32 for ggml's product (copies of both, one rounded back inside it, and the result cast: 5 passes over the
 	 * operands' size a product). Precision 'medium' and below, as autocast's; SKEIN_GGML_NO_BF16_MATMUL=1: as before */
-	ggml_tensor *own_matmul(ggml_tensor *wt, ggml_tensor *x, int prec, bool exact, bool bf16 = false)
+	ggml_tensor *own_matmul(ggml_tensor *wt, ggml_tensor *x, int prec, bool exact, bool bf16 = false, bool out32 = false)
 	{
 		/* held16: x an activation of a Float32 step held in BFloat16 (a generated kernel's result that only products read: autocast's, the
 		 * rounding they would do), times a Float32 operand; at 'medium' only */
@@ -2373,13 +2452,13 @@ struct Tr {
 		}
 		VisOp op;
 		op.kind = VIS_MATMUL; op.O = M; op.N = N; op.C = K; op.half = half; op.exact = false;
-		op.out16 = bf16;
+		op.out16 = bf16 && !out32;   /* (out32: BFloat16 operands, the Float32 sums written as they are: a widening cast fused into the product) */
 		op.mm_ta = la == 1; op.mm_tb = lb == 2; op.mm_lda = lda; op.mm_ldb = ldb;
 		if (!check) { pl->matmul_views++; if (half && trained_w) pl->matmul_bf16_weights++; }
 		pl->vis_ops.push_back(op);
 		pl->own_ops = true;
 		ggml_tensor *args[2] = { wt, x };
-		return ggml_custom_4d(g, bf16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, M, N, 1, 1, args, 2, own_op_cpu, 1, &pl->vis_ops.back());
+		return ggml_custom_4d(g, bf16 && !out32 ? GGML_TYPE_BF16 : GGML_TYPE_F32, M, N, 1, 1, args, 2, own_op_cpu, 1, &pl->vis_ops.back());
 	}
 #endif
 	/* (widen round 6) a view of contiguous bytes whose axes, adjacent ones in memory merged, are [b][a] or [b][a][c] of the bytes' [a][b][c]: made
@@ -3383,8 +3462,7 @@ ggml_tensor *Tr::quant_head(int32_t base, int64_t n, int64_t rows, int32_t reade
 }
 
 /* (compiler round 4) sk_backend.own_steps: the steps a translation finds computed inside an operation of its own that spans several (set while
- * g_own_steps translates a program to see) */
-static thread_local std::vector<uint8_t> *tl_own_steps;
+ * g_own_steps translates a program to see; tl_own_steps declared above) */
 static void own_step(int32_t k) { if (tl_own_steps && k >= 0 && (size_t)k < tl_own_steps->size()) (*tl_own_steps)[(size_t)k] = 1; }
 
 bool Tr::argmax(uint32_t i)
@@ -3941,7 +4019,7 @@ bool Tr::step(uint32_t i)
 #ifdef SKEIN_GGML_CUDA_KERNELS
 		/* the permute of the plugin's attention [B, H, T, D], read by nothing else, back to [B, T, H, D] (a model's join of its heads): the kernel
 		 * writes that layout; no copy */
-		if (nd == 4 && s.niv >= 4 && s.iv[0] == 0 && s.iv[1] == 2 && s.iv[2] == 1 && s.iv[3] == 3 && uses[s.operands[0]] == 1 && O(0).t && O(0).dt == SK_FLOAT32) {
+		if (nd == 4 && s.niv >= 4 && s.iv[0] == 0 && s.iv[1] == 2 && s.iv[2] == 1 && s.iv[3] == 3 && uses[s.operands[0]] == 1 && O(0).t && (O(0).dt == SK_FLOAT32 || O(0).dt == SK_BFLOAT16)) {
 			ggml_tensor *at = O(0).t, *vinv = nullptr;   /* (compiler 4) vinv: the attention of a scaled v, scaled back by a factor per sample */
 			if (at->op == GGML_OP_MUL && own_op(at->src[0]) && at->src[1]->ne[0] == 1 && at->src[1]->ne[1] == 1 && at->src[1]->ne[2] == 1) { vinv = at->src[1]; at = at->src[0]; }
 			if (!own_op(at)) at = nullptr;
@@ -3951,7 +4029,7 @@ bool Tr::step(uint32_t i)
 				op.out_rows_first = true;
 				pl->vis_ops.push_back(op);
 				ggml_tensor *args[3] = { at->src[0], at->src[1], at->src[2] };
-				r = ggml_custom_4d(g, GGML_TYPE_F32, at->ne[0], at->ne[2], at->ne[1], at->ne[3], args, 3, own_op_cpu, 1, &pl->vis_ops.back());
+				r = ggml_custom_4d(g, at->type, at->ne[0], at->ne[2], at->ne[1], at->ne[3], args, 3, own_op_cpu, 1, &pl->vis_ops.back());   /* (autocast: BFloat16 where the kernel writes it so) */
 				if (vinv) r = ggml_mul(g, r, vinv);
 				break;
 			}
@@ -4053,7 +4131,11 @@ bool Tr::step(uint32_t i)
 		int k = nd - 1 - (int)s.iv[0];
 		bool same = true;   /* operands of the result's type: concatenated as they are (no casts) */
 		for (uint32_t j = 0; j < s.noperands; j++) same = same && O(j).t->type == gtype(dt) && (dt == SK_FLOAT16 || dt == SK_FLOAT32);
-		if (same && s.noperands > 1 && ne_of(s, ne)) {   /* (compiler 4) parts that lie side by side in one value (adjacent views of it, as an attention
+		/* (compiler 4, autocast) parts of a BFloat16 step held in Float32 (an attention gradient's dq, dk and dv: its kernel writes Float32 sums), all
+		 * alike: their view too, held in Float32 as they are */
+		bool wide = dt == SK_BFLOAT16 && s.noperands > 1;
+		for (uint32_t j = 0; j < s.noperands && wide; j++) wide = O(j).t->type == GGML_TYPE_F32;
+		if ((same || wide) && s.noperands > 1 && ne_of(s, ne)) {   /* (compiler 4) parts that lie side by side in one value (adjacent views of it, as an attention
 		                                                  * gradient's dq, dk and dv packed: out_packed): the view of the whole, no copy. A part copied to be
 		                                                  * reshaped (a model's join of the heads) is taken as the view of the bytes it copied (restrided()) */
 			std::vector<ggml_tensor *> parts(s.noperands);
@@ -4099,7 +4181,7 @@ bool Tr::step(uint32_t i)
 				r = runs(ggml_set_inplace(g, r, pj, r->nb[1], r->nb[2], r->nb[3], off));
 				off += (size_t)pj->ne[k] * (r ? r->nb[k] : 0);
 			}
-			if (r) r = as_dt(r, dt);
+			if (r && !wide) r = as_dt(r, dt);   /* (wide: parts of a BFloat16 step held in Float32, held so as the view of adjacent ones is: the same bits) */
 			if (r) break;
 		}
 		if (same) {
@@ -4109,7 +4191,8 @@ bool Tr::step(uint32_t i)
 		}
 		r = f32(O(0).t);
 		for (uint32_t j = 1; j < s.noperands; j++) r = ggml_concat(g, r, f32(O(j).t), k);
-		r = as_dt(r, dt);
+		if (!wide) r = as_dt(r, dt);   /* (wide, as above: the parts' Float32 as it is. Two parts came here and were rounded to BFloat16, where the
+		                                * view of adjacent ones was not: tests/ggml/attention_qkv_slices.phpt, "not the bits of the copies' run") */
 		break;
 	}
 	case SKOP_CAST:
@@ -4154,6 +4237,8 @@ bool Tr::step(uint32_t i)
 			break;
 		}
 		if (O(0).dt == SK_BOOL) { r = as_dt(f32(O(0).t), dt); break; }
+		/* (compiler 4) a value its producer wrote in the dtype cast to (a BFloat16 product's Float32 sums, to_f32): as it is */
+		if (dt == SK_FLOAT32 && O(0).dt == SK_BFLOAT16 && O(0).t->type == GGML_TYPE_F32) { v[i] = { O(0).t, dt }; return true; }
 		if (dt == SK_FLOAT64 || O(0).dt == SK_FLOAT64) { r = as_dt(f32(O(0).t), held(dt)); break; }   /* (Float64 held as Float32 where that is exact: f64_ok) */
 		if (held(O(0).dt) == SK_INT32 && O(0).t->type == GGML_TYPE_F32 && is_floatish(dt)) { r = as_dt(O(0).t, dt); break; }   /* (an integer scalar, held in Float32) */   /* (ggml's conversion to I32 truncates, as the cast does) */
 		if (!is_floatish(dt) || !(is_floatish(O(0).dt) || O(0).t->type == GGML_TYPE_I32 || (O(0).t->type >= GGML_TYPE_Q4_0 && O(0).t->type < GGML_TYPE_COUNT)))
@@ -4178,6 +4263,11 @@ bool Tr::step(uint32_t i)
 		 * tensor, and a padded value has its parts set into it afterwards: concat_many_narrow.phpt and cross_entropy_kernel.phpt differed) */
 		if (dt == SK_FLOAT32 && O(0).t->type == GGML_TYPE_BF16 && ggml_nelements(O(0).t) <= ((int64_t)1 << 18) && !no_weight_cast_once
 			&& (param_of.count(O(0).t) || (O(0).t->view_src && param_of.count(O(0).t->view_src)))) { r = f32(O(0).t); break; }
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		/* (compiler 4, autocast) a Float32 value cast to BFloat16 on ggml-cuda: the plugin's conversion (vectorised; fuse_bf16_casts() lets the node that
+		 * passes over the value write it), not ggml's element copy */
+		if (dt == SK_BFLOAT16 || dt == SK_FLOAT32) if (ggml_tensor *o = own_convert(O(0).t, gtype(dt))) { r = o; break; }
+#endif
 		r = as_dt(O(0).t, dt);
 		break;
 	case SKOP_MUL:   /* the chosen experts' outputs [k, 1, hid] (a reshape of ggml_mul_mat_id's [hid, k, 1]) times their weights [k, 1, 1]: the product on
@@ -4287,6 +4377,9 @@ bool Tr::step(uint32_t i)
 	case SKOP_ADD: case SKOP_SUB: case SKOP_DIV:
 		/* integers (positions, token ids) in Float32: exact below 2^24 in magnitude; ggml has no integer arithmetic on the GPUs */
 		if (!is_floatish(dt) && s.op == SKOP_DIV) return no("integer division");
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		if (s.op == SKOP_ADD && (r = bf16_epilogue_add(i, ne))) break;
+#endif
 		r = as_dt(binop(s.op, O(0).t, O(1).t, ne, dt), dt);
 		if (gf && s.op == SKOP_ADD && r->op == GGML_OP_ADD && (early.count(O(0).t) || early.count(O(1).t))) {   /* (an add of an early sum: right after it, ggml adds them in one kernel) */
 			ggml_build_forward_expand(gf, r);
@@ -4546,6 +4639,21 @@ bool Tr::step(uint32_t i)
 		break;
 	}
 	case SKOP_MATMUL: {
+		/* (compiler 4, autocast) an operand of BFloat16 dtype held in Float32 (an attention gradient's dq, dk and dv, written as its kernel sums
+		 * them): converted to the BFloat16 it is (own_convert, in its bytes' order: a transposed view stays a view), so that the product is
+		 * of BFloat16 operands, as autocast's; it was a product of mixed operands, each copied and cast on ggml's slow paths */
+		struct Back { Val *v = nullptr; ggml_tensor *t = nullptr; ~Back() { if (v) v->t = t; } } back16[2];
+		if (cuda && s.noperands >= 2)
+			for (int j = 0; j < 2; j++) {
+				Val &o = O(j);
+				if (o.dt != SK_BFLOAT16 || !o.t || o.t->type != GGML_TYPE_F32) continue;
+				ggml_tensor *c = own_convert(o.t, GGML_TYPE_BF16);   /* (each product its own: one shared by the forward product and dW's held the
+				                                                        * copy from the forward to the backward beside its Float32 value, 36 bytes a
+				                                                        * token per model dimension, not 34; torch's autocast shares only weights' casts) */
+				if (!c) continue;
+				back16[j].v = &o; back16[j].t = o.t;
+				o.t = c;
+			}
 		if (auto jt = join_of.find(i); jt != join_of.end()) {   /* one of joined products: its rows of the one product */
 			Join &J = joins[jt->second];
 			ggml_tensor *x = O(0).t;
@@ -4842,7 +4950,7 @@ bool Tr::step(uint32_t i)
 			if (!direct && !mmq_pad && !post && a.dtype == SK_BFLOAT16 && bs.dtype == SK_BFLOAT16 && dt == SK_BFLOAT16 && O(0).t && O(0).t->type == GGML_TYPE_BF16
 				&& v[s.operands[1]].t && v[s.operands[1]].t->type == GGML_TYPE_BF16) {
 				ggml_tensor *xo = uncopied(O(0).t);
-				if (ggml_tensor *own = own_matmul(ggml_transpose(g, uncopied(v[s.operands[1]].t)), xo, sk_step_precision(p, &s), exact, true)) {
+				if (ggml_tensor *own = own_matmul(ggml_transpose(g, uncopied(v[s.operands[1]].t)), xo, sk_step_precision(p, &s), exact, true, to_f32[i] != 0)) {
 					const int64_t *xn = xo->ne;
 					r = ggml_is_contiguous(xo) ? ggml_reshape_4d(g, own, own->ne[0], xn[1], xn[2], xn[3]) : own;
 					break;
@@ -4867,7 +4975,7 @@ bool Tr::step(uint32_t i)
 		if (!direct && !mmq_pad && !post && a.dtype == SK_BFLOAT16 && bs.dtype == SK_BFLOAT16 && dt == SK_BFLOAT16 && wt && wt->type == GGML_TYPE_BF16 && O(0).t && O(0).t->type == GGML_TYPE_BF16
 			&& bs.kind == SK_STEP_OP && bs.op == SKOP_PERMUTE_DIMS && bs.ndim == 2 && bs.iv[0] == 1 && bs.iv[1] == 0) {
 			ggml_tensor *xo = uncopied(O(0).t);
-			if (ggml_tensor *own = own_matmul(uncopied(wt), xo, sk_step_precision(p, &s), exact, true)) {
+			if (ggml_tensor *own = own_matmul(uncopied(wt), xo, sk_step_precision(p, &s), exact, true, to_f32[i] != 0)) {
 				const int64_t *xn = xo->ne;
 				r = ggml_is_contiguous(xo) ? ggml_reshape_4d(g, own, own->ne[0], xn[1], xn[2], xn[3]) : own;
 				break;
@@ -5960,11 +6068,6 @@ bool Tr::gen_kernel(uint32_t i, const sk_step &s)
 	std::vector<ggml_type> rt;   /* (each result's ggml type) */
 	for (size_t k = 0; k < od->u.ints.count; k++) {
 		int dt = (int)od->u.ints.data[k], h = dt == SK_BOOL ? SK_FLOAT32 : held(dt);
-		if (h == SK_FLOAT32)   /* (a saved activation that only the backward pass reads: the kernel writes it as the copy it is kept as) */
-			for (uint32_t j = i + 1; j < p->nsteps && j < res16.size(); j++) {
-				const sk_step &rs = p->steps[j];
-				if (rs.kind == SK_STEP_OP && rs.op == SKOP_RESULT && rs.operands[0] == (int32_t)i && rs.iv[0] == (int64_t)k) { if (res16[j]) h = SK_BFLOAT16; break; }
-			}
 		ggml_type gt = gtype(h);
 		if (ggml_blck_size(gt) != 1) return no("a generated kernel with a result held in blocks");
 		rt.push_back(gt);
@@ -6551,6 +6654,21 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		}
 		return true;
 	case SKOP_GELU: case SKOP_SOFTMAX: {
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		/* (compiler 4, autocast) gelu of a BFloat16 value, or into one, on ggml-cuda: the plugin's kernel reads and writes BFloat16 as it is */
+		if (cuda && s.op == SKOP_GELU && (O(0).t->type == GGML_TYPE_BF16 || s.dtype == SK_BFLOAT16) && (O(0).t->type == GGML_TYPE_BF16 || O(0).t->type == GGML_TYPE_F32)) {
+			ggml_tensor *x = cont(O(0).t);
+			VisOp op;
+			op.kind = VIS_GELU; op.N = ggml_nelements(x); op.tanh_form = attr_i(s, "approximate", 0) != 0;
+			op.io16 = (x->type == GGML_TYPE_BF16 ? 2 : 0) | (s.dtype == SK_BFLOAT16 ? 4 : 0);
+			pl->vis_ops.push_back(op);
+			pl->own_ops = true;
+			ggml_tensor *args[1] = { x };
+			ggml_tensor *r = ggml_custom_4d(g, s.dtype == SK_BFLOAT16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, x->ne[0], x->ne[1], x->ne[2], x->ne[3], args, 1, own_op_cpu, 1, &pl->vis_ops.back());
+			v[i] = { s.dtype == SK_BFLOAT16 ? r : as_dt(r, s.dtype), s.dtype };
+			return true;
+		}
+#endif
 		ggml_tensor *x = f32(cont(O(0).t)), *r;
 		if (s.op == SKOP_SILU) r = ggml_silu(g, x);
 		else if (s.op == SKOP_SOFTMAX) r = ggml_soft_max(g, x);
@@ -6621,10 +6739,20 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			const bool no_views = getenv("SKEIN_GGML_NO_ATTN_GRAD_VIEWS") != nullptr;
 			/* (compiler 4) each operand as any view of it (attn_view): a slice of a fused qkv product split into heads, the scaled v, the
 			 * gradient of the model's join of the heads; the gradients written [B, rows, heads, D] where q lies so, given as the permute */
-			ggml_tensor *in[4] = { O(0).t, O(1).t, vv, O(3).t }, *args[4];
+			ggml_tensor *in[4] = { O(0).t, O(1).t, vis_path && O(2).t->type == GGML_TYPE_BF16 ? O(2).t : vv, O(3).t }, *args[4];
+			/* (compiler 4, autocast) BFloat16 operands (q, k and v stored so) read as they are by the BFloat16 kernels, all four in BFloat16 */
+			bool in16 = false;
+			for (int j = 0; j < 4; j++) in16 = in16 || in[j]->type == GGML_TYPE_BF16;
+			in16 = in16 && op.attn_bf16;
+			if (in16) { op.io16 |= 1; for (int j = 0; j < 4; j++) in[j] = bf16_of(in[j]); }
+			/* (dq, dk and dv of BFloat16 q, k and v: BFloat16 values, as torch's, whatever lays them out: the view of the packed ones and a concat
+			 * of copies gave other bits, tests/ggml/attention_qkv_slices.phpt) */
+			if (op.attn_bf16 && qs.dtype == SK_BFLOAT16 && ks.dtype == SK_BFLOAT16 && vs.dtype == SK_BFLOAT16) op.io16 |= 8;
+			const ggml_type at = in16 ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+			const size_t es = ggml_type_size(at);
 			for (int j = 0; j < 4; j++) {
-				args[j] = no_views ? nullptr : attn_view(in[j], op.lay[j]);
-				if (!args[j]) { op.lay[j][0] = 0; args[j] = f32(cont(in[j])); }
+				args[j] = no_views ? nullptr : attn_view(in[j], op.lay[j], at);
+				if (!args[j]) { op.lay[j][0] = 0; args[j] = in16 ? cont(in[j]) : f32(cont(in[j])); }
 			}
 			op.out_rows_first = op.lay[0][0] && op.lay[0][1] < op.lay[0][2];
 			/* (compiler 4) q, k and v the slices of one fused qkv product's rows ([B, rows, (Hq + 2 Hk) D], split into heads): dq, dk and dv written
@@ -6634,7 +6762,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			op.out_packed = !vinv && T == S && op.out_rows_first && op.lay[1][0] && op.lay[2][0] && args[0]->view_src && args[1]->view_src == args[0]->view_src
 				&& args[2]->view_src == args[0]->view_src && op.lay[0][2] == W && op.lay[1][2] == W && op.lay[2][2] == W && op.lay[0][1] == D && op.lay[1][1] == D
 				&& op.lay[2][1] == D && op.lay[0][0] == T * W && op.lay[1][0] == T * W && op.lay[2][0] == T * W
-				&& args[1]->view_offs == args[0]->view_offs + (size_t)(Hq * D) * sizeof(float) && args[2]->view_offs == args[0]->view_offs + (size_t)((Hq + Hk) * D) * sizeof(float);
+				&& args[1]->view_offs == args[0]->view_offs + (size_t)(Hq * D) * es && args[2]->view_offs == args[0]->view_offs + (size_t)((Hq + Hk) * D) * es;
 			pl->vis_ops.push_back(op);
 			pl->own_ops = true;
 			const int64_t nq = B * Hq * T * D, nk = B * Hk * S * D;
@@ -6720,18 +6848,22 @@ bool Tr::named(uint32_t i, const sk_step &s)
 	}
 	case SKOP_GELU_GRAD: {   /* (widen round 13) dy, x: dy gelu'(x) (erf: Phi(x) + x phi(x); tanh form: its derivative) */
 		const bool tf = attr_i(s, "approximate", 0) != 0;
-		ggml_tensor *dy = f32(cont(O(0).t)), *x16 = O(1).t->type == GGML_TYPE_BF16 && ggml_is_contiguous(O(1).t) ? O(1).t : nullptr, *x = x16 ? x16 : f32(cont(O(1).t));
 #ifdef SKEIN_GGML_CUDA_KERNELS
-		if (cuda) {   /* (x as it is where it is BFloat16: a saved activation's copy) */
+		if (cuda) {   /* (compiler 4, autocast) BFloat16 operands and result read and written as they are (io16), Float32 inside */
 			VisOp op;
-			op.kind = VIS_GELU_GRAD; op.N = ggml_nelements(x); op.tanh_form = tf; op.x_bf16 = x16 != nullptr;
+			auto as_is = [&](ggml_tensor *t, int bit) { if (t->type == GGML_TYPE_BF16) { ggml_tensor *c = cont(t); op.io16 |= bit; return c; } return f32(cont(t)); };
+			ggml_tensor *dy = as_is(O(0).t, 1), *x = as_is(O(1).t, 2);
+			const bool o16 = s.dtype == SK_BFLOAT16;
+			if (o16) op.io16 |= 4;
+			op.kind = VIS_GELU_GRAD; op.N = ggml_nelements(x); op.tanh_form = tf;
 			pl->vis_ops.push_back(op);
 			pl->own_ops = true;
 			/* in dy's memory where gelu_grad is dy's last reader (a value of the graph, read by nothing else, through same-dtype casts and reshapes
-			 * of one reader each): PyTorch's GeluBackward writes a new tensor too, but ggml's allocator cannot reuse a custom operation's operand,
-			 * and the two values of [tokens, 4 d] were the peak of a training step's backward pass (the chess encoder: 132 MiB a 512 boards) */
+			 * of one reader each) and the result has dy's dtype: PyTorch's GeluBackward writes a new tensor too, but ggml's allocator cannot reuse a
+			 * custom operation's operand, and the two values of [tokens, 4 d] were the peak of a training step's backward pass (the chess encoder:
+			 * 132 MiB a 512 boards) */
 			int32_t q = s.operands[0];
-			bool last = dy == O(0).t && dy->type == GGML_TYPE_F32 && ggml_is_contiguous(dy) && uses[q] == 1;
+			bool last = dy == O(0).t && dy->type == (o16 ? GGML_TYPE_BF16 : GGML_TYPE_F32) && ggml_is_contiguous(dy) && uses[q] == 1;
 			while (last && p->steps[q].kind == SK_STEP_OP && (p->steps[q].op == SKOP_RESHAPE || (p->steps[q].op == SKOP_CAST && p->steps[p->steps[q].operands[0]].dtype == p->steps[q].dtype))) {
 				q = p->steps[q].operands[0];
 				last = uses[q] == 1;
@@ -6740,12 +6872,12 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			last = last && p->steps[q].kind == SK_STEP_OP && p->steps[q].op != SKOP_CONSTANT && !root->data && !root->buffer && !(root->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT | GGML_TENSOR_FLAG_PARAM));
 			ggml_tensor *args[2] = { dy, x };
 			ggml_tensor *r = last ? ggml_custom_inplace(g, dy, &x, 1, own_op_cpu, 1, &pl->vis_ops.back())
-			                      : ggml_custom_4d(g, GGML_TYPE_F32, x->ne[0], x->ne[1], x->ne[2], x->ne[3], args, 2, own_op_cpu, 1, &pl->vis_ops.back());
-			v[i] = { as_dt(r, s.dtype), s.dtype };
+			                      : ggml_custom_4d(g, o16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, x->ne[0], x->ne[1], x->ne[2], x->ne[3], args, 2, own_op_cpu, 1, &pl->vis_ops.back());
+			v[i] = { o16 ? r : as_dt(r, s.dtype), s.dtype };
 			return true;
 		}
 #endif
-		if (x16) x = f32(x16);
+		ggml_tensor *dy = f32(cont(O(0).t)), *x = f32(cont(O(1).t));
 		int64_t ne[4] = { x->ne[0], x->ne[1], x->ne[2], x->ne[3] };
 		ggml_tensor *d;
 		if (tf) {
@@ -7065,7 +7197,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			VisOp op;
 			op.kind = VIS_ATTENTION; op.B = B; op.Hq = H; op.Hk = st(1).dims[1]; op.T = T; op.Sk = st(1).dims[2]; op.D = Dv; op.attn_scale = scale;
 			op.causal = causal;
-			op.attn_bf16 = sk_step_precision(p, &s) <= SK_PRECISION_MEDIUM && qs.dtype != SK_FLOAT16 && !low16;   /* (low16: the model's lower dtype is Float16, libskein's sk_program_low_dtype(): the Float16 kernels) */   /* (compiler 4, decision: as the gradient's) */
+			op.attn_bf16 = sk_step_precision(p, &s) <= SK_PRECISION_MEDIUM && qs.dtype != SK_FLOAT16 && !low16;   /* (low16: the model's lower dtype is Float16, libskein's sk_program_low_dtype(): the Float16 kernels; compiler 4, decision: as the gradient's) */
 			op.v_scale = !op.attn_bf16 && sk_step_precision(p, &s) < SK_PRECISION_HIGHEST;
 			if (!check) (op.attn_bf16 ? pl->attn_bf16 : pl->attn_scaled)++;
 			/* an operand that is the permute of [B, rows, heads, D] to heads first (a model's split into heads): read where it is, no copy */
@@ -7080,7 +7212,15 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			/* (compiler 4) each operand as any view of it (attn_view: a slice of a fused qkv product split into heads, read where it lies; the
 			 * scaled v as it was written); else the permute of [B, rows, heads, D] as before (rows_first: a copy where its source is a view) */
 			ggml_tensor *q2 = nullptr, *k2 = nullptr, *v2 = nullptr;
-			if (!getenv("SKEIN_GGML_NO_ATTN_VIEWS")) {
+			/* (compiler 4, autocast) BFloat16 q, k, v (autocast's) read as they are by the BFloat16 kernel, the result written in BFloat16 where
+			 * the step's dtype is */
+			const bool in16 = op.attn_bf16 && !vinv && (O(0).t->type == GGML_TYPE_BF16 || O(1).t->type == GGML_TYPE_BF16 || O(2).t->type == GGML_TYPE_BF16);
+			const bool out16 = op.attn_bf16 && dt == SK_BFLOAT16;
+			if (in16) {
+				op.io16 |= 1;
+				ggml_tensor *in[3] = { bf16_of(O(0).t), bf16_of(O(1).t), bf16_of(O(2).t) }, **got[3] = { &q2, &k2, &v2 };
+				for (int j = 0; j < 3; j++) if ((*got[j] = getenv("SKEIN_GGML_NO_ATTN_VIEWS") ? nullptr : attn_view(in[j], op.lay[j], GGML_TYPE_BF16)) == nullptr) { op.lay[j][0] = 0; *got[j] = cont(in[j]); }
+			} else if (!getenv("SKEIN_GGML_NO_ATTN_VIEWS")) {
 				ggml_tensor *in[3] = { O(0).t, O(1).t, vinv ? vv : O(2).t }, **got[3] = { &q2, &k2, &v2 };
 				for (int j = 0; j < 3; j++) if ((*got[j] = attn_view(in[j], op.lay[j])) == nullptr) op.lay[j][0] = 0;
 			}
@@ -7089,8 +7229,9 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			if (!v2 && !vinv) v2 = rows_first(O(2).t, op.v_rows_first);
 			pl->vis_ops.push_back(op);
 			pl->own_ops = true;
+			if (out16) pl->vis_ops.back().io16 |= 4;
 			ggml_tensor *args[3] = { q2 ? q2 : q, k2 ? k2 : f32(k), v2 ? v2 : f32(vv) };
-			ggml_tensor *r = ggml_custom_4d(g, GGML_TYPE_F32, Dv, T, H, B, args, 3, own_op_cpu, 1, &pl->vis_ops.back());
+			ggml_tensor *r = ggml_custom_4d(g, out16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, Dv, T, H, B, args, 3, own_op_cpu, 1, &pl->vis_ops.back());
 			if (vinv) r = ggml_mul(g, r, vinv);
 			v[i] = { as_dt(r, dt), dt };
 			return true;
@@ -8010,6 +8151,18 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 	tr.uses.assign(p->nsteps, 0);
 	for (uint32_t i = 0; i < p->nsteps; i++) for (uint32_t j = 0; j < p->steps[i].noperands; j++) if (p->steps[i].operands[j] >= 0) tr.uses[p->steps[i].operands[j]]++;
 	for (uint32_t k = 0; k < p->noutputs; k++) tr.uses[p->outputs[k]]++;
+	tr.to_f32.assign(p->nsteps, 0);
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		const sk_step &st = p->steps[i];
+		if (st.kind == SK_STEP_OP && st.op == SKOP_CAST && st.dtype == SK_FLOAT32 && st.noperands == 1 && st.operands[0] >= 0 && tr.uses[st.operands[0]] == 1) {
+			/* (compiler 4) through the views read only on the way (a weight gradient's product transposed to the weight's layout, then cast) */
+			int32_t k = st.operands[0];
+			tr.to_f32[k] = 1;
+			while (p->steps[k].kind == SK_STEP_OP && (p->steps[k].op == SKOP_PERMUTE_DIMS || p->steps[k].op == SKOP_RESHAPE) && p->steps[k].noperands == 1
+				&& p->steps[k].operands[0] >= 0 && tr.uses[p->steps[k].operands[0]] == 1) tr.to_f32[k = p->steps[k].operands[0]] = 1;
+		}
+	}
+	for (uint32_t k = 0; k < p->noutputs; k++) tr.to_f32[p->outputs[k]] = 0;
 	tr.res.resize(p->nsteps);
 	tr.find_lookups();
 	static const bool timing = getenv("SKEIN_TIMING") != nullptr;   /* (widen round 4) stderr: where a large plan's translation time goes, by step operation */
@@ -8032,184 +8185,10 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 	if (pl->step_ws) { for (ggml_tensor *t = ggml_get_first_tensor(tr.g); t; t = ggml_get_next_tensor(tr.g, t)) ws_cursor = t; ws_scratch.assign(p->nsteps, 0); }
 	if (timing && !check) step_s["(join_products)"] = { std::chrono::duration<double>(std::chrono::steady_clock::now() - tj).count(), 1 };
 	if (timing && !check) step_s["(before the steps)"] = { std::chrono::duration<double>(tj - t_start).count(), 1 };
-	/* The activations a training step keeps for its backward pass, in BFloat16 where autocast has them so (PyTorch's autocast saves the
-	 * BFloat16 results of its products and what is computed from them element-wise with a bias: a Linear's output, the q/k/v of a fused qkv
-	 * product, an MLP's pre-activation and activation). ggml-cuda computes a product at precision 'medium' with BFloat16 operands and writes
-	 * Float32; kept so, a value that the backward pass reads (gelu_grad's x, attention_grad's q, k and v) held twice autocast's bytes from the
-	 * forward pass to the backward: the chess encoder (12 layers, d 256, 66 tokens) held 5.4 GiB at batch 512 where eager PyTorch peaks at
-	 * 4.1 GB. Per such step (saved16): its BFloat16 copy, made right after it; the forward's readers read the Float32 value (which then dies),
-	 * a backward reader the copy (gelu_grad as it is, others widened to Float32 where they run). A backward reader: one that reads the value
-	 * (through views) and also something computed from the step that made it (the gradient reaching it), as a saved tensor's reader is in
-	 * autograd. Products are not among them: they read their operands' BFloat16 copies anyway (the cast cache). A generated kernel's result
-	 * that only such readers and products read (Tr::res16) is written in BFloat16 by the kernel itself: no Float32 value, no copy. The values
-	 * a product reads are rounded to BFloat16 by it either way; what changes is that gelu_grad and attention_grad read x, q, k and v rounded,
-	 * as under autocast */
-	std::vector<char> autocast16(p->nsteps, 0);   /* the steps whose value autocast has in BFloat16 */
-	std::vector<int32_t> view_of(p->nsteps, -1);  /* a view step: the step whose value it views (through views) */
-	std::vector<std::vector<uint32_t>> late_readers(p->nsteps);   /* the backward readers of a step kept as BFloat16 */
-	std::vector<ggml_tensor *> saved16(p->nsteps, nullptr);
-	if (tr.cuda) {
-		auto is_view = [&](const sk_step &x) {
-			return x.kind == SK_STEP_OP && x.noperands >= 1 && (x.op == SKOP_RESHAPE || x.op == SKOP_PERMUTE_DIMS || x.op == SKOP_SLICE || x.op == SKOP_CONTIGUOUS
-				|| (x.op == SKOP_CAST && p->steps[x.operands[0]].dtype == x.dtype));
-		};
-		auto elems = [](const sk_step &x) { int64_t n = 1; for (int a = 0; a < x.ndim; a++) n *= x.dims[a] > 0 ? x.dims[a] : 1; return n; };
-		for (uint32_t i = 0; i < p->nsteps; i++) {
-			const sk_step &x = p->steps[i];
-			if (x.kind != SK_STEP_OP) continue;
-			if (is_view(x)) { int32_t o = x.operands[0]; view_of[i] = view_of[o] >= 0 ? view_of[o] : (int32_t)o; autocast16[i] = autocast16[o]; continue; }
-			if (x.op == SKOP_RESULT) { autocast16[i] = autocast16[x.operands[0]]; continue; }
-			if (x.op == SKOP_MATMUL || x.op == SKOP_ATTENTION) { autocast16[i] = x.dtype == SK_FLOAT32 && sk_step_precision(p, &x) <= SK_PRECISION_MEDIUM; continue; }
-			const bool kernel = x.op == SKOP_EXTERNAL && x.name && !strcmp(x.name, "skein.kernel");
-			if (!kernel && x.op != SKOP_ADD && x.op != SKOP_SUB && x.op != SKOP_MUL && x.op != SKOP_NEG && x.op != SKOP_GELU && x.op != SKOP_SILU && x.op != SKOP_TANH) continue;
-			/* element-wise: autocast's BFloat16 where an operand is, and each other is a constant or smaller (a bias broadcast) */
-			int64_t n = 0;
-			for (uint32_t j = 0; j < x.noperands; j++) n = std::max(n, elems(p->steps[x.operands[j]]));
-			bool any = false, all = true;
-			for (uint32_t j = 0; j < x.noperands; j++) {
-				const sk_step &o = p->steps[x.operands[j]];
-				if (autocast16[x.operands[j]]) any = true;
-				else if (!(o.kind == SK_STEP_OP && o.op == SKOP_CONSTANT) && elems(o) >= n) all = false;
-			}
-			autocast16[i] = any && all;
-		}
-		/* (a training step's: a program with a backward pass. Elsewhere a kernel's result read by products is Float32 as it was: a product
-		 * of activations (attention's scores, decomposed) or one ggml-cuda runs in Float32 read the rounded value, named_ops' attention at
-		 * 'medium' 2.3e-3 from the reference against its 1e-3, and fusion_rewrite's joined products 1.7e-4) */
-		bool backward = false;
-		for (uint32_t i = 0; i < p->nsteps && !backward; i++) {
-			const sk_step &x = p->steps[i];
-			backward = x.kind == SK_STEP_OP && (x.op == SKOP_ATTENTION_GRAD || x.op == SKOP_GELU_GRAD || x.op == SKOP_SILU_GRAD || x.op == SKOP_LAYER_NORM_GRAD
-				|| x.op == SKOP_RMS_NORM_GRAD || x.op == SKOP_SOFTMAX_GRAD || x.op == SKOP_CROSS_ENTROPY_GRAD || x.op == SKOP_CONV2D_GRAD || x.op == SKOP_ROPE_GRAD);
-		}
-		std::vector<char> from;   /* the steps computed from a candidate's maker */
-		for (uint32_t c = 0; c < p->nsteps; c++) {
-			const sk_step &x = p->steps[c];
-			if (!autocast16[c] || view_of[c] >= 0 || x.dtype != SK_FLOAT32 || x.op == SKOP_MATMUL) continue;
-			const uint32_t maker = x.op == SKOP_RESULT ? (uint32_t)x.operands[0] : c;
-			from.assign(p->nsteps, 0);
-			from[maker] = 1;
-			for (uint32_t r = maker + 1; r < p->nsteps; r++) {
-				const sk_step &rs = p->steps[r];
-				for (uint32_t j = 0; j < rs.noperands && !from[r]; j++) if (rs.operands[j] >= 0 && from[rs.operands[j]]) from[r] = 1;
-			}
-			for (uint32_t r = c + 1; r < p->nsteps; r++) {
-				const sk_step &rs = p->steps[r];
-				if (rs.kind != SK_STEP_OP || is_view(rs) || rs.op == SKOP_MATMUL || !from[r]) continue;
-				/* (only the gradients of the activations autocast saves: attention's, gelu's, silu's. A forward step reads a value and something
-				 * computed from it too: an argmax's x == max(x), a softmax's x - max(x). Counted, the value was kept as its BFloat16 copy for them:
-				 * the chess model's Argmax of its policy logits gave 0 for every board, and a forward step read a rounded value) */
-				if (rs.op != SKOP_ATTENTION_GRAD && rs.op != SKOP_GELU_GRAD && rs.op != SKOP_SILU_GRAD) continue;
-				bool reads = false, grad = false;
-				for (uint32_t j = 0; j < rs.noperands; j++) {
-					const int32_t o = rs.operands[j];
-					if (o < 0) continue;
-					if (o == (int32_t)c || view_of[o] == (int32_t)c) reads = true;
-					else if (from[o]) grad = true;
-				}
-				if (reads && grad) late_readers[c].push_back(r);
-			}
-			/* a kernel's result read only by the gradients of activations (gelu_grad, silu_grad: they read a BFloat16 x): the kernel writes it in
-			 * BFloat16, no Float32 value and no copy (the chess encoder's pre-GELU values: 2.4 GB a step less written and read) */
-			/* (likewise a result read only by products at 'medium' as their first operand, through views or not: they round it to BFloat16 as
-			 * they read it, autocast's BFloat16 output of an activation; the chess encoder's GELU outputs, written in Float32 and converted, 2.4 GB
-			 * a step) */
-			const sk_step &k = p->steps[maker];
-			if (backward && x.op == SKOP_RESULT && k.op == SKOP_EXTERNAL && k.name && !strcmp(k.name, "skein.kernel")) {
-				bool only = true;
-				for (uint32_t r = c + 1; r < p->nsteps && only; r++) {
-					const sk_step &rs = p->steps[r];
-					if (rs.kind != SK_STEP_OP || is_view(rs)) continue;
-					for (uint32_t j = 0; j < rs.noperands && only; j++) {
-						const int32_t o = rs.operands[j];
-						if (o < 0 || (o != (int32_t)c && view_of[o] != (int32_t)c)) continue;
-						const bool act_grad = (rs.op == SKOP_GELU_GRAD || rs.op == SKOP_SILU_GRAD) && j == 1 && o == (int32_t)c
-							&& std::find(late_readers[c].begin(), late_readers[c].end(), r) != late_readers[c].end();
-						const bool product = rs.op == SKOP_MATMUL && j == 0 && rs.dtype == SK_FLOAT32 && sk_step_precision(p, &rs) <= SK_PRECISION_MEDIUM;
-						only = act_grad || product;
-					}
-				}
-				for (uint32_t q = 0; q < p->noutputs && only; q++) only = p->outputs[q] != (int32_t)c && view_of[p->outputs[q]] != (int32_t)c;
-				if (only) { tr.res16.resize(p->nsteps, 0); tr.res16[c] = 1; }
-			}
-		}
-	}
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		auto ts = timing && !check ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
 		const size_t vis_before = pl->vis_ops.size();
-		/* a backward reader of a value kept as BFloat16: its operands that view it, as the same views of the copy widened to Float32 */
-		std::vector<std::pair<int32_t, ggml_tensor *>> was16;
-		{
-			const sk_step &rs = p->steps[i];
-			std::map<int32_t, ggml_tensor *> wide;
-			for (uint32_t j = 0; j < rs.noperands; j++) {
-				const int32_t o = rs.operands[j];
-				if (o < 0) continue;
-				const int32_t c = view_of[o] >= 0 ? view_of[o] : o;
-				ggml_tensor *t = tr.v[o].t, *ct = tr.v[c].t;
-				if (!saved16[c] || !t || !ct || std::find(late_readers[c].begin(), late_readers[c].end(), i) == late_readers[c].end()) continue;
-				const ggml_tensor *root = ct->view_src ? ct->view_src : ct;
-				/* (a permute that the translation copied (permute()): the copy of the same view of the copy; the attention kernels read the view in it) */
-				ggml_tensor *vt = t->op == GGML_OP_CONT && !t->view_src && t->src[0] && t->src[0]->view_src == root ? t->src[0] : t;
-				if ((vt->view_src ? vt->view_src : vt) != root || t->type != GGML_TYPE_F32) continue;
-				const size_t base = ct->view_src ? ct->view_offs : 0, at = vt->view_src ? vt->view_offs : 0;
-				if (at < base) continue;
-				ggml_tensor *&w = wide[c];
-#ifdef SKEIN_GGML_CUDA_KERNELS
-				if (rs.op == SKOP_GELU_GRAD && j == 1 && t == ct) {   /* (gelu_grad's kernel reads the copy as it is) */
-					was16.push_back({ o, t });
-					tr.v[o].t = saved16[c];
-					continue;
-				}
-#endif
-				if (!w) {
-					/* made where the reader runs: the widening reads, beside the copy, the reader's operand that the gradient reaches it by (ggml has
-					 * no other order between nodes; read by nothing but the copy, a widening made right after it held the Float32 value again) */
-					ggml_tensor *dep = nullptr;
-					for (uint32_t k = 0; k < rs.noperands && !dep; k++) {
-						const int32_t q = rs.operands[k];
-						if (q >= 0 && q != o && q != c && view_of[q] != c && tr.v[q].t) dep = tr.v[q].t;
-					}
-					while (dep && dep->op == GGML_OP_CONT && dep->src[0]) dep = dep->src[0];   /* (a copy the reader may not make: what it copies, a view, reads the same) */
-					ggml_tensor *x = saved16[c];
-#ifdef SKEIN_GGML_CUDA_KERNELS
-					VisOp cv;
-					cv.kind = VIS_TO_F32; cv.N = ggml_nelements(x);
-					pl->vis_ops.push_back(cv);
-					pl->own_ops = true;
-					ggml_tensor *a2[2] = { x, dep };
-					w = ggml_custom_4d(tr.g, GGML_TYPE_F32, x->ne[0], x->ne[1], x->ne[2], x->ne[3], a2, dep ? 2 : 1, own_op_cpu, 1, &pl->vis_ops.back());
-#else
-					w = ggml_cast(tr.g, x, GGML_TYPE_F32);
-					for (int sj = 0; dep && sj < GGML_MAX_SRC; sj++) if (!w->src[sj]) { w->src[sj] = dep; break; }
-#endif
-				}
-				ggml_tensor *a = vt == ct ? w : ggml_view_4d(tr.g, w, vt->ne[0], vt->ne[1], vt->ne[2], vt->ne[3], vt->nb[1], vt->nb[2], vt->nb[3], at - base);
-				if (a != w) a->nb[0] = vt->nb[0];
-				if (vt != t) a = ggml_cont(tr.g, a);
-				was16.push_back({ o, t });
-				tr.v[o].t = a;
-			}
-		}
 		bool ok = tr.step(i);
-		for (auto &e : was16) tr.v[e.first].t = e.second;
-		if (!late_readers[i].empty() && ok && tr.v[i].t && tr.v[i].t->type == GGML_TYPE_F32 && ggml_is_contiguous(tr.v[i].t))
-		{
-			ggml_tensor *x = tr.v[i].t, *c = nullptr;
-#ifdef SKEIN_GGML_CUDA_KERNELS
-			if (ggml_nelements(x) / 4 < (int64_t)UINT32_MAX * 256) {   /* (the plugin's conversion, vectorised: ggml's element copy runs at a third of the bandwidth) */
-				VisOp cv;
-				cv.kind = VIS_TO_BF16; cv.N = ggml_nelements(x);
-				pl->vis_ops.push_back(cv);
-				pl->own_ops = true;
-				ggml_tensor *a1[1] = { x };
-				c = ggml_custom_4d(tr.g, GGML_TYPE_BF16, x->ne[0], x->ne[1], x->ne[2], x->ne[3], a1, 1, own_op_cpu, 1, &pl->vis_ops.back());
-			}
-#endif
-			if (!c) c = ggml_cast(tr.g, x, GGML_TYPE_BF16);
-			saved16[i] = c;
-			pl->saved16.insert(c);
-		}
 		if (pl->step_ws) {
 			for (ggml_tensor *t = ws_cursor ? ggml_get_next_tensor(tr.g, ws_cursor) : ggml_get_first_tensor(tr.g); t; t = ggml_get_next_tensor(tr.g, t)) { ws_made.push_back({ t, i }); ws_cursor = t; }
 #ifdef SKEIN_GGML_CUDA_KERNELS
@@ -8226,9 +8205,6 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 		if (!check) {
 			ggml_tensor *t = last_made ? ggml_get_next_tensor(tr.g, last_made) : ggml_get_first_tensor(tr.g);
 			for (; t; t = ggml_get_next_tensor(tr.g, t)) { pl->made[t] = p->steps[i].made; last_made = t; if (pl->op_prof) pl->step_of[t] = p->steps[i].op_name ? p->steps[i].op_name : "?"; }
-			/* (the BFloat16 copy of a saved activation: in the written order right after the step that made the value, where a result step of a
-			 * kernel of several results may come late, read where the gradient reaches it) */
-			if (saved16[i]) pl->made[saved16[i]] = p->steps[p->steps[i].op == SKOP_RESULT ? p->steps[i].operands[0] : i].made;
 		}
 		if (tm && !check && p->nsteps > 300) {
 			ggml_tensor *t = last_seen ? ggml_get_next_tensor(tr.g, last_seen) : ggml_get_first_tensor(tr.g);
@@ -10867,8 +10843,7 @@ bool order_for_memory(Plan *pl)
 		std::vector<int> run_end(n, -1);   /* per node that starts a run, its last node */
 		for (size_t k = 0; k < n;) {
 			int last = -1;
-			/* (a saved activation's BFloat16 copy: in no run, which would put it where the backward pass widens it) */
-			auto apart = [&](const ggml_tensor *t) { return own_op(t) || pl->saved16.count(t); };
+			auto apart = [&](const ggml_tensor *t) { return own_op(t); };
 			for (size_t m = k + 1; m < n && m < k + 8 && !apart(nodes0[k]); m++) {
 				if (apart(nodes0[m])) break;   /* (a generated kernel's node: ggml fuses none) */
 				bool ok = true;
