@@ -7969,6 +7969,15 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 			}
 			autocast16[i] = any && all;
 		}
+		/* (a training step's: a program with a backward pass. Elsewhere a kernel's result read by products is Float32 as it was: a product
+		 * of activations (attention's scores, decomposed) or one ggml-cuda runs in Float32 read the rounded value, named_ops' attention at
+		 * 'medium' 2.3e-3 from the reference against its 1e-3, and fusion_rewrite's joined products 1.7e-4) */
+		bool backward = false;
+		for (uint32_t i = 0; i < p->nsteps && !backward; i++) {
+			const sk_step &x = p->steps[i];
+			backward = x.kind == SK_STEP_OP && (x.op == SKOP_ATTENTION_GRAD || x.op == SKOP_GELU_GRAD || x.op == SKOP_SILU_GRAD || x.op == SKOP_LAYER_NORM_GRAD
+				|| x.op == SKOP_RMS_NORM_GRAD || x.op == SKOP_SOFTMAX_GRAD || x.op == SKOP_CROSS_ENTROPY_GRAD || x.op == SKOP_CONV2D_GRAD || x.op == SKOP_ROPE_GRAD);
+		}
 		std::vector<char> from;   /* the steps computed from a candidate's maker */
 		for (uint32_t c = 0; c < p->nsteps; c++) {
 			const sk_step &x = p->steps[c];
@@ -8002,7 +8011,7 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 			 * they read it, autocast's BFloat16 output of an activation; the chess encoder's GELU outputs, written in Float32 and converted, 2.4 GB
 			 * a step) */
 			const sk_step &k = p->steps[maker];
-			if (x.op == SKOP_RESULT && k.op == SKOP_EXTERNAL && k.name && !strcmp(k.name, "skein.kernel")) {
+			if (backward && x.op == SKOP_RESULT && k.op == SKOP_EXTERNAL && k.name && !strcmp(k.name, "skein.kernel")) {
 				bool only = true;
 				for (uint32_t r = c + 1; r < p->nsteps && only; r++) {
 					const sk_step &rs = p->steps[r];
