@@ -4051,7 +4051,7 @@ void residency_note(const ResSite &s, const DLManagedTensorVersioned *const *ins
 		const uintptr_t p = (uintptr_t)t->dl_tensor.data;
 		ResEntry &e = res_ledger[p];
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency:   %p %" PRIu64 " bytes, seen run %" PRIu64 " streak %d\n", (void *)p, bytes, e.run, e.streak);
-		if (e.plan == (const void *)s.g && e.ctx == s.ctx && run > e.run && run - e.run <= 64)   /* (a placed run notes once per stage: a run or two apart is still the next run) */ { if (e.streak < 1000000 && ++e.streak >= 2 && std::none_of(res_promos.begin(), res_promos.end(), [&](const ResPromo &q) { return q.p == p && q.ctx == s.ctx; })) { res_promos.push_back({ p, s.ctx, { s.dev, s.run_ns, directions, bytes, UINT64_MAX, 0 }, nullptr }); flagged.push_back(p); } }
+		if (e.plan == (const void *)s.g && e.ctx == s.ctx && run > e.run && run - e.run <= 64)   /* (a placed run notes once per stage: a run or two apart is still the next run) */ { if (e.streak < 1000000 && ++e.streak >= 2 && std::none_of(res_promos.begin(), res_promos.end(), [&](const ResPromo &q) { return q.p == p && q.ctx == s.ctx; })) { res_promos.push_back({ p, s.ctx, { s.dev, s.run_ns, directions, bytes, UINT64_MAX, 0, 0 }, nullptr }); flagged.push_back(p); } }
 		else if (e.plan == (const void *)s.g && e.ctx == s.ctx && e.run == run) { /* the same run twice (an input bound to two names) */ }
 		else e.streak = 1;
 		e.plan = s.g; e.run = run; e.ctx = s.ctx;
@@ -4127,13 +4127,16 @@ extern "C" SK_API size_t sk_residency_take(sk_context *ctx, const DLManagedTenso
 {
 	size_t got = 0;
 	std::lock_guard<std::mutex> l(res_mu);
+	uint64_t crossing = 0;   /* (what the candidates of this context cross together: a model of hundreds of tensors each small beside its run costs a share of it as a whole) */
+	for (const ResPromo &q : res_promos) if (q.ctx == ctx) crossing += q.r.bytes * (uint64_t)q.r.directions;
 	for (size_t i = 0; i < n; i++) {
-		out[i] = sk_residency{ DLDevice{ (DLDeviceType)0, 0 }, 0, 0, 0, 0, 0 };
+		out[i] = sk_residency{ DLDevice{ (DLDeviceType)0, 0 }, 0, 0, 0, 0, 0, 0 };
 		if (!tensors[i] || res_promos.empty()) continue;
 		const uintptr_t p = (uintptr_t)tensors[i]->dl_tensor.data;
 		for (size_t k = 0; k < res_promos.size(); k++)
 			if (res_promos[k].p == p && res_promos[k].ctx == ctx) {
 				out[i] = res_promos[k].r;
+				out[i].crossing = crossing;
 				if (res_promos[k].ctr) { if (res_tokens.size() > 64) res_tokens.clear(); out[i].token = res_next_token++; res_tokens[out[i].token] = { res_promos[k].ctr, res_promos[k].r.bytes }; }
 				res_promos.erase(res_promos.begin() + (long)k); got++; break;
 			}

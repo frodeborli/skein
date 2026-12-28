@@ -501,8 +501,8 @@ void ps_tensor_promote(zend_object *tensor, const sk_residency *res)
 	if (!there) { if (getenv("SKEIN_PLACE_DEBUG") && EG(exception)) fprintf(stderr, "residency: the copy threw\n"); zend_clear_exception(); return; }
 	/* the crossing as measured here (this copy: the same bytes the runs send) against the run: a share too small to matter stays on the host */
 	const uint64_t up_ns = (uint64_t)((t1.tv_sec - t0.tv_sec) * 1000000000LL + (t1.tv_nsec - t0.tv_nsec));
-	if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: copy %" PRIu64 " ns x %d against a run of %" PRIu64 " ns\n", up_ns, res->directions, res->run_ns);
-	if (up_ns * (uint64_t)res->directions * 16 >= res->run_ns && buffers_tensor_rehome(tensor, there) == SUCCESS) {
+	if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: copy %" PRIu64 " ns x %d (the candidates cross %" PRIu64 " bytes) against a run of %" PRIu64 " ns\n", up_ns, res->directions, res->crossing, res->run_ns);
+	if ((double)up_ns / (double)(res->bytes ? res->bytes : 1) * (double)(res->crossing > res->bytes * (uint64_t)res->directions ? res->crossing : res->bytes * (uint64_t)res->directions) * 16.0 >= (double)res->run_ns && buffers_tensor_rehome(tensor, there) == SUCCESS) {
 		/* (the project counts it on that device until the storage is freed, whoever frees it) */
 		buffers_tensor_info ti;
 		if (buffers_tensor_get_info(tensor, &ti) == FAILURE) { zend_clear_exception(); OBJ_RELEASE(there); return; }
