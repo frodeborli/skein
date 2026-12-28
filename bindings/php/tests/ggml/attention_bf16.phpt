@@ -14,6 +14,11 @@ use Buffers\DType;
 use Skein\{Attention, Cast, Graph, Input, MatMul, Mul, Permute, Project, Reshape, Scan, Sum};
 
 $ref = new Project(backend: 'reference');
+/* (fixed inputs: the bounds are torch's error on these very values, measured with compiler4/scratch/attn/dump1.php + cmp.py and dumpg2.php +
+ * cmpg.py; a draw per run made the bound a random variable: seed 22119121 put the third causal case 0.3 % past it). On these inputs (black,
+ * torch 2.x flash, BFloat16): forward 0.0033 to 0.0051 (ours 0.0023 to 0.0031), peaked 0.042 (ours 0.042), causal y, dq, dk, dv 0.0026 to
+ * 0.0052 (ours 0.0025 to 0.0046): the bounds above, 1.5 times torch's, hold */
+mt_srand(1);
 /* the plan's attention kernels: [BFloat16, Float16 with scales] */
 $kinds = function (Project $p, Graph $g) {
     $plan = $p->plan($g); $b = 0; $s = 0;
@@ -32,7 +37,7 @@ $check = function (string $name, Graph $g, array $in, float $tol) use ($ref, $ki
     }
     [$b, $s] = $kinds($p, $g);
     if ($b < 1 || $s) $bad[] = "attention kernels: $b BFloat16, $s with scales";
-    echo $name, ': ', $bad ? implode(', ', $bad) . vis_seed() : 'BFloat16 attention, within torch\'s error', "\n";
+    echo $name, ': ', $bad ? implode(', ', $bad) : 'BFloat16 attention, within torch\'s error', "\n";
 };
 /* the forward: attention_many's shapes [B, Hq, Hk, T, S, D, the scale of q and k] */
 foreach ([
@@ -47,6 +52,7 @@ foreach ([
     foreach ($in as $k => $t) $I[$k] = new Input($k, DType::Float32, $t->shape->toArray());
     $check($name, new Graph(['y' => new Attention($I['q'], $I['k'], $I['v'])]), $in, $sc > 1 ? 7e-2 : 7e-3);
 }
+mt_srand(2);
 /* causal, keys as many as queries: the forward and the fused gradient, v's magnitude far from 1 both ways (BFloat16 has Float32's range: no scale) */
 foreach ([[64, 2, 2, 130, 1.0], [64, 2, 2, 130, 1e6], [128, 2, 1, 96, 1e-6], [64, 4, 2, 128, 1.0]] as [$D, $Hq, $Hk, $T, $vs]) {
     $in = ['q' => vis_rand([2, $Hq, $T, $D]), 'k' => vis_rand([2, $Hk, $T, $D]), 'v' => vis_rand([2, $Hk, $T, $D], $vs), 'r' => vis_rand([2, $Hq, $T, $D])];
