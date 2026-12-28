@@ -13,6 +13,7 @@
     "home|ggml-cuda:0": {
         "c1-vae/step": 0.001274,
         "c2-transformer/step": 0.005917,
+        "c3-placed-chess/step": 0.01612,
         "a-llama-tiny/step": 0.000258,
         "a-llama-tiny/generate": 0.000434,
         "b-qwen3_5-tiny/step": 0.000298,

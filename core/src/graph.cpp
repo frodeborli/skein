@@ -4055,7 +4055,7 @@ static sk_status run_reference(RunPrep &rp, DLManagedTensorVersioned **outs)
  * seen in two runs of the same plan in a row, large enough to be a transfer and not a call, is promoted: sk_residency_take() hands the binding (which
  * knows the tensor's object) the device it should move to. Nothing is moved here: the caller's buffer is the caller's. */
 namespace {
-struct ResEntry { const void *plan; uint64_t run; int streak; sk_context *ctx; };
+struct ResEntry { const void *plan; uint64_t run; int streak; sk_context *ctx; int offers; };   /* (offers: how often it was handed to its owner; each time the next is further off) */
 struct ResPromo { uint64_t id; uintptr_t p; sk_context *ctx; sk_residency r; std::shared_ptr<ResCharges> ctr; };
 std::map<uint64_t, std::pair<std::shared_ptr<ResCharges>, uint64_t>> res_tokens;   /* handed out by sk_residency_take(): the project's count and the bytes, until charged */
 uint64_t res_next_token = 1;
@@ -4222,6 +4222,10 @@ extern "C" SK_API size_t sk_residency_take(sk_context *ctx, const DLManagedTenso
 			if (id && res_promos[k].id == id && res_promos[k].p == p && res_promos[k].ctx == ctx) {
 				out[i] = res_promos[k].r;
 				{ out[i].token = res_next_token++; res_tokens[out[i].token] = { res_promos[k].ctr, res_promos[k].r.bytes }; res_token_host[out[i].token] = (const void *)p; }   /* (a project with no budget has no count to charge: the token still says which memory) */
+				{   /* (the owner decides together for all it is offered whether the copies are worth it, and says nothing when they are not: the next offer of this tensor is 2, 4, 8 ... runs off, not the next run's) */
+					auto li = res_ledger.find(id);
+					if (li != res_ledger.end()) { auto ei = li->second.find(p); if (ei != li->second.end()) { ResEntry &e = ei->second; if (e.offers < 10) e.offers++; e.streak = 1 - (1 << e.offers); } }
+				}
 				res_promos.erase(res_promos.begin() + (long)k); got++; break;
 			}
 	}
