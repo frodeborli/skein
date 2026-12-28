@@ -9,6 +9,7 @@ elements", the kernel kept)
 --INI--
 memory_limit=2G
 --ENV--
+SKEIN_FUSE=1
 SKEIN_PROFILE=none
 SKEIN_KERNEL_NOCACHE=1
 --FILE--
