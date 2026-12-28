@@ -15,10 +15,18 @@ function node_bins(): ?array
     return null;
 }
 
-function node_skipif(): void
+/* the skein-std autoload of the tests that run its models: SKEIN_STD's, else the tree's own */
+function node_std_autoload(): string
+{
+    return (getenv('SKEIN_STD') ?: __DIR__ . '/../../skein-std') . '/vendor/autoload.php';
+}
+
+/* $std: the test runs a skein-std model, so it needs skein-std's vendor directory (composer install there): a tree without it skips, it does not fail */
+function node_skipif(bool $std = false): void
 {
     if (!extension_loaded('skein')) die('skip needs php-skein');
     if (!node_bins()) die('skip needs the ggml plugin and the node plugin and skein-node of the same build');
+    if ($std && !is_file(node_std_autoload())) die('skip needs skein-std with its vendor directory (set SKEIN_STD, or composer install in bindings/php/skein-std)');
 }
 
 function node_secret(): string

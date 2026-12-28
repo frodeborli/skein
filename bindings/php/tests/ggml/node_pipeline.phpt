@@ -1,11 +1,11 @@
 --TEST--
 ggml: (round 104) a skein-node on localhost as stage 2 of a pipeline (stage 1 the CPU here, stage 2 the node's GPU, or its CPU without one): a Qwen3.5 Generator with slot pools generates the tokens of one device. Its weights reach the node as file identities (path, size, sampled hash) and the node maps its own copy: with SKEIN_NODE_MAX_INLINE=4096 no captured tensor over 4 KB may go as bytes. A program with a lookup table lost the files of its captured tensors (the lookup front's program was built before they were set), and every weight went over the link. (ternary round 5) The node is not given the client's skein-std cache directory: the reordered value heads reach it as recipes over the checkpoint's tensors
 --SKIPIF--
-<?php require __DIR__ . '/node.inc'; node_skipif(); ?>
+<?php require __DIR__ . '/node.inc'; node_skipif(true); ?>
 --FILE--
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/node.inc';
-require getenv('SKEIN_STD') ? getenv('SKEIN_STD') . '/vendor/autoload.php' : __DIR__ . '/../../skein-std/vendor/autoload.php';
+require node_std_autoload();
 use function Skein\models\load;
 
 $secret = node_secret();
