@@ -728,11 +728,13 @@ __global__ void vis_ln_grad_finish(const double *part, float *dw, float *db, int
 
 /* (widen round 13) gelu's gradient in one pass: dy (Phi(x) + x phi(x)); the tanh form's: dy (0.5 (1 + t) + 0.5 x (1 - t^2) c (1 + 3 k x^2)),
  * t = tanh(c (x + k x^3)). The gradient of the decomposition was about ten passes (erf's own since round 12) */
-__global__ void vis_gelu_grad(const float *dy, const float *x, float *dx, int64_t n, bool tanh_form)
+template <typename X> __device__ __forceinline__ float vis_in(const X *x, int64_t i) { return (float)x[i]; }
+template <> __device__ __forceinline__ float vis_in<nv_bfloat16>(const nv_bfloat16 *x, int64_t i) { return __bfloat162float(x[i]); }
+template <typename X> __global__ void vis_gelu_grad(const float *dy, const X *x, float *dx, int64_t n, bool tanh_form)
 {
 	const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
 	if (i >= n) return;
-	const float v = x[i];
+	const float v = vis_in(x, i);
 	float d;
 	if (tanh_form) {
 		const float c = 0.7978845608028654f, k = 0.044715f, t = tanhf(c * (v + k * v * v * v));
@@ -747,6 +749,17 @@ __global__ void vis_gelu_grad(const float *dy, const float *x, float *dx, int64_
  * transposing copy of the whole value first, then ggml's sum of rows (51 copies a training step of a 12-layer encoder, 12.4 of its 108 ms) */
 /* (compiler 4) Float32 to BFloat16, rounded to nearest even (as ggml-cuda's copy), four values a thread where x is 16-byte aligned: an autocast
  * product's operand. ggml's element copy (cpy_scalar_contiguous) ran at about a third of the memory's bandwidth: 7.4 ms of the chess step's 34 */
+/* BFloat16 to Float32 (exact), four values a thread where x is 8-byte aligned and y 16-byte: a saved activation's copy widened for its reader */
+__global__ void __launch_bounds__(256) vis_to_f32(const nv_bfloat16 *x, float *y, int64_t n, int vec)
+{
+	const int64_t i = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * (vec ? 4 : 1);
+	if (i >= n) return;
+	if (vec && i + 4 <= n) {
+		const nv_bfloat162 *p = (const nv_bfloat162 *)(x + i);
+		const float2 a = __bfloat1622float2(p[0]), b = __bfloat1622float2(p[1]);
+		*(float4 *)(y + i) = make_float4(a.x, a.y, b.x, b.y);
+	} else for (int64_t k = i; k < n && k < i + (vec ? 4 : 1); k++) y[k] = __bfloat162float(x[k]);
+}
 __global__ void __launch_bounds__(256) vis_to_bf16(const float *x, nv_bfloat16 *y, int64_t n, int vec)
 {
 	const int64_t i = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * (vec ? 4 : 1);
@@ -1787,7 +1800,8 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		break;
 	}
 	case VIS_GELU_GRAD:
-		vis_gelu_grad<<<blocks(op->N), 256, 0, ctx->stream()>>>((const float *)t->src[0]->data, (const float *)t->src[1]->data, (float *)t->data, op->N, op->tanh_form);
+		if (op->x_bf16) vis_gelu_grad<<<blocks(op->N), 256, 0, ctx->stream()>>>((const float *)t->src[0]->data, (const nv_bfloat16 *)t->src[1]->data, (float *)t->data, op->N, op->tanh_form);
+		else vis_gelu_grad<<<blocks(op->N), 256, 0, ctx->stream()>>>((const float *)t->src[0]->data, (const float *)t->src[1]->data, (float *)t->data, op->N, op->tanh_form);
 		rc = 0;
 		break;
 	case VIS_LAYER_NORM: {
@@ -1853,6 +1867,14 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		const int vec = (uintptr_t)x % 16 == 0 && (uintptr_t)t->data % 8 == 0;
 		const int64_t n = op->N, threads = vec ? (n + 3) / 4 : n;
 		vis_to_bf16<<<(unsigned)((threads + 255) / 256), 256, 0, ctx->stream()>>>(x, (nv_bfloat16 *)t->data, n, vec);
+		rc = 0;
+		break;
+	}
+	case VIS_TO_F32: {
+		const nv_bfloat16 *x = (const nv_bfloat16 *)t->src[0]->data;
+		const int vec = (uintptr_t)x % 8 == 0 && (uintptr_t)t->data % 16 == 0;
+		const int64_t n = op->N, threads = vec ? (n + 3) / 4 : n;
+		vis_to_f32<<<(unsigned)((threads + 255) / 256), 256, 0, ctx->stream()>>>(x, (float *)t->data, n, vec);
 		rc = 0;
 		break;
 	}
