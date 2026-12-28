@@ -363,7 +363,7 @@ struct RunPrep {
 };
 const BatchInfo &batch_info(sk_graph *g);
 bool batch_policy(sk_graph *g, int64_t *max_rows, int64_t *max_tokens = nullptr, int stage = 0, const char *device = nullptr);
-std::vector<std::string> graph_options(const sk_graph *g);   /* its options, then its configured policy keys (which win) */
+std::vector<std::string> graph_options(const sk_graph *g, bool with_caps = true);   /* its options, then its configured policy keys (which win); with_caps: and a placed graph's project budgets (project_caps(): its arrangement) */
 void batch_counts(sk_graph *g, uint64_t *runs, uint64_t *calls, uint64_t *passes = nullptr, uint64_t *rows = nullptr);
 /* (round 103) a stage's queue measured: JSON members (",\"busy_share\":..." ...) for stats, and the graphs its coalesced runs ran (held: release them) */
 std::string batch_detail(sk_graph *g, std::vector<sk_graph *> *composed);

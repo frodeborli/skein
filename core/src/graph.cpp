@@ -1165,7 +1165,7 @@ static std::string option_of(const std::vector<std::string> &opts, const char *k
 
 /* g's options, then its configured settings; a pipeline stage's graph (and a graph on one device: the one stage of its pipeline) adds what is
  * configured for its stage, by index then by device */
-std::vector<std::string> graph_options(const sk_graph *g)
+std::vector<std::string> graph_options(const sk_graph *g, bool with_caps)
 {
 	std::vector<std::string> o = project_policy(g);   /* (the project's settings first: the graph's own win) */
 	o.insert(o.end(), g->options.begin(), g->options.end());
@@ -1178,7 +1178,7 @@ std::vector<std::string> graph_options(const sk_graph *g)
 		if (st >= 0) add(std::to_string(st));
 		if (!dev.empty()) add(dev);
 	}
-	if (st < 0) {   /* a placed graph in a project with budgets (an explicit project: arranged with its other placed graphs): placed within them */
+	if (st < 0 && with_caps) {   /* a placed graph in a project with budgets (an explicit project: arranged with its other placed graphs): placed within them */
 		std::string caps = project_caps(g);
 		if (!caps.empty()) o.push_back("project_caps=" + caps);
 		std::string pc = project_cache(g);
@@ -1194,7 +1194,9 @@ std::vector<std::string> graph_options(const sk_graph *g)
 int autocast_level(const sk_graph *g)
 {
 	if (g->backend == "reference") return 0;
-	std::vector<std::string> o = graph_options(g);
+	/* (the options without the project's budgets: those are its arrangement, which plans the graph's bound, and this is asked while it is bound:
+	 * project_caps() then found no program and arranged the graph as 0 KB, project_arrange.phpt) */
+	std::vector<std::string> o = graph_options(g, false);
 	Policy pol;
 	if (!resolve_policy(g->ctx, o, pol)) { clear_error(); return 0; }
 	return pol.prec <= SK_PRECISION_MEDIUM ? 1 : 0;
