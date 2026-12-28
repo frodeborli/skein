@@ -34,6 +34,7 @@ constexpr int GN_PER_THREAD = 64, GN_THREADS = 256, GN_CHUNK = GN_PER_THREAD * G
  * the graph's memory (skein_vision_scratch_need()). Round 11's kernels had a buffer per purpose, each grown to the largest of its own: ResNet-50's
  * step held a convolution's staged columns and conv2d_grad's two at once, though no two of its operations run at once */
 constexpr int SCRATCH_SLOTS = VIS_SCRATCH_SLOTS;
+constexpr int AG_SPLIT = 64;   /* (the blocks of pass 0 per sample and key head: their largest |dy| each, which every block of the passes after reduces) */
 /* (widen round 14) attention_grad's pass 2: a block per 64 keys of a key head looped over its G query heads, one after another: SmolLM2's 9 query
  * heads on 3 key heads at 4 x 1024 tokens gave 192 blocks of 3 query heads each, 2 a multiprocessor, the longest (the first keys, seen by every
  * query) 3 times as long as the GPU's other work. Grouped heads now go a block per query head, the G partials summed after (scratch) */
@@ -79,6 +80,9 @@ void scratch_need(const VisOp &o, size_t need[SCRATCH_SLOTS])
 		need[5] = (size_t)(o.O * G * M) * 4;
 		break;
 	}
+	case VIS_ATTENTION:
+		if (o.v_scale) need[1] = (size_t)(o.B * o.Hk * AG_SPLIT) * 4;   /* (v's pieces, vis_absmax) */
+		break;
 	case VIS_ATTENTION_GRAD: {
 		const int gs = ag_splits(o);
 		if (gs > 1) need[0] = (size_t)(2 * gs * o.B * o.Hk * o.Sk * o.D) * 4;
@@ -778,8 +782,37 @@ __device__ __forceinline__ void vis_mma(float *d, const uint32_t *a, uint32_t b0
 }
 __device__ __forceinline__ uint32_t vis_h2(float x, float y) { const half2 h = __floats2half2_rn(x, y); return *(const uint32_t *)&h; }
 
+
+/* c of a sample's key head from pass 0's pieces (every warp of a block alike). 0, Inf or NaN: 1, and Inf or NaN reach the results as in the decomposition */
+__device__ __forceinline__ float vag_c(const float *part)
+{
+	const int lane = threadIdx.x % 32;
+	float m = fmaxf(part[lane], part[lane + 32]);
+	for (int o = 16; o; o /= 2) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+	return m > 0.0f && m < INFINITY ? exp2f(-fminf(fmaxf(ceilf(log2f(m)), -126.0f), 126.0f)) : 1.0f;
+}
+
+/* (compiler 4) the largest magnitude of x [B][H][R][D] (strides sb, sh, sr: any view whose rows are contiguous), per sample and head, in AG_SPLIT pieces
+ * (part[(b H + h) AG_SPLIT + piece]): v's scale for the attention kernels (vag_c), one read of v */
+__global__ void vis_absmax(const float *x, int64_t sb, int64_t sh, int64_t sr, int H, int R, int D, float *part)
+{
+	const int bh = blockIdx.x / AG_SPLIT, b = bh / H, h = bh % H;
+	const int64_t n = (int64_t)R * D, per = (n + AG_SPLIT - 1) / AG_SPLIT, from = (int64_t)(blockIdx.x % AG_SPLIT) * per, to = min(n, from + per);
+	const float *base = x + (int64_t)b * sb + (int64_t)h * sh;
+	float m = 0.0f;
+	for (int64_t i = from + threadIdx.x; i < to; i += blockDim.x) m = fmaxf(m, fabsf(base[i / D * sr + i % D]));
+	for (int o = 16; o; o /= 2) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+	__shared__ float w[32];
+	if (threadIdx.x % 32 == 0) w[threadIdx.x / 32] = m;
+	__syncthreads();
+	if (threadIdx.x == 0) {
+		for (int i = 1; i < (int)blockDim.x / 32; i++) m = fmaxf(m, w[i]);
+		part[blockIdx.x] = m;
+	}
+}
+
 /* (each of q, k, v and the result as [B][H][rows][D], or as [B][rows][H][D], the layout before a model's permute: the element strides of a head and of a row) */
-struct AttnArgs { const float *q, *k, *v; float *out; int H, Hk, T, S; float scale_log2; int qsh, qsr, ksh, ksr, vsh, vsr, osh, osr; int64_t qsb, ksb, vsb; };   /* (batch strides: compiler 4) */
+struct AttnArgs { const float *q, *k, *v; float *out; int H, Hk, T, S; float scale_log2; int qsh, qsr, ksh, ksr, vsh, vsr, osh, osr; int64_t qsb, ksb, vsb; int causal; const float *vc; };   /* (compiler 4: batch strides, causal, v's scale) */
 
 constexpr int AT_KT = 32;   /* (the warps of a block, 16 queries each: 8 from 256 queries on, a tile of keys staged once per 128 queries; else 4) */
 
@@ -811,20 +844,27 @@ template <int NV, int AT_WARPS> __global__ void __launch_bounds__(AT_WARPS * 32)
 	float o[NV][4];
 #pragma unroll
 	for (int n = 0; n < NV; n++) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
-	for (int kt = 0; kt < a.S; kt += AT_KT) {
+	/* (compiler 4) causal: query i sees the keys j <= i + S - T (S >= T); the block stops after the keys its last row sees, a warp after its own */
+	const int off = a.S - a.T, kend = a.causal ? min(a.S, min(a.T, (qb + 1) * 16 * AT_WARPS) + off) : a.S;
+	const int wend = a.causal ? min(a.T, (qb * AT_WARPS + warp) * 16 + 16) + off : a.S;
+	const int lim0 = a.causal ? min(a.S, r0 + off + 1) : a.S, lim1 = a.causal ? min(a.S, r1 + off + 1) : a.S;
+	/* (compiler 4) v staged times cv, a power of two that puts its largest magnitude in Float16's range (vag_c of the pieces of vis_absmax), the result
+	 * divided by it: exact, where a scaled copy of v was two passes and a third to scale the result back */
+	const float cv = a.vc ? vag_c(a.vc + (int64_t)(b * a.Hk + hk) * AG_SPLIT) : 1.0f;
+	for (int kt = 0; kt < kend; kt += AT_KT) {
 		__syncthreads();   /* (every warp is done with the tile before) */
 		for (int i = threadIdx.x; i < AT_KT * D / 2; i += AT_WARPS * 32) {   /* two values a load; keys past S: zeros */
 			const int key = i / (D / 2), d = (i % (D / 2)) * 2;
 			float2 kv = make_float2(0.0f, 0.0f), vv = make_float2(0.0f, 0.0f);
 			if (kt + key < a.S) { kv = *(const float2 *)(k + (kt + key) * ksr + d); vv = *(const float2 *)(v + (kt + key) * vsr + d); }
 			*(uint32_t *)&sk[key * KR + d] = vis_h2(kv.x, kv.y);
-			sv[d * VR + key] = __float2half(vv.x); sv[(d + 1) * VR + key] = __float2half(vv.y);
+			sv[d * VR + key] = __float2half(vv.x * cv); sv[(d + 1) * VR + key] = __float2half(vv.y * cv);
 		}
 		if (16 * KS > D) for (int i = threadIdx.x; i < AT_KT * (16 * KS - D); i += AT_WARPS * 32) sk[(i / (16 * KS - D)) * KR + D + i % (16 * KS - D)] = __float2half(0.0f);
 		__syncthreads();
 #pragma unroll
 		for (int j = 0; j < AT_KT; j += 16) {
-			if (kt + j >= a.S) break;
+			if (kt + j >= a.S || kt + j >= wend) break;
 			float sa[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, sb[4] = { 0.0f, 0.0f, 0.0f, 0.0f };   /* keys kt + j + 0 .. 7 and + 8 .. 15 */
 #pragma unroll
 			for (int ks = 0; ks < KS; ks++) {
@@ -835,10 +875,10 @@ template <int NV, int AT_WARPS> __global__ void __launch_bounds__(AT_WARPS * 32)
 			/* row r0: sa[0..1], sb[0..1]; row r1: sa[2..3], sb[2..3]; the columns: keys kt + j + 2 t (+ 1), and + 8 */
 			float x[8] = { sa[0], sa[1], sb[0], sb[1], sa[2], sa[3], sb[2], sb[3] };
 			const int c0 = kt + j + 2 * t;
-			if (c0 + 9 >= a.S) {
+			if (c0 + 9 >= min(lim0, lim1)) {
 				const int keys[4] = { c0, c0 + 1, c0 + 8, c0 + 9 };
 #pragma unroll
-				for (int i = 0; i < 4; i++) if (keys[i] >= a.S) x[i] = x[4 + i] = -INFINITY;
+				for (int i = 0; i < 4; i++) { if (keys[i] >= lim0) x[i] = -INFINITY; if (keys[i] >= lim1) x[4 + i] = -INFINITY; }
 			}
 			float t0 = fmaxf(fmaxf(x[0], x[1]), fmaxf(x[2], x[3])), t1 = fmaxf(fmaxf(x[4], x[5]), fmaxf(x[6], x[7]));
 			t0 = fmaxf(t0, __shfl_xor_sync(0xffffffffu, t0, 1)); t0 = fmaxf(t0, __shfl_xor_sync(0xffffffffu, t0, 2));
@@ -860,6 +900,7 @@ template <int NV, int AT_WARPS> __global__ void __launch_bounds__(AT_WARPS * 32)
 	}
 	l0 += __shfl_xor_sync(0xffffffffu, l0, 1); l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
 	l1 += __shfl_xor_sync(0xffffffffu, l1, 1); l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+	l0 *= cv; l1 *= cv;
 	float *out = a.out + (int64_t)b * a.H * a.T * D + (int64_t)h * a.osh;
 #pragma unroll
 	for (int n = 0; n < NV; n++) {
@@ -889,6 +930,16 @@ int attention(ggml_backend_cuda_context *ctx, const VisOp &o, const float *q, co
 	if (o.lay[1][0]) { if (o.lay[1][1] > INT32_MAX || o.lay[1][2] > INT32_MAX) return 1; a.ksb = o.lay[1][0]; a.ksh = (int)o.lay[1][1]; a.ksr = (int)o.lay[1][2]; }
 	if (o.lay[2][0]) { if (o.lay[2][1] > INT32_MAX || o.lay[2][2] > INT32_MAX) return 1; a.vsb = o.lay[2][0]; a.vsh = (int)o.lay[2][1]; a.vsr = (int)o.lay[2][2]; }
 	cudaStream_t st = ctx->stream();
+	a.causal = o.causal ? 1 : 0;
+	if (o.causal && o.Sk < o.T) return 1;
+	if (o.v_scale) {   /* (compiler 4) v's scale: its largest magnitude per sample and key head, in the operation's scratch */
+		size_t need[SCRATCH_SLOTS];
+		void *at[SCRATCH_SLOTS];
+		scratch_need(o, need);
+		if (!scratch_parts(ctx->device, need, at) || !at[1]) return 1;
+		vis_absmax<<<(unsigned)(o.B * o.Hk * AG_SPLIT), 256, 0, st>>>(v, a.vsb, a.vsh, a.vsr, (int)o.Hk, (int)o.Sk, (int)D, (float *)at[1]);
+		a.vc = (const float *)at[1];
+	}
 	switch (o.D) {
 	case 32: attention_launch<4>(a, o.B, st); break;
 	case 40: attention_launch<5>(a, o.B, st); break;
@@ -922,11 +973,10 @@ int attention(ggml_backend_cuda_context *ctx, const VisOp &o, const float *q, co
  * model's [B, T, H, D] before its permute to heads first (and the gradients' after the permute back): read and written there, no copies */
 struct AgLay { int64_t sb, sh, sr; };
 struct AgArgs { const float *q, *k, *v, *dy; float *dq, *dk, *dv, *lse, *dr, *cs; int H, Hk, T, S, causal; float scale_log2, scale; AgLay lq, lk, lv, ldy, ldq, ldk, ldv;
-	int gs; float *pk; int64_t nk; };   /* (widen round 14) gs > 1: pass 2's blocks split a key head's query heads gs ways, each its own partial dk and dv in pk
+	int gs; float *pk; int64_t nk; const float *cv; };   /* (widen round 14) gs > 1: pass 2's blocks split a key head's query heads gs ways, each its own partial dk and dv in pk
 	                                     * ([gs][dk, dv][B, Hk, S, D], nk = B Hk S D), summed in order by vag_sum */
 __device__ __forceinline__ int64_t ag_at(const AgLay &l, int b, int h) { return (int64_t)b * l.sb + (int64_t)h * l.sh; }
 
-constexpr int AG_SPLIT = 64;   /* (the blocks of pass 0 per sample and key head: their largest |dy| each, which every block of the passes after reduces) */
 
 __global__ void vag_scale(const AgArgs a, int D)   /* a sample's key head: its query heads' dy, G T D values, in AG_SPLIT pieces */
 {
@@ -948,14 +998,6 @@ __global__ void vag_scale(const AgArgs a, int D)   /* a sample's key head: its q
 	}
 }
 
-/* c of a sample's key head from pass 0's pieces (every warp of a block alike). 0, Inf or NaN: 1, and Inf or NaN reach the results as in the decomposition */
-__device__ __forceinline__ float vag_c(const float *part)
-{
-	const int lane = threadIdx.x % 32;
-	float m = fmaxf(part[lane], part[lane + 32]);
-	for (int o = 16; o; o /= 2) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-	return m > 0.0f && m < INFINITY ? exp2f(-fminf(fmaxf(ceilf(log2f(m)), -126.0f), 126.0f)) : 1.0f;
-}
 
 /* passes 1 (DQ false: lse and Dr) and 3 (DQ true: dq) */
 template <int NV, bool DQ> __global__ void __launch_bounds__(128) vag_rows(const AgArgs a)
@@ -967,6 +1009,7 @@ template <int NV, bool DQ> __global__ void __launch_bounds__(128) vag_rows(const
 	const int64_t qo = ((int64_t)b * a.H + h) * a.T;
 	const float *q = a.q + ag_at(a.lq, b, h), *dy = a.dy + ag_at(a.ldy, b, h), *k = a.k + ag_at(a.lk, b, hk), *v = a.v + ag_at(a.lv, b, hk);
 	const float c = vag_c(a.cs + (int64_t)(b * a.Hk + hk) * AG_SPLIT);
+	const float cvv = a.cv ? vag_c(a.cv + (int64_t)(b * a.Hk + hk) * AG_SPLIT) : 1.0f;   /* (compiler 4: v's power of two, as the forward's) */
 	__shared__ __align__(16) half sk[AT_KT * KR];
 	__shared__ __align__(16) half sv[AT_KT * KR];
 	__shared__ __align__(16) half skt[DQ ? D * VR : 2];
@@ -999,7 +1042,7 @@ template <int NV, bool DQ> __global__ void __launch_bounds__(128) vag_rows(const
 			float2 kv = make_float2(0.0f, 0.0f), vv = kv;
 			if (kt + key < a.S) { kv = *(const float2 *)(k + (kt + key) * a.lk.sr + d); vv = *(const float2 *)(v + (kt + key) * a.lv.sr + d); }
 			*(uint32_t *)&sk[key * KR + d] = vis_h2(kv.x, kv.y);
-			*(uint32_t *)&sv[key * KR + d] = vis_h2(vv.x, vv.y);
+			*(uint32_t *)&sv[key * KR + d] = vis_h2(vv.x * cvv, vv.y * cvv);
 			if (DQ) { skt[d * VR + key] = __float2half(kv.x); skt[(d + 1) * VR + key] = __float2half(kv.y); }
 		}
 		if (16 * KS > D) for (int i = threadIdx.x; i < AT_KT * (16 * KS - D); i += 128) {
@@ -1067,7 +1110,7 @@ template <int NV, bool DQ> __global__ void __launch_bounds__(128) vag_rows(const
 		if (t == 0 && r0 < a.T) { a.lse[qo + r0] = m0 + log2f(l0); a.dr[qo + r0] = e0 / l0; }
 		if (t == 0 && r1 < a.T) { a.lse[qo + r1] = m1 + log2f(l1); a.dr[qo + r1] = e1 / l1; }
 	} else {
-		const float f = a.scale / c;
+		const float f = a.scale / (c * cvv);   /* (dS, so dq, is linear in dy and in v) */
 		float *dq = a.dq + ag_at(a.ldq, b, h);
 #pragma unroll
 		for (int n = 0; n < (DQ ? NV : 1); n++) {
@@ -1088,6 +1131,7 @@ template <int NV> __global__ void __launch_bounds__(128) vag_cols(const AgArgs a
 	const int kb = blockIdx.x / per, rest = blockIdx.x % per, split = rest % a.gs, bh = rest / a.gs, hk = bh % a.Hk, b = bh / a.Hk, G = a.H / a.Hk;
 	const int h0 = split * G / a.gs, h1 = (split + 1) * G / a.gs;
 	const float c = vag_c(a.cs + (int64_t)(b * a.Hk + hk) * AG_SPLIT);
+	const float cvv = a.cv ? vag_c(a.cv + (int64_t)(b * a.Hk + hk) * AG_SPLIT) : 1.0f;
 	__shared__ __align__(16) half sq[AG_QT * KR];
 	__shared__ __align__(16) half sd[AG_QT * KR];
 	__shared__ __align__(16) half sqt[D * QR];
@@ -1102,7 +1146,7 @@ template <int NV> __global__ void __launch_bounds__(128) vag_cols(const AgArgs a
 			const int row = e & 1 ? k1 : k0, d = 16 * ks + 2 * t + (e & 2 ? 8 : 0);
 			float2 x = make_float2(0.0f, 0.0f), y = x;
 			if (row < a.S && d < D) { x = *(const float2 *)(a.k + ag_at(a.lk, b, hk) + row * a.lk.sr + d); y = *(const float2 *)(a.v + ag_at(a.lv, b, hk) + row * a.lv.sr + d); }
-			ka[ks][e] = vis_h2(x.x, x.y); va[ks][e] = vis_h2(y.x, y.y);
+			ka[ks][e] = vis_h2(x.x, x.y); va[ks][e] = vis_h2(y.x * cvv, y.y * cvv);
 		}
 	}
 	float dk[NV][4], dv[NV][4];
@@ -1167,7 +1211,7 @@ template <int NV> __global__ void __launch_bounds__(128) vag_cols(const AgArgs a
 			}
 		}
 	}
-	const float fk = a.scale / c, fv = 1.0f / c;
+	const float fk = a.scale / (c * cvv), fv = 1.0f / c;   /* (dv = P^T dy: not v's) */
 	const AgLay pl = { (int64_t)a.Hk * a.S * D, (int64_t)a.S * D, D };
 	const bool parts = a.gs > 1;
 	float *dko = parts ? a.pk + 2 * split * a.nk + ag_at(pl, b, hk) : a.dk + ag_at(a.ldk, b, hk), *dvo = parts ? a.pk + (2 * split + 1) * a.nk + ag_at(pl, b, hk) : a.dv + ag_at(a.ldv, b, hk);
@@ -1222,6 +1266,11 @@ int attention_grad(ggml_backend_cuda_context *ctx, const VisOp &o, const float *
 	if (a.gs > 1 && !a.pk) return 1;
 	cudaStream_t st = ctx->stream();
 	vag_scale<<<(unsigned)(o.B * o.Hk * AG_SPLIT), 256, 0, st>>>(a, (int)D);
+	if (o.v_scale) {   /* (compiler 4) v's pieces after dy's in the result's last part */
+		float *cv = a.cs + o.B * o.Hk * AG_SPLIT;
+		vis_absmax<<<(unsigned)(o.B * o.Hk * AG_SPLIT), 256, 0, st>>>(a.v, a.lv.sb, a.lv.sh, a.lv.sr, (int)o.Hk, (int)o.Sk, (int)D, cv);
+		a.cv = cv;
+	}
 	switch (o.D) {
 	case 32: attention_grad_launch<4>(a, o.B, st); break;
 	case 40: attention_grad_launch<5>(a, o.B, st); break;

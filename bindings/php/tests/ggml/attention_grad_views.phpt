@@ -22,7 +22,7 @@ foreach ([[64, true, 9, 3, 130], [64, false, 4, 2, 50], [128, true, 2, 1, 70]] a
         foreach (['SKEIN_GGML_NO_ATTN_VIEWS', 'SKEIN_GGML_NO_ATTN_GRAD_VIEWS'] as $e) putenv($copies ? "$e=1" : $e);
         $p = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0']);
         $r = array_map($host, $p->compute($g, $v));
-        return [$r, $p->stats($g)['plans'][0]['backend_info']['nodes'] ?? 0];
+        return [$r, $p->stats($g)['plans'][0]['backend_info']['view_copies'] ?? -1];
     };
     [$got, $nodes] = $run(false);
     [$copied, $nodes_copied] = $run(true);
@@ -34,7 +34,7 @@ foreach ([[64, true, 9, 3, 130], [64, false, 4, 2, 50], [128, true, 2, 1, 70]] a
         if (!($dr <= 5e-3 * $sc)) $bad[] = sprintf('result %s from the reference %.2g', $k, $dr / $sc);
     }
     if ($got !== $copied) $bad[] = 'not the bits of the copies\' run';
-    if (!($nodes < $nodes_copied)) $bad[] = "$nodes nodes, with the copies $nodes_copied";
+    if (!($nodes === 0 && $nodes < $nodes_copied)) $bad[] = "$nodes copies of views, with the copies $nodes_copied";   /* (compiler 4: the copies of views, not all nodes: the run with copies can have as many nodes) */
     echo "D=$D causal=" . (int)$causal . " Hq=$Hq Hk=$Hk T=$T: ", $bad ? implode(', ', $bad) : 'no copies, the same bits, within the reference', "\n";
 }
 ?>

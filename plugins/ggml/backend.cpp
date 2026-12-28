@@ -6450,13 +6450,20 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		ggml_tensor *q = f32(cont(O(0).t)), *k = f32(cont(O(1).t)), *vv = f32(cont(O(2).t)), *dy = f32(cont(O(3).t)), *vinv = nullptr;   /* ggml: [D, T, Hq, B] ... */
 		int64_t vlay[3];
 		const bool v_view = cuda && pl->vis_attn_grad && getenv("SKEIN_GGML_NO_ATTN_GRAD_VIEWS") == nullptr && attn_view(O(2).t, vlay);
-		vv = attention_v_scaled(v_view ? attn_view(O(2).t, vlay) : vv, sk_step_precision(p, &s), &vinv);   /* (dq and dk are scaled back below) */
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		const bool vis_path = cuda && pl->vis_attn_grad && s.noperands == 4 && D == Dv && skein_vision_attention_grad_has(D) && Hq * T * D <= INT32_MAX && Hk * S * D <= INT32_MAX;
+#else
+		const bool vis_path = false;
+#endif
+		if (vis_path) vv = v_view ? attn_view(O(2).t, vlay) : vv;   /* (compiler 4: the kernel scales v itself, VisOp::v_scale) */
+		else vv = attention_v_scaled(v_view ? attn_view(O(2).t, vlay) : vv, sk_step_precision(p, &s), &vinv);   /* (dq and dk are scaled back below) */
 #ifdef SKEIN_GGML_CUDA_KERNELS
 		/* (widen round 7) the plugin's fused backward (vision.cu: FlashAttention-2's, the probabilities never in memory), causal or no mask; the
 		 * decomposition below is its reference (option attention_grad_kernel=off) and what runs elsewhere */
-		if (cuda && pl->vis_attn_grad && s.noperands == 4 && D == Dv && skein_vision_attention_grad_has(D) && Hq * T * D <= INT32_MAX && Hk * S * D <= INT32_MAX) {
+		if (vis_path) {
 			VisOp op;
 			op.kind = VIS_ATTENTION_GRAD; op.B = B; op.Hq = Hq; op.Hk = Hk; op.T = T; op.Sk = S; op.D = D; op.attn_scale = scale; op.causal = attr_i(s, "causal", 0) != 0;
+			op.v_scale = sk_step_precision(p, &s) < SK_PRECISION_HIGHEST;
 			/* (widen round 14) an operand that is the permute of [B, rows, heads, D] to heads first (a model's split into heads, and the gradient
 			 * of its join) read where it is; with q, k and v so, the gradients written as [B, rows, heads, D] and given as the permute of that (the
 			 * model's permute back is then a view): 19 copies a layer of SmolLM2's step, 19 of its 225 ms. SKEIN_GGML_NO_ATTN_GRAD_VIEWS=1: copies */
@@ -6472,7 +6479,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			pl->vis_ops.push_back(op);
 			pl->own_ops = true;
 			const int64_t nq = B * Hq * T * D, nk = B * Hk * S * D;
-			ggml_tensor *r = ggml_custom_4d(g, GGML_TYPE_F32, nq + 2 * nk + 2 * B * Hq * T + B * Hk * 64, 1, 1, 1, args, 4, own_op_cpu, 1, &pl->vis_ops.back());   /* [dq | dk | dv | lse, Dr | pass 0's 64 pieces of |dy|'s largest a key head (vision.cu, AG_SPLIT)] */
+			ggml_tensor *r = ggml_custom_4d(g, GGML_TYPE_F32, nq + 2 * nk + 2 * B * Hq * T + 2 * B * Hk * 64, 1, 1, 1, args, 4, own_op_cpu, 1, &pl->vis_ops.back());   /* [dq | dk | dv | lse, Dr | pass 0's 64 pieces of |dy|'s largest a key head (vision.cu, AG_SPLIT)] */
 			const size_t f = sizeof(float);
 			auto back = [&](ggml_tensor *t) { return vinv ? ggml_mul(g, t, vinv) : t; };   /* (archs round 14: dq and dk are linear in the scaled v) */
 			if (op.out_rows_first)   /* (dq and dk scaled back where they lie, [D, heads, rows, B], then the permute: no copy) */
@@ -6816,19 +6823,27 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		int dt = qs.dtype;
 		float scale = (float)attr_f(s, "scale", 1.0 / std::sqrt((double)qs.dims[3]));
 		ggml_tensor *q = f32(cont(O(0).t)), *k = cont(O(1).t), *vv = cont(O(2).t), *vinv = nullptr;
-		{   /* (compiler 4) on ggml-cuda v scaled where it lies (attn_view: a slice of a fused qkv product split into heads), no copy first */
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		/* many queries without a mask (a UNet's or a DiT's attention over an image's positions; compiler 4: causal too, a training step's, keys at least
+		 * the queries): the plugin's fused kernel (vision.cu), from a block of queries (64) on; fewer, or a mask: ggml's flash attention as before.
+		 * The kernel scales v itself (VisOp::v_scale: a power of two, exact) where attention_v_scaled made a scaled copy */
+		const bool causal = attr_i(s, "causal", 0) != 0;
+		const bool vis_path = cuda && pl->vis_attn && s.noperands == 3 && attr_f(s, "softcap", 0.0) == 0 && (!causal || st(1).dims[2] >= T) && T >= 64 && Dv == qs.dims[3]
+			&& skein_vision_attention_has(Dv) && H * T * Dv <= INT32_MAX && st(1).dims[1] * st(1).dims[2] * Dv <= INT32_MAX;
+#else
+		const bool vis_path = false;
+#endif
+		if (!vis_path) {   /* (compiler 4) on ggml-cuda v scaled where it lies (attn_view: a slice of a fused qkv product split into heads), no copy first */
 			int64_t lay[3];
 			ggml_tensor *vw = cuda && getenv("SKEIN_GGML_NO_ATTN_VIEWS") == nullptr ? attn_view(O(2).t, lay) : nullptr;
 			ggml_tensor *sv = attention_v_scaled(vw ? vw : vv, sk_step_precision(p, &s), &vinv);
 			if (vinv || !vw) vv = sv;
 		}
 #ifdef SKEIN_GGML_CUDA_KERNELS
-		/* many queries without a mask (a UNet's or a DiT's attention over an image's positions): the plugin's fused kernel (vision.cu), from a
-		 * block of queries (64) on; fewer, or a mask: ggml's flash attention as before */
-		if (cuda && pl->vis_attn && s.noperands == 3 && attr_f(s, "softcap", 0.0) == 0 && !attr_i(s, "causal", 0) && T >= 64 && Dv == qs.dims[3] && skein_vision_attention_has(Dv)
-			&& H * T * Dv <= INT32_MAX && st(1).dims[1] * st(1).dims[2] * Dv <= INT32_MAX) {
+		if (vis_path) {
 			VisOp op;
 			op.kind = VIS_ATTENTION; op.B = B; op.Hq = H; op.Hk = st(1).dims[1]; op.T = T; op.Sk = st(1).dims[2]; op.D = Dv; op.attn_scale = scale;
+			op.causal = causal; op.v_scale = sk_step_precision(p, &s) < SK_PRECISION_HIGHEST;
 			/* an operand that is the permute of [B, rows, heads, D] to heads first (a model's split into heads): read where it is, no copy */
 			auto rows_first = [&](ggml_tensor *t, bool &flag) {
 				ggml_tensor *c = t->op == GGML_OP_CONT ? t->src[0] : t;
