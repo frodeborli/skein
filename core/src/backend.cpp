@@ -315,6 +315,13 @@ SK_API sk_status sk_devices(sk_context *ctx, const sk_device_info **out, size_t 
 			d.is_default = defaults[r->b.name] == std::string(r->b.name) + ":" + ds[k].name;
 			d.is_preferred = d.is_default && preferred == defaults[r->b.name];
 			d.deferred_runs = (ds[k].flags & SK_DEVICE_DEFERRED_RUNS) && r->b.struct_size >= offsetof(sk_backend, run_deferred) + sizeof r->b.run_deferred && r->b.run_deferred;
+			if (!local_host_device(ds[k])) {   /* free_memory is what the device has free now, asked of its backend as a placement asks it (device_room(): sk_backend.device_memory),
+				 * every call. Not the figure the backend gave when it found the device (ds[k].free_memory): that one stays the start-up profile
+				 * (device order, the default project's pick, explain()'s "free when Skein found it") and is the answer where the backend cannot
+				 * say now (no device_memory, or 0: not known). A device of this process's host memory has its own live figure, below */
+				const DeviceRoom room = device_room(r, ds[k].name, true);
+				if (room.free_now) d.free_memory_bytes = room.free_now;
+			}
 			if (local_host_device(ds[k])) {   /* (compiler round 20, issue #24) a device of this process's host memory (backend_devices(): its memory is the
 				                               * process's limit) has free what the process may still take */
 				const uint64_t left = host_memory_left(false);

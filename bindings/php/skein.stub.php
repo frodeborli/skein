@@ -692,7 +692,7 @@ function backends(): array {}
 
 /** The devices of all loaded backends: list of ['backend' => string, 'name' => string, 'physical_id' => string ("" if unknown; equal for two
  *  names on one physical device), 'memory_bytes' => int (0 if unknown), 'host_accessible' => bool, 'kind' => 'gpu' | 'cpu' | '' (not known),
- *  'free_memory' => int (bytes free when its backend found it; 0 if unknown), 'default' => bool (the device libskein picks for its backend's
+ *  'free_memory' => int (bytes free on the device now, read at each call; 0 if unknown), 'default' => bool (the device libskein picks for its backend's
  *  work: a GPU, the one with the most free memory, else the backend's CPU device), 'preferred' => bool (the one device libskein picks where no backend or device is named: the default of the default project; at most one), 'deferred_runs' => bool (its backend defers runs there: a
  *  run whose results stay on the device returns once queued)]. A placement target is "backend:name". */
 function devices(): array {}
