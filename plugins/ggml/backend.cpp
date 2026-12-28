@@ -9015,27 +9015,48 @@ void group_own_ops(ggml_cgraph *gf)
 [[maybe_unused]] bool g_no_run_graphs = false;   /* (round 91) SKEIN_GGML_RUN_GRAPHS=0: no plan's run captured whole (not even a plan with own nodes, option run_graph) */
 [[maybe_unused]] bool g_run_graphs = false;   /* (round 88) SKEIN_GGML_RUN_GRAPHS=1 at the plugin's start: ggml-cuda runs as one CUDA graph a run (run_graph.cu), ggml's own off */
 
-/* the key of a run's CUDA graph: per node its operation, data, shape, strides and operation parameters, its sources' data (what ggml's own graphs
- * compare): a replay is the same kernels on the same memory with the same sizes */
+/* the key of a run's CUDA graph: every field of every node and of every leaf a node reads (the type, buffer, shape, strides, operation and its parameters,
+ * flags, sources, view and data pointers: all of ggml_tensor but its name and the backend's `extra`), so that nothing a run changes in the graph can be
+ * missed: a replay is the same kernels on the same memory with the same sizes. A tensor's fields are summed, each times a constant of its own (no
+ * chain between them: a tensor's 32 words take some 30 cycles), and the sums go into four chains side by side, each step a bijection of its chain
+ * (a changed tensor changes the key unless its fields' sum is unchanged: two fields changing so that their sum stays has the chance of 2^-64 of the
+ * constants). Fields one by one in a chain of three operations each took 240 us for a step of 1800 nodes on the host's path between two steps */
 [[maybe_unused]] uint64_t run_key(const ggml_cgraph *gf)
 {
-	/* (ternary round 3) four lanes, a node's values spread over them: the same values, but four chains of multiplies that run side by side
-	 * instead of one (0.4 ms a run of bonsai-2 27B's 6427 nodes, on the host's path between two decode steps; about a quarter of that now) */
+	constexpr int W = 4 + 2 * GGML_MAX_DIMS + GGML_MAX_OP_PARAMS / 8 + GGML_MAX_SRC + 3;   /* (type and op, flags, buffer, ne, nb, op_params, src, view_src, view_offs, data) */
+	struct Consts { uint64_t c[W]; constexpr Consts() : c() { uint64_t x = 0x9e3779b97f4a7c15ull; for (int q = 0; q < W; q++) { x += 0x9e3779b97f4a7c15ull; uint64_t z = x; z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull; z = (z ^ (z >> 27)) * 0x94d049bb133111ebull; c[q] = (z ^ (z >> 31)) | 1; } } };
+	static constexpr Consts C;
 	uint64_t h[4] = { 1469598103934665603ull, 0x9e3779b97f4a7c15ull, 0xc2b2ae3d27d4eb4full, 0x165667b19e3779f9ull };
-	auto mix = [](uint64_t &x, uint64_t v) { x ^= v; x *= 1099511628211ull; x ^= x >> 29; };
-	const int n = ggml_graph_n_nodes(const_cast<ggml_cgraph *>(gf));
-	mix(h[0], (uint64_t)n);
-	for (int k = 0; k < n; k++) {
-		const ggml_tensor *t = ggml_graph_node(const_cast<ggml_cgraph *>(gf), k);
-		mix(h[0], (uint64_t)t->op); mix(h[1], (uint64_t)(uintptr_t)t->data); mix(h[2], (uint64_t)t->type);
-		for (int a = 0; a < 4; a++) { mix(h[a], (uint64_t)t->ne[a]); mix(h[3 - a], (uint64_t)t->nb[a]); }
+	static const uint64_t K[4] = { 0x9e3779b97f4a7c15ull, 0xc2b2ae3d27d4eb4full, 0x165667b19e3779f9ull, 0xd6e8feb86659fd93ull };
+	int lane = 0;
+	auto fold = [&](const ggml_tensor *t) {
+		int n = 0;
+		uint64_t s = 0;
+		s += ((uint64_t)(uint32_t)t->type | (uint64_t)(uint32_t)t->op << 32) * C.c[n++];
+		s += (uint64_t)(uint32_t)t->flags * C.c[n++];
+		s += (uint64_t)(uintptr_t)t->buffer * C.c[n++];
+		for (int a = 0; a < GGML_MAX_DIMS; a++) s += (uint64_t)t->ne[a] * C.c[n++];
+		for (int a = 0; a < GGML_MAX_DIMS; a++) s += (uint64_t)t->nb[a] * C.c[n++];
+		static_assert(GGML_MAX_OP_PARAMS % 8 == 0, "op_params in whole words");
 		uint64_t op[GGML_MAX_OP_PARAMS / 8];   /* (copied: op_params is an int32_t array, a misaligned read as uint64_t; widen round 4, UBSan) */
 		memcpy(op, t->op_params, sizeof op);
-		for (size_t q = 0; q < GGML_MAX_OP_PARAMS / 8; q++) mix(h[q & 3], op[q]);
-		for (int j = 0; j < GGML_MAX_SRC; j++) if (t->src[j]) { mix(h[j & 3], (uint64_t)(uintptr_t)t->src[j]->data); for (int a = 0; a < 4; a++) mix(h[a], (uint64_t)t->src[j]->nb[a]); }
+		for (size_t q = 0; q < GGML_MAX_OP_PARAMS / 8; q++) s += op[q] * C.c[n++];
+		for (int j = 0; j < GGML_MAX_SRC; j++) s += (uint64_t)(uintptr_t)t->src[j] * C.c[n++];
+		s += (uint64_t)(uintptr_t)t->view_src * C.c[n++];
+		s += (uint64_t)t->view_offs * C.c[n++];
+		s += (uint64_t)(uintptr_t)t->data * C.c[n++];
+		h[lane] = (h[lane] ^ s) * K[lane];
+		lane = (lane + 1) & 3;
+	};
+	const int n = ggml_graph_n_nodes(const_cast<ggml_cgraph *>(gf));
+	h[0] ^= (uint64_t)n;
+	for (int k = 0; k < n; k++) {
+		const ggml_tensor *t = ggml_graph_node(const_cast<ggml_cgraph *>(gf), k);
+		fold(t);
+		for (int j = 0; j < GGML_MAX_SRC; j++) if (t->src[j] && t->src[j]->op == GGML_OP_NONE) fold(t->src[j]);   /* (a leaf is not a node of the graph: its own fields too) */
 	}
-	uint64_t r = h[0];
-	for (int a = 1; a < 4; a++) mix(r, h[a]);
+	uint64_t r = 0x9e3779b97f4a7c15ull;
+	for (int a = 0; a < 4; a++) { r ^= h[a]; r *= 1099511628211ull; r ^= r >> 29; }
 	return r ? r : 1;
 }
 
@@ -9922,16 +9943,18 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 		for (const Plan::StatePair &sp : pl->state_pairs) if (sp.copy && sp.out->op == GGML_OP_NONE) sp.out->op = GGML_OP_CONT;   /* (the last run's copies made nothing: copies again until bound) */
 		/* (perf2) the inputs by the address of their device tensor: a result's input in its memory looked up, not searched for among all (a
 		 * Trainer's step, 461 inputs and as many results: 0.7 ms of every step) */
-		std::unordered_map<const void *, std::vector<uint32_t>> in_at;
-		for (size_t q = 0; q < pl->ins.size(); q++) if (in_gt[q] && !pl->ins[q].alias_target && pl->ins[q].leaf) in_at[in_gt[q]->t->data].push_back((uint32_t)q);
+		std::vector<std::pair<const void *, uint32_t>> in_at;   /* (flat and sorted: a node a map's entry is an allocation a run, 461 of them) */
+		for (size_t q = 0; q < pl->ins.size(); q++) if (in_gt[q] && !pl->ins[q].alias_target && pl->ins[q].leaf) in_at.push_back({ in_gt[q]->t->data, (uint32_t)q });
+		std::sort(in_at.begin(), in_at.end());
 		for (size_t k = 0; k < pl->outs.size(); k++) {
 			OutSpec &o = pl->outs[k];
 			GT *dg = out_gt[k];
 			ggml_tensor *b = copy_root(o.t);
 			if (!dg || dg->dev != pl->dev || ggml_nbytes(dg->t) != ggml_nbytes(o.t) || (o.t->view_src && !b) || o.t->op == GGML_OP_NONE || !ggml_is_contiguous(o.t)) continue;
-			auto at = in_at.find(dg->t->data);
-			if (at == in_at.end()) continue;
-			for (uint32_t q : at->second) {
+			auto at = std::equal_range(in_at.begin(), in_at.end(), std::make_pair((const void *)dg->t->data, (uint32_t)0), [](const auto &a, const auto &b) { return a.first < b.first; });
+			if (at.first == at.second) continue;
+			for (auto qe = at.first; qe != at.second; ++qe) {
+				const uint32_t q = qe->second;
 				const InSpec &is = pl->ins[q];
 				GT *ig = in_gt[q];
 				if (!ig || ig->buf != dg->buf || ig->t->data != dg->t->data || ggml_nbytes(ig->t) != ggml_nbytes(dg->t) || is.leaf->type != o.t->type || ig->layout != o.layout) continue;
@@ -9956,41 +9979,52 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 	/* (perf2) what the loop below asks of every result, found once a run instead of searched for among all inputs, results and pairs (a
 	 * Trainer's step: 461 inputs and as many results, 1.2 ms of every step): the pairs by their result, the destinations given more than once,
 	 * the inputs in device memory by their buffer, in order of address (with the furthest end so far: the inputs that overlap a range) */
-	std::unordered_map<const ggml_tensor *, const Plan::StatePair *> copy_pair;
-	std::unordered_multimap<const ggml_tensor *, const ggml_tensor *> ok_pairs;
+	std::vector<std::pair<const ggml_tensor *, const Plan::StatePair *>> copy_pair;   /* (flat and sorted by the result, the last of equal ones first looked up) */
+	std::vector<std::pair<const ggml_tensor *, const ggml_tensor *>> ok_pairs;
 	for (const Plan::StatePair &sp : pl->state_pairs) {
 		if (!sp.ok) continue;
-		if (sp.copy) copy_pair[sp.out] = &sp;   /* (the last of a result, as the search found) */
-		ok_pairs.emplace(sp.out, sp.in);
+		if (sp.copy) copy_pair.push_back({ sp.out, &sp });
+		ok_pairs.push_back({ sp.out, sp.in });
 	}
-	std::unordered_map<const DLManagedTensorVersioned *, int> given;
-	for (size_t k = 0; k < pl->outs.size(); k++) given[outputs[k]]++;
-	struct InRange { const uint8_t *i0, *i1, *far; uint32_t q; };
-	std::unordered_map<ggml_backend_buffer_t, std::vector<InRange>> in_buf;
-	for (size_t q = 0; q < pl->ins.size(); q++) if (GT *ig = in_gt[q]) { const uint8_t *i0 = (const uint8_t *)ig->t->data; in_buf[ig->buf].push_back({ i0, i0 + ggml_nbytes(ig->t), nullptr, (uint32_t)q }); }
-	for (auto &e : in_buf) {
-		std::sort(e.second.begin(), e.second.end(), [](const InRange &a, const InRange &b) { return a.i0 < b.i0 || (a.i0 == b.i0 && a.q < b.q); });
+	std::stable_sort(copy_pair.begin(), copy_pair.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+	std::sort(ok_pairs.begin(), ok_pairs.end());
+	std::vector<const DLManagedTensorVersioned *> given(outputs, outputs + pl->outs.size());
+	std::sort(given.begin(), given.end());
+	struct InRange { ggml_backend_buffer_t buf; const uint8_t *i0, *i1, *far; uint32_t q; };
+	std::vector<InRange> in_buf;   /* (every input in device memory, by buffer, in order of address, with the furthest end so far within its buffer) */
+	in_buf.reserve(pl->ins.size());
+	for (size_t q = 0; q < pl->ins.size(); q++) if (GT *ig = in_gt[q]) { const uint8_t *i0 = (const uint8_t *)ig->t->data; in_buf.push_back({ ig->buf, i0, i0 + ggml_nbytes(ig->t), nullptr, (uint32_t)q }); }
+	std::sort(in_buf.begin(), in_buf.end(), [](const InRange &a, const InRange &b) { return a.buf != b.buf ? a.buf < b.buf : a.i0 != b.i0 ? a.i0 < b.i0 : a.q < b.q; });
+	{
 		const uint8_t *far = nullptr;
-		for (InRange &r : e.second) { far = std::max(far, r.i1); r.far = far; }
+		for (size_t r = 0; r < in_buf.size(); r++) {
+			if (r == 0 || in_buf[r].buf != in_buf[r - 1].buf) far = nullptr;
+			far = std::max(far, in_buf[r].i1);
+			in_buf[r].far = far;
+		}
 	}
 	for (size_t k = 0; k < pl->outs.size(); k++) {
 		OutSpec &o = pl->outs[k];
 		GT *dg = out_gt[k];
 		const Plan::StatePair *cp = nullptr;   /* (widen round 11) its memory a copy of an input computed as nothing in the input's memory */
-		if (ggml_tensor *b = copy_root(o.t)) if (auto it = copy_pair.find(b); it != copy_pair.end()) cp = it->second;
+		if (ggml_tensor *b = copy_root(o.t)) if (auto it = std::upper_bound(copy_pair.begin(), copy_pair.end(), b, [](const ggml_tensor *v, const auto &e) { return v < e.first; }); it != copy_pair.begin() && std::prev(it)->first == b) cp = std::prev(it)->second;
 		if (!dg || dg->dev != pl->dev || ggml_nbytes(dg->t) != ggml_nbytes(o.t) || (o.t->view_src && !cp) || o.t->op == GGML_OP_NONE || !ggml_is_contiguous(o.t)) { unconvert(o); continue; }
-		bool twice = pl->out_twice[k] || given[outputs[k]] > 1;   /* a node that is two results, or a destination given twice: copied as before */
+		bool twice = pl->out_twice[k] || std::count(std::lower_bound(given.begin(), given.end(), outputs[k]), std::upper_bound(given.begin(), given.end(), outputs[k]), outputs[k]) > 1;   /* a node that is two results, or a destination given twice: copied as before */
 		/* a destination that is an input's memory too (computeInto() with a state as its own destination): copied after the run, as the
 		 * node computing there would overwrite the input while other nodes still read it (round 46: a Qwen3.5 prefill of 3 tokens wrote a
 		 * convolution state, the last 3 rows of [old; x], before the convolution read the old one; which came first was the order ggml's
 		 * allocator found smallest, another on Apple's Metal than on the CUDA, Vulkan and x86 CPU devices) */
 		const uint8_t *d0 = (const uint8_t *)dg->t->data, *d1 = d0 + ggml_nbytes(dg->t);
-		auto ib = in_buf.find(dg->buf);
-		const std::vector<InRange> *rs = ib == in_buf.end() ? nullptr : &ib->second;
+		const InRange *rb = in_buf.data(), *re = rb;   /* (this buffer's inputs) */
+		if (!in_buf.empty()) {
+			auto bs = std::lower_bound(in_buf.begin(), in_buf.end(), dg->buf, [](const InRange &r, ggml_backend_buffer_t v) { return r.buf < v; });
+			auto be = std::upper_bound(bs, in_buf.end(), dg->buf, [](ggml_backend_buffer_t v, const InRange &r) { return v < r.buf; });
+			rb = in_buf.data() + (bs - in_buf.begin()); re = in_buf.data() + (be - in_buf.begin());
+		}
 		/* (the inputs that begin before the destination ends, back from the last such while one of them ends past its start) */
-		size_t hi = rs ? (size_t)(std::lower_bound(rs->begin(), rs->end(), d1, [](const InRange &r, const uint8_t *v) { return r.i0 < v; }) - rs->begin()) : 0;
-		for (size_t r = hi; r-- > 0 && (*rs)[r].far > d0;) {
-			const InRange &ir = (*rs)[r];
+		const InRange *hi = std::lower_bound(rb, re, d1, [](const InRange &r, const uint8_t *v) { return r.i0 < v; });
+		for (const InRange *rp = hi; rp-- > rb && rp->far > d0;) {
+			const InRange &ir = *rp;
 			if (!(d0 < ir.i1)) continue;
 			const InSpec &is = pl->ins[ir.q];
 			GT *ig = in_gt[ir.q];
@@ -10000,7 +10034,7 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 			if (in_place) {
 				const ggml_tensor *out = cp ? cp->out : o.t;
 				in_place = false;
-				auto er = ok_pairs.equal_range(out);
+				auto er = std::equal_range(ok_pairs.begin(), ok_pairs.end(), std::make_pair(out, (const ggml_tensor *)nullptr), [](const auto &a, const auto &b) { return a.first < b.first; });
 				for (auto e = er.first; e != er.second && !in_place; ++e) in_place = e->second == is.leaf;
 			}
 			if (!in_place) twice = true;

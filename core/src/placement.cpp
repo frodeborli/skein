@@ -280,6 +280,10 @@ struct PPlan {
 	 * that makes the result from that input on that device is compiled knowing it (stage_options(): in_place), so that its plan is laid out
 	 * before the first run as the run will bind it */
 	std::map<int32_t, std::pair<int32_t, std::string>> in_place_in;
+	/* (the run's binding as the last run that found these results as they were: where each input and result is. The same again: the memory the results are written
+	 * into is the same, and the work of finding it (a map of the inputs by address, a map of the pairs, 120 us of a Trainer's step) is not done) */
+	uint64_t in_place_sig = 0;
+	bool in_place_sig_ok = false;
 	/* (widen round 10) per step, a result whose destination at the first run was in a GPU's memory; per input and per target, made by plan_placement() */
 	std::unique_ptr<bool[]> out_away, input_away, host_dev;
 	/* (widen round 11) per program output step: the device of its destination at the first run ("" host memory); per input and per output step:
@@ -2959,10 +2963,22 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 		{   /* (widen round 10) the results this run writes into the memory of its inputs: a plan made for other such results (another
 			 * caller of the same program, compute() instead of computeInto()) is made again */
 			const sk_program *pp = pl->prog;
+			uint64_t sig = 0x9e3779b97f4a7c15ull;
+			{
+				auto fold = [&](const DLManagedTensorVersioned *t) {
+					sig = (sig ^ (t && t->dl_tensor.data ? (uint64_t)(uintptr_t)((const char *)t->dl_tensor.data + t->dl_tensor.byte_offset) : 0)) * 0xc2b2ae3d27d4eb4full;
+					sig = (sig ^ (t ? (uint64_t)(uint32_t)t->dl_tensor.device.device_type << 32 | (uint32_t)t->dl_tensor.device.device_id : ~0ull)) * 0x165667b19e3779f9ull;
+					sig ^= sig >> 29;
+				};
+				for (uint32_t j = 0; j < pp->ninputs; j++) fold(inputs ? inputs[j] : nullptr);
+				for (uint32_t k = 0; outputs && k < pp->noutputs; k++) fold(outputs[k]);
+				sig ^= outputs ? 1 : 0;
+			}
+			const bool known = pl->in_place_sig_ok && pl->in_place_sig == sig;
 			std::unique_ptr<bool[]> ip;
 			std::set<std::string> on;
 			std::map<int32_t, std::pair<int32_t, std::string>> pairs;
-			if (outputs) {
+			if (outputs && !known) {
 				/* (perf2) the name of the last device met: device_name_of() asks every backend for its devices, twice for each result written in
 				 * place (a Trainer's step: some 900 calls, 0.5 ms of every step) */
 				DLDevice named_dev{};
@@ -3003,8 +3019,9 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 				}
 				if (anyw) pl->out_away = std::move(aw);
 			}
-			bool same = !ip == !pl->in_place && on == pl->in_place_on && pairs == pl->in_place_in;
-			for (uint32_t i = 0; same && ip && i < pp->nsteps; i++) same = ip[i] == pl->in_place[i];
+			bool same = known || (!ip == !pl->in_place && on == pl->in_place_on && pairs == pl->in_place_in);
+			for (uint32_t i = 0; !known && same && ip && i < pp->nsteps; i++) same = ip[i] == pl->in_place[i];
+			pl->in_place_sig = sig; pl->in_place_sig_ok = same;
 			if (!same) {
 				if (getenv("SKEIN_PLACE_DEBUG")) { std::string w; for (const std::string &d : on) w += " " + d; fprintf(stderr, "placement: results written into inputs' memory: %s%s%s\n", ip ? "on" : "none", w.c_str(), pl->placed ? " (placed again)" : ""); }
 				pl->in_place = std::move(ip); pl->in_place_on = on; pl->in_place_in = std::move(pairs);

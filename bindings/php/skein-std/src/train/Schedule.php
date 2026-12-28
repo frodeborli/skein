@@ -35,7 +35,8 @@ abstract class Schedule
 
     /**
      * The rate rises in a straight line from 0 to $lr (the peak) over the first $warmup steps, then falls along half a cosine toward 0 at step $steps,
-     * never below $minLr, and stays there (transformers' get_cosine_schedule_with_warmup, with a floor; a LambdaLR)
+     * never below $minLr, and stays there (transformers' get_cosine_schedule_with_warmup, with a floor; a LambdaLR).
+     * The first step (k = 0) has the rate 0, as HF's step / warmup does: that step changes nothing
      */
     public static function warmupCosine(float $lr, int $warmup, int $steps, float $minLr = 0.0): self
     {
