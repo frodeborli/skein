@@ -7390,17 +7390,17 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		int64_t B = qs.dims[0], T = qs.dims[1], Hk = qs.dims[2], dk = qs.dims[3], Hv = vs.dims[2], dv = vs.dims[3];
 		bool l2 = attr_i(s, "l2", 1) != 0;
 		double scale = attr_f(s, "scale", 1.0 / std::sqrt((double)dk));
-		auto norm = [&](ggml_tensor *x) {   /* the decomposition's x * rsqrt(sum(x^2) + 1e-6) as ggml's x / max(|x|, 1e-3): one kernel, the same to
-		                                      * 5e-7 / sum(x^2) relative (within the operation's contract) */
-			return ggml_l2_norm(g, x, 1e-3f);
-		};
+		/* the decomposition's x * rsqrt(sum(x^2) + 1e-6), times f, exactly: rms_norm(x, 1e-6 / dk) / sqrt(dk) (x / sqrt(mean(x^2) + eps)), one kernel
+		 * and a scale (ggml-cuda fuses the two). Not ggml's l2_norm, x / max(|x|, eps): 5e-7 / sum(x^2) relative apart, 7.6e-4 in the logits of
+		 * qwen3_5-tiny, whose keys are small (ModelsTest, the slot decoder against the reference) */
+		auto norm = [&](ggml_tensor *x, double f) { return ggml_scale(g, ggml_rms_norm(g, x, (float)(1e-6 / (double)dk)), (float)(f / std::sqrt((double)dk))); };
+		auto qk = [&](ggml_tensor *x, double f) { return l2 ? norm(x, f) : std::fabs(f - 1.0) > 1e-12 ? ggml_scale(g, x, (float)f) : x; };
 		/* (ternary round 10) ggml-cuda's L2_NORM reads rows apart in memory: q and k (views of the convolution's rows) normalised as they are, not
 		 * copied first (two copy nodes a layer of the 27B's 8-row step) */
 		auto rows_in = [&](ggml_tensor *x) { return l2 && cuda && x->type == GGML_TYPE_F32 && x->nb[0] == 4 ? x : f32(cont(x)); };
 		ggml_tensor *q = rows_in(O(0).t), *k = rows_in(O(1).t);   /* [dk, Hk, T, B] */
-		if (l2) { q = norm(q); k = norm(k); }
-		double fix = scale * std::sqrt((double)dv);   /* ggml scales the output by 1 / sqrt(dv) */
-		if (std::fabs(fix - 1.0) > 1e-12) q = ggml_scale(g, q, (float)fix);
+		const double fix = scale * std::sqrt((double)dv);   /* ggml scales the output by 1 / sqrt(dv) */
+		q = qk(q, fix); k = qk(k, 1.0);
 		[[maybe_unused]] ggml_tensor *q_hk = q, *k_hk = k;   /* ([dk, Hk, T, B]: gdn_slots_own reads the key heads by index) */
 		/* (ternary round 2) key heads tiled over the value heads by the graph (Qwen3.5's GGUF files: q and k each a concat of n copies of the
 		 * same Hk / n heads along the heads, value head j reading key head j mod (Hk / n)) are ggml's own order: ggml gets the Hk / n heads.
@@ -7417,8 +7417,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			const int32_t tq = tiled(s.operands[0]), tk = tiled(s.operands[1]);
 			if (tq >= 0 && tk >= 0 && p->steps[tq].dims[2] == p->steps[tk].dims[2] && v[tq].t && v[tk].t) {
 				q_t = rows_in(v[tq].t); k_t = rows_in(v[tk].t);   /* (ternary round 10: as they are, as q and k above) */
-				if (l2) { q_t = norm(q_t); k_t = norm(k_t); }
-				if (std::fabs(scale * std::sqrt((double)dv) - 1.0) > 1e-12) q_t = ggml_scale(g, q_t, (float)(scale * std::sqrt((double)dv)));
+				q_t = qk(q_t, fix); k_t = qk(k_t, 1.0);
 			}
 		}
 		if (Hv != Hk) {   /* our heads are grouped (key head h / (Hv / Hk)); ggml's would be tiled: repeat each key head in place */

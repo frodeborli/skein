@@ -36,6 +36,21 @@ foreach (['reference', 'ggml'] as $backend) {
     }
 }
 
+foreach (array_unique(array_map(fn($d) => explode(':', $d)[0] . ':0', array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-rpc')))) as $dev) {
+    t("models (regression): qwen3_5-tiny's slot decoder on $dev gives the reference backend's logits within 1e-4 at every step (Float32 products): the gated delta rule's q and k normalised as defined, x * rsqrt(sum(x^2) + 1e-6), not as ggml's x / max(|x|, eps) (7.6e-4 apart on this model's small keys)", function () use ($dev) {
+        $dir = __DIR__ . '/data/qwen3_5-tiny';
+        $exp = json_decode(file_get_contents("$dir/expected.json"), true);
+        $g = new Skein\models\Generator(mload($dir, 'ggml'), 16, ['backend' => 'ggml', 'device' => $dev]);
+        $r = new Skein\models\Generator(mload($dir, 'reference'), 16, ['backend' => 'reference']);
+        $worst = 0.0;
+        foreach ($exp['tokens'] as $t) {
+            $g->step($t, true); $r->step($t, true);
+            foreach (array_map(null, flat($g->logits()), flat($r->logits())) as [$a, $b]) $worst = max($worst, abs($a - $b));
+        }
+        check($worst <= 1e-4, sprintf('largest difference %.2e', $worst));
+    });
+}
+
 t('models: load($dir, Float16) holds the weights in Float16 and computes in Float32 (round 83): greedy tokens as the Float32 model, logits within the weights\' rounding; a model being trained computes in its dtype', function () {
     foreach (['llama-tiny', 'qwen3_5-tiny'] as $name) {
         $dir = __DIR__ . "/data/$name";
