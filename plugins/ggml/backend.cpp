@@ -3998,9 +3998,9 @@ bool Tr::step(uint32_t i)
 					&& s.dims[0] == xs.dims[0] && s.dims[1] == xs.dims[1] && s.dims[2] == xs.dims[2] * k && s.dims[3] == xs.dims[3] * k) {
 					VisOp op;
 					op.kind = VIS_UPSAMPLE; op.N = xs.dims[0]; op.C = xs.dims[1]; op.H = xs.dims[2]; op.W = xs.dims[3]; op.scale = k;
+					ggml_tensor *args[1] = { f32(cont(xt)) };   /* (before the push: f32() of a BFloat16 value pushes its own conversion, and back() was that) */
 					pl->vis_ops.push_back(op);
 					pl->own_ops = true;
-					ggml_tensor *args[1] = { f32(cont(xt)) };
 					dt = v[rs->operands[0]].dt;
 					r = as_dt(ggml_custom_4d(g, GGML_TYPE_F32, ne[0], ne[1], ne[2], ne[3], args, 1, own_op_cpu, 1, &pl->vis_ops.back()), dt);
 					break;
@@ -4323,8 +4323,8 @@ bool Tr::step(uint32_t i)
 				for (VisOp &lo : pl->vis_ops) if ((const void *)&lo == custom_params(lin).userdata && lo.kind == VIS_LINEAR && lo.O == 2 * D) {
 					VisOp op;
 					op.kind = VIS_GEGLU; op.N = lo.N; op.C = lo.C; op.O = lo.O; op.wtype = lo.wtype; op.bias = true; op.sums16 = lo.sums16;
+					ggml_tensor *args[3] = { lin->src[0], lin->src[1], f32(cont(bt)) };   /* (before the push, as erf's) */
 					pl->vis_ops.push_back(op);
-					ggml_tensor *args[3] = { lin->src[0], lin->src[1], f32(cont(bt)) };
 					r = shaped(ggml_custom_4d(g, GGML_TYPE_F32, D, lo.N, 1, 1, args, 3, own_op_cpu, 1, &pl->vis_ops.back()), ne);
 					break;
 				}
@@ -4520,9 +4520,11 @@ bool Tr::step(uint32_t i)
 		if (cuda && !no_own_erf) {
 			VisOp op;
 			op.kind = VIS_ERF; op.N = ggml_nelements(O(0).t);
+			/* (compiler 4) the operand before the push: f32() of a BFloat16 operand pushes its own conversion (own_convert(), VIS_TO_F32), and
+			 * vis_ops.back() was that one: the node ran the conversion of Float32 bytes as if BFloat16 (diffops: erf of a BFloat16 [5, 7], -1.84 for 0.96) */
+			ggml_tensor *args[1] = { cont(f32(O(0).t)) };
 			pl->vis_ops.push_back(op);
 			pl->own_ops = true;
-			ggml_tensor *args[1] = { cont(f32(O(0).t)) };
 			r = as_dt(ggml_custom_4d(g, GGML_TYPE_F32, ne[0], ne[1], ne[2], ne[3], args, 1, own_op_cpu, 1, &pl->vis_ops.back()), dt);
 			break;
 		}
