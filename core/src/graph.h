@@ -402,6 +402,7 @@ struct ResCharges { std::mutex mu; std::vector<std::weak_ptr<ResCharge>> v; };  
 struct ResSite { sk_context *ctx; const sk_graph *g; const void *plan; uint64_t run; DLDevice dev; std::string target; uint64_t run_ns; };
 void residency_note(const ResSite &s, const DLManagedTensorVersioned *const *ins, size_t nin, const DLManagedTensorVersioned *const *outs, size_t nout);
 bool device_of_name(const std::string &name, DLDevice *out);
+SK_API uint64_t residency_room(uint64_t cap, uint64_t weights, uint64_t state, const std::map<const void *, uint64_t> &rows, const std::vector<std::pair<const void *, uint64_t>> &charges);   /* (the arithmetic of the room, tests/core/residency_room.cpp) */
 uint64_t project_promote_room(const sk_graph *g, const std::string &target, std::shared_ptr<ResCharges> *list);   /* (residency) what a host tensor made resident on a device may take under the project's budget */
 bool project_make_room(sk_graph *g);       /* a compile ran out of device memory: an idle model's weights moved off a device (false: none) */
 std::string project_caps(const sk_graph *g);

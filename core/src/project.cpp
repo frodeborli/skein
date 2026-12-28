@@ -1679,19 +1679,29 @@ uint64_t project_promote_room(const sk_graph *g, const std::string &target, std:
 	std::lock_guard<std::mutex> l(p->mu);
 	const uint64_t cap = p->cap(phys);
 	Held h = held_on(p, phys, nullptr);
-	uint64_t promoted = 0;
-	{   /* the promoted tensors alive, those a live graph's state row does not name already (that row counts them in h.state) */
+	std::vector<std::pair<const void *, uint64_t>> charges;
+	{   /* the promoted tensors alive */
 		std::lock_guard<std::mutex> ll((*list)->mu);
 		auto &v = (*list)->v;
 		for (size_t i = 0; i < v.size();) {
 			auto c = v[i].lock();
 			if (!c || !c->alive) { v.erase(v.begin() + (long)i); continue; }
-			if (!h.st.count(c->key)) promoted += c->bytes;
+			charges.push_back({ c->key, c->bytes });
 			i++;
 		}
 	}
-	const uint64_t held = h.weights + h.state + promoted;
-	if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: room on %s: cap %" PRIu64 ", weights %" PRIu64 ", state %" PRIu64 ", promoted not in a row %" PRIu64 "\n", target.c_str(), cap, h.weights, h.state, promoted);
+	const uint64_t room = residency_room(cap, h.weights, h.state, h.st, charges);
+	if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: room on %s: cap %" PRIu64 ", weights %" PRIu64 ", state %" PRIu64 ", %zu promoted: room %" PRIu64 "\n", target.c_str(), cap, h.weights, h.state, charges.size(), room);
+	return room;
+}
+
+/* what a tensor made resident may take of a device under its budget: the cap less the weights and state the project's graphs hold there and the promoted
+ * tensors that no live graph's state row names (a row counts the ones it names in `state` already, by the tensor's device address) */
+uint64_t residency_room(uint64_t cap, uint64_t weights, uint64_t state, const std::map<const void *, uint64_t> &rows, const std::vector<std::pair<const void *, uint64_t>> &charges)
+{
+	uint64_t promoted = 0;
+	for (const auto &c : charges) if (!rows.count(c.first)) promoted += c.second;
+	const uint64_t held = weights + state + promoted;
 	return held >= cap ? 0 : cap - held;
 }
 
