@@ -114,11 +114,13 @@ abstract class Optimizer
     protected function updates(array $params, array $grads): array
     {
         $t = new Input($this->prefix() . '.step', DType::Float32, []);
-        if ($this->clipNorm !== null) {   /* clip_grad_norm_: each gradient's 2-norm (Float32 for narrower dtypes), the 2-norm of those, coef = min(1, max_norm / (norm + 1e-6)) */
+        if ($this->clipNorm !== null) {   /* clip_grad_norm_: the 2-norm of all the gradients (Float32 for narrower dtypes), coef = min(1, max_norm / (norm + 1e-6)) */
             $acc = DType::Float32;
             foreach ($grads as $g) if ($g->dtype === DType::Float64) $acc = DType::Float64;
             $sq = null;
-            foreach ($grads as $g) { $w = new Cast($g, $g->dtype === DType::Float64 ? DType::Float64 : DType::Float32); $s = new Cast(new Sqrt(new Sum($w * $w)), $acc); $sq = $sq === null ? $s * $s : $sq + $s * $s; }
+            /* (compiler 4) the squares summed over every gradient, one square root: torch's norm of the per-tensor norms (foreach_norm) is the
+             * same number. A norm of each, squared again, was two more operations a gradient (153 square roots and products in the chess step) */
+            foreach ($grads as $g) { $w = new Cast($g, $g->dtype === DType::Float64 ? DType::Float64 : DType::Float32); $s = new Cast(new Sum($w * $w), $acc); $sq = $sq === null ? $s : $sq + $s; }
             $coef = new Minimum(new Cast($this->h('max_norm'), $acc) / (new Sqrt($sq) + 1e-6), 1.0);
             foreach ($grads as $n => $g) $grads[$n] = $g * new Cast($coef, $g->dtype);
         }

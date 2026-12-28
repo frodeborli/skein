@@ -750,6 +750,22 @@ template <typename X> __global__ void vis_gelu_grad(const float *dy, const X *x,
 /* (compiler 4) Float32 to BFloat16, rounded to nearest even (as ggml-cuda's copy), four values a thread where x is 16-byte aligned: an autocast
  * product's operand. ggml's element copy (cpy_scalar_contiguous) ran at about a third of the memory's bandwidth: 7.4 ms of the chess step's 34 */
 /* BFloat16 to Float32 (exact), four values a thread where x is 8-byte aligned and y 16-byte: a saved activation's copy widened for its reader */
+/* (compiler 4) VIS_ADAMW: ggml-cuda's opt_step_adamw_f32 (the same operations in the same order) of the gradient g s, the result p's update (not
+ * in place: p is read) */
+__global__ void __launch_bounds__(256) vis_adamw(const float *p, const float *g, float *m, float *v, const float *pr, float *y, int64_t n)
+{
+	const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+	if (i >= n) return;
+	const float alpha = pr[0], beta1 = pr[1], beta2 = pr[2], eps = pr[3], wd = pr[4], beta1h = pr[5], beta2h = pr[6];
+	const float gi = g[i] * pr[7];
+	const float gmi = m[i] * beta1 + gi * (1.0f - beta1);
+	const float gvi = v[i] * beta2 + gi * gi * (1.0f - beta2);
+	m[i] = gmi;
+	v[i] = gvi;
+	const float mh = gmi * beta1h;
+	const float vh = sqrtf(gvi * beta2h) + eps;
+	y[i] = p[i] * (1.0f - alpha * wd) - alpha * mh / vh;
+}
 __global__ void __launch_bounds__(256) vis_to_f32(const nv_bfloat16 *x, float *y, int64_t n, int vec)
 {
 	const int64_t i = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * (vec ? 4 : 1);
@@ -1878,6 +1894,11 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		rc = 0;
 		break;
 	}
+	case VIS_ADAMW:
+		vis_adamw<<<blocks(op->N), 256, 0, ctx->stream()>>>((const float *)t->src[0]->data, (const float *)t->src[1]->data, (float *)t->src[2]->data, (float *)t->src[3]->data,
+			(const float *)t->src[4]->data, (float *)t->data, op->N);
+		rc = 0;
+		break;
 	case VIS_ERF:
 		vis_erf<<<blocks(op->N), 256, 0, ctx->stream()>>>((const float *)t->src[0]->data, (float *)t->data, op->N);
 		rc = 0;

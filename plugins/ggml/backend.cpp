@@ -1294,6 +1294,7 @@ struct Plan {
 	int matmul_views = 0;   /* (widen round 14) the products vision.cu's VIS_MATMUL computes (own_matmul()) */
 	int attn_bf16 = 0, attn_scaled = 0;   /* (compiler 4) the plugin's attention kernels (forward and gradient) in BFloat16 (no scales), and in Float16 with the powers of two of v and dy */
 	int matmul_adds = 0;   /* (compiler 4) adds in a product's epilogue (fuse_matmul_adds()) */
+	int adamw_scaled = 0;   /* (compiler 4) AdamW updates of a scaled gradient by the plugin's kernel (VIS_ADAMW: the clip's coefficient read in the update) */
 	int casts_fused = 0;   /* (compiler 4) the products' BFloat16 casts written by another node that passes over the value (fuse_bf16_casts()) */
 	int matmul_bf16_weights = 0;   /* (widen round 14) of those, the products of a weight the plan's optimizer updates, read as its BFloat16 copy (autocast) */
 	int conv_bf16 = 0;   /* (widen round 13) of those and the conv2d_grads, the ones whose Float32 operands are rounded to BFloat16 in the graph (autocast at 'medium') */
@@ -4036,6 +4037,8 @@ bool Tr::step(uint32_t i)
 			}
 			if (adj) {
 				r = ggml_view_4d(g, b0->view_src, ne[0], ne[1], ne[2], ne[3], b0->nb[1], b0->nb[2], b0->nb[3], b0->view_offs);
+				own_step((int32_t)i);   /* (no work, a view: not a generated kernel's, which copied each part contiguous first and wrote the concat. The
+				                         * chess step with the clip: 36 copies of attention gradients, 2.4 ms) */
 				break;
 			}
 		}
@@ -4453,6 +4456,21 @@ bool Tr::step(uint32_t i)
 				pl->own_ops = true;
 				ggml_tensor *args[1] = { src };
 				r = as_dt(shaped(ggml_custom_4d(g, GGML_TYPE_F32, cols, 1, 1, 1, args, 1, own_op_cpu, 1, &pl->vis_ops.back()), ne), dt);
+				break;
+			}
+			/* (compiler 4) a sum of every element of a large value: its columns of C summed where they lie (VIS_COLSUM, in parts), then those C. One
+			 * row of every element was ggml's SUM_ROWS of one row, one block of threads over the whole value: the clip's norm of each gradient in
+			 * a training step (the chess encoder: 153 of them, 6.7 ms of its 31 ms step) */
+			int64_t nall = ggml_nelements(src), C = 0;
+			for (int64_t c = 1024; c >= 64 && !C; c /= 2) if (nall % c == 0 && nall / c >= 64) C = c;
+			if (cuda && lead == xn && C && ggml_is_contiguous(src)) {
+				VisOp op;
+				op.kind = VIS_COLSUM; op.N = nall / C; op.C = C;
+				pl->vis_ops.push_back(op);
+				pl->own_ops = true;
+				ggml_tensor *args[1] = { src };
+				ggml_tensor *cs = ggml_custom_4d(g, GGML_TYPE_F32, C, 1, 1, 1, args, 1, own_op_cpu, 1, &pl->vis_ops.back());
+				r = as_dt(shaped(ggml_sum_rows(g, cs), ne), dt);
 				break;
 			}
 		}
@@ -6791,7 +6809,32 @@ bool Tr::named(uint32_t i, const sk_step &s)
 	}
 	case SKOP_ADAMW: {   /* OPT_STEP_ADAMW on copies of p, m, v; its parameters [lr, b1, b2, eps, wd, 1 / (1 - b1^t), 1 / (1 - b2^t)] made here from the step t */
 		double lr = attr_f(s, "lr", 1e-3), b1 = attr_f(s, "beta1", 0.9), b2 = attr_f(s, "beta2", 0.999), eps = attr_f(s, "eps", 1e-8), wd = attr_f(s, "weight_decay", 1e-2);
-		ggml_tensor *pc = ggml_cont(g, f32(O(0).t)), *gr = f32(cont(O(1).t)), *mc = ggml_cont(g, f32(O(2).t)), *vc = ggml_cont(g, f32(O(3).t));
+		/* (compiler 4) a gradient scaled by a scalar (g s: the clip's coefficient, every gradient's) and read by nothing else: the update of g by
+		 * the plugin's own kernel, which scales it as it reads it (VIS_ADAMW), as torch's fused AdamW takes the clip's scale (grad_scale). The
+		 * product was a node of its own over each gradient, written and read again */
+		ggml_tensor *scale = nullptr;
+		int32_t gst = s.operands[1], sc_step = -1;
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		if (cuda && !check && uses[gst] == 1) {
+			const sk_step &ms = p->steps[gst];
+			auto scalar = [&](int32_t k) {
+				while (k >= 0 && p->steps[k].kind == SK_STEP_OP && (p->steps[k].op == SKOP_RESHAPE || p->steps[k].op == SKOP_BROADCAST_TO || p->steps[k].op == SKOP_CAST)) {
+					if (p->steps[k].op == SKOP_CAST && !is_floatish(p->steps[k].dtype)) return -1;
+					k = p->steps[k].operands[0];
+				}
+				return k >= 0 && p->steps[k].ndim == 0 && is_floatish(p->steps[k].dtype) ? k : -1;
+			};
+			if (ms.kind == SK_STEP_OP && ms.op == SKOP_MUL && ms.noperands == 2 && ms.dtype == SK_FLOAT32)
+				for (int j = 0; j < 2 && !scale; j++) {
+					const int32_t sc = scalar(ms.operands[j]), x = ms.operands[1 - j];
+					if (sc < 0 || !v[sc].t || !v[x].t || p->steps[x].ndim != p->steps[s.operands[0]].ndim || ggml_nelements(v[x].t) != ggml_nelements(O(0).t)) continue;
+					scale = ggml_reshape_1d(g, f32(cont(v[sc].t)), 1);
+					gst = x; sc_step = sc;
+					own_step(s.operands[1]);   /* (the product is the kernel's) */
+				}
+		}
+#endif
+		ggml_tensor *pc = scale ? f32(cont(O(0).t)) : ggml_cont(g, f32(O(0).t)), *gr = f32(cont(v[gst].t)), *mc = ggml_cont(g, f32(O(2).t)), *vc = ggml_cont(g, f32(O(3).t));
 		ggml_tensor *t = ggml_reshape_1d(g, f32(cont(O(4).t)), 1);
 		int64_t one[4] = { 1, 1, 1, 1 };
 		auto c1 = [&](double x) { return ggml_reshape_1d(g, filled(one, (float)x), 1); };
@@ -6816,6 +6859,22 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			for (ggml_tensor *x : { c1(b1), c1(b2), c1(eps), c1(wd), hat(b1), hat(b2) }) prm = ggml_concat(g, prm, x, 0);
 		}
 		memo = prm;
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		if (scale) {
+			ggml_tensor *&pr8 = adamw_prm[key + "|scale:" + expr_key(sc_step)];
+			if (!pr8 || no_share) pr8 = ggml_concat(g, prm, scale, 0);
+			VisOp op;
+			op.kind = VIS_ADAMW; op.N = ggml_nelements(pc);
+			pl->adamw_scaled++;
+			pl->vis_ops.push_back(op);
+			pl->own_ops = true;
+			ggml_tensor *args[5] = { pc, gr, mc, vc, pr8 };
+			ggml_tensor *r = ggml_custom_4d(g, GGML_TYPE_F32, pc->ne[0], pc->ne[1], pc->ne[2], pc->ne[3], args, 5, own_op_cpu, 1, &pl->vis_ops.back());
+			if (gf) ggml_build_forward_expand(gf, r);   /* (it writes mc and vc where they are: it must run, whichever of them is read) */
+			res[i] = { { r, SK_FLOAT32 }, { mc, SK_FLOAT32 }, { vc, SK_FLOAT32 } };
+			return true;
+		}
+#endif
 		pc->flags |= GGML_TENSOR_FLAG_PARAM;   /* (ggml_opt_step_adamw asks for it; ggml_set_param only takes leaves: pc is our copy) */
 		ggml_tensor *r = ggml_opt_step_adamw(g, pc, gr, mc, vc, prm);
 		if (gf) ggml_build_forward_expand(gf, r);   /* (the step updates pc, mc, vc where they are: it must run, whichever of them is read) */
@@ -11713,8 +11772,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	snprintf(b, sizeof b, "},\"q2s_rows\":\"%lld:%lld\",\"q4k_mma_rows\":\"%lld:%lld\",\"awq_mmq_from\":%lld,\"quant_head\":%s,\"quant_head_sigmas\":%g,\"f16_sums\":%s,\"q4k_mma_sums\":\"%s\",", (long long)pl->q2s_from, (long long)pl->q2s_to, (long long)pl->mma_from, (long long)pl->mma_to,
 		(long long)pl->awq_mmq_from, pl->quant_head ? "true" : "false", (double)pl->quant_head_sigmas, pl->f16_sums ? "true" : "false", pl->q4k_ordered ? "ordered" : "atomic");
 	k += b;
-	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"matmul_views\":%d,\"matmul_bf16_weights\":%d,\"casts_fused\":%d,\"matmul_adds\":%d,\"attn_bf16\":%d,\"attn_scaled\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
-		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->matmul_views, pl->matmul_bf16_weights, pl->casts_fused, pl->matmul_adds, pl->attn_bf16, pl->attn_scaled, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
+	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"matmul_views\":%d,\"matmul_bf16_weights\":%d,\"casts_fused\":%d,\"matmul_adds\":%d,\"adamw_scaled\":%d,\"attn_bf16\":%d,\"attn_scaled\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
+		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->matmul_views, pl->matmul_bf16_weights, pl->casts_fused, pl->matmul_adds, pl->adamw_scaled, pl->attn_bf16, pl->attn_scaled, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
 	k += b;
 	snprintf(b, sizeof b, "\"tanh\":\"%s\",\"slots\":\"%d%d\",\"add_norm\":%s,\"run_graph\":%s,\"map_lookups\":%s,", pl->tanh_own_used ? "own" : "ggml", pl->conv_slots, pl->gdn_slots, pl->add_norm ? "true" : "false", pl->run_graph ? "true" : "false", pl->map_lookups ? "true" : "false");
 	k += b;
