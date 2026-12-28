@@ -446,19 +446,22 @@ void ps_tensor_written(zend_object *tensor)
 }
 
 /* (residency) libskein found this host Tensor read or written by a plan on a device in run after run (sk_residency_take: it went by the data's
- * address, which a new tensor of the same size can have after the old one is freed, a batch every step). So the first time it is only held here
- * (the object stays alive, its address is not given out again), and the run after that, where libskein finds it again, it is the same Tensor: its
+ * address, which a new tensor of the same size can have after the old one is freed, a batch every step). So the first time it is only noted here
+ * (by its Buffer, weakly: a tensor made for one call has a Buffer of its own, and nothing of it stays), and the run after that, where libskein finds it again, it is the same Tensor: its
  * memory becomes the device's (the object stays, its buffer is the device's; PHP reads go through the buffer's host copy). Not a Tensor an
  * expression captured (its plan may read the host memory where it is), not one whose buffer anything else holds (buffers_tensor_rehome() says
  * so), and nothing if the device has no room or no class here: it stays where it is */
 extern zend_object *(*ps_device_object)(const DLDevice *d);
-static HashTable res_pending;   /* by the Tensor's address, in the order held (the oldest goes first); the objects are held */
-static bool res_pending_on;
-static size_t res_pending_cap;   /* twice the tensors one run offers (ps_residency_reserve) */
+static HashTable res_seen;   /* the memory of the Tensors offered once, by the Buffer object it is in, weakly: an entry goes with its Buffer. A Tensor object does not tell a new
+                             * tensor from the old: ext-buffers hands the same pooled object out again for the next view, and the data address is recycled too */
+static bool res_seen_on;
 
-void ps_residency_reserve(size_t n)
+static void res_seen_free(zval *z) { zend_hash_destroy(Z_PTR_P(z)); efree(Z_PTR_P(z)); }
+static HashTable *res_seen_new(void)
 {
-	if (n * 2 > res_pending_cap) res_pending_cap = n * 2;
+	HashTable *h = emalloc(sizeof *h);
+	zend_hash_init(h, 4, NULL, NULL, 0);
+	return h;
 }
 
 static HashTable res_promoted;   /* the Tensors made resident, weakly (by the engine's weak references: gone with the object) */
@@ -473,45 +476,38 @@ void ps_residency_rshutdown(void)
 		zend_hash_destroy(&res_promoted);
 		res_promoted_on = false;
 	}
-	if (res_pending_on) {
-		zval *z;
-		ZEND_HASH_FOREACH_VAL(&res_pending, z) { OBJ_RELEASE((zend_object *)Z_PTR_P(z)); } ZEND_HASH_FOREACH_END();
-		zend_hash_destroy(&res_pending);
-		res_pending_on = false;
+	if (res_seen_on) {
+		zend_ulong k;
+		zend_hash_internal_pointer_reset(&res_seen);
+		while (zend_hash_get_current_key(&res_seen, NULL, &k) == HASH_KEY_IS_LONG) { zend_weakrefs_hash_del(&res_seen, zend_weakref_key_to_object(k)); zend_hash_internal_pointer_reset(&res_seen); }
+		zend_hash_destroy(&res_seen);
+		res_seen_on = false;
 	}
-	res_pending_cap = 0;
 }
 
-/* the first time a tensor is offered it is only held; the second, it is the same object: its device copy is made and the link's time for it measured (the
+/* the first time a tensor is offered it is only noted; the second, it is the same object: its device copy is made and the link's time for it measured (the
  * copy back from the device: the copy up took the device's allocation too, 0.4 ms for 72 bytes, which a run never pays, its memory being the plan's).
  * NULL: not now (held, captured by an expression, no room, no device, the copy threw) */
 static zend_object *res_prepare(zend_object *tensor, const sk_residency *res, uint64_t *ns)
 {
 	zend_object *dev_obj, *there;
 
-	if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: offered %p, %" PRIu64 " bytes, room %" PRIu64 "\n", (void *)tensor, res->bytes, res->room);
+	if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: offered %p (#%u, refs %u), %" PRIu64 " bytes, room %" PRIu64 "\n", (void *)tensor, tensor->handle, GC_REFCOUNT(tensor), res->bytes, res->room);
 	if (zend_hash_index_find(&PSG(leaves), PKEY(tensor)) || (PSG(snapshots_on) && zend_hash_index_find(&PSG(snapshots), PKEY(tensor)))) {
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: not made resident: an expression captured it\n");
 		return NULL;
 	}
-	if (!res_pending_on) { zend_hash_init(&res_pending, 64, NULL, NULL, 0); res_pending_on = true; }
-	if (zend_hash_index_find(&res_pending, (zend_ulong)(uintptr_t)tensor)) {   /* the second time: the same object */
-		zend_hash_index_del(&res_pending, (zend_ulong)(uintptr_t)tensor);
-		OBJ_RELEASE(tensor);
-	} else {   /* the first time: held until libskein finds it again */
-		while (res_pending_cap && zend_hash_num_elements(&res_pending) >= res_pending_cap) {
-			HashPosition pos;
-			zend_ulong k;
-			zend_hash_internal_pointer_reset_ex(&res_pending, &pos);
-			zval *o = zend_hash_get_current_data_ex(&res_pending, &pos);
-			zend_hash_get_current_key_ex(&res_pending, NULL, &k, &pos);
-			OBJ_RELEASE((zend_object *)Z_PTR_P(o));
-			zend_hash_index_del(&res_pending, k);
-		}
-		GC_ADDREF(tensor);
-		zval v;
-		ZVAL_PTR(&v, tensor);
-		zend_hash_index_add_new(&res_pending, (zend_ulong)(uintptr_t)tensor, &v);
+	buffers_tensor_info ti;
+	if (buffers_tensor_get_info(tensor, &ti) == FAILURE) { zend_clear_exception(); return NULL; }
+	if (!res_seen_on) { zend_hash_init(&res_seen, 64, NULL, res_seen_free, 0); res_seen_on = true; }
+	zval *zs = zend_hash_index_find(&res_seen, zend_object_to_weakref_key(ti.buffer));
+	if (!zs) zs = zend_weakrefs_hash_add_ptr(&res_seen, ti.buffer, res_seen_new()) ? zend_hash_index_find(&res_seen, zend_object_to_weakref_key(ti.buffer)) : NULL;
+	if (!zs) return NULL;
+	HashTable *at = Z_PTR_P(zs);
+	if (zend_hash_index_find(at, (zend_ulong)(uintptr_t)ti.data)) {   /* the second time: that memory of that Buffer object, which has lived since */
+		zend_hash_index_del(at, (zend_ulong)(uintptr_t)ti.data);
+	} else {   /* the first time: remembered until libskein finds it again */
+		zend_hash_index_add_empty_element(at, (zend_ulong)(uintptr_t)ti.data);
 		return NULL;
 	}
 	if (res->bytes > res->room) return NULL;   /* the project's budget for that device has no room for it: it stays on the host */
