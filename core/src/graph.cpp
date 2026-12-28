@@ -1035,6 +1035,7 @@ std::vector<std::string> graph_options(const sk_graph *g)
 std::atomic<uint64_t> settings_gen{1};
 std::atomic<int64_t> runs_live{0};
 thread_local bool tl_measuring = false;
+thread_local int64_t tl_runs_here = 0;
 std::atomic<uint64_t> run_starts{0};
 
 /* (round 88) the generation of the settings a graph's options are made of, 0 when they are not only those (a placed graph's options carry its
@@ -2141,13 +2142,36 @@ static bool time_bounds(BackendRec *be, Policy pol, const std::string &device, B
 	std::vector<void *> plans((size_t)n, nullptr);
 	std::vector<std::shared_ptr<Prog>> spec((size_t)n);   /* (a program whose sizes follow from its integers, a reshape to computed sizes: at those sizes, as a plan is made) */
 	std::map<std::string, DLManagedTensorVersioned *> on_dev;
-	/* (an operand of more than 16M elements is not put on the device a second time for a measurement: the device may have no room for it
-	 * beside the model, and the plan's memory was planned without it) */
-	for (int w = 0; w < n && ok; w++) for (size_t q = 0; q < eb[w]->names.size() && ok; q++) {
-		const sk_step &is = eb[w]->prog->p.steps[eb[w]->in_step[q]];
-		int64_t m = 1;
-		for (int a = 0; a < is.ndim; a++) m = is.dims[a] < 0 ? m : m * is.dims[a];
-		if (m > ((int64_t)1 << 24)) { ok = false; fail_at = "an operand of more than 16M elements"; }
+	/* (perf2) what the measurement holds on the device: its inputs (once a name) and, at most, every value of each program (the plans are held
+	 * together). Measured where that fits in half of what is free there now. Until then an operand of more than 16M elements was never
+	 * measured, whatever the device had free: its kernel was kept unmeasured. Where it does not fit the kernel is kept, said why: it holds
+	 * fewer values than its operations, which is what a device short of room needs */
+	{
+		auto bytes = [](const sk_step &st) -> uint64_t {
+			sk_dtype_info di;
+			if (st.dtype < 0 || st.ndim < 0 || sk_dtype_describe((sk_dtype)st.dtype, &di) != SK_OK) { clear_error(); return 0; }
+			double m = 1;
+			for (int a = 0; a < st.ndim; a++) m *= st.dims[a] > 0 ? (double)st.dims[a] : 1;
+			return (uint64_t)std::min(m * (double)(di.size ? di.size : 1), 1e18);
+		};
+		uint64_t need = 0;
+		std::set<std::string> seen;
+		for (int w = 0; w < n; w++) {
+			const sk_program &pp = eb[w]->prog->p;
+			std::set<uint32_t> ins;
+			for (size_t q = 0; q < eb[w]->names.size(); q++) {
+				ins.insert(eb[w]->in_step[q]);
+				if (seen.insert(eb[w]->names[q]).second) need += bytes(pp.steps[eb[w]->in_step[q]]);
+			}
+			for (uint32_t k = 0; k < pp.nsteps; k++) if (!ins.count(k) && pp.steps[k].kind == SK_STEP_OP) need += bytes(pp.steps[k]);
+		}
+		uint64_t room = device_room(be, device.c_str(), true).free_now;
+		if (!room) { const uint64_t left = host_memory_left(false); room = left == UINT64_MAX ? 0 : left; }   /* (a device of host memory: what the process may still take) */
+		if (room && need > room / 2) {
+			char m[160];
+			snprintf(m, sizeof m, "the measurement would hold %.0f MB, more than half of the %.0f MB free on the device", need / 1e6, room / 1e6);
+			ok = false; fail_at = m;
+		}
 	}
 	std::string dopt = "device=\"" + device + "\"";
 	const char *ov[1] = { dopt.c_str() };
@@ -2167,7 +2191,7 @@ static bool time_bounds(BackendRec *be, Policy pol, const std::string &device, B
 		sk_dtype_info di;
 		int64_t m = 1, shape[MAX_NDIM];
 		for (int a = 0; a < is.ndim; a++) { shape[a] = is.dims[a]; m *= is.dims[a]; }
-		if (is.dtype < 0 || is.ndim < 0 || m < 0 || m > ((int64_t)1 << 24) || sk_dtype_describe((sk_dtype)is.dtype, &di) != SK_OK || !di.size) { ok = false; fail_at = "an operand's type"; break; }
+		if (is.dtype < 0 || is.ndim < 0 || m < 0 || sk_dtype_describe((sk_dtype)is.dtype, &di) != SK_OK || !di.size) { ok = false; fail_at = "an operand's type"; break; }
 		std::vector<uint8_t> host((size_t)m * di.size + 8, 0);
 		const float one = 1.0f;
 		sk_convert(SK_FLOAT32, &one, 0, (sk_dtype)is.dtype, host.data(), 1, m);
@@ -2192,6 +2216,7 @@ static bool time_bounds(BackendRec *be, Policy pol, const std::string &device, B
 	};
 	for (int r = 0; r < 4 && ok; r++) for (int w = 0; w < n; w++) if (run(w) < 0) ok = false;
 	std::vector<std::vector<double>> t((size_t)n);
+	const auto m0 = std::chrono::steady_clock::now();
 	for (int r = 0; r < 96 && ok; r++) {
 		for (int w = 0; w < n; w++) { double us = run(w); if (us < 0) ok = false; t[w].push_back(us); }
 		if (ok && (r + 1) % 16 == 0) {
@@ -2199,6 +2224,9 @@ static bool time_bounds(BackendRec *be, Policy pol, const std::string &device, B
 			for (int w = 0; w < n; w++) l.push_back(kcost_least(t[w]));
 			std::sort(l.begin(), l.end());
 			if (n < 2 || l[1] > 1.15 * l[0]) break;
+			/* (perf2) bounded in time: past a tenth of a second the least of 16 runs or more each stands (large operands, now measured too:
+			 * a run of milliseconds varies by less than its own length tells apart) */
+			if (std::chrono::steady_clock::now() - m0 > std::chrono::milliseconds(100)) break;
 		}
 	}
 	for (int w = 0; w < n; w++) least[w] = ok ? kcost_least(t[w]) : 0;

@@ -696,7 +696,10 @@ static void job_collect(sk_job *j)
 		sk_status st;
 
 		for (auto &o : j->outs) o = nullptr;
+		const int64_t own = j->live_counted ? 1 : 0;
+		tl_runs_here += own;
 		st = run_sync(j->rp, j->into.empty() ? nullptr : j->dst.data(), j->outs.data(), &wrote);
+		tl_runs_here -= own;
 		if (st != SK_OK) { set_failed(j, st, last_error()->message, last_error()->detail); return; }
 		if (!wrote) for (auto &d : j->dst) d = nullptr;
 		for (size_t k = 0; k < j->outs.size(); k++) if (j->outs[k] && j->outs[k] == j->dst[k]) j->outs[k] = nullptr;
@@ -1894,7 +1897,10 @@ static sk_status run_start(sk_job *j)
 		}
 		/* synchronously: the job is done when sk_run returns */
 		bool wrote = false;
+		const int64_t own = j->live_counted ? 1 : 0;   /* (perf2: a compile inside it is not beside other work, CompilingInRun) */
+		tl_runs_here += own;
 		st = run_sync(j->rp, j->into.empty() ? nullptr : j->dst.data(), j->outs.data(), &wrote);
+		tl_runs_here -= own;
 		if (Batcher *bb = hold ? hold.get() : j->bat.get()) { std::lock_guard<std::recursive_mutex> bl(bb->mu); int64_t t = now_ns(); bb->record(j->pass_rows, j->pass_tokens, j->t_start, t); bb->last_end = t; }
 		if (j->lease.p) lease_end(j->lease, g);
 		j->finished = true;

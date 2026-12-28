@@ -403,6 +403,16 @@ extern std::atomic<uint64_t> run_starts;
 /* (compiler 4, item ii) this thread is timing a kernel or an attention (kernel_measure(), attention_measure()): the runs it starts are the measurement's
  * own, not other work beside it (run_start() counts them in neither) */
 extern thread_local bool tl_measuring;
+/* (perf2) the live runs this thread runs synchronously (run.cpp run_start()). A run that compiles its plan inside itself (a placement's stages,
+ * made by the placement's first run) does not use a device meanwhile: it is not live for that while (CompilingInRun), so that the kernels the
+ * compile forms are measured for the plan it makes. Counted live, it kept every one of them unmeasured, queued for the compile thread, whose
+ * answer only a later plan reads (a Trainer's step on one GPU: all its kernels, for the whole training) */
+extern thread_local int64_t tl_runs_here;
+struct CompilingInRun {
+	int64_t n = tl_runs_here;
+	CompilingInRun() { runs_live -= n; }
+	~CompilingInRun() { runs_live += n; }
+};
 void timing_stop();                       /* (compiler 4, item ii) no measurement begins from now on, and one under way has ended (sk_shutdown(), exit) */
 void devices_rpc_env();                   /* SKEIN_DEVICES' rpc:// servers into SKEIN_GGML_RPC, before the plugins load */   /* the policy settings of the project g runs in, "key=value" (round 60) */
 

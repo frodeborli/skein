@@ -2873,7 +2873,8 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 			}
 		}
 		if (!need && pl->dims.empty() && !p->ndim_ranges && observed_extent(p, inputs) > pl->planned_extent) need = true;
-		if (need && (st = make_placement(pl, inputs, scalars)) != SK_OK) return st;
+		if (need) { CompilingInRun cr; st = make_placement(pl, inputs, scalars); }
+		if (need && st != SK_OK) return st;
 		if (need && !pl->replay.empty()) {   /* (round 99) a recorded plan replayed: the stages it had, on the same targets */
 			skj *d = skj_parse(placement_record(pl, nullptr, nullptr).c_str());
 			std::string now = d ? skj_json(skj_get(d, "stages"), nullptr) : "";
