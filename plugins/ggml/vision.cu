@@ -750,8 +750,8 @@ template <typename X> __global__ void vis_gelu_grad(const float *dy, const X *x,
 /* (compiler 4) Float32 to BFloat16, rounded to nearest even (as ggml-cuda's copy), four values a thread where x is 16-byte aligned: an autocast
  * product's operand. ggml's element copy (cpy_scalar_contiguous) ran at about a third of the memory's bandwidth: 7.4 ms of the chess step's 34 */
 /* BFloat16 to Float32 (exact), four values a thread where x is 8-byte aligned and y 16-byte: a saved activation's copy widened for its reader */
-/* (compiler 4) VIS_ADAMW: ggml-cuda's opt_step_adamw_f32 (the same operations in the same order) of the gradient g s, the result p's update (not
- * in place: p is read) */
+/* (compiler 4) VIS_ADAMW: ggml-cuda's opt_step_adamw_f32 (the same operations in the same order) of the gradient g s, the result p's update (in
+ * place: y is p, each element read before it is written) */
 __global__ void __launch_bounds__(256) vis_adamw(const float *p, const float *g, float *m, float *v, const float *pr, float *y, int64_t n)
 {
 	const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;

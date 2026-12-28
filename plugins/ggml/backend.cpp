@@ -6835,7 +6835,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				}
 		}
 #endif
-		ggml_tensor *pc = scale ? f32(cont(O(0).t)) : ggml_cont(g, f32(O(0).t)), *gr = f32(cont(v[gst].t)), *mc = ggml_cont(g, f32(O(2).t)), *vc = ggml_cont(g, f32(O(3).t));
+		ggml_tensor *pc = ggml_cont(g, f32(O(0).t)), *gr = f32(cont(v[gst].t)), *mc = ggml_cont(g, f32(O(2).t)), *vc = ggml_cont(g, f32(O(3).t));
 		ggml_tensor *t = ggml_reshape_1d(g, f32(cont(O(4).t)), 1);
 		int64_t one[4] = { 1, 1, 1, 1 };
 		auto c1 = [&](double x) { return ggml_reshape_1d(g, filled(one, (float)x), 1); };
@@ -6869,8 +6869,10 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			pl->adamw_scaled++;
 			pl->vis_ops.push_back(op);
 			pl->own_ops = true;
-			ggml_tensor *args[5] = { pc, gr, mc, vc, pr8 };
-			ggml_tensor *r = ggml_custom_4d(g, GGML_TYPE_F32, pc->ne[0], pc->ne[1], pc->ne[2], pc->ne[3], args, 5, own_op_cpu, 1, &pl->vis_ops.back());
+			/* (in place on p's copy, as ggml's AdamW: the copy is the input's memory for the run, set_state_pairs(). As a result of its own the
+			 * new weights were copied into the parameters after every run: 153 copies, 162 MB, of the chess step with the clip) */
+			ggml_tensor *args[4] = { gr, mc, vc, pr8 };
+			ggml_tensor *r = ggml_custom_inplace(g, pc, args, 4, own_op_cpu, 1, &pl->vis_ops.back());
 			if (gf) ggml_build_forward_expand(gf, r);   /* (it writes mc and vc where they are: it must run, whichever of them is read) */
 			res[i] = { { r, SK_FLOAT32 }, { mc, SK_FLOAT32 }, { vc, SK_FLOAT32 } };
 			return true;
