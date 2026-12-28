@@ -300,6 +300,10 @@ struct sk_graph {
 	std::vector<std::tuple<const char *, int32_t, int32_t>> in_place_key;   /* (ternary round 6) the inputs' and destinations' memory that last_in_place was found from */
 	std::shared_ptr<sk::Compiled> last_placed; /* the placement of the last run when it is made per shape (placement_specialises()), and its input names */
 	std::vector<std::string> last_placed_names;
+	std::vector<std::vector<int64_t>> pipe_at;  /* (backlog sprint) its pipeline's placement (pipeline_split()): the sizes of the program's inputs it was
+	                                            * planned at (one row), dtype bits 0 where an input was not given; placement() with no inputs reports
+	                                            * that plan at them (its runs go through the stages' graphs, which record nothing here). Empty: none */
+	std::vector<DLDataType> pipe_dt;
 	std::shared_ptr<sk::BatchInfo> batch;      /* batch_info(): computed on first use */
 	std::shared_ptr<sk::Batcher> batcher;      /* run.cpp: dynamic batching of concurrent runs */
 	std::mutex bp_mu;                          /* (round 85) batch_policy()'s last answer, by the options it was resolved from */

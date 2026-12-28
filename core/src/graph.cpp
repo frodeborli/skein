@@ -3814,7 +3814,7 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 		std::shared_ptr<Compiled> c = specialised(g, b, be, rp);
 		if (!c) return last_status();
 		rp.c = c;
-		if (be == &placer_rec) { g->last_placed = c; g->last_placed_names = front_names(c.get(), b->names); }
+		if (be == &placer_rec) { g->last_placed = c; g->last_placed_names = front_names(c.get(), b->names); g->pipe_at.clear(); g->pipe_dt.clear(); }
 	} else if (!rp.c || (be == &placer_rec && !det && b->caps != project_caps(g))) {   /* (placed: made again when the project's budgets changed; not
 		                                                                                * when deterministic, round 99: its plan is fixed once made) */
 		b->caps = project_caps(g);
@@ -4442,6 +4442,9 @@ bool pipeline_split(sk_graph *g, const sk_binding *inputs, size_t n, Pipeline &p
 	std::vector<int32_t> step_stage;
 	std::vector<SplitStage> ss;
 	sk_status pst = placement_split(c->plan, ins.data(), step_stage, ss);
+	std::vector<std::vector<int64_t>> sizes(ins.size());   /* (what placement() of g reports once its stages run: this plan at these sizes) */
+	std::vector<DLDataType> at_dt(ins.size(), DLDataType{ 0, 0, 0 });
+	for (size_t i = 0; i < ins.size(); i++) if (ins[i]) { sizes[i].assign(ins[i]->dl_tensor.shape, ins[i]->dl_tensor.shape + ins[i]->dl_tensor.ndim); at_dt[i] = ins[i]->dl_tensor.dtype; }
 	for (DLManagedTensorVersioned *v : shapes) v->deleter(v);
 	if (pst != SK_OK) {
 		pl.why = std::string("the placement: ") + last_error()->message;
@@ -4529,6 +4532,11 @@ bool pipeline_split(sk_graph *g, const sk_binding *inputs, size_t n, Pipeline &p
 	for (int s = 0; s < S; s++) if (made[s]) { at[s] = pl.st.size(); made[s]->stage = (int)pl.st.size(); pl.st.push_back(PStage{ made[s], true, ss[s].device }); }
 	for (auto &lr : pl.last_reader) lr.second = at[lr.second];
 	if (pl.st.empty()) { pl.why = "no stage computes anything"; return true; }
+	/* (backlog sprint) g's runs go through its stages' graphs, which are not placed: nothing recorded the placement they use, and placement() of g
+	 * with no inputs planned the program afresh at unknown sizes (reference:cpu, while the stages ran on ggml-cuda:0) */
+	g->pipe_at = std::move(sizes);
+	g->pipe_dt = std::move(at_dt);
+	g->last_placed.reset();
 	return true;
 }
 
@@ -5141,17 +5149,31 @@ SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, 
 			else if (inputs[k].value.kind == SK_OPERAND_EXPR && inputs[k].value.u.expr && inputs[k].value.u.expr->op == OP_TENSOR) ins[i] = inputs[k].value.u.expr->tensor;   /* (a binding's tensor as an expression: its sizes) */
 		}
 	}
+	/* (backlog sprint) a graph whose runs went through its pipeline, asked with no inputs: the pipeline's placement, at the sizes it was planned at
+	 * (shapes only: never read) */
+	std::vector<DLManagedTensorVersioned> pipe(g->pipe_at.size());
+	const bool at_pipe = !n && !ninto && g->pipe_at.size() == ins.size() && !ins.empty();
+	for (size_t i = 0; at_pipe && i < ins.size(); i++) {
+		if (g->pipe_dt[i].bits == 0) continue;
+		pipe[i] = DLManagedTensorVersioned{};
+		pipe[i].dl_tensor.device = DLDevice{ kDLCPU, 0 };
+		pipe[i].dl_tensor.dtype = g->pipe_dt[i];
+		pipe[i].dl_tensor.ndim = (int32_t)g->pipe_at[i].size();
+		pipe[i].dl_tensor.shape = g->pipe_at[i].data();
+		ins[i] = &pipe[i];
+	}
+	const bool given = n || at_pipe;   /* (sizes known: given, or the pipeline's) */
 	/* (compiler round 17) a graph placed for each shape, asked with inputs of a shape it has run with: that run's plan, with what its stages
 	 * measured. The report was of the program with its sizes unknown, a plan no run uses: its memory a guess, no runs, and under a host
 	 * limit it was refused for the memory the running plan itself holds */
 	std::shared_ptr<Compiled> c;
-	if (n && !ninto && b->spec_sread_known && std::find(ins.begin(), ins.end(), nullptr) == ins.end()) {
+	if (given && !ninto && b->spec_sread_known && std::find(ins.begin(), ins.end(), nullptr) == ins.end()) {
 		auto it = b->spec.find(spec_signature(b, ins, b->spec_sread));
 		if (it != b->spec.end() && it->second->be == &placer_rec) c = it->second;
 	}
 	/* (cleanup) a placement of one target, asked with every input: planned at their sizes, as its runs are (placement_specialises()) and as the
 	 * one-device compile it stands for is, with that compile's lookup front */
-	if (!c && n && one_target(opts).size() && has_symbolic(b->prog->p) && placement_specialises(opts) && std::find(ins.begin(), ins.end(), nullptr) == ins.end()) {
+	if (!c && given && one_target(opts).size() && has_symbolic(b->prog->p) && placement_specialises(opts) && std::find(ins.begin(), ins.end(), nullptr) == ins.end()) {
 		std::string sig = "report:";
 		for (const DLManagedTensorVersioned *t : ins) { for (int a = 0; a < t->dl_tensor.ndim; a++) sig += std::to_string(t->dl_tensor.shape[a]) + ","; sig += ";"; }
 		std::shared_ptr<Prog> sp = prog_specialised(b, [&](const sk_step &s, int a) -> int64_t { const DLManagedTensorVersioned *t = ins[s.index]; return t && a < t->dl_tensor.ndim ? t->dl_tensor.shape[a] : -1; }, nullptr);
@@ -5184,7 +5206,7 @@ SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, 
 		else { clear_error(); for (int32_t k : map) fins.push_back(k >= 0 && (size_t)k < ins.size() ? ins[k] : nullptr); }
 		fat = at_front(ip_at);
 	}
-	const DLManagedTensorVersioned *const *pins = !n ? nullptr : c->front ? fins.data() : ins.data();
+	const DLManagedTensorVersioned *const *pins = !given ? nullptr : c->front ? fins.data() : ins.data();
 	std::string json;
 	bool last_ip = ninto;
 	if (!ninto) {   /* (the last run's answer, copied: a run writes it under hit_mu, item ii) */
