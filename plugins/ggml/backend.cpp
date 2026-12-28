@@ -4306,7 +4306,16 @@ bool Tr::step(uint32_t i)
 			q = select(eq0(b), filled(ne, 0.0f), q, ne);
 		}
 		r = s.op == SKOP_FLOOR_DIVIDE ? q : ggml_sub(g, a, ggml_mul(g, q, b));
-		if (s.op == SKOP_FMOD) r = ggml_sub(g, r, ggml_mul(g, ggml_step(g, ggml_neg(g, ggml_mul(g, r, a))), b));   /* (fmod: the dividend's sign; r - b where r and a differ) */
+		if (s.op == SKOP_FMOD && ints) r = ggml_sub(g, r, ggml_mul(g, ggml_step(g, ggml_neg(g, ggml_mul(g, r, a))), b));   /* (fmod: the dividend's sign; r - b where r and a differ) */
+		if (s.op == SKOP_FMOD && !ints) {
+			/* (compiler 4) of floats: fmod(|a|, |b|) with a's sign, |a| - floor(|a| / |b|) |b| (+ |b| where rounding |a| / |b| took the
+			 * quotient past). From the floored remainder, r - b where a and b differ cancelled: fmod(-0.0199, 3) was 3 - 0.0199 - 3, wrong in
+			 * its last 17 bits (tests/ggml/fmod_floats.phpt); a |a| < |b| is a itself now, as C's fmod */
+			ggml_tensor *aa = ggml_abs(g, a), *ab = ggml_abs(g, b);
+			ggml_tensor *rm = ggml_sub(g, aa, ggml_mul(g, ggml_floor(g, ggml_div(g, aa, ab)), ab));   /* fmod(|a|, |b|) */
+			rm = ggml_add(g, rm, ggml_mul(g, ggml_step(g, ggml_neg(g, rm)), ab));
+			r = select(eq0(a), a, ggml_mul(g, rm, ggml_sgn(g, a)), ne);   /* (a's sign; a zero a itself: -0 stays -0) */
+		}
 		if (ints && s.op == SKOP_FMOD && (!check || pl->step_ws)) bad.push_back({ ggml_sum(g, eq0(b)), SK_MSG_MODULO_BY_ZERO, true });   /* (an error after the run, ext-buffers' rule) */
 		if (ints && s.op != SKOP_FLOOR_DIVIDE) r = select(eq0(b), filled(ne, 0.0f), r, ne);
 		if (!ints) {   /* (NumPy's divmod where an operand is infinite: x // ±inf is 0, or -1 where the signs differ, and x % ±inf x, or b where they
