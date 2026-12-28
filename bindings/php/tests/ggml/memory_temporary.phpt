@@ -14,9 +14,11 @@ use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, MatMul, Exp, Project};
 $K = 4096;
 $W = Buffer::fromString(str_repeat(pack('f', 0.25), $K * $K))->view(DType::Float32, [$K, $K]);   // 64 MB
-// n rows of 16 KB: bounded at 2^22 rows (64 GB a value: the input, its Exp and the product's 192 GB, more than any card's; at 2^20
-// rows black's 96 GB held the three values once a Float32 product was no longer charged 32 GB of conversions ggml-cuda does not make), run at 16
-$g = (new Graph(['y' => new MatMul(new Exp(new Input('x', DType::Float32, ['n', $K])), $W)]))->withDimensions(['n' => [1, 16, 2 ** 22]]);
+// n rows of 16 KB, bounded so that one value alone is twice the largest card's memory (the input, its Exp and the product: more than any
+// card holds, whatever the card; a fixed 2^20 rows was held by black's 96 GB once a Float32 product no longer counted conversions ggml-cuda does not make), run at 16
+$card = max(array_map(fn($d) => $d['memory_bytes'], array_filter(Skein\devices(), fn($d) => $d['backend'] === 'ggml' && !$d['host_accessible'])));
+$bound = 1 << (int)ceil(log(2 * $card / ($K * 4), 2));
+$g = (new Graph(['y' => new MatMul(new Exp(new Input('x', DType::Float32, ['n', $K])), $W)]))->withDimensions(['n' => [1, 16, $bound]]);
 $in = ['x' => Buffer::fromString(str_repeat(pack('f', 0.0), $K * 16))->view(DType::Float32, [16, $K])];
 $mb = fn($b) => round($b / 1048576);
 $gb = 1 << 30;
