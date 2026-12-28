@@ -1199,7 +1199,34 @@ int autocast_level(const sk_graph *g)
 	std::vector<std::string> o = graph_options(g, false);
 	Policy pol;
 	if (!resolve_policy(g->ctx, o, pol)) { clear_error(); return 0; }
-	return pol.prec <= SK_PRECISION_MEDIUM ? 1 : 0;
+	if (pol.prec > SK_PRECISION_MEDIUM) return 0;
+	/* (torch's autocast is per device type, off on the CPU unless asked for) not where the graph runs on a CPU: the device it names, or a backend
+	 * that has no other. On ggml-cpu the BFloat16 values were rounding: control.phpt's while_loop 0.00094 off, grad.phpt's attention 0.0059 */
+	/* (a placed graph: the devices its option lists; all of them CPUs, as a step given ggml-cpu alone: placement_widened_weights.phpt counted the
+	 * weights' BFloat16 copies as weights of their own) */
+	for (const std::string &op : o) if (!op.compare(0, 8, "devices=")) {
+		const std::string v = op.substr(8);
+		bool cpu = false, other = false;
+		for (size_t i = 0; i < backend_count(); i++) {
+			const sk_backend_device *ds = nullptr;
+			size_t n = 0;
+			if (backend_devices(backend_at(i), &ds, &n) != SK_OK) { clear_error(); continue; }
+			for (size_t j = 0; j < n; j++) if (ds[j].name && v.find(ds[j].name) != std::string::npos) (ds[j].kind == SK_DEVICE_KIND_CPU ? cpu : other) = true;
+		}
+		if (cpu && !other) return 0;
+	}
+	if (BackendRec *be = backend_find(g->backend.c_str())) {
+		const sk_backend_device *ds = nullptr;
+		size_t n = 0;
+		if (backend_devices(be, &ds, &n) != SK_OK) { clear_error(); return 1; }
+		bool other = false;
+		for (size_t i = 0; i < n; i++) {
+			if (!pol.device.empty() && ds[i].name && pol.device == ds[i].name) return ds[i].kind == SK_DEVICE_KIND_CPU ? 0 : 1;
+			other = other || ds[i].kind != SK_DEVICE_KIND_CPU;
+		}
+		if (!other) return 0;
+	}
+	return 1;
 }
 
 /* how sk_run batches g's runs: coalescing on (batching 'dynamic' and not deterministic: a run's numerics would depend on its company), rows and tokens
