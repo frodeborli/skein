@@ -748,9 +748,9 @@ typedef struct sk_residency {
 	uint64_t token;   /* for sk_residency_charge() */
 } sk_residency;
 /* The tensor was made resident: the project counts its bytes on that device (they reduce the room of the next promotion and of the project's graphs)
- * until sk_residency_release(charge) is called, which the tensor's storage does when it is freed (buffers_buffer_on_release): from whichever thread
+ * until sk_residency_release(charge) is called (a graph's state row that names the same tensor counts it, and then it is counted once), which the tensor's storage does when it is freed (buffers_buffer_on_release): from whichever thread
  * frees it, it is one atomic subtraction. NULL: the token is gone (nothing to count) */
-SK_API void *sk_residency_charge(uint64_t token);
+SK_API void *sk_residency_charge(uint64_t token, const void *key);   /* key: the tensor's data address on the device (the address a graph's state row names it by) */
 SK_API void sk_residency_release(void *charge);
 SK_API size_t sk_residency_take(sk_context *ctx, const DLManagedTensorVersioned *const *tensors, size_t n, sk_residency *out);
 SK_API sk_status sk_tensor_ready(sk_context *ctx, const DLManagedTensorVersioned *t, sk_waitable *out);

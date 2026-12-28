@@ -4018,10 +4018,9 @@ static sk_status run_reference(RunPrep &rp, DLManagedTensorVersioned **outs)
  * knows the tensor's object) the device it should move to. Nothing is moved here: the caller's buffer is the caller's. */
 namespace {
 struct ResEntry { const void *plan; uint64_t run; int streak; sk_context *ctx; };
-struct ResPromo { uintptr_t p; sk_context *ctx; sk_residency r; std::shared_ptr<std::atomic<uint64_t>> ctr; };
-std::map<uint64_t, std::pair<std::shared_ptr<std::atomic<uint64_t>>, uint64_t>> res_tokens;   /* handed out by sk_residency_take(): the project's count and the bytes, until charged */
+struct ResPromo { uintptr_t p; sk_context *ctx; sk_residency r; std::shared_ptr<ResCharges> ctr; };
+std::map<uint64_t, std::pair<std::shared_ptr<ResCharges>, uint64_t>> res_tokens;   /* handed out by sk_residency_take(): the project's count and the bytes, until charged */
 uint64_t res_next_token = 1;
-struct ResCharge { std::shared_ptr<std::atomic<uint64_t>> ctr; uint64_t bytes; };
 std::mutex res_mu;
 std::unordered_map<uintptr_t, ResEntry> res_ledger;
 std::unordered_map<const void *, uint64_t> res_graph_runs;   /* runs noted per graph: plans of one structure are shared by graphs, so a plan's own count is not a graph's runs */
@@ -4067,7 +4066,7 @@ void residency_note(const ResSite &s, const DLManagedTensorVersioned *const *ins
 		for (size_t i = 0; i < nout; i++) note(outs[i], 2);   /* (a destination is read back: its crossing is the other way) */
 	}
 	for (uintptr_t p : flagged) {   /* (the room the project gives it, asked without the ledger's lock: it takes the project's) */
-		std::shared_ptr<std::atomic<uint64_t>> ctr;
+		std::shared_ptr<ResCharges> ctr;
 		const uint64_t room = project_promote_room(s.g, s.target, &ctr);
 		std::lock_guard<std::mutex> l(res_mu);
 		for (ResPromo &q : res_promos) if (q.p == p && q.ctx == s.ctx && !q.ctr) { q.r.room = room; q.ctr = ctr; }
@@ -4084,21 +4083,28 @@ bool device_of_name(const std::string &name, DLDevice *out)
 	}
 	return false;
 }
-extern "C" SK_API void *sk_residency_charge(uint64_t token)
+extern "C" SK_API void *sk_residency_charge(uint64_t token, const void *key)
 {
-	std::lock_guard<std::mutex> l(res_mu);
-	auto it = res_tokens.find(token);
-	if (it == res_tokens.end()) return nullptr;
-	ResCharge *c = new ResCharge{ it->second.first, it->second.second };
-	res_tokens.erase(it);
-	*c->ctr += c->bytes;
+	std::shared_ptr<ResCharges> list;
+	uint64_t bytes;
+	{
+		std::lock_guard<std::mutex> l(res_mu);
+		auto it = res_tokens.find(token);
+		if (it == res_tokens.end()) return nullptr;
+		list = it->second.first;
+		bytes = it->second.second;
+		res_tokens.erase(it);
+	}
+	auto *c = new std::shared_ptr<ResCharge>(new ResCharge{ bytes, key });
+	std::lock_guard<std::mutex> l(list->mu);
+	list->v.push_back(*c);
 	return c;
 }
 extern "C" SK_API void sk_residency_release(void *charge)
 {
-	ResCharge *c = (ResCharge *)charge;
+	auto *c = (std::shared_ptr<ResCharge> *)charge;
 	if (!c) return;
-	*c->ctr -= c->bytes;
+	(*c)->alive = false;   /* (one atomic store: the storage is being freed, on any thread) */
 	delete c;
 }
 extern "C" SK_API size_t sk_residency_take(sk_context *ctx, const DLManagedTensorVersioned *const *tensors, size_t n, sk_residency *out)

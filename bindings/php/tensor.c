@@ -488,8 +488,9 @@ void ps_tensor_promote(zend_object *tensor, const sk_residency *res)
 	if (up_ns * (uint64_t)res->directions * 16 >= res->run_ns && buffers_tensor_rehome(tensor, there) == SUCCESS) {
 		/* (the project counts it on that device until the storage is freed, whoever frees it) */
 		buffers_tensor_info ti;
-		void *charge = sk_residency_charge(res->token);
-		if (charge && (buffers_tensor_get_info(tensor, &ti) == FAILURE || buffers_buffer_on_release(ti.buffer, sk_residency_release, charge) == FAILURE)) {
+		if (buffers_tensor_get_info(tensor, &ti) == FAILURE) { zend_clear_exception(); OBJ_RELEASE(there); return; }
+		void *charge = sk_residency_charge(res->token, ti.data);
+		if (charge && buffers_buffer_on_release(ti.buffer, sk_residency_release, charge) == FAILURE) {
 			zend_clear_exception();
 			sk_residency_release(charge);
 		}
