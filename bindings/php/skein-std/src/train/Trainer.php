@@ -123,12 +123,9 @@ final class Trainer
             if ($lost = self::onlyThroughCallbacks($model, $this->parameters))
                 trigger_error('Trainer: the Parameters ' . implode(', ', $lost) . ' reach the model\'s output only through a callback: gradients stop there, so they would never learn (build that part as a stage of the chain, $this->f() instead of $this->f(...))', E_USER_WARNING);
         }
-        /* (widen round 5) a step on one device keeps the Parameters there: in host memory they went to the device and back with every step
-         * (the optimizer's state follows its value: Optimizer::state(); over several devices it then goes where the plan reads it, at the
-         * first step: settle()). (widen round 10) A CausalLM's values are made on that device, and a
-         * value on another device of the same backend is moved too: made by the default project they were on the first GPU, and only the
-         * class of the device was compared, so a step given ggml-cpu alone kept them and the optimizer's state on ggml-cuda:0 ("no memory on
-         * ggml-cuda:0") */
+        /* a step on one device: libskein makes the Parameters, the weights and the optimizer's state the step reads and writes resident on that
+         * device by itself, by what the crossing costs (docs/design/residency.md); nothing here moves them. Over several devices the optimizer's
+         * state goes where the plan reads it, at the first step: settle(). A CausalLM is made by a project on that device */
         $names = isset($this->options['devices']) ? (array_is_list($this->options['devices']) ? $this->options['devices'] : array_keys($this->options['devices'])) : [];
         [$b1, $d1] = isset($this->options['device']) ? [$this->backend, $this->options['device']] : (count($names) === 1 ? explode(':', $names[0], 2) + [1 => null] : [null, null]);   /* (one device: named alone, or the one target of a placement with a cap) */
         $dev = match (true) {
@@ -137,11 +134,6 @@ final class Trainer
             default => null,
         };
         $this->model = $model instanceof CausalLM ? $model->trainable($this->precision, project: $dev ? new \Skein\Project(["$b1:$d1"]) : null) : $model;
-        $away = fn(Tensor $v) => $v->buffer->device->hostAccessible || get_class($v->buffer->device) !== get_class($dev) || ($v->buffer->device->name ?? null) !== ($dev->name ?? null);   /* (in host memory, or another device: by name, ggml-cpu:0 and ggml-cuda:0 are one class) */
-        if ($dev && !$dev->hostAccessible) {
-            foreach ($this->parameters + $this->buffers as $p) if ($away($p->value)) $p->value = $p->value->to($dev);
-            if ($this->model instanceof CausalLM) foreach ($this->model->weights->values as $k => $v) if ($away($v)) $this->model->weights->values[$k] = $v->to($dev);
-        }
         $this->state = $this->optimizer->state($this->values());
     }
 
@@ -404,13 +396,13 @@ final class Trainer
             project: $project, settings: $c->settings());   /* (the recorded settings: the same run as before) */
         if ($t->model instanceof CausalLM) {
             $p = $t->values();
-            foreach ($c->values as $k => $v) if (isset($p[$k])) $t->model->weights->values[$k] = \Skein\nn\internal\placed_like($v, $p[$k]);
+            foreach ($c->values as $k => $v) if (isset($p[$k])) $t->model->weights->values[$k] = $v;
         } else {
             $saved = $c->values;
             foreach ($c->state as $k => $v) if (str_starts_with($k, 'buffer.')) $saved[substr($k, 7)] = $v;
             \Skein\nn\load_into($t->parameters + $t->buffers, $saved);
         }
-        foreach ($c->state as $k => $v) if (isset($t->state[$k])) $t->state[$k] = \Skein\nn\internal\placed_like($v, $t->state[$k]);
+        foreach ($c->state as $k => $v) if (isset($t->state[$k])) $t->state[$k] = $v;
         $t->steps = $c->step;
         $t->precisionWhy = "Training precision: {$t->precision->name} (recorded in the checkpoint).";
         return $t;

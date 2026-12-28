@@ -352,6 +352,15 @@ static bool run_wait(sk_graph *g, const sk_binding *b, size_t n, sk_run_options 
 /* Runs graph g for the requested outputs (names[nreq]); values[i] is what the caller sees as output i (an Expression or a Tensor, for
  * aliasing: an output that is a Tensor, or an Input, is returned as that very object). into: destinations (computeInto) or NULL.
  * single: return the one result instead of a list. */
+/* (residency) the tensors a finished run was bound to (inputs, and destinations) that libskein asks to make resident on a device: each is made so, on this thread */
+static void residency_promote(const DLManagedTensorVersioned **ts, zend_object **os, size_t n)
+{
+	sk_residency ds[64];
+
+	if (n && n <= 64 && sk_residency_take(ps_ctx(), ts, n, ds))
+		for (size_t q = 0; q < n; q++) if (ds[q].device.device_type) ps_tensor_promote(os[q], &ds[q]);
+}
+
 static void run_graph_once(sk_graph *g, HashTable *bindings, const char **names, zval *values, uint32_t nreq, zend_object **into, bool single, zval *return_value)
 {
 	run_inputs ri;
@@ -464,7 +473,6 @@ out:
 	if (job && !PSG(defer_runs) && !EG(exception)) {   /* (residency: the run is done, its tensors the caller's again) */
 		const DLManagedTensorVersioned *ts[64];
 		zend_object *os[64];
-		sk_residency ds[64];
 		size_t n = 0;
 		uint32_t i = 0;
 		zval *bv;
@@ -475,8 +483,7 @@ out:
 			i++;
 		} ZEND_HASH_FOREACH_END();
 		if (dst) for (i = 0; i < nreq && n < 64; i++) if (into[i]) { ts[n] = &dst[i].m; os[n++] = into[i]; }
-		if (n && sk_residency_take(ps_ctx(), ts, n, ds))
-			for (size_t q = 0; q < n; q++) if (ds[q].device.device_type) ps_tensor_promote(os[q], &ds[q]);
+		residency_promote(ts, os, n);
 	}
 	run_inputs_free(&ri);
 	if (withp) zend_array_release(withp);
@@ -936,7 +943,26 @@ PHP_METHOD(Skein_Call, run)
 	o.noutputs = c->nreq;
 	o.into = c->dlp;
 	o.ninto = c->nreq;
-	(void)run_wait(rt, c->ri.b, c->ri.n, &o, &job);
+	if (run_wait(rt, c->ri.b, c->ri.n, &o, &job) && !PSG(defer_runs) && !EG(exception)) {   /* (residency: a training step is a Call: its parameters and state cross every time) */
+		const DLManagedTensorVersioned *ts[64];
+		zend_object *os[64];
+		size_t n = 0;
+		uint32_t i = 0;
+		zval *bv, *iv;
+
+		ZEND_HASH_FOREACH_VAL(c->bindings, bv) {
+			ZVAL_DEREF(bv);
+			if (i < c->ri.n && n < 64 && c->ri.b[i].value.kind == SK_OPERAND_TENSOR && Z_TYPE_P(bv) == IS_OBJECT) { ts[n] = c->ri.b[i].value.u.tensor; os[n++] = Z_OBJ_P(bv); }
+			i++;
+		} ZEND_HASH_FOREACH_END();
+		i = 0;
+		ZEND_HASH_FOREACH_VAL(c->into, iv) {
+			ZVAL_DEREF(iv);
+			if (i < c->nreq && n < 64 && Z_TYPE_P(iv) == IS_OBJECT) { ts[n] = c->dlp[i]; os[n++] = Z_OBJ_P(iv); }
+			i++;
+		} ZEND_HASH_FOREACH_END();
+		residency_promote(ts, os, n);
+	}
 	/* (the run wrote them, after a failure too: a host copy PHP read before is stale; the inputs too, a state updated in place) */
 	if (ps_b4.invalidate) for (uint32_t i = 0; i < c->nbufs; i++) ps_b4.invalidate(c->bufs[i]);
 out:

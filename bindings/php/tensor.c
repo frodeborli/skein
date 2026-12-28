@@ -452,8 +452,9 @@ void ps_tensor_written(zend_object *tensor)
  * expression captured (its plan may read the host memory where it is), not one whose buffer anything else holds (buffers_tensor_rehome() says
  * so), and nothing if the device has no room or no class here: it stays where it is */
 extern zend_object *(*ps_device_object)(const DLDevice *d);
-#define RES_PENDING 16
+#define RES_PENDING 256
 static zend_object *res_pending[RES_PENDING];
+static int res_cursor;   /* (the oldest goes first when it is full) */
 
 static HashTable res_promoted;   /* the Tensors made resident, weakly (by the engine's weak references: gone with the object) */
 static bool res_promoted_on;
@@ -472,30 +473,35 @@ void ps_residency_rshutdown(void)
 
 void ps_tensor_promote(zend_object *tensor, const sk_residency *res)
 {
+	if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: offered %p, %" PRIu64 " bytes, room %" PRIu64 "\n", (void *)tensor, res->bytes, res->room);
 	zend_object *dev_obj, *there;
 	int free_slot = -1;
 
-	if (zend_hash_index_find(&PSG(leaves), PKEY(tensor)) || (PSG(snapshots_on) && zend_hash_index_find(&PSG(snapshots), PKEY(tensor)))) return;
+	if (zend_hash_index_find(&PSG(leaves), PKEY(tensor)) || (PSG(snapshots_on) && zend_hash_index_find(&PSG(snapshots), PKEY(tensor)))) {
+		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: not made resident: an expression captured it\n");
+		return;
+	}
 	for (int i = 0; i < RES_PENDING; i++) {
 		if (res_pending[i] == tensor) { free_slot = -2; OBJ_RELEASE(tensor); res_pending[i] = NULL; break; }
 		if (!res_pending[i] && free_slot < 0) free_slot = i;
 	}
 	if (free_slot != -2) {   /* the first time: held until libskein finds it again */
-		if (free_slot < 0) { free_slot = 0; OBJ_RELEASE(res_pending[0]); }
+		if (free_slot < 0) { free_slot = res_cursor; res_cursor = (res_cursor + 1) % RES_PENDING; OBJ_RELEASE(res_pending[free_slot]); }
 		GC_ADDREF(tensor);
 		res_pending[free_slot] = tensor;
 		return;
 	}
 	if (res->bytes > res->room) { return; }   /* the project's budget for that device has no room for it: it stays on the host */
-	if (!ps_device_object || !(dev_obj = ps_device_object(&res->device))) return;
+	if (!ps_device_object || !(dev_obj = ps_device_object(&res->device))) { if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: no device object for %d:%d\n", (int)res->device.device_type, (int)res->device.device_id); return; }
 	struct timespec t0, t1;
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	there = buffers_tensor_to(tensor, dev_obj);
 	clock_gettime(CLOCK_MONOTONIC, &t1);
 	OBJ_RELEASE(dev_obj);
-	if (!there) { zend_clear_exception(); return; }
+	if (!there) { if (getenv("SKEIN_PLACE_DEBUG") && EG(exception)) fprintf(stderr, "residency: the copy threw\n"); zend_clear_exception(); return; }
 	/* the crossing as measured here (this copy: the same bytes the runs send) against the run: a share too small to matter stays on the host */
 	const uint64_t up_ns = (uint64_t)((t1.tv_sec - t0.tv_sec) * 1000000000LL + (t1.tv_nsec - t0.tv_nsec));
+	if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: copy %" PRIu64 " ns x %d against a run of %" PRIu64 " ns\n", up_ns, res->directions, res->run_ns);
 	if (up_ns * (uint64_t)res->directions * 16 >= res->run_ns && buffers_tensor_rehome(tensor, there) == SUCCESS) {
 		/* (the project counts it on that device until the storage is freed, whoever frees it) */
 		buffers_tensor_info ti;
