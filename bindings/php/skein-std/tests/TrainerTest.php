@@ -257,6 +257,7 @@ t('Trainer::resume() on one GPU: the Parameters (or a CausalLM\'s weights) and t
     for ($i = 0; $i < 6; $i++) { $t0 = hrtime(true); $d->step($batch); $ms[] = (hrtime(true) - $t0) / 1e6; }
     for ($i = 0; $i < 6; $i++) $c->step($batch);
     // (llama-tiny's weights cost next to nothing to cross: by the measured rule they may stay on the host, or be made resident)
+    check($share($d->values()) < 0.02, 'a CausalLM after resume() and six steps: the share of its weights in host memory ' . $share($d->values()) . ' (made on the device as a Trainer made them, not left in the checkpoint\'s host memory)');
     check(abs((float)$d->lastLoss - (float)$c->lastLoss) <= 1e-3 * max(1.0, abs((float)$c->lastLoss)), 'a CausalLM after resume() and six steps: loss ' . json_encode($d->lastLoss) . ' against the run that was not resumed: ' . json_encode($c->lastLoss));
     // no step after the first steady one (the second) takes more than 4 times as long, plus 20 ms for the clock's noise: a tensor going up and down the link every step, or back again after being made resident, would show
     check(max(array_slice($ms, 2)) <= 4 * $ms[1] + 20, 'step times (ms) after resume(): ' . json_encode(array_map(fn($x) => round($x, 1), $ms)));

@@ -62,6 +62,12 @@ class Parameters extends Weights
         return $project->compute($g)[0];
     }
 
+    /** Sets the current value of a parameter already read (a resumed checkpoint's), made where the project computes as the first values are (not host memory the values were loaded into) */
+    public function put(string $name, Tensor $value): void
+    {
+        $this->values[$name] = $this->made($value);
+    }
+
     public function converted(string $name, DType $dtype): Tensor|Expression
     {
         if ($this->quantFormat($name) !== null || $this->layout($name) !== null) {   // (frozen: block-quantised and quantised layouts are not trained)

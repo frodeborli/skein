@@ -68,11 +68,12 @@ sc('c1-vae', function () {
                 $rng2 = new Rng(seed: 11);
                 [$model2, $loss2] = fam_model('vae', $rng2->normal([8, 4]));
                 $t = Trainer::resume($dir, $loss2, $model2, backend: 'ggml', options: ['device' => $dev], project: P());
-                sc_trainer_on_device($t, 'vae after resume');
+                // (what resume() loaded is in host memory: libskein makes it resident once the steps show they cross the link every time; checked below)
                 check($t->steps === $stop, "resumed at step {$t->steps}");
             }
             $l[] = $t->step($b);
-            if ($s === 4) { sc_trainer_on_device($t, 'vae'); $GLOBALS['sc_vae_copies'] = sc_trainer_copies($t); }
+            if ($s === 4 && $dir === null) { sc_trainer_on_device($t, 'vae'); $GLOBALS['sc_vae_copies'] = sc_trainer_copies($t); }
+            if ($s === 5 && $dir !== null) sc_trainer_on_device($t, 'vae after resume and three steps');
         }
         return $l;
     };
@@ -134,12 +135,11 @@ sc('c2-transformer', function () {
         unset($t3);
         $t3 = Trainer::resume($tmp, trainer_loss(), schedule: Skein\train\Schedule::warmupCosine(lr: 1e-2, warmup: 2, steps: 20), devices: ["ggml:$dev"], project: P());
     } finally { array_map('unlink', glob("$tmp/*")); @rmdir($tmp); }
-    sc_trainer_on_device($t3, 'transformer after resume');
     check($t3->steps === 5, 'resumed at step ' . $t3->steps);
     $ts = [];
     for ($k = 5; $k < 10; $k++) {
-        $t0 = hrtime(true); $l3[] = $t3->step($batch); $ts[] = (hrtime(true) - $t0) / 1e9;
-        if ($k === 7) { [$in, $out] = sc_trainer_copies($t3); check($in <= 4 && $out <= 4, "a resumed step copies $in inputs and reads $out results (the weights resumed from host memory are moved with every step)"); }
+        $t0 = hrtime(true); $l3[] = $t3->step($batch); if ($k >= 7) $ts[] = (hrtime(true) - $t0) / 1e9;   /* (the steps after libskein has made what resume() loaded resident: the first ones cross it) */
+        if ($k === 9) { [$in, $out] = sc_trainer_copies($t3); check($in <= 4 && $out <= 4, "a resumed step copies $in inputs and reads $out results (the weights resumed from host memory are moved with every step)"); }
     }
     check($l3 === $l, 'with a save and a resume in the middle, other losses: ' . json_encode([$l3, $l]));
     sc_phase('transformer save + resume', 70);
