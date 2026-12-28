@@ -2729,7 +2729,13 @@ sk_status run_stage(PPlan *pl, const std::vector<Stage *> &stages, uint32_t si, 
 			}
 		}
 		clear_error();
+		const auto rt0 = std::chrono::steady_clock::now();
 		rs = st->be->b.run(st->be->b.state, st->plan, ps.data(), ins.data(), sc.data(), outs.data());
+		if (rs == SK_OK && st->t->kind != PL_CPU && tl_run_graph) {   /* (residency) */
+			DLDevice dev;
+			if (device_of_name(st->t->device, &dev))
+				residency_note({ tl_run_graph->ctx, tl_run_graph, st, st->runs.load() + 1, dev, st->t->name, (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - rt0).count() }, ins.data(), ins.size(), nullptr, 0);
+		}
 		bool named = false;   /* the reference backend runs no named operation: a stage with one keeps its backend's error */
 		for (uint32_t i = 0; i < sp.p.nsteps && !named; i++) named = sp.p.steps[i].kind == SK_STEP_OP && SKOP_IS_NAMED(sp.p.steps[i].op);
 		const bool elsewhere = rs == SK_E_VALUE && last_error()->detail && strstr(last_error()->detail, "\"elsewhere\"");   /* (round 86: values the device cannot
@@ -2905,6 +2911,11 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 		clear_error();
 		st = one->be->b.run(one->be->b.state, one->plan, params, inputs, scalars, outputs);
 		if (st == SK_OK) {
+			if (one->t->kind != PL_CPU && tl_run_graph) {   /* (residency) the host tensors this run was bound to */
+				DLDevice dev;
+				if (device_of_name(one->t->device, &dev))
+					residency_note({ tl_run_graph->ctx, tl_run_graph, pl, pl->runs.load() + 1, dev, one->t->name, (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count() }, inputs, p->ninputs, outputs, p->noutputs);
+			}
 			if (!pl->runs++) measure_stages(pl, true);
 			release_over_cap(pl);
 			pl->run_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();

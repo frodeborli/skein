@@ -1,5 +1,5 @@
 --TEST--
-ggml: (residency) a host Tensor a plan reads in run after run becomes resident only where the project's budget for the device has room for it: with room for one of two weights, the first is made resident and the second stays on the host; both still compute right
+ggml: (residency) a host Tensor a plan reads in run after run becomes resident in a placed project too (a budget on the card and the CPU, the plans run through the placement), within the budget: both weights, each read by its own graph, are made resident and both still compute right
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded');
 if (!array_filter(Skein\backends()['ggml'], fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc'))) die('skip no device that is not host memory'); ?>
@@ -16,8 +16,8 @@ $mk = fn(float $v) => Buffer::fromString(pack('f*', ...array_fill(0, $n, $v)))->
 $w1 = $mk(1.0); $w2 = $mk(2.0);
 $g1 = new Graph(['y' => new Sum(new Input('w', DType::Float32, [256, 256]) * 2.0 + new Input('b', DType::Float32, [256, 256]))]);
 $g2 = new Graph(['y' => new Sum(new Input('w', DType::Float32, [256, 256]) * 3.0 + new Input('b', DType::Float32, [256, 256]))]);
-// a budget of 700 KB on the device: the weights and state the project holds there are counted against it, and a tensor made resident is state
-$p = new Project(backend: 'ggml', options: ['devices' => ["ggml:$gpu" => 700 * 1024, 'reference:cpu']]);
+// a 1 GiB budget on the card: room for the plans' working memory and both weights
+$p = new Project(backend: 'ggml', options: ['devices' => ["ggml:$gpu" => 1024 * 1048576, 'reference:cpu']]);
 for ($run = 0; $run < 8; $run++) {
     $b = $mk((float)$run);
     $y1 = $p->compute($g1, ['w' => $w1, 'b' => $b])[0]->toArray();
@@ -26,8 +26,8 @@ for ($run = 0; $run < 8; $run++) {
     if (!$ok) echo "run $run: WRONG $y1 $y2\n";
 }
 echo "the first weight is on the device: ", $w1->buffer->isHostAccessible() ? 'no' : 'yes', "\n";
-echo "the second is not (the budget has no room for both): ", $w2->buffer->isHostAccessible() ? 'yes' : 'NO', "\n";
+echo "the second is too: ", $w2->buffer->isHostAccessible() ? 'no, host memory' : 'yes', "\n";
 ?>
 --EXPECT--
 the first weight is on the device: yes
-the second is not (the budget has no room for both): yes
+the second is too: yes

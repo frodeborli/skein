@@ -394,6 +394,10 @@ extern void (*lease_wake)(void *job);
 void project_forget(sk_graph *g);          /* (sk_graph_release) */
 void project_forget_recipe(sk_graph *g);   /* (sk_graph_release: a recipe's projects and graphs) */
 sk_status project_compile_failed(sk_graph *g, sk_status st);   /* a plan that did not fit its device when compiled: in a project, the holders */
+/* (residency) a run of a plan on a device: where it ran and what it was bound to (graph.cpp's ledger) */
+struct ResSite { sk_context *ctx; const sk_graph *g; const void *plan; uint64_t run; DLDevice dev; std::string target; uint64_t run_ns; };
+void residency_note(const ResSite &s, const DLManagedTensorVersioned *const *ins, size_t nin, const DLManagedTensorVersioned *const *outs, size_t nout);
+bool device_of_name(const std::string &name, DLDevice *out);
 uint64_t project_promote_room(const sk_graph *g, const std::string &target, std::shared_ptr<std::atomic<uint64_t>> *ctr);   /* (residency) what a host tensor made resident on a device may take under the project's budget */
 bool project_make_room(sk_graph *g);       /* a compile ran out of device memory: an idle model's weights moved off a device (false: none) */
 std::string project_caps(const sk_graph *g);

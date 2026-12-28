@@ -4017,13 +4017,14 @@ static sk_status run_reference(RunPrep &rp, DLManagedTensorVersioned **outs)
  * seen in two runs of the same plan in a row, large enough to be a transfer and not a call, is promoted: sk_residency_take() hands the binding (which
  * knows the tensor's object) the device it should move to. Nothing is moved here: the caller's buffer is the caller's. */
 namespace {
-struct ResEntry { const Compiled *plan; uint64_t run; int streak; sk_context *ctx; };
+struct ResEntry { const void *plan; uint64_t run; int streak; sk_context *ctx; };
 struct ResPromo { uintptr_t p; sk_context *ctx; sk_residency r; std::shared_ptr<std::atomic<uint64_t>> ctr; };
 std::map<uint64_t, std::pair<std::shared_ptr<std::atomic<uint64_t>>, uint64_t>> res_tokens;   /* handed out by sk_residency_take(): the project's count and the bytes, until charged */
 uint64_t res_next_token = 1;
 struct ResCharge { std::shared_ptr<std::atomic<uint64_t>> ctr; uint64_t bytes; };
 std::mutex res_mu;
 std::unordered_map<uintptr_t, ResEntry> res_ledger;
+std::unordered_map<const void *, uint64_t> res_graph_runs;   /* runs noted per graph: plans of one structure are shared by graphs, so a plan's own count is not a graph's runs */
 std::vector<ResPromo> res_promos;
 bool res_whole_host(const DLTensor &t, uint64_t *bytes)
 {
@@ -4037,37 +4038,51 @@ bool res_whole_host(const DLTensor &t, uint64_t *bytes)
 	*bytes = (n * t.dtype.bits + 7) / 8;
 	return true;
 }
-void residency_note(const RunPrep &rp, DLManagedTensorVersioned *const *dst, uint32_t nc, const std::vector<DLManagedTensorVersioned *> &moved, uint64_t run_ns)
+}
+/* (residency) every run on a device passes here, plain (run_sync) or placed (the whole-program stage, each stage): what was bound to it from host memory */
+void residency_note(const ResSite &s, const DLManagedTensorVersioned *const *ins, size_t nin, const DLManagedTensorVersioned *const *outs, size_t nout)
 {
-	const Compiled *c = rp.c.get();
-	if (c->dev_type < 0 || device_is_host(DLDevice{ (DLDeviceType)c->dev_type, c->dev_id }) || !moved.empty()) return;
-	const std::string target = c->be->name + ":" + device_name_of(DLDevice{ (DLDeviceType)c->dev_type, c->dev_id });
-	const uint64_t run = c->runs.load();
+	if (device_is_host(s.dev) || !s.g) return;
+	if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: run %" PRIu64 " of a plan on %s: %zu inputs, %zu destinations\n", s.run, s.target.c_str(), nin, nout);
 	std::vector<uintptr_t> flagged;
+	uint64_t run = 0;
 	auto note = [&](const DLManagedTensorVersioned *t, int32_t directions) {
 		uint64_t bytes;
 		if (!t || !res_whole_host(t->dl_tensor, &bytes) || !bytes) return;
 		const uintptr_t p = (uintptr_t)t->dl_tensor.data;
 		ResEntry &e = res_ledger[p];
-		if (e.plan == c && e.ctx == rp.ctx && e.run + 1 == run) { if (e.streak < 1000000 && ++e.streak >= 2 && std::none_of(res_promos.begin(), res_promos.end(), [&](const ResPromo &q) { return q.p == p && q.ctx == rp.ctx; })) { res_promos.push_back({ p, rp.ctx, { DLDevice{ (DLDeviceType)c->dev_type, c->dev_id }, run_ns, directions, bytes, UINT64_MAX, 0 }, nullptr }); flagged.push_back(p); } }
-		else if (e.plan == c && e.ctx == rp.ctx && e.run == run) { /* the same run twice (an input bound to two names) */ }
+		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency:   %p %" PRIu64 " bytes, seen run %" PRIu64 " streak %d\n", (void *)p, bytes, e.run, e.streak);
+		if (e.plan == (const void *)s.g && e.ctx == s.ctx && run > e.run && run - e.run <= 64)   /* (a placed run notes once per stage: a run or two apart is still the next run) */ { if (e.streak < 1000000 && ++e.streak >= 2 && std::none_of(res_promos.begin(), res_promos.end(), [&](const ResPromo &q) { return q.p == p && q.ctx == s.ctx; })) { res_promos.push_back({ p, s.ctx, { s.dev, s.run_ns, directions, bytes, UINT64_MAX, 0 }, nullptr }); flagged.push_back(p); } }
+		else if (e.plan == (const void *)s.g && e.ctx == s.ctx && e.run == run) { /* the same run twice (an input bound to two names) */ }
 		else e.streak = 1;
-		e.plan = c; e.run = run; e.ctx = rp.ctx;
+		e.plan = s.g; e.run = run; e.ctx = s.ctx;
 	};
 	{
 		std::lock_guard<std::mutex> l(res_mu);
 		if (res_ledger.size() > 4096) res_ledger.clear();
 		if (res_promos.size() > 256) res_promos.clear();
-		for (const DLManagedTensorVersioned *in : rp.ins) note(in, 1);
-		if (dst) for (uint32_t i = 0; i < nc; i++) note(dst[i], 2);   /* (a destination is read back: its crossing is the other way) */
+		if (res_graph_runs.size() > 4096) res_graph_runs.clear();
+		run = ++res_graph_runs[s.g];
+		for (size_t i = 0; i < nin; i++) note(ins[i], 1);
+		for (size_t i = 0; i < nout; i++) note(outs[i], 2);   /* (a destination is read back: its crossing is the other way) */
 	}
 	for (uintptr_t p : flagged) {   /* (the room the project gives it, asked without the ledger's lock: it takes the project's) */
 		std::shared_ptr<std::atomic<uint64_t>> ctr;
-		const uint64_t room = project_promote_room(rp.g, target, &ctr);
+		const uint64_t room = project_promote_room(s.g, s.target, &ctr);
 		std::lock_guard<std::mutex> l(res_mu);
-		for (ResPromo &q : res_promos) if (q.p == p && q.ctx == rp.ctx && !q.ctr) { q.r.room = room; q.ctr = ctr; }
+		for (ResPromo &q : res_promos) if (q.p == p && q.ctx == s.ctx && !q.ctr) { q.r.room = room; q.ctr = ctr; }
 	}
 }
+bool device_of_name(const std::string &name, DLDevice *out)
+{
+	for (size_t i = 0; i < backend_count(); i++) {
+		BackendRec *r = backend_at(i);
+		const sk_backend_device *ds;
+		size_t n = 0;
+		if (r->b.devices && backend_devices(r, &ds, &n) == SK_OK)
+			for (size_t k = 0; k < n; k++) if (name == ds[k].name) { *out = DLDevice{ (DLDeviceType)ds[k].dlpack_device_type, ds[k].dlpack_device_id }; return true; }
+	}
+	return false;
 }
 extern "C" SK_API void *sk_residency_charge(uint64_t token)
 {
@@ -4157,7 +4172,12 @@ sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorV
 	else
 	st = c->be->b.run(c->be->b.state, c->plan, rp.params.data(), rp.ins.data(), rp.b->scalars.data(), outs);
 	if (st == SK_OK) { c->runs++; if (!rp.defer) c->run_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tr).count(); }   /* (a deferred run's time is not its work's) */
-	if (st == SK_OK && !builtin) residency_note(rp, *wrote ? dst : nullptr, nc, moved, (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tr).count());   /* (this run's time: the average carries the first runs' compile and allocation) */
+	if (st == SK_OK && !builtin && c->dev_type >= 0) {
+		const DLDevice dev{ (DLDeviceType)c->dev_type, c->dev_id };
+		if (moved.empty() && !device_is_host(dev))
+			residency_note({ rp.ctx, rp.g, c, c->runs.load(), dev, c->be->name + ":" + device_name_of(dev), (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tr).count() },   /* (this run's time: the average carries the first runs' compile and allocation) */
+			             rp.ins.data(), rp.ins.size(), *wrote ? dst : nullptr, *wrote ? nc : 0);
+	}
 	if (st == SK_E_UNSUPPORTED && !builtin) {
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "run: backend '%s' does not run this (%s); the reference backend instead\n", c->be->name.c_str(), last_error()->message);
 		/* (compiler 4) the reference backend computes in host memory, every value in 8 bytes an element (16 complex): an input in device memory it
