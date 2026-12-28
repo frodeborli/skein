@@ -4025,6 +4025,7 @@ std::mutex res_mu;
 std::unordered_map<uintptr_t, ResEntry> res_ledger;
 std::unordered_map<const void *, uint64_t> res_graph_runs;   /* runs noted per graph: plans of one structure are shared by graphs, so a plan's own count is not a graph's runs */
 std::vector<ResPromo> res_promos;
+size_t res_peak = 64;   /* the most tensors one run noted */
 bool res_whole_host(const DLTensor &t, uint64_t *bytes)
 {
 	if (!device_is_host(t.device) || t.byte_offset || !t.data) return false;
@@ -4058,9 +4059,10 @@ void residency_note(const ResSite &s, const DLManagedTensorVersioned *const *ins
 	};
 	{
 		std::lock_guard<std::mutex> l(res_mu);
-		if (res_ledger.size() > 4096) res_ledger.clear();
-		if (res_promos.size() > 4096) res_promos.clear();
-		if (res_graph_runs.size() > 4096) res_graph_runs.clear();
+		res_peak = std::max<size_t>(res_peak, nin + nout);   /* (the tables follow what a run holds: a few runs' worth, then stale entries (batches that were new each run) go) */
+		if (res_ledger.size() > 8 * res_peak) res_ledger.clear();
+		if (res_promos.size() > 8 * res_peak) res_promos.clear();
+		if (res_graph_runs.size() > 8 * res_peak) res_graph_runs.clear();
 		run = ++res_graph_runs[s.g];
 		for (size_t i = 0; i < nin; i++) note(ins[i], 1);
 		for (size_t i = 0; i < nout; i++) note(outs[i], 2);   /* (a destination is read back: its crossing is the other way) */
@@ -4127,6 +4129,7 @@ extern "C" SK_API size_t sk_residency_take(sk_context *ctx, const DLManagedTenso
 {
 	size_t got = 0;
 	std::lock_guard<std::mutex> l(res_mu);
+	if (res_tokens.size() > 8 * n + 64) res_tokens.clear();   /* (tokens nobody charged) */
 	uint64_t crossing = 0;   /* (what the candidates of this context cross together: a model of hundreds of tensors each small beside its run costs a share of it as a whole) */
 	for (const ResPromo &q : res_promos) if (q.ctx == ctx) crossing += q.r.bytes * (uint64_t)q.r.directions;
 	for (size_t i = 0; i < n; i++) {
@@ -4137,7 +4140,7 @@ extern "C" SK_API size_t sk_residency_take(sk_context *ctx, const DLManagedTenso
 			if (res_promos[k].p == p && res_promos[k].ctx == ctx) {
 				out[i] = res_promos[k].r;
 				out[i].crossing = crossing;
-				if (res_promos[k].ctr) { if (res_tokens.size() > 4096) res_tokens.clear(); out[i].token = res_next_token++; res_tokens[out[i].token] = { res_promos[k].ctr, res_promos[k].r.bytes }; }
+				if (res_promos[k].ctr) { out[i].token = res_next_token++; res_tokens[out[i].token] = { res_promos[k].ctr, res_promos[k].r.bytes }; }
 				res_promos.erase(res_promos.begin() + (long)k); got++; break;
 			}
 	}

@@ -452,9 +452,14 @@ void ps_tensor_written(zend_object *tensor)
  * expression captured (its plan may read the host memory where it is), not one whose buffer anything else holds (buffers_tensor_rehome() says
  * so), and nothing if the device has no room or no class here: it stays where it is */
 extern zend_object *(*ps_device_object)(const DLDevice *d);
-#define RES_PENDING 2048
-static zend_object *res_pending[RES_PENDING];
-static int res_cursor;   /* (the oldest goes first when it is full) */
+static HashTable res_pending;   /* by the Tensor's address, in the order held (the oldest goes first); the objects are held */
+static bool res_pending_on;
+static size_t res_pending_cap;   /* twice the tensors one run offers (ps_residency_reserve) */
+
+void ps_residency_reserve(size_t n)
+{
+	if (n * 2 > res_pending_cap) res_pending_cap = n * 2;
+}
 
 static HashTable res_promoted;   /* the Tensors made resident, weakly (by the engine's weak references: gone with the object) */
 static bool res_promoted_on;
@@ -468,27 +473,42 @@ void ps_residency_rshutdown(void)
 		zend_hash_destroy(&res_promoted);
 		res_promoted_on = false;
 	}
-	for (int i = 0; i < RES_PENDING; i++) if (res_pending[i]) { OBJ_RELEASE(res_pending[i]); res_pending[i] = NULL; }
+	if (res_pending_on) {
+		zval *z;
+		ZEND_HASH_FOREACH_VAL(&res_pending, z) { OBJ_RELEASE((zend_object *)Z_PTR_P(z)); } ZEND_HASH_FOREACH_END();
+		zend_hash_destroy(&res_pending);
+		res_pending_on = false;
+	}
+	res_pending_cap = 0;
 }
 
 void ps_tensor_promote(zend_object *tensor, const sk_residency *res)
 {
 	if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: offered %p, %" PRIu64 " bytes, room %" PRIu64 "\n", (void *)tensor, res->bytes, res->room);
 	zend_object *dev_obj, *there;
-	int free_slot = -1;
 
 	if (zend_hash_index_find(&PSG(leaves), PKEY(tensor)) || (PSG(snapshots_on) && zend_hash_index_find(&PSG(snapshots), PKEY(tensor)))) {
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: not made resident: an expression captured it\n");
 		return;
 	}
-	for (int i = 0; i < RES_PENDING; i++) {
-		if (res_pending[i] == tensor) { free_slot = -2; OBJ_RELEASE(tensor); res_pending[i] = NULL; break; }
-		if (!res_pending[i] && free_slot < 0) free_slot = i;
-	}
-	if (free_slot != -2) {   /* the first time: held until libskein finds it again */
-		if (free_slot < 0) { free_slot = res_cursor; res_cursor = (res_cursor + 1) % RES_PENDING; OBJ_RELEASE(res_pending[free_slot]); }
+	if (!res_pending_on) { zend_hash_init(&res_pending, 64, NULL, NULL, 0); res_pending_on = true; }
+	if (zend_hash_index_find(&res_pending, (zend_ulong)(uintptr_t)tensor)) {   /* the second time: the same object */
+		zend_hash_index_del(&res_pending, (zend_ulong)(uintptr_t)tensor);
+		OBJ_RELEASE(tensor);
+	} else {   /* the first time: held until libskein finds it again */
+		while (res_pending_cap && zend_hash_num_elements(&res_pending) >= res_pending_cap) {
+			HashPosition pos;
+			zend_ulong k;
+			zend_hash_internal_pointer_reset_ex(&res_pending, &pos);
+			zval *o = zend_hash_get_current_data_ex(&res_pending, &pos);
+			zend_hash_get_current_key_ex(&res_pending, NULL, &k, &pos);
+			OBJ_RELEASE((zend_object *)Z_PTR_P(o));
+			zend_hash_index_del(&res_pending, k);
+		}
 		GC_ADDREF(tensor);
-		res_pending[free_slot] = tensor;
+		zval v;
+		ZVAL_PTR(&v, tensor);
+		zend_hash_index_add_new(&res_pending, (zend_ulong)(uintptr_t)tensor, &v);
 		return;
 	}
 	if (res->bytes > res->room) { return; }   /* the project's budget for that device has no room for it: it stays on the host */

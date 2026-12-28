@@ -356,6 +356,7 @@ static bool run_wait(sk_graph *g, const sk_binding *b, size_t n, sk_run_options 
 static void residency_promote(const DLManagedTensorVersioned **ts, zend_object **os, size_t n)
 {
 	if (!n) return;
+	ps_residency_reserve(n);
 	sk_residency *ds = emalloc(n * sizeof *ds);
 	if (sk_residency_take(ps_ctx(), ts, n, ds))
 		for (size_t q = 0; q < n; q++) if (ds[q].device.device_type) ps_tensor_promote(os[q], &ds[q]);
