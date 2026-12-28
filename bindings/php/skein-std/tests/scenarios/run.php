@@ -49,9 +49,11 @@ if (isset($o['record'])) {   // (a checkout read-only on this machine, black's: 
 foreach ($times as $name => $s) {
     $b = $baseline[$key][$name] ?? null;
     if ($b === null) { $rows[] = ['time', $name, 'NEW', sprintf('%.2f ms (no baseline: run with --record)', $s * 1e3)]; continue; }
-    $ok = $s <= max($factor * $b, $b + 0.002);   // (a step of a tenth of a millisecond is noise: at least 2 ms more is needed to be a regression) $bad += !$ok;
+    $ok = $s <= max($factor * $b, $b + 0.002);   // (a step of a tenth of a millisecond is noise: at least 2 ms more is needed to be a regression)
+    $bad += !$ok;
     $rows[] = ['time', $name, $ok ? 'PASS' : 'FAIL', sprintf('%.2f ms, baseline %.2f ms (limit %.0fx)', $s * 1e3, $b * 1e3, $factor)];
 }
+if (!array_filter($rows, fn($r) => $r[0] === 'scenario')) { $rows[] = ['PROCESS', 'all', 'FAIL', 'no scenario ran' . ($filter !== '' ? " (the filter '$filter' names none)" : '')]; $bad++; }   // (a run that checked nothing is not a pass)
 foreach ($rows as $r) printf("%-9s %-52s %-5s %s\n", ...$r);
 echo $bad ? "\nSCENARIOS FAILED: $bad\n" : "\nscenarios passed (" . count($rows) . " checks)\n";
 exit($bad ? 1 : 0);
