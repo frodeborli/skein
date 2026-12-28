@@ -6664,8 +6664,21 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			op.kind = VIS_GELU_GRAD; op.N = ggml_nelements(x); op.tanh_form = tf; op.x_bf16 = x16 != nullptr;
 			pl->vis_ops.push_back(op);
 			pl->own_ops = true;
+			/* in dy's memory where gelu_grad is dy's last reader (a value of the graph, read by nothing else, through same-dtype casts and reshapes
+			 * of one reader each): PyTorch's GeluBackward writes a new tensor too, but ggml's allocator cannot reuse a custom operation's operand,
+			 * and the two values of [tokens, 4 d] were the peak of a training step's backward pass (the chess encoder: 132 MiB a 512 boards) */
+			int32_t q = s.operands[0];
+			bool last = dy == O(0).t && dy->type == GGML_TYPE_F32 && ggml_is_contiguous(dy) && uses[q] == 1;
+			while (last && p->steps[q].kind == SK_STEP_OP && (p->steps[q].op == SKOP_RESHAPE || (p->steps[q].op == SKOP_CAST && p->steps[p->steps[q].operands[0]].dtype == p->steps[q].dtype))) {
+				q = p->steps[q].operands[0];
+				last = uses[q] == 1;
+			}
+			const ggml_tensor *root = dy->view_src ? dy->view_src : dy;
+			last = last && p->steps[q].kind == SK_STEP_OP && p->steps[q].op != SKOP_CONSTANT && !root->data && !root->buffer && !(root->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT | GGML_TENSOR_FLAG_PARAM));
 			ggml_tensor *args[2] = { dy, x };
-			v[i] = { as_dt(ggml_custom_4d(g, GGML_TYPE_F32, x->ne[0], x->ne[1], x->ne[2], x->ne[3], args, 2, own_op_cpu, 1, &pl->vis_ops.back()), s.dtype), s.dtype };
+			ggml_tensor *r = last ? ggml_custom_inplace(g, dy, &x, 1, own_op_cpu, 1, &pl->vis_ops.back())
+			                      : ggml_custom_4d(g, GGML_TYPE_F32, x->ne[0], x->ne[1], x->ne[2], x->ne[3], args, 2, own_op_cpu, 1, &pl->vis_ops.back());
+			v[i] = { as_dt(r, s.dtype), s.dtype };
 			return true;
 		}
 #endif
