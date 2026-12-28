@@ -86,7 +86,7 @@ struct VisOp {
 	/* (compiler 4) the add of the product's reader in cuBLASLt's epilogue (fuse_matmul_adds()): mm_bias the source of a bias [M] added to each column,
 	 * mm_acc the source of a value [M, N] added (beta 1); 0: none */
 	int mm_bias = 0, mm_acc = 0;
-	int io16 = 0;   /* (compiler 4, autocast) BFloat16 operands and results where set, else Float32. gelu, gelu_grad: 1 dy, 2 x, 4 the result; attention and its gradient (attn_bf16 only): 1 q, k, v and dy, 4 attention's result, 8 the gradient's dq, dk and dv BFloat16 values (held in Float32) */
+	int io16 = 0;   /* (compiler 4, autocast) BFloat16 operands and results where set, else Float32. gelu, gelu_grad: 1 dy, 2 x, 4 the result; attention and its gradient (attn_bf16 only): 1 q, k, v and dy, 4 attention's result, 8 the gradient's dq, dk and dv BFloat16 values (held in Float32); colsum: 1 x */
 	/* batch_norm (widen round 11): srcs x [N, C, S], weight [C] and bias [C] or none (Float32); the result [y | mean [C] | biased var [C]]. Its
 	 * gradient: srcs dy, x, weight, mean, var; the result [dx | dweight | dbias]. N, C, S, eps, weight, bias */
 };

@@ -27,7 +27,7 @@
 namespace {
 
 constexpr size_t STAGE_BYTES = (size_t)128 << 20;   /* the staged columns of one band, at most (one output row where a row alone is more) */
-constexpr int LNG_ROWS = 64;   /* (widen round 13) layer_norm_grad: the rows of a band of the column sums (Float32 within it, double across bands) */
+constexpr int LNG_ROWS = 64;   /* (widen round 13) layer_norm_grad: the rows of a band of the column sums (compiler 4: Float32 throughout, as torch's) */
 constexpr int GN_PER_THREAD = 64, GN_THREADS = 256, GN_CHUNK = GN_PER_THREAD * GN_THREADS;
 
 /* (widen round 12) the scratch memory an operation asks for, in parts (staged columns, a product's result, partial sums): the kernels take their
@@ -42,7 +42,7 @@ constexpr int AG_SPLIT = 64;   /* (the blocks of pass 0 per sample and key head:
  * query) 3 times as long as the GPU's other work. Grouped heads now go a block per query head, the G partials summed after (scratch) */
 int ag_splits(const VisOp &o) { return o.Hk > 0 && o.Hq / o.Hk > 1 ? (int)(o.Hq / o.Hk) : 1; }
 /* (compiler 4) the parts of a column sum's rows (vis_colsum) */
-static int64_t colsum_parts(int64_t n, int64_t c) { const int64_t cb = (c + 31) / 32; return std::max<int64_t>(1, std::min<int64_t>((512 + cb - 1) / cb, n / 64)); }
+static int64_t colsum_parts(int64_t n, int64_t c) { const int64_t cb = (c + 63) / 64; return std::max<int64_t>(1, std::min<int64_t>((512 + cb - 1) / cb, n / 64)); }
 void scratch_need(const VisOp &o, size_t need[SCRATCH_SLOTS])
 {
 	for (int k = 0; k < SCRATCH_SLOTS; k++) need[k] = 0;
@@ -89,7 +89,7 @@ void scratch_need(const VisOp &o, size_t need[SCRATCH_SLOTS])
 	}
 	case VIS_COLSUM: {
 		const int64_t P = colsum_parts(o.N, o.C);
-		if (P > 1) need[0] = (size_t)(P * o.C) * 8;   /* (the parts' sums, Float64) */
+		if (P > 1) need[0] = (size_t)(P * o.C) * 4;   /* (the parts' sums) */
 		break;
 	}
 	case VIS_ATTENTION:
@@ -101,7 +101,7 @@ void scratch_need(const VisOp &o, size_t need[SCRATCH_SLOTS])
 		break;
 	}
 	case VIS_LAYER_NORM_GRAD: {   /* (widen round 13) each row's mean and rstd; the column sums' partials per band of LNG_ROWS rows */
-		need[1] = (size_t)(2 * o.D * ((o.N + LNG_ROWS - 1) / LNG_ROWS)) * sizeof(double);
+		need[1] = (size_t)(2 * o.D * ((o.N + LNG_ROWS - 1) / LNG_ROWS)) * sizeof(float);
 		need[2] = (size_t)(2 * o.N) * sizeof(float);
 		break;
 	}
@@ -680,33 +680,48 @@ template <int NV> __global__ void vis_layer_norm_kept(const float *x, float *y, 
  * dx = rstd (g - mean(g) - xh mean(g xh)); the row's mean and rstd kept for the column sums. Then dweight = sum over the rows of dy xh and
  * dbias of dy: a thread a column and band of LNG_ROWS rows (Float32), the bands' partial sums in double, added in their order (the same result on
  * every run). The gradient of the decomposition was about ten passes over [rows, D] and as many full-size values */
-__global__ void vis_ln_grad_rows(const float *dy, const float *x, const float *w, float *dx, float *stats, int D, int64_t rows, float eps)
+__device__ __forceinline__ float warp_sum(float v) { for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off); return v; }
+/* (compiler 4) K: a lane's values of the row (D <= 32 K) kept in registers, read once; the sums in Float32, as torch's. K 0: any D, read again */
+template <int K> __global__ void vis_ln_grad_rows(const float *dy, const float *x, const float *w, float *dx, float *stats, int D, int64_t rows, float eps)
 {
 	const int64_t row = (int64_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
 	if (row >= rows) return;
 	const int lane = threadIdx.x % 32;
 	const float *xr = x + row * D, *dr = dy + row * D;
+	float *o = dx + row * D;
+	if (K > 0) {
+		float xv[K > 0 ? K : 1], gv[K > 0 ? K : 1];
+		float acc = 0.0f;
+#pragma unroll
+		for (int k = 0; k < K; k++) { const int i = lane + 32 * k; xv[k] = i < D ? xr[i] : 0.0f; gv[k] = i < D ? dr[i] * w[i] : 0.0f; acc += xv[k]; }
+		const float mean = warp_sum(acc) / D;
+		acc = 0.0f;
+#pragma unroll
+		for (int k = 0; k < K; k++) { const float d = lane + 32 * k < D ? xv[k] - mean : 0.0f; acc += d * d; }
+		const float rstd = rsqrtf(warp_sum(acc) / D + eps);
+		float a = 0.0f, b = 0.0f;
+#pragma unroll
+		for (int k = 0; k < K; k++) { xv[k] = (xv[k] - mean) * rstd; a += gv[k]; b += lane + 32 * k < D ? gv[k] * xv[k] : 0.0f; }
+		const float ma = warp_sum(a) / D, mb = warp_sum(b) / D;
+#pragma unroll
+		for (int k = 0; k < K; k++) { const int i = lane + 32 * k; if (i < D) o[i] = rstd * (gv[k] - ma - xv[k] * mb); }
+		if (lane == 0) { stats[2 * row] = mean; stats[2 * row + 1] = rstd; }
+		return;
+	}
 	float acc = 0.0f;
 	for (int i = lane; i < D; i += 32) acc += xr[i];
-	double s = acc;
-	for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
-	const float mean = (float)(s / D);
+	const float mean = warp_sum(acc) / D;
 	acc = 0.0f;
 	for (int i = lane; i < D; i += 32) { const float d = xr[i] - mean; acc += d * d; }
-	s = acc;
-	for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
-	const float rstd = 1.0f / sqrtf((float)(s / D) + eps);
+	const float rstd = rsqrtf(warp_sum(acc) / D + eps);
 	float a = 0.0f, b = 0.0f;
 	for (int i = lane; i < D; i += 32) { const float g = dr[i] * w[i]; a += g; b += g * ((xr[i] - mean) * rstd); }
-	double sa = a, sb = b;
-	for (int off = 16; off > 0; off >>= 1) { sa += __shfl_xor_sync(0xffffffffu, sa, off); sb += __shfl_xor_sync(0xffffffffu, sb, off); }
-	const float ma = (float)(sa / D), mb = (float)(sb / D);
-	float *o = dx + row * D;
+	const float ma = warp_sum(a) / D, mb = warp_sum(b) / D;
 	for (int i = lane; i < D; i += 32) o[i] = rstd * (dr[i] * w[i] - ma - (xr[i] - mean) * rstd * mb);
 	if (lane == 0) { stats[2 * row] = mean; stats[2 * row + 1] = rstd; }
 }
 
-__global__ void vis_ln_grad_cols(const float *dy, const float *x, const float *stats, double *part, int D, int64_t rows)
+__global__ void vis_ln_grad_cols(const float *dy, const float *x, const float *stats, float *part, int D, int64_t rows)
 {
 	const int d = blockIdx.x * blockDim.x + threadIdx.x;
 	if (d >= D) return;
@@ -717,40 +732,82 @@ __global__ void vis_ln_grad_cols(const float *dy, const float *x, const float *s
 	part[((int64_t)blockIdx.y * D + d) * 2 + 1] = sb;
 }
 
-__global__ void vis_ln_grad_finish(const double *part, float *dw, float *db, int D, int P)
+/* the bands' partial sums [P][D][2]: a block per 32 of the 2 D sums, its 8 warps each a slice of the bands, then the warps' sums as a tree (Float32;
+ * the same order every run). It was a thread a column over every band in double: 2 D threads, 17 us a call */
+__global__ void __launch_bounds__(256) vis_ln_grad_finish(const float *part, float *dw, float *db, int D, int P)
 {
-	const int d = blockIdx.x * blockDim.x + threadIdx.x;
-	if (d >= D) return;
-	double sw = 0.0, sb = 0.0;
-	for (int p = 0; p < P; p++) { sw += part[((int64_t)p * D + d) * 2]; sb += part[((int64_t)p * D + d) * 2 + 1]; }
-	dw[d] = (float)sw; db[d] = (float)sb;
+	__shared__ float acc8[8][33];
+	const int lane = threadIdx.x & 31, g = threadIdx.x >> 5, c = blockIdx.x * 32 + lane;
+	float a0 = 0.0f, a1 = 0.0f;
+	if (c < 2 * D) {
+		const int per = (P + 7) / 8, p0 = g * per, p1 = min(P, p0 + per);
+		int p = p0;
+		for (; p + 2 <= p1; p += 2) { a0 += part[(int64_t)p * 2 * D + c]; a1 += part[(int64_t)(p + 1) * 2 * D + c]; }
+		if (p < p1) a0 += part[(int64_t)p * 2 * D + c];
+	}
+	acc8[g][lane] = a0 + a1;
+	__syncthreads();
+	if (g == 0 && c < 2 * D) {
+		const float sx = ((acc8[0][lane] + acc8[1][lane]) + (acc8[2][lane] + acc8[3][lane])) + ((acc8[4][lane] + acc8[5][lane]) + (acc8[6][lane] + acc8[7][lane]));
+		(c & 1 ? db : dw)[c >> 1] = sx;
+	}
 }
 
-/* (widen round 13) gelu's gradient in one pass: dy (Phi(x) + x phi(x)); the tanh form's: dy (0.5 (1 + t) + 0.5 x (1 - t^2) c (1 + 3 k x^2)),
- * t = tanh(c (x + k x^3)). The gradient of the decomposition was about ten passes (erf's own since round 12) */
-__global__ void vis_gelu_grad(const void *dy_, const void *x_, void *dx_, int64_t n, bool tanh_form, int io16)
+/* (compiler 4) four values of a BFloat16 or Float32 array at i (aligned: i a multiple of 4, the array 8- or 16-byte aligned), or fewer at its end */
+__device__ __forceinline__ void ld4(const void *p, bool bf, int64_t i, int64_t n, float v[4], bool vec)
 {
-	const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-	if (i >= n) return;
-	const float v = io16 & 2 ? __bfloat162float(((const nv_bfloat16 *)x_)[i]) : ((const float *)x_)[i];
-	const float g = io16 & 1 ? __bfloat162float(((const nv_bfloat16 *)dy_)[i]) : ((const float *)dy_)[i];
-	float d;
+	if (vec && i + 4 <= n) {
+		if (bf) { const uint2 u = *(const uint2 *)((const nv_bfloat16 *)p + i); const float2 a = __bfloat1622float2(*(const nv_bfloat162 *)&u.x), b = __bfloat1622float2(*(const nv_bfloat162 *)&u.y); v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y; }
+		else { const float4 f = *(const float4 *)((const float *)p + i); v[0] = f.x; v[1] = f.y; v[2] = f.z; v[3] = f.w; }
+		return;
+	}
+	for (int k = 0; k < 4; k++) v[k] = i + k < n ? (bf ? __bfloat162float(((const nv_bfloat16 *)p)[i + k]) : ((const float *)p)[i + k]) : 0.0f;
+}
+__device__ __forceinline__ void st4(void *p, bool bf, int64_t i, int64_t n, const float v[4], bool vec)
+{
+	if (vec && i + 4 <= n) {
+		if (bf) { nv_bfloat162 q[2] = { __floats2bfloat162_rn(v[0], v[1]), __floats2bfloat162_rn(v[2], v[3]) }; *(uint2 *)((nv_bfloat16 *)p + i) = *(const uint2 *)q; }
+		else *(float4 *)((float *)p + i) = make_float4(v[0], v[1], v[2], v[3]);
+		return;
+	}
+	for (int k = 0; k < 4 && i + k < n; k++) { if (bf) ((nv_bfloat16 *)p)[i + k] = __float2bfloat16(v[k]); else ((float *)p)[i + k] = v[k]; }
+}
+/* (the arrays' alignment for ld4/st4: 16 bytes for Float32, 8 for BFloat16) */
+__host__ __device__ __forceinline__ bool al4(const void *p, bool bf) { return (uintptr_t)p % (bf ? 8 : 16) == 0; }
+
+/* (widen round 13) gelu's gradient in one pass: dy (Phi(x) + x phi(x)); the tanh form's: dy (0.5 (1 + t) + 0.5 x (1 - t^2) c (1 + 3 k x^2)),
+ * t = tanh(c (x + k x^3)). The gradient of the decomposition was about ten passes (erf's own since round 12). (compiler 4) Four values a thread
+ * (torch's vectorised kernel), Phi as 0.5 (1 + erf(x / sqrt 2)) */
+__device__ __forceinline__ float gelu_d(float v, bool tanh_form)
+{
 	if (tanh_form) {
 		const float c = 0.7978845608028654f, k = 0.044715f, t = tanhf(c * (v + k * v * v * v));
-		d = 0.5f * (1.0f + t) + 0.5f * v * (1.0f - t * t) * c * (1.0f + 3.0f * k * v * v);
-	} else d = normcdff(v) + v * 0.3989422804014327f * expf(-0.5f * v * v);
-	if (io16 & 4) ((nv_bfloat16 *)dx_)[i] = __float2bfloat16(g * d); else ((float *)dx_)[i] = g * d;
+		return 0.5f * (1.0f + t) + 0.5f * v * (1.0f - t * t) * c * (1.0f + 3.0f * k * v * v);
+	}
+	return 0.5f * (1.0f + erff(v * 0.7071067811865476f)) + v * 0.3989422804014327f * __expf(-0.5f * v * v);
+}
+__global__ void vis_gelu_grad(const void *dy_, const void *x_, void *dx_, int64_t n, bool tanh_form, int io16, bool vec)
+{
+	const int64_t i = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
+	if (i >= n) return;
+	float v[4], g[4], d[4];
+	ld4(x_, io16 & 2, i, n, v, vec);
+	ld4(dy_, io16 & 1, i, n, g, vec);
+	for (int k = 0; k < 4; k++) d[k] = g[k] * gelu_d(v[k], tanh_form);
+	st4(dx_, io16 & 4, i, n, d, vec);
 }
 
 /* (compiler 4, autocast) gelu of a BFloat16 or Float32 value (io16 2: x BFloat16, 4: the result), in Float32: x Phi(x), or the tanh form
- * 0.5 x (1 + tanh(c (x + k x^3))). ggml's gelu reads Float32 only: a BFloat16 activation was widened and the result rounded, two passes more */
-__global__ void vis_gelu(const void *x_, void *y_, int64_t n, bool tanh_form, int io16)
+ * 0.5 x (1 + tanh(c (x + k x^3))). ggml's gelu reads Float32 only: a BFloat16 activation was widened and the result rounded, two passes more.
+ * Four values a thread */
+__global__ void vis_gelu(const void *x_, void *y_, int64_t n, bool tanh_form, int io16, bool vec)
 {
-	const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+	const int64_t i = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
 	if (i >= n) return;
-	const float v = io16 & 2 ? __bfloat162float(((const nv_bfloat16 *)x_)[i]) : ((const float *)x_)[i];
-	const float y = tanh_form ? 0.5f * v * (1.0f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v))) : v * normcdff(v);
-	if (io16 & 4) ((nv_bfloat16 *)y_)[i] = __float2bfloat16(y); else ((float *)y_)[i] = y;
+	float v[4], y[4];
+	ld4(x_, io16 & 2, i, n, v, vec);
+	for (int k = 0; k < 4; k++) y[k] = tanh_form ? 0.5f * v[k] * (1.0f + tanhf(0.7978845608028654f * (v[k] + 0.044715f * v[k] * v[k] * v[k]))) : 0.5f * v[k] * (1.0f + erff(v[k] * 0.7071067811865476f));
+	st4(y_, io16 & 4, i, n, y, vec);
 }
 
 /* y [N][C][H s][W s]: each value of x [N][C][H][W] repeated s times along H and W */
@@ -841,37 +898,71 @@ __global__ void __launch_bounds__(256) vis_to_bf16(const float *x, nv_bfloat16 *
 	} else for (int64_t k = i; k < n && k < i + (vec ? 4 : 1); k++) y[k] = __float2bfloat16(x[k]);
 }
 
-/* (compiler 4) the column sums of x [n][c] in two passes: pass 1 a block per 32 columns and part of the rows (colsum_parts(): enough blocks to fill the
- * device, 512 or more, its 8 warps each a slice of the part's rows), its sum into part[p][col]; pass 2 the parts in order. The order depends on the
- * shape only (the same bits on every device); sums in Float64, rounded once. One pass of a block per 32 columns was 16 blocks for 512 columns: about
- * 80 us for 16 MB */
-__global__ void __launch_bounds__(256) vis_colsum(const float *x, double *part, int64_t n, int64_t c, int64_t P, nv_bfloat16 *y16)
+/* (compiler 4) the column sums of x [n][c] (Float32, or BFloat16 as it is: BF) in Float32, as torch's: a block per 64 columns (a lane two
+ * adjacent ones, read together) and part of the rows (colsum_parts(): enough blocks to fill the device, P parts), its 8 warps each a slice of the
+ * part's rows, each lane four running sums (rows apart by 4) added pairwise, then the warps' sums as a tree; P > 1: each part's sums into
+ * part[p][col], added in a second pass (four running sums again). The order depends on the shape only: the same bits on every device. Before,
+ * Float64 sums (slow on GPUs without Float64 units) and a Float32 copy of every BFloat16 gradient first */
+template <bool BF> __device__ __forceinline__ float2 cs_ld2(const void *x, int64_t at, bool two)
 {
-	__shared__ double acc8[8][33];
-	const int lane = threadIdx.x & 31, g = threadIdx.x >> 5;
-	const int64_t col = (int64_t)blockIdx.x * 32 + lane, p = blockIdx.y;
-	const int64_t rows = (n + P - 1) / P, lo = p * rows, hi = lo + rows < n ? lo + rows : n;
-	double acc = 0.0;
-	if (col < c) {
-		const int64_t per = (hi - lo + 7) / 8, r0 = lo + g * per, r1 = r0 + per < hi ? r0 + per : hi;
-		if (y16) for (int64_t r = r0; r < r1; r++) { const float v = x[r * c + col]; acc += v; y16[r * c + col] = __float2bfloat16(v); }   /* (the products' copy of x, as vis_to_bf16 rounds) */
-		else for (int64_t r = r0; r < r1; r++) acc += x[r * c + col];
+	if (BF) {
+		const nv_bfloat16 *b = (const nv_bfloat16 *)x + at;
+		if (two) return __bfloat1622float2(*(const nv_bfloat162 *)b);
+		return make_float2(__bfloat162float(b[0]), 0.0f);
 	}
-	acc8[g][lane] = acc;
+	const float *f = (const float *)x + at;
+	if (two) return *(const float2 *)f;
+	return make_float2(f[0], 0.0f);
+}
+template <bool BF> __global__ void __launch_bounds__(256) vis_colsum(const void *x, float *part, int64_t n, int64_t c, int64_t P, nv_bfloat16 *y16)
+{
+	__shared__ float2 acc8[8][33];
+	const int lane = threadIdx.x & 31, g = threadIdx.x >> 5;
+	const int64_t col = (int64_t)blockIdx.x * 64 + 2 * lane, p = blockIdx.y;
+	const int64_t rows = (n + P - 1) / P, lo = p * rows, hi = lo + rows < n ? lo + rows : n;
+	const bool pair = (c & 1) == 0;   /* (two adjacent columns read together: an even row length keeps them aligned) */
+	float2 a[4] = { { 0.0f, 0.0f }, { 0.0f, 0.0f }, { 0.0f, 0.0f }, { 0.0f, 0.0f } };
+	if (col < c) {
+		const bool two = col + 1 < c;
+		const int64_t per = (hi - lo + 7) / 8, r0 = lo + g * per, r1 = r0 + per < hi ? r0 + per : hi;
+		auto ld = [&](int64_t r) -> float2 {
+			if (pair || !two) return cs_ld2<BF>(x, r * c + col, two);
+			return make_float2(cs_ld2<BF>(x, r * c + col, false).x, cs_ld2<BF>(x, r * c + col + 1, false).x);
+		};
+		auto put16 = [&](int64_t r, float2 v) {   /* (the products' copy of x, as vis_to_bf16 rounds) */
+			if (BF || !y16) return;
+			y16[r * c + col] = __float2bfloat16(v.x);
+			if (two) y16[r * c + col + 1] = __float2bfloat16(v.y);
+		};
+		int64_t r = r0;
+		for (; r + 4 <= r1; r += 4) {
+			const float2 v0 = ld(r), v1 = ld(r + 1), v2 = ld(r + 2), v3 = ld(r + 3);
+			a[0].x += v0.x; a[0].y += v0.y; a[1].x += v1.x; a[1].y += v1.y; a[2].x += v2.x; a[2].y += v2.y; a[3].x += v3.x; a[3].y += v3.y;
+			put16(r, v0); put16(r + 1, v1); put16(r + 2, v2); put16(r + 3, v3);
+		}
+		for (; r < r1; r++) { const float2 v = ld(r); a[0].x += v.x; a[0].y += v.y; put16(r, v); }
+	}
+	acc8[g][lane] = make_float2((a[0].x + a[1].x) + (a[2].x + a[3].x), (a[0].y + a[1].y) + (a[2].y + a[3].y));
 	__syncthreads();
 	if (g == 0 && col < c) {
-		double s = 0.0;
-		for (int k = 0; k < 8; k++) s += acc8[k][lane];
-		if (P == 1) ((float *)part)[col] = (float)s; else part[p * c + col] = s;
+		float2 w[8];
+		for (int k = 0; k < 8; k++) w[k] = acc8[k][lane];
+		const float sx = ((w[0].x + w[1].x) + (w[2].x + w[3].x)) + ((w[4].x + w[5].x) + (w[6].x + w[7].x));
+		const float sy = ((w[0].y + w[1].y) + (w[2].y + w[3].y)) + ((w[4].y + w[5].y) + (w[6].y + w[7].y));
+		float *o = P == 1 ? part : part + p * c;
+		o[col] = sx;
+		if (col + 1 < c) o[col + 1] = sy;
 	}
 }
-__global__ void vis_colsum_finish(const double *part, float *y, int64_t c, int64_t P)
+__global__ void vis_colsum_finish(const float *part, float *y, int64_t c, int64_t P)
 {
 	const int64_t col = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
 	if (col >= c) return;
-	double s = 0.0;
-	for (int64_t p = 0; p < P; p++) s += part[p * c + col];
-	y[col] = (float)s;
+	float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+	int64_t p = 0;
+	for (; p + 4 <= P; p += 4) { a0 += part[p * c + col]; a1 += part[(p + 1) * c + col]; a2 += part[(p + 2) * c + col]; a3 += part[(p + 3) * c + col]; }
+	for (; p < P; p++) a0 += part[p * c + col];
+	y[col] = (a0 + a1) + (a2 + a3);
 }
 
 __global__ void vis_erf(const float *x, float *y, int64_t n)
@@ -1886,14 +1977,20 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		float *dx = (float *)t->data, *dw = dx + rows * D, *db = dw + D, *stats = (float *)at[2];
 		const float *dy = (const float *)t->src[0]->data, *x = (const float *)t->src[1]->data, *w = (const float *)t->src[2]->data;
 		cudaStream_t st = ctx->stream();
-		vis_ln_grad_rows<<<(unsigned)((rows + 3) / 4), 128, 0, st>>>(dy, x, w, dx, stats, D, rows, op->eps);
-		vis_ln_grad_cols<<<dim3((unsigned)((D + 255) / 256), (unsigned)P), 256, 0, st>>>(dy, x, stats, (double *)at[1], D, rows);
-		vis_ln_grad_finish<<<(unsigned)((D + 255) / 256), 256, 0, st>>>((const double *)at[1], dw, db, D, P);
+		const unsigned rb = (unsigned)((rows + 3) / 4);
+		if (D <= 128) vis_ln_grad_rows<4><<<rb, 128, 0, st>>>(dy, x, w, dx, stats, D, rows, op->eps);
+		else if (D <= 256) vis_ln_grad_rows<8><<<rb, 128, 0, st>>>(dy, x, w, dx, stats, D, rows, op->eps);
+		else if (D <= 512) vis_ln_grad_rows<16><<<rb, 128, 0, st>>>(dy, x, w, dx, stats, D, rows, op->eps);
+		else if (D <= 1024) vis_ln_grad_rows<32><<<rb, 128, 0, st>>>(dy, x, w, dx, stats, D, rows, op->eps);
+		else vis_ln_grad_rows<0><<<rb, 128, 0, st>>>(dy, x, w, dx, stats, D, rows, op->eps);
+		vis_ln_grad_cols<<<dim3((unsigned)((D + 255) / 256), (unsigned)P), 256, 0, st>>>(dy, x, stats, (float *)at[1], D, rows);
+		vis_ln_grad_finish<<<(unsigned)((2 * D + 31) / 32), 256, 0, st>>>((const float *)at[1], dw, db, D, P);
 		rc = 0;
 		break;
 	}
 	case VIS_GELU_GRAD:
-		vis_gelu_grad<<<blocks(op->N), 256, 0, ctx->stream()>>>(t->src[0]->data, t->src[1]->data, t->data, op->N, op->tanh_form, op->io16);
+		vis_gelu_grad<<<blocks((op->N + 3) / 4), 256, 0, ctx->stream()>>>(t->src[0]->data, t->src[1]->data, t->data, op->N, op->tanh_form, op->io16,
+			al4(t->src[0]->data, op->io16 & 1) && al4(t->src[1]->data, op->io16 & 2) && al4(t->data, op->io16 & 4));
 		rc = 0;
 		break;
 	case VIS_LAYER_NORM: {
@@ -1939,16 +2036,17 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 	case VIS_COLSUM:
 	{
 		const int64_t P = colsum_parts(op->N, op->C);
-		float *y = (float *)t->data;
-		double *part = (double *)y;   /* (one part: written as Float32 into y) */
+		float *y = (float *)t->data, *part = y;   /* (one part: its sums are the result) */
 		if (P > 1) {
 			size_t need[SCRATCH_SLOTS];
 			void *at[SCRATCH_SLOTS];
 			scratch_need(*op, need);
 			if (!scratch_parts(ctx->device, need, at) || !at[0]) { rc = 1; break; }
-			part = (double *)at[0];
+			part = (float *)at[0];
 		}
-		vis_colsum<<<dim3((unsigned)((op->C + 31) / 32), (unsigned)P), 256, 0, ctx->stream()>>>((const float *)t->src[0]->data, part, op->N, op->C, P, op->y16_src ? (nv_bfloat16 *)t->src[op->y16_src]->data : nullptr);
+		const dim3 grid((unsigned)((op->C + 63) / 64), (unsigned)P);
+		if (op->io16 & 1) vis_colsum<true><<<grid, 256, 0, ctx->stream()>>>(t->src[0]->data, part, op->N, op->C, P, nullptr);
+		else vis_colsum<false><<<grid, 256, 0, ctx->stream()>>>(t->src[0]->data, part, op->N, op->C, P, op->y16_src ? (nv_bfloat16 *)t->src[op->y16_src]->data : nullptr);
 		if (P > 1) vis_colsum_finish<<<(unsigned)((op->C + 255) / 256), 256, 0, ctx->stream()>>>(part, y, op->C, P);
 		rc = 0;
 		break;
@@ -1981,7 +2079,7 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		rc = 0;
 		break;
 	case VIS_GELU:
-		vis_gelu<<<blocks(op->N), 256, 0, ctx->stream()>>>(t->src[0]->data, t->data, op->N, op->tanh_form, op->io16);
+		vis_gelu<<<blocks((op->N + 3) / 4), 256, 0, ctx->stream()>>>(t->src[0]->data, t->data, op->N, op->tanh_form, op->io16, al4(t->src[0]->data, op->io16 & 2) && al4(t->data, op->io16 & 4));
 		rc = 0;
 		break;
 	case VIS_ERF:

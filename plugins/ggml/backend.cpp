@@ -4582,14 +4582,16 @@ bool Tr::step(uint32_t i)
 			while (lead < xn && red[lead]) lead++;
 			bool rest_kept = lead > 0 && lead < xn;
 			for (int a = lead; a < xn && rest_kept; a++) rest_kept = !red[a];
-			if (cuda && rest_kept && ggml_is_contiguous(src) && ggml_nelements(src) > 0) {
+			/* (BFloat16 values, autocast's gradients: read as they are, summed in Float32, as torch's; not a Float32 copy first) */
+			ggml_tensor *x16 = O(0).t && O(0).t->type == GGML_TYPE_BF16 && ggml_is_contiguous(O(0).t) ? O(0).t : nullptr;
+			if (cuda && rest_kept && (x16 || ggml_is_contiguous(src)) && ggml_nelements(src) > 0) {
 				int64_t rows = 1, cols = 1;
 				for (int a = 0; a < xn; a++) (a < lead ? rows : cols) *= x.dims[a];
 				VisOp op;
-				op.kind = VIS_COLSUM; op.N = rows; op.C = cols;
+				op.kind = VIS_COLSUM; op.N = rows; op.C = cols; op.io16 = x16 ? 1 : 0;
 				pl->vis_ops.push_back(op);
 				pl->own_ops = true;
-				ggml_tensor *args[1] = { src };
+				ggml_tensor *args[1] = { x16 ? x16 : src };
 				r = as_dt(shaped(ggml_custom_4d(g, GGML_TYPE_F32, cols, 1, 1, 1, args, 1, own_op_cpu, 1, &pl->vis_ops.back()), ne), dt);
 				break;
 			}
@@ -4598,12 +4600,12 @@ bool Tr::step(uint32_t i)
 			 * a training step (the chess encoder: 153 of them, 6.7 ms of its 31 ms step) */
 			int64_t nall = ggml_nelements(src), C = 0;
 			for (int64_t c = 1024; c >= 64 && !C; c /= 2) if (nall % c == 0 && nall / c >= 64) C = c;
-			if (cuda && lead == xn && C && ggml_is_contiguous(src)) {
+			if (cuda && lead == xn && C && (x16 || ggml_is_contiguous(src))) {
 				VisOp op;
-				op.kind = VIS_COLSUM; op.N = nall / C; op.C = C;
+				op.kind = VIS_COLSUM; op.N = nall / C; op.C = C; op.io16 = x16 ? 1 : 0;
 				pl->vis_ops.push_back(op);
 				pl->own_ops = true;
-				ggml_tensor *args[1] = { src };
+				ggml_tensor *args[1] = { x16 ? x16 : src };
 				ggml_tensor *cs = ggml_custom_4d(g, GGML_TYPE_F32, C, 1, 1, 1, args, 1, own_op_cpu, 1, &pl->vis_ops.back());
 				r = as_dt(shaped(ggml_sum_rows(g, cs), ne), dt);
 				break;
