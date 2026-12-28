@@ -343,16 +343,17 @@ t('round 91: on ggml flash attention reads the positions in use rounded up to 25
     $prompt = array_map(fn($i) => 1 + ($i * 7) % 13, range(1, 250));
     $ref = new Skein\models\Generator(mload($dir, 'reference'), 600, ['backend' => 'reference']);
     $want = iterator_to_array($ref->generate($prompt, 270), false);   // (to position 520)
-    // (the slots case with Float32 states, chosen: this test is about attention_length, and the slot pools' default Float16 states round them at
-    // about 2e-5 in the logits (the test below), more than the reference's top two are apart at one of these steps: its token flipped on the 3090)
+    // (the slots case at matmulPrecision 'highest', with Float32 states: this test is about attention_length. At 'high' the prompt's products are
+    // not Float32-exact (6e-5 in the logits after the 250 tokens at once on the 3090, the test below) and the slot pools' default Float16 states
+    // round at about 2e-5: either is more than the reference's top two are apart at generated token 198 (2.5e-5), which flipped on the 3090)
     foreach ([[null, []], [2, []], [null, ['attention_length' => 'full']]] as [$slots, $o]) {
-        $m = mload($dir, 'ggml', slots: $slots);
-        $g = new Skein\models\Generator($slots === null ? $m : $m->withStateDtype(DType::Float32), 600, ['backend' => 'ggml'] + $o);
+        $m = $slots === null ? mload($dir, 'ggml') : load($dir, DType::Float32, project: P(), slots: $slots, settings: ['matmulPrecision' => 'highest'])->withStateDtype(DType::Float32);
+        $g = new Skein\models\Generator($m, 600, ['backend' => 'ggml'] + $o);
         check(iterator_to_array($g->generate($prompt, 270), false) === $want, 'the reference\'s tokens, slots ' . var_export($slots, true) . ' ' . json_encode($o));
     }
 });
 
-t('models (regression): a slot pool\'s logits against one sequence\'s on ggml, the same tokens one at a time: with Float32 states chosen (withStateDtype(), which the Generator keeps for its slot pools), within 4x one sequence\'s own difference from the reference (about 5e-7); with the default Float16 states (the model\'s numerics are not exact there), within 2x the Float16 rounding measured on black (2.03e-5). Round 91\'s slots case had the default Float16 states and its token 198, where the reference\'s top two are 2.5e-5 apart, flipped on the 3090', function () {
+t('models (regression): a slot pool\'s logits against one sequence\'s on ggml, the same tokens one at a time: with Float32 states chosen (withStateDtype(), which the Generator keeps for its slot pools), within 4x one sequence\'s own difference from the reference (about 5e-7); with the default Float16 states (the model\'s numerics are not exact there), within 2x the Float16 rounding measured on black (2.03e-5); a prompt of 250 tokens in one slot run within 4x of it at \'highest\' and within 2x the measured rounding of the \'high\' products (5.9e-5). Round 91\'s slots case had the default Float16 states and its token 198, where the reference\'s top two are 2.5e-5 apart, flipped on the 3090', function () {
     if (!isset(Skein\backends()['ggml'])) return;
     $dir = __DIR__ . '/data/qwen3_5-tiny';
     $toks = array_map(fn($i) => 1 + ($i * 7) % 13, range(1, 300));
@@ -379,6 +380,25 @@ t('models (regression): a slot pool\'s logits against one sequence\'s on ggml, t
     printf("     (one sequence %.2e from the reference; a slot, Float32 states %.2e, Float16 states %.2e from one sequence)\n", $own, $d32, $d16);
     check($d32 <= 4 * $own, sprintf('Float32 states: %.2e from one sequence (one sequence %.2e from the reference)', $d32, $own));
     check($d16 <= 2 * 2.03e-5, sprintf('Float16 states: %.2e from one sequence', $d16));
+    /* a prompt of 250 tokens in one slot run (the Generator's prompt pieces), its last logits against the reference's: at 'highest' (Float32
+     * products) as exact as one sequence; at the default 'high', within 2x the products' rounding measured on the 3090 (5.9e-5 one sequence,
+     * 5.5e-5 in a slot) */
+    $prompt = array_slice($toks, 0, 250);
+    $r = new Skein\models\Generator(mload($dir, 'reference'), 400, ['backend' => 'reference']);
+    foreach ($prompt as $t) $r->step($t, true);
+    $want = flat($r->logits());
+    $chunk = fn(Skein\models\Generator $g) => Closure::bind(function () use ($prompt) {
+        [$s] = $this->acquireSlots(1);
+        $seq = (object)['position' => 0, 'slotT' => self::scalar($s), 'posT' => self::scalar(0), 'nextT' => self::scalar(0), 'topV' => null, 'topI' => null, 'logitsT' => null, 'into' => []];
+        $this->runInSlot($seq, $prompt, 'logits');
+        $this->releaseSlots([$s]);
+        return flat($seq->logitsT);
+    }, $g, Skein\models\Generator::class)();
+    $at = fn(string $prec) => $diff([$chunk(new Skein\models\Generator(load($dir, DType::Float32, project: P(), slots: 2, settings: ['matmulPrecision' => $prec])->withStateDtype(DType::Float32), 400, ['backend' => 'ggml']))], [$want]);
+    [$hi, $hst] = [$at('high'), $at('highest')];
+    printf("     (the prompt in one slot run: 'high' %.2e, 'highest' %.2e from the reference)\n", $hi, $hst);
+    check($hst <= 4 * $own, sprintf("a prompt at once at 'highest': %.2e from the reference (one sequence %.2e)", $hst, $own));
+    check($hi <= 2 * 5.9e-5, sprintf("a prompt at once at 'high': %.2e from the reference", $hi));
 });
 
 t('generator: generateBatch() (round 98) runs sequences in step: each sequence\'s tokens are those of generate() in a slot of its own, for prompts of different lengths, with a stop token that ends some sequences early, and for more tokens than the device loop queues ahead; it needs slots, enough of them, and is greedy', function () {
