@@ -39,6 +39,8 @@ constexpr int AG_SPLIT = 64;   /* (the blocks of pass 0 per sample and key head:
  * heads on 3 key heads at 4 x 1024 tokens gave 192 blocks of 3 query heads each, 2 a multiprocessor, the longest (the first keys, seen by every
  * query) 3 times as long as the GPU's other work. Grouped heads now go a block per query head, the G partials summed after (scratch) */
 int ag_splits(const VisOp &o) { return o.Hk > 0 && o.Hq / o.Hk > 1 ? (int)(o.Hq / o.Hk) : 1; }
+/* (compiler 4) the parts of a column sum's rows (vis_colsum) */
+static int64_t colsum_parts(int64_t n, int64_t c) { const int64_t cb = (c + 31) / 32; return std::max<int64_t>(1, std::min<int64_t>((512 + cb - 1) / cb, n / 64)); }
 void scratch_need(const VisOp &o, size_t need[SCRATCH_SLOTS])
 {
 	for (int k = 0; k < SCRATCH_SLOTS; k++) need[k] = 0;
@@ -78,6 +80,11 @@ void scratch_need(const VisOp &o, size_t need[SCRATCH_SLOTS])
 		const int64_t G = std::max<int64_t>(1, std::min<int64_t>(o.N, (int64_t)(2 * STAGE_BYTES / 4) / std::max<int64_t>(1, (K + o.O) * M)));
 		need[4] = (size_t)(K * G * M) * 4;
 		need[5] = (size_t)(o.O * G * M) * 4;
+		break;
+	}
+	case VIS_COLSUM: {
+		const int64_t P = colsum_parts(o.N, o.C);
+		if (P > 1) need[0] = (size_t)(P * o.C) * 8;   /* (the parts' sums, Float64) */
 		break;
 	}
 	case VIS_ATTENTION:
@@ -744,23 +751,36 @@ __global__ void __launch_bounds__(256) vis_to_bf16(const float *x, nv_bfloat16 *
 	} else for (int64_t k = i; k < n && k < i + (vec ? 4 : 1); k++) y[k] = __float2bfloat16(x[k]);
 }
 
-__global__ void __launch_bounds__(256) vis_colsum(const float *x, float *y, int64_t n, int64_t c)
+/* (compiler 4) the column sums of x [n][c] in two passes: pass 1 a block per 32 columns and part of the rows (colsum_parts(): enough blocks to fill the
+ * device, 512 or more, its 8 warps each a slice of the part's rows), its sum into part[p][col]; pass 2 the parts in order. The order depends on the
+ * shape only (the same bits on every device); sums in Float64, rounded once. One pass of a block per 32 columns was 16 blocks for 512 columns: about
+ * 80 us for 16 MB */
+__global__ void __launch_bounds__(256) vis_colsum(const float *x, double *part, int64_t n, int64_t c, int64_t P)
 {
-	__shared__ float part[8][33];
+	__shared__ double acc8[8][33];
 	const int lane = threadIdx.x & 31, g = threadIdx.x >> 5;
-	const int64_t col = (int64_t)blockIdx.x * 32 + lane;
-	float acc = 0.0f;
+	const int64_t col = (int64_t)blockIdx.x * 32 + lane, p = blockIdx.y;
+	const int64_t rows = (n + P - 1) / P, lo = p * rows, hi = lo + rows < n ? lo + rows : n;
+	double acc = 0.0;
 	if (col < c) {
-		const int64_t per = (n + 7) / 8, r0 = g * per, r1 = r0 + per < n ? r0 + per : n;
+		const int64_t per = (hi - lo + 7) / 8, r0 = lo + g * per, r1 = r0 + per < hi ? r0 + per : hi;
 		for (int64_t r = r0; r < r1; r++) acc += x[r * c + col];
 	}
-	part[g][lane] = acc;
+	acc8[g][lane] = acc;
 	__syncthreads();
 	if (g == 0 && col < c) {
-		float s = 0.0f;
-		for (int k = 0; k < 8; k++) s += part[k][lane];
-		y[col] = s;
+		double s = 0.0;
+		for (int k = 0; k < 8; k++) s += acc8[k][lane];
+		if (P == 1) ((float *)part)[col] = (float)s; else part[p * c + col] = s;
 	}
+}
+__global__ void vis_colsum_finish(const double *part, float *y, int64_t c, int64_t P)
+{
+	const int64_t col = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+	if (col >= c) return;
+	double s = 0.0;
+	for (int64_t p = 0; p < P; p++) s += part[p * c + col];
+	y[col] = (float)s;
 }
 
 __global__ void vis_erf(const float *x, float *y, int64_t n)
@@ -1708,9 +1728,22 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		rc = linear(ctx, *op, (const float *)t->src[0]->data, t->src[1]->data, (float *)t->data);
 		break;
 	case VIS_COLSUM:
-		vis_colsum<<<(unsigned)((op->C + 31) / 32), 256, 0, ctx->stream()>>>((const float *)t->src[0]->data, (float *)t->data, op->N, op->C);
+	{
+		const int64_t P = colsum_parts(op->N, op->C);
+		float *y = (float *)t->data;
+		double *part = (double *)y;   /* (one part: written as Float32 into y) */
+		if (P > 1) {
+			size_t need[SCRATCH_SLOTS];
+			void *at[SCRATCH_SLOTS];
+			scratch_need(*op, need);
+			if (!scratch_parts(ctx->device, need, at) || !at[0]) { rc = 1; break; }
+			part = (double *)at[0];
+		}
+		vis_colsum<<<dim3((unsigned)((op->C + 31) / 32), (unsigned)P), 256, 0, ctx->stream()>>>((const float *)t->src[0]->data, part, op->N, op->C, P);
+		if (P > 1) vis_colsum_finish<<<(unsigned)((op->C + 255) / 256), 256, 0, ctx->stream()>>>(part, y, op->C, P);
 		rc = 0;
 		break;
+	}
 	case VIS_TO_BF16: {
 		const float *x = (const float *)t->src[0]->data;
 		const int vec = (uintptr_t)x % 16 == 0 && (uintptr_t)t->data % 8 == 0;
