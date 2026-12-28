@@ -5194,6 +5194,7 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 		if (c->be->name == "placement") {   /* a placed plan: what each stage's backend knows of its own plan (the counters of its compile, e.g. the ggml plugin's matmul_bf16_weights), in stage order */
 			std::string stage_info;
 			if (!placement_record(c->plan, &stage_info, nullptr).empty()) s += ",\"stage_info\":" + stage_info;
+			s += ",\"whole_program_runs\":" + std::to_string(placement_whole_runs(c->plan));
 		}
 		s += "}";
 	}

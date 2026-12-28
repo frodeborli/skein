@@ -341,6 +341,7 @@ struct PPlan {
 	std::atomic<uint64_t> hd_bytes{0};
 	/* the backend's own memory, learned around the first run of a placement */
 	int32_t failed_stage = -1;                 /* build_stages(): the stage whose compile failed */
+	std::atomic<uint64_t> whole_runs{0};   /* runs taken by the whole-program stage's own run (stats: whole_program_runs) */
 	uint64_t async_runs = 0;         /* bytes between host and device memory: hand-overs, host inputs of GPU stages (the backend uploads them), results copied across */
 
 	~PPlan()
@@ -2916,6 +2917,7 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 				if (device_of_name(one->t->device, &dev))
 					residency_note({ tl_run_graph->ctx, tl_run_graph, pl, pl->runs.load() + 1, dev, one->t->name, (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count() }, inputs, p->ninputs, outputs, p->noutputs);
 			}
+			pl->whole_runs++;
 			if (!pl->runs++) measure_stages(pl, true);
 			release_over_cap(pl);
 			pl->run_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
@@ -3919,6 +3921,8 @@ std::string skj_json(const skj *v, const char *skip)
 	}
 	return "null";
 }
+
+uint64_t placement_whole_runs(void *plan) { return ((PPlan *)plan)->whole_runs.load(); }
 
 std::string placement_record(void *plan, std::string *info, std::string *profile)
 {
