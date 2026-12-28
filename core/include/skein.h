@@ -756,6 +756,12 @@ SK_API void sk_residency_release(void *charge);
  * addresses (the `key` given to sk_residency_charge) of those to put back on the host, each handed out once. The owner does it on its own thread, then
  * runs again what failed. libskein never calls the owner: a compile may be on its compile thread */
 SK_API size_t sk_residency_giveback(const void **keys, size_t cap);
+/* (residency) Which tensor is which: a host tensor bound to a run (a DLManagedTensorVersioned with no deleter, borrowed for the call) says it by its manager_ctx, an
+ * identity of the caller's making that is the same for as long as the tensor's memory is the same memory and never given to other memory (the binding: a number
+ * per Buffer object). libskein counts a tensor's runs by (identity, address), not by address, which a freed allocation's successor has too. A tensor without an
+ * identity (0) is never made resident: nothing can tell it from the next one at its address. When the owner frees the memory it says so, and what was noted
+ * of the identity is dropped */
+SK_API void sk_residency_forget(uint64_t identity);
 SK_API size_t sk_residency_take(sk_context *ctx, const DLManagedTensorVersioned *const *tensors, size_t n, sk_residency *out);
 SK_API sk_status sk_tensor_ready(sk_context *ctx, const DLManagedTensorVersioned *t, sk_waitable *out);
 

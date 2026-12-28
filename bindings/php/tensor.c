@@ -59,9 +59,33 @@ static bool fill_dlpack(zend_object *tensor, DLManagedTensorVersioned *m, int64_
 	return true;
 }
 
+/* (residency) the identity libskein counts a host tensor's runs by (sk_residency_forget): one number per Buffer object, the same as long as it lives and never
+ * another Buffer's. Not the Tensor object (ext-buffers hands the same pooled object out for the next view) nor the memory's address (freed, handed out again).
+ * The entry goes with its Buffer, and then libskein is told */
+static HashTable res_ids;   /* weak: Buffer -> its number */
+static bool res_ids_on;
+static uint64_t res_next_id = 1;
+
+static void res_id_gone(zval *z) { sk_residency_forget((uint64_t)Z_LVAL_P(z)); }
+
+static uint64_t res_identity(zend_object *buffer)
+{
+	if (!res_ids_on) { zend_hash_init(&res_ids, 64, NULL, res_id_gone, 0); res_ids_on = true; }
+	zval *z = zend_hash_index_find(&res_ids, zend_object_to_weakref_key(buffer));
+	if (z) return (uint64_t)Z_LVAL_P(z);
+	zval v;
+	ZVAL_LONG(&v, (zend_long)res_next_id);
+	if (!zend_weakrefs_hash_add(&res_ids, buffer, &v)) return 0;
+	return res_next_id++;
+}
+
 bool ps_tensor_dlpack(zend_object *tensor, ps_dl *out)
 {
-	return fill_dlpack(tensor, &out->m, out->shape, out->strides, NULL, NULL);
+	buffers_tensor_info ti;
+
+	if (!fill_dlpack(tensor, &out->m, out->shape, out->strides, &ti, NULL)) return false;
+	if (out->m.dl_tensor.device.device_type == kDLCPU) out->m.manager_ctx = (void *)(uintptr_t)res_identity(ti.buffer);   /* (no deleter: borrowed for the call) */
+	return true;
 }
 
 /* (ternary round 9: Skein\Call) a buffer exported before, at base, made ready again as fill_dlpack() makes it: its pending work waited for, a
@@ -445,25 +469,12 @@ void ps_tensor_written(zend_object *tensor)
 	ps_b4.invalidate(ti.buffer);
 }
 
-/* (residency) libskein found this host Tensor read or written by a plan on a device in run after run (sk_residency_take: it went by the data's
- * address, which a new tensor of the same size can have after the old one is freed, a batch every step). So the first time it is only noted here
- * (by its Buffer, weakly: a tensor made for one call has a Buffer of its own, and nothing of it stays), and the run after that, where libskein finds it again, it is the same Tensor: its
- * memory becomes the device's (the object stays, its buffer is the device's; PHP reads go through the buffer's host copy). Not a Tensor an
- * expression captured (its plan may read the host memory where it is), not one whose buffer anything else holds (buffers_tensor_rehome() says
- * so), and nothing if the device has no room or no class here: it stays where it is */
+/* (residency) libskein found this host Tensor read or written by a plan on a device in run after run (sk_residency_take; it counts them by the identity
+ * ps_tensor_dlpack() gave the tensor, one per Buffer object, so a new tensor at a freed one's address is a new one): its memory becomes the device's (the
+ * object stays, its buffer is the device's; PHP reads go through the buffer's host copy). Not a Tensor an expression captured (its plan may read the host
+ * memory where it is), not one whose buffer anything else holds (buffers_tensor_rehome() says so), and nothing if the device has no room or no class here:
+ * it stays where it is */
 extern zend_object *(*ps_device_object)(const DLDevice *d);
-static HashTable res_seen;   /* the memory of the Tensors offered once, by the Buffer object it is in, weakly: an entry goes with its Buffer. A Tensor object does not tell a new
-                             * tensor from the old: ext-buffers hands the same pooled object out again for the next view, and the data address is recycled too */
-static bool res_seen_on;
-
-static void res_seen_free(zval *z) { zend_hash_destroy(Z_PTR_P(z)); efree(Z_PTR_P(z)); }
-static HashTable *res_seen_new(void)
-{
-	HashTable *h = emalloc(sizeof *h);
-	zend_hash_init(h, 4, NULL, NULL, 0);
-	return h;
-}
-
 static HashTable res_promoted;   /* the Tensors made resident, weakly (by the engine's weak references: gone with the object) */
 static bool res_promoted_on;
 
@@ -476,16 +487,16 @@ void ps_residency_rshutdown(void)
 		zend_hash_destroy(&res_promoted);
 		res_promoted_on = false;
 	}
-	if (res_seen_on) {
+	if (res_ids_on) {
 		zend_ulong k;
-		zend_hash_internal_pointer_reset(&res_seen);
-		while (zend_hash_get_current_key(&res_seen, NULL, &k) == HASH_KEY_IS_LONG) { zend_weakrefs_hash_del(&res_seen, zend_weakref_key_to_object(k)); zend_hash_internal_pointer_reset(&res_seen); }
-		zend_hash_destroy(&res_seen);
-		res_seen_on = false;
+		zend_hash_internal_pointer_reset(&res_ids);
+		while (zend_hash_get_current_key(&res_ids, NULL, &k) == HASH_KEY_IS_LONG) { zend_weakrefs_hash_del(&res_ids, zend_weakref_key_to_object(k)); zend_hash_internal_pointer_reset(&res_ids); }
+		zend_hash_destroy(&res_ids);
+		res_ids_on = false;
 	}
 }
 
-/* the first time a tensor is offered it is only noted; the second, it is the same object: its device copy is made and the link's time for it measured (the
+/* libskein offers a tensor it has seen run after run (by the identity this binding gave it): its device copy is made and the link's time for it measured (the
  * copy back from the device: the copy up took the device's allocation too, 0.4 ms for 72 bytes, which a run never pays, its memory being the plan's).
  * NULL: not now (held, captured by an expression, no room, no device, the copy threw) */
 static zend_object *res_prepare(zend_object *tensor, const sk_residency *res, uint64_t *ns)
@@ -495,19 +506,6 @@ static zend_object *res_prepare(zend_object *tensor, const sk_residency *res, ui
 	if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: offered %p (#%u, refs %u), %" PRIu64 " bytes, room %" PRIu64 "\n", (void *)tensor, tensor->handle, GC_REFCOUNT(tensor), res->bytes, res->room);
 	if (zend_hash_index_find(&PSG(leaves), PKEY(tensor)) || (PSG(snapshots_on) && zend_hash_index_find(&PSG(snapshots), PKEY(tensor)))) {
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: not made resident: an expression captured it\n");
-		return NULL;
-	}
-	buffers_tensor_info ti;
-	if (buffers_tensor_get_info(tensor, &ti) == FAILURE) { zend_clear_exception(); return NULL; }
-	if (!res_seen_on) { zend_hash_init(&res_seen, 64, NULL, res_seen_free, 0); res_seen_on = true; }
-	zval *zs = zend_hash_index_find(&res_seen, zend_object_to_weakref_key(ti.buffer));
-	if (!zs) zs = zend_weakrefs_hash_add_ptr(&res_seen, ti.buffer, res_seen_new()) ? zend_hash_index_find(&res_seen, zend_object_to_weakref_key(ti.buffer)) : NULL;
-	if (!zs) return NULL;
-	HashTable *at = Z_PTR_P(zs);
-	if (zend_hash_index_find(at, (zend_ulong)(uintptr_t)ti.data)) {   /* the second time: that memory of that Buffer object, which has lived since */
-		zend_hash_index_del(at, (zend_ulong)(uintptr_t)ti.data);
-	} else {   /* the first time: remembered until libskein finds it again */
-		zend_hash_index_add_empty_element(at, (zend_ulong)(uintptr_t)ti.data);
 		return NULL;
 	}
 	if (res->bytes > res->room) return NULL;   /* the project's budget for that device has no room for it: it stays on the host */

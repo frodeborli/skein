@@ -32,6 +32,10 @@ add_executable(residency_room core/residency_room.cpp)   # (residency) the room 
 target_include_directories(residency_room PRIVATE ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_BINARY_DIR}/core)
 target_link_libraries(residency_room skein)
 add_test(NAME residency_room COMMAND residency_room)
+add_executable(residency_identity core/residency_identity.cpp)   # (residency) a host tensor's runs are counted by the identity its caller gave it, not by its address
+target_include_directories(residency_identity PRIVATE ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_BINARY_DIR}/core)
+target_link_libraries(residency_identity skein)
+add_test(NAME residency_identity COMMAND residency_identity)
 add_executable(lang_states core/lang_states.cpp)   # (round 86) a SkeinLang state equal to its input kept in the target's memory
 target_link_libraries(lang_states skein)
 add_test(NAME lang_states_reference COMMAND lang_states reference)   # (round 87) its reference part alone, in every build (tools/asan.sh runs it too)
