@@ -820,6 +820,24 @@ __device__ __forceinline__ void vis_mma(float *d, const uint32_t *a, uint32_t b0
 	             : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 __device__ __forceinline__ uint32_t vis_h2(float x, float y) { const half2 h = __floats2half2_rn(x, y); return *(const uint32_t *)&h; }
+/* (compiler 4) the attention kernels' element: Float16 (with v's and dy's powers of two), or BFloat16 as FlashAttention's under autocast: BFloat16
+ * operands, Float32 sums and softmax, the probabilities rounded to BFloat16 for their products, no scales (BFloat16 has Float32's range) */
+template <bool BF> struct AtE { typedef half T; };
+template <> struct AtE<true> { typedef nv_bfloat16 T; };
+template <bool BF> __device__ __forceinline__ void at_mma(float *d, const uint32_t *a, uint32_t b0, uint32_t b1)
+{
+	if (BF) asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+	                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+	else vis_mma(d, a, b0, b1);
+}
+template <bool BF> __device__ __forceinline__ uint32_t at_h2(float x, float y)
+{
+	if (BF) { const nv_bfloat162 h = __floats2bfloat162_rn(x, y); return *(const uint32_t *)&h; }
+	return vis_h2(x, y);
+}
+template <bool BF> __device__ __forceinline__ typename AtE<BF>::T at_1(float x);
+template <> __device__ __forceinline__ half at_1<false>(float x) { return __float2half(x); }
+template <> __device__ __forceinline__ nv_bfloat16 at_1<true>(float x) { return __float2bfloat16(x); }
 
 
 /* c of a sample's key head from pass 0's pieces (every warp of a block alike). 0, Inf or NaN: 1, and Inf or NaN reach the results as in the decomposition */
@@ -855,7 +873,7 @@ struct AttnArgs { const float *q, *k, *v; float *out; int H, Hk, T, S; float sca
 
 constexpr int AT_KT = 32;   /* (the warps of a block, 16 queries each: 8 from 256 queries on, a tile of keys staged once per 128 queries; else 4) */
 
-template <int NV, int AT_WARPS> __global__ void __launch_bounds__(AT_WARPS * 32) vis_attention(const AttnArgs a)
+template <int NV, int AT_WARPS, bool BF> __global__ void __launch_bounds__(AT_WARPS * 32) vis_attention(const AttnArgs a)
 {
 	constexpr int D = 8 * NV, KS = (NV + 1) / 2, KR = 16 * KS + 8, VR = AT_KT + 8;
 	const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, g = lane / 4, t = lane % 4;
@@ -864,8 +882,8 @@ template <int NV, int AT_WARPS> __global__ void __launch_bounds__(AT_WARPS * 32)
 	const float *q = a.q + (int64_t)b * a.qsb + (int64_t)h * a.qsh;
 	const float *k = a.k + (int64_t)b * a.ksb + (int64_t)hk * a.ksh, *v = a.v + (int64_t)b * a.vsb + (int64_t)hk * a.vsh;
 	const int ksr = a.ksr, vsr = a.vsr;   /* (32-bit row strides: a head's rows are within 2^31 values, checked by the host) */
-	__shared__ __align__(16) half sk[AT_KT * KR];
-	__shared__ __align__(16) half sv[D * VR];
+	__shared__ __align__(16) typename AtE<BF>::T sk[AT_KT * KR];
+	__shared__ __align__(16) typename AtE<BF>::T sv[D * VR];
 	const int r0 = (qb * AT_WARPS + warp) * 16 + g, r1 = r0 + 8;   /* this thread's two query rows */
 	/* Q: the A operands of its rows, d = 16 ks + 2 t (+ 1), and + 8 */
 	uint32_t qa[KS][4];
@@ -875,8 +893,8 @@ template <int NV, int AT_WARPS> __global__ void __launch_bounds__(AT_WARPS * 32)
 		for (int e = 0; e < 4; e++) {
 			const int row = e & 1 ? r1 : r0, d = 16 * ks + 2 * t + (e & 2 ? 8 : 0);
 			float x0 = 0.0f, x1 = 0.0f;
-			if (row < a.T && d < D) { const float2 f = *(const float2 *)(q + row * a.qsr + d); x0 = f.x * a.scale_log2; x1 = f.y * a.scale_log2; }
-			qa[ks][e] = vis_h2(x0, x1);
+			if (row < a.T && d < D) { const float2 f = *(const float2 *)(q + row * a.qsr + d); const float sq = BF ? 1.0f : a.scale_log2; x0 = f.x * sq; x1 = f.y * sq; }   /* (BF: as flash, q rounded as it is, the scores scaled in Float32) */
+			qa[ks][e] = at_h2<BF>(x0, x1);
 		}
 	}
 	float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
@@ -889,17 +907,17 @@ template <int NV, int AT_WARPS> __global__ void __launch_bounds__(AT_WARPS * 32)
 	const int lim0 = a.causal ? min(a.S, r0 + off + 1) : a.S, lim1 = a.causal ? min(a.S, r1 + off + 1) : a.S;
 	/* (compiler 4) v staged times cv, a power of two that puts its largest magnitude in Float16's range (vag_c of the pieces of vis_absmax), the result
 	 * divided by it: exact, where a scaled copy of v was two passes and a third to scale the result back */
-	const float cv = a.vc ? vag_c(a.vc + (int64_t)(b * a.Hk + hk) * AG_SPLIT) : 1.0f;
+	const float cv = !BF && a.vc ? vag_c(a.vc + (int64_t)(b * a.Hk + hk) * AG_SPLIT) : 1.0f;
 	for (int kt = 0; kt < kend; kt += AT_KT) {
 		__syncthreads();   /* (every warp is done with the tile before) */
 		for (int i = threadIdx.x; i < AT_KT * D / 2; i += AT_WARPS * 32) {   /* two values a load; keys past S: zeros */
 			const int key = i / (D / 2), d = (i % (D / 2)) * 2;
 			float2 kv = make_float2(0.0f, 0.0f), vv = make_float2(0.0f, 0.0f);
 			if (kt + key < a.S) { kv = *(const float2 *)(k + (kt + key) * ksr + d); vv = *(const float2 *)(v + (kt + key) * vsr + d); }
-			*(uint32_t *)&sk[key * KR + d] = vis_h2(kv.x, kv.y);
-			sv[d * VR + key] = __float2half(vv.x * cv); sv[(d + 1) * VR + key] = __float2half(vv.y * cv);
+			*(uint32_t *)&sk[key * KR + d] = at_h2<BF>(kv.x, kv.y);
+			sv[d * VR + key] = at_1<BF>(vv.x * cv); sv[(d + 1) * VR + key] = at_1<BF>(vv.y * cv);
 		}
-		if (16 * KS > D) for (int i = threadIdx.x; i < AT_KT * (16 * KS - D); i += AT_WARPS * 32) sk[(i / (16 * KS - D)) * KR + D + i % (16 * KS - D)] = __float2half(0.0f);
+		if (16 * KS > D) for (int i = threadIdx.x; i < AT_KT * (16 * KS - D); i += AT_WARPS * 32) sk[(i / (16 * KS - D)) * KR + D + i % (16 * KS - D)] = at_1<BF>(0.0f);
 		__syncthreads();
 #pragma unroll
 		for (int j = 0; j < AT_KT; j += 16) {
@@ -908,11 +926,12 @@ template <int NV, int AT_WARPS> __global__ void __launch_bounds__(AT_WARPS * 32)
 #pragma unroll
 			for (int ks = 0; ks < KS; ks++) {
 				const uint32_t *ka = (const uint32_t *)&sk[(j + g) * KR + 16 * ks + 2 * t], *kb = (const uint32_t *)&sk[(j + 8 + g) * KR + 16 * ks + 2 * t];
-				vis_mma(sa, qa[ks], ka[0], ka[4]);
-				vis_mma(sb, qa[ks], kb[0], kb[4]);
+				at_mma<BF>(sa, qa[ks], ka[0], ka[4]);
+				at_mma<BF>(sb, qa[ks], kb[0], kb[4]);
 			}
 			/* row r0: sa[0..1], sb[0..1]; row r1: sa[2..3], sb[2..3]; the columns: keys kt + j + 2 t (+ 1), and + 8 */
 			float x[8] = { sa[0], sa[1], sb[0], sb[1], sa[2], sa[3], sb[2], sb[3] };
+			if (BF) for (int i = 0; i < 8; i++) x[i] *= a.scale_log2;
 			const int c0 = kt + j + 2 * t;
 			if (c0 + 9 >= min(lim0, lim1)) {
 				const int keys[4] = { c0, c0 + 1, c0 + 8, c0 + 9 };
@@ -928,12 +947,12 @@ template <int NV, int AT_WARPS> __global__ void __launch_bounds__(AT_WARPS * 32)
 			for (int i = 0; i < 4; i++) { x[i] = exp2f(x[i] - n0); x[4 + i] = exp2f(x[4 + i] - n1); }
 			l0 = l0 * f0 + (x[0] + x[1] + x[2] + x[3]); l1 = l1 * f1 + (x[4] + x[5] + x[6] + x[7]);
 			m0 = n0; m1 = n1;
-			const uint32_t pa[4] = { vis_h2(x[0], x[1]), vis_h2(x[4], x[5]), vis_h2(x[2], x[3]), vis_h2(x[6], x[7]) };
+			const uint32_t pa[4] = { at_h2<BF>(x[0], x[1]), at_h2<BF>(x[4], x[5]), at_h2<BF>(x[2], x[3]), at_h2<BF>(x[6], x[7]) };
 #pragma unroll
 			for (int n = 0; n < NV; n++) {
 				const uint32_t *vb = (const uint32_t *)&sv[(8 * n + g) * VR + j + 2 * t];
 				o[n][0] *= f0; o[n][1] *= f0; o[n][2] *= f1; o[n][3] *= f1;
-				vis_mma(o[n], pa, vb[0], vb[4]);
+				at_mma<BF>(o[n], pa, vb[0], vb[4]);
 			}
 		}
 	}
@@ -948,12 +967,13 @@ template <int NV, int AT_WARPS> __global__ void __launch_bounds__(AT_WARPS * 32)
 	}
 }
 
-template <int NV> void attention_launch(const AttnArgs &a, int64_t B, cudaStream_t st)
+template <int NV> void attention_launch(const AttnArgs &a, int64_t B, cudaStream_t st, bool bf)
 {
 	const int W = 4;   /* (8 warps a block, a tile staged once per 128 queries, measured slower: 1.82 against 1.68 ms for 2 x 10 heads of 4096 x 4096) */
 	const int64_t qblocks = (a.T + 16 * W - 1) / (16 * W);
-	if (W == 8) vis_attention<NV, 8><<<(unsigned)(B * a.H * qblocks), 256, 0, st>>>(a);
-	else vis_attention<NV, 4><<<(unsigned)(B * a.H * qblocks), 128, 0, st>>>(a);
+	if (bf) vis_attention<NV, 4, true><<<(unsigned)(B * a.H * qblocks), 128, 0, st>>>(a);
+	else if (W == 8) vis_attention<NV, 8, false><<<(unsigned)(B * a.H * qblocks), 256, 0, st>>>(a);
+	else vis_attention<NV, 4, false><<<(unsigned)(B * a.H * qblocks), 128, 0, st>>>(a);
 }
 
 int attention(ggml_backend_cuda_context *ctx, const VisOp &o, const float *q, const float *k, const float *v, float *out)
@@ -971,7 +991,7 @@ int attention(ggml_backend_cuda_context *ctx, const VisOp &o, const float *q, co
 	cudaStream_t st = ctx->stream();
 	a.causal = o.causal ? 1 : 0;
 	if (o.causal && o.Sk < o.T) return 1;
-	if (o.v_scale) {   /* (compiler 4) v's scale: its largest magnitude per sample and key head, in the operation's scratch */
+	if (o.v_scale && !o.attn_bf16) {   /* (compiler 4) v's scale: its largest magnitude per sample and key head, in the operation's scratch */
 		size_t need[SCRATCH_SLOTS];
 		void *at[SCRATCH_SLOTS];
 		scratch_need(o, need);
@@ -980,14 +1000,14 @@ int attention(ggml_backend_cuda_context *ctx, const VisOp &o, const float *q, co
 		a.vc = (const float *)at[1];
 	}
 	switch (o.D) {
-	case 32: attention_launch<4>(a, o.B, st); break;
-	case 40: attention_launch<5>(a, o.B, st); break;
-	case 48: attention_launch<6>(a, o.B, st); break;
-	case 64: attention_launch<8>(a, o.B, st); break;
-	case 80: attention_launch<10>(a, o.B, st); break;
-	case 96: attention_launch<12>(a, o.B, st); break;
-	case 128: attention_launch<16>(a, o.B, st); break;
-	case 160: attention_launch<20>(a, o.B, st); break;
+	case 32: attention_launch<4>(a, o.B, st, o.attn_bf16); break;
+	case 40: attention_launch<5>(a, o.B, st, o.attn_bf16); break;
+	case 48: attention_launch<6>(a, o.B, st, o.attn_bf16); break;
+	case 64: attention_launch<8>(a, o.B, st, o.attn_bf16); break;
+	case 80: attention_launch<10>(a, o.B, st, o.attn_bf16); break;
+	case 96: attention_launch<12>(a, o.B, st, o.attn_bf16); break;
+	case 128: attention_launch<16>(a, o.B, st, o.attn_bf16); break;
+	case 160: attention_launch<20>(a, o.B, st, o.attn_bf16); break;
 	default: return 1;
 	}
 	return 0;
@@ -1039,7 +1059,7 @@ __global__ void vag_scale(const AgArgs a, int D)   /* a sample's key head: its q
 
 
 /* passes 1 (DQ false: lse and Dr) and 3 (DQ true: dq) */
-template <int NV, bool DQ> __global__ void __launch_bounds__(128) vag_rows(const AgArgs a)
+template <int NV, bool DQ, bool BF> __global__ void __launch_bounds__(128) vag_rows(const AgArgs a)
 {
 	constexpr int D = 8 * NV, KS = (NV + 1) / 2, KR = 16 * KS + 8, VR = AT_KT + 8;
 	const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, g = lane / 4, t = lane % 4;
@@ -1047,11 +1067,11 @@ template <int NV, bool DQ> __global__ void __launch_bounds__(128) vag_rows(const
 	const int qb = blockIdx.x % qblocks, bh = blockIdx.x / qblocks, h = bh % a.H, b = bh / a.H, hk = h / (a.H / a.Hk);
 	const int64_t qo = ((int64_t)b * a.H + h) * a.T;
 	const float *q = a.q + ag_at(a.lq, b, h), *dy = a.dy + ag_at(a.ldy, b, h), *k = a.k + ag_at(a.lk, b, hk), *v = a.v + ag_at(a.lv, b, hk);
-	const float c = vag_c(a.cs + (int64_t)(b * a.Hk + hk) * AG_SPLIT);
-	const float cvv = a.cv ? vag_c(a.cv + (int64_t)(b * a.Hk + hk) * AG_SPLIT) : 1.0f;   /* (compiler 4: v's power of two, as the forward's) */
-	__shared__ __align__(16) half sk[AT_KT * KR];
-	__shared__ __align__(16) half sv[AT_KT * KR];
-	__shared__ __align__(16) half skt[DQ ? D * VR : 2];
+	const float c = BF ? 1.0f : vag_c(a.cs + (int64_t)(b * a.Hk + hk) * AG_SPLIT);   /* (BF: no scale of dy) */
+	const float cvv = !BF && a.cv ? vag_c(a.cv + (int64_t)(b * a.Hk + hk) * AG_SPLIT) : 1.0f;   /* (compiler 4: v's power of two, as the forward's) */
+	__shared__ __align__(16) typename AtE<BF>::T sk[AT_KT * KR];
+	__shared__ __align__(16) typename AtE<BF>::T sv[AT_KT * KR];
+	__shared__ __align__(16) typename AtE<BF>::T skt[DQ ? D * VR : 2];
 	const int r0 = (qb * 4 + warp) * 16 + g, r1 = r0 + 8, off = a.S - a.T;
 	uint32_t qa[KS][4], da[KS][4];   /* q and dy c: A operands of the rows r0 and r1 */
 #pragma unroll
@@ -1061,7 +1081,7 @@ template <int NV, bool DQ> __global__ void __launch_bounds__(128) vag_rows(const
 			const int row = e & 1 ? r1 : r0, d = 16 * ks + 2 * t + (e & 2 ? 8 : 0);
 			float2 x = make_float2(0.0f, 0.0f), y = x;
 			if (row < a.T && d < D) { x = *(const float2 *)(q + row * a.lq.sr + d); y = *(const float2 *)(dy + row * a.ldy.sr + d); }
-			qa[ks][e] = vis_h2(x.x, x.y); da[ks][e] = vis_h2(y.x * c, y.y * c);
+			qa[ks][e] = at_h2<BF>(x.x, x.y); da[ks][e] = at_h2<BF>(y.x * c, y.y * c);
 		}
 	}
 	float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f, e0 = 0.0f, e1 = 0.0f;   /* (pass 1) */
@@ -1080,13 +1100,13 @@ template <int NV, bool DQ> __global__ void __launch_bounds__(128) vag_rows(const
 			const int key = i / (D / 2), d = (i % (D / 2)) * 2;
 			float2 kv = make_float2(0.0f, 0.0f), vv = kv;
 			if (kt + key < a.S) { kv = *(const float2 *)(k + (kt + key) * a.lk.sr + d); vv = *(const float2 *)(v + (kt + key) * a.lv.sr + d); }
-			*(uint32_t *)&sk[key * KR + d] = vis_h2(kv.x, kv.y);
-			*(uint32_t *)&sv[key * KR + d] = vis_h2(vv.x * cvv, vv.y * cvv);
-			if (DQ) { skt[d * VR + key] = __float2half(kv.x); skt[(d + 1) * VR + key] = __float2half(kv.y); }
+			*(uint32_t *)&sk[key * KR + d] = at_h2<BF>(kv.x, kv.y);
+			*(uint32_t *)&sv[key * KR + d] = at_h2<BF>(vv.x * cvv, vv.y * cvv);
+			if (DQ) { skt[d * VR + key] = at_1<BF>(kv.x); skt[(d + 1) * VR + key] = at_1<BF>(kv.y); }
 		}
 		if (16 * KS > D) for (int i = threadIdx.x; i < AT_KT * (16 * KS - D); i += 128) {
 			const int at = (i / (16 * KS - D)) * KR + D + i % (16 * KS - D);
-			sk[at] = sv[at] = __float2half(0.0f);
+			sk[at] = sv[at] = at_1<BF>(0.0f);
 		}
 		__syncthreads();
 #pragma unroll
@@ -1097,8 +1117,8 @@ template <int NV, bool DQ> __global__ void __launch_bounds__(128) vag_rows(const
 			for (int ks = 0; ks < KS; ks++) {
 				const uint32_t *ka = (const uint32_t *)&sk[(j + g) * KR + 16 * ks + 2 * t], *kb = (const uint32_t *)&sk[(j + 8 + g) * KR + 16 * ks + 2 * t];
 				const uint32_t *va = (const uint32_t *)&sv[(j + g) * KR + 16 * ks + 2 * t], *vb = (const uint32_t *)&sv[(j + 8 + g) * KR + 16 * ks + 2 * t];
-				vis_mma(sa, qa[ks], ka[0], ka[4]); vis_mma(sb, qa[ks], kb[0], kb[4]);
-				vis_mma(pa, da[ks], va[0], va[4]); vis_mma(pb, da[ks], vb[0], vb[4]);
+				at_mma<BF>(sa, qa[ks], ka[0], ka[4]); at_mma<BF>(sb, qa[ks], kb[0], kb[4]);
+				at_mma<BF>(pa, da[ks], va[0], va[4]); at_mma<BF>(pb, da[ks], vb[0], vb[4]);
 			}
 			/* row r0: [0..3], row r1: [4..7]; the keys kt + j + 2 t (+ 1), + 8 (+ 9) */
 			float x[8] = { sa[0], sa[1], sb[0], sb[1], sa[2], sa[3], sb[2], sb[3] }, y[8] = { pa[0], pa[1], pb[0], pb[1], pa[2], pa[3], pb[2], pb[3] };
@@ -1132,11 +1152,11 @@ template <int NV, bool DQ> __global__ void __launch_bounds__(128) vag_rows(const
 					ds[i] = p0 != 0.0f ? p0 * (y[i] - D0) : 0.0f;
 					ds[4 + i] = p1 != 0.0f ? p1 * (y[4 + i] - D1) : 0.0f;
 				}
-				const uint32_t fa[4] = { vis_h2(ds[0], ds[1]), vis_h2(ds[4], ds[5]), vis_h2(ds[2], ds[3]), vis_h2(ds[6], ds[7]) };
+				const uint32_t fa[4] = { at_h2<BF>(ds[0], ds[1]), at_h2<BF>(ds[4], ds[5]), at_h2<BF>(ds[2], ds[3]), at_h2<BF>(ds[6], ds[7]) };
 #pragma unroll
 				for (int n = 0; n < (DQ ? NV : 1); n++) {
 					const uint32_t *kb = (const uint32_t *)&skt[(8 * n + g) * VR + j + 2 * t];
-					vis_mma(o[n], fa, kb[0], kb[4]);
+					at_mma<BF>(o[n], fa, kb[0], kb[4]);
 				}
 			}
 		}
@@ -1161,7 +1181,7 @@ template <int NV, bool DQ> __global__ void __launch_bounds__(128) vag_rows(const
 
 /* pass 2: dk and dv, a block per 64 keys of a sample's key head */
 constexpr int AG_QT = 32;
-template <int NV> __global__ void __launch_bounds__(128) vag_cols(const AgArgs a)
+template <int NV, bool BF> __global__ void __launch_bounds__(128) vag_cols(const AgArgs a)
 {
 	constexpr int D = 8 * NV, KS = (NV + 1) / 2, KR = 16 * KS + 8, QR = AG_QT + 8;
 	const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, g = lane / 4, t = lane % 4;
@@ -1169,12 +1189,12 @@ template <int NV> __global__ void __launch_bounds__(128) vag_cols(const AgArgs a
 	/* (widen round 14) the blocks of the first keys first: with a causal mask they see the most queries (the longest blocks start first, not last) */
 	const int kb = blockIdx.x / per, rest = blockIdx.x % per, split = rest % a.gs, bh = rest / a.gs, hk = bh % a.Hk, b = bh / a.Hk, G = a.H / a.Hk;
 	const int h0 = split * G / a.gs, h1 = (split + 1) * G / a.gs;
-	const float c = vag_c(a.cs + (int64_t)(b * a.Hk + hk) * AG_SPLIT);
-	const float cvv = a.cv ? vag_c(a.cv + (int64_t)(b * a.Hk + hk) * AG_SPLIT) : 1.0f;
-	__shared__ __align__(16) half sq[AG_QT * KR];
-	__shared__ __align__(16) half sd[AG_QT * KR];
-	__shared__ __align__(16) half sqt[D * QR];
-	__shared__ __align__(16) half sdt[D * QR];
+	const float c = BF ? 1.0f : vag_c(a.cs + (int64_t)(b * a.Hk + hk) * AG_SPLIT);   /* (BF: no scale of dy) */
+	const float cvv = !BF && a.cv ? vag_c(a.cv + (int64_t)(b * a.Hk + hk) * AG_SPLIT) : 1.0f;
+	__shared__ __align__(16) typename AtE<BF>::T sq[AG_QT * KR];
+	__shared__ __align__(16) typename AtE<BF>::T sd[AG_QT * KR];
+	__shared__ __align__(16) typename AtE<BF>::T sqt[D * QR];
+	__shared__ __align__(16) typename AtE<BF>::T sdt[D * QR];
 	__shared__ float slse[AG_QT], sdr[AG_QT];
 	const int k0 = (kb * 4 + warp) * 16 + g, k1 = k0 + 8, off = a.S - a.T;
 	uint32_t ka[KS][4], va[KS][4];   /* this warp's keys and values: A operands of the rows k0 and k1 */
@@ -1185,7 +1205,7 @@ template <int NV> __global__ void __launch_bounds__(128) vag_cols(const AgArgs a
 			const int row = e & 1 ? k1 : k0, d = 16 * ks + 2 * t + (e & 2 ? 8 : 0);
 			float2 x = make_float2(0.0f, 0.0f), y = x;
 			if (row < a.S && d < D) { x = *(const float2 *)(a.k + ag_at(a.lk, b, hk) + row * a.lk.sr + d); y = *(const float2 *)(a.v + ag_at(a.lv, b, hk) + row * a.lv.sr + d); }
-			ka[ks][e] = vis_h2(x.x, x.y); va[ks][e] = vis_h2(y.x * cvv, y.y * cvv);
+			ka[ks][e] = at_h2<BF>(x.x, x.y); va[ks][e] = at_h2<BF>(y.x * cvv, y.y * cvv);
 		}
 	}
 	float dk[NV][4], dv[NV][4];
@@ -1201,14 +1221,14 @@ template <int NV> __global__ void __launch_bounds__(128) vag_cols(const AgArgs a
 				const int row = i / (D / 2), d = (i % (D / 2)) * 2;
 				float2 x = make_float2(0.0f, 0.0f), y = x;
 				if (qt + row < a.T) { x = *(const float2 *)(q + (qt + row) * a.lq.sr + d); y = *(const float2 *)(dy + (qt + row) * a.ldy.sr + d); y.x *= c; y.y *= c; }
-				*(uint32_t *)&sq[row * KR + d] = vis_h2(x.x, x.y);
-				*(uint32_t *)&sd[row * KR + d] = vis_h2(y.x, y.y);
-				sqt[d * QR + row] = __float2half(x.x); sqt[(d + 1) * QR + row] = __float2half(x.y);
-				sdt[d * QR + row] = __float2half(y.x); sdt[(d + 1) * QR + row] = __float2half(y.y);
+				*(uint32_t *)&sq[row * KR + d] = at_h2<BF>(x.x, x.y);
+				*(uint32_t *)&sd[row * KR + d] = at_h2<BF>(y.x, y.y);
+				sqt[d * QR + row] = at_1<BF>(x.x); sqt[(d + 1) * QR + row] = at_1<BF>(x.y);
+				sdt[d * QR + row] = at_1<BF>(y.x); sdt[(d + 1) * QR + row] = at_1<BF>(y.y);
 			}
 			if (16 * KS > D) for (int i = threadIdx.x; i < AG_QT * (16 * KS - D); i += 128) {
 				const int at = (i / (16 * KS - D)) * KR + D + i % (16 * KS - D);
-				sq[at] = sd[at] = __float2half(0.0f);
+				sq[at] = sd[at] = at_1<BF>(0.0f);
 			}
 			for (int i = threadIdx.x; i < AG_QT; i += 128) {
 				slse[i] = qt + i < a.T ? a.lse[qo + qt + i] : INFINITY;   /* (no probabilities past T) */
@@ -1223,8 +1243,8 @@ template <int NV> __global__ void __launch_bounds__(128) vag_cols(const AgArgs a
 				for (int ks = 0; ks < KS; ks++) {
 					const uint32_t *qa = (const uint32_t *)&sq[(j + g) * KR + 16 * ks + 2 * t], *qb = (const uint32_t *)&sq[(j + 8 + g) * KR + 16 * ks + 2 * t];
 					const uint32_t *da = (const uint32_t *)&sd[(j + g) * KR + 16 * ks + 2 * t], *db = (const uint32_t *)&sd[(j + 8 + g) * KR + 16 * ks + 2 * t];
-					vis_mma(sa, ka[ks], qa[0], qa[4]); vis_mma(sb, ka[ks], qb[0], qb[4]);
-					vis_mma(pa, va[ks], da[0], da[4]); vis_mma(pb, va[ks], db[0], db[4]);
+					at_mma<BF>(sa, ka[ks], qa[0], qa[4]); at_mma<BF>(sb, ka[ks], qb[0], qb[4]);
+					at_mma<BF>(pa, va[ks], da[0], da[4]); at_mma<BF>(pb, va[ks], db[0], db[4]);
 				}
 				/* key k0: [0..3], key k1: [4..7]; the queries qt + j + 2 t (+ 1), + 8 (+ 9) */
 				const float x[8] = { sa[0], sa[1], sb[0], sb[1], sa[2], sa[3], sb[2], sb[3] }, y[8] = { pa[0], pa[1], pb[0], pb[1], pa[2], pa[3], pb[2], pb[3] };
@@ -1239,13 +1259,13 @@ template <int NV> __global__ void __launch_bounds__(128) vag_cols(const AgArgs a
 					ds[i] = p[i] != 0.0f ? p[i] * (y[i] - Dd) : 0.0f;
 					ds[4 + i] = p[4 + i] != 0.0f ? p[4 + i] * (y[4 + i] - Dd) : 0.0f;
 				}
-				const uint32_t fp[4] = { vis_h2(p[0], p[1]), vis_h2(p[4], p[5]), vis_h2(p[2], p[3]), vis_h2(p[6], p[7]) };
-				const uint32_t fs[4] = { vis_h2(ds[0], ds[1]), vis_h2(ds[4], ds[5]), vis_h2(ds[2], ds[3]), vis_h2(ds[6], ds[7]) };
+				const uint32_t fp[4] = { at_h2<BF>(p[0], p[1]), at_h2<BF>(p[4], p[5]), at_h2<BF>(p[2], p[3]), at_h2<BF>(p[6], p[7]) };
+				const uint32_t fs[4] = { at_h2<BF>(ds[0], ds[1]), at_h2<BF>(ds[4], ds[5]), at_h2<BF>(ds[2], ds[3]), at_h2<BF>(ds[6], ds[7]) };
 #pragma unroll
 				for (int n = 0; n < NV; n++) {
 					const uint32_t *db = (const uint32_t *)&sdt[(8 * n + g) * QR + j + 2 * t], *qb = (const uint32_t *)&sqt[(8 * n + g) * QR + j + 2 * t];
-					vis_mma(dv[n], fp, db[0], db[4]);
-					vis_mma(dk[n], fs, qb[0], qb[4]);
+					at_mma<BF>(dv[n], fp, db[0], db[4]);
+					at_mma<BF>(dk[n], fs, qb[0], qb[4]);
 				}
 			}
 		}
@@ -1275,13 +1295,17 @@ __global__ void vag_sum(const AgArgs a, int D)
 	(which ? a.dv : a.dk)[ag_at(l, bh / a.Hk, bh % a.Hk) + r * l.sr + e % D] = acc;
 }
 
-template <int NV> void attention_grad_launch(const AgArgs &a, int64_t B, cudaStream_t st)
+template <int NV, bool BF> void attention_grad_launch_t(const AgArgs &a, int64_t B, cudaStream_t st)
 {
 	const unsigned rows = (unsigned)(B * a.H * ((a.T + 63) / 64)), cols = (unsigned)(B * a.Hk * a.gs * ((a.S + 63) / 64));
-	vag_rows<NV, false><<<rows, 128, 0, st>>>(a);
-	vag_cols<NV><<<cols, 128, 0, st>>>(a);
+	vag_rows<NV, false, BF><<<rows, 128, 0, st>>>(a);
+	vag_cols<NV, BF><<<cols, 128, 0, st>>>(a);
 	if (a.gs > 1) vag_sum<<<blocks(2 * a.nk), 256, 0, st>>>(a, 8 * NV);
-	vag_rows<NV, true><<<rows, 128, 0, st>>>(a);
+	vag_rows<NV, true, BF><<<rows, 128, 0, st>>>(a);
+}
+template <int NV> void attention_grad_launch(const AgArgs &a, int64_t B, cudaStream_t st, bool bf)
+{
+	if (bf) attention_grad_launch_t<NV, true>(a, B, st); else attention_grad_launch_t<NV, false>(a, B, st);
 }
 
 /* q [B, H, T, D], k and v [B, Hk, S, D], dy [B, H, T, D] (Float32; each contiguous, or [B, T, H, D] where its *_rows_first says); out: dq, dk, dv in their
@@ -1309,20 +1333,20 @@ int attention_grad(ggml_backend_cuda_context *ctx, const VisOp &o, const float *
 	a.gs = ag_splits(o); a.pk = (float *)at[0]; a.nk = nk;
 	if (a.gs > 1 && !a.pk) return 1;
 	cudaStream_t st = ctx->stream();
-	vag_scale<<<(unsigned)(o.B * o.Hk * AG_SPLIT), 256, 0, st>>>(a, (int)D);
-	if (o.v_scale) {   /* (compiler 4) v's pieces after dy's in the result's last part */
+	if (!o.attn_bf16) vag_scale<<<(unsigned)(o.B * o.Hk * AG_SPLIT), 256, 0, st>>>(a, (int)D);   /* (BF16: no scales) */
+	if (o.v_scale && !o.attn_bf16) {   /* (compiler 4) v's pieces after dy's in the result's last part */
 		float *cv = a.cs + o.B * o.Hk * AG_SPLIT;
 		vis_absmax<<<(unsigned)(o.B * o.Hk * AG_SPLIT), 256, 0, st>>>(a.v, a.lv.sb, a.lv.sh, a.lv.sr, (int)o.Hk, (int)o.Sk, (int)D, cv);
 		a.cv = cv;
 	}
 	switch (o.D) {
-	case 32: attention_grad_launch<4>(a, o.B, st); break;
-	case 40: attention_grad_launch<5>(a, o.B, st); break;
-	case 48: attention_grad_launch<6>(a, o.B, st); break;
-	case 64: attention_grad_launch<8>(a, o.B, st); break;
-	case 80: attention_grad_launch<10>(a, o.B, st); break;
-	case 96: attention_grad_launch<12>(a, o.B, st); break;
-	case 128: attention_grad_launch<16>(a, o.B, st); break;
+	case 32: attention_grad_launch<4>(a, o.B, st, o.attn_bf16); break;
+	case 40: attention_grad_launch<5>(a, o.B, st, o.attn_bf16); break;
+	case 48: attention_grad_launch<6>(a, o.B, st, o.attn_bf16); break;
+	case 64: attention_grad_launch<8>(a, o.B, st, o.attn_bf16); break;
+	case 80: attention_grad_launch<10>(a, o.B, st, o.attn_bf16); break;
+	case 96: attention_grad_launch<12>(a, o.B, st, o.attn_bf16); break;
+	case 128: attention_grad_launch<16>(a, o.B, st, o.attn_bf16); break;
 	default: return 1;
 	}
 	return 0;

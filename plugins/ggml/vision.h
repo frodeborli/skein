@@ -56,6 +56,7 @@ struct VisOp {
 	int y16_src = 0;
 	bool y16_only = false, filled = false;
 	bool out_packed = false;   /* (compiler 4) attention_grad: dq, dk and dv the slices of one [B, rows, (Hq + 2 Hk) D] (q, k and v came so) */
+	bool attn_bf16 = false;   /* (compiler 4) attention and its gradient as FlashAttention under autocast: BFloat16 operands, Float32 sums and softmax, no scales */
 	bool v_scale = false;   /* (compiler 4) attention and its gradient: v staged in Float16 times a power of two that puts its largest magnitude in range */
 	/* attention_grad (the fused backward, widen round 7): srcs q [B, H, T, D], k and v [B, Hk, S, D], dy [B, H, T, D] (Float32, contiguous), causal or
 	 * no mask; the result one buffer [dq | dk | dv | lse and Dr [B, H, T] | [B, Hk, 64] (the largest |dy|, in pieces)] (Float32): the fields of attention, Sk the keys S */

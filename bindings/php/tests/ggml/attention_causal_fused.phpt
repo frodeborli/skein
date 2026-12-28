@@ -22,7 +22,9 @@ foreach ([[64, 4, 2, 100, 160, 1.0], [64, 2, 2, 130, 130, 1e6], [128, 2, 1, 70, 
     $g = new Graph(['y' => $o] + ($wrt ? Skein\grad(new Sum(new Mul($o, $i['r'])), $wrt) : []));
     if (!$wrt) unset($v['r']);
     $want = array_map('gfd_flat', (new Project(backend: 'reference'))->compute($g, $v));
-    $p = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0']);
+    /* (compiler 4) pinned to the Float16 kernels it was written for, with their powers of two for v and dy: 'high' (Float16 inputs cannot hold v x 1e6;
+     * at 'medium' attention runs BFloat16 as FlashAttention under autocast: attention_bf16.phpt) */
+    $p = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0'], matmulPrecision: 'high');
     $got = array_map($host, $p->compute($g, $v));
     $info = $p->stats($g)['plans'][0]['backend_info'];
     $bad = [];

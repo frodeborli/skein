@@ -11,12 +11,12 @@ SKEIN_KERNEL_NOCACHE=1
 use Buffers\{Buffer, DType, CpuDevice};
 use Skein\{Graph, Input, Project, Attention};
 $cuda = ''; foreach (Skein\backends()['ggml'] as $d) if (!$cuda && str_starts_with($d, 'ggml-cuda')) $cuda = $d;
-$T32 = fn(array $v, array $sh) => Buffer::fromString(pack('g*', ...$v))->view(DType::Float32, $sh);
+$T32 = fn(array $v, array $sh) => (new Skein\Cast(Buffer::fromString(pack('g*', ...$v))->view(DType::Float32, $sh), DType::Float16))->compute();   /* (compiler 4: Float16 values, the Float16 kernels this test was written for; Float32 at 'medium' is attention_bf16.phpt's) */
 $rnd = function (int $c, float $z) { $v = []; for ($i = 0; $i < $c; $i++) $v[] = sin($i * 0.731 + $z) * cos($i * 0.013 * $z); return $v; };
-$host = fn($x) => array_values(unpack('g*', $x->to(CpuDevice::get())->buffer->toString()));
+$host = fn($x) => array_values(unpack('g*', (new Skein\Cast($x->to(CpuDevice::get()), DType::Float32))->compute()->buffer->toString()));
 $run = function (int $hq, int $hk, int $t, int $s, int $d, bool $causal, bool $mask) use ($cuda, $T32, $rnd, $host) {
     $mk = function () use ($hq, $hk, $t, $s, $d, $causal, $mask) {
-        $q = new Input('q', DType::Float32, [1, $hq, $t, $d]); $k = new Input('k', DType::Float32, [1, $hk, $s, $d]); $v = new Input('v', DType::Float32, [1, $hk, $s, $d]);
+        $q = new Input('q', DType::Float16, [1, $hq, $t, $d]); $k = new Input('k', DType::Float16, [1, $hk, $s, $d]); $v = new Input('v', DType::Float16, [1, $hk, $s, $d]);
         $m = $mask ? new Input('m', DType::Bool, [$t, $s]) : null;
         return new Graph(['o' => $m ? new Attention($q, $k, $v, $m, causal: $causal) : new Attention($q, $k, $v, causal: $causal)]);
     };

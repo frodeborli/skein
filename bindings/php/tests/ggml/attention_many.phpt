@@ -1,5 +1,5 @@
 --TEST--
-ggml: attention of many queries without a mask (ggml-cuda: the plugin's fused kernel, vision.cu) equals the reference within the operation's contract: head dimensions 32 to 160, queries and keys that are not multiples of a block or a tile, one key, grouped heads, a batch, large scores
+ggml: attention of many queries without a mask (ggml-cuda: the plugin's fused kernel, vision.cu) equals the reference within the operation's contract: head dimensions 32 to 160, queries and keys that are not multiples of a block or a tile, one key, grouped heads, a batch, large scores. (compiler 4) Pinned to the Float16 kernels it was written for: Float16 q, k and v (at 'medium' Float32 values run BFloat16 attention, as FlashAttention under autocast: attention_bf16.phpt)
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --INI--
@@ -40,9 +40,9 @@ $cases = [
 $ref = new Skein\Project(backend: 'reference');
 $bad = 0; $n = 0; $own = 0;
 foreach ($cases as $name => [$B, $H, $Hk, $T, $S, $D, $sc]) {
-    $in = ['q' => vis_rand([$B, $H, $T, $D], $sc), 'k' => vis_rand([$B, $Hk, $S, $D], $sc), 'v' => vis_rand([$B, $Hk, $S, $D], 2.0)];
+    $in = ['q' => vis_rand([$B, $H, $T, $D], $sc, DType::Float16), 'k' => vis_rand([$B, $Hk, $S, $D], $sc, DType::Float16), 'v' => vis_rand([$B, $Hk, $S, $D], 2.0, DType::Float16)];
     $I = [];
-    foreach ($in as $k => $t) $I[$k] = new Input($k, DType::Float32, $t->shape->toArray());
+    foreach ($in as $k => $t) $I[$k] = new Input($k, DType::Float16, $t->shape->toArray());
     $g = new Graph(['y' => new Attention($I['q'], $I['k'], $I['v'])]);
     $want = vis_flat($ref->compute($g, $in)[0]);
     foreach ($targets as $label => $opts) foreach ([[]] as $more) {
@@ -67,9 +67,9 @@ $perm = fn($x) => new Skein\Permute($x, [0, 2, 1, 3]);
 foreach ([[true, true, true, true, 0], [true, false, false, false, 0], [false, true, true, true, 0], [true, true, false, true, 0], [true, true, true, false, 0], [true, true, true, true, 1]] as [$pq, $pk, $pv, $po, $twice])
     foreach ([[2, 3, 3, 100, 77, 64], [1, 4, 2, 130, 65, 40]] as [$B, $H, $Hk, $T, $S, $D]) {
         $shape = fn(bool $p, int $h, int $rows) => $p ? [$B, $rows, $h, $D] : [$B, $h, $rows, $D];
-        $in = ['q' => vis_rand($shape($pq, $H, $T), 1.0), 'k' => vis_rand($shape($pk, $Hk, $S), 1.0), 'v' => vis_rand($shape($pv, $Hk, $S), 2.0)];
+        $in = ['q' => vis_rand($shape($pq, $H, $T), 1.0, DType::Float16), 'k' => vis_rand($shape($pk, $Hk, $S), 1.0, DType::Float16), 'v' => vis_rand($shape($pv, $Hk, $S), 2.0, DType::Float16)];
         $I = [];
-        foreach ($in as $k => $t) $I[$k] = new Input($k, DType::Float32, $t->shape->toArray());
+        foreach ($in as $k => $t) $I[$k] = new Input($k, DType::Float16, $t->shape->toArray());
         $a = new Attention($pq ? $perm($I['q']) : $I['q'], $pk ? $perm($I['k']) : $I['k'], $pv ? $perm($I['v']) : $I['v']);
         $out = ['y' => $po ? $perm($a) : $a];
         if ($twice) $out['z'] = new Skein\Sum($a, [1]);   /* (the attention read by its permute and by something else: not written permuted) */
