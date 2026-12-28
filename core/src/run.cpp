@@ -307,12 +307,14 @@ struct Batcher : CallersBack {
 		 * call (backs()). Overdue by a pass, they were never waited for: the first caller back of a step of 16 ran alone while 15 took their results */
 		for (auto &e : owe_at) if (!e.second.onward && e.second.live && !(one && e.second.ready > 0 && back_ns > 0)) v.push_back(e.second);
 		if (one) { backs(now, v); return; }
-		/* (callers whose results are ready: due at the measured turnaround; given up past it and four times its deviation and a millisecond, or
+		/* (callers whose results are ready: due at the measured turnaround; given up as a graph on one device gives up its callers, back_until(), or
 		 * after a second unmeasured. At twice the mean, on a Mac the last callers of a pass of 32 were given up, ran in a pass of their own, and
-		 * the groups split: 120 rows a second against 146) */
+		 * the groups split: 120 rows a second against 146. At the mean, four deviations and a millisecond, a caller held up by the host for a
+		 * millisecond (black, 8 callers, 20 ms passes) was given up as well: its row went to the next group, a pass late, and the groups changed
+		 * sizes from then on (pipeline_launcher_row)) */
 		while (!back_q.empty() && now - back_q.front().ready > 1000000000) back_q.pop_front();
 		for (const Back &k : back_q)
-			if (back_ns > 0 && (double)(now - k.ready) <= back_ns + 4 * back_dev + 1e6) v.push_back(Owe{ k.ready + (int64_t)back_ns, k.rows, k.tokens, 0 });
+			if (back_ns > 0 && (double)now <= back_until(k.ready, (double)k.ready + back_ns)) v.push_back(Owe{ k.ready + (int64_t)back_ns, k.rows, k.tokens, 0 });
 		/* the stage before's queue: its pass starts now, when the running one ends, or when its own wait ends (that stage waits only for passes
 		 * that run, callers, or the queue before it, never for this stage: the waits point back along the pipeline and end). Tried: never two
 		 * batchers' locks in an order that could deadlock */
@@ -424,9 +426,10 @@ struct Batcher : CallersBack {
 static thread_local std::shared_ptr<Batcher> *tl_bat = nullptr;
 static thread_local std::vector<sk_job *> *tl_members = nullptr;
 static thread_local int64_t tl_pass_rows = 0, tl_pass_tokens = 0;   /* (round 103) launch()'s pass: its rows and tokens (the run's job measures it) */
-/* sk_run's job of a piece of a pipeline call (pipe_submit()): the call whose channel it shares, its stage, and whether it must queue (a group of
- * pieces that are to run as one) */
+/* sk_run's job of a piece of a pipeline call (pipe_submit()): the call whose channel it shares, the piece, its stage, and whether it must queue (a
+ * group of pieces that are to run as one) */
 static thread_local sk_job *tl_call = nullptr;
+static thread_local Piece *tl_piece = nullptr;
 static thread_local int tl_stage = 0;
 static thread_local const char *tl_device = nullptr;
 static thread_local bool tl_queue = false;
@@ -1509,10 +1512,9 @@ static sk_status piece_submit(sk_job *j, Piece *p, bool queue)
 	}
 	for (const std::string &s : p->names) on.push_back(s.c_str());
 	sk_run_options o{ sizeof(sk_run_options), on.data(), on.size(), any ? into.data() : nullptr, any ? into.size() : 0, j->min_ns };
-	tl_call = j; tl_stage = (int)p->stage; tl_device = ps.device.empty() ? nullptr : ps.device.c_str(); tl_queue = queue;
+	tl_call = j; tl_piece = p; tl_stage = (int)p->stage; tl_device = ps.device.empty() ? nullptr : ps.device.c_str(); tl_queue = queue;
 	sk_status st = sk_run(sg, binds.data(), binds.size(), &o, &p->sub);
-	tl_call = nullptr; tl_stage = 0; tl_device = nullptr; tl_queue = false;
-	if (st == SK_OK) p->sub->piece = p;
+	tl_call = nullptr; tl_piece = nullptr; tl_stage = 0; tl_device = nullptr; tl_queue = false;
 	if (st == SK_OK && !p->sub->queued) {   /* (round 103) it runs now: the next stage expects its rows when its pass ends */
 		std::shared_ptr<Batcher> b;
 		{ std::lock_guard<std::mutex> gl(sg->hit_mu); b = sg->batcher; }
@@ -2457,6 +2459,12 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 	}
 	j = new sk_job;
 	j->call = tl_call;
+	if (!tl_bat) j->piece = tl_piece;   /* (a piece's run: set before it can be a member of a pass. The pass its own arrival starts, inside sk_run,
+	                                     * found no piece in owe_next(): neither the next stage nor, from the last stage, the first expected its rows.
+	                                     * The first stage ran the rest of the row's group without it and the row joined the next group, a pass late:
+	                                     * a pipeline of two 100 ms stages, 32 callers, steps of 300 ms instead of 200 a few times a run, 122-137
+	                                     * rows a second against 159 in 3 runs of 10 on black (pipeline_groups); 8 callers on 20 ms stages, the
+	                                     * groups changed every few steps (pipeline_launcher_row)) */
 	if (tl_bat) {   /* a coalesced run (launch()): it holds the device, its calls take their results from it */
 		j->bat = *tl_bat;
 		j->members = *tl_members;
