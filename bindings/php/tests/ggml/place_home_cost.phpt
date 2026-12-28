@@ -31,14 +31,19 @@ $s = [];
 // (cleanup 4) the cap is what the card holds for ggml (its fixed part and temporaries, measured: the stages' "workspace") and room for the plan.
 // (compiler 4) The room is derived from the plan's own figures, not a size tuned by hand (416 MB, then 320, broke with each change to the plan's
 // size): $whole is what the step takes on the card, all of it there (the card uncapped); $apart is what the card's stage takes with the update
-// kept on the CPU (the plan made for a room just short of $whole). The room is $apart and a margin of 10%, so the kept-apart form fits and the
-// step whole does not: the two figures must sit apart by more than twice the margin
+// kept on the CPU (the plan made for the largest room short of $whole, in steps of 1/32 of it, at which the update is kept apart: just short
+// of $whole the plan may instead run an operation or two on the CPU, cheaper than moving the state, which a room 1 MiB short did once the
+// card stage's figure fell by 44 MiB, 79165aa2). The room is $apart and a margin of 10%, so the kept-apart form fits and the step whole does
+// not: the two figures must sit apart by more than twice the margin
 $card_stage = fn(array $p) => max(array_map(fn($st) => $st['target'] === 'ggml:ggml-cuda:0' ? $st['temporary'] : 0, $p['stages']));
 $free = (new Project(backend: 'auto', options: ['devices' => ['ggml:ggml-cuda:0', 'ggml:ggml-cpu:0']]))->placement($g, $card);
 $ws = max(array_map(fn($st) => $st['target'] === 'ggml:ggml-cuda:0' ? $st['workspace'] : 0, $free['stages']));
 $whole = $card_stage($free);
-$short = (new Project(backend: 'auto', options: ['devices' => ['ggml:ggml-cuda:0' => $ws + $whole - (1 << 20), 'ggml:ggml-cpu:0']]))->placement($g, $card);
-$apart = $short['kept_apart'] ? $card_stage($short) : $whole;
+$apart = $whole;
+for ($k = 1; $k <= 16 && $apart === $whole; $k++) {
+    $short = (new Project(backend: 'auto', options: ['devices' => ['ggml:ggml-cuda:0' => $ws + $whole - intdiv($k * $whole, 32), 'ggml:ggml-cpu:0']]))->placement($g, $card);
+    if ($short['kept_apart']) $apart = $card_stage($short);
+}
 if ($whole <= $apart * 1.2) echo "the step whole ($whole bytes on the card) and its update kept apart ($apart) are not 20% apart: no room tells them apart\n";
 $cap = $ws + (int)($apart * 1.1);
 foreach (['card' => $card, 'host' => $host] as $where => $in) foreach ([0, 1] as $off) {
