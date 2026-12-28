@@ -28,7 +28,10 @@ $g = new Graph(['y' => $y] + Skein\grad(new Sum($y * $y), ['dx' => $x, 'dw' => $
 $want = array_map('gfd_flat', (new Project(backend: 'reference'))->compute($g, $v));
 foreach (Skein\backends()['ggml'] as $d) {
     if (!str_starts_with($d, 'ggml-cuda')) continue;
-    $p = new Project(backend: 'auto', options: ['devices' => ["ggml:$d"]]);   // (placed: the stage's decomposition is where the policy was lost)
+    /* (compiler 4) pinned to the Float16 kernels it was written for, with their powers of two for v and dy: 'high' (its bound, 2e-3 of the largest
+     * value, is tighter than BFloat16's error: at 'medium' attention runs BFloat16 as flash does, 2.6e-3 here, where torch's BFloat16 autocast is
+     * 3.2e-3 for dx and 5.5e-3 for dw on these inputs; that case is attention_bf16.phpt's) */
+    $p = new Project(backend: 'auto', options: ['devices' => ["ggml:$d"]], matmulPrecision: 'high');   // (placed: the stage's decomposition is where the policy was lost)
     $got = $p->compute($g, $v);
     $bad = [];
     foreach ($want as $k => $wv) {
