@@ -2118,6 +2118,8 @@ bool fusable_op(const sk_expr *x)
 	case SKOP_RESHAPE: case SKOP_PERMUTE_DIMS: case SKOP_BROADCAST_TO: case SKOP_FLIP: case SKOP_CONTIGUOUS: case SKOP_CONCAT: case SKOP_TAKE: case SKOP_PAD: case SKOP_SLICE:
 	case SKOP_NEG: case SKOP_EXP: case SKOP_LOG: case SKOP_SQRT: case SKOP_SIN: case SKOP_COS: case SKOP_TANH: case SKOP_SIGMOID: case SKOP_RECIPROCAL: case SKOP_ERF:
 	case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_LESS: case SKOP_EQUAL: case SKOP_WHERE: case SKOP_CAST:
+	case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER: case SKOP_FMOD:   /* (compiler 4) of floats (integers: below): the generator's sk_fdiv. Left to the backend, ggml's
+	                                                   * lowering is about 20 operations over the value (the chess step's board bits: 2.3 ms) */
 	case SKOP_SUM: case SKOP_MAX:
 	case SKOP_RMS_NORM: case SKOP_LAYER_NORM: case SKOP_SOFTMAX: case SKOP_SILU: case SKOP_GELU: case SKOP_SOFTPLUS: case SKOP_CLAMP:
 	case SKOP_RMS_NORM_GRAD: case SKOP_SOFTMAX_GRAD: case SKOP_SILU_GRAD:
@@ -2332,6 +2334,9 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 		}
 		int cost = 0;
 		for (size_t m : mem) if (costs_kernel(order[m])) cost++;
+		/* (compiler 4) floor_divide, remainder and fmod of floats: one operation here, several of a backend's (ggml lowers each as about 20). A
+		 * group of one is formed, and measured against the backend's operations as any group (a backend with its own keeps it) */
+		for (size_t m : mem) if (order[m]->op == SKOP_FLOOR_DIVIDE || order[m]->op == SKOP_REMAINDER || order[m]->op == SKOP_FMOD) cost++;
 		if (cost < 2) return;
 		std::vector<const sk_expr *> outs0;
 		for (size_t m : mem) {
@@ -2503,7 +2508,11 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 			}
 			for (size_t j = 0; j < outs.size(); j++) replace[outs0[j]] = res[j];   /* (res: the kernel's results, references taken over) */
 			if (formed && !res.empty() && res[0]->op == SKOP_RESULT && res[0]->n == 1 && res[0]->in[0]->ext) (*formed)[res[0]->in[0]->ext.get()].assign(reg0.begin(), reg0.end());
-			notes.push_back(w);
+			{   /* (the members' operations named, as a refusal's are: which operations a kernel took) */
+				std::string ops;
+				for (const sk_expr *x : reg) if (ops.size() < 200) ops += std::string(ops.empty() ? "" : " ") + op_names[x->op];
+				notes.push_back(w + " (" + ops + ")");
+			}
 		} else {
 			for (sk_expr *r : res) release(r);
 			if (!late.empty() && late.size() < mem.size() && depth < 8) {   /* (the group without the results nothing reads, made later) */
