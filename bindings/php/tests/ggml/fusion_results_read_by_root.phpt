@@ -26,7 +26,9 @@ $ref = (new Project(backend: 'reference'))->compute($g, $in);
 $bad = []; $seen = 0;
 foreach (Skein\backends()['ggml'] as $d) {
     if (!str_starts_with($d, 'ggml-cuda') && !(str_starts_with($d, 'ggml-vulkan') && getenv('SKEIN_PHPT_VULKAN_KERNELS'))) continue;
-    $p = new Project(backend: 'ggml', options: ['device' => $d]);
+    /* (compiler 4) pinned to 'high': at the default 'medium' autocast computes the convolutions with BFloat16 operands, whose error on these values
+     * is torch's own (torch's BFloat16 autocast: dw 0.096, dx 0.078 of this measure, compiler4/scratch/conv/frr.py), beyond this test's bound */
+    $p = new Project(backend: 'ggml', options: ['device' => $d], matmulPrecision: 'high');
     $out = $p->compute($g, $in);
     foreach ($p->stats($g)['plans'] as $pl) $seen = max($seen, $pl['backend_info']['gen_result_nodes'] ?? 0);
     foreach ($ref as $k => $t) {

@@ -28,11 +28,13 @@ foreach ([[64, true, 4, 2, 130, 130, 1.0], [64, false, 2, 2, 50, 77, 1.0], [128,
     $label = "D=$D causal=" . (int)$causal . " Hq=$Hq Hk=$Hk T=$T S=$S dy=$dsc";
     if (!$cuda) { $lines[] = "$label: fused, within the reference, within the decomposition, the same bits"; continue; }   /* (no ggml-cuda: nothing to check) */
     foreach ($cuda as $d) {
-        $p = new Project(backend: 'ggml', options: ['device' => $d, 'require_kernels' => true]);
+        /* (compiler 4) pinned to 'high', the Float32 kernels it was written for: at the default 'medium' autocast runs the BFloat16 ones, whose
+         * bounds are torch's (attention_bf16.phpt) */
+        $p = new Project(backend: 'ggml', options: ['device' => $d, 'require_kernels' => true], matmulPrecision: 'high');
         $got = array_map($host, $p->compute($g, $in));
         $again = array_map($host, $p->compute($g, $in));
         $own = ($p->stats($g)['plans'][0]['backend_info']['own_nodes'] ?? 0) > 0;
-        $off = array_map($host, (new Project(backend: 'ggml', options: ['device' => $d, 'require_kernels' => true, 'attention_grad_kernel' => 'off']))->compute($g, $in));
+        $off = array_map($host, (new Project(backend: 'ggml', options: ['device' => $d, 'require_kernels' => true, 'attention_grad_kernel' => 'off'], matmulPrecision: 'high'))->compute($g, $in));
         $bad = [];
         foreach ($want as $k => $w) {
             $sc = \max(1e-30, \max(array_map('abs', $w))); $dr = $dd = 0.0;

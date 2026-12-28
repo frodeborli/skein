@@ -6,6 +6,7 @@ ggml: attention of many queries without a mask (ggml-cuda: the plugin's fused ke
 memory_limit=2G
 --ENV--
 SKEIN_FUSE_MEASURE=0
+SKEIN_ATTENTION_MEASURE=0
 --FILE--
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../vision.inc';

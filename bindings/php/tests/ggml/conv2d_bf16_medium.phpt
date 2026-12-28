@@ -11,10 +11,16 @@ use Buffers\DType;
 use Skein\{Cast, Conv2d, Graph, Input, Maximum, Mul, Neg, Sum};
 use function Skein\grad;
 
+/* (compiler 4, autocast) fixed inputs: dx and dw are torch's, the gradients of the BFloat16 copies of x and w (their casts' backward): the
+ * BFloat16 operands' Float32 sums rounded to BFloat16 once. Their bounds are torch's error on these very values (torch 2.11 BFloat16 autocast
+ * on CUDA, compiler4/scratch/conv/cmp.py: dx 0.00106, 0.00335, 0.00343 and dw 0.000513, 0.000543, 0.000972 of the absolute sums from the
+ * operands' result, ours the same bits), times 1.5; y (the graph's output, Float32) within the sums' order as before */
+mt_srand(1);
 $ref = new Skein\Project(backend: 'reference');
 $bf = fn($t) => $ref->compute(new Graph(['y' => new Cast(new Cast(new Input('t', DType::Float32, $t->shape->toArray()), DType::BFloat16), DType::Float32)]), ['t' => $t])[0];
 $abs = fn($v) => new Maximum($v, new Neg($v));
 $bad = 0;
+$torch = ['3x3 padded' => [1e-5, 0.00106, 0.000513], '1x1' => [1e-5, 0.00335, 0.000543], 'stride 2' => [1e-5, 0.00343, 0.000972]];
 foreach (['3x3 padded' => [[4, 8, 12, 12], [16, 8, 3, 3], 1, 1], '1x1' => [[4, 16, 8, 8], [8, 16, 1, 1], 1, 0], 'stride 2' => [[2, 8, 15, 15], [8, 8, 3, 3], 2, 1]] as $name => [$xs, $ws, $st, $pad]) {
     $ys = (new Conv2d(new Input('x', DType::Float32, $xs), vis_rand($ws), null, $st, $pad))->shape->toArray();
     $in = ['x' => vis_rand($xs), 'w' => vis_rand($ws, 0.5), 'r' => vis_rand($ys)];
@@ -29,10 +35,11 @@ foreach (['3x3 padded' => [[4, 8, 12, 12], [16, 8, 3, 3], 1, 1], '1x1' => [[4, 1
     foreach ($want as $k => $wv) {
         $worst = 0.0;
         foreach ($wv as $i => $v) $worst = max($worst, abs($got[$k][$i] - $v) / max(abs($S[$k][$i]), 1e-30));
-        if ($worst > 1e-5) { $bad++; printf("%s, %s: %.3g of the absolute sum off the BFloat16 operands' result%s\n", $name, ['y', 'dx', 'dw'][$k], $worst, vis_seed()); }
+        $bound = $k ? 1.5 * $torch[$name][$k] : 1e-5;
+        if ($worst > $bound) { $bad++; printf("%s, %s: %.3g of the absolute sum off the BFloat16 operands' result (bound %.3g)\n", $name, ['y', 'dx', 'dw'][$k], $worst, $bound); }
     }
 }
-echo $bad ? "$bad off\n" : "the forward and both gradients at 'medium': BFloat16 operands, Float32 sums\n";
+echo $bad ? "$bad off\n" : "the forward and both gradients at 'medium': BFloat16 operands, Float32 sums (the gradients rounded to BFloat16, as torch's)\n";
 ?>
 --EXPECT--
-the forward and both gradients at 'medium': BFloat16 operands, Float32 sums
+the forward and both gradients at 'medium': BFloat16 operands, Float32 sums (the gradients rounded to BFloat16, as torch's)
