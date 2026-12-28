@@ -2008,7 +2008,8 @@ static void place_dst(sk_graph *g, sk_job *j)
 		std::lock_guard<std::mutex> gl(g->hit_mu);   /* (item ii: not g->mu, which a compile may hold) */
 		/* (ternary round 6) the same memory as the last call's inputs and destinations (a Generator's states, every step): the same answer */
 		using At = std::tuple<const char *, int32_t, int32_t>;
-		std::vector<At> key;
+		std::vector<At> &key = g->in_place_scratch;
+		key.clear();
 		key.reserve(j->rp.ins.size() + nc + 1);
 		for (const DLManagedTensorVersioned *in : j->rp.ins)
 			key.emplace_back(in ? (const char *)in->dl_tensor.data + in->dl_tensor.byte_offset : nullptr, in ? (int32_t)in->dl_tensor.device.device_type : -1, in ? in->dl_tensor.device.device_id : -1);

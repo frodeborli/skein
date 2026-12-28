@@ -300,6 +300,7 @@ struct sk_graph {
 	std::vector<char> last_in_place;           /* (widen round 10) per output of that run's program: written into the memory of one of its inputs */
 	std::set<std::string> last_in_place_on;    /* (the devices of that memory, device_name_of()) */
 	std::vector<std::pair<int32_t, std::string>> last_in_place_at;   /* (compiler round 14) per such output: the program input whose memory it is, and that memory's device */
+	std::vector<std::tuple<const char *, int32_t, int32_t>> in_place_scratch;   /* (place_dst(): the key it builds each run, kept for the next: no allocation per run; swapped with in_place_key when it differs) */
 	std::vector<std::tuple<const char *, int32_t, int32_t>> in_place_key;   /* (ternary round 6) the inputs' and destinations' memory that last_in_place was found from */
 	std::shared_ptr<sk::Compiled> last_placed; /* the placement of the last run when it is made per shape (placement_specialises()), and its input names */
 	std::vector<std::string> last_placed_names;
