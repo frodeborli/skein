@@ -31,7 +31,9 @@ $y = Buffer::fromString(pack('q*', ...array_map(fn() => mt_rand(0, 63), range(1,
 foreach (['1' => 29, '0' => 27] as $measure => $want) {
     putenv("SKEIN_FUSE_MEASURE=$measure");
     $t = new Trainer(new Net(new Input('x', DType::Float32, [8, 64, 32])), loss: fn($o, $b) => new CrossEntropy($o, $b['y']), optimizer: new AdamW(lr: 1e-4), devices: ['ggml:ggml-cuda:0']);
-    $t->step(['x' => $x, 'y' => $y]);
+    /* (the third step's plan: libskein makes the Parameters and the optimizer's state resident on the card by what the steps cross with
+     * (residency, 3fadc9e8); the first step reads them from host memory, its updates not written in place: about 90 more copies) */
+    for ($k = 0; $k < 3; $k++) $t->step(['x' => $x, 'y' => $y]);
     $g = (fn() => end($this->graphs))->call($t);
     $st = $t->project->stats($g); $n = ['gen_kernels' => 0, 'elementwise_nodes' => 0, 'computing_nodes' => 0];
     array_walk_recursive($st, function ($v, $k) use (&$n) { if (isset($n[$k])) $n[$k] += $v; });

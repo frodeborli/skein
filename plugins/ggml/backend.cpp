@@ -11778,8 +11778,11 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	std::lock_guard<std::recursive_mutex> lk(g_mu);
 	int nodes = pl->gf ? ggml_graph_n_nodes(pl->gf) : 0, own = 0, parts = 0, concats = 0, view_copies = 0, computing = 0, elementwise = 0;
 	bool in = false;   /* (parts as compute_own_ops gives them to ggml: those with a node that computes) */
+	std::set<const ggml_tensor *> made_nothing;   /* (compiler 4) copies of an input computed in its memory (a state's in place): a run makes them nothing */
+	for (const Plan::StatePair &sp : pl->state_pairs) if (sp.ok && sp.copy) made_nothing.insert(sp.out);
 	for (int k = 0; k < nodes; k++) {
 		const ggml_tensor *t = ggml_graph_node(pl->gf, k);
+		if (made_nothing.count(t)) continue;
 		bool o = own_op(t);
 		concats += t->op == GGML_OP_CONCAT;
 		const bool vcopy = (t->op == GGML_OP_CONT || t->op == GGML_OP_CPY) && t->src[0]->view_src && t->src[0]->view_src->op != GGML_OP_NONE && t->src[0]->type == t->type;
