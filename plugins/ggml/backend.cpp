@@ -6845,7 +6845,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		/* (compiler 4) a gradient scaled by a scalar (g s: the clip's coefficient, every gradient's) and read by nothing else: the update of g by
 		 * the plugin's own kernel, which scales it as it reads it (VIS_ADAMW), as torch's fused AdamW takes the clip's scale (grad_scale). The
 		 * product was a node of its own over each gradient, written and read again */
-		ggml_tensor *scale = nullptr;
+		[[maybe_unused]] ggml_tensor *scale = nullptr;
 		int32_t gst = s.operands[1];
 		[[maybe_unused]] int32_t sc_step = -1;   /* (the scale's step: SKEIN_GGML_CUDA_KERNELS) */
 #ifdef SKEIN_GGML_CUDA_KERNELS
