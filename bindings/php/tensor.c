@@ -510,6 +510,7 @@ static zend_object *res_prepare(zend_object *tensor, const sk_residency *res, ui
 	}
 	if (res->bytes > res->room) return NULL;   /* the project's budget for that device has no room for it: it stays on the host */
 	if (!ps_device_object || !(dev_obj = ps_device_object(&res->device))) { if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: no device object for %d:%d\n", (int)res->device.device_type, (int)res->device.device_id); return NULL; }
+	if (res->token) sk_residency_prepare(res->token);   /* (the stages' copies of it go first: the device copy then takes their memory) */
 	there = buffers_tensor_to(tensor, dev_obj);
 	OBJ_RELEASE(dev_obj);
 	if (!there) { if (getenv("SKEIN_PLACE_DEBUG") && EG(exception)) fprintf(stderr, "residency: the copy threw\n"); zend_clear_exception(); return NULL; }

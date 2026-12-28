@@ -400,6 +400,7 @@ sk_status project_compile_failed(sk_graph *g, sk_status st);   /* a plan that di
 struct ResCharge { uint64_t bytes; const void *key; std::atomic<bool> alive{ true }, give_back{ false }; };   /* give_back: a compile ran out of memory: the owner is asked to put it back on the host */
 struct ResCharges { std::mutex mu; std::vector<std::weak_ptr<ResCharge>> v; };   /* per project and physical device */
 struct ResSite { sk_context *ctx; const sk_graph *g; const void *plan; uint64_t run; DLDevice dev; std::string target; uint64_t run_ns; };
+void placement_release_input_copies(const void *host);   /* (placement.cpp) */
 SK_API void residency_note(const ResSite &s, const DLManagedTensorVersioned *const *ins, size_t nin, const DLManagedTensorVersioned *const *outs, size_t nout);   /* (SK_API: tests/core/residency_identity.cpp) */
 bool device_of_name(const std::string &name, DLDevice *out);
 uint32_t device_flags_of_name(const std::string &name);   /* the sk_backend_device flags of a device by name (0: not found) */

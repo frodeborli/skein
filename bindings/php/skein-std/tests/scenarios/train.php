@@ -175,21 +175,21 @@ sc('c3-placed-chess', function () {
         return ['boards' => Buffers\Buffer::fromString($bytes)->view(DType::UInt8, [$n, $T, $BYTES]),
             'moves' => $ints(array_map(fn($i) => $i % 33 === 0 ? -100 : mt_rand(0, $MOVES - 1), range(1, $n * $T))), 'results' => $ints(array_map(fn() => mt_rand(0, 2), range(1, $n * $T)))];
     };
-    $data = $batch(1);
+    $seed = 100;   // (a new batch of new host tensors every step, as training makes them: tensors reused by every step would hide what a step crosses)
     $t = new Trainer($graph, fn($o, $b) => new Skein\CrossEntropy($o['policy'], $b['moves'], ignoreIndex: -100) + 0.5 * new Skein\CrossEntropy($o['value'], $b['results']),
         new AdamW(6e-4, weightDecay: 0.05, clipNorm: 1.0), Skein\train\Schedule::warmupCosine(6e-4, 10, 1000, 3e-5), devices: ["ggml:$dev"], project: P());
     $weights = 4 * array_sum(array_map(fn($p) => array_product($p->value->shape->toArray()), $t->parameters));
     $link = function () use ($t) { $h = $t->placement()['handover']; return [$h['host_device_bytes_per_run'] * $h['runs'], $h['runs']]; };
     $l = [];
-    for ($i = 0; $i < 8; $i++) $l[] = $t->step($data);
+    for ($i = 0; $i < 8; $i++) $l[] = $t->step($batch($seed++));
     [$b0, $r0] = $link();
-    for ($i = 0; $i < 4; $i++) $l[] = $t->step($data);
+    for ($i = 0; $i < 4; $i++) $l[] = $t->step($batch($seed++));
     [$b1, $r1] = $link();
     $per = ($b1 - $b0) / max(1, $r1 - $r0);
     check($per < 0.03 * $weights, sprintf('bytes across the link per step after eight steps: %.0f of the Parameters\' %.0f (%.1f%%)', $per, $weights, 100 * $per / $weights));
     check(is_finite(end($l)), 'the loss: ' . json_encode($l));
     $ts = [];
-    for ($i = 0; $i < 10; $i++) { $t0 = hrtime(true); $t->step($data); $ts[] = (hrtime(true) - $t0) / 1e9; }
+    for ($i = 0; $i < 10; $i++) { $d = $batch($seed++); $t0 = hrtime(true); $t->step($d); $ts[] = (hrtime(true) - $t0) / 1e9; }
     $whole = 0;
     $find = function ($a) use (&$find, &$whole) { foreach ($a as $k => $x2) { if ($k === 'whole_program_runs') $whole += $x2; elseif (is_array($x2)) $find($x2); } };
     $gs = (fn() => $this->graphs)->call($t);

@@ -4059,6 +4059,7 @@ struct ResEntry { const void *plan; uint64_t run; int streak; sk_context *ctx; }
 struct ResPromo { uint64_t id; uintptr_t p; sk_context *ctx; sk_residency r; std::shared_ptr<ResCharges> ctr; };
 std::map<uint64_t, std::pair<std::shared_ptr<ResCharges>, uint64_t>> res_tokens;   /* handed out by sk_residency_take(): the project's count and the bytes, until charged */
 uint64_t res_next_token = 1;
+std::map<uint64_t, const void *> res_token_host;   /* per token: the host memory of the tensor (placement_release_input_copies) */
 std::mutex res_mu;
 std::unordered_map<uint64_t, std::unordered_map<uintptr_t, ResEntry>> res_ledger;   /* by the identity the caller gave the tensor (its Buffer's), then the data address in it */
 std::unordered_map<const void *, uint64_t> res_graph_runs;   /* runs noted per graph: plans of one structure are shared by graphs, so a plan's own count is not a graph's runs */
@@ -4146,6 +4147,18 @@ bool device_of_name(const std::string &name, DLDevice *out)
 	}
 	return false;
 }
+/* the owner is about to make the tensor of this token resident: the stages' own device copies of it are let go first, so that the memory the device copy takes is theirs again (the
+ * backend keeps freed device memory to hand out again: freed after, the card would hold both) */
+extern "C" SK_API void sk_residency_prepare(uint64_t token)
+{
+	const void *host = nullptr;
+	{
+		std::lock_guard<std::mutex> l(res_mu);
+		auto it = res_token_host.find(token);
+		if (it != res_token_host.end()) host = it->second;
+	}
+	if (host) placement_release_input_copies(host);
+}
 extern "C" SK_API void *sk_residency_charge(uint64_t token, const void *key)
 {
 	std::shared_ptr<ResCharges> list;
@@ -4157,7 +4170,9 @@ extern "C" SK_API void *sk_residency_charge(uint64_t token, const void *key)
 		list = it->second.first;
 		bytes = it->second.second;
 		res_tokens.erase(it);
+		res_token_host.erase(token);
 	}
+	if (!list) return nullptr;   /* (no budget: nothing is charged) */
 	auto *c = new std::shared_ptr<ResCharge>(new ResCharge{ bytes, key });
 	std::lock_guard<std::mutex> l(list->mu);
 	list->v.push_back(*c);
@@ -4197,7 +4212,7 @@ extern "C" SK_API size_t sk_residency_take(sk_context *ctx, const DLManagedTenso
 {
 	size_t got = 0;
 	std::lock_guard<std::mutex> l(res_mu);
-	if (res_tokens.size() > 8 * n + 64) res_tokens.clear();   /* (tokens nobody charged) */
+	if (res_tokens.size() > 8 * n + 64) { res_tokens.clear(); res_token_host.clear(); }   /* (tokens nobody charged) */
 	for (size_t i = 0; i < n; i++) {
 		out[i] = sk_residency{ DLDevice{ (DLDeviceType)0, 0 }, 0, 0, 0, 0, 0 };
 		if (!tensors[i] || res_promos.empty()) continue;
@@ -4206,7 +4221,7 @@ extern "C" SK_API size_t sk_residency_take(sk_context *ctx, const DLManagedTenso
 		for (size_t k = 0; k < res_promos.size(); k++)
 			if (id && res_promos[k].id == id && res_promos[k].p == p && res_promos[k].ctx == ctx) {
 				out[i] = res_promos[k].r;
-				if (res_promos[k].ctr) { out[i].token = res_next_token++; res_tokens[out[i].token] = { res_promos[k].ctr, res_promos[k].r.bytes }; }
+				{ out[i].token = res_next_token++; res_tokens[out[i].token] = { res_promos[k].ctr, res_promos[k].r.bytes }; res_token_host[out[i].token] = (const void *)p; }   /* (a project with no budget has no count to charge: the token still says which memory) */
 				res_promos.erase(res_promos.begin() + (long)k); got++; break;
 			}
 	}

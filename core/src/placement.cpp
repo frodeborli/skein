@@ -253,6 +253,7 @@ struct Stage {
 	/* a GPU stage's inputs that come through host memory and its outputs of known shape that the next stages (or a destination) take: kept in its
 	 * device memory from run to run, so that every run has the same addresses (a backend can then replay it, CUDA graphs) and allocates nothing */
 	std::vector<DLManagedTensorVersioned *> keep_in, keep_out;
+	std::vector<const void *> keep_src;   /* per keep_in: the host memory it was last copied from (residency: a host tensor made resident needs no copy) */
 	~Stage()
 	{
 		for (DLManagedTensorVersioned *t : keep_in) if (t && t->deleter) t->deleter(t);
@@ -264,6 +265,11 @@ struct Stage {
 
 /* ---- the plan of a placed program ---- */
 
+/* (residency) the live placed plans: a host tensor made resident drops the stages' copies of it (placement_release_input_copies) */
+struct PPlan;
+static std::mutex plans_mu;
+static std::vector<PPlan *> plans_live;
+static void plans_remove(PPlan *p) { std::lock_guard<std::mutex> l(plans_mu); plans_live.erase(std::remove(plans_live.begin(), plans_live.end(), p), plans_live.end()); }
 struct PPlan {
 	const sk_program *prog = nullptr;
 	/* (widen round 10) per step: a result the first run wrote into the memory of one of its inputs (computeInto() with a state as its own
@@ -347,13 +353,16 @@ struct PPlan {
 	std::atomic<uint64_t> whole_runs{0};   /* runs taken by the whole-program stage's own run (stats: whole_program_runs) */
 	uint64_t async_runs = 0;         /* bytes between host and device memory: hand-overs, host inputs of GPU stages (the backend uploads them), results copied across */
 
+	PPlan();
 	~PPlan()
 	{
+		plans_remove(this);
 		pl_place_free(&out);
 		skj_free(devices); skj_free(pins); skj_free(profile_opt); skj_free(workload); skj_free(simulate); skj_free(dims_doc); skj_free(profile_doc); skj_free(project_caps);
 	}
 };
 
+PPlan::PPlan() { std::lock_guard<std::mutex> l(plans_mu); plans_live.push_back(this); }
 sk_status pfail(sk_status st, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 sk_status pfail(sk_status st, const char *fmt, ...)
 {
@@ -2733,8 +2742,11 @@ sk_status run_stage(PPlan *pl, const std::vector<Stage *> &stages, uint32_t si, 
 				if (kb) { if ((rs = copy_any(nullptr, kb, t, "a stage input")) != SK_OK) break; }
 				else if (sk_transfer(nullptr, t, st->t->device, &kb) != SK_OK) { clear_error(); kb = nullptr; }
 				pl->hd_bytes += dl_bytes(t);   /* (the stage's own copy of a host input is made with every run: counted where it is made) */
-				if (kb) t = kb;
+				if (kb) { if (st->keep_src.size() < ins.size()) st->keep_src.resize(ins.size(), nullptr); st->keep_src[k] = t->dl_tensor.data; t = kb; }
 			}
+		} else if (st->t->kind != PL_CPU && k < st->keep_in.size() && st->keep_in[k]) {   /* the input is in device memory now (libskein made a host tensor resident): the stage's copy of it is not needed, and the card would hold it twice */
+			st->keep_in[k]->deleter(st->keep_in[k]);
+			st->keep_in[k] = nullptr;
 		}
 		ins[k] = t;
 	}
@@ -4013,6 +4025,20 @@ std::string skj_json(const skj *v, const char *skip)
 	return "null";
 }
 
+/* the stage copies of a host tensor (at this address) that was made resident: freed now, not at the next run, so that the card does not hold it twice meanwhile (a plan that is
+ * running keeps its copy until its next run, which finds the input in device memory) */
+void placement_release_input_copies(const void *host)
+{
+	std::lock_guard<std::mutex> l(plans_mu);
+	for (PPlan *pl : plans_live) {
+		std::unique_lock<std::recursive_mutex> g(pl->mu, std::try_to_lock);
+		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: the stage copies of %p: plan %p %s\n", host, (void *)pl, g.owns_lock() ? "looked at" : "busy");
+		if (!g.owns_lock()) continue;
+		for (auto &sg : pl->stages)
+			for (size_t k = 0; k < sg->keep_in.size() && k < sg->keep_src.size(); k++)
+				if (sg->keep_in[k] && sg->keep_src[k] == host) { if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: the stage's copy %zu of %p (%" PRIu64 " bytes, device %d) is freed\n", k, host, dl_bytes(sg->keep_in[k]), (int)sg->keep_in[k]->dl_tensor.device.device_type); if (sg->keep_in[k]->deleter) sg->keep_in[k]->deleter(sg->keep_in[k]); sg->keep_in[k] = nullptr; }
+	}
+}
 uint64_t placement_whole_runs(void *plan) { return ((PPlan *)plan)->whole_runs.load(); }
 
 std::string placement_record(void *plan, std::string *info, std::string *profile)
