@@ -740,7 +740,7 @@ typedef struct sk_run_options {
  * run: out[i].device is the device each could live on (device_type 0: not one); each is handed out once per run it is seen again in. libskein
  * moves nothing: the tensor's owner (a binding that knows its object) makes the device copy, times it, and keeps the copy as the tensor's memory
  * when what a run spends crossing the link with them (the copies' times, times the directions: 1 an input, 2 a destination the run writes) is a
- * meaningful share (1/16) of the run's own time, run_ns (the plan's measured average). Call it after a run is done, with the tensors it was bound to */
+ * meaningful share (1/16) of the run's own time, run_ns (the plan's shortest run: a run another process slows down must not make the copies look small). Call it after a run is done, with the tensors it was bound to */
 typedef struct sk_residency {
 	DLDevice device; uint64_t run_ns; int32_t directions;
 	uint64_t bytes;   /* the tensor's size */
