@@ -44,7 +44,7 @@ int main()
 	auto run = [&](uint64_t identity) {
 		DLManagedTensorVersioned t = tensor_with(identity);
 		const DLManagedTensorVersioned *ins[1] = { &t };
-		sk::residency_note({ ctx, g, &plan, 0, dev, "test:cuda:0", 1000000 }, ins, 1, nullptr, 0);
+		sk::residency_note({ ctx, g, &plan, 0, dev, "test:cuda:0" }, ins, 1, nullptr, 0);
 		sk_residency r;
 		return sk_residency_take(ctx, ins, 1, &r) == 1;
 	};

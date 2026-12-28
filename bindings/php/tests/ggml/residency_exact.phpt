@@ -1,5 +1,5 @@
 --TEST--
-ggml: (residency) a tensor is made resident only where it is held exactly and where crossing costs: a Float64 input (ggml holds Float64 values as Float32) keeps its values however many runs read it (control.phpt's finite differences: a loop's h0 rounded to Float32 after its third run, 5e-4 off), and a few bytes read by a run of milliseconds stay in host memory (the copy up to the device took its allocation, 0.4 ms for 72 bytes, which a run never pays)
+ggml: (residency) a Float64 input (ggml holds Float64 values as Float32) keeps its values however many runs read it (control.phpt's finite differences: a loop's h0 rounded to Float32 after its third run, 5e-4 off) and stays on the host; a few bytes read by every run live on the device with the rest, as a model's biases do (what residency costs is memory, not time), and a batch made new each run never does
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded');
 if (!array_filter(Skein\backends()['ggml'], fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc'))) die('skip no device that is not host memory'); ?>
@@ -20,7 +20,8 @@ $p = new Project(backend: 'ggml', options: ['device' => $gpu]);
 for ($run = 0; $run < 8; $run++) $p->compute($g, ['a' => $big]);
 echo "the Float64 tensor is in host memory: ", $big->buffer->isHostAccessible() ? 'yes' : 'NO', "\n";
 echo "its values are as they were: ", $big->toArray()[0][0] === $v ? 'yes' : 'NO ' . var_export($big->toArray()[0][0], true), "\n";
-// 2. a tiny Float32 tensor beside a run of milliseconds: its crossing is a call of microseconds, not a share of the run
+// 2. a tiny Float32 tensor read by every run, beside a batch made new each run: the tensor lives on the device, as a model's biases do (what residency costs is memory, not time:
+//    a run of milliseconds no longer decides it); the batches, a new tensor each run, never do
 $k = 2048;
 $s = Buffer::fromString(pack('f*', ...array_fill(0, 18, 1.0)))->view(DType::Float32, [18]);
 $xi = new Input('x', DType::Float32, [$k, $k]);
@@ -30,9 +31,11 @@ for ($run = 0; $run < 8; $run++) {
     $x = Buffer::fromString(str_repeat(pack('f', 0.001), $k * $k))->view(DType::Float32, [$k, $k]);   // (a new one each run: a batch)
     $q->compute($h, ['x' => $x, 's' => $s]);
 }
-echo "the 72 bytes are in host memory: ", $s->buffer->isHostAccessible() ? 'yes' : 'NO', "\n";
+echo "the 72 bytes are on the device: ", $s->buffer->isHostAccessible() ? 'NO' : 'yes', "\n";
+echo "the last batch is in host memory: ", $x->buffer->isHostAccessible() ? 'yes' : 'NO', "\n";
 ?>
 --EXPECT--
 the Float64 tensor is in host memory: yes
 its values are as they were: yes
-the 72 bytes are in host memory: yes
+the 72 bytes are on the device: yes
+the last batch is in host memory: yes

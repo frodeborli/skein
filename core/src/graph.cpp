@@ -4299,7 +4299,6 @@ uint64_t res_next_token = 1;
 std::map<uint64_t, const void *> res_token_host;   /* per token: the host memory of the tensor (placement_release_input_copies) */
 std::mutex res_mu;
 std::unordered_map<uint64_t, std::unordered_map<uintptr_t, ResEntry>> res_ledger;   /* by the identity the caller gave the tensor (its Buffer's), then the data address in it */
-std::unordered_map<const void *, uint64_t> res_fastest_run;   /* the shortest run seen per plan: what the copies are compared with (a run on a card another process keeps busy takes twice as long; the copies' time does not) */
 std::unordered_map<const void *, uint64_t> res_graph_runs;   /* runs noted per graph: plans of one structure are shared by graphs, so a plan's own count is not a graph's runs */
 std::vector<ResPromo> res_promos;
 size_t res_peak = 64;   /* the most tensors one run noted */
@@ -4341,7 +4340,7 @@ void residency_note(const ResSite &s, const DLManagedTensorVersioned *const *ins
 		const uintptr_t p = (uintptr_t)t->dl_tensor.data;
 		ResEntry &e = res_ledger[id][p];
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency:   %p %" PRIu64 " bytes, seen run %" PRIu64 " streak %d\n", (void *)p, bytes, e.run, e.streak);
-		if (e.plan == (const void *)s.g && e.ctx == s.ctx && run > e.run && run - e.run <= 64)   /* (a placed run notes once per stage: a run or two apart is still the next run) */ { if (e.streak < 1000000 && ++e.streak >= 2 && std::none_of(res_promos.begin(), res_promos.end(), [&](const ResPromo &q) { return q.id == id && q.p == p && q.ctx == s.ctx; })) { res_promos.push_back({ id, p, s.ctx, { s.dev, res_fastest_run[s.plan], directions, bytes, UINT64_MAX, 0 }, nullptr }); flagged.push_back({ id, p }); } }
+		if (e.plan == (const void *)s.g && e.ctx == s.ctx && run > e.run && run - e.run <= 64)   /* (a placed run notes once per stage: a run or two apart is still the next run) */ { if (e.streak < 1000000 && ++e.streak >= 2 && std::none_of(res_promos.begin(), res_promos.end(), [&](const ResPromo &q) { return q.id == id && q.p == p && q.ctx == s.ctx; })) { res_promos.push_back({ id, p, s.ctx, { s.dev, directions, bytes, UINT64_MAX, 0 }, nullptr }); flagged.push_back({ id, p }); } }
 		else if (e.plan == (const void *)s.g && e.ctx == s.ctx && e.run == run) { /* the same run twice (an input bound to two names) */ }
 		else e.streak = 1;
 		e.plan = s.g; e.run = run; e.ctx = s.ctx;
@@ -4352,9 +4351,6 @@ void residency_note(const ResSite &s, const DLManagedTensorVersioned *const *ins
 		if (res_ledger.size() > 8 * res_peak) res_ledger.clear();
 		if (res_promos.size() > 8 * res_peak) res_promos.clear();
 		if (res_graph_runs.size() > 8 * res_peak) res_graph_runs.clear();
-		if (res_fastest_run.size() > 8 * res_peak) res_fastest_run.clear();
-		uint64_t &fastest = res_fastest_run[s.plan];
-		if (!fastest || s.run_ns < fastest) fastest = s.run_ns;
 		run = ++res_graph_runs[s.g];
 		for (size_t i = 0; i < nin; i++) note(ins[i], 1);
 		for (size_t i = 0; i < nout; i++) note(outs[i], 2);   /* (a destination is read back: its crossing is the other way) */
@@ -4455,7 +4451,7 @@ extern "C" SK_API size_t sk_residency_take(sk_context *ctx, const DLManagedTenso
 	std::lock_guard<std::mutex> l(res_mu);
 	if (res_tokens.size() > 8 * n + 64) { res_tokens.clear(); res_token_host.clear(); }   /* (tokens nobody charged) */
 	for (size_t i = 0; i < n; i++) {
-		out[i] = sk_residency{ DLDevice{ (DLDeviceType)0, 0 }, 0, 0, 0, 0, 0 };
+		out[i] = sk_residency{ DLDevice{ (DLDeviceType)0, 0 }, 0, 0, 0, 0 };
 		if (!tensors[i] || res_promos.empty()) continue;
 		const uint64_t id = residency_identity(tensors[i]);
 		const uintptr_t p = (uintptr_t)tensors[i]->dl_tensor.data;
@@ -4529,7 +4525,7 @@ sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorV
 	if (st == SK_OK && !builtin && c->dev_type >= 0) {
 		const DLDevice dev{ (DLDeviceType)c->dev_type, c->dev_id };
 		if (moved.empty() && !device_is_host(dev))
-			residency_note({ rp.ctx, rp.g, c, c->runs.load(), dev, c->be->name + ":" + device_name_of(dev), (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tr).count() },   /* (this run's time: the average carries the first runs' compile and allocation) */
+			residency_note({ rp.ctx, rp.g, c, c->runs.load(), dev, c->be->name + ":" + device_name_of(dev) },
 			             rp.ins.data(), rp.ins.size(), *wrote ? dst : nullptr, *wrote ? nc : 0);
 	}
 	if (st == SK_E_UNSUPPORTED && !builtin) {

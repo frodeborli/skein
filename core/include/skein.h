@@ -738,11 +738,11 @@ typedef struct sk_run_options {
  * that a fiber can wait for a device tensor's value without blocking its thread */
 /* (residency) The host tensors among these (the caller's, by their data) that a plan on a device has read or written in consecutive runs, run after
  * run: out[i].device is the device each could live on (device_type 0: not one); each is handed out once per run it is seen again in. libskein
- * moves nothing: the tensor's owner (a binding that knows its object) makes the device copy, times it, and keeps the copy as the tensor's memory
- * when what a run spends crossing the link with them (the copies' times, times the directions: 1 an input, 2 a destination the run writes) is a
- * meaningful share (1/16) of the run's own time, run_ns (the plan's shortest run: a run another process slows down must not make the copies look small). Call it after a run is done, with the tensors it was bound to */
+ * moves nothing: the tensor's owner (a binding that knows its object) makes the device copy and keeps it as the tensor's memory where the room
+ * (below) holds it: what stays resident costs memory, and what a plan reads from the host every run costs the crossing every run (directions: 1 an input,
+ * 2 a destination the run writes). A tensor that was not made resident is handed out again after 2, 4, 8 ... runs. Call it after a run is done, with the tensors it was bound to */
 typedef struct sk_residency {
-	DLDevice device; uint64_t run_ns; int32_t directions;
+	DLDevice device; int32_t directions;
 	uint64_t bytes;   /* the tensor's size */
 	uint64_t room;    /* what the device may still give it under its project's budget (UINT64_MAX: no budget): promote only if bytes <= room */
 	uint64_t token;   /* for sk_residency_charge() */

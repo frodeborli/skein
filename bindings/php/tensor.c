@@ -496,10 +496,9 @@ void ps_residency_rshutdown(void)
 	}
 }
 
-/* libskein offers a tensor it has seen run after run (by the identity this binding gave it): its device copy is made and the link's time for it measured (the
- * copy back from the device: the copy up took the device's allocation too, 0.4 ms for 72 bytes, which a run never pays, its memory being the plan's).
- * NULL: not now (held, captured by an expression, no room, no device, the copy threw) */
-static zend_object *res_prepare(zend_object *tensor, const sk_residency *res, uint64_t *ns)
+/* libskein offers a tensor it has seen run after run (by the identity this binding gave it): its device copy is made. NULL: not now (held, captured by an
+ * expression, no device, the copy threw) */
+static zend_object *res_prepare(zend_object *tensor, const sk_residency *res)
 {
 	zend_object *dev_obj, *there;
 
@@ -508,19 +507,11 @@ static zend_object *res_prepare(zend_object *tensor, const sk_residency *res, ui
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: not made resident: an expression captured it\n");
 		return NULL;
 	}
-	if (res->bytes > res->room) return NULL;   /* the project's budget for that device has no room for it: it stays on the host */
 	if (!ps_device_object || !(dev_obj = ps_device_object(&res->device))) { if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: no device object for %d:%d\n", (int)res->device.device_type, (int)res->device.device_id); return NULL; }
 	if (res->token) sk_residency_prepare(res->token);   /* (the stages' copies of it go first: the device copy then takes their memory) */
 	there = buffers_tensor_to(tensor, dev_obj);
 	OBJ_RELEASE(dev_obj);
 	if (!there) { if (getenv("SKEIN_PLACE_DEBUG") && EG(exception)) fprintf(stderr, "residency: the copy threw\n"); zend_clear_exception(); return NULL; }
-	struct timespec t0, t1;
-	clock_gettime(CLOCK_MONOTONIC, &t0);
-	zend_object *back = buffers_tensor_to(there, buffers_cpu_device());
-	clock_gettime(CLOCK_MONOTONIC, &t1);
-	if (!back) { zend_clear_exception(); OBJ_RELEASE(there); return NULL; }
-	OBJ_RELEASE(back);
-	*ns = (uint64_t)((t1.tv_sec - t0.tv_sec) * 1000000000LL + (t1.tv_nsec - t0.tv_nsec));
 	return there;
 }
 
@@ -545,31 +536,39 @@ static void res_commit(zend_object *tensor, zend_object *there, const sk_residen
 	}
 }
 
-/* (residency) libskein found these host Tensors read or written by a plan on a device in run after run: made resident together when what the run spends crossing
- * the link with all of them, as measured here (the copies' times, times their directions), is a meaningful share (1/16) of the run's own time. Together: a
- * model of hundreds of tensors, each small beside its step, costs a share of it as a whole; and measured, not extrapolated from one copy (the time of a copy
- * of a few bytes is a call's latency, not a rate) */
+/* (residency) libskein found these host Tensors read or written by a plan on a device in run after run: made resident on it where the project's budget has
+ * room, as a model's weights live on the device and not in the host's memory. What they cost is memory, not time: a host tensor a plan reads in every run
+ * is crossed in every run, and a copy that stays is crossed once. (A timing rule, the crossing against the run's own time, flipped with the card's load: a
+ * run another process slowed made the same weights stay on the host.) Where the budget cannot hold them all, the biggest crossing per run (bytes times
+ * directions) goes first. One that does not fit is offered again after 2, 4, 8 ... runs (libskein backs it off) */
 void ps_tensors_promote(zend_object **os, const sk_residency *ds, size_t n)
 {
+	size_t *order = emalloc(n * sizeof *order);
 	zend_object **there = ecalloc(n, sizeof *there);
-	uint64_t total = 0, run_ns = 0;
+	uint64_t taken = 0;
+	size_t m = 0;
 
-	for (size_t q = 0; q < n; q++) {
-		uint64_t ns = 0;
-		if (!ds[q].device.device_type) continue;
-		if ((there[q] = res_prepare(os[q], &ds[q], &ns))) {
-			total += ns * (uint64_t)ds[q].directions;
-			if (ds[q].run_ns > run_ns) run_ns = ds[q].run_ns;
+	for (size_t q = 0; q < n; q++) if (ds[q].device.device_type) order[m++] = q;
+	for (size_t i = 1; i < m; i++) {   /* (insertion sort: a few hundred at most, mostly in order) */
+		size_t v = order[i];
+		size_t k = i;
+		while (k > 0 && ds[order[k - 1]].bytes * (uint64_t)ds[order[k - 1]].directions < ds[v].bytes * (uint64_t)ds[v].directions) { order[k] = order[k - 1]; k--; }
+		order[k] = v;
+	}
+	for (size_t i = 0; i < m; i++) {
+		const size_t q = order[i];
+		if (ds[q].room != UINT64_MAX && (ds[q].bytes > ds[q].room || taken > ds[q].room - ds[q].bytes)) {
+			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: %" PRIu64 " bytes: no room (%" PRIu64 ", %" PRIu64 " taken by the others): stays on the host\n", ds[q].bytes, ds[q].room, taken);
+			continue;
+		}
+		if ((there[q] = res_prepare(os[q], &ds[q]))) {
+			taken += ds[q].bytes;
+			res_commit(os[q], there[q], &ds[q]);
+			OBJ_RELEASE(there[q]);
 		}
 	}
-	const bool worth = total * 16 >= run_ns;
-	if (getenv("SKEIN_PLACE_DEBUG") && run_ns) fprintf(stderr, "residency: the copies take %" PRIu64 " ns against a run of %" PRIu64 " ns: %s\n", total, run_ns, worth ? "made resident" : "not made resident (under 1/16 of the run)");
-	for (size_t q = 0; q < n; q++) {
-		if (!there[q]) continue;
-		if (worth) res_commit(os[q], there[q], &ds[q]);
-		OBJ_RELEASE(there[q]);
-	}
 	efree(there);
+	efree(order);
 }
 
 typedef struct { DLManagedTensorVersioned m; int64_t shape[SK_MAX_NDIM], strides[SK_MAX_NDIM]; sk_expr *e; } leaf_view;

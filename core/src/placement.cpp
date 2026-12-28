@@ -2824,13 +2824,12 @@ sk_status run_stage(PPlan *pl, const std::vector<Stage *> &stages, uint32_t si, 
 			}
 		}
 		clear_error();
-		const auto rt0 = std::chrono::steady_clock::now();
 		for (size_t k = 0; k < outs.size(); k++) if (direct[k] >= 0 && outputs[direct[k]] && device_is_host(outputs[direct[k]]->dl_tensor.device)) res_out.push_back(outputs[direct[k]]);   /* (residency: the caller's destinations the stage writes) */
 		rs = st->be->b.run(st->be->b.state, st->plan, ps.data(), ins.data(), sc.data(), outs.data());
 		if (rs == SK_OK && st->t->kind != PL_CPU && tl_run_graph) {   /* (residency) */
 			DLDevice dev;
 			if (device_of_name(st->t->device, &dev))
-				residency_note({ tl_run_graph->ctx, tl_run_graph, st, st->runs.load() + 1, dev, st->t->name, (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - rt0).count() }, res_in.data(), res_in.size(), res_out.data(), res_out.size());
+				residency_note({ tl_run_graph->ctx, tl_run_graph, st, st->runs.load() + 1, dev, st->t->name }, res_in.data(), res_in.size(), res_out.data(), res_out.size());
 		}
 		bool named = false;   /* the reference backend runs no named operation: a stage with one keeps its backend's error */
 		for (uint32_t i = 0; i < sp.p.nsteps && !named; i++) named = sp.p.steps[i].kind == SK_STEP_OP && SKOP_IS_NAMED(sp.p.steps[i].op);
@@ -3059,7 +3058,7 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 			if (one->t->kind != PL_CPU && tl_run_graph) {   /* (residency) the host tensors this run was bound to */
 				DLDevice dev;
 				if (device_of_name(one->t->device, &dev))
-					residency_note({ tl_run_graph->ctx, tl_run_graph, pl, pl->runs.load() + 1, dev, one->t->name, (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count() }, inputs, p->ninputs, outputs, p->noutputs);
+					residency_note({ tl_run_graph->ctx, tl_run_graph, pl, pl->runs.load() + 1, dev, one->t->name }, inputs, p->ninputs, outputs, p->noutputs);
 			}
 			pl->whole_runs++;
 			if (!pl->runs++) measure_stages(pl, true);

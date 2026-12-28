@@ -36,10 +36,10 @@ $out = stream_get_contents($pipes[1]);
 $err = stream_get_contents($pipes[2]);
 proc_close($p);
 echo $out;
-// (a copy to the device and back, timed: what a candidate costs)
-echo "the copy-and-time of candidates: ", preg_match_all('/^residency: the copies take/m', $err), " (the tensor read by every run, once; none for the tensors made for one call)\n";
+// (a candidate is offered: its copy to the device is made)
+echo "the candidates offered: ", preg_match_all('/^residency: offered /m', $err), " (the tensor read by every run, once; none for the tensors made for one call)\n";
 ?>
 --EXPECT--
 buffers of tensors made for one call that something still holds: 0
 the tensor read by every run is on the device: yes
-the copy-and-time of candidates: 1 (the tensor read by every run, once; none for the tensors made for one call)
+the candidates offered: 1 (the tensor read by every run, once; none for the tensors made for one call)
