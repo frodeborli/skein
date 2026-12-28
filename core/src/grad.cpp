@@ -137,10 +137,7 @@ void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
 	case SKOP_PERMUTE_DIMS: {
 		std::vector<int64_t> inv(x->iv.size());
 		for (size_t a = 0; a < x->iv.size(); a++) inv[(size_t)x->iv[a]] = (int64_t)a;
-		/* (compiler 4) a gradient that is this permutation of a value (a weight's gradient made in its own layout, the product rule below): that
-		 * value, no permutation of a permutation */
-		if (diff(0) && g.p && g.p->op == SKOP_PERMUTE_DIMS && g.p->n == 1 && g.p->iv.size() == x->iv.size() && std::equal(x->iv.begin(), x->iv.end(), g.p->iv.begin())) out[0] = b.ref(g.p->in[0]);
-		else if (diff(0)) out[0] = b.permute(g, inv);
+		if (diff(0)) out[0] = b.permute(g, inv);
 		break;
 	}
 	case SKOP_FLIP: {
@@ -298,7 +295,6 @@ void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
 	}
 	case SKOP_MATMUL: {
 		Ref a = in(0), c = in(1);
-		auto t2 = [](const sk_expr *e) { return e->op == SKOP_PERMUTE_DIMS && e->n == 1 && e->iv.size() == 2 && e->iv[0] == 1 && e->iv[1] == 0; };   /* a matrix transposed */
 		struct Prec { G &b; int64_t old; ~Prec() { b.prec = old; } } keep{ b, b.prec };   /* (the gradients' products at this product's precision) */
 		b.prec = x->iv.empty() ? 0 : x->iv[0];
 		int na = ndim(a), nc = ndim(c);
@@ -324,14 +320,8 @@ void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
 			                                            * the run, which a backend of static shapes cannot build) */
 			int64_t rows = 1;
 			for (int k = 0; k < na - 1; k++) rows = wmul(rows, ad[k].v);
-			Ref a2 = b.reshape(a, { Item(rows), ad[na - 1] }), g2 = b.reshape(g, { Item(rows), gd[gd.size() - 1] });
-			/* (compiler 4) c a transposed matrix (a Linear's x W^T): its gradient made in W's own layout, g^T a, and transposed as a view (the
-			 * permutation's rule takes W's gradient as that product). As a^T g it was a product of c's layout, and every reader of W's gradient
-			 * (the optimizer, the clip's norm) copied it to W's: the chess encoder's step, 4 weight-sized copies a layer, 6 with the clip */
-			if (t2(x->in[1])) out[1] = b.transpose2(b.cast(b.matmul(b.cj(b.transpose2(g2)), a2), grad_dtype(x->in[1]->t.dtype)));
-			else out[1] = b.cast(b.matmul(b.cj(b.transpose2(a2)), g2), grad_dtype(x->in[1]->t.dtype));
-		} else if (diff(1) && na == 2 && nc == 2 && t2(x->in[1])) out[1] = b.transpose2(b.cast(b.matmul(b.cj(b.transpose2(g)), a), grad_dtype(x->in[1]->t.dtype)));
-		else if (diff(1)) out[1] = b.cast(b.unbroadcast(b.matmul(b.cj(b.transpose2(a)), g), c), grad_dtype(x->in[1]->t.dtype));
+			out[1] = b.cast(b.matmul(b.cj(b.transpose2(b.reshape(a, { Item(rows), ad[na - 1] }))), b.reshape(g, { Item(rows), gd[gd.size() - 1] })), grad_dtype(x->in[1]->t.dtype));
+		} else if (diff(1)) out[1] = b.cast(b.unbroadcast(b.matmul(b.cj(b.transpose2(a)), g), c), grad_dtype(x->in[1]->t.dtype));
 		break;
 	}
 	case SKOP_TAKE: if (diff(0)) out[0] = b.apply("scatter_add", { b.zeros(in(0)), in(1), g }, { Builder::a_int("axis", x->iv[0]) }); break;
