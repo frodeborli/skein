@@ -4059,7 +4059,7 @@ void residency_note(const ResSite &s, const DLManagedTensorVersioned *const *ins
 	{
 		std::lock_guard<std::mutex> l(res_mu);
 		if (res_ledger.size() > 4096) res_ledger.clear();
-		if (res_promos.size() > 256) res_promos.clear();
+		if (res_promos.size() > 4096) res_promos.clear();
 		if (res_graph_runs.size() > 4096) res_graph_runs.clear();
 		run = ++res_graph_runs[s.g];
 		for (size_t i = 0; i < nin; i++) note(ins[i], 1);
@@ -4137,7 +4137,7 @@ extern "C" SK_API size_t sk_residency_take(sk_context *ctx, const DLManagedTenso
 			if (res_promos[k].p == p && res_promos[k].ctx == ctx) {
 				out[i] = res_promos[k].r;
 				out[i].crossing = crossing;
-				if (res_promos[k].ctr) { if (res_tokens.size() > 64) res_tokens.clear(); out[i].token = res_next_token++; res_tokens[out[i].token] = { res_promos[k].ctr, res_promos[k].r.bytes }; }
+				if (res_promos[k].ctr) { if (res_tokens.size() > 4096) res_tokens.clear(); out[i].token = res_next_token++; res_tokens[out[i].token] = { res_promos[k].ctr, res_promos[k].r.bytes }; }
 				res_promos.erase(res_promos.begin() + (long)k); got++; break;
 			}
 	}

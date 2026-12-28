@@ -452,7 +452,7 @@ void ps_tensor_written(zend_object *tensor)
  * expression captured (its plan may read the host memory where it is), not one whose buffer anything else holds (buffers_tensor_rehome() says
  * so), and nothing if the device has no room or no class here: it stays where it is */
 extern zend_object *(*ps_device_object)(const DLDevice *d);
-#define RES_PENDING 256
+#define RES_PENDING 2048
 static zend_object *res_pending[RES_PENDING];
 static int res_cursor;   /* (the oldest goes first when it is full) */
 
