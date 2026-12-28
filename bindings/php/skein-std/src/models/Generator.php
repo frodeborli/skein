@@ -890,7 +890,7 @@ final class Generator
         $this->state = $this->model->newState($this->cacheLen, $spec, $stateDev);   // (each pool made where it lives: CausalLM::newState())
         $this->bucketed = $backend === 'pjrt';
         $this->fgraph = $this->fgraphOf = null;
-        $this->flatBound = $this->flatMade ? (int)(ceil(($this->chunkAsked + $this->poolRows) / 16) * 16) : 0;
+        $this->flatBound = $this->flatBoundOf();
         $this->flatGraph();
     }
 
@@ -938,6 +938,22 @@ final class Generator
     {
         $this->maxBatchTokens = (int)($this->project->settings($this->graph)['max_batch_tokens']['value'] ?? 0);
         $this->chunk = max(1, min($this->chunkAsked, $this->seqBound, $this->maxLen, $this->maxBatchTokens > 0 ? $this->maxBatchTokens : PHP_INT_MAX));
+        // (compiler 4) the flat batch's tokens bounded by the same figure: its plan is made for flatBound tokens, so a bound from the chunk asked
+        // alone (1040 tokens) planned a gather of every token's experts past 2^31 elements where max_batch_tokens was planned under it (issue #27)
+        if ($this->flatMade && ($b = $this->flatBoundOf()) !== $this->flatBound) {
+            $this->flatBound = $b;
+            $this->fgraphOf = null;
+            $this->flatGraph();
+        }
+    }
+
+    /** (compiler 4) the flat batch's token bound: a prompt's chunk and a row per slot, a multiple of 16, at most max_batch_tokens where that is set */
+    private function flatBoundOf(): int
+    {
+        if (!$this->flatMade) return 0;
+        $want = min($this->chunkAsked, $this->chunk) + $this->poolRows;
+        $cap = $this->maxBatchTokens > 0 ? intdiv($this->maxBatchTokens, 16) * 16 : PHP_INT_MAX;
+        return max((int)(ceil(($this->poolRows + 1) / 16) * 16), min((int)(ceil($want / 16) * 16), $cap));
     }
 
     /**
