@@ -5,6 +5,8 @@ ggml-cuda (compiler 4): floor_divide, remainder and fmod of floats are fused int
 if (!is_file(__DIR__ . '/../../skein-std/vendor/autoload.php') && !getenv('SKEIN_STD')) die('skip needs skein-std'); ?>
 --INI--
 memory_limit=2G
+--ENV--
+SKEIN_FUSE=1
 --FILE--
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require getenv('SKEIN_STD') ? getenv('SKEIN_STD') . '/vendor/autoload.php' : __DIR__ . '/../../skein-std/vendor/autoload.php';

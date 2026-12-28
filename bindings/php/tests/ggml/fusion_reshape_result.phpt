@@ -4,6 +4,8 @@ ggml-cuda (compiler 4): a reshape of a fused value that only readers outside the
 <?php if (!extension_loaded('skein') || !in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) die('skip needs ggml-cuda:0'); ?>
 --INI--
 memory_limit=2G
+--ENV--
+SKEIN_FUSE=1
 --FILE--
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 require __DIR__ . '/../vision.inc';
