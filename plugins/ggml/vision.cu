@@ -732,6 +732,18 @@ __global__ void vis_gelu_grad(const float *dy, const float *x, float *dx, int64_
 /* (compiler 4) the sum of the rows of x [n][c]: a block of 32 columns x 8 parts of the rows; a warp reads 32 adjacent columns of a row (one 128-byte
  * line), each part its rows in order, the 8 parts added in order (deterministic). A sum over a value's leading axes, a bias's gradient: it took a
  * transposing copy of the whole value first, then ggml's sum of rows (51 copies a training step of a 12-layer encoder, 12.4 of its 108 ms) */
+/* (compiler 4) Float32 to BFloat16, rounded to nearest even (as ggml-cuda's copy), four values a thread where x is 16-byte aligned: an autocast
+ * product's operand. ggml's element copy (cpy_scalar_contiguous) ran at about a third of the memory's bandwidth: 7.4 ms of the chess step's 34 */
+__global__ void __launch_bounds__(256) vis_to_bf16(const float *x, nv_bfloat16 *y, int64_t n, int vec)
+{
+	const int64_t i = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * (vec ? 4 : 1);
+	if (vec && i + 3 < n) {
+		const float4 v = *(const float4 *)(x + i);
+		nv_bfloat162 p[2] = { __floats2bfloat162_rn(v.x, v.y), __floats2bfloat162_rn(v.z, v.w) };
+		*(uint2 *)(y + i) = *(const uint2 *)p;
+	} else for (int64_t k = i; k < n && k < i + (vec ? 4 : 1); k++) y[k] = __float2bfloat16(x[k]);
+}
+
 __global__ void __launch_bounds__(256) vis_colsum(const float *x, float *y, int64_t n, int64_t c)
 {
 	__shared__ float part[8][33];
@@ -1699,6 +1711,14 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		vis_colsum<<<(unsigned)((op->C + 31) / 32), 256, 0, ctx->stream()>>>((const float *)t->src[0]->data, (float *)t->data, op->N, op->C);
 		rc = 0;
 		break;
+	case VIS_TO_BF16: {
+		const float *x = (const float *)t->src[0]->data;
+		const int vec = (uintptr_t)x % 16 == 0 && (uintptr_t)t->data % 8 == 0;
+		const int64_t n = op->N, threads = vec ? (n + 3) / 4 : n;
+		vis_to_bf16<<<(unsigned)((threads + 255) / 256), 256, 0, ctx->stream()>>>(x, (nv_bfloat16 *)t->data, n, vec);
+		rc = 0;
+		break;
+	}
 	case VIS_ERF:
 		vis_erf<<<blocks(op->N), 256, 0, ctx->stream()>>>((const float *)t->src[0]->data, (float *)t->data, op->N);
 		rc = 0;

@@ -2301,6 +2301,13 @@ struct Tr {
 				const ggml_tensor *n = k;
 				while (n->op == GGML_OP_VIEW || n->op == GGML_OP_RESHAPE || n->op == GGML_OP_TRANSPOSE || n->op == GGML_OP_PERMUTE) n = n->src[0];
 				ggml_tensor *&c = bf16_copy[{ n, k->view_src ? k->view_offs : 0, k->ne[0], k->ne[1], k->nb[1] }];
+				if (!c && ggml_is_contiguous(k) && k->type == GGML_TYPE_F32 && ggml_nelements(k) / 4 < (int64_t)UINT32_MAX * 256) {   /* (compiler 4) the plugin's conversion, vectorised */
+					VisOp cv;
+					cv.kind = VIS_TO_BF16; cv.N = ggml_nelements(k);
+					pl->vis_ops.push_back(cv);
+					ggml_tensor *a1[1] = { k };
+					c = ggml_custom_4d(g, GGML_TYPE_BF16, k->ne[0], k->ne[1], k->ne[2], k->ne[3], a1, 1, own_op_cpu, 1, &pl->vis_ops.back());
+				}
 				if (!c) c = ggml_cast(g, k, GGML_TYPE_BF16);
 				return l == 1 ? c : ggml_transpose(g, c);
 			};
