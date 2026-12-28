@@ -29,6 +29,7 @@
 #include <set>
 #include <unistd.h>
 #include <condition_variable>
+namespace sk { namespace bld { extern thread_local std::map<const sk_expr *, std::vector<int64_t>> *tl_dim_hint; } }   /* (ops.cpp: the decompositions' sizes) */
 
 namespace sk {
 
@@ -244,6 +245,7 @@ struct Stage {
 	 * its decompositions (they failed): never compiled */
 	uint64_t w_own = 0, w_gone = 0, dry = 0;
 	uint64_t dry_w = 0;   /* (of a plan begun: the weights it holds, the ones it made of its own included) */
+	bool whole = false;   /* (gate fix) the plan's one stage on a device, prepared as the one-device compile it stands for (decompose_stage()) */
 	bool dried = false, as_planned = false, at_typical = false, assumed = false;   /* (assumed: prepared with a cost-model answer nothing measured) */   /* (at_typical: sizes the program does not have were taken from the plan's typical ones) */
 	/* a host gather (round 67): per take of the stage (in its order) the table's param, the runs, the rows read and the bytes sent on, measured */
 	struct Lk { int32_t param = -1; std::atomic<uint64_t> runs{0}, rows{0}, bytes{0}, ns{0}; std::atomic<int64_t> first{0}, last{0}; };
@@ -322,6 +324,7 @@ struct PPlan {
 	std::vector<uint8_t> resident;            /* (archs round 9) targets x params: held on the target for another graph of the project (project_resident()) */
 	std::vector<uint8_t> dequant;             /* (archs round 10) targets x params: a block-quantised captured tensor the target holds dequantised (weight_as_is()) */
 	std::vector<uint64_t> made_caps;   /* (compiler round 8) the devices' limits the compiled plan (out) was made within */
+	const pl_plan_out *fit_out = nullptr;      /* (gate fix) the plan stage_fit() lays out (pl->out is the last one made): its stages, for decompose_stage() */
 	std::vector<pl_stage_extra> stage_extra;   /* (widen round 13) plan_placement()'s fit check: blocks the backend lays out in more than the estimate */
 	/* (compiler round 8, decision 45) the stages the fit check made (stage_key(): target, steps, what it hands on): build_stages() compiles the ones
 	 * the plan kept, so a stage's decompositions and fusion are made once; emptied when the stages are built (and at 32 candidates) */
@@ -1369,7 +1372,21 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::v
 	for (int32_t o : sb.out_slot) roots.push_back(g->step_expr[o]);
 	std::set<const sk_expr *> nodes;
 	for (uint32_t i : unclaimed) nodes.insert(g->step_expr[sb.step_src[i]]);
+	/* (gate fix) decomposed at the stage's sizes, as the compile decomposes (decomposed_chain(): bld::tl_dim_hint), at the typical ones for a
+	 * plan made before the sizes are known: a size the expressions keep symbolic (a reshape to 'seq') failed a decomposition that needs it
+	 * ("the number of tokens of gated_delta_rule() must be known"), and the fit check laid the stage out without its decompositions, short of
+	 * the constants they make */
+	std::map<const sk_expr *, std::vector<int64_t>> hint0;
+	for (uint32_t i = 0; i < p->nsteps && i < g->step_expr.size(); i++) {
+		const sk_step &q = p->steps[i];
+		if (!g->step_expr[i] || q.ndim <= 0 || !q.dims) continue;
+		std::vector<int64_t> d(q.dims, q.dims + q.ndim);
+		for (int a = 0; a < q.ndim && a < SK_MAX_NDIM; a++) if (d[a] < 0 && typ) d[a] = (*typ)[(size_t)i * SK_MAX_NDIM + a];
+		hint0[g->step_expr[i]] = d;
+	}
+	bld::tl_dim_hint = &hint0;
 	bool ok = substitute(ctx, nullptr, 0, roots, res, nullptr, &nodes, &repl);
+	bld::tl_dim_hint = nullptr;
 	for (sk_expr *m : made) release(m);
 	if (!ok) return last_status();
 	std::vector<sk_dim_range> ranges(p->dim_ranges, p->dim_ranges + p->ndim_ranges);
@@ -1454,7 +1471,17 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::v
 		if (more.empty()) break;
 		std::unique_ptr<Bound> &slot = cur->expanded[st->be->name];
 		tl_attention_impl = attn.empty() ? nullptr : &attn;
+		/* (gate fix) the decompositions at the stage's sizes, as the compile's (decomposed_chain(): bld::tl_dim_hint): a size the expressions
+		 * keep symbolic (a reshape to 'seq') failed a decomposition that needs it ("the number of tokens of gated_delta_rule() must be known"),
+		 * and the fit check laid the stage out without its decompositions, short of the constants they make */
+		std::map<const sk_expr *, std::vector<int64_t>> hint;
+		for (uint32_t i = 0; i < cp_prog->p.nsteps && i < cur->prog->step_expr.size(); i++) {
+			const sk_step &q = cp_prog->steps[i];
+			if (cur->prog->step_expr[i] && q.ndim > 0 && q.dims) hint[cur->prog->step_expr[i]] = std::vector<int64_t>(q.dims, q.dims + q.ndim);
+		}
+		bld::tl_dim_hint = &hint;
 		if (!slot) slot.reset(bound_expand(ctx, cur, more));
+		bld::tl_dim_hint = nullptr;
 		tl_attention_impl = nullptr;
 		if (!slot) return last_status();
 		slot->fused = cur->fused;
@@ -1464,6 +1491,13 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::v
 	return SK_OK;
 	};
 	if (sk_status r = settle()) return r;
+	/* (gate fix) a plan of one stage on a device is the one-device compile it stands for (a Generator's sizing probe): folded below as that
+	 * compile folds, the tables made from nothing too (a decomposition's masks: weights there, uploaded with the rest) */
+	uint32_t on_devices = 0;   /* (stages of the plan that run on a device: a lookup front's gather on the host (host_take) is the compile's too) */
+	const pl_plan_out &po = pl->fit_out ? *pl->fit_out : pl->out;
+	for (uint32_t k = 0; k < po.n; k++) on_devices += !po.st[k].host_take;
+	const bool one_stage = on_devices == 1 && !unclaimed.empty();
+	st->whole = one_stage;
 	/* (compiler round 2) the element-wise and row-wise operations left fused into generated kernels where the stage's backend launches them (those
 	 * it does not claim decomposed again: the operations they were) */
 	int fused = 0;
@@ -1492,7 +1526,7 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::v
 	std::set<int32_t> read_before;   /* (the program's params the stage read before: those it reads no more are not its weights) */
 	for (sk_expr *pe : cur->params)
 		for (uint32_t q = 0; q < p->nsteps; q++) if (p->steps[q].kind == SK_STEP_PARAM && g->step_expr[q] == pe) { read_before.insert(p->steps[q].index); break; }
-	if (Bound *fb = bound_folded(ctx, cur, true); fb != cur) { cur = fb; cp_prog = at_size(cur); }
+	if (Bound *fb = bound_folded(ctx, cur, !one_stage); fb != cur) { cur = fb; cp_prog = at_size(cur); }
 	/* the stage's program: the bound's (at its inputs' sizes), with where its inputs, params and scalars come from */
 	const Prog *bp = cp_prog;
 	SubProg n;
@@ -1914,7 +1948,7 @@ static uint64_t stage_dry_run(PPlan *pl, pl_target *t, const std::vector<int32_t
 		if (r == SK_OK && plan) {
 			if (st->as_planned) be->b.free_plan(be->b.state, plan);   /* (not the stage a run compiles: its figure only) */
 			else st->plan = plan;
-			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s: its plan (%u steps) begun and laid out: working memory %" PRIu64 " bytes\n", si, t->name, st->sub.p.nsteps, (uint64_t)k.working);
+			if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: stage %u on %s: its plan (%u steps) begun and laid out: working memory %" PRIu64 " bytes, weights %" PRIu64 " (%" PRIu64 " counted)\n", si, t->name, st->sub.p.nsteps, (uint64_t)k.working, (uint64_t)k.weights, counted);
 			st->dry_w = k.weights;
 			st->dry = k.working ? k.working : 1;   /* (a plan of no working memory is a figure too) */
 			return st->dry + beyond_counted(st->dry_w, counted);
@@ -1959,6 +1993,7 @@ static bool stage_fit(PPlan *pl, const AllowCtx &ac, const pl_plan_out &out, con
 	};
 
 	stage_sets(p, out.step_stage, out.n, sets, outs, last);
+	struct FitOut { PPlan *pl; FitOut(PPlan *p, const pl_plan_out *o) : pl(p) { pl->fit_out = o; } ~FitOut() { pl->fit_out = nullptr; } } fit_out(pl, &out);
 	uint32_t placed = 0;
 	for (uint32_t si = 0; si < out.n; si++) {
 		const pl_stage &ps = out.st[si];
@@ -3328,6 +3363,22 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 	 * the devices held. Runs keep their compiled plan until the sizes or the limits change, and so does the report */
 	const bool compiled = pl->placed && pl->out.n && !pl->stages.empty() && caps == pl->made_caps && in.extent == pl->planned_extent;
 	if (compiled) std::swap(out, pl->out);
+	else if (out.n) {   /* (gate fix) a plan not compiled yet whose one stage on a device is the one-device compile it stands for (a Generator's
+		             * sizing probe): its weights are what that stage's plan, begun by the fit check, holds (the backend's figure: the decompositions'
+		             * folded constants and the tables it makes of its own with the model's), out of the working memory its layout counted them in.
+		             * The chunked gated delta rule's 80 KB of constants were in no figure of the weights */
+		std::vector<int32_t> lst;
+		std::vector<std::vector<int32_t>> sets, outs;
+		stage_sets(pl->prog, out.step_stage, out.n, sets, outs, lst);
+		for (uint32_t i = 0; i < out.n && i < sets.size(); i++) {
+			if (out.st[i].host_take || !out.st[i].dev) continue;
+			auto it = pl->prepared.find(stage_key(out.st[i].dev, sets[i], outs[i]));
+			if (it == pl->prepared.end() || !it->second->whole || it->second->dry_w <= out.st[i].weights) continue;
+			const uint64_t more = it->second->dry_w - out.st[i].weights;
+			out.st[i].weights += more;
+			out.st[i].acts -= std::min(out.st[i].acts, more);
+		}
+	}
 	smart_str rep = {}, s = {}, ex = {};
 	const sk_program *p = pl->prog;
 	in.input_names = in_names.empty() ? nullptr : in_names.data();

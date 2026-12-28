@@ -545,7 +545,10 @@ const sk_program *fold_recipe_of(const DLManagedTensorVersioned *t)
 Bound *bound_folded(sk_context *ctx, Bound *b, bool stage)
 {
 	if (no_fold()) return b;
-	auto have = b->expanded.find("\x01fold");
+	/* (gate fix) each kind of folding its own entry: a placed stage's (parts that read a weight) and a whole compile's (the tables made from
+	 * nothing too). One entry for both gave a one-stage plan the stage's folding a bound had been asked for before */
+	const char *key = stage ? "\x01fold-stage" : "\x01fold";
+	auto have = b->expanded.find(key);
 	if (have != b->expanded.end()) return have->second ? have->second.get() : b;
 	const Prog &P = *b->prog;
 	const uint32_t n = (uint32_t)P.steps.size();
@@ -605,7 +608,7 @@ Bound *bound_folded(sk_context *ctx, Bound *b, bool stage)
 		for (uint32_t j = 0; j < s.noperands; j++) choose((uint32_t)s.operands[j]);
 	};
 	for (uint32_t i = 0; i < n; i++) if (cst[i] && used_live[i] && !out[i]) choose(i);
-	if (roots.empty()) { b->expanded["\x01fold"].reset(); return b; }
+	if (roots.empty()) { b->expanded[key].reset(); return b; }
 	std::map<const sk_expr *, sk_expr *> rep;
 	std::vector<sk_expr *> made;
 	/* (ternary round 8) one captured tensor per folded value: the same part made by several decompositions (each attention's mask, each layer's
@@ -631,11 +634,11 @@ Bound *bound_folded(sk_context *ctx, Bound *b, bool stage)
 		if (!nb) clear_error();
 	}
 	for (sk_expr *e : made) release(e);
-	if (!nb) { b->expanded["\x01fold"].reset(); return b; }
+	if (!nb) { b->expanded[key].reset(); return b; }
 	nb->decomposed = b->decomposed;
 	nb->kernels_declined = b->kernels_declined;   /* (compiler round 4: the plan is made of nb) */
-	nb->expanded["\x01fold"].reset();   /* (folded: nothing more, until a decomposition makes new parts) */
-	b->expanded["\x01fold"].reset(nb);
+	nb->expanded[key].reset();   /* (folded: nothing more, until a decomposition makes new parts) */
+	b->expanded[key].reset(nb);
 	return nb;
 }
 
