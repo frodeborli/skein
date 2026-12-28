@@ -2314,8 +2314,24 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 	};
 	std::function<void(std::vector<size_t>, int)> try_group = [&](std::vector<size_t> mem, int depth) {
 		std::set<const sk_expr *> reg0;
+		for (size_t m : mem) reg0.insert(order[m]);
+		/* (compiler 4) a reshape of a member that no member reads is left out: the kernel's result is the member, and the reshape a view of
+		 * it after the kernel. As a result it was a copy in another layout of rows, and the group was refused for it: a Linear's weight
+		 * gradient reads its input reshaped to rows x features, the input the GELU of [batch, tokens, features] (the chess step's 12 MLPs,
+		 * the GELU alone each, tests/ggml/fusion_reshape_result.phpt) */
+		for (bool more = true; more;) {
+			more = false;
+			for (size_t k = 0; k < mem.size(); k++) {
+				const sk_expr *x = order[mem[k]];
+				if (x->op != SKOP_RESHAPE || x->n != 1 || !reg0.count(x->in[0])) continue;
+				bool read = false;
+				for (const sk_expr *u : users[x]) if (reg0.count(u)) read = true;
+				if (read) continue;
+				reg0.erase(x); mem.erase(mem.begin() + (long)k); more = true; break;
+			}
+		}
 		int cost = 0;
-		for (size_t m : mem) { reg0.insert(order[m]); if (costs_kernel(order[m])) cost++; }
+		for (size_t m : mem) if (costs_kernel(order[m])) cost++;
 		if (cost < 2) return;
 		std::vector<const sk_expr *> outs0;
 		for (size_t m : mem) {
