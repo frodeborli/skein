@@ -2123,21 +2123,30 @@ const sk_attr *kstep_attr(const sk_step &s, const char *name)
 
 /* (the least of the runs: what a run costs when nothing else delays it; a median moved by 3 us between two measurements of one kernel) */
 double kcost_least(const std::vector<double> &v) { return v.empty() ? 0 : *std::min_element(v.begin(), v.end()); }
+/* (compiler 4) the median of the runs, as PyTorch Inductor's autotuning (do_bench) takes of its repetitions: a kernel's decision is made on it.
+ * The least is the run nothing delayed, which a program of more launches reaches less often: one of 96 lucky runs decided */
+static double kcost_median(std::vector<double> v)
+{
+	if (v.empty()) return 0;
+	std::sort(v.begin(), v.end());
+	return v.size() % 2 ? v[v.size() / 2] : 0.5 * (v[v.size() / 2 - 1] + v[v.size() / 2]);
+}
 
-/* formed: the kernel faster than its operations by more than the measurement tells apart. A run of either small program is mostly the cost of
- * a run (some 50 us on a GPU, the same for both). (compiler round 6) What the measurement tells apart is measured: the kernel's program is
- * timed twice among the others, and the two differ by r; the kernel is formed where it is faster by more than twice that. Until then the
- * margin was a twentieth of the operations' time, which stood for "a microsecond or two" but is 3 us of the 57 a run of one row costs: a
- * residual add and its norm in one kernel (one launch for three, 3.3 us less) was inside it, and formed or not by the noise of one
- * measurement, kept on disk. Within the margin the operations stay (they are what the backend's own patterns and memory plan know).
- * (r < 0, a test's figures: the twentieth) */
-bool kcost_faster(const KCost &c) { return c.k > 0 && (c.r >= 0 ? c.k + 2 * c.r < c.d : c.k < 0.95 * c.d); }
+/* formed: the kernel, unless it is measured slower than its operations by more than the measurement tells apart. (compiler round 6) What the
+ * measurement tells apart is measured: the kernel's program is timed twice among the others, and the two differ by r. (compiler 4, decision)
+ * The kernel is declined only where it is slower by more than twice that and by more than a twentieth of the operations' time; within the
+ * margin it is formed. Until then the operations stayed within the margin: a decision of the noise, made again in each fresh cache and kept
+ * on disk. The gelu and bias add of the chess encoder's step at d = 512 (141 against 168 us alone, 10.9 us apart) was formed in one process
+ * and declined in the next, and in the step the kernel costs some 97 us where its operations cost 140: declined, the step paid 0.5 ms of GPU
+ * time more. A kernel holds one launch and one pass over its values where its operations hold several; a measurement of each alone, its
+ * operands warm in the cache, favours the operations. (r < 0, a test's figures: the twentieth alone) */
+bool kcost_faster(const KCost &c) { return c.k > 0 && (c.k <= 1.05 * c.d || (c.r >= 0 && c.k <= c.d + 2 * c.r)); }
 
 /* the kernel of step i (node x) and its operations, each timed alone on be's `device` at the step's sizes */
 /* the least time of a run of each of n programs (bounds as be runs them, of inputs of the same names and sizes) on the device, in us:
  * compiled at their sizes, inputs of ones on the device, 4 runs each first (they lay the plan out and capture it where the backend replays
  * runs), then the programs in turn until the fastest is 15% from the next or 96 runs of each are in. false: not measured (fail_at) */
-static bool time_bounds(BackendRec *be, Policy pol, const std::string &device, Bound **eb, int n, double *least, std::string &fail_at)
+static bool time_bounds(BackendRec *be, Policy pol, const std::string &device, Bound **eb, int n, double *least, std::string &fail_at, bool median = false)
 {
 	bool ok = true;
 	std::vector<void *> plans((size_t)n, nullptr);
@@ -2230,7 +2239,7 @@ static bool time_bounds(BackendRec *be, Policy pol, const std::string &device, B
 			if (std::chrono::steady_clock::now() - m0 > std::chrono::milliseconds(100)) break;
 		}
 	}
-	for (int w = 0; w < n; w++) least[w] = ok ? kcost_least(t[w]) : 0;
+	for (int w = 0; w < n; w++) least[w] = ok ? (median ? kcost_median(t[w]) : kcost_least(t[w])) : 0;   /* (median: a kernel's decision, kernel_measure()) */
 	for (void *pl : plans) if (pl) be->b.free_plan(be->b.state, pl);
 	for (auto &kv : on_dev) if (kv.second && kv.second->deleter) kv.second->deleter(kv.second);
 	return ok;
@@ -2319,7 +2328,7 @@ KCost kernel_measure(BackendRec *be, const KIn &kin, const sk_expr *x, const Pol
 		if (!ok) fail_at = std::string("the two programs for the backend: ") + (last_error()->message ? last_error()->message : "");
 		double least[3] = { 0, 0, 0 };
 		Bound *three[3] = { eb[0], eb[1], eb[0] };   /* (the kernel's twice: what the measurement tells apart) */
-		if (ok && time_bounds(be, pol, device, three, 3, least, fail_at)) { c.k = std::min(least[0], least[2]); c.d = least[1]; c.r = std::max(least[0], least[2]) - c.k; }
+		if (ok && time_bounds(be, pol, device, three, 3, least, fail_at, true)) { c.k = std::min(least[0], least[2]); c.d = least[1]; c.r = std::max(least[0], least[2]) - c.k; }
 	}
 	tl_kcost_measuring--;
 	bk.reset(); bd.reset();

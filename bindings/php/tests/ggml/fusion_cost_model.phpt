@@ -1,5 +1,5 @@
 --TEST--
-ggml-cuda: fusion's cost model (compiler round 4): a fusion group is a generated kernel only where the kernel is measured faster than its operations on the device. A group measured slower runs as its operations (the plan says which and why: stats "kernels_declined"), one measured faster as generated code; the results are the reference backend's either way. The measurement is kept beside the compiled kernels (<cache>/kernels/<hash>.cost); SKEIN_FUSE_MEASURE=0 forms every group unmeasured
+ggml-cuda: fusion's cost model (compiler round 4): a fusion group is a generated kernel unless the kernel is measured slower than its operations on the device by more than the measurement's margin (compiler 4: within it the kernel is formed, where the operations stayed before). A group measured slower runs as its operations (the plan says which and why: stats "kernels_declined"), one measured faster as generated code; the results are the reference backend's either way. The measurement is kept beside the compiled kernels (<cache>/kernels/<hash>.cost); SKEIN_FUSE_MEASURE=0 forms every group unmeasured
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip needs the ggml plugin');
 $c = false; foreach (Skein\backends()['ggml'] as $d) if (str_starts_with($d, 'ggml-cuda')) $c = true; if (!$c) die('skip needs ggml-cuda'); ?>
@@ -63,7 +63,7 @@ measured slower: no generated kernel, as the reference
   the plan names 2 groups: measured slower than its operations, with both times
 measured faster: generated kernels, as the reference
   the plan names 0 groups
-within the measurement's margin: no generated kernel, as the reference
+within the measurement's margin: generated kernels, as the reference
 not measured (SKEIN_FUSE_MEASURE=0): generated kernels, as the reference
   cost files: 0
 measured on the device: each group a kernel or named with its times, as the reference
