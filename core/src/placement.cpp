@@ -2249,7 +2249,9 @@ void probe_target(void *ctx, pl_target *t)
 		const int64_t nb = gpu ? (int64_t)16 << 20 : (int64_t)4 << 20, nm = gpu ? 2048 : 512;
 		double s;
 		if ((s = probe_op(t, SKOP_ADD, SK_FLOAT32, 1, false, 20)) > 0) ovh = again ? std::min<uint64_t>(ovh, (uint64_t)(s * 1e9)) : (uint64_t)(s * 1e9);
-		if ((s = probe_op(t, SKOP_ADD, SK_FLOAT32, nb, false, 3)) > 0) bw = std::max<uint64_t>(again ? was_bw : 0, (uint64_t)(3.0 * 4.0 * (double)nb / s));
+		/* (compiler 4) the best of 10 runs, not of 3: on a card another process shares (black's chess training) the best of 3 came to 42 to 75 GB/s
+		 * against 1011, a step estimated 0.24 s against 0.047 s, and a placement moved two AdamW stages to the CPU */
+		if ((s = probe_op(t, SKOP_ADD, SK_FLOAT32, nb, false, 10)) > 0) bw = std::max<uint64_t>(again ? was_bw : 0, (uint64_t)(3.0 * 4.0 * (double)nb / s));
 		if ((s = probe_op(t, SKOP_MATMUL, SK_FLOAT32, nm, true, 3)) > 0) f32 = std::max<uint64_t>(again ? was_f32 : 0, (uint64_t)(2.0 * (double)nm * nm * nm / s));
 		if ((s = probe_op(t, SKOP_MATMUL, SK_FLOAT16, nm, true, 3)) > 0) f16 = std::max<uint64_t>(again ? was_f16 : 0, (uint64_t)(2.0 * (double)nm * nm * nm / s));
 		if (again) mv = 0;   /* (measured again below, the better of the two kept) */
@@ -2305,6 +2307,16 @@ static void measure_stages(PPlan *pl, bool after_run)
 		}
 		ps.measured = true;
 		ps.acts = k.working;
+	}
+	/* (compiler 4) a stage's workspace as its device holds it now (the device's fixed part, its temporaries, the placement's correction: place.c's
+	 * device_reserve()): at the placement the temporaries were what the device knew before the stages compiled (none, in a new process), and the
+	 * next placement on that device counted those the runs grew it by. Trainer's "checkpointed step with the CPU listed" sized a budget from the
+	 * first and was refused by the second's figure: 784 against 862 MB on black */
+	for (uint32_t i = 0; i < pl->out.n; i++) {
+		pl_stage &ps = pl->out.st[i];
+		if (ps.host_take || !ps.dev || !ps.dev->user || ps.dev->simulated) continue;
+		const DeviceRoom r = device_room((const BackendRec *)ps.dev->user, ps.dev->device, false);
+		ps.workspace = r.fixed + r.temporaries + ps.dev->plan_extra;
 	}
 }
 
