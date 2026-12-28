@@ -18,6 +18,7 @@ extern char **environ;   /* (POSIX: declared by no header on macOS) */
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>
+#include <thread>
 #include <unordered_map>
 #include <string_view>
 #include <dlfcn.h>
@@ -1037,6 +1038,8 @@ std::atomic<uint64_t> settings_gen{1};
 std::atomic<int64_t> runs_live{0};
 thread_local bool tl_measuring = false;
 thread_local int64_t tl_runs_here = 0;
+thread_local bool tl_compile_thread = false;   /* (compiler 4) libskein's compile thread (compile_loop()) */
+thread_local std::chrono::steady_clock::time_point tl_compile_t0;   /* (compiler 4) when this thread's outermost compile began (prepare()) */
 std::atomic<uint64_t> run_starts{0};
 
 /* (round 88) the generation of the settings a graph's options are made of, 0 when they are not only those (a placed graph's options carry its
@@ -2462,7 +2465,7 @@ static void kcost_keep(const std::string &key, const std::string &path, const KC
 	if (c.k > 0) g_timed++;
 	if (c.k > 0 && disk) { char b[100]; snprintf(b, sizeof b, "%.3f %.3f %.3f\n", c.k, c.d, c.r); cost_file(path, b); }
 }
-static void acost_keep(const std::string &key, const std::string &path, const ACost &c, bool disk)
+static void acost_keep(const std::string &key, const std::string &path, const ACost &c, bool disk, bool memory = true)
 {
 	if (c.t[0] > 0) g_timed++;
 	if ((c.t[0] > 0 || c.none) && disk) {
@@ -2470,6 +2473,7 @@ static void acost_keep(const std::string &key, const std::string &path, const AC
 		snprintf(b, sizeof b, "%.3f %.3f %.3f %d %d%s\n", c.t[0], c.t[1], c.t[2], c.tpp, c.ft, c.none ? " none" : "");
 		cost_file(path, b + c.note);
 	}
+	if (!memory) return;
 	std::lock_guard<std::mutex> lk(g_acost_mu);
 	if (g_acost.size() >= 4096) g_acost.clear();
 	g_acost[key] = c;
@@ -2516,14 +2520,42 @@ static void pend(Pending &&e)
 	}
 	compile_thread_wake();
 }
+/* (compiler 4) on the compile thread, a measurement that finds runs live waits for a quiet moment first, bounded by the compile's own time so far
+ * (at least 20 ms, a measurement's order; at most 2 s): a compile waits at most as long again as it has taken, and a measurement still refused
+ * keeps the default (pend_kernel()). On the caller's thread no wait: the live runs may be its own fibers', which end only when it goes on */
+static bool quiet_wait()
+{
+	if (runs_live.load() == 0) return true;
+	if (!tl_compile_thread) return false;
+	using namespace std::chrono;
+	const auto now = steady_clock::now(), until = now + std::min<steady_clock::duration>(seconds(2), std::max<steady_clock::duration>(milliseconds(20), now - tl_compile_t0));
+	while (runs_live.load() != 0) {
+		if (steady_clock::now() >= until || g_exiting) return false;
+		std::this_thread::sleep_for(microseconds(500));
+	}
+	return true;
+}
+/* (compiler 4) a measurement refused under load: the default (kernel kept, the backend's attention) is this process's answer for the key from now
+ * on, as a measured one is (the first answer per key per process wins); the late timing goes to the disk cache only, for the next process. It was
+ * kept in memory too, and a compile after it took another plan than the ones before it: plan_same_twice.phpt's fingerprint changed at its third
+ * compile under the gate's load */
 static void pend_kernel(BackendRec *be, const KIn &kin, const sk_expr *x, const Policy &pol, const std::string &device, const std::string &key, const std::string &path, bool disk, const std::string &what)
 {
+	{
+		std::lock_guard<std::mutex> lk(g_kcost_mu);
+		g_kcost[key] = KCost();   /* (k 0: kept) */
+	}
 	Pending e;
 	e.be = be; e.x = const_cast<sk_expr *>(x); e.kin = kin; e.pol = pol; e.device = device; e.key = key; e.path = path; e.disk = disk; e.what = "fusion: kernel " + what;
 	pend(std::move(e));
 }
 static void pend_attention(BackendRec *be, const Policy &pol, const sk_expr *x, const int64_t (&d)[3][4], const std::string &device, const std::string &key, const std::string &path, bool disk)
 {
+	{
+		std::lock_guard<std::mutex> lk(g_acost_mu);
+		if (g_acost.size() >= 4096) g_acost.clear();
+		g_acost[key] = ACost();   /* (no times: the backend's) */
+	}
 	Pending e;
 	e.attention = true; e.be = be; e.x = const_cast<sk_expr *>(x); memcpy(e.d, d, sizeof e.d); e.pol = pol; e.device = device; e.key = key; e.path = path; e.disk = disk; e.what = "attention";
 	pend(std::move(e));
@@ -2594,7 +2626,7 @@ int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
 		auto t0 = std::chrono::steady_clock::now();
 		std::string fail_at;
 		/* (item ii: as kernel_cost_declines(): under load not tried, the backend's kept, and the measurement marked to be timed when no run is live) */
-		if (runs_live.load() != 0) { pend_attention(be, policy_of_prog(p), x, d, device, key, path, disk); return 0; }
+		if (!quiet_wait()) { pend_attention(be, policy_of_prog(p), x, d, device, key, path, disk); return 0; }
 		const uint64_t starts0 = run_starts.load();
 		tl_measuring = true;
 		c = attention_measure(be, policy_of_prog(p), x, d[0], d[1], d[2], device, fail_at);
@@ -2687,7 +2719,7 @@ bool kernel_cost_declines(BackendRec *be, const sk_program *p, uint32_t i, const
 		 * which retime_one() does when no run is live */
 		KIn kin;
 		if (!kin_of(p, i, x, kin, fail_at)) c = KCost();
-		else if (runs_live.load() != 0) {
+		else if (!quiet_wait()) {
 			pend_kernel(be, kin, x, policy_of_prog(p), device, key, path, disk, kgen::kernel_id(s) + " at " + std::to_string(rows) + " rows");
 			return false;
 		} else {
@@ -2714,8 +2746,9 @@ bool kernel_cost_declines(BackendRec *be, const sk_program *p, uint32_t i, const
 	return true;
 }
 
-/* (compiler 4, item ii) one measurement refused under load timed now, if no run is live (the compile thread, idle): kept as any other (memory and
- * disk), so later formations, and the next processes, use it. One whose time a run disturbed waits for the next quiet moment. True while any wait */
+/* (compiler 4, item ii) one measurement refused under load timed now, if no run is live (the compile thread, idle): kept on disk only, for the next
+ * processes (this one keeps the default it answered with: the first answer per key per process wins, pend_kernel()). One whose time a run disturbed
+ * waits for the next quiet moment. True while any wait */
 bool retime_one()
 {
 	Pending e;
@@ -2747,12 +2780,8 @@ bool retime_one()
 		fprintf(stderr, "%s on %s timed when no run was live, in %.1f ms: %s\n", e.what.c_str(), e.device.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
 			e.attention ? (std::to_string(ac.t[0]) + " us the backend's, " + std::to_string(ac.t[1]) + " flashAttention, " + std::to_string(ac.t[2]) + " flashDecoding").c_str()
 			            : (std::to_string(kc.k) + " us, its operations " + std::to_string(kc.d) + (kc.k > 0 && !kcost_faster(kc) ? ": not formed from now on" : "")).c_str());
-	if (e.attention) acost_keep(e.key, e.path, ac, e.disk);
-	else {
-		kcost_keep(e.key, e.path, kc, e.disk);
-		std::lock_guard<std::mutex> lk(g_kcost_mu);
-		g_kcost[e.key] = kc;
-	}
+	if (e.attention) acost_keep(e.key, e.path, ac, e.disk, false);   /* (the disk only: this process keeps the default it answered with, pend_kernel()) */
+	else kcost_keep(e.key, e.path, kc, e.disk);
 	sk_context *ctx = e.x->ctx;
 	release(e.x);
 	if (ctx) sk_context_release(ctx);
@@ -3953,7 +3982,7 @@ void hits_clear(sk_graph *g)
 sk_status prepare(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, RunPrep &rp)
 {
 	if (prepare_hit(g, inputs, ninputs, req, rp)) return SK_OK;
-	struct Compiling { const sk_graph *was; Compiling(const sk_graph *g) : was(tl_compiling) { tl_compiling = g; } ~Compiling() { tl_compiling = was; } } compiling(g);
+	struct Compiling { const sk_graph *was; Compiling(const sk_graph *g) : was(tl_compiling) { if (!was) tl_compile_t0 = std::chrono::steady_clock::now(); tl_compiling = g; } ~Compiling() { tl_compiling = was; } } compiling(g);
 	std::lock_guard<std::recursive_mutex> lock(g->mu);
 	if (prepare_hit(g, inputs, ninputs, req, rp)) return SK_OK;   /* (another thread compiled it while this one waited for the lock: one compile per shape) */
 	rp.g = g;

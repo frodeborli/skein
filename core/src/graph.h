@@ -416,6 +416,7 @@ extern std::atomic<uint64_t> settings_gen;
 /* (compiler 4, item ii) runs started and not yet freed in this process (run.cpp: run_start() to job_free()), and runs started: a kernel timed while
  * either moved was timed beside other work and does not choose a lowering (kernel_cost_declines()) */
 extern std::atomic<int64_t> runs_live;
+extern thread_local bool tl_compile_thread;   /* (compiler 4) libskein's compile thread: a measurement there may wait for a quiet moment (quiet_wait()) */
 extern std::atomic<uint64_t> run_starts;
 /* (compiler 4, item ii) this thread is timing a kernel or an attention (kernel_measure(), attention_measure()): the runs it starts are the measurement's
  * own, not other work beside it (run_start() counts them in neither) */

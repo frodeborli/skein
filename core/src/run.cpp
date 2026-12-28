@@ -2083,6 +2083,7 @@ static sk_status ready_runs(sk_graph *g, sk_job *j, bool runs)
 
 void compile_loop()
 {
+	sk::tl_compile_thread = true;
 	for (;;) {
 		std::shared_ptr<sk::CompileTask> t;
 		{
