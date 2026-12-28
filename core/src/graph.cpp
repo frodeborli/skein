@@ -4100,6 +4100,22 @@ extern "C" SK_API void *sk_residency_charge(uint64_t token, const void *key)
 	list->v.push_back(*c);
 	return c;
 }
+std::mutex res_lists_mu;
+std::vector<std::weak_ptr<ResCharges>> res_lists;
+void residency_register_list(const std::shared_ptr<ResCharges> &l) { std::lock_guard<std::mutex> g(res_lists_mu); res_lists.push_back(l); }
+extern "C" SK_API size_t sk_residency_giveback(const void **keys, size_t cap)
+{
+	size_t n = 0;
+	std::lock_guard<std::mutex> g(res_lists_mu);
+	for (size_t i = 0; i < res_lists.size();) {
+		auto l = res_lists[i].lock();
+		if (!l) { res_lists.erase(res_lists.begin() + (long)i); continue; }
+		std::lock_guard<std::mutex> ll(l->mu);
+		for (auto &w : l->v) if (auto c = w.lock()) if (c->alive && c->give_back.exchange(false) && n < cap) keys[n++] = c->key;
+		i++;
+	}
+	return n;
+}
 extern "C" SK_API void sk_residency_release(void *charge)
 {
 	auto *c = (std::shared_ptr<ResCharge> *)charge;

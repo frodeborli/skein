@@ -752,6 +752,10 @@ typedef struct sk_residency {
  * frees it, it is one atomic subtraction. NULL: the token is gone (nothing to count) */
 SK_API void *sk_residency_charge(uint64_t token, const void *key);   /* key: the tensor's data address on the device (the address a graph's state row names it by) */
 SK_API void sk_residency_release(void *charge);
+/* (residency) A compile ran out of device memory and the project asked for promoted tensors back (they take the room before any model's weights move): the device
+ * addresses (the `key` given to sk_residency_charge) of those to put back on the host, each handed out once. The owner does it on its own thread, then
+ * runs again what failed. libskein never calls the owner: a compile may be on its compile thread */
+SK_API size_t sk_residency_giveback(const void **keys, size_t cap);
 SK_API size_t sk_residency_take(sk_context *ctx, const DLManagedTensorVersioned *const *tensors, size_t n, sk_residency *out);
 SK_API sk_status sk_tensor_ready(sk_context *ctx, const DLManagedTensorVersioned *t, sk_waitable *out);
 

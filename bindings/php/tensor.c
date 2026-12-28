@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /* Tensors at the boundary: ext-buffers Tensors as DLPack (captured, or borrowed for a call), DLPack results as Tensors, operands. */
 #include <time.h>
+#include "zend_weakrefs.h"
 #include "php_skein.h"
 #include "zend_exceptions.h"
 #include "zend_interfaces.h"
@@ -454,8 +455,18 @@ extern zend_object *(*ps_device_object)(const DLDevice *d);
 #define RES_PENDING 16
 static zend_object *res_pending[RES_PENDING];
 
+static HashTable res_promoted;   /* the Tensors made resident, weakly (by the engine's weak references: gone with the object) */
+static bool res_promoted_on;
+
 void ps_residency_rshutdown(void)
 {
+	if (res_promoted_on) {
+		zval *z;
+		zend_hash_internal_pointer_reset(&res_promoted);
+		while ((z = zend_hash_get_current_data(&res_promoted))) { zend_weakrefs_hash_del(&res_promoted, Z_PTR_P(z)); zend_hash_internal_pointer_reset(&res_promoted); }
+		zend_hash_destroy(&res_promoted);
+		res_promoted_on = false;
+	}
 	for (int i = 0; i < RES_PENDING; i++) if (res_pending[i]) { OBJ_RELEASE(res_pending[i]); res_pending[i] = NULL; }
 }
 
@@ -490,6 +501,10 @@ void ps_tensor_promote(zend_object *tensor, const sk_residency *res)
 		buffers_tensor_info ti;
 		if (buffers_tensor_get_info(tensor, &ti) == FAILURE) { zend_clear_exception(); OBJ_RELEASE(there); return; }
 		void *charge = sk_residency_charge(res->token, ti.data);
+		if (charge) {
+			if (!res_promoted_on) { zend_hash_init(&res_promoted, 8, NULL, NULL, 0); res_promoted_on = true; }
+			zend_weakrefs_hash_add_ptr(&res_promoted, tensor, tensor);
+		}
 		if (charge && buffers_buffer_on_release(ti.buffer, sk_residency_release, charge) == FAILURE) {
 			zend_clear_exception();
 			sk_residency_release(charge);
@@ -703,4 +718,32 @@ bool ps_type_of(zval *operand, int *dtype, int *ndim, int64_t *dims)
 		return true;
 	}
 	return false;
+}
+
+/* (residency) a compile ran out of device memory and libskein asked for promoted tensors back (sk_residency_giveback): each goes back to host memory, on this
+ * thread. True if any was asked for: the run that failed is worth making again */
+bool ps_residency_giveback(void)
+{
+	const void *keys[64];
+	size_t n = sk_residency_giveback(keys, 64);
+	zend_object *back[64];
+	size_t nb = 0;
+	zval *z;
+
+	if (!n || !res_promoted_on) return false;
+	ZEND_HASH_FOREACH_VAL(&res_promoted, z) {
+		zend_object *t = Z_PTR_P(z);
+		buffers_tensor_info ti;
+		if (nb >= 64) break;
+		if (buffers_tensor_get_info(t, &ti) == FAILURE) { zend_clear_exception(); continue; }
+		for (size_t i = 0; i < n; i++) if ((const void *)ti.data == keys[i]) { back[nb++] = t; break; }
+	} ZEND_HASH_FOREACH_END();
+	for (size_t i = 0; i < nb; i++) {
+		zend_object *host = buffers_tensor_to(back[i], buffers_cpu_device());
+		if (!host) { zend_clear_exception(); continue; }
+		(void)buffers_tensor_rehome(back[i], host);
+		OBJ_RELEASE(host);
+		zend_weakrefs_hash_del(&res_promoted, back[i]);
+	}
+	return nb > 0;
 }

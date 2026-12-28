@@ -397,11 +397,13 @@ sk_status project_compile_failed(sk_graph *g, sk_status st);   /* a plan that di
 /* (residency) a run of a plan on a device: where it ran and what it was bound to (graph.cpp's ledger) */
 /* (residency) a tensor made resident on a device and counted against its project until its storage is freed: key is its data address on the device (the
  * address a graph's state row names it by: a live row counts it already) */
-struct ResCharge { uint64_t bytes; const void *key; std::atomic<bool> alive{ true }; };
+struct ResCharge { uint64_t bytes; const void *key; std::atomic<bool> alive{ true }, give_back{ false }; };   /* give_back: a compile ran out of memory: the owner is asked to put it back on the host */
 struct ResCharges { std::mutex mu; std::vector<std::weak_ptr<ResCharge>> v; };   /* per project and physical device */
 struct ResSite { sk_context *ctx; const sk_graph *g; const void *plan; uint64_t run; DLDevice dev; std::string target; uint64_t run_ns; };
 void residency_note(const ResSite &s, const DLManagedTensorVersioned *const *ins, size_t nin, const DLManagedTensorVersioned *const *outs, size_t nout);
 bool device_of_name(const std::string &name, DLDevice *out);
+size_t residency_mark_giveback(struct sk_project *p);   /* (project.cpp) marks every live promoted tensor of the project to be given back; how many are live */
+void residency_register_list(const std::shared_ptr<ResCharges> &l);
 SK_API uint64_t residency_room(uint64_t cap, uint64_t weights, uint64_t state, const std::map<const void *, uint64_t> &rows, const std::vector<std::pair<const void *, uint64_t>> &charges);   /* (the arithmetic of the room, tests/core/residency_room.cpp) */
 uint64_t project_promote_room(const sk_graph *g, const std::string &target, std::shared_ptr<ResCharges> *list);   /* (residency) what a host tensor made resident on a device may take under the project's budget */
 bool project_make_room(sk_graph *g);       /* a compile ran out of device memory: an idle model's weights moved off a device (false: none) */

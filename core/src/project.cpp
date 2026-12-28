@@ -535,6 +535,19 @@ struct Held { uint64_t weights = 0, state = 0, working = 0, running = 0; std::ma
 	struct Who { std::string name; int rank; int running; uint64_t weights = 0, state = 0, working = 0; bool resident = true; };
 	std::vector<Who> who; };
 
+static size_t residency_mark_giveback_locked(sk_project *p)
+{
+	size_t live = 0;
+	for (auto &d : p->promoted) {
+		std::lock_guard<std::mutex> ll(d.second->mu);
+		for (auto &w : d.second->v) if (auto c = w.lock()) if (c->alive) {
+			if (!c->give_back.exchange(true)) { sk_project::Away a; a.bytes = c->bytes; a.phys = d.first; p->st_away[c->key] = a; }   /* (a graph's state row that names it no longer counts it: it is on its way to the host) */
+			live++;
+		}
+	}
+	return live;
+}
+
 Held held_on(sk_project *p, const std::string &phys, const sk_graph *self)
 {
 	Held h;
@@ -967,6 +980,7 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 					can_wait = true;
 					break;
 				}
+				residency_mark_giveback_locked(p);   /* (tensors made resident on the device come back to the host: the owner is asked, and the call that is refused here is made again on its thread) */
 				std::string name = h.name;
 				refuse_msg = "'" + name + "' does not fit on " + e.second.device + " in this project: it keeps " + gb(w + s)
 					+ " there (weights " + gb(w) + (s ? ", state " + gb(s) : std::string()) + "; working memory, " + gb(e.second.working) + ", is temporary and not counted), and the project allows "
@@ -1221,9 +1235,20 @@ void project_placed(const sk_graph *g, const std::shared_ptr<Compiled> &c)
 	p->placed[g] = c;
 }
 
+
+size_t residency_mark_giveback(sk_project *p)
+{
+	std::lock_guard<std::mutex> l(p->mu);
+	return residency_mark_giveback_locked(p);
+}
+
 bool project_make_room(sk_graph *g)
 {
 	sk_project *p = project_of(g);
+	/* (residency) the tensors made resident on a device come back first: a copy of what the owner holds on the host, cheaper than any model's weights. This may
+	 * be libskein's compile thread: nothing is moved here, the owner is asked (sk_residency_giveback) and the run that failed is made again on its thread; this
+	 * attempt is refused */
+	if (residency_mark_giveback(p)) return false;
 	if (!p->scheduled() && !p->budgets.load()) return false;
 	refresh(p);
 	Candidate best;
@@ -1639,6 +1664,21 @@ std::string project_caps(const sk_graph *g)
  * The budget was checked only when a run took its lease, after the compile: ggml had allocated a plan's weights by then, and a model that did
  * not fit its budget took the device's memory past it until it was refused (lw1, a GPU shared with a production service: 28.6 GB asked for
  * under a 6 GB budget). No graph, no project budget, a device the project does not list: UINT64_MAX */
+/* (residency) the bytes of tensors made resident on a physical device that no live graph's state row names (those a row names are in h.state already) */
+static uint64_t promoted_uncounted(sk_project *p, const std::string &phys, const Held &h)
+{
+	auto it = p->promoted.find(phys);
+	if (it == p->promoted.end()) return 0;
+	std::vector<std::pair<const void *, uint64_t>> charges;
+	{
+		std::lock_guard<std::mutex> ll(it->second->mu);
+		for (auto &w : it->second->v) if (auto c = w.lock()) if (c->alive) charges.push_back({ c->key, c->bytes });
+	}
+	uint64_t n = 0;
+	for (const auto &c : charges) if (!h.st.count(c.first)) n += c.second;
+	return n;
+}
+
 extern thread_local const sk_graph *tl_compiling;
 uint64_t device_memory_left_api(const char *backend, const char *device)
 {
@@ -1656,7 +1696,7 @@ uint64_t device_memory_left_api(const char *backend, const char *device)
 	std::lock_guard<std::mutex> l(p->mu);
 	uint64_t cap = p->cap(phys);
 	Held h = held_on(p, phys, nullptr);
-	uint64_t held = h.weights + h.state;   /* (memory limits are guidance: what stays; the working memory of the graphs is temporary) */
+	uint64_t held = h.weights + h.state + promoted_uncounted(p, phys, h);   /* (memory limits are guidance: what stays; the working memory of the graphs is temporary; the promoted tensors of graphs that are gone stay too) */
 	return held >= cap ? 0 : cap - held;
 }
 
@@ -1671,7 +1711,7 @@ uint64_t project_promote_room(const sk_graph *g, const std::string &target, std:
 		for (const auto &d : p->devs) if (d.target == target) { phys = d.phys; break; }
 		if (phys.empty()) return UINT64_MAX;
 		auto &c = p->promoted[phys];
-		if (!c) c = std::make_shared<ResCharges>();
+		if (!c) { c = std::make_shared<ResCharges>(); residency_register_list(c); }
 		*list = c;
 		if (!p->budgets.load() || p->cap(phys) == UINT64_MAX) return UINT64_MAX;
 	}

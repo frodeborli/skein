@@ -352,7 +352,7 @@ static bool run_wait(sk_graph *g, const sk_binding *b, size_t n, sk_run_options 
 /* Runs graph g for the requested outputs (names[nreq]); values[i] is what the caller sees as output i (an Expression or a Tensor, for
  * aliasing: an output that is a Tensor, or an Input, is returned as that very object). into: destinations (computeInto) or NULL.
  * single: return the one result instead of a list. */
-static void run_graph(sk_graph *g, HashTable *bindings, const char **names, zval *values, uint32_t nreq, zend_object **into, bool single, zval *return_value)
+static void run_graph_once(sk_graph *g, HashTable *bindings, const char **names, zval *values, uint32_t nreq, zend_object **into, bool single, zval *return_value)
 {
 	run_inputs ri;
 	sk_run_options o;
@@ -482,6 +482,18 @@ out:
 	if (withp) zend_array_release(withp);
 	if (dst) efree(dst);
 	if (dstp) efree(dstp);
+}
+
+extern zend_class_entry *ps_ce_does_not_fit;
+/* A run that does not fit its device (its compile ran out of memory, on this thread or libskein's compile thread: a fiber's) is made again once if tensors made
+ * resident on the device were asked back meanwhile (project_make_room marked them; they go back to the host here, on this thread) */
+static void run_graph(sk_graph *g, HashTable *bindings, const char **names, zval *values, uint32_t nreq, zend_object **into, bool single, zval *return_value)
+{
+	run_graph_once(g, bindings, names, values, nreq, into, single, return_value);
+	if (EG(exception) && instanceof_function(EG(exception)->ce, ps_ce_does_not_fit) && ps_residency_giveback()) {
+		zend_clear_exception();
+		run_graph_once(g, bindings, names, values, nreq, into, single, return_value);
+	}
 }
 
 /* ---- recipes run by a project (Skein\Project: compute(), computeInto(); Graph::compute() and Expression::compute() are the default project's) ---- */
