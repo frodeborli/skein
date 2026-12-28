@@ -343,10 +343,42 @@ t('round 91: on ggml flash attention reads the positions in use rounded up to 25
     $prompt = array_map(fn($i) => 1 + ($i * 7) % 13, range(1, 250));
     $ref = new Skein\models\Generator(mload($dir, 'reference'), 600, ['backend' => 'reference']);
     $want = iterator_to_array($ref->generate($prompt, 270), false);   // (to position 520)
+    // (the slots case with Float32 states, chosen: this test is about attention_length, and the slot pools' default Float16 states round them at
+    // about 2e-5 in the logits (the test below), more than the reference's top two are apart at one of these steps: its token flipped on the 3090)
     foreach ([[null, []], [2, []], [null, ['attention_length' => 'full']]] as [$slots, $o]) {
-        $g = new Skein\models\Generator(mload($dir, 'ggml', slots: $slots), 600, ['backend' => 'ggml'] + $o);
+        $m = mload($dir, 'ggml', slots: $slots);
+        $g = new Skein\models\Generator($slots === null ? $m : $m->withStateDtype(DType::Float32), 600, ['backend' => 'ggml'] + $o);
         check(iterator_to_array($g->generate($prompt, 270), false) === $want, 'the reference\'s tokens, slots ' . var_export($slots, true) . ' ' . json_encode($o));
     }
+});
+
+t('models (regression): a slot pool\'s logits against one sequence\'s on ggml, the same tokens one at a time: with Float32 states chosen (withStateDtype(), which the Generator keeps for its slot pools), within 4x one sequence\'s own difference from the reference (about 5e-7); with the default Float16 states (the model\'s numerics are not exact there), within 2x the Float16 rounding measured on black (2.03e-5). Round 91\'s slots case had the default Float16 states and its token 198, where the reference\'s top two are 2.5e-5 apart, flipped on the 3090', function () {
+    if (!isset(Skein\backends()['ggml'])) return;
+    $dir = __DIR__ . '/data/qwen3_5-tiny';
+    $toks = array_map(fn($i) => 1 + ($i * 7) % 13, range(1, 300));
+    /* the logits after each token: one sequence through step(), a slot pool's sequence through the Generator's own slot runs (one token a run) */
+    $one = function (Skein\models\Generator $g) use ($toks) { $r = []; foreach ($toks as $t) { $g->step($t, true); $r[] = flat($g->logits()); } return $r; };
+    $slot = fn(Skein\models\Generator $g) => Closure::bind(function () use ($toks) {
+        [$s] = $this->acquireSlots(1);
+        $seq = (object)['position' => 0, 'slotT' => self::scalar($s), 'posT' => self::scalar(0), 'nextT' => self::scalar(0), 'topV' => null, 'topI' => null, 'logitsT' => null, 'into' => []];
+        $r = [];
+        foreach ($toks as $t) { $this->runInSlot($seq, [$t], 'logits'); $r[] = flat($seq->logitsT); }
+        $this->releaseSlots([$s]);
+        return $r;
+    }, $g, Skein\models\Generator::class)();
+    $diff = function (array $a, array $b) { $d = 0.0; foreach ($a as $i => $row) foreach ($row as $j => $v) $d = max($d, abs($v - $b[$i][$j])); return $d; };
+    $state = fn(Skein\models\Generator $g) => (new ReflectionProperty($g, 'model'))->getValue($g)->stateDtype()->name;
+    $ref = $one(new Skein\models\Generator(mload($dir, 'reference'), 400, ['backend' => 'reference']));
+    $flat = $one(new Skein\models\Generator(mload($dir, 'ggml'), 400, ['backend' => 'ggml']));
+    $own = max($diff($flat, $ref), 1e-7);
+    $g32 = new Skein\models\Generator(mload($dir, 'ggml', slots: 2)->withStateDtype(DType::Float32), 400, ['backend' => 'ggml']);
+    $g16 = new Skein\models\Generator(mload($dir, 'ggml', slots: 2), 400, ['backend' => 'ggml']);
+    check($state($g32) === 'Float32' && $state($g16) === 'Float16', 'states: chosen ' . $state($g32) . ', default ' . $state($g16));
+    $d32 = $diff($slot($g32), $flat);
+    $d16 = $diff($slot($g16), $flat);
+    printf("     (one sequence %.2e from the reference; a slot, Float32 states %.2e, Float16 states %.2e from one sequence)\n", $own, $d32, $d16);
+    check($d32 <= 4 * $own, sprintf('Float32 states: %.2e from one sequence (one sequence %.2e from the reference)', $d32, $own));
+    check($d16 <= 2 * 2.03e-5, sprintf('Float16 states: %.2e from one sequence', $d16));
 });
 
 t('generator: generateBatch() (round 98) runs sequences in step: each sequence\'s tokens are those of generate() in a slot of its own, for prompts of different lengths, with a stop token that ends some sequences early, and for more tokens than the device loop queues ahead; it needs slots, enough of them, and is greedy', function () {

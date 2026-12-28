@@ -266,7 +266,8 @@ final class Generator
         // One sequence without slots stays Float32: ggml's path casts its state at every step there (measured, cleanup 8d, Qwen3.5-0.8B BF16 on black,
         // one sequence, 128 tokens, median of 5: ggml-cuda 366.7 tok/s Float32 against 339.1 Float16, ggml-cpu 19.0 against 17.9; with 2 slots
         // 325.3 against 324.4 and 18.6 against 18.5)
-        if ($stateAt !== null && $model->setting('slots') !== null && $model->stateDtype() === DType::Float32) $model = $model->withStateDtype($model->stateDtypeFor($stateAt));
+        // An explicit withStateDtype() is kept, Float32 too: the user's choice beats the default, as PyTorch keeps a dtype it is given
+        if ($stateAt !== null && $model->setting('slots') !== null && !$model->stateDtypeChosen()) $model = $model->withStateDtype($model->stateDtypeFor($stateAt));
         $this->model = $model;
         $this->embedInGraph = $options['embedInGraph'] ?? true;
         if (!$this->embedInGraph) {

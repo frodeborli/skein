@@ -209,18 +209,28 @@ abstract class CausalLM
      */
     protected DType $stateDtype = DType::Float32;
 
+    /** whether withStateDtype() chose the states' dtype: a choice the Generator keeps (else it applies stateDtypeFor() to slot pools) */
+    protected bool $stateDtypeChosen = false;
+
     /** the dtype of the recurrent states (Float32 unless withStateDtype() made this copy) */
     public function stateDtype(): DType
     {
         return $this->stateDtype;
     }
 
-    /** a copy whose recurrent states are held in $dt (Float32 or Float16) */
+    /** whether the recurrent states' dtype was chosen by withStateDtype() (Float32 by choice is kept; by default it may become Float16) */
+    public function stateDtypeChosen(): bool
+    {
+        return $this->stateDtypeChosen;
+    }
+
+    /** a copy whose recurrent states are held in $dt (Float32 or Float16): the user's choice, which a Generator keeps for its slot pools too */
     public function withStateDtype(DType $dt): static
     {
         if ($dt !== DType::Float32 && $dt !== DType::Float16) throw new \ValueError("the recurrent states are Float32 or Float16, not {$dt->name}");
         $c = clone $this;
         $c->stateDtype = $dt;
+        $c->stateDtypeChosen = true;
         return $c;
     }
 
