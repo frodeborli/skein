@@ -507,6 +507,9 @@ static bool autocast_values(const std::vector<sk_expr *> &roots, std::vector<sk_
 		sk_expr *&c = casts[{ v, dt }];
 		if (c) return c;
 		sk_expr *made = nullptr;
+		/* (a widening of a value of that dtype, a BFloat16 weight cast to Float32 as written: that value itself, exactly; a cast of the widening was a
+		 * copy of the weight, which the placement counted as weights of their own) */
+		if (!SKOP_IS_NAMED(v->op) && v->op == SKOP_CAST && v->n == 1 && v->in[0]->t.dtype == dt && v->t.dtype == SK_FLOAT32) { made = retain(v->in[0]); casts[{ v, dt }] = made; return made; }
 		if (moves(v) && floaty(v->in[0]->t.dtype) && pushed(v, dt)) {
 			sk_expr *in0 = cast_to(v->in[0], dt);
 			if (!in0) return nullptr;
