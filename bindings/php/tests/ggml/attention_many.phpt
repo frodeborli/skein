@@ -88,8 +88,9 @@ foreach ([[true, true, true, true, 0], [true, false, false, false, 0], [false, t
         }
     }
 echo $bad ? "$bad of $n attention cases out of tolerance" . vis_seed() . "\n" : "every attention case within the contract\n";
-/* (head dimensions 32, 48 and 160 are not claimed: ggml's flash attention, which the other devices run, has no kernels for them; they ran as the decomposition) */
-$claimed = count(array_filter($cases, fn($c) => in_array($c[5], [40, 64, 80, 96, 128], true)));
+/* (compiler 4) every case: head dimensions ggml's flash attention lacks (32, 48, 160) are claimed where the plugin's own kernel takes them (ggml-cuda,
+ * 64 queries or more: every case here); they ran as the decomposition before (attention_head_sizes.phpt) */
+$claimed = count($cases);
 echo 'own nodes: ', $own === $claimed * count($targets) ? 1 : "$own of " . $claimed * count($targets), "\n";
 ?>
 --EXPECT--

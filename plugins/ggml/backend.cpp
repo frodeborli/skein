@@ -5622,7 +5622,7 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 		if (!is_floatish(s.dtype)) NOC("softmax of an integer");
 		return true;
 	}
-	case SKOP_ATTENTION:
+	case SKOP_ATTENTION: {
 		if (s.noperands > 4) NOC("attention with sinks: its decomposition (attention_kv takes them)");
 		if (s.noperands > 3) {   /* (round 86) a boolean mask, made additive (0 or -inf) and Float16 in the graph: numpy's broadcasting to [B, H, Tq, S] */
 			const sk_step &m = p->steps[s.operands[3]];
@@ -5635,9 +5635,24 @@ bool claims_step(const sk_program *p, uint32_t i, char *why, size_t n)
 			}
 		}
 		for (int j = 0; j < 3; j++) for (int a = 0; a < 4; a++) if (dim(s.operands[j], a) < 0) NOC("attention: unknown dimensions");
-		if (!fa_head(dim(s.operands[1], 3))) NOC("attention: a head dimension of %lld (ggml-cuda's flash attention has 40, 64, 72, 80, 96, 112, 128, 192, 256, 320, 512, 576)", (long long)dim(s.operands[1], 3));
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		/* (compiler 4) a head dimension ggml's flash attention lacks (32, 48) but the plugin's own kernel has, on ggml-cuda, where the translation
+		 * takes that kernel (SKOP_ATTENTION's vis_path: no mask, no soft cap, 64 queries or more, causal with keys at least the queries). Refused, a
+		 * training step at heads of 32 ran the forward as its decomposition, its q, k and v copied and widened: 5 copies a layer, 30 % slower */
+		/* (the device the program is for; one that names none: any ggml-cuda. Placed elsewhere, the translation's scores, softmax and product
+		 * compute it, as for any head size ggml's flash attention lacks) */
+		const int ad = p->device ? dev_by_name(p->device) : -1;
+		bool any_cuda = false;
+		for (const Dev &dv : devs) any_cuda = any_cuda || dv.cuda;
+		const bool own_attn = (ad >= 0 ? devs[ad].cuda : any_cuda) && own_kernels && s.noperands == 3 && attr_f(s, "softcap", 0.0) == 0 && dim(s.operands[0], 2) >= 64
+			&& dim(s.operands[2], 3) == dim(s.operands[0], 3) && skein_vision_attention_has(dim(s.operands[2], 3)) && (!attr_i(s, "causal", 0) || dim(s.operands[1], 2) >= dim(s.operands[0], 2));
+#else
+		const bool own_attn = false;
+#endif
+		if (!own_attn && !fa_head(dim(s.operands[1], 3))) NOC("attention: a head dimension of %lld (ggml-cuda's flash attention has 40, 64, 72, 80, 96, 112, 128, 192, 256, 320, 512, 576; the plugin's own kernel 32 to 160 from 64 queries on)", (long long)dim(s.operands[1], 3));
 		if (attr_f(s, "softcap", 0.0) != 0 && dim(s.operands[1], 3) != 128 && dim(s.operands[1], 3) != 256 && dim(s.operands[1], 3) != 512) NOC("attention with a softcap and a head dimension of %lld (ggml-cuda's flash attention has the cap for 128, 256 and 512): the decomposition", (long long)dim(s.operands[1], 3));
 		return true;
+	}
 	case SKOP_ATTENTION_GRAD:   /* (widen round 5) q, k, v, dy: the scores again, ggml's softmax and SOFT_MAX_BACK, four products (named()) */
 		if (s.noperands > 4) NOC("attention_grad with a mask operand: its decomposition");
 		if (attr_f(s, "softcap", 0.0) != 0.0) NOC("attention_grad with a softcap (Gemma 2): its decomposition");
