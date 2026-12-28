@@ -562,6 +562,16 @@ static bool autocast_values(const std::vector<sk_expr *> &roots, std::vector<sk_
 		if (!changed) continue;
 		sk_expr *y = rebuild(x->ctx, x, ops);
 		if (!y) { ok = false; break; }
+		/* (a backward operation of the Float32 set whose result was written in the lower dtype: the gradient of a value stored so, rounded to it
+		 * as torch's is (the gradient of a BFloat16 tensor is BFloat16: autocast's cast back in its backward). Kept in Float32, cross_entropy's
+		 * gradient of BFloat16 logits was 0.0031 from the reference, cross_entropy_kernel.phpt) */
+		if (x->grad && cls == 2 && !x->results && x->t.dtype == low && y->t.dtype == SK_FLOAT32) {
+			Operand o[1]; o[0].e = y;
+			sk_expr *r = build(x->ctx, SKOP_CAST, o, 1, nullptr, 0, 0, low);
+			release(y);
+			if (!r) { ok = false; break; }
+			y = r;
+		}
 		memo[x] = y;
 		any = true;
 	}
