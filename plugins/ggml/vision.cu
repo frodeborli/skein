@@ -640,7 +640,7 @@ __global__ void vis_layer_norm(const float *x, float *y, const float *w, const f
 }
 
 /* the same for rows of at most 32 NV values: a lane's NV values read once and kept (the row is read from memory once, not three times) */
-template <int NV> __global__ void vis_layer_norm_kept(const float *x, float *y, const float *w, const float *b, int D, int64_t rows, float eps)
+template <int NV> __global__ void vis_layer_norm_kept(const float *x, float *y, const float *w, const float *b, int D, int64_t rows, float eps, nv_bfloat16 *y16, bool only)
 {
 	const int64_t row = (int64_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
 	if (row >= rows) return;
@@ -666,7 +666,8 @@ template <int NV> __global__ void vis_layer_norm_kept(const float *x, float *y, 
 		float r = v[j] * rstd;
 		if (w) r *= w[i];
 		if (b) r += b[i];
-		yr[i] = r;
+		if (y16) y16[row * D + i] = __float2bfloat16(r);
+		if (!only) yr[i] = r;
 	}
 }
 
@@ -755,7 +756,7 @@ __global__ void __launch_bounds__(256) vis_to_bf16(const float *x, nv_bfloat16 *
  * device, 512 or more, its 8 warps each a slice of the part's rows), its sum into part[p][col]; pass 2 the parts in order. The order depends on the
  * shape only (the same bits on every device); sums in Float64, rounded once. One pass of a block per 32 columns was 16 blocks for 512 columns: about
  * 80 us for 16 MB */
-__global__ void __launch_bounds__(256) vis_colsum(const float *x, double *part, int64_t n, int64_t c, int64_t P)
+__global__ void __launch_bounds__(256) vis_colsum(const float *x, double *part, int64_t n, int64_t c, int64_t P, nv_bfloat16 *y16)
 {
 	__shared__ double acc8[8][33];
 	const int lane = threadIdx.x & 31, g = threadIdx.x >> 5;
@@ -764,7 +765,8 @@ __global__ void __launch_bounds__(256) vis_colsum(const float *x, double *part, 
 	double acc = 0.0;
 	if (col < c) {
 		const int64_t per = (hi - lo + 7) / 8, r0 = lo + g * per, r1 = r0 + per < hi ? r0 + per : hi;
-		for (int64_t r = r0; r < r1; r++) acc += x[r * c + col];
+		if (y16) for (int64_t r = r0; r < r1; r++) { const float v = x[r * c + col]; acc += v; y16[r * c + col] = __float2bfloat16(v); }   /* (the products' copy of x, as vis_to_bf16 rounds) */
+		else for (int64_t r = r0; r < r1; r++) acc += x[r * c + col];
 	}
 	acc8[g][lane] = acc;
 	__syncthreads();
@@ -1698,10 +1700,11 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		const float *x = (const float *)t->src[0]->data, *w = op->weight ? (const float *)t->src[1]->data : nullptr, *b = op->bias ? (const float *)t->src[2]->data : nullptr;
 		const unsigned nb = (unsigned)((rows + 3) / 4);
 		float *y = (float *)t->data;
+		nv_bfloat16 *y16 = op->y16_src ? (nv_bfloat16 *)t->src[op->y16_src]->data : nullptr;   /* (compiler 4: the products' copy too; D <= 1280) */
 		const int D = (int)op->D;
-		if (D <= 320) vis_layer_norm_kept<10><<<nb, 128, 0, ctx->stream()>>>(x, y, w, b, D, rows, op->eps);
-		else if (D <= 640) vis_layer_norm_kept<20><<<nb, 128, 0, ctx->stream()>>>(x, y, w, b, D, rows, op->eps);
-		else if (D <= 1280) vis_layer_norm_kept<40><<<nb, 128, 0, ctx->stream()>>>(x, y, w, b, D, rows, op->eps);
+		if (D <= 320) vis_layer_norm_kept<10><<<nb, 128, 0, ctx->stream()>>>(x, y, w, b, D, rows, op->eps, y16, op->y16_only);
+		else if (D <= 640) vis_layer_norm_kept<20><<<nb, 128, 0, ctx->stream()>>>(x, y, w, b, D, rows, op->eps, y16, op->y16_only);
+		else if (D <= 1280) vis_layer_norm_kept<40><<<nb, 128, 0, ctx->stream()>>>(x, y, w, b, D, rows, op->eps, y16, op->y16_only);
 		else vis_layer_norm<<<nb, 128, 0, ctx->stream()>>>(x, y, w, b, D, rows, op->eps);
 		rc = 0;
 		break;
@@ -1744,12 +1747,13 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 			if (!scratch_parts(ctx->device, need, at) || !at[0]) { rc = 1; break; }
 			part = (double *)at[0];
 		}
-		vis_colsum<<<dim3((unsigned)((op->C + 31) / 32), (unsigned)P), 256, 0, ctx->stream()>>>((const float *)t->src[0]->data, part, op->N, op->C, P);
+		vis_colsum<<<dim3((unsigned)((op->C + 31) / 32), (unsigned)P), 256, 0, ctx->stream()>>>((const float *)t->src[0]->data, part, op->N, op->C, P, op->y16_src ? (nv_bfloat16 *)t->src[op->y16_src]->data : nullptr);
 		if (P > 1) vis_colsum_finish<<<(unsigned)((op->C + 255) / 256), 256, 0, ctx->stream()>>>(part, y, op->C, P);
 		rc = 0;
 		break;
 	}
 	case VIS_TO_BF16: {
+		if (op->filled) { rc = 0; break; }   /* (its producer or another reader of the value wrote it: fuse_bf16_casts()) */
 		const float *x = (const float *)t->src[0]->data;
 		const int vec = (uintptr_t)x % 16 == 0 && (uintptr_t)t->data % 8 == 0;
 		const int64_t n = op->N, threads = vec ? (n + 3) / 4 : n;

@@ -1292,6 +1292,7 @@ struct Plan {
 	                                                                     * beyond its results, and its own kernels' scratch */
 	int conv_implicit = 0, conv_staged = 0;  /* (round 99) the own convolutions by kernel: the implicit one, the staged columns and a product (g_plan_info) */
 	int matmul_views = 0;   /* (widen round 14) the products vision.cu's VIS_MATMUL computes (own_matmul()) */
+	int casts_fused = 0;   /* (compiler 4) the products' BFloat16 casts written by another node that passes over the value (fuse_bf16_casts()) */
 	int matmul_bf16_weights = 0;   /* (widen round 14) of those, the products of a weight the plan's optimizer updates, read as its BFloat16 copy (autocast) */
 	int conv_bf16 = 0;   /* (widen round 13) of those and the conv2d_grads, the ones whose Float32 operands are rounded to BFloat16 in the graph (autocast at 'medium') */
 	int vis_conv_kind = 0;                  /* option conv2d_kernel=gemm | implicit: the staged columns and cuBLAS's product, or the implicit kernel, whatever the shape */
@@ -7776,6 +7777,9 @@ struct BoundMark {
 	~BoundMark() { for (ggml_tensor *t : marked) t->data = nullptr; for (ggml_tensor *t : copies) t->op = GGML_OP_CONT; }
 };
 void g_units(void *, const sk_program *p, int32_t *unit_of);   /* (below; step_workspace's walk) */
+#ifdef SKEIN_GGML_CUDA_KERNELS
+static void fuse_bf16_casts(Plan *pl);
+#endif
 bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_t whylen)
 {
 	const auto t_start = std::chrono::steady_clock::now();
@@ -7969,6 +7973,9 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 		ggml_set_output(b);
 		ggml_build_forward_expand(pl->gf, b);
 	}
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	if (tr.cuda && pl->own_ops && !check) fuse_bf16_casts(pl);
+#endif
 	if (pl->step_ws) {   /* (widen round 12) step_workspace(): per step, the most memory of values that are no step's results (copies, index conversions, a
 		                  * lowering's intermediates) alive while its nodes run, as ggml's allocator lays them out (the device's alignment; an operation
 		                  * ggml computes in its operand's memory takes none of its own); and its own kernels' scratch. A step not made: UINT64_MAX */
@@ -8064,6 +8071,10 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 	if (getenv("SKEIN_GGML_NODES") && !check)   /* stderr: the nodes (debugging) */
 		for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) {
 			ggml_tensor *t = ggml_graph_node(pl->gf, k);
+			int vk = 0;   /* (an own vision op's kind, and each source's node number: whose bytes it reads) */
+			if (own_op(t)) for (const VisOp &x : pl->vis_ops) if ((const void *)&x == custom_params(t).userdata) vk = x.kind;
+			if (vk) fprintf(stderr, "vis%d ", vk);
+			for (int j = 0; j < GGML_MAX_SRC && t->src[j]; j++) for (int q = 0; q < k; q++) if (ggml_graph_node(pl->gf, q) == t->src[j]) { fprintf(stderr, "s%d=%d ", j, q); break; }
 			fprintf(stderr, "node %d %s %s [%lld %lld %lld %lld] <-", k, ggml_op_desc(t), ggml_type_name(t->type), (long long)t->ne[0], (long long)t->ne[1], (long long)t->ne[2], (long long)t->ne[3]);
 			for (int j = 0; j < GGML_MAX_SRC && t->src[j]; j++) fprintf(stderr, " %s:%s[%lld %lld %lld %lld]/%zu,%zu", ggml_op_desc(t->src[j]), ggml_type_name(t->src[j]->type), (long long)t->src[j]->ne[0], (long long)t->src[j]->ne[1], (long long)t->src[j]->ne[2], (long long)t->src[j]->ne[3], t->src[j]->nb[0], t->src[j]->nb[1]);
 			fprintf(stderr, "\n");
@@ -8451,6 +8462,90 @@ static void declare_pairs(Plan *pl)
 }
 
 
+
+#ifdef SKEIN_GGML_CUDA_KERNELS
+/* (compiler 4) A product's BFloat16 copy of a value (VIS_TO_BF16, own_matmul()'s to16) written by a node that passes over the value anyway: the
+ * column sum read of the same value (a bias's gradient: the residual stream's, gelu's and attention's gradients are summed and cast for two
+ * products each), else its producer, a layer_norm, whose result is otherwise read by the products only (then only the copy is written). The
+ * copy is the same rounding (to nearest even) as the cast's. The cast node stays the tensor of the copy: it reads nothing and is filled (not
+ * run); the writer takes it as a source (it is allocated before the writer and alive through its readers) and each reader of the copy takes the
+ * writer as a source (it runs after the copy is written), so every order the graph's later passes make respects both. A training step of the
+ * chess encoder: 100 of its 150 casts each step (the rest are of the weights). Torch's autocast: the cast is a kernel of its own too */
+static void fuse_bf16_casts(Plan *pl)
+{
+	ggml_cgraph *gf = pl->gf;
+	const int n = ggml_graph_n_nodes(gf);
+	std::unordered_map<const void *, VisOp *> vo;
+	for (VisOp &x : pl->vis_ops) vo[&x] = &x;
+	auto vis = [&](const ggml_tensor *t) -> VisOp * { if (!own_op(t)) return nullptr; auto it = vo.find(custom_params(t).userdata); return it == vo.end() ? nullptr : it->second; };
+	auto is_view = [](const ggml_tensor *t) { return t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE; };
+	auto base = [&](ggml_tensor *t) { while (t && is_view(t) && t->src[0]) t = t->src[0]; return t; };
+	std::unordered_map<const ggml_tensor *, std::vector<ggml_tensor *>> rd;   /* the nodes (not views) that read each node's bytes, through views */
+	for (int k = 0; k < n; k++) {
+		ggml_tensor *t = ggml_graph_node(gf, k);
+		if (is_view(t)) continue;
+		for (int j = 0; j < GGML_MAX_SRC; j++) if (t->src[j]) { auto &v = rd[base(t->src[j])]; if (v.empty() || v.back() != t) v.push_back(t); }
+	}
+	auto whole = [](const ggml_tensor *k, const ggml_tensor *p) {   /* k is all of p's bytes in p's order */
+		return ggml_is_contiguous(k) && ggml_nelements(k) == ggml_nelements(p) && (k == p || (k->view_src == p && k->view_offs == 0));
+	};
+	auto same = [](const ggml_tensor *a, const ggml_tensor *b) {   /* the same bytes in the same order: a part of a result of several (attention_grad's dq, dk, dv) too */
+		return ggml_is_contiguous(a) && ggml_is_contiguous(b) && ggml_nelements(a) == ggml_nelements(b) && a->type == b->type
+			&& (a->view_src ? a->view_src : a) == (b->view_src ? b->view_src : b) && (a->view_src ? a->view_offs : 0) == (b->view_src ? b->view_offs : 0);
+	};
+	auto free_slot = [](const ggml_tensor *t) { int j = GGML_MAX_SRC - 1; while (j >= 0 && !t->src[j]) j--; return j + 1 < GGML_MAX_SRC ? j + 1 : -1; };
+	bool changed = false;
+	for (int k = 0; k < n; k++) {
+		ggml_tensor *c = ggml_graph_node(gf, k);
+		VisOp *co = vis(c);
+		if (!co || co->kind != VIS_TO_BF16 || co->filled || (c->flags & GGML_TENSOR_FLAG_OUTPUT) || !c->src[0]) continue;
+		ggml_tensor *kv = c->src[0], *p = base(kv);
+		if (!ggml_is_contiguous(kv) || kv->type != GGML_TYPE_F32) continue;
+		ggml_tensor *w = nullptr;
+		VisOp *wo = nullptr;
+		for (ggml_tensor *r : rd[p]) {   /* a column sum of the value as it lies */
+			VisOp *ro = vis(r);
+			if (ro && ro->kind == VIS_COLSUM && !ro->y16_src && r->src[0] && same(r->src[0], kv)) { w = r; wo = ro; break; }
+		}
+		bool only = false;
+		if (!w) {   /* its producer */
+			VisOp *po = vis(p);
+			if (!po || po->kind != VIS_LAYER_NORM || po->y16_src || po->D > 1280 || !whole(kv, p)) continue;
+			w = p; wo = po;
+			only = !(p->flags & GGML_TENSOR_FLAG_OUTPUT);
+			for (ggml_tensor *r : rd[p]) only = only && r == c;
+		}
+		std::vector<ggml_tensor *> readers = rd[c];
+		bool room = free_slot(w) >= 0;
+		for (ggml_tensor *r : readers) room = room && (r == w || free_slot(r) >= 0);
+		if (!room) continue;
+		const int ws = free_slot(w);
+		w->src[ws] = c;
+		wo->y16_src = ws;
+		wo->y16_only = only;
+		for (ggml_tensor *r : readers) if (r != w) r->src[free_slot(r)] = w;
+		c->src[0] = nullptr;
+		co->filled = true;
+		for (ggml_tensor *r : readers) rd[w].push_back(r);
+		pl->casts_fused++;
+		changed = true;
+	}
+	if (!changed) return;
+	/* the nodes again in an order where each comes after its sources (the order they had, but for the new sources: a cast that now reads nothing
+	 * is moved before its writer) */
+	std::vector<ggml_tensor *> order;
+	std::unordered_set<const ggml_tensor *> in, done;
+	for (int k = 0; k < n; k++) in.insert(ggml_graph_node(gf, k));
+	std::function<void(ggml_tensor *)> put = [&](ggml_tensor *t) {
+		if (!in.count(t) || done.count(t)) return;
+		done.insert(t);
+		for (int j = 0; j < GGML_MAX_SRC; j++) if (t->src[j]) put(t->src[j]);
+		order.push_back(t);
+	};
+	for (int k = 0; k < n; k++) put(ggml_graph_node(gf, k));
+	for (int k = 0; k < n; k++) gf->nodes[k] = order[k];
+}
+#endif
 
 /* (compiler round 7) the results of a generated kernel of several results directly after their kernel's node, in their order (see
  * gen_holder_own): they read the kernel's node and its operands only, so that is an order of the graph wherever they were */
@@ -11327,14 +11422,14 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
 	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */
 	std::string k = "\"kernels\":{\"mmq_from\":{";
-	char b[256];
+	char b[512];   /* (compiler 4: 256 cut the conversions' line short of casts_fused) */
 	bool first = true;
 	for (auto &m : pl->mmq_from) { snprintf(b, sizeof b, "%s\"%s\":%lld", first ? "" : ",", ggml_type_name((ggml_type)m.first), (long long)m.second); k += b; first = false; }
 	snprintf(b, sizeof b, "},\"q2s_rows\":\"%lld:%lld\",\"q4k_mma_rows\":\"%lld:%lld\",\"awq_mmq_from\":%lld,\"quant_head\":%s,\"quant_head_sigmas\":%g,\"f16_sums\":%s,\"q4k_mma_sums\":\"%s\",", (long long)pl->q2s_from, (long long)pl->q2s_to, (long long)pl->mma_from, (long long)pl->mma_to,
 		(long long)pl->awq_mmq_from, pl->quant_head ? "true" : "false", (double)pl->quant_head_sigmas, pl->f16_sums ? "true" : "false", pl->q4k_ordered ? "ordered" : "atomic");
 	k += b;
-	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"matmul_views\":%d,\"matmul_bf16_weights\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
-		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->matmul_views, pl->matmul_bf16_weights, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
+	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"matmul_views\":%d,\"matmul_bf16_weights\":%d,\"casts_fused\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
+		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->matmul_views, pl->matmul_bf16_weights, pl->casts_fused, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
 	k += b;
 	snprintf(b, sizeof b, "\"tanh\":\"%s\",\"slots\":\"%d%d\",\"add_norm\":%s,\"run_graph\":%s,\"map_lookups\":%s,", pl->tanh_own_used ? "own" : "ggml", pl->conv_slots, pl->gdn_slots, pl->add_norm ? "true" : "false", pl->run_graph ? "true" : "false", pl->map_lookups ? "true" : "false");
 	k += b;

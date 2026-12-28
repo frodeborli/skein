@@ -51,6 +51,10 @@ struct VisOp {
 	/* (compiler 4) attention_grad: q, k, v and dy each as any view whose head dimension is contiguous: its strides in elements, of a batch, a head and a
 	 * row (sb, sh, sr; sb 0: the layout the flags above give). A slice of a fused qkv product split into heads is read where it lies */
 	int64_t lay[4][3] = {};
+	/* (compiler 4) a BFloat16 copy of the result (layer_norm) or of the operand (colsum), written into src[y16_src] (a VIS_TO_BF16 node of that value,
+	 * filled: its own pass is not run); y16_only: the Float32 result has no reader, only the copy is written */
+	int y16_src = 0;
+	bool y16_only = false, filled = false;
 	bool out_packed = false;   /* (compiler 4) attention_grad: dq, dk and dv the slices of one [B, rows, (Hq + 2 Hk) D] (q, k and v came so) */
 	bool v_scale = false;   /* (compiler 4) attention and its gradient: v staged in Float16 times a power of two that puts its largest magnitude in range */
 	/* attention_grad (the fused backward, widen round 7): srcs q [B, H, T, D], k and v [B, Hk, S, D], dy [B, H, T, D] (Float32, contiguous), causal or
