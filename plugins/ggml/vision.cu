@@ -1290,6 +1290,11 @@ int attention_grad(ggml_backend_cuda_context *ctx, const VisOp &o, const float *
 	AgLay *given[4] = { &a.lq, &a.lk, &a.lv, &a.ldy };
 	for (int j = 0; j < 4; j++) if (o.lay[j][0]) *given[j] = AgLay{ o.lay[j][0], o.lay[j][1], o.lay[j][2] };
 	a.ldq = lay(o.Hq, o.T, o.out_rows_first); a.ldk = a.ldv = lay(o.Hk, o.Sk, o.out_rows_first);
+	if (o.out_packed) {   /* (compiler 4) one [B, rows, (Hq + 2 Hk) D]: dq, then dk, then dv in each row */
+		const int64_t W = (o.Hq + 2 * o.Hk) * D;
+		a.ldq = a.ldk = a.ldv = AgLay{ o.T * W, D, W };
+		a.dk = out + o.Hq * D; a.dv = out + (o.Hq + o.Hk) * D;
+	}
 	size_t need[SCRATCH_SLOTS];
 	void *at[SCRATCH_SLOTS];
 	scratch_need(o, need);

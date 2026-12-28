@@ -51,6 +51,7 @@ struct VisOp {
 	/* (compiler 4) attention_grad: q, k, v and dy each as any view whose head dimension is contiguous: its strides in elements, of a batch, a head and a
 	 * row (sb, sh, sr; sb 0: the layout the flags above give). A slice of a fused qkv product split into heads is read where it lies */
 	int64_t lay[4][3] = {};
+	bool out_packed = false;   /* (compiler 4) attention_grad: dq, dk and dv the slices of one [B, rows, (Hq + 2 Hk) D] (q, k and v came so) */
 	bool v_scale = false;   /* (compiler 4) attention and its gradient: v staged in Float16 times a power of two that puts its largest magnitude in range */
 	/* attention_grad (the fused backward, widen round 7): srcs q [B, H, T, D], k and v [B, Hk, S, D], dy [B, H, T, D] (Float32, contiguous), causal or
 	 * no mask; the result one buffer [dq | dk | dv | lse and Dr [B, H, T] | [B, Hk, 64] (the largest |dy|, in pieces)] (Float32): the fields of attention, Sk the keys S */

@@ -2193,14 +2193,41 @@ struct Tr {
 		if (ggml_tensor *r = cuda && !ggml_is_contiguous(t) ? cont_transposed(t) : nullptr) return r;
 		return ggml_cont(g, t);
 	}
-#ifdef SKEIN_GGML_CUDA_KERNELS
-	/* (widen round 14) t, [B, heads, rows, D] in our order, as the permute (copied or not) of a Float32 [B, rows, heads, D]: that, contiguous (a
-	 * model's split into heads). nullptr: not such a permute */
-	/* (widen round 14) a permute's copy (permute() copies every permute that is not contiguous): the permuted view it copied, for a reader that takes
-	 * strided operands (the product of views) */
-	static ggml_tensor *uncopied(ggml_tensor *t) { return t && t->op == GGML_OP_CONT && (t->src[0]->op == GGML_OP_PERMUTE || t->src[0]->op == GGML_OP_TRANSPOSE) ? t->src[0] : t; }
-	/* (compiler 4) t, or the view a copy of t copied: an operand of attention's kernels read where it lies, its head dimension contiguous (Float32,
-	 * even strides: the kernels' two-value loads). lay: its strides in elements of a batch, a head and a row ([D, rows, heads, B] in ggml's order) */
+	/* (compiler 4) t, a reshape or copy of a view (through reshapes and copies), as a view of the view's bytes in t's shape where the strides allow
+	 * it (numpy's reshape without a copy: t's axes each one run of the view's axes merged, or a part of one); t itself where it is a view; else
+	 * nullptr. A copy of it is then not needed by a reader that takes the view (the concat of adjacent views) */
+	ggml_tensor *restrided(ggml_tensor *t)
+	{
+		ggml_tensor *x = t;
+		while (x->op == GGML_OP_RESHAPE || x->op == GGML_OP_CONT) x = x->src[0];
+		if (!x->view_src || x->type != t->type) return nullptr;
+		if (x == t) return t;
+		int64_t xn[4], xb[4], tn[4] = { t->ne[0], t->ne[1], t->ne[2], t->ne[3] }, tb[4];
+		int nx = 0;
+		for (int a = 0; a < 4; a++) if (x->ne[a] != 1) { xn[nx] = x->ne[a]; xb[nx] = (int64_t)x->nb[a]; nx++; }
+		int i = 0;
+		int64_t used = 1;   /* (of the view's axis i: the elements taken by t's axes so far, a factor of it) */
+		for (int a = 0; a < 4; a++) {
+			int64_t m = tn[a];
+			tb[a] = a ? tb[a - 1] * tn[a - 1] : (int64_t)ggml_type_size(t->type);
+			if (m == 1) continue;
+			if (i >= nx) return nullptr;
+			tb[a] = xb[i] * used;
+			while (m > 1) {
+				if (i >= nx) return nullptr;
+				const int64_t rem = xn[i] / used;
+				if (rem % m == 0) { used *= m; m = 1; }
+				else if (m % rem == 0) {   /* (this axis and the next, adjacent in memory) */
+					m /= rem;
+					if (i + 1 >= nx || xb[i + 1] != xb[i] * xn[i]) return nullptr;
+					i++; used = 1;
+				} else return nullptr;
+			}
+			if (used == xn[i]) { i++; used = 1; }
+		}
+		if (i != nx) return nullptr;
+		return ggml_view_4d(g, x->view_src, tn[0], tn[1], tn[2], tn[3], (size_t)tb[1], (size_t)tb[2], (size_t)tb[3], x->view_offs);
+	}
 	ggml_tensor *attn_view(ggml_tensor *t, int64_t lay[3])
 	{
 		ggml_tensor *c = t && t->op == GGML_OP_CONT ? t->src[0] : t;
@@ -2210,6 +2237,14 @@ struct Tr {
 		lay[0] = (int64_t)(c->nb[3] / sizeof(float)); lay[1] = (int64_t)(c->nb[2] / sizeof(float)); lay[2] = (int64_t)(c->nb[1] / sizeof(float));
 		return c;
 	}
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	/* (widen round 14) t, [B, heads, rows, D] in our order, as the permute (copied or not) of a Float32 [B, rows, heads, D]: that, contiguous (a
+	 * model's split into heads). nullptr: not such a permute */
+	/* (widen round 14) a permute's copy (permute() copies every permute that is not contiguous): the permuted view it copied, for a reader that takes
+	 * strided operands (the product of views) */
+	static ggml_tensor *uncopied(ggml_tensor *t) { return t && t->op == GGML_OP_CONT && (t->src[0]->op == GGML_OP_PERMUTE || t->src[0]->op == GGML_OP_TRANSPOSE) ? t->src[0] : t; }
+	/* (compiler 4) t, or the view a copy of t copied: an operand of attention's kernels read where it lies, its head dimension contiguous (Float32,
+	 * even strides: the kernels' two-value loads). lay: its strides in elements of a batch, a head and a row ([D, rows, heads, B] in ggml's order) */
 	ggml_tensor *heads_split(ggml_tensor *t)
 	{
 		ggml_tensor *c = t && t->op == GGML_OP_CONT ? t->src[0] : t;
@@ -3971,6 +4006,26 @@ bool Tr::step(uint32_t i)
 		int k = nd - 1 - (int)s.iv[0];
 		bool same = true;   /* operands of the result's type: concatenated as they are (no casts) */
 		for (uint32_t j = 0; j < s.noperands; j++) same = same && O(j).t->type == gtype(dt) && (dt == SK_FLOAT16 || dt == SK_FLOAT32);
+		if (same && s.noperands > 1 && ne_of(s, ne)) {   /* (compiler 4) parts that lie side by side in one value (adjacent views of it, as an attention
+		                                                  * gradient's dq, dk and dv packed: out_packed): the view of the whole, no copy. A part copied to be
+		                                                  * reshaped (a model's join of the heads) is taken as the view of the bytes it copied (restrided()) */
+			std::vector<ggml_tensor *> parts(s.noperands);
+			for (uint32_t j = 0; j < s.noperands; j++) parts[j] = restrided(O(j).t);
+			ggml_tensor *b0 = parts[0];
+			bool adj = b0 && b0->view_src != nullptr;
+			size_t next = adj ? b0->view_offs : 0;
+			for (uint32_t j = 0; j < s.noperands && adj; j++) {
+				ggml_tensor *t = parts[j];
+				if (!t) { adj = false; break; }
+				adj = t->view_src == b0->view_src && t->view_offs == next && t->type == b0->type;
+				for (int a2 = 0; a2 < 4 && adj; a2++) adj = t->nb[a2] == b0->nb[a2] && (a2 == k || t->ne[a2] == ne[a2]);
+				next += (size_t)t->ne[k] * t->nb[k];
+			}
+			if (adj) {
+				r = ggml_view_4d(g, b0->view_src, ne[0], ne[1], ne[2], ne[3], b0->nb[1], b0->nb[2], b0->nb[3], b0->view_offs);
+				break;
+			}
+		}
 		bool tile = s.noperands > 1;   /* one operand again and again: its tiles, one REPEAT. Round 84: a linear attention's q and k heads repeated for its
 		                                * value heads were 2 concats each, and ggml-cuda runs a concat of a batch one kernel per row (1,536 a decode step
 		                                * of the 27B at 8 sequences, 3.7 ms) */
@@ -6483,13 +6538,25 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				if (!args[j]) { op.lay[j][0] = 0; args[j] = f32(cont(in[j])); }
 			}
 			op.out_rows_first = op.lay[0][0] && op.lay[0][1] < op.lay[0][2];
+			/* (compiler 4) q, k and v the slices of one fused qkv product's rows ([B, rows, (Hq + 2 Hk) D], split into heads): dq, dk and dv written
+			 * the same way, the slices of one [B, rows, (Hq + 2 Hk) D] value, so that the model's concat of them (the product's gradient) is that
+			 * value (the concat of adjacent views below), where it padded dq and set dk and dv into it: 2 ms of the chess step */
+			const int64_t W = (Hq + 2 * Hk) * D;
+			op.out_packed = !vinv && T == S && op.out_rows_first && op.lay[1][0] && op.lay[2][0] && args[0]->view_src && args[1]->view_src == args[0]->view_src
+				&& args[2]->view_src == args[0]->view_src && op.lay[0][2] == W && op.lay[1][2] == W && op.lay[2][2] == W && op.lay[0][1] == D && op.lay[1][1] == D
+				&& op.lay[2][1] == D && op.lay[0][0] == T * W && op.lay[1][0] == T * W && op.lay[2][0] == T * W
+				&& args[1]->view_offs == args[0]->view_offs + (size_t)(Hq * D) * sizeof(float) && args[2]->view_offs == args[0]->view_offs + (size_t)((Hq + Hk) * D) * sizeof(float);
 			pl->vis_ops.push_back(op);
 			pl->own_ops = true;
 			const int64_t nq = B * Hq * T * D, nk = B * Hk * S * D;
 			ggml_tensor *r = ggml_custom_4d(g, GGML_TYPE_F32, nq + 2 * nk + 2 * B * Hq * T + 2 * B * Hk * 64, 1, 1, 1, args, 4, own_op_cpu, 1, &pl->vis_ops.back());   /* [dq | dk | dv | lse, Dr | pass 0's 64 pieces of |dy|'s largest a key head (vision.cu, AG_SPLIT)] */
 			const size_t f = sizeof(float);
 			auto back = [&](ggml_tensor *t) { return vinv ? ggml_mul(g, t, vinv) : t; };   /* (archs round 14: dq and dk are linear in the scaled v) */
-			if (op.out_rows_first)   /* (dq and dk scaled back where they lie, [D, heads, rows, B], then the permute: no copy) */
+			if (op.out_packed)
+				res[i] = { { ggml_permute(g, ggml_view_4d(g, r, D, Hq, T, B, D * f, W * f, T * W * f, 0), 0, 2, 1, 3), SK_FLOAT32 },
+				           { ggml_permute(g, ggml_view_4d(g, r, D, Hk, S, B, D * f, W * f, S * W * f, Hq * D * f), 0, 2, 1, 3), SK_FLOAT32 },
+				           { ggml_view_4d(g, r, D, S, Hk, B, W * f, D * f, S * W * f, (Hq + Hk) * D * f), SK_FLOAT32 } };
+			else if (op.out_rows_first)   /* (dq and dk scaled back where they lie, [D, heads, rows, B], then the permute: no copy) */
 				res[i] = { { ggml_permute(g, back(ggml_view_4d(g, r, D, Hq, T, B, D * f, Hq * D * f, T * Hq * D * f, 0)), 0, 2, 1, 3), SK_FLOAT32 },
 				           { ggml_permute(g, back(ggml_view_4d(g, r, D, Hk, S, B, D * f, Hk * D * f, S * Hk * D * f, nq * f)), 0, 2, 1, 3), SK_FLOAT32 },
 				           { ggml_view_4d(g, r, D, S, Hk, B, Hk * D * f, D * f, S * Hk * D * f, (nq + nk) * f), SK_FLOAT32 } };
