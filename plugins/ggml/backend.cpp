@@ -6319,7 +6319,9 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		ggml_tensor *dy = f32(cont(O(0).t)), *x = f32(cont(O(1).t)), *wf = f32(cont(O(2).t));
 		const bool exact = sk_step_precision(p, &s) > prod_prec;   /* (above what the device's Float32 products give: Float32 sums of Float32 products, not TF32) */
 #ifdef SKEIN_GGML_CUDA_KERNELS
-		if (cuda && pl->vis_conv_grad) {
+		/* (option conv2d_grad_kernel=off: ggml's operations where they have it. ggml-cuda has CONV_TRANSPOSE_2D, which takes one stride and no dilation, and no
+		 * IM2COL_BACK: the cases beyond that keep vision.cu's kernels, which the claim above promises every CUDA device (they were an error on black's RTX PRO 6000) */
+		if (cuda && (pl->vis_conv_grad || sh != sw || dh != 1 || dw != 1)) {
 			VisOp op;
 			op.kind = VIS_CONV2D_GRAD; op.N = N; op.C = C; op.H = H; op.W = W; op.O = Oc; op.KH = KH; op.KW = KW; op.sh = sh; op.sw = sw; op.ph = ph; op.pw = pw; op.dh = dh; op.dw = dw;
 			op.Ho = Ho; op.Wo = Wo; op.exact = exact;
@@ -6336,18 +6338,22 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			return true;
 		}
 #endif
-		(void)exact;
+		/* (ggml's operations: the products at the step's precision, as matmul's: on a device whose Float32 products are TF32 (the RTX PRO 6000's ggml-cuda), 'highest'
+		 * is mul_mat_exact()'s three products; they were plain ones, 3e-4 of the absolute sum off at 'highest' (conv2d_grad.phpt, conv2d_grad_kernel=off, "wide")) */
+		const int gprec = sk_step_precision(p, &s);
+		const bool exact_mm = exact && (prod_prec == SK_PRECISION_HIGH || (chunk_rows && gprec >= SK_PRECISION_HIGH));
+		auto prod = [&](ggml_tensor *w, ggml_tensor *v) { return exact_mm ? mul_mat_exact(w, v) : ggml_mul_mat(g, w, v); };
 		ggml_tensor *col = runs(ggml_im2col(g, wf, x, (int)sw, (int)sh, (int)pw, (int)ph, (int)dw, (int)dh, true, GGML_TYPE_F32));   /* [K, Wo, Ho, N] */
 		if (!col) return no("conv2d_grad: no im2col on this device");
 		ggml_tensor *dy3 = ggml_reshape_3d(g, dy, M, Oc, N);
 		ggml_tensor *colt = ggml_reshape_2d(g, ggml_cont(g, ggml_permute(g, ggml_reshape_3d(g, col, K, M, N), 2, 0, 1, 3)), M * N, K);   /* [M N, K] */
 		ggml_tensor *dyt = ggml_reshape_2d(g, ggml_cont(g, ggml_permute(g, dy3, 0, 2, 1, 3)), M * N, Oc);   /* [M N, O] */
-		ggml_tensor *dwt = ggml_mul_mat(g, colt, dyt);   /* [K, O] */
-		ggml_mul_mat_set_prec(dwt, GGML_PREC_F32);
+		ggml_tensor *dwt = prod(colt, dyt);   /* [K, O] */
+		if (!exact_mm) ggml_mul_mat_set_prec(dwt, GGML_PREC_F32);
 		ggml_tensor *wt = ggml_cont(g, ggml_transpose(g, ggml_reshape_2d(g, wf, K, Oc)));   /* [O, K] */
 		ggml_tensor *dyo = ggml_reshape_2d(g, ggml_cont(g, ggml_permute(g, dy3, 1, 0, 2, 3)), Oc, M * N);   /* [O, M N] */
-		ggml_tensor *dcol = ggml_mul_mat(g, wt, dyo);   /* [K, M N]: the columns' gradient */
-		ggml_mul_mat_set_prec(dcol, GGML_PREC_F32);
+		ggml_tensor *dcol = prod(wt, dyo);   /* [K, M N]: the columns' gradient */
+		if (!exact_mm) ggml_mul_mat_set_prec(dcol, GGML_PREC_F32);
 		ggml_tensor *dx = nullptr;
 		if (!cpu && sh == sw && dh == 1 && dw == 1) {   /* (devices without IM2COL_BACK) the transposed convolution of dy, cropped to x (zeros where the forward dropped rows or columns).
 			 * One sample at a time (widen round 12): ggml-metal's CONV_TRANSPOSE_2D of a batch was wrong past the first sample (1.4 of the largest off,
