@@ -1,0 +1,133 @@
+<?php // SPDX-License-Identifier: MIT OR Apache-2.0
+/* scenario c: training. A small VAE (drawing its noise in the graph from a seeded Rng) and a small transformer (llama-tiny), each trained a few steps,
+ * saved, resumed and trained more, on the scenario's device. Against PyTorch (the families' reference losses), against itself (the same seed gives
+ * bit-identical losses; a run of steps, a save, a resume and the rest equals the run without the stop), and the weights and the optimizer's state of a
+ * one-device Trainer stay on the device, before and after a resume (no weights move between steps: the step's plan copies its inputs only). */
+require_once __DIR__ . '/lib.php';
+$f = $GLOBALS['argv'][1] ?? ''; $GLOBALS['argv'][1] = "\0none";   // (FamiliesTest.php, TrainerTest.php: only their models and helpers are wanted, not their tests)
+require_once SC_DIR . '/FamiliesTest.php';
+require_once SC_DIR . '/TrainerTest.php';
+$GLOBALS['argv'][1] = $f;
+use Buffers\DType;
+use Skein\train\{AdamW, Rng, SGD, Trainer};
+use function Skein\models\load;
+use function Skein\text\next_token_batch;
+
+/** the step graph's plan copies: [inputs copied in the last step, results read] */
+function sc_trainer_copies(Trainer $t): array
+{
+    $gs = (fn() => $this->graphs)->call($t);
+    $g = end($gs);
+    return sc_copies((fn() => $this->project)->call($t), $g);
+}
+
+function sc_trainer_on_device(Trainer $t, string $what): void
+{
+    if (!sc_on_card()) return;
+    check(!sc_host_values($t->values()), "$what: parameters in host memory: " . json_encode(sc_host_values($t->values())));
+    $state = (fn() => $this->state)->call($t);
+    check(!sc_host_values($state), "$what: the optimizer's state in host memory: " . json_encode(sc_host_values($state)));
+}
+
+sc('c1-vae', function () {
+    $dev = sc_device();
+    $ref = fam_ref()['vae'];
+    $batch = array_map('fam_tensor', $ref['batch']);
+    $lr = fam_ref()['lr'];
+    // against PyTorch: three SGD steps from its initial values
+    [$model, $loss] = fam_model('vae');
+    $t = new Trainer($model, loss: $loss, optimizer: new SGD(lr: $lr), devices: ["ggml:$dev"], project: P());
+    $l = [];
+    for ($s = 0; $s < fam_ref()['steps']; $s++) $l[] = $t->step($batch);
+    check(fam_diff($l, $ref['losses']) < 1e-3, 'the losses ' . json_encode($l) . ', torch ' . json_encode($ref['losses']));
+    sc_phase('vae vs torch', 15);
+    // a seeded run: 6 AdamW steps, noise drawn in the graph; twice (bit-identical), and each step draws other noise
+    $run = function (int $stop = 0, ?string $dir = null) use ($dev) {
+        $rng = new Rng(seed: 11);
+        [$model, $loss] = fam_model('vae', $rng->normal([8, 4]));
+        $b = ['x' => fam_tensor(fam_ref()['vae']['batch']['x'])];
+        $t = new Trainer($model, loss: $loss, optimizer: new AdamW(lr: 0.01), devices: ["ggml:$dev"], project: P());
+        $l = [];
+        for ($s = 0; $s < 6; $s++) {
+            if ($s === $stop && $dir !== null) {   // save, and go on in a Trainer made from the checkpoint (a model built again, its Rng with the offset the checkpoint holds)
+                $t->save($dir);
+                $rng2 = new Rng(seed: 11);
+                [$model2, $loss2] = fam_model('vae', $rng2->normal([8, 4]));
+                $t = Trainer::resume($dir, $loss2, $model2, devices: ["ggml:$dev"], project: P());
+                sc_trainer_on_device($t, 'vae after resume');
+                check($t->steps === $stop, "resumed at step {$t->steps}");
+            }
+            $l[] = $t->step($b);
+            if ($s === 4) { sc_trainer_on_device($t, 'vae'); $GLOBALS['sc_vae_copies'] = sc_trainer_copies($t); }
+        }
+        return $l;
+    };
+    $a = $run(); $b = $run();
+    check($a === $b, 'the same seed, other losses: ' . json_encode([$a, $b]));
+    check(count(array_unique(array_map('strval', $a))) === 6, 'a step drew the noise of another: ' . json_encode($a));
+    [$in, $out] = $GLOBALS['sc_vae_copies'];
+    check($in <= 4 && $out <= 4, "a steady VAE step copies $in inputs and reads $out results (the batch in, the loss out; no weights)");
+    sc_phase('vae seeded twice', 28);
+    $dir = sys_get_temp_dir() . '/sc-vae-' . getmypid(); @mkdir($dir);
+    try { $c = $run(3, $dir); } finally { array_map('unlink', glob("$dir/*")); @rmdir($dir); }
+    check($c === $a, 'the steps with a save and a resume in the middle differ from those without: ' . json_encode([$c, $a]));
+    sc_phase('vae save + resume', 80);
+    $ts = [];
+    [$model, $loss] = fam_model('vae', (new Rng(seed: 3))->normal([8, 4]));
+    $t = new Trainer($model, loss: $loss, optimizer: new AdamW(lr: 0.01), devices: ["ggml:$dev"], project: P());
+    $b = ['x' => fam_tensor(fam_ref()['vae']['batch']['x'])];
+    $t->step($b); $t->step($b);
+    for ($i = 0; $i < 10; $i++) { $t0 = hrtime(true); $t->step($b); $ts[] = (hrtime(true) - $t0) / 1e9; }
+    return ['step' => sc_median($ts)];
+});
+
+sc('c2-transformer', function () {
+    $dev = sc_device();
+    $dir = SC_DIR . '/data/llama-tiny';
+    $batch = next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 5, 17, 3, 42, 8, 99, 1, 23]);
+    $make = fn() => new Trainer(load($dir), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-2, weightDecay: 1e-2, clipNorm: 1.0),
+        schedule: Skein\train\Schedule::warmupCosine(lr: 1e-2, warmup: 2, steps: 20), precision: DType::Float32, devices: ["ggml:$dev"], project: P());
+    // the reference backend's run is the oracle
+    $r = new Trainer(load($dir), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-2, weightDecay: 1e-2, clipNorm: 1.0),
+        schedule: Skein\train\Schedule::warmupCosine(lr: 1e-2, warmup: 2, steps: 20), backend: 'reference', project: P());
+    $want = [];
+    for ($k = 0; $k < 10; $k++) $want[] = $r->step($batch);
+    unset($r);
+    $t = $make();
+    $l = [];
+    for ($k = 0; $k < 10; $k++) {
+        $l[] = $t->step($batch);
+        if ($k === 4) { sc_trainer_on_device($t, 'transformer'); $GLOBALS['sc_tr_copies'] = sc_trainer_copies($t); }
+    }
+    close($l, $want, 1e-3, 'the losses against the reference backend');
+    check($l[9] < 0.5 * $l[0], 'the loss does not fall: ' . json_encode($l));
+    [$in, $out] = $GLOBALS['sc_tr_copies'];
+    check($in <= 4 && $out <= 4, "a steady transformer step copies $in inputs and reads $out results (no weights)");
+    sc_phase('transformer 10 steps', 45);
+    // the same seed (the model's initial values are the fixture's: the same run) gives bit-identical losses
+    $t2 = $make();
+    $l2 = [];
+    for ($k = 0; $k < 10; $k++) $l2[] = $t2->step($batch);
+    check($l2 === $l, 'the same run twice, other losses: ' . json_encode([$l, $l2]));
+    sc_phase('transformer again', 15);
+    // 5 steps, save, resume, 5 steps: the steps without the stop, bit for bit
+    $t3 = $make();
+    $l3 = [];
+    for ($k = 0; $k < 5; $k++) $l3[] = $t3->step($batch);
+    $tmp = sys_get_temp_dir() . '/sc-tr-' . getmypid();
+    try {
+        $t3->save($tmp);
+        unset($t3);
+        $t3 = Trainer::resume($tmp, trainer_loss(), schedule: Skein\train\Schedule::warmupCosine(lr: 1e-2, warmup: 2, steps: 20), devices: ["ggml:$dev"], project: P());
+    } finally { array_map('unlink', glob("$tmp/*")); @rmdir($tmp); }
+    sc_trainer_on_device($t3, 'transformer after resume');
+    check($t3->steps === 5, 'resumed at step ' . $t3->steps);
+    $ts = [];
+    for ($k = 5; $k < 10; $k++) {
+        $t0 = hrtime(true); $l3[] = $t3->step($batch); $ts[] = (hrtime(true) - $t0) / 1e9;
+        if ($k === 7) { [$in, $out] = sc_trainer_copies($t3); check($in <= 4 && $out <= 4, "a resumed step copies $in inputs and reads $out results (the weights resumed from host memory are moved with every step)"); }
+    }
+    check($l3 === $l, 'with a save and a resume in the middle, other losses: ' . json_encode([$l3, $l]));
+    sc_phase('transformer save + resume', 70);
+    return ['step' => sc_median($ts)];
+});
