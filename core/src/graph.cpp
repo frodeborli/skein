@@ -2353,7 +2353,14 @@ static double kcost_median(std::vector<double> v)
  * and declined in the next, and in the step the kernel costs some 97 us where its operations cost 140: declined, the step paid 0.5 ms of GPU
  * time more. A kernel holds one launch and one pass over its values where its operations hold several; a measurement of each alone, its
  * operands warm in the cache, favours the operations. (r < 0, a test's figures: the twentieth alone) */
-bool kcost_faster(const KCost &c) { return c.k > 0 && (c.k <= 1.05 * c.d || (c.r >= 0 && c.k <= c.d + 2 * c.r)); }
+/* (compiler 4) the one rule of a measured choice: an alternative (alt us a run) takes the place of the default (def us) only where it is faster by
+ * more than the measurement tells apart: a twentieth of its time, and twice r, the default's two times in the same measurement apart (r < 0: not
+ * measured, a test's figures: the twentieth alone). thin: it does, but by less than twice that: kept in the process, not on disk, so that the next
+ * process measures again (one sample under load, 8 % apart, decided attention_many's D 48 for the library and every later process kept it) */
+static double leave_margin(double alt, double r) { return std::max(0.05 * alt, r >= 0 ? 2 * r : 0.0); }
+static bool leaves_default(double def, double alt, double r) { return def > 0 && alt > 0 && def - alt > leave_margin(alt, r); }
+static bool thin_lead(double def, double alt, double r) { return leaves_default(def, alt, r) && def - alt <= 2 * leave_margin(alt, r); }
+bool kcost_faster(const KCost &c) { return c.k > 0 && !leaves_default(c.k, c.d, c.r); }
 
 /* the kernel of step i (node x) and its operations, each timed alone on be's `device` at the step's sizes */
 /* the least time of a run of each of n programs (bounds as be runs them, of inputs of the same names and sizes) on the device, in us:
@@ -2566,13 +2573,13 @@ KCost kernel_measure(BackendRec *be, const KIn &kin, const sk_expr *x, const Pol
  * process and in <cache>/kernels/<hash>.cost. SKEIN_ATTENTION_MEASURE=0: the backend's, unmeasured.
  * (tests) SKEIN_TEST_ATTENTION_COST="<backend us> <flashAttention us> <flashDecoding us> [<tiles a part> <1: tiles of 32>]": every measurement's answer */
 namespace {
-struct ACost { double t[3] = { 0, 0, 0 }; int tpp = 0, ft = 0; std::string note; bool none = false; };   /* (none, compiler round 14: no implementation of the library had a kernel here, nothing was timed: an answer too, remembered as one) */   /* (tpp: flashDecoding's tiles a part of the fastest measured; 0: none. ft: flashAttention's tiles, 1: the library's 32 measured faster than the dividing tile) */
+struct ACost { double t[3] = { 0, 0, 0 }; int tpp = 0, ft = 0; std::string note; bool none = false; double r = -1; };   /* (r, compiler 4: the backend's two times apart, leaves_default()) */   /* (none, compiler round 14: no implementation of the library had a kernel here, nothing was timed: an answer too, remembered as one) */   /* (tpp: flashDecoding's tiles a part of the fastest measured; 0: none. ft: flashAttention's tiles, 1: the library's 32 measured faster than the dividing tile) */
 std::mutex g_acost_mu;
 std::map<std::string, ACost> g_acost;
 int acost_best(const ACost &c)
 {
 	int best = 0;
-	for (int w = 1; w < 3; w++) if (c.t[w] > 0 && c.t[0] > 0 && c.t[w] < 0.95 * c.t[0] && (!best || c.t[w] < c.t[best])) best = w;
+	for (int w = 1; w < 3; w++) if (leaves_default(c.t[0], c.t[w], c.r) && (!best || c.t[w] < c.t[best])) best = w;
 	return best;
 }
 ACost attention_measure(BackendRec *be, const Policy &pol, const sk_expr *x, const int64_t *qd, const int64_t *kd, const int64_t *vd, const std::string &device, std::string &fail_at)
@@ -2637,8 +2644,14 @@ ACost attention_measure(BackendRec *be, const Policy &pol, const sk_expr *x, con
 		if (!e || (w && !loop_kernel)) { if (!w) { fail_at = "the attention as the backend runs it"; break; } continue; }
 		eb[n] = e; which[n++] = ci;
 	}
-	double least[6] = { 0, 0, 0, 0, 0, 0 };
-	if (n >= 2 && which[0] == 0 && time_bounds(be, pol, device, eb, n, least, fail_at)) for (int k = 0; k < n; k++) {
+	/* (compiler 4) the backend's program timed twice among the others, the medians, as kernel_measure(): r, what the measurement tells apart */
+	double least[7] = { 0, 0, 0, 0, 0, 0, 0 };
+	const int nt = n >= 2 ? n + 1 : n;
+	Bound *et[7];
+	for (int k = 0; k < n; k++) et[k] = eb[k];
+	if (n >= 2) et[n] = eb[0];
+	if (n >= 2 && which[0] == 0 && time_bounds(be, pol, device, et, nt, least, fail_at, true)) for (int k = 0; k < n; k++) {
+		if (k == 0) { c.r = least[0] > least[n] ? least[0] - least[n] : least[n] - least[0]; least[0] = std::min(least[0], least[n]); }
 		const Cand &cd = cands[(size_t)which[k]];
 		if (cd.w && c.t[cd.w] > 0 && c.t[cd.w] <= least[k]) continue;
 		c.t[cd.w] = least[k];
@@ -2673,14 +2686,17 @@ static void kcost_keep(const std::string &key, const std::string &path, const KC
 {
 	(void)key;
 	if (c.k > 0) g_timed++;
-	if (c.k > 0 && disk) { char b[100]; snprintf(b, sizeof b, "%.3f %.3f %.3f\n", c.k, c.d, c.r); cost_file(path, b); }
+	if (c.k > 0 && disk && !thin_lead(c.k, c.d, c.r)) { char b[100]; snprintf(b, sizeof b, "%.3f %.3f %.3f\n", c.k, c.d, c.r); cost_file(path, b); }   /* (a thin lead: measured again by the next process) */
 }
 static void acost_keep(const std::string &key, const std::string &path, const ACost &c, bool disk, bool memory = true)
 {
 	if (c.t[0] > 0) g_timed++;
-	if ((c.t[0] > 0 || c.none) && disk) {
+	const int w = acost_best(c);
+	if ((c.t[0] > 0 || c.none) && disk && !(w && thin_lead(c.t[0], c.t[w], c.r))) {
 		char b[200];
-		snprintf(b, sizeof b, "%.3f %.3f %.3f %d %d%s\n", c.t[0], c.t[1], c.t[2], c.tpp, c.ft, c.none ? " none" : "");
+		char rb[40] = "";
+		if (c.r >= 0) snprintf(rb, sizeof rb, " r %.3f", c.r);   /* (compiler 4: the backend's two times apart) */
+		snprintf(b, sizeof b, "%.3f %.3f %.3f %d %d%s%s\n", c.t[0], c.t[1], c.t[2], c.tpp, c.ft, c.none ? " none" : "", rb);
 		cost_file(path, b + c.note);
 	}
 	if (!memory) return;
@@ -2797,7 +2813,7 @@ int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
 	};
 	if (const char *e = getenv("SKEIN_TEST_ATTENTION_COST"); e && *e) {
 		ACost t;
-		if (sscanf(e, "%lf %lf %lf %d %d", &t.t[0], &t.t[1], &t.t[2], &t.tpp, &t.ft) < 3) return 0;   /* (then flashDecoding's tiles a part and flashAttention's tiles, as measured) */
+		if (sscanf(e, "%lf %lf %lf %d %d %lf", &t.t[0], &t.t[1], &t.t[2], &t.tpp, &t.ft, &t.r) < 3) return 0;   /* (then flashDecoding's tiles a part and flashAttention's tiles, as measured; compiler 4: the backend's two times apart, r) */
 		if (d[0][2] != 1) t.t[2] = 0;
 		int w = acost_best(t);
 		return w ? say(t, w) : 0;
@@ -2825,6 +2841,7 @@ int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
 			char ln[1200];   /* (the rest of the first line, then the note's lines) */
 			const int got = fscanf(f, "%lf %lf %lf %d %d", &c.t[0], &c.t[1], &c.t[2], &c.tpp, &c.ft);
 			const bool rest = got >= 3 && fgets(ln, sizeof ln, f);
+			if (rest) { const char *rr = strstr(ln, " r "); if (rr) c.r = atof(rr + 3); }
 			const bool none = rest && c.t[0] == 0 && !strncmp(ln, " none", 5);
 			if (got >= 3 && (c.t[0] > 0 || none) && c.tpp >= 0 && c.tpp <= 64 && (c.ft == 0 || c.ft == 1)) { known = true; c.none = none; } else c = ACost();
 			if (known && rest) while (fgets(ln, sizeof ln, f)) if (strchr(ln, '\n')) c.note += ln;

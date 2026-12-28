@@ -52,17 +52,27 @@ $run = function (string $mode) use ($tmp, $php) {
     return [json_decode((string)end($out), true) ?? [], implode("\n", $out)];
 };
 [$c, $text] = $run('child');
-[$n] = $run('next');
+/* (compiler 4) the late timing's answer as kept on disk: the library's flashAttention where it leaves the backend's by more than the measurement
+ * tells apart (graph.cpp leaves_default(): a twentieth and twice r); a lead within twice that is kept by the process only, and the next one
+ * measures again (thin_lead()) */
+$late = null;
+foreach (glob("$tmp/kernels/*.cost") ?: [] as $f) if (preg_match('/^([\d.]+) ([\d.]+) [\d.]+ \d+ \d+(?: r ([\d.]+))?\n/', (string)file_get_contents($f), $m)) {
+    [$t0, $t1, $r] = [(float)$m[1], (float)$m[2], isset($m[3]) ? (float)$m[3] : -1.0];
+    $late = $t0 - $t1 > max(0.05 * $t1, 2 * $r) ? 'flashAttention' : "the backend's";
+}
+[$n, $ntext] = $run('next');
 exec('rm -rf ' . escapeshellarg($tmp));
 $queued = str_contains($text, 'attention on ggml-cuda:0 not timed while other runs run');
 echo $queued ? "refused under load\n" : 'not refused: ' . substr($text, -300) . "\n";
 echo ($c['first'] ?? null) === "the backend's" && ($c['after'] ?? null) === "the backend's" ? "the compile after the late timing took the first answer, the default\n" : 'another answer: ' . json_encode($c) . "\n";
 echo ($c['disk'] ?? 0) >= 1 ? "the late timing on disk\n" : "no timing on disk\n";
-echo ($n['next'] ?? null) === 'flashAttention' ? "the next process took the measured answer, flashAttention\n" : 'the next process: ' . json_encode($n) . "\n";
+$measured = str_contains($ntext, 'attention on ggml-cuda:0 timed') || preg_match('/^attention: .* measured in /m', $ntext);
+$ok = $late !== null ? ($n['next'] ?? null) === $late && !$measured : $measured;   /* (an answer on disk: taken, nothing measured; none, a thin lead: measured again) */
+echo $ok ? "the next process followed the disk: the answer kept there, or measured again where the lead was thin\n" : 'the next process: ' . json_encode($n) . ($measured ? ', measured' : '') . ', on disk: ' . json_encode($late) . "\n";
 if (getenv('SHOW')) echo json_encode($c + $n), "\n";
 ?>
 --EXPECT--
 refused under load
 the compile after the late timing took the first answer, the default
 the late timing on disk
-the next process took the measured answer, flashAttention
+the next process followed the disk: the answer kept there, or measured again where the lead was thin
