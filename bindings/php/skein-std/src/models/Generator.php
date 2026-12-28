@@ -1249,11 +1249,11 @@ final class Generator
     }
 
     /** (round 96) the device sampler's run: the logits of $seq's last step on the device into token $next (host or device memory); its uniform number Sampler::uniform(seed, $counter) */
-    private function sampleOnDevice(object $seq, Sampler $sampler, Tensor $next, int $counter): void
+    private function sampleOnDevice(object $seq, Sampler $sampler, Tensor $next, int $counter, ?Tensor $logits = null): void
     {
         $seq->sampling ??= Buffer::fromString(pack('g*', ...$sampler->params($this->model->vocabSize())))->view(DType::Float32, [4]);
         $u = Buffer::fromString(pack('g', Sampler::uniform($sampler->seed, $counter)))->view(DType::Float32, [1, 1]);
-        $this->project->computeInto($this->samplerGraph($sampler->sorts()), ['next' => $next], ['logits' => $seq->logitsDev, 'sampling' => $seq->sampling, 'u' => $u]);
+        $this->project->computeInto($this->samplerGraph($sampler->sorts()), ['next' => $next], ['logits' => $logits ?? $seq->logitsDev, 'sampling' => $seq->sampling, 'u' => $u]);
     }
 
     /** (round 96) one decode step of the sequence queued on the device: its token read from $tok there ([1, 1]), the next one written into $next there ([1]) */
@@ -1422,9 +1422,16 @@ final class Generator
             [$v, $ix] = [$seq->topV->jsonSerialize()[0], $seq->topI->jsonSerialize()[0]];
             return $sampler === null ? (int)$ix[0] : $sampler->sampleCandidates($v, $ix);
         }
-        if ($this->fgraph === null && $this->samplesOnDevice($sampler)) {   // (round 96) the same sampler as the device loop's: the same tokens for a seed (the flat batch: its logits on the host)
-            $this->runInSlot($seq, $token, 'logitsDev');
-            $this->sampleOnDevice($seq, $sampler, $seq->nextT, $seq->position - 1);
+        if ($this->samplesOnDevice($sampler)) {   // (round 96) the same sampler as the device loop's: the same tokens for a seed
+            if ($this->fgraph === null) {
+                $this->runInSlot($seq, $token, 'logitsDev');
+                $this->sampleOnDevice($seq, $sampler, $seq->nextT, $seq->position - 1);
+                return (int)$seq->nextT[0];
+            }
+            // (compiler 4) the flat batch: its logits on the host, sampled by the device sampler's graph and uniform number all the same (the host
+            // sampler's draws differ: a seed's tokens were not the device loop's, DeviceLoopTest)
+            $this->runInSlot($seq, $token, 'logits');
+            $this->sampleOnDevice($seq, $sampler, $seq->nextT, $seq->position - 1, $seq->logitsT);
             return (int)$seq->nextT[0];
         }
         $this->runInSlot($seq, $token, 'logits');
