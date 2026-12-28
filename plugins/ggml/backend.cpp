@@ -1787,6 +1787,7 @@ struct Tr {
 	std::vector<std::vector<Val>> res;   /* steps with several results */
 	ggml_tensor *tp_last = nullptr;   /* (tp round 3) the last collective made: the next reads it too, so that ggml keeps their order on every device */
 	std::vector<uint32_t> uses;   /* per step: its readers (steps and outputs of the program) */
+	bool low16 = false;   /* (compiler 4) autocast's lower dtype is Float16 (sk_program_low_dtype(): a model of Float16 weights); else BFloat16 */
 	std::vector<char> res16;      /* per result step of a generated kernel: written in BFloat16 (a saved activation that only the backward pass reads) */
 	char why[300] = "";
 	std::vector<std::string> lazy;   /* per step not made: why (it fails the program only where a value of it is needed) */
@@ -6551,7 +6552,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			op.kind = VIS_ATTENTION_GRAD; op.B = B; op.Hq = Hq; op.Hk = Hk; op.T = T; op.Sk = S; op.D = D; op.attn_scale = scale; op.causal = attr_i(s, "causal", 0) != 0;
 			/* (compiler 4, decision) at 'medium' and below (autocast's BFloat16 activations) BFloat16 as FlashAttention's, no scales; Float16 values keep the
 			 * Float16 kernels with their powers of two */
-			op.attn_bf16 = sk_step_precision(p, &s) <= SK_PRECISION_MEDIUM && qs.dtype != SK_FLOAT16;
+			op.attn_bf16 = sk_step_precision(p, &s) <= SK_PRECISION_MEDIUM && qs.dtype != SK_FLOAT16 && !low16;   /* (low16: the model's lower dtype is Float16, libskein's sk_program_low_dtype(): the Float16 kernels) */
 			op.v_scale = !op.attn_bf16 && sk_step_precision(p, &s) < SK_PRECISION_HIGHEST;
 			if (!check) (op.attn_bf16 ? pl->attn_bf16 : pl->attn_scaled)++;
 			/* (widen round 14) an operand that is the permute of [B, rows, heads, D] to heads first (a model's split into heads, and the gradient
@@ -6960,7 +6961,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			VisOp op;
 			op.kind = VIS_ATTENTION; op.B = B; op.Hq = H; op.Hk = st(1).dims[1]; op.T = T; op.Sk = st(1).dims[2]; op.D = Dv; op.attn_scale = scale;
 			op.causal = causal;
-			op.attn_bf16 = sk_step_precision(p, &s) <= SK_PRECISION_MEDIUM && qs.dtype != SK_FLOAT16;   /* (compiler 4, decision: as the gradient's) */
+			op.attn_bf16 = sk_step_precision(p, &s) <= SK_PRECISION_MEDIUM && qs.dtype != SK_FLOAT16 && !low16;   /* (low16: the model's lower dtype is Float16, libskein's sk_program_low_dtype(): the Float16 kernels) */   /* (compiler 4, decision: as the gradient's) */
 			op.v_scale = !op.attn_bf16 && sk_step_precision(p, &s) < SK_PRECISION_HIGHEST;
 			if (!check) (op.attn_bf16 ? pl->attn_bf16 : pl->attn_scaled)++;
 			/* an operand that is the permute of [B, rows, heads, D] to heads first (a model's split into heads): read where it is, no copy */
@@ -7828,6 +7829,7 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 	size_t nt = (size_t)p->nsteps * 24 + 256;
 	ggml_init_params wp = { ((size_t)p->nsteps * 2 + 16) * ggml_tensor_overhead(), nullptr, true };
 	tr.pl = pl; tr.p = p; tr.check = check;   /* check: tensors without the bytes of the weights made here */
+	tr.low16 = sk_program_low_dtype(p0) == SK_FLOAT16;   /* (compiler 4: the lower dtype, libskein's rule) */
 	tr.float_qmm = pl->dev >= 0 && devs[pl->dev].float_qmm;
 	tr.cpu = pl->dev >= 0 && devs[pl->dev].cpu;
 	tr.cuda = pl->dev >= 0 && devs[pl->dev].cuda;

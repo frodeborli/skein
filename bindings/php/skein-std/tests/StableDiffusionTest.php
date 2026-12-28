@@ -108,7 +108,9 @@ t('models: Stable Diffusion (bk-sdm-tiny): three fibers generating at once (othe
 
 /* (issue #19, regression) a checkpoint whose text encoder is Float16 (a diffusers fp16 variant, as the Hub serves SkeinApp): the encoder's result is
  * Float16, and generate() viewed its bytes as Float32 ("extends beyond the end of the buffer"). Now read in its dtype and given to the UNet as
- * Float32. The fp16 text encoder is written here from bk-sdm-tiny's (the other parts linked); the image is diffusers' within what Float16 changes */
+ * Float32. The fp16 text encoder is written here from bk-sdm-tiny's (the other parts linked); the image is diffusers' within what Float16 changes.
+ * (compiler 4) Its weights Float16 at the default precision: the Float16 kernels (autocast's lower dtype follows the model's weights, as torch's
+ * float16 model computes in float16); the same model's Float32 weights: BFloat16, at torch's BFloat16 error */
 t('models: Stable Diffusion (bk-sdm-tiny) with a Float16 text encoder generates, its Float16 result read as what it is (regression #19)', function () {
     $d = getenv('SD_DIR') ?: '';
     if (!is_file("$d/model_index.json")) { echo "     (skipped: set SD_DIR)\n"; return; }
@@ -135,6 +137,17 @@ t('models: Stable Diffusion (bk-sdm-tiny) with a Float16 text encoder generates,
         $mean = $sum / count($want);
         printf("     %s: mean difference to diffusers' image %.3g\n", $dev, $mean);
         check(count($got) === count($want) && $mean < 0.03, "$dev: the image (mean difference $mean)");
+        /* (compiler 4) Float32 weights at the default precision: autocast's lower dtype is BFloat16 (libskein's sk_low_dtype(); with the Float16
+         * weights above it is Float16, the Float16 kernels), attention BFloat16 as flash. Its bound is 1.5 times torch's CUDA autocast BFloat16 on the
+         * same setup (diffusers 0.31, compiler4/scratch/sd/torch_sd.py on black: 0.105, float32 0.0089, float16 weights 0.0151): 0.158 */
+        $sd32 = new StableDiffusion($d, new Skein\Project(backend: 'ggml', options: ['device' => $dev]));
+        $img = $sd32->generate('a red apple on a wooden table, studio photo', 4, 7.5, $ref->get('lat0'), height: 128, width: 128);
+        $got = unpack('g*', ($img->buffer->device->hostAccessible ? $img : $img->to(Buffers\CpuDevice::get()))->buffer->toString());
+        $sum = 0;
+        foreach ($want as $i => $w) $sum += abs($got[$i] - $w);
+        $mean = $sum / count($want);
+        printf("     %s: Float32 weights, BFloat16 autocast: mean difference to diffusers' image %.3g\n", $dev, $mean);
+        check(count($got) === count($want) && $mean < 0.158, "$dev: the image of Float32 weights at the default precision (mean difference $mean)");
     } finally {
         @unlink("$tmp/text_encoder/model.fp16.safetensors"); @unlink("$tmp/text_encoder/config.json"); @rmdir("$tmp/text_encoder");
         foreach (['unet', 'vae', 'tokenizer', 'scheduler', 'model_index.json'] as $f) @unlink("$tmp/$f");

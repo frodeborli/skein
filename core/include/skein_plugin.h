@@ -236,6 +236,24 @@ static inline int32_t sk_step_precision(const sk_program *p, const sk_step *s)
 	return v > 0 ? v : (p && p->matmul_precision > 0 ? p->matmul_precision : SK_MATMUL_PRECISION_DEFAULT);
 }
 
+/* (compiler 4) autocast's lower precision, libskein's one rule: Float16 where the model's low-precision weights are Float16 (values of two and more
+ * dimensions that the graph is given, its inputs and captured tensors: a Float16 one and no BFloat16 one), as torch computes a model loaded in
+ * float16 (torch_dtype=float16); BFloat16 otherwise (torch's autocast default). f16, bf16: whether such a value of that dtype is there. A backend's
+ * lower-precision kernels follow it (ggml-cuda's attention at 'medium': BFloat16 as flash, or the Float16 kernels) */
+static inline int32_t sk_low_dtype(int f16, int bf16) { return f16 && !bf16 ? SK_FLOAT16 : SK_BFLOAT16; }
+/* the rule for program p: its inputs and captured tensors */
+static inline int32_t sk_program_low_dtype(const sk_program *p)
+{
+	int f16 = 0, bf16 = 0;
+	for (uint32_t i = 0; p && i < p->nsteps; i++) {
+		const sk_step *s = &p->steps[i];
+		if (s->kind == SK_STEP_OP || s->ndim < 2) continue;
+		f16 = f16 || s->dtype == SK_FLOAT16;
+		bf16 = bf16 || s->dtype == SK_BFLOAT16;
+	}
+	return sk_low_dtype(f16, bf16);
+}
+
 /* The value of a CONSTANT step for one run: i for Bool and integer dtypes (and kinds), d for floating and complex dtypes. */
 typedef struct sk_scalar { int64_t i; double d; } sk_scalar;
 
