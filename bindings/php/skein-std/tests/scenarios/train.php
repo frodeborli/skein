@@ -36,24 +36,38 @@ sc('c1-vae', function () {
     $lr = fam_ref()['lr'];
     // against PyTorch: three SGD steps from its initial values
     [$model, $loss] = fam_model('vae');
-    $t = new Trainer($model, loss: $loss, optimizer: new SGD(lr: $lr), devices: ["ggml:$dev"], project: P());
+    $t = new Trainer($model, loss: $loss, optimizer: new SGD(lr: $lr), backend: 'ggml', options: ['device' => $dev], project: P());
     $l = [];
     for ($s = 0; $s < fam_ref()['steps']; $s++) $l[] = $t->step($batch);
     check(fam_diff($l, $ref['losses']) < 1e-3, 'the losses ' . json_encode($l) . ', torch ' . json_encode($ref['losses']));
     sc_phase('vae vs torch', 15);
+    // the noise only (no update: the losses differ by the noise alone): the same seed twice gives the same losses, bit for bit, though the second step graph is made from
+    // what the first one's compile kept (a fusion replay that formed other groups rounded differently: losses 2e-7 apart), and each step draws other noise
+    $noise = [];
+    for ($k = 0; $k < 2; $k++) {
+        $rng = new Rng(seed: 11);
+        [$model, $loss] = fam_model('vae', $rng->normal([8, 4]));
+        $t = new Trainer($model, loss: $loss, optimizer: new SGD(lr: 0.0), backend: 'ggml', options: ['device' => $dev], project: P());
+        $noise[$k] = [];
+        for ($s = 0; $s < 3; $s++) $noise[$k][] = $t->step($batch);
+        check($rng->offset > 0, 'the Rng offset did not move');
+    }
+    check($noise[0] === $noise[1], 'the same seed, other losses: ' . json_encode($noise));
+    check(count(array_unique(array_map('strval', $noise[0]))) === 3, 'a step drew the noise of another: ' . json_encode($noise[0]));
+    sc_phase('vae noise only, twice', 28);
     // a seeded run: 6 AdamW steps, noise drawn in the graph; twice (bit-identical), and each step draws other noise
     $run = function (int $stop = 0, ?string $dir = null) use ($dev) {
         $rng = new Rng(seed: 11);
         [$model, $loss] = fam_model('vae', $rng->normal([8, 4]));
         $b = ['x' => fam_tensor(fam_ref()['vae']['batch']['x'])];
-        $t = new Trainer($model, loss: $loss, optimizer: new AdamW(lr: 0.01), devices: ["ggml:$dev"], project: P());
+        $t = new Trainer($model, loss: $loss, optimizer: new AdamW(lr: 0.01), backend: 'ggml', options: ['device' => $dev], project: P());
         $l = [];
         for ($s = 0; $s < 6; $s++) {
             if ($s === $stop && $dir !== null) {   // save, and go on in a Trainer made from the checkpoint (a model built again, its Rng with the offset the checkpoint holds)
                 $t->save($dir);
                 $rng2 = new Rng(seed: 11);
                 [$model2, $loss2] = fam_model('vae', $rng2->normal([8, 4]));
-                $t = Trainer::resume($dir, $loss2, $model2, devices: ["ggml:$dev"], project: P());
+                $t = Trainer::resume($dir, $loss2, $model2, backend: 'ggml', options: ['device' => $dev], project: P());
                 sc_trainer_on_device($t, 'vae after resume');
                 check($t->steps === $stop, "resumed at step {$t->steps}");
             }
@@ -74,7 +88,7 @@ sc('c1-vae', function () {
     sc_phase('vae save + resume', 80);
     $ts = [];
     [$model, $loss] = fam_model('vae', (new Rng(seed: 3))->normal([8, 4]));
-    $t = new Trainer($model, loss: $loss, optimizer: new AdamW(lr: 0.01), devices: ["ggml:$dev"], project: P());
+    $t = new Trainer($model, loss: $loss, optimizer: new AdamW(lr: 0.01), backend: 'ggml', options: ['device' => $dev], project: P());
     $b = ['x' => fam_tensor(fam_ref()['vae']['batch']['x'])];
     $t->step($b); $t->step($b);
     for ($i = 0; $i < 10; $i++) { $t0 = hrtime(true); $t->step($b); $ts[] = (hrtime(true) - $t0) / 1e9; }

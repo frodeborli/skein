@@ -1,5 +1,5 @@
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
-/* scenario d: a project and its memory, on a synthetic Llama of realistic proportions (sc_synthetic_llm(), ~180 MB; the real models are not on every
+/* scenario d: a project and its memory, on a synthetic Llama of realistic proportions (sc_synthetic_llm(), ~480 MB; the real models are not on every
  * machine). d1: placed over the card and the CPU under a budget derived from the model's own reported weights (60% of what the card holds alone), on a fixed
  * device profile and estimates only (never the machine's load): the card's part within the budget, the rest on the CPU, the logits the card-alone ones.
  * d2: what a project holds on the card goes back with it (the weights, the plans, the pools: the card's free memory after the project is freed is its
@@ -77,10 +77,10 @@ sc('d2-card-memory', function () {
     $dir = sc_synthetic_llm();
     $prompt = [5, 17, 3, 42, 8];
     // the workload a service repeats: a project made, a model loaded and run, all of it freed
-    $work = function () use ($dev, $dir, $prompt) {
+    $work = function (int $k) use ($dev, $dir, $prompt) {
         $before = sc_free();
         $p = sc_project();
-        $g = new Generator(load($dir, DType::Float32, project: $p), 64, ['backend' => 'ggml', 'device' => $dev]);
+        $g = new Generator(load($dir, DType::Float32, project: $p), 64 + 8 * $k, ['backend' => 'ggml', 'device' => $dev]);   // (another length: another plan)
         iterator_to_array($g->generate($prompt, 6), false);
         sc_peak($before);
         unset($g, $p);

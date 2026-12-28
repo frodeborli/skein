@@ -18,7 +18,7 @@
 #   - the time of a steady step against the recorded baseline, with a factor of 3: only to catch big regressions.
 # The scenarios (tests/scenarios/): a (llm.php) llama-tiny, b (llm.php) qwen3_5-tiny with its gated delta-net layers: step logits, greedy tokens, six
 #   prompts of mixed lengths one by one and as a batch, sampling with a seed, the weights saved and loaded again; c (train.php) a VAE drawing its noise
-#   in the graph and a transformer trained, saved, resumed and trained on; d (place.php) a synthetic ~180 MB Llama placed over the card and the CPU under
+#   in the graph and a transformer trained, saved, resumed and trained on; d (place.php) a synthetic ~480 MB Llama placed over the card and the CPU under
 #   a budget derived from its own reported weights (fixed device profile, estimates only), and the card's memory after a project is freed, and a weight
 #   moved to the card first held once; e (lang.php) SkeinLang recipes (model.skein) giving the classes' tokens, and SK_E_UNSUPPORTED as an Error.
 # Isolation: no fixed byte figures (budgets and slacks come from the run's own reported figures), no machine speeds (a fixed profile and estimates), no

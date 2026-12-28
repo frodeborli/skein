@@ -30,12 +30,22 @@ function sc_project(array $args = []): Skein\Project
     return new Skein\Project(...($args + ['prefer' => 'accuracy', 'backend' => 'ggml', 'options' => ['device' => sc_device()]]));
 }
 
-/** the bytes the device has free, as the device says (the card, or host memory) */
+/**
+ * The bytes the card has free now, read from the driver: nvidia-smi where it works, else CUDA's cuMemGetInfo through python (black's nvidia-smi is broken
+ * by an NVML mismatch). The device list's own free_memory is read once, at start: it does not move. The whole card: nothing else of ours runs on it
+ * during a scenario (the 3090 under runs/gpu.lock, black under run-guarded.sh); the slack of sc_freed() covers the rest.
+ */
 function sc_free(?string $dev = null): int
 {
     $dev ??= sc_device();
-    foreach (Skein\devices() as $d) if ($d['name'] === $dev) return (int)$d['free_memory'];
-    throw new RuntimeException("no device $dev");
+    $i = preg_match('/:(\d+)$/', $dev, $m) ? (int)$m[1] : 0;
+    $smi = trim((string)@shell_exec("nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -i $i 2>/dev/null"));
+    if (is_numeric($smi)) return (int)$smi << 20;
+    $py = 'import ctypes;c=ctypes.CDLL("libcuda.so.1");c.cuInit(0);d=ctypes.c_int();c.cuDeviceGet(ctypes.byref(d),' . $i . ');x=ctypes.c_void_p();c.cuCtxCreate_v2(ctypes.byref(x),0,d);'
+        . 'f=ctypes.c_size_t();t=ctypes.c_size_t();c.cuMemGetInfo_v2(ctypes.byref(f),ctypes.byref(t));print(f.value)';
+    $out = trim((string)@shell_exec('python3 -c ' . escapeshellarg($py) . ' 2>/dev/null'));
+    if (!is_numeric($out)) throw new RuntimeException("the card's free memory cannot be read (nvidia-smi and python3 with CUDA both failed)");
+    return (int)$out;
 }
 
 function sc_mib(int $b): string { return sprintf('%.1f MiB', $b / 1048576); }
@@ -78,20 +88,20 @@ function sc_host_values(array $ts): array
  * The card's memory after a workload that makes and frees everything it holds: one run warms the device (its context, pools, kernels: kept for
  * the next), then two more are measured; the card's free memory after each is back to the warm figure within a slack derived from the run
  * itself: the larger of 10% of what the workload held at its peak and 64 MiB (the pools and the driver round to MiB; a leaked plan holds the
- * model's weights, more than the peak's tenth). $work() makes what it needs, calls sc_peak() when it holds most, and holds nothing after it
- * returns. Not asserted on the CPU (host memory is the process's heap, not a device's).
+ * model's weights, more than the peak's tenth). $work($k) makes what it needs (a graph of its own each cycle: a plan found again by its structure would hide a leak of the first), calls sc_peak() when it holds most,
+ * and holds nothing after it returns. Not asserted on the CPU (host memory is the process's heap, not a device's).
  */
 function sc_freed(callable $work, string $what): void
 {
     if (!sc_on_card()) return;
     $GLOBALS['sc_peak'] = 0;
-    $work(); gc_collect_cycles();
+    $work(0); gc_collect_cycles();
     $warm = sc_free();
     $slack = max(64 << 20, (int)(0.10 * $GLOBALS['sc_peak']));
-    foreach ([2, 3] as $k) {
-        $work(); gc_collect_cycles();
+    foreach ([1, 2] as $k) {
+        $work($k); gc_collect_cycles();
         $lost = $warm - sc_free();
-        check($lost <= $slack, "$what: after run $k the card holds " . sc_mib($lost) . ' more than after the first (slack ' . sc_mib($slack) . ', the workload held ' . sc_mib($GLOBALS['sc_peak']) . ' at its peak)');
+        check($lost <= $slack, "$what: after run " . ($k + 1) . " the card holds " . sc_mib($lost) . ' more than after the first (slack ' . sc_mib($slack) . ', the workload held ' . sc_mib($GLOBALS['sc_peak']) . ' at its peak)');
     }
 }
 
@@ -115,10 +125,10 @@ function sc_copies(Skein\Project $p, Skein\Graph $g): array
 
 /**
  * A synthetic Llama checkpoint of realistic proportions in a directory of its own (the real models are not on every machine): $vocab x $hidden
- * tied embedding, $layers layers, Float32, weights from a seeded block (repeated at other offsets): ~180 MB at the defaults, so that what a
+ * tied embedding, $layers layers, Float32, weights from a seeded block (repeated at other offsets): ~480 MB at the defaults, so that what a
  * leak or a second copy of the weights costs shows against the memory slack. The directory is removed when the process ends.
  */
-function sc_synthetic_llm(int $vocab = 32768, int $hidden = 768, int $layers = 4, int $inter = 1536, int $heads = 12, int $kv = 4): string
+function sc_synthetic_llm(int $vocab = 65536, int $hidden = 1024, int $layers = 6, int $inter = 2048, int $heads = 16, int $kv = 4): string
 {
     static $made = [];
     $key = json_encode(func_get_args());
