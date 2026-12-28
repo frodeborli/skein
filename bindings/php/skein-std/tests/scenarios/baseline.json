@@ -1,12 +1,22 @@
 {
-  "black|ggml-cuda:0": {
-    "a-llama-tiny/step": 0.000127,
-    "a-llama-tiny/generate": 0.000158,
-    "b-qwen3_5-tiny/step": 0.000148,
-    "b-qwen3_5-tiny/generate": 0.000184,
-    "c1-vae/step": 0.000328,
-    "c2-transformer/step": 0.001143,
-    "e-recipes/llama-step": 0.000337,
-    "e-recipes/qwen3_5-step": 0.000246
-  }
+    "black|ggml-cuda:0": {
+        "a-llama-tiny/step": 0.000127,
+        "a-llama-tiny/generate": 0.000158,
+        "b-qwen3_5-tiny/step": 0.000148,
+        "b-qwen3_5-tiny/generate": 0.000184,
+        "c1-vae/step": 0.000328,
+        "c2-transformer/step": 0.001143,
+        "e-recipes/llama-step": 0.000337,
+        "e-recipes/qwen3_5-step": 0.000246
+    },
+    "home|ggml-cuda:0": {
+        "a-llama-tiny/step": 0.000258,
+        "a-llama-tiny/generate": 0.000434,
+        "b-qwen3_5-tiny/step": 0.000298,
+        "b-qwen3_5-tiny/generate": 0.000433,
+        "c1-vae/step": 0.000506,
+        "c2-transformer/step": 0.001545,
+        "e-recipes/llama-step": 0.000799,
+        "e-recipes/qwen3_5-step": 0.000476
+    }
 }
