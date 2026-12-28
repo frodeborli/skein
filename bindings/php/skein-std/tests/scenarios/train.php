@@ -145,3 +145,63 @@ sc('c2-transformer', function () {
     sc_phase('transformer save + resume', 70);
     return ['step' => sc_median($ts)];
 });
+
+/* scenario c3: the chess session's way of training (~/skein-chess/src/Model.php, model.php, small): causal transformer blocks over one token per board, the boards as
+ * bytes unpacked to bits in the graph (a uint8 input), a policy head and a value head, a cross entropy with an ignored index and a second weighted, AdamW with weight decay
+ * and clipNorm, a warmup + cosine schedule, on a placement (devices: [...], not options['device']: the plan goes through the placement's general path, where an optimizer's
+ * decomposition leaves the step off the single-program run), the Parameters and the optimizer's state made in host memory. After a few steps they are the device's by libskein's
+ * own measure, the steps cross the link with next to nothing of them and run as one program (cand4: 93 ms a step against 19; c2's llama-tiny is too small for the crossing to
+ * matter), the step is timed against its baseline, and what the trained model says on a held-out batch is what the host reads off the same scores (an Argmax of 0 at every
+ * position gave a top-1 of 0: the same session). */
+sc('c3-placed-chess', function () {
+    $dev = sc_device();
+    [$n, $T, $d, $layers, $BYTES, $FEATURES, $MOVES] = [16, 32, 256, 4, 105, 840, 4168];
+    $x = new Skein\Input('boards', DType::UInt8, [$n, $T, $BYTES]);
+    $v = new Skein\Reshape(new Skein\Cast($x, DType::Float32), [$n, $T, $BYTES, 1]);
+    $unit = fn(int $first) => Buffers\Buffer::fromString(pack('g*', ...array_map(fn($i) => 2.0 ** -($i + $first), range(0, 7))))->view(DType::Float32, [8]);
+    $bits = new Skein\Reshape(new Skein\Floor($v * $unit(0)) - 2.0 * new Skein\Floor($v * $unit(1)), [$n, $T, $FEATURES]);
+    mt_srand(3);
+    $pos = Buffers\Buffer::fromString(pack('g*', ...array_map(fn() => 0.02 * sqrt(-2 * log(mt_rand(1, 1 << 30) / (1 << 30))) * cos(2 * M_PI * mt_rand() / mt_getrandmax()), range(1, $T * $d))));
+    $h = new Skein\nn\Linear($FEATURES, $d, $bits, name: 'board') + new Skein\Parameter($pos->view(DType::Float32, [1, $T, $d]), 'pos');
+    for ($i = 0; $i < $layers; $i++) $h = new Skein\nn\TransformerBlock($d, intdiv($d, 64), $h, causal: true, activation: 'gelu', name: "blocks.$i");
+    $h = new Skein\nn\LayerNorm($d, $h, name: 'ln');
+    $graph = new Skein\Graph(['policy' => new Skein\nn\Linear($d, $MOVES, $h, name: 'policy'), 'value' => new Skein\nn\Linear($d, 3, $h, name: 'value')]);
+    $batch = function (int $seed) use ($n, $T, $BYTES, $MOVES) {
+        mt_srand($seed);
+        $rows = [];
+        for ($i = 0; $i < 64; $i++) { $b = array_fill(0, $BYTES, 0); for ($k = 0; $k < 32; $k++) $b[mt_rand(0, $BYTES - 1)] |= 1 << mt_rand(0, 7); $rows[] = pack('C*', ...$b); }
+        $bytes = ''; for ($i = 0; $i < $n * $T; $i++) $bytes .= $rows[mt_rand(0, 63)];
+        $ints = fn(array $v) => Buffers\Buffer::fromString(pack('q*', ...$v))->view(DType::Int64, [$n, $T]);
+        return ['boards' => Buffers\Buffer::fromString($bytes)->view(DType::UInt8, [$n, $T, $BYTES]),
+            'moves' => $ints(array_map(fn($i) => $i % 33 === 0 ? -100 : mt_rand(0, $MOVES - 1), range(1, $n * $T))), 'results' => $ints(array_map(fn() => mt_rand(0, 2), range(1, $n * $T)))];
+    };
+    $data = $batch(1);
+    $t = new Trainer($graph, fn($o, $b) => new Skein\CrossEntropy($o['policy'], $b['moves'], ignoreIndex: -100) + 0.5 * new Skein\CrossEntropy($o['value'], $b['results']),
+        new AdamW(6e-4, weightDecay: 0.05, clipNorm: 1.0), Skein\train\Schedule::warmupCosine(6e-4, 10, 1000, 3e-5), devices: ["ggml:$dev"], project: P());
+    $weights = 4 * array_sum(array_map(fn($p) => array_product($p->value->shape->toArray()), $t->parameters));
+    $link = function () use ($t) { $h = $t->placement()['handover']; return [$h['host_device_bytes_per_run'] * $h['runs'], $h['runs']]; };
+    $l = [];
+    for ($i = 0; $i < 8; $i++) $l[] = $t->step($data);
+    [$b0, $r0] = $link();
+    for ($i = 0; $i < 4; $i++) $l[] = $t->step($data);
+    [$b1, $r1] = $link();
+    $per = ($b1 - $b0) / max(1, $r1 - $r0);
+    check($per < 0.03 * $weights, sprintf('bytes across the link per step after eight steps: %.0f of the Parameters\' %.0f (%.1f%%)', $per, $weights, 100 * $per / $weights));
+    check(is_finite(end($l)), 'the loss: ' . json_encode($l));
+    $ts = [];
+    for ($i = 0; $i < 10; $i++) { $t0 = hrtime(true); $t->step($data); $ts[] = (hrtime(true) - $t0) / 1e9; }
+    $whole = 0;
+    $find = function ($a) use (&$find, &$whole) { foreach ($a as $k => $x2) { if ($k === 'whole_program_runs') $whole += $x2; elseif (is_array($x2)) $find($x2); } };
+    $gs = (fn() => $this->graphs)->call($t);
+    $find((fn() => $this->project)->call($t)->stats(end($gs)));
+    check($whole >= 12, "runs of the step as one program of one stage: $whole of 22");
+    // what the trained model says on a held-out batch: the device's Argmax against the host's own argmax of the same scores
+    $held = ['boards' => $batch(2)['boards']];
+    $scores = array_values($graph->compute($held))[0]->toArray();   // (the first output: the policy)
+    $top = (new Skein\Argmax($graph->outputs['policy'], -1))->compute($held)->toArray();
+    $same = $total = 0;
+    foreach ($scores as $g => $row) foreach ($row as $p => $sc) { $total++; $same += array_search(max($sc), $sc) === $top[$g][$p]; }
+    check($same === $total, "the device's argmax equals the host's on $same of $total positions of a held-out batch");
+    sc_phase('placed chess', 120);
+    return ['step' => sc_median($ts)];
+});

@@ -225,17 +225,39 @@ t('Trainer on one GPU (widen round 5): the Parameters and the optimizer\'s state
     check(count($st) === 1 && $st[0]['temporary_source'] === 'measured', 'a one-device Trainer\'s plan after a step: ' . json_encode(array_column($st, 'temporary_source')));
 });
 
-t('a Trainer on one GPU whose Parameters and optimizer state are in host memory (loaded, or made there): libskein makes them resident, and the steps after that cross the link with next to nothing of them, as one program of one stage (a step through the placement\'s general path copied every weight and moment up and its 453 outputs back down, with every step: 93 ms against 19 ms)', function () {
+/** (the chess session's model, small) causal transformer blocks over one token per board: each board 850 numbers through one Linear, 4096 logits at every board */
+final class PlacedNet extends Skein\Expression
+{
+    public function __construct(Skein\Expression $x, int $t, int $d, int $layers)
+    {
+        $rng = new Skein\train\Rng(seed: 5);
+        $board = new Skein\nn\Linear(850, $d, $x, rng: $rng, name: 'board');
+        $pos = new Skein\Parameter(Buffers\Buffer::fromString(pack('g*', ...array_map(fn($i) => sin($i) * 0.02, range(1, $t * $d))))->view(DType::Float32, [1, $t, $d]), 'pos');
+        $h = $board + $pos;
+        for ($i = 0; $i < $layers; $i++) $h = new Skein\nn\TransformerBlock($d, intdiv($d, 32), $h, hidden: 4 * $d, causal: true, activation: 'gelu', name: "blocks.$i");
+        parent::__construct(new Skein\nn\Linear($d, 512, new Skein\nn\LayerNorm($d, $h, name: 'ln'), rng: $rng, name: 'head'));
+    }
+    /** a batch of $n games of $t boards (32 ones among each board's 850 numbers) and the move after each */
+    public static function batch(int $n, int $t, int $seed): array
+    {
+        mt_srand($seed);
+        $boards = '';
+        for ($i = 0; $i < $n * $t; $i++) { $row = array_fill(0, 850, 0.0); for ($k = 0; $k < 32; $k++) $row[mt_rand(0, 849)] = 1.0; $boards .= pack('g*', ...$row); }
+        $moves = pack('q*', ...array_map(fn() => mt_rand(0, 511), range(1, $n * $t)));
+        return ['boards' => Buffers\Buffer::fromString($boards)->view(DType::Float32, [$n, $t, 850]), 'moves' => Buffers\Buffer::fromString($moves)->view(DType::Int64, [$n, $t])];
+    }
+}
+
+t('a Trainer on one GPU whose Parameters and optimizer state are in host memory (loaded, or made there): libskein makes them resident, and the steps after that cross the link with next to nothing of them, as one program of one stage (a step through the placement\'s general path copied every weight and moment up and its outputs back down, with every step: 93 ms against 19 ms on the chess model)', function () {
     $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));
     if (!$gpu) { echo "     (skipped: no GPU of the ggml plugin)\n"; return; }
-    $host = fn(Skein\train\Trainer $t, Buffers\Tensor $v) => $v->to(Buffers\CpuDevice::get());
-    $rng = new Skein\train\Rng(seed: 7);
-    $m = new Skein\nn\Linear(1024, 2, new Tanh(new Skein\nn\Linear(1024, 1024, new Tanh(new Skein\nn\Linear(2, 1024, 'points', rng: $rng, name: 'l1')), rng: $rng, name: 'l2')), rng: $rng, name: 'l3');
-    $t = new Trainer($m, loss: fn($s, $b) => new CrossEntropy($s, $b['labels']), optimizer: new AdamW(lr: 0.05), devices: ["ggml:$gpu[0]"], project: P());
-    $data = Skein\data\two_moons(n: 64, noise: 0.1, seed: 1);
-    foreach ($t->parameters as $p) $p->value = $host($t, $p->value);   // (back in host memory: what the Trainer no longer moves)
+    [$n, $tt] = [8, 16];
+    $t = new Trainer(new PlacedNet(new Input('boards', DType::Float32, [$n, $tt, 850]), $tt, 128, 2), loss: fn($o, $b) => new CrossEntropy($o, $b['moves']), optimizer: new AdamW(lr: 1e-3), devices: ["ggml:$gpu[0]"], project: P());
+    $data = PlacedNet::batch($n, $tt, 1);
+    $host = fn(Buffers\Tensor $v) => $v->to(Buffers\CpuDevice::get());
+    foreach ($t->parameters as $p) $p->value = $host($p->value);   // (back in host memory: what the Trainer no longer moves)
     $state = (fn() => $this->state)->call($t);
-    foreach ($state as $k => $v) $state[$k] = $host($t, $v);
+    foreach ($state as $k => $v) $state[$k] = $host($v);
     (fn() => $this->state = $state)->call($t);
     for ($i = 0; $i < 8; $i++) $t->step($data);
     $at = $t->placement()['handover'];
@@ -243,10 +265,11 @@ t('a Trainer on one GPU whose Parameters and optimizer state are in host memory 
     $now = $t->placement()['handover'];
     $per = ($now['host_device_bytes_per_run'] * $now['runs'] - $at['host_device_bytes_per_run'] * $at['runs']) / ($now['runs'] - $at['runs']);
     $weights = 4 * array_sum(array_map(fn($p) => array_product($p->value->shape->toArray()), $t->parameters));
-    check($per < 0.05 * $weights, sprintf('bytes across the link per step after eight steps: %.0f, the Parameters %.0f', $per, $weights));
     $whole = 0;
     $find = function ($a) use (&$find, &$whole) { foreach ($a as $k => $v) { if ($k === 'whole_program_runs') $whole += $v; elseif (is_array($v)) $find($v); } };
     $find($t->project->stats((fn() => end($this->graphs))->call($t)));
+    echo sprintf('     (per step %.0f bytes across the link, Parameters %.0f; %d runs as one program of 12)', $per, $weights, $whole), "\n";
+    check($per < 0.05 * $weights, sprintf('bytes across the link per step after eight steps: %.0f, the Parameters %.0f', $per, $weights));
     check($whole >= 8, "runs of the step as one program of one stage: $whole of 12");
 });
 

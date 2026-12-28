@@ -2732,6 +2732,7 @@ sk_status run_stage(PPlan *pl, const std::vector<Stage *> &stages, uint32_t si, 
 				if (kb && !same_layout(kb, t)) { kb->deleter(kb); kb = nullptr; }
 				if (kb) { if ((rs = copy_any(nullptr, kb, t, "a stage input")) != SK_OK) break; }
 				else if (sk_transfer(nullptr, t, st->t->device, &kb) != SK_OK) { clear_error(); kb = nullptr; }
+				pl->hd_bytes += dl_bytes(t);   /* (the stage's own copy of a host input is made with every run: counted where it is made) */
 				if (kb) t = kb;
 			}
 		}
@@ -2814,6 +2815,22 @@ done:
  * then pass through to its backend as they are), and the inputs are where it takes them; else NULL. Called with pl->mu held or from the run. */
 /* the scalars a stage's plan is run with: the program's, in the plan's order (the plan's own constants are those of its decompositions: AdamW's lowering adds some, which come
  * first), made for the run when that is not the program's order */
+/* (the same for the parameters: a program's parameter that no step of the stage reads is not the plan's) */
+bool params_in_order(const Stage *st, const sk_program *p)
+{
+	const SubProg &sp = st->sub;
+	if (sp.param_src.size() != p->nparams) return false;
+	for (size_t k = 0; k < sp.param_src.size(); k++) if (sp.param_src[k] != (int32_t)k) return false;
+	return true;
+}
+const DLManagedTensorVersioned *const *params_of(const Stage *st, const sk_program *p, const DLManagedTensorVersioned *const *params, std::vector<const DLManagedTensorVersioned *> &own)
+{
+	if (params_in_order(st, p)) return params;
+	const SubProg &sp = st->sub;
+	own.resize(sp.param_src.size());
+	for (size_t k = 0; k < own.size(); k++) own[k] = sp.param_src[k] >= 0 ? params[sp.param_src[k]] : sp.own_params[(size_t)(-1 - sp.param_src[k])];
+	return own.data();
+}
 bool scalars_in_order(const Stage *st, const sk_program *p)
 {
 	const SubProg &sp = st->sub;
@@ -2837,8 +2854,9 @@ Stage *whole_program_stage(PPlan *pl, const DLManagedTensorVersioned *const *inp
 	if (pl->dims.empty() && !p->ndim_ranges && observed_extent(p, inputs) > pl->planned_extent) return no("observed extent");   /* to plan again */
 	Stage *st = pl->stages[0].get();
 	const SubProg &sp = st->sub;
-	if (st->host_take || sp.param_src.size() != p->nparams || sp.in_src.size() != p->ninputs || sp.out_slot.size() != p->noutputs) return no("host_take or source counts", (long)st->host_take);
-	for (size_t k = 0; k < sp.param_src.size(); k++) if (sp.param_src[k] != (int32_t)k) return no("param_src", (long)k);
+	if (st->host_take) return no("the host takes steps", (long)st->host_take);
+	if (sp.in_src.size() != p->ninputs) return no("the stage reads fewer inputs than the program has", (long)sp.in_src.size() - (long)p->ninputs);
+	if (sp.out_slot.size() != p->noutputs) return no("the stage makes fewer outputs than the program has", (long)sp.out_slot.size() - (long)p->noutputs);
 	for (size_t k = 0; k < sp.in_src.size(); k++) {
 		const sk_step &s = p->steps[sp.in_src[k]];
 		if (s.kind != SK_STEP_INPUT || s.index != (int32_t)k || !inputs[k] || !on_device(inputs[k], st->t)) return no("input", (long)k);
@@ -2966,7 +2984,8 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 		}
 		clear_error();
 		std::vector<sk_scalar> own_scalars;
-		st = one->be->b.run(one->be->b.state, one->plan, params, inputs, scalars_of(one, p, scalars, own_scalars), outputs);
+		std::vector<const DLManagedTensorVersioned *> own_params;
+		st = one->be->b.run(one->be->b.state, one->plan, params_of(one, p, params, own_params), inputs, scalars_of(one, p, scalars, own_scalars), outputs);
 		if (st == SK_OK) {
 			if (one->t->kind != PL_CPU && tl_run_graph) {   /* (residency) the host tensors this run was bound to */
 				DLDevice dev;
@@ -3162,7 +3181,7 @@ sk_status p_run_async(void *, void *plan, const DLManagedTensorVersioned *const 
 		}
 	}
 	std::lock_guard<std::recursive_mutex> g(pl->mu);
-	if (!pl->placed || !(st = whole_program_stage(pl, inputs)) || !st->be->b.run_async || !scalars_in_order(st, pl->prog)) return SK_E_UNSUPPORTED;   /* (the call returns before the run: no scalars of its own to keep) */
+	if (!pl->placed || !(st = whole_program_stage(pl, inputs)) || !st->be->b.run_async || !scalars_in_order(st, pl->prog) || !params_in_order(st, pl->prog)) return SK_E_UNSUPPORTED;   /* (the call returns before the run: no scalars of its own to keep) */
 	pl->async_runs++;
 	return st->be->b.run_async(st->be->b.state, st->plan, params, inputs, scalars, outputs, done);
 }
