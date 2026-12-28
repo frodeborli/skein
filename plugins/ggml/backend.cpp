@@ -37,7 +37,6 @@
 #include "vision.h"              /* (the own operations of convolutional models: conv2d, the norms, nearest upsampling, attention and products of many rows) */
 
 #include <chrono>
-#include <optional>
 #include <thread>
 #include <algorithm>
 #include <future>
@@ -525,11 +524,11 @@ struct Upload {
 	explicit Upload(int d) : u(d >= 0 ? uploader_of(d) : nullptr) { if (u) lk = std::unique_lock<std::mutex>(u->mu); }
 	Upload(const Upload &) = delete;
 	~Upload() { finish(); }
-	void put(ggml_tensor *t, const void *src, size_t off, size_t n, size_t chunk = Uploader::SLOT)
+	void put(ggml_tensor *t, const void *src, size_t off, size_t n)
 	{
 		if (!u) { ggml_backend_tensor_set(t, src, off, n); return; }
 		for (size_t k; n; n -= k, src = (const uint8_t *)src + k, off += k) {
-			k = std::min(n, chunk);
+			k = std::min(n, Uploader::SLOT);
 			const int s = u->next;
 			u->next = (s + 1) % Uploader::SLOTS;
 			auto c0 = std::chrono::steady_clock::now();
@@ -9058,7 +9057,6 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 	std::unordered_set<ggml_tensor *> uploaded;
 	struct Borrowed { std::vector<ggml_backend_buffer_t> b; ~Borrowed() { for (ggml_backend_buffer_t x : b) ggml_backend_buffer_free(x); } } borrowed;   /* (host inputs read where they are) */
 	struct XferRun : Xfer { using Xfer::Xfer; ~XferRun() { if (pending) ggml_backend_synchronize(be); } } xf(pl->be);   /* (the run's copies; ended before what they read goes) */
-	std::optional<Upload> big;   /* (a large host input: through the device's pinned staging memory, in pieces the copy of one overlaps the staging of the next) */
 	/* inputs */
 	for (size_t q = 0; q < pl->ins.size(); q++) {
 		InSpec &is = pl->ins[q];
@@ -9200,14 +9198,7 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 			pl->spool_dirty = std::max(pl->spool_dirty, po->second + ggml_nbytes(leaf));
 		}
 		else 		if (held(is.dt) != is.dt) xf.set_held(leaf, is.dt, src, last_dim(t->dl_tensor));   /* (Int64 positions and token ids as Int32, ...) */
-		else if (is.layout != LAYOUT_HEADS_T) {
-			if (ggml_nbytes(leaf) >= ((size_t)1 << 20) && xf.async(leaf)) {   /* (a batch: 28 MB from pageable memory ran at 8.7 GB/s, one copy at a time) */
-				if (!big) big.emplace(pl->dev);
-				if (big->u) { big->put(leaf, src, 0, ggml_nbytes(leaf), (size_t)4 << 20); xf.nsets++; }
-				else xf.set(leaf, src, 0, ggml_nbytes(leaf));
-			}
-			else xf.set(leaf, src, 0, ggml_nbytes(leaf));
-		}
+		else if (is.layout != LAYOUT_HEADS_T) xf.set(leaf, src, 0, ggml_nbytes(leaf));
 		else {
 			xf.finish();
 			ggml_backend_tensor_set(leaf, src, 0, ggml_nbytes(leaf));
@@ -9224,7 +9215,6 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 		xf.set(&pt, pl->shost.data(), 0, pl->spool_dirty);
 		pl->spool_dirty = 0;
 	}
-	big.reset();   /* (the pieces are on the device: the staging memory is the device's again) */
 	pl->last_sets = xf.nsets;
 	if (!uploaded.empty())   /* (the views of the inputs that got memory of their own) */
 		for (int k = 0; k < ggml_graph_n_nodes(pl->gf); k++) {
