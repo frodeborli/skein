@@ -2107,6 +2107,9 @@ void learned_store(const std::string &key, uint64_t bytes)
 
 /* the time of the best of `reps` runs of a program of two inputs [n] or [n, n] and one operation on target t (its backend, its device), in seconds;
  * 0 when it cannot run there */
+/* (compiler 4) the placement's test hooks for its backends (options whose key ends in _delay_us: the ggml plugin's add_delay_us), given to the
+ * probes' plans too: probe_target() sets them from the placement's options */
+static thread_local std::vector<std::string> tl_probe_hooks;
 static double probe_op(pl_target *t, int op, sk_dtype dt, int64_t n, bool square, int reps)
 {
 	BackendRec *be = (BackendRec *)t->user;
@@ -2123,11 +2126,12 @@ static double probe_op(pl_target *t, int op, sk_dtype dt, int64_t n, bool square
 	prog.nsteps = 3; prog.steps = st; prog.ninputs = 2; prog.noutputs = 1; prog.outputs = outs;
 	prog.matmul_precision = SK_MATMUL_PRECISION_DEFAULT; prog.prefer = SK_PREFER_DEFAULT;
 	std::string dopt = std::string("device=\"") + t->device + "\"";
-	const char *ov[1] = { dopt.c_str() };
+	std::vector<const char *> ov{ dopt.c_str() };
+	for (const std::string &h : tl_probe_hooks) ov.push_back(h.c_str());
 	void *plan = nullptr;
 	char why[200];
 	if (be->b.supports && !be->b.supports(be->b.state, &prog, why, sizeof why)) return 0;
-	if (be->b.compile(be->b.state, &prog, ov, 1, &plan) != SK_OK || !plan) { clear_error(); return 0; }
+	if (be->b.compile(be->b.state, &prog, ov.data(), ov.size(), &plan) != SK_OK || !plan) { clear_error(); return 0; }
 	size_t elems = (size_t)(square ? n * n : n);
 	std::vector<uint8_t> host(elems * di.size, 0);
 	int64_t shape[2] = { n, n };
@@ -2175,11 +2179,12 @@ static double probe_rowproduct(pl_target *t, int64_t n, int reps)
 	prog.nsteps = 4; prog.steps = st; prog.ninputs = 2; prog.noutputs = 1; prog.outputs = outs;
 	prog.matmul_precision = SK_MATMUL_PRECISION_DEFAULT; prog.prefer = SK_PREFER_DEFAULT;
 	std::string dopt = std::string("device=\"") + t->device + "\"";
-	const char *ov[1] = { dopt.c_str() };
+	std::vector<const char *> ov{ dopt.c_str() };
+	for (const std::string &h : tl_probe_hooks) ov.push_back(h.c_str());
 	void *plan = nullptr;
 	char why[200];
 	if (be->b.supports && !be->b.supports(be->b.state, &prog, why, sizeof why)) return 0;
-	if (be->b.compile(be->b.state, &prog, ov, 1, &plan) != SK_OK || !plan) { clear_error(); return 0; }
+	if (be->b.compile(be->b.state, &prog, ov.data(), ov.size(), &plan) != SK_OK || !plan) { clear_error(); return 0; }
 	std::vector<float> hx((size_t)n, 1.0f), hw((size_t)n * (size_t)n, 1.0f);
 	DLManagedTensorVersioned x{}, w{};
 	x.dl_tensor.data = hx.data(); x.dl_tensor.device = { kDLCPU, 0 }; x.dl_tensor.ndim = 2; x.dl_tensor.shape = dx;
@@ -2212,6 +2217,14 @@ static double probe_rowproduct(pl_target *t, int64_t n, int reps)
 void probe_target(void *ctx, pl_target *t)
 {
 	t->probed = true;
+	tl_probe_hooks.clear();
+	if (const AllowCtx *ac = (const AllowCtx *)ctx; ac && ac->pl)
+	{
+		auto take = [](const std::vector<std::string> &os) { for (const std::string &o : os) { const size_t e = o.find('='); if (e != std::string::npos && e >= 9 && !o.compare(e - 9, 9, "_delay_us")) tl_probe_hooks.push_back(o); } };
+		take(ac->pl->rest);   /* (and the stage options of the target's backend: stage_options {"ggml": {...}}) */
+		auto it = ac->pl->stage_opts.find(t->backend);
+		if (it != ac->pl->stage_opts.end()) take(it->second);
+	}
 	std::string k = "speed|" + device_identity(t->name, t->phys, local_host(t), t->mem_total) + "|";
 	uint64_t bw = learned_load(k + "bw"), f32 = learned_load(k + "f32"), f16 = learned_load(k + "f16"), ovh = learned_load(k + "run_ns"), hop = learned_load(k + "hop_ns"), mv = learned_load(k + "rowmv");
 	bool gpu = !t->unified && !t->host && t->kind != PL_CPU;

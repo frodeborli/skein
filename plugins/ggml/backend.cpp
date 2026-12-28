@@ -11131,6 +11131,21 @@ static sk_status compile_front(const sk_program *p, const char *const *options, 
 			a = c + 1;
 		}
 	}
+	/* (compiler 4) option add_delay_us="<device>=<us>[x<count>]": a test hook, a slow reading of the placement's bandwidth probe (an addition of 1M
+	 * elements or more alone): each run of such a plan on that device takes <us> longer; with x<count>, the first <count> such plans only */
+	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "add_delay_us=", 13)) {
+		std::string v = options[i] + 13;
+		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+		const size_t q = v.rfind('=');
+		if (q == std::string::npos) return fail(SK_E_VALUE, "ggml: add_delay_us is <device>=<microseconds>[x<count>], not '%s'", v.c_str());
+		bool add = p->nsteps == 3 && p->steps[2].kind == SK_STEP_OP && p->steps[2].op == SKOP_ADD && p->steps[2].ndim == 1 && p->steps[2].dims[0] >= (1 << 20);
+		if (add && v.substr(0, q) == devs[dev].name) {
+			static std::map<std::string, int64_t> seen;   /* (the plans the hook slowed, per device) */
+			const size_t x = v.find('x', q);
+			const int64_t count = x == std::string::npos ? -1 : atoll(v.c_str() + x + 1);
+			if (count < 0 || seen[devs[dev].name]++ < count) pl->delay_us = atoll(v.c_str() + q + 1);
+		}
+	}
 	for (size_t i = 0; i < n; i++) if (!strncmp(options[i], "attention_length=", 17)) {
 		std::string v = options[i] + 17;
 		if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
