@@ -62,10 +62,21 @@ class Parameters extends Weights
         return $project->compute($g)[0];
     }
 
-    /** Sets the current value of a parameter already read (a resumed checkpoint's), made where the project computes as the first values are (not host memory the values were loaded into) */
-    public function put(string $name, Tensor $value): void
+    /**
+     * Sets the current values of parameters already read (a resumed checkpoint's), made where the project computes as the first values were (not host
+     * memory they were loaded into), all in one graph: one compile for a model of any number of weights, bound by name
+     *
+     * @param array<string, Tensor> $values name => value
+     */
+    public function put(array $values): void
     {
-        $this->values[$name] = $this->made($value);
+        if (!$values) return;
+        $project = $this->project ?? \Skein\Project::default();
+        $outputs = [];
+        foreach ($values as $name => $v) $outputs[$name] = new Contiguous(new Input($name, $v->dtype, $v->shape->toArray()));
+        $g = new \Skein\Graph($outputs);
+        $project->add($g, name: 'the resumed parameters');
+        foreach ($project->compute($g, $values) as $i => $made) $this->values[array_keys($values)[$i]] = $made;
     }
 
     public function converted(string $name, DType $dtype): Tensor|Expression

@@ -396,7 +396,7 @@ final class Trainer
             project: $project, settings: $c->settings());   /* (the recorded settings: the same run as before) */
         if ($t->model instanceof CausalLM) {
             $p = $t->values();
-            foreach ($c->values as $k => $v) if (isset($p[$k])) $t->model->weights->put($k, $v);   /* (made where the project computes, as the first values were: not the checkpoint's host memory) */
+            $t->model->weights->put(array_intersect_key($c->values, $p));   /* (made where the project computes, as the first values were, in one graph: not the checkpoint's host memory) */
         } else {
             $saved = $c->values;
             foreach ($c->state as $k => $v) if (str_starts_with($k, 'buffer.')) $saved[substr($k, 7)] = $v;
