@@ -2276,6 +2276,16 @@ void probe_target(void *ctx, pl_target *t)
 		mv_seen[k] = mv;
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: measured %s: a matrix times a vector reads %.1f GB/s\n", t->name, mv / 1e9);
 	}
+	/* (compiler 4) thin evidence: an addition's bandwidth far below what a matrix times a vector reads on the same device (both read its memory) was
+	 * measured while another process used the card: black's chess training, 42 to 75 GB/s against the product's 1449 (1011 when quiet). Measured
+	 * again, the better kept; still that far below, not remembered, so that the next process measures it again */
+	if (gpu && !t->simulated && bw > 0 && mv > 4 * bw) {
+		const int64_t nb = (int64_t)16 << 20;
+		const double s = probe_op(t, SKOP_ADD, SK_FLOAT32, nb, false, 10);
+		if (s > 0) bw = std::max<uint64_t>(bw, (uint64_t)(3.0 * 4.0 * (double)nb / s));
+		learned_store(k + "bw", mv > 4 * bw ? 0 : bw);
+		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: %s: an addition's %.0f GB/s against a product's %.0f: measured again%s\n", t->name, bw / 1e9, mv / 1e9, mv > 4 * bw ? ", not remembered" : "");
+	}
 	t->probe_mv = (double)mv;
 	t->probe_bw = (double)bw;
 	t->probe_tput[0] = f32 > 1 ? (double)f32 : 0;
