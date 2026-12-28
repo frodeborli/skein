@@ -12445,7 +12445,7 @@ std::string phys_of(const char *pci)
 
 } // namespace
 
-extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(const sk_host_api *h, sk_register_backend_fn reg)
+static sk_status plugin_init(const sk_host_api *h, sk_register_backend_fn reg)
 {
 	host = h;
 	par_for_threads = host_threads;
@@ -12499,37 +12499,42 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 		/* A device starts at its first buffer-type query: ggml-vulkan creates its VkDevice there. That fails when the GPU or the process is short of
 		 * memory, and ggml-vulkan throws. Uncaught, it aborted the process at load (control.phpt under the ggml suite's load:
 		 * vk::InitializationFailedError). Query it here, so that a device that does not start is left out; dev_list stays in devs' order */
-		try { (void)ggml_backend_dev_buffer_type(d); }
-		catch (const std::exception &e) { fprintf(stderr, "ggml plugin: %s did not start (%s); it is left out\n", ggml_backend_dev_name(d), e.what()); continue; }
-		catch (...) { fprintf(stderr, "ggml plugin: %s did not start; it is left out\n", ggml_backend_dev_name(d)); continue; }
-		Dev x;
-		std::string n = ggml_backend_dev_name(d), kind = ty == GGML_BACKEND_DEVICE_TYPE_CPU ? "cpu" : n.rfind("Vulkan", 0) == 0 ? "vulkan" : n.rfind("CUDA", 0) == 0 ? "cuda"
-			: n.rfind("ROCm", 0) == 0 || n.rfind("HIP", 0) == 0 ? "hip" : n.rfind("MTL", 0) == 0 || n.rfind("Metal", 0) == 0 ? "metal" : n.rfind("RPC", 0) == 0 ? "rpc" : "gpu";
-		int idx = 0;
-		for (char c : n) if (c >= '0' && c <= '9') idx = idx * 10 + (c - '0');
-		x.dev = d;
-		x.float_qmm = kind == "vulkan" || kind == "metal" || kind == "rpc";
-		x.cpu = kind == "cpu";
-		x.cuda = kind == "cuda";
-		x.vulkan = kind == "vulkan";
-		x.metal = kind == "metal" || kind == "rpc";
-		x.unified = x.cpu || kind == "metal";
-		x.precision = x.cpu ? SK_PRECISION_HIGHEST : 0;   /* (a GPU's: product_class(), when it is first planned for) */
-		x.name = "ggml-" + kind + ":" + std::to_string(idx);
-		size_t fr = 0, tot = 0;
-		ggml_backend_dev_memory(d, &fr, &tot);
-		x.total = tot;
-		x.free = fr;
-		ggml_backend_dev_props props;
-		ggml_backend_dev_get_props(d, &props);
-		x.phys = x.unified ? "host" : props.device_id ? phys_of(props.device_id) : x.name;   /* (one memory: the planner counts it once) */
-		if (x.cuda && props.device_id) x.nvml = nvml_dev(props.device_id);
-		if (kind == "rpc") x.phys = std::string("rpc://") + (ggml_backend_dev_description(d) ? ggml_backend_dev_description(d) : "") + "#" + std::to_string(idx);   /* (its server: SKEIN_DEVICES names it rpc://host:port) */
-		devs.push_back(x);
-		/* (cleanup 4) ggml-cuda's fixed part from the start: ggml_backend_dev_memory() above made the device's CUDA context, which is most of it, so a
-		 * placement before the device's backend is made counts it (backend_of() measures it again then). Else a budget planned before the first
-		 * compile had the context's 300 MB in the plan's room, and the next plan, with it measured, did not */
-		if (devs.back().cuda) devs.back().fixed = proc_used((int)devs.size() - 1);
+		/* (the rest of its start too: a std::bad_alloc in a device's memory query, its properties or the measure of its fixed part, under a
+		 * process short of memory, ended the process as uncaught at load, device_start_fails.phpt. The device is left out, as one whose start failed) */
+		const size_t had = devs.size();
+		try {
+			(void)ggml_backend_dev_buffer_type(d);
+			Dev x;
+			std::string n = ggml_backend_dev_name(d), kind = ty == GGML_BACKEND_DEVICE_TYPE_CPU ? "cpu" : n.rfind("Vulkan", 0) == 0 ? "vulkan" : n.rfind("CUDA", 0) == 0 ? "cuda"
+				: n.rfind("ROCm", 0) == 0 || n.rfind("HIP", 0) == 0 ? "hip" : n.rfind("MTL", 0) == 0 || n.rfind("Metal", 0) == 0 ? "metal" : n.rfind("RPC", 0) == 0 ? "rpc" : "gpu";
+			int idx = 0;
+			for (char c : n) if (c >= '0' && c <= '9') idx = idx * 10 + (c - '0');
+			x.dev = d;
+			x.float_qmm = kind == "vulkan" || kind == "metal" || kind == "rpc";
+			x.cpu = kind == "cpu";
+			x.cuda = kind == "cuda";
+			x.vulkan = kind == "vulkan";
+			x.metal = kind == "metal" || kind == "rpc";
+			x.unified = x.cpu || kind == "metal";
+			x.precision = x.cpu ? SK_PRECISION_HIGHEST : 0;   /* (a GPU's: product_class(), when it is first planned for) */
+			x.name = "ggml-" + kind + ":" + std::to_string(idx);
+			size_t fr = 0, tot = 0;
+			ggml_backend_dev_memory(d, &fr, &tot);
+			x.total = tot;
+			x.free = fr;
+			ggml_backend_dev_props props;
+			ggml_backend_dev_get_props(d, &props);
+			x.phys = x.unified ? "host" : props.device_id ? phys_of(props.device_id) : x.name;   /* (one memory: the planner counts it once) */
+			if (x.cuda && props.device_id) x.nvml = nvml_dev(props.device_id);
+			if (kind == "rpc") x.phys = std::string("rpc://") + (ggml_backend_dev_description(d) ? ggml_backend_dev_description(d) : "") + "#" + std::to_string(idx);   /* (its server: SKEIN_DEVICES names it rpc://host:port) */
+			devs.push_back(x);
+			/* (cleanup 4) ggml-cuda's fixed part from the start: ggml_backend_dev_memory() above made the device's CUDA context, which is most of it, so a
+			 * placement before the device's backend is made counts it (backend_of() measures it again then). Else a budget planned before the first
+			 * compile had the context's 300 MB in the plan's room, and the next plan, with it measured, did not */
+			if (devs.back().cuda) devs.back().fixed = proc_used((int)devs.size() - 1);
+		}
+		catch (const std::exception &e) { devs.resize(had); fprintf(stderr, "ggml plugin: %s did not start (%s); it is left out\n", ggml_backend_dev_name(d), e.what()); continue; }
+		catch (...) { devs.resize(had); fprintf(stderr, "ggml plugin: %s did not start; it is left out\n", ggml_backend_dev_name(d)); continue; }
 	}
 	/* ggml's registry unloads its backend libraries at exit, under the threads that the GPU drivers keep running: the process then crashes on the
 	 * way out. Pin them (and the drivers) for the life of the process. */
@@ -12599,4 +12604,14 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 	b.units = g_units;
 	b.plan_info = g_plan_info;
 	return reg(&b);
+}
+
+/* No C++ exception leaves the plugin through its C entry: one that escapes plugin_init (a std::bad_alloc under a process short of memory) is
+ * the init's failure, which the host reports, and the process goes on without the plugin's devices */
+extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(const sk_host_api *h, sk_register_backend_fn reg)
+{
+	try { return plugin_init(h, reg); }
+	catch (const std::bad_alloc &) { return fail(SK_E_OUT_OF_MEMORY, "ggml plugin: out of memory while it started"); }
+	catch (const std::exception &e) { return fail(SK_E_BACKEND, "ggml plugin: its start failed: %s", e.what()); }
+	catch (...) { return fail(SK_E_BACKEND, "ggml plugin: its start failed"); }
 }

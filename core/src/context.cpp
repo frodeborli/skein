@@ -267,15 +267,25 @@ SK_API sk_status sk_context_create(const sk_context_options *o, sk_context **out
 	sk_context *ctx;
 
 	if (!out) return fail(SK_E_INVALID_ARGUMENT, "sk_context_create(): NULL argument");
-	ctx = new sk_context;
-	ctx->plans = new PlanCache;
-	if (o) {
-		ctx->hint = o->hint;
-		ctx->hint_user_data = o->hint_user_data;
-		if (o->cache_dir) ctx->cache_dir = o->cache_dir;
+	/* (no C++ exception leaves the C API: a std::bad_alloc here, in a process short of memory, ended it as uncaught: device_start_fails.phpt) */
+	ctx = nullptr;
+	try {
+		ctx = new sk_context;
+		ctx->plans = new PlanCache;
+		if (o) {
+			ctx->hint = o->hint;
+			ctx->hint_user_data = o->hint_user_data;
+			if (o->cache_dir) ctx->cache_dir = o->cache_dir;
+		}
+		{ HintScope hs(ctx); backends_init(o ? o->plugin_paths : nullptr); }   /* (a plugin that does not load: the caller's hint, a warning) */
+		schemas_init(ctx);
+	} catch (const std::bad_alloc &) {
+		if (ctx) { delete ctx->plans; delete ctx; }
+		return fail(SK_E_OUT_OF_MEMORY, "sk_context_create(): out of memory");
+	} catch (const std::exception &e) {
+		if (ctx) { delete ctx->plans; delete ctx; }
+		return fail(SK_E_INTERNAL, "sk_context_create(): %s", e.what());
 	}
-	{ HintScope hs(ctx); backends_init(o ? o->plugin_paths : nullptr); }   /* (a plugin that does not load: the caller's hint, a warning) */
-	schemas_init(ctx);
 	*out = ctx;
 	return SK_OK;
 }

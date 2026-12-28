@@ -75,7 +75,12 @@ void load_plugin(const std::string &path)
 	if (!init) { host_log(SK_HINT_WARNING, ("no skein_plugin_init in " + path).c_str()); dlclose(dl); return; }
 	handles.push_back(dl);
 	loading_dl = dl;
-	if (init(&host_api, register_backend) != SK_OK) host_log(SK_HINT_WARNING, ("the plugin failed to initialise: " + path + ": " + last_error()->message).c_str());
+	sk_status st;
+	try { st = init(&host_api, register_backend); }   /* (a plugin's exception is its failure: none crosses into the caller) */
+	catch (const std::bad_alloc &) { st = fail(SK_E_OUT_OF_MEMORY, "out of memory"); }
+	catch (const std::exception &e) { st = fail(SK_E_BACKEND, "%s", e.what()); }
+	catch (...) { st = fail(SK_E_BACKEND, "an exception"); }
+	if (st != SK_OK) host_log(SK_HINT_WARNING, ("the plugin failed to initialise: " + path + ": " + last_error()->message).c_str());
 	loading_dl = nullptr;
 }
 
