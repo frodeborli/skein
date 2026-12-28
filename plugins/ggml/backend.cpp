@@ -11799,24 +11799,33 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	Plan *pl = (Plan *)plan;
 	DevLock dl(pl->dev);
 	std::lock_guard<std::recursive_mutex> lk(g_mu);
-	int nodes = pl->gf ? ggml_graph_n_nodes(pl->gf) : 0, own = 0, parts = 0, concats = 0, view_copies = 0, computing = 0;
+	int nodes = pl->gf ? ggml_graph_n_nodes(pl->gf) : 0, own = 0, parts = 0, concats = 0, view_copies = 0, computing = 0, elementwise = 0;
 	bool in = false;   /* (parts as compute_own_ops gives them to ggml: those with a node that computes) */
 	for (int k = 0; k < nodes; k++) {
 		const ggml_tensor *t = ggml_graph_node(pl->gf, k);
 		bool o = own_op(t);
 		concats += t->op == GGML_OP_CONCAT;
-		view_copies += (t->op == GGML_OP_CONT || t->op == GGML_OP_CPY) && t->src[0]->view_src && t->src[0]->view_src->op != GGML_OP_NONE && t->src[0]->type == t->type;   /* (ternary round 10: copies that only lay a view of a computed tensor out; not an input's or a weight's) */
+		const bool vcopy = (t->op == GGML_OP_CONT || t->op == GGML_OP_CPY) && t->src[0]->view_src && t->src[0]->view_src->op != GGML_OP_NONE && t->src[0]->type == t->type;
+		view_copies += vcopy;   /* (ternary round 10: copies that only lay a view of a computed tensor out; not an input's or a weight's) */
 		own += o;
 		/* (compiler round 7) the nodes that compute: what a run launches on a GPU, one kernel each or more (not the views, and not the
 		 * nodes that only hold a result of a generated kernel) */
 		computing += !no_op(t) && !(o && custom_params(t).userdata == &gen_holder_own);
+		/* (compiler 4) element-wise work as ggml's own launch: what fusion, the plugin's kernels or a product's epilogue would have taken in (casts
+		 * too; not the copies that only lay a view out, view_copies) */
+		switch (t->op) {
+		case GGML_OP_ADD: case GGML_OP_SUB: case GGML_OP_MUL: case GGML_OP_DIV: case GGML_OP_SCALE: case GGML_OP_SQR: case GGML_OP_SQRT: case GGML_OP_LOG:
+		case GGML_OP_SIN: case GGML_OP_COS: case GGML_OP_UNARY: case GGML_OP_GLU: case GGML_OP_CPY: case GGML_OP_CONT: case GGML_OP_CLAMP:
+			elementwise += !no_op(t) && !vcopy; break;
+		default: break;
+		}
 		if (!o && !no_op(t) && !in) parts++;
 		if (o) in = false; else if (!no_op(t)) in = true;
 	}
 	/* (compiler 4) the plans of counts made from a bound's (Plan::Bounded), and their CUDA graphs: captured, replayed */
 	long long cplans = 0, ccaps = 0, creps = 0;
 	if (pl->bounded) for (auto &kv : pl->bounded->at) { cplans++; ccaps += kv.second->rg_captures; creps += kv.second->rg_replays; }
-	snprintf(buf, n, "{\"nodes\":%d,\"computing_nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"temp_bytes\":%" PRIu64 ",\"temp_fixed_bytes\":%" PRIu64 ",\"temporaries\":%lld,\"fixed_bytes\":%lld,\"held_bytes\":%" PRIu64 ",\"run_graph_exec_bytes\":%" PRIu64 ",\"run_graph_held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_count_plans\":%lld,\"run_count_graph_captures\":%lld,\"run_count_graph_replays\":%lld,\"run_graph_fails\":%lld,\"run_graph_skips\":%lld,\"run_graph_lets\":%lld,\"run_memory_reads\":%lld,\"run_ggml_graphs_off\":%s,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"weights_refilled\":%" PRIu64 ",\"gen_kernels\":%d,\"gen_fused\":%d,\"gen_split\":%d,\"gen_result_nodes\":%d}", nodes, computing, concats, view_copies, own, parts, pl->compute_bytes, vis_scratch(pl), pl->temp_bytes, pl->temp_fixed, plan_temps(pl) == UINT64_MAX ? -1LL : (long long)plan_temps(pl), devs[pl->dev].fixed == UINT64_MAX ? -1LL : (long long)devs[pl->dev].fixed, plan_need(pl) - plan_values(pl), devs[pl->dev].cuda ? graph_bytes(pl) : (uint64_t)0, graph_held(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
+	snprintf(buf, n, "{\"nodes\":%d,\"computing_nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"elementwise_nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"temp_bytes\":%" PRIu64 ",\"temp_fixed_bytes\":%" PRIu64 ",\"temporaries\":%lld,\"fixed_bytes\":%lld,\"held_bytes\":%" PRIu64 ",\"run_graph_exec_bytes\":%" PRIu64 ",\"run_graph_held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_count_plans\":%lld,\"run_count_graph_captures\":%lld,\"run_count_graph_replays\":%lld,\"run_graph_fails\":%lld,\"run_graph_skips\":%lld,\"run_graph_lets\":%lld,\"run_memory_reads\":%lld,\"run_ggml_graphs_off\":%s,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"weights_refilled\":%" PRIu64 ",\"gen_kernels\":%d,\"gen_fused\":%d,\"gen_split\":%d,\"gen_result_nodes\":%d}", nodes, computing, concats, view_copies, elementwise, own, parts, pl->compute_bytes, vis_scratch(pl), pl->temp_bytes, pl->temp_fixed, plan_temps(pl) == UINT64_MAX ? -1LL : (long long)plan_temps(pl), devs[pl->dev].fixed == UINT64_MAX ? -1LL : (long long)devs[pl->dev].fixed, plan_need(pl) - plan_values(pl), devs[pl->dev].cuda ? graph_bytes(pl) : (uint64_t)0, graph_held(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
 		(long long)pl->rg_captures, (long long)pl->rg_replays, cplans, ccaps, creps, (long long)pl->rg_fails, (long long)pl->graph_skips, (long long)pl->graph_lets, (long long)pl->mem_reads, pl->ggml_graphs_off || pl->ggml_short ? "true" : "false", (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->refilled, pl->gen_kernels, pl->gen_fused, pl->gen_split, pl->gen_result_nodes);
 	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
 	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */
