@@ -1430,6 +1430,7 @@ struct Plan {
 	/* (ternary round 9) per buffer of another plan's that it shares (WBuf::id): the bytes of the tensors it reads there. A plan is charged those,
 	 * not the whole buffer (a stage plan that found one 1 MiB mask in an unrelated plan's 1.9 GB of weights was charged the 1.9 GB) */
 	std::map<uint64_t, uint64_t> reads;
+	std::map<uint64_t, uint64_t> reads_drop;   /* (backlog sprint) of reads: the bytes of the tensors that are their captured tensors as they are (WBuf::src) */
 	/* (compiler round 19) the tensors of weight memory this plan holds the source of (WBuf::readers): every tensor of the memory it made, and each
 	 * one of another plan's it found by the captured tensor it has too */
 	std::vector<std::pair<struct WBuf *, size_t>> vouch;
@@ -10915,6 +10916,7 @@ static sk_status compile_back(std::unique_ptr<Plan> &pl)
 			kv.first->buffer = it->second.buffer;
 			if (shared.insert(kv.first).second) {
 				pl->reads[h->id] += ggml_nbytes(kv.first);
+				if (h->in_place || (it->second.ti < h->src.size() && !h->src[it->second.ti].empty())) pl->reads_drop[h->id] += ggml_nbytes(kv.first);   /* (read in place: all of it) */
 				if (it->second.ti < h->readers.size()) { h->readers[it->second.ti]++; pl->vouch.push_back({ h.get(), it->second.ti }); }
 			}
 			if (std::find(pl->held.begin(), pl->held.end(), h) == pl->held.end()) pl->held.push_back(h);
@@ -12050,7 +12052,11 @@ sk_status g_plan_memory_kinds(void *, void *plan, sk_plan_memory *out)
 		uint64_t b = plan_share(pl, h.get());
 		ids.push_back(h->id);
 		bytes.push_back(b);
-		drop.push_back(std::min<uint64_t>(h->droppable, b));
+		/* (backlog sprint) of another plan's buffer, the part of its share that is read again from captured tensors: the buffer's droppable bytes
+		 * may be other tensors than the ones it reads. min(droppable, share) had a share of transformed weights read again from their files, and
+		 * an eviction under a host budget dropped a model whose transformed weights then stayed in host memory instead of the spill directory */
+		auto rd = pl->reads.count(h->id) ? pl->reads_drop.find(h->id) : pl->reads_drop.end();
+		drop.push_back(pl->reads.count(h->id) ? std::min<uint64_t>(rd == pl->reads_drop.end() ? 0 : rd->second, b) : std::min<uint64_t>(h->droppable, b));
 		host.push_back(h->where ? std::min<uint64_t>(h->host_bytes(), b) : 0);   /* (racy while it moves: an estimate) */
 		if (h->where) out->resident = false;
 	}
