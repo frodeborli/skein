@@ -91,6 +91,6 @@ function load_into(array $params, array|string $values, bool $strict = true): vo
         $p = $params[$n];
         $want = $p->value->shape->toArray();
         if ($t->shape->toArray() !== $want) throw new \ValueError("load(): '$n' is [" . implode(', ', $t->shape->toArray()) . '], the Parameter [' . implode(', ', $want) . ']');
-        $p->assign(\Buffers\Buffer::fromString((new Cast(new Contiguous($t), $p->value->dtype))->compute()->buffer->toString())->view($p->value->dtype, $want));
+        $p->assign(internal\placed_like(\Buffers\Buffer::fromString((new Cast(new Contiguous($t), $p->value->dtype))->compute()->buffer->toString())->view($p->value->dtype, $want), $p->value));
     }
 }
