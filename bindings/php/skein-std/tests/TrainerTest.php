@@ -241,7 +241,7 @@ t('Trainer in Float16 on a GPU (widen round 6): activation checkpointing changes
     }
 });
 
-t('Trainer (widen round 6; round 14: BF16 autocast the default): a Float32 step computes at matmulPrecision \'medium\' unless the project or the settings say otherwise (\'high\', the opt-out, in the settings or prefer \'accuracy\'); a half-precision Trainer keeps the project\'s default', function () {
+t('Trainer (widen round 6; round 14: BF16 autocast the default): a Float32 step computes at matmulPrecision \'medium\' unless the project or the settings say otherwise (\'high\', the opt-out, in the settings; a prefer\'s own: \'balance\' \'high\', \'accuracy\' \'highest\'); a half-precision Trainer keeps the project\'s default', function () {
     $data = next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 5]);
     $prec = function (Trainer $t) { $g = (fn() => end($this->graphs))->call($t); return $t->project->settings($g)['matmul_precision']['value'] ?? null; };
     $t = new Trainer(load(__DIR__ . '/data/llama-tiny'), loss: trainer_loss(), precision: DType::Float32, backend: 'reference', project: new Skein\Project());
@@ -252,7 +252,10 @@ t('Trainer (widen round 6; round 14: BF16 autocast the default): a Float32 step 
     check($prec($t) === 'high', 'the opt-out: ' . json_encode($prec($t)));
     $t = new Trainer(load(__DIR__ . '/data/llama-tiny'), loss: trainer_loss(), precision: DType::Float32, backend: 'reference', project: new Skein\Project(prefer: 'accuracy'));
     $t->step($data);
-    check($prec($t) === 'high', 'prefer accuracy: ' . json_encode($prec($t)));
+    check($prec($t) === 'highest', 'prefer accuracy: ' . json_encode($prec($t)));   // (bl-num: its table's 'highest', Float32 products; it was 'high', TF32)
+    $t = new Trainer(load(__DIR__ . '/data/llama-tiny'), loss: trainer_loss(), precision: DType::Float32, backend: 'reference', project: new Skein\Project(prefer: 'balance'));
+    $t->step($data);
+    check($prec($t) === 'high', 'prefer balance: ' . json_encode($prec($t)));
     $t = new Trainer(load(__DIR__ . '/data/llama-tiny'), loss: trainer_loss(), precision: DType::Float32, backend: 'reference', project: new Skein\Project(matmulPrecision: 'highest'));
     $t->step($data);
     check($prec($t) === 'highest', "the project's own: " . json_encode($prec($t)));

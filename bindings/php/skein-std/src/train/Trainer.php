@@ -28,9 +28,9 @@ use Skein\models\CausalLM;
  * - where it runs ($devices): every device of the ggml plugin (GPUs and the CPU), placed by the planner; else the reference backend;
  * - the dtype a CausalLM computes in ($precision): training_precision() of the fastest device (BFloat16, Float16, or Float32); the weights are
  *   kept and updated in Float32 when it is narrower (master weights). An Expression computes in the dtypes of its Parameters;
- * - the matmul precision of a Float32 step ($settings['matmulPrecision']): 'high' (no operand rounded below TF32); BFloat16 autocast of an
- *   Expression's products and convolutions (the weights and the optimizer in Float32) only when asked: 'medium' in the settings or the project, or
- *   prefer 'speed' set on the project or in the settings;
+ * - the matmul precision of a Float32 step ($settings['matmulPrecision']): 'medium', BFloat16 autocast (BFloat16 operands, Float32 sums; the
+ *   weights and the optimizer in Float32); a matmulPrecision of the settings or the project instead, or what a prefer of either means
+ *   (docs/design/project.md "What prefer means": 'balance' 'high', 'accuracy' 'highest', Float32 products as torch's default);
  * - loss scaling ($lossScaling): a LossScaler when the model computes in Float16, none otherwise;
  * - activation checkpointing ($checkpointLayers: each layer keeps only its input for the backward pass and computes its other values again there):
  *   on when the step does not fit the devices without it, or fits fewer of them with it (for a CausalLM that has it); placement()'s 'explain'
@@ -105,10 +105,12 @@ final class Trainer
          * 'speed' set on the project or in the settings; accurate by default. (widen round 14, Frode's decision) BF16 autocast is the default: a
          * Float32 step computes at 'medium' (BFloat16 operands where a device has fast BFloat16 products, Float32 sums; the weights and the
          * optimizer in Float32; a device without them keeps Float32, its 'medium' being Float32's). 'high' is the opt-out: settings
-         * matmulPrecision 'high', a project's matmul precision, or prefer 'accuracy' */
+         * matmulPrecision 'high', a project's matmul precision, or a prefer set (bl-num: it was mapped to 'high' here, so prefer 'accuracy' trained
+         * with TF32 products where its table says 'highest': the families' MLP on the RTX PRO 6000 was 0.013 from torch; now the project's
+         * policy resolves it) */
         $prefer = $this->settings['prefer'] ?? (($this->project->settings()['prefer'] ?? null)['value'] ?? null);
-        if ($this->precision === DType::Float32 && !isset($this->settings['matmulPrecision']) && !isset($this->project->settings()['matmul_precision']))
-            $this->settings['matmulPrecision'] = $prefer === 'accuracy' ? 'high' : 'medium';
+        if ($this->precision === DType::Float32 && !isset($this->settings['matmulPrecision']) && !isset($this->project->settings()['matmul_precision']) && ($prefer === null || $prefer === 'speed' || $prefer === 'default'))
+            $this->settings['matmulPrecision'] = 'medium';
         $this->lossScaler = $lossScaling instanceof LossScaler ? $lossScaling : ($lossScaling === false || ($lossScaling === null && $this->precision !== DType::Float16) ? null : new LossScaler());
         $this->optimizer->lossScaler = $this->lossScaler;
         if ($model instanceof CausalLM) {
