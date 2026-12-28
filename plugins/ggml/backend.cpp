@@ -1321,6 +1321,7 @@ struct Plan {
 	                                         * the default from the 3090's (docs/design/marlin-q4k.md, round 34): at 1 and 2 rows ggml's MMVQ is as fast
 	                                         * and the step keeps ggml-cuda's fused gate+up+GLU and one graph; above 32 rows MMQ's int8 mma wins */
 	bool own_ops = false;                   /* the graph has nodes the plugin runs itself (own_op) */
+	std::unordered_set<const ggml_tensor *> gen_nodes;   /* the nodes of generated kernels (they write their results, no temporaries) */
 	std::map<const ggml_tensor *, std::vector<ggml_tensor *>> gen_results;   /* (compiler round 7) per node of a generated kernel of several results: the nodes of its results after the first */
 	int gen_result_nodes = 0;               /* (compiler round 6) the nodes that hold one result each of the generated kernels of several results */
 	int gen_split = 0;                      /* of them, those that spread a row over several groups (elements independent: no reductions) */
@@ -5942,6 +5943,7 @@ bool Tr::gen_kernel(uint32_t i, const sk_step &s)
 	}
 	pl->own_ops = true;
 	pl->gen_kernels++;
+	pl->gen_nodes.insert(node);
 	if (k->splits > 1) pl->gen_split++;
 	if (const sk_attr *lb = attr(s, "label"); lb && lb->kind == SK_ATTR_STRING && lb->u.s && strstr(lb->u.s, "fused from")) pl->gen_fused++;
 	std::vector<Val> r;
@@ -10888,10 +10890,17 @@ uint64_t temp_bound(const Plan *pl, uint64_t *fixed = nullptr)
 	double copy = 0, act = 0;
 	const int n = ggml_graph_n_nodes(gf);
 	auto weight = [](const ggml_tensor *s) { return s->op == GGML_OP_NONE && (ggml_is_quantized(s->type) || s->type == GGML_TYPE_I8 || s->type == GGML_TYPE_F16 || s->type == GGML_TYPE_BF16); };
+	/* the plugin's vision.cu operations and the generated kernels take nothing of the device's pools: their scratch is the plan's own memory
+	 * (vis_scratch(), counted apart), their results the graph's. Counted as products (2 bytes an element of their operands and result), the
+	 * largest of a training step's (the chess encoder's gelu_grad, its attention_grad) was a bound that grew with the batch: 1.16 GB of
+	 * temporaries refused the step at batch 3072, where nothing of it is taken */
+	std::unordered_set<const void *> vis;
+	for (const VisOp &x : pl->vis_ops) vis.insert(&x);
 	for (int k = 0; k < n; k++) {
 		const ggml_tensor *t = ggml_graph_node(gf, k);
 		double a = 0;
 		const AdOp *ad = nullptr;
+		if (own_op(t) && (vis.count(custom_params(t).userdata) || pl->gen_nodes.count(t) || custom_params(t).userdata == (const void *)&gen_holder_own)) continue;
 		if (own_op(t)) for (const AdOp &x : pl->ad_ops) if ((const void *)&x == custom_params(t).userdata) ad = &x;
 		if (ad) {
 			/* the plugin's decode attention (attn_decode.cu): it reads each row's keys and values in its slot of the pools where they are, and its
