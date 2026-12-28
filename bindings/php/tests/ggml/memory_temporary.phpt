@@ -14,8 +14,9 @@ use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, MatMul, Exp, Project};
 $K = 4096;
 $W = Buffer::fromString(str_repeat(pack('f', 0.25), $K * $K))->view(DType::Float32, [$K, $K]);   // 64 MB
-// n rows of 16 KB: bounded at 2^20 rows (16 GB a value, 32 GB the product's, more than the card's), run at 16
-$g = (new Graph(['y' => new MatMul(new Exp(new Input('x', DType::Float32, ['n', $K])), $W)]))->withDimensions(['n' => [1, 16, 2 ** 20]]);
+// n rows of 16 KB: bounded at 2^22 rows (64 GB a value: the input, its Exp and the product's 192 GB, more than any card's; at 2^20
+// rows black's 96 GB held the three values once a Float32 product was no longer charged 32 GB of conversions ggml-cuda does not make), run at 16
+$g = (new Graph(['y' => new MatMul(new Exp(new Input('x', DType::Float32, ['n', $K])), $W)]))->withDimensions(['n' => [1, 16, 2 ** 22]]);
 $in = ['x' => Buffer::fromString(str_repeat(pack('f', 0.0), $K * 16))->view(DType::Float32, [16, $K])];
 $mb = fn($b) => round($b / 1048576);
 $gb = 1 << 30;

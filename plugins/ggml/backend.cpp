@@ -10437,6 +10437,14 @@ uint64_t temp_bound(const Plan *pl, uint64_t *fixed = nullptr)
 			 * slots of 10,240 positions, a decode refused at load */
 			const double splits = (double)((ad->MAX + 127) / 128);
 			a = 4.0 * (double)ggml_nelements(t) + 1.5 * (double)t->ne[2] * ad->T * ad->H * splits * 4.0 * (ad->D + 2) * 4.0;
+		} else if (t->op == GGML_OP_MUL_MAT && !ggml_is_quantized(t->src[0]->type) && ggml_is_contiguous(t->src[0]) && t->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(t->src[1])) {
+			/* (compiler 4) a product of a float first operand, a value or a weight: ggml-cuda converts only the Float32 second operand, and only for a
+			 * 16-bit first one (cuBLAS's 16-bit product; a Float16 result staged), never the first. Counted as a weight's product of two computed
+			 * values (2 bytes an element of each and of the result), the exact numerics' product of a mixture's gathered experts (BFloat16 copies,
+			 * [2048, 512, 1920]) asked 4 GB at 240 tokens of ExpertBlocksTest's model, which the sizing's placement does not count: the flat batch's
+			 * compile found no room for them on a 24 GB card */
+			const ggml_type w = t->src[0]->type;
+			a = w == GGML_TYPE_F32 ? 0.0 : 2.0 * (double)ggml_nelements(t->src[1]) + (w == GGML_TYPE_F16 ? 2.0 * (double)ggml_nelements(t) : 0.0);
 		} else if (t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID || t->op == GGML_OP_OUT_PROD || own_op(t)) {
 			a = 2.0 * (double)ggml_nelements(t);
 			const ggml_tensor *x = nullptr;
