@@ -20,25 +20,31 @@ $q = new Quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [strlen
 $w3 = Buffer::fromString(str_repeat(pack('f', 0.001), $n * 1536))->view(DType::Float32, [$n, 1536]);   // 25.2 MB
 $x = new Input('x', DType::Float32, ['batch', $n]);
 $in = ['x' => Buffer::fromString(str_repeat(pack('f', 0.5), 2 * $n))->view(DType::Float32, [2, $n])];
-// a GPU with room for the dequantised weight and the 25 MB beside it, not for the weight twice
-// (compiler round 8, decision 45: and for the 128 MiB of working memory the plan holds on ggml-cuda, which dequantises the weight in the graph
-// (the rows gathered to Float32, and their transposed copy). The cap was 690 MiB: the plan's own figure does not fit it, and it never did:
-// both graphs RAN on reference:cpu there, and placement() afterwards, an estimate that did not count the plan's values, said ggml-cuda.
-// Both fit from 805 MiB; the weight counted twice would need 869)
-$p = new Project(backend: 'auto', numerics: 'exact', options: ['devices' => ['ggml:ggml-cuda:0' => 818 * 1048576, 'reference:cpu']]);
-$a = new Graph(['y' => new Tanh(new MatMul($x, new Cast($q, DType::Float32)))]);
-$b = new Graph(['y' => new Tanh(new MatMul(new Tanh(new MatMul($x, new Cast($q, DType::Float32))), $w3))]);
-$p->compute($a, $in);
-$y = @$p->compute($b, $in);   /* (without the fix: the warning that the products run on the CPU) */
+// the two graphs in a project whose ggml-cuda:0 is capped at $mib MiB; $same: the second reads the first's weight, else another of the same size
+$run = function (int $mib, bool $same) use ($q, $bytes, $n, $w3, $x, $in) {
+    $q2 = $same ? $q : new Quantized(Buffer::fromString($bytes, false)->view(DType::UInt8, [strlen($bytes)]), 'q8_0', [$n, $n]);
+    $p = new Project(backend: 'auto', numerics: 'exact', options: ['devices' => ['ggml:ggml-cuda:0' => $mib * 1048576, 'reference:cpu']]);
+    $a = new Graph(['y' => new Tanh(new MatMul($x, new Cast($q, DType::Float32)))]);
+    $b = new Graph(['y' => new Tanh(new MatMul(new Tanh(new MatMul($x, new Cast($q2, DType::Float32))), $w3))]);
+    $p->compute($a, $in);
+    $y = @$p->compute($b, $in);   /* (without the fix: the warning that the products run on the CPU) */
+    // where each graph ran: the devices that hold its plan (the project's memory rows)
+    $on = [];
+    foreach ($p->memory()['graphs'] as $i => $row) $on[$i] = array_keys(array_filter($row['memory'] ?? [], fn($m) => $m['total'] > 0));
+    return [$on, $y];
+};
+$card = fn(array $on) => ($on[0] ?? []) === ['ggml:ggml-cuda:0'] && ($on[1] ?? []) === ['ggml:ggml-cuda:0'];
+// (backlog sprint) a GPU with room for the second graph beside the first when it reads ANOTHER weight of the same size: the smallest such cap,
+// found by halving (4 MiB), and 8 MiB more. A fixed cap (818 MiB, from the 3090) cannot do on another card: the backend's own part differs (a
+// CUDA context of 748 MiB on an RTX PRO 6000, about 300 on the 3090). Reading the first graph's weight, the second fits there too: the weight held for
+// the first costs it nothing. Before the fix it needed 63 MiB more than with another weight (black: 943 against 878 MiB; the 3090: 489 against 427),
+// the held conversion's credit taken back by the layout's lower bound, and ran on the CPU
+[$lo, $hi] = [256, 4096];
+if (!$card($run($hi, false)[0])) die("the second graph with another weight does not fit even at $hi MiB\n");
+while ($hi - $lo > 4) { $m = intdiv($lo + $hi, 2); if ($card($run($m, false)[0])) $hi = $m; else $lo = $m; }
+[$on, $y] = $run($hi + 8, true);
+foreach (['first', 'second'] as $i => $k) printf("%s graph: %s\n", $k, !empty($on[$i]) ? implode(' > ', $on[$i]) : 'reference:cpu');
 $y = is_array($y) ? reset($y) : $y;
-// where each graph ran: the devices that hold its plan (the project's memory rows). placement() of a graph with no inputs, as this asked, plans it at unknown
-// sizes: a plan no run uses, which the context's plan cache used to give back from the runs' (the plan of a graph lived on after it, cleanup 12), and which says
-// the CPU
-$rows = $p->memory()['graphs'];
-foreach (['first', 'second'] as $i => $k) {
-    $on = array_keys(array_filter($rows[$i]['memory'] ?? [], fn($m) => $m['total'] > 0));
-    printf("%s graph: %s\n", $k, $on ? implode(' > ', $on) : 'reference:cpu');
-}
 printf("y: %s\n", abs($y->toArray()[1][1535]) > 0 ? 'computed' : 'wrong');
 ?>
 --EXPECT--

@@ -1556,7 +1556,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 	const skj *profdoc = NULL;
 	bool ok = false;
 	uint32_t *allow = NULL, *cand = NULL;
-	uint64_t *mem = NULL, *mem_ip = NULL, *mem_host = NULL, *macts = NULL, *mnp = NULL, *mem_dev[32] = { NULL };
+	uint64_t *mem = NULL, *mem_ip = NULL, *mem_host = NULL, *macts = NULL, *mnp = NULL, *mem_dev[32] = { NULL }, *reused_dev[32] = { NULL };
 	uint32_t *bad = NULL;
 	double *tp = NULL, *xt = NULL;
 	blk blks[256], blks_m[256], blks_f[256];
@@ -1886,6 +1886,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 			if (!any) continue;
 			c.dq_now = dqr;
 			mem_dev[d] = emalloc((size_t)M * M * sizeof(uint64_t));
+			reused_dev[d] = ecalloc((size_t)M * M, sizeof(uint64_t));
 			c.in_place_on = in->in_place && in->in_place_dev && in->in_place_dev[d];
 			c.host_stage = !c.in_place_on && in->host_dev && in->host_dev[d] && (in->input_away || in->out_away);
 			c.res_now = row;
@@ -1895,7 +1896,7 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 				for (uint32_t k = 0; k < M; k++) mem_dev[d][(size_t)i * M + k] = UINT64_MAX;
 				for (uint32_t q = cand[i]; q < c.n && j < M; q++) {
 					sacc_add(&a, &c, q, is_output, host_take);
-					while (j < M && cand[j] == q + 1) { mem_dev[d][(size_t)i * M + j] = sacc_total(&a, &c, q + 1); j++; }
+					while (j < M && cand[j] == q + 1) { mem_dev[d][(size_t)i * M + j] = sacc_total(&a, &c, q + 1); reused_dev[d][(size_t)i * M + j] = a.reused; j++; }
 					if (a.weights + (in->temp_free ? a.pstate : a.state + a.maxstep) > (maxcap ? maxcap : UINT64_MAX) && !host_take[c.op_step[q]]) break;
 				}
 			}
@@ -1943,7 +1944,12 @@ static bool place_main(const pl_place_in *in, pl_plan_out *out, char *err, size_
 				if (j == M) continue;
 				if (ex->at_least && !ex->measured) {   /* (a figure at the typical sizes: a lower bound, as before decision 45) */
 					if (!x.xmem) x.xmem = ecalloc((size_t)nd * M * M + 1, sizeof(uint64_t));
-					const uint64_t rules = blk_mem(&x, (int)ex->dev, i, j);
+					/* (backlog sprint) against the block's walk with the weights held for another graph counted (reused_dev): the figure is what the
+					 * block's program needs, which does not know what is held. Against the walk without them, the bound took their credit back: a
+					 * graph reading a Q8_0 weight another graph holds dequantised needed exactly what one reading another such weight needs, while
+					 * the held copy was taken off its room, and it ran on the CPU where the other fitted (black, place_held_conversion.phpt) */
+					const uint64_t walk = blk_mem(&x, (int)ex->dev, i, j), held = reused_dev[ex->dev] && walk != UINT64_MAX ? reused_dev[ex->dev][(size_t)i * M + j] : 0;
+					const uint64_t rules = walk == UINT64_MAX ? walk : walk + held;
 					x.xmem[((size_t)ex->dev * M + i) * M + j] = ex->bytes > rules ? ex->bytes - rules : 0;
 					continue;
 				}
@@ -2160,7 +2166,7 @@ done:
 	if (macts) efree(macts);
 	if (mnp) efree(mnp);
 	if (mem_ip) efree(mem_ip);
-	for (uint32_t d = 0; d < 32; d++) if (mem_dev[d]) efree(mem_dev[d]);
+	for (uint32_t d = 0; d < 32; d++) { if (mem_dev[d]) efree(mem_dev[d]); if (reused_dev[d]) efree(reused_dev[d]); }
 	if (mem_host) efree(mem_host);
 	if (bad) efree(bad);
 	if (tp) efree(tp);
