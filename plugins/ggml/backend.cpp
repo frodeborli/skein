@@ -978,6 +978,12 @@ sk_status g_tensor_reside(void *, const void *data, int where, uint64_t *bytes)
 void set_held(ggml_tensor *t, int dt, const void *src, int64_t row)
 {
 	if (held(dt) == dt) { ggml_backend_tensor_set(t, src, 0, ggml_nbytes(t)); return; }
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	/* (compiler 4) narrow integers and Bool into ggml-cuda memory: their bytes uploaded and widened there (an image's, a packed board's: 4
+	 * times the bytes over the bus, and the host's conversion, SkeinApp's chess boards 2.2 ms a step at 64 rows) */
+	const int wk = dt == SK_UINT8 ? VIS_SRC_U8 : dt == SK_INT8 ? VIS_SRC_I8 : dt == SK_UINT16 ? VIS_SRC_U16 : dt == SK_INT16 ? VIS_SRC_I16 : dt == SK_BOOL ? VIS_SRC_BOOL : -1;
+	if (wk >= 0 && t->buffer && !ggml_backend_buffer_is_host(t->buffer) && skein_vision_widen_set(t->data, src, ggml_nelements(t), wk)) return;
+#endif
 	std::vector<uint8_t> b(ggml_nbytes(t));
 	to_held(dt, src, b.data(), ggml_nelements(t), row);
 	ggml_backend_tensor_set(t, b.data(), 0, b.size());
@@ -1150,7 +1156,9 @@ thread_local const sk_step *tl_translating_at = nullptr;
 struct GgmlRefused : std::runtime_error { using std::runtime_error::runtime_error; };
 
 struct InSpec { int32_t step; int index; ggml_tensor *leaf = nullptr; int dt = -1; bool alias_target = false; int layout = 0;
-                int64_t bound = 0; };   /* bound: integer arithmetic here takes its values within it (exact_ints()): checked when uploaded; 0: none */
+                int64_t bound = 0;
+                bool raw = false;   /* raw: the leaf holds the input's bytes as the host has them (narrow integers, Bool: VIS_WIDEN widens them on the device) */
+                ggml_tensor *wide = nullptr; struct VisOp *wop = nullptr; };   /* (raw) the leaf of the input held widened, a device tensor of ours bound there; the widening's node */   /* bound: integer arithmetic here takes its values within it (exact_ints()): checked when uploaded; 0: none */
 
 /* host-made inputs (positions, masks) computed from a program input before each run */
 int64_t attr_i(const sk_step &s, const char *n, int64_t d);
@@ -1294,6 +1302,7 @@ struct Plan {
 	int matmul_views = 0;   /* (widen round 14) the products vision.cu's VIS_MATMUL computes (own_matmul()) */
 	int attn_bf16 = 0, attn_scaled = 0;   /* (compiler 4) the plugin's attention kernels (forward and gradient) in BFloat16 (no scales), and in Float16 with the powers of two of v and dy */
 	int matmul_adds = 0;   /* (compiler 4) adds in a product's epilogue (fuse_matmul_adds()) */
+	int widened_inputs = 0;   /* (compiler 4) inputs uploaded as their bytes and widened on the device (VIS_WIDEN) */
 	int adamw_scaled = 0;   /* (compiler 4) AdamW updates of a scaled gradient by the plugin's kernel (VIS_ADAMW: the clip's coefficient read in the update) */
 	int casts_fused = 0;   /* (compiler 4) the products' BFloat16 casts written by another node that passes over the value (fuse_bf16_casts()) */
 	int matmul_bf16_weights = 0;   /* (widen round 14) of those, the products of a weight the plan's optimizer updates, read as its BFloat16 copy (autocast) */
@@ -3723,6 +3732,30 @@ bool Tr::step(uint32_t i)
 		 * (a slot pool, a training step's weights from the step before), and on a device in host memory a host input is read where it is.
 		 * ggml-vulkan reads the buffer of every tensor of a graph */
 		ggml_context *ic = ne[0] * ne[1] * ne[2] * ne[3] == 0 ? in : lin;   /* (one of no elements: a tensor of the plan's own, which costs nothing; it is never uploaded) */
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		/* (compiler 4) narrow integers and Bool on ggml-cuda: the input's bytes uploaded as they are, widened on the device (VIS_WIDEN) to the
+		 * dtype ggml holds. Widened on the host, an image's or a packed board's bytes were 4 times the bytes over the bus, and the host's
+		 * conversion before it (the chess step's UInt8 boards: 2.0 ms of a step at 64 rows, 8.5 at 256) */
+		const int wk = s.dtype == SK_UINT8 ? VIS_SRC_U8 : s.dtype == SK_INT8 ? VIS_SRC_I8 : s.dtype == SK_UINT16 ? VIS_SRC_U16 : s.dtype == SK_INT16 ? VIS_SRC_I16 : s.dtype == SK_BOOL ? VIS_SRC_BOOL : -1;
+		if (cuda && wk >= 0 && !rows2d && ic == lin) {
+			/* (an input that comes as a device tensor of ours is held widened already: bound to the second leaf, and copied as it is, VisOp::copy) */
+			const int64_t n = ne[0] * ne[1] * ne[2] * ne[3];
+			ggml_tensor *leaf = ggml_new_tensor_1d(ic, GGML_TYPE_I8, (int64_t)sk_dtype_bytes((sk_dtype)s.dtype, (uint64_t)n));
+			ggml_tensor *wide = ggml_new_tensor_4d(ic, t, ne[0], ne[1], ne[2], ne[3]);
+			ggml_set_input(leaf);
+			ggml_set_input(wide);
+			VisOp op;
+			op.kind = VIS_WIDEN; op.N = n; op.C = wk;
+			pl->vis_ops.push_back(op);
+			pl->own_ops = true;
+			InSpec is; is.step = (int32_t)i; is.index = s.index; is.leaf = leaf; is.dt = s.dtype; is.raw = true; is.wide = wide; is.wop = &pl->vis_ops.back();
+			pl->ins.push_back(is);
+			ggml_tensor *a2[2] = { leaf, wide };
+			v[i] = { ggml_custom_4d(g, t, ne[0], ne[1], ne[2], ne[3], a2, 2, own_op_cpu, 1, &pl->vis_ops.back()), s.dtype == SK_BOOL ? SK_BOOL : held(s.dtype) };
+			pl->widened_inputs++;
+			return true;
+		}
+#endif
 		ggml_tensor *leaf = rows2d ? ggml_new_tensor_2d(ic, t, ne[0] * ne[1], ne[2]) : ggml_new_tensor_4d(ic, t, ne[0], ne[1], ne[2], ne[3]);
 		ggml_set_input(leaf);
 		InSpec is; is.step = (int32_t)i; is.index = s.index; is.leaf = leaf; is.dt = s.dtype;
@@ -9496,6 +9529,15 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 		const DLManagedTensorVersioned *t = inputs[is.index];
 		GT *gt = gt_of(t);
 		ggml_tensor *leaf = is.leaf;
+		if (is.raw) {   /* (VIS_WIDEN) a device tensor of ours, held widened: read there, copied as it is; else the bytes uploaded, widened (below) */
+			is.wop->copy = gt && gt->dev == pl->dev && gt->t->type == is.wide->type && ggml_nbytes(gt->t) == ggml_nbytes(is.wide) && gt->layout == LAYOUT_PLAIN;
+			if (is.wop->copy) {
+				restore.push_back({ leaf, { leaf->data, leaf->buffer } });
+				restore.push_back({ is.wide, { is.wide->data, is.wide->buffer } });
+				leaf->data = is.wide->data = gt->t->data; leaf->buffer = is.wide->buffer = gt->buf;
+				continue;
+			}
+		}
 		if (gt && gt->layout != is.layout && gt->dev == pl->dev && gt->zero) gt->layout = is.layout;   /* (zeros: the same in either order) */
 		else if (gt && gt->layout != is.layout && gt->dev == pl->dev) { gt_wait(gt); heads_transpose(gt->t, gt->dev); gt->layout = is.layout; }   /* (a state crossing into or out of ggml's order: once) */
 		else if (gt && gt->dev != pl->dev && gt->layout != LAYOUT_PLAIN) { heads_transpose(gt->t, gt->dev); gt->layout = LAYOUT_PLAIN; }   /* (another device's: read as it means) */
@@ -9627,16 +9669,17 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 		}
 		if (auto po = pl->spooled.find(leaf); po != pl->spooled.end() && leaf->buffer == pl->spool) {   /* (made on the host, uploaded with the others below) */
 			uint8_t *dst = pl->shost.data() + po->second;
-			if (held(is.dt) != is.dt) to_held(is.dt, src, dst, ggml_nelements(leaf), last_dim(t->dl_tensor)); else memcpy(dst, src, ggml_nbytes(leaf));
+			if (held(is.dt) != is.dt && !is.raw) to_held(is.dt, src, dst, ggml_nelements(leaf), last_dim(t->dl_tensor)); else memcpy(dst, src, ggml_nbytes(leaf));
 			pl->spool_dirty = std::max(pl->spool_dirty, po->second + ggml_nbytes(leaf));
 		}
-		else 		if (held(is.dt) != is.dt) xf.set_held(leaf, is.dt, src, last_dim(t->dl_tensor));   /* (Int64 positions and token ids as Int32, ...) */
+		else 		if (held(is.dt) != is.dt && !is.raw) xf.set_held(leaf, is.dt, src, last_dim(t->dl_tensor));   /* (Int64 positions and token ids as Int32, ...) */
 		else if (is.layout != LAYOUT_HEADS_T) xf.set(leaf, src, 0, ggml_nbytes(leaf));
 		else {
 			xf.finish();
 			ggml_backend_tensor_set(leaf, src, 0, ggml_nbytes(leaf));
 			heads_transpose(leaf, pl->dev);   /* from the host: into ggml's order */
 		}
+		if (is.raw) { restore.push_back({ is.wide, { is.wide->data, is.wide->buffer } }); is.wide->data = leaf->data; is.wide->buffer = leaf->buffer; }   /* (not read: the bytes are widened) */
 	}
 	if (pl->spool_dirty) {   /* the small inputs made above: one copy */
 		ggml_tensor pt;
@@ -11775,8 +11818,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	snprintf(b, sizeof b, "},\"q2s_rows\":\"%lld:%lld\",\"q4k_mma_rows\":\"%lld:%lld\",\"awq_mmq_from\":%lld,\"quant_head\":%s,\"quant_head_sigmas\":%g,\"f16_sums\":%s,\"q4k_mma_sums\":\"%s\",", (long long)pl->q2s_from, (long long)pl->q2s_to, (long long)pl->mma_from, (long long)pl->mma_to,
 		(long long)pl->awq_mmq_from, pl->quant_head ? "true" : "false", (double)pl->quant_head_sigmas, pl->f16_sums ? "true" : "false", pl->q4k_ordered ? "ordered" : "atomic");
 	k += b;
-	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"matmul_views\":%d,\"matmul_bf16_weights\":%d,\"casts_fused\":%d,\"matmul_adds\":%d,\"adamw_scaled\":%d,\"attn_bf16\":%d,\"attn_scaled\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
-		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->matmul_views, pl->matmul_bf16_weights, pl->casts_fused, pl->matmul_adds, pl->adamw_scaled, pl->attn_bf16, pl->attn_scaled, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
+	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"matmul_views\":%d,\"matmul_bf16_weights\":%d,\"casts_fused\":%d,\"matmul_adds\":%d,\"adamw_scaled\":%d,\"widened_inputs\":%d,\"attn_bf16\":%d,\"attn_scaled\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
+		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->matmul_views, pl->matmul_bf16_weights, pl->casts_fused, pl->matmul_adds, pl->adamw_scaled, pl->widened_inputs, pl->attn_bf16, pl->attn_scaled, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
 	k += b;
 	snprintf(b, sizeof b, "\"tanh\":\"%s\",\"slots\":\"%d%d\",\"add_norm\":%s,\"run_graph\":%s,\"map_lookups\":%s,", pl->tanh_own_used ? "own" : "ggml", pl->conv_slots, pl->gdn_slots, pl->add_norm ? "true" : "false", pl->run_graph ? "true" : "false", pl->map_lookups ? "true" : "false");
 	k += b;

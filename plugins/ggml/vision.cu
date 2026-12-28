@@ -766,6 +766,51 @@ __global__ void __launch_bounds__(256) vis_adamw(const float *p, const float *g,
 	const float vh = sqrtf(gvi * beta2h) + eps;
 	y[i] = p[i] * (1.0f - alpha * wd) - alpha * mh / vh;
 }
+/* (compiler 4) VIS_WIDEN: an input of narrow integers (or Bool) uploaded as its bytes, widened here to the dtype ggml holds it as: Int32 (Bool:
+ * Float32 0 and 1). Widened on the host it was 4 times the bytes over the bus, and the host's conversion (the chess step's board bytes: 2.0 ms a step
+ * at 64 rows) */
+__global__ void __launch_bounds__(256) vis_widen(const void *x, void *y, int64_t n, int kind)
+{
+	const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+	if (i >= n) return;
+	switch (kind) {
+	case VIS_SRC_U8: ((int32_t *)y)[i] = ((const uint8_t *)x)[i]; break;
+	case VIS_SRC_I8: ((int32_t *)y)[i] = ((const int8_t *)x)[i]; break;
+	case VIS_SRC_U16: ((int32_t *)y)[i] = ((const uint16_t *)x)[i]; break;
+	case VIS_SRC_I16: ((int32_t *)y)[i] = ((const int16_t *)x)[i]; break;
+	default: ((float *)y)[i] = ((const uint8_t *)x)[i] ? 1.0f : 0.0f; break;
+	}
+}
+}   // namespace
+extern "C" bool skein_vision_widen_set(void *dst, const void *host, int64_t n, int kind)
+{
+	cudaPointerAttributes a;
+	if (cudaPointerGetAttributes(&a, dst) != cudaSuccess || a.type != cudaMemoryTypeDevice) { (void)cudaGetLastError(); return false; }
+	const size_t bytes = (size_t)n * (kind == VIS_SRC_U16 || kind == VIS_SRC_I16 ? 2 : 1);
+	static std::mutex mu;
+	static std::map<int, std::pair<void *, size_t>> stage;   /* (per device: the bytes' place, kept at the largest seen) */
+	std::lock_guard<std::mutex> lk(mu);
+	int prev = 0;
+	cudaGetDevice(&prev);
+	cudaSetDevice(a.device);
+	std::pair<void *, size_t> &st = stage[a.device];
+	bool ok = true;
+	if (st.second < bytes) {
+		if (st.first) cudaFree(st.first);
+		st = { nullptr, 0 };
+		ok = cudaMalloc(&st.first, bytes) == cudaSuccess;
+		if (ok) st.second = bytes; else { st.first = nullptr; (void)cudaGetLastError(); }
+	}
+	if (ok && n > 0) {
+		ok = cudaMemcpyAsync(st.first, host, bytes, cudaMemcpyHostToDevice, cudaStreamPerThread) == cudaSuccess;
+		if (ok) vis_widen<<<blocks(n), 256, 0, cudaStreamPerThread>>>(st.first, dst, n, kind);
+		ok = ok && cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess;
+		if (!ok) (void)cudaGetLastError();
+	}
+	cudaSetDevice(prev);
+	return ok;
+}
+namespace {
 __global__ void __launch_bounds__(256) vis_to_f32(const nv_bfloat16 *x, float *y, int64_t n, int vec)
 {
 	const int64_t i = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * (vec ? 4 : 1);
@@ -1897,6 +1942,11 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 	case VIS_ADAMW:
 		vis_adamw<<<blocks(op->N), 256, 0, ctx->stream()>>>((const float *)t->src[0]->data, (const float *)t->src[1]->data, (float *)t->src[2]->data, (float *)t->src[3]->data,
 			(const float *)t->src[4]->data, (float *)t->data, op->N);
+		rc = 0;
+		break;
+	case VIS_WIDEN:
+		if (op->copy) CUDA_CHECK(cudaMemcpyAsync(t->data, t->src[1]->data, ggml_nbytes(t), cudaMemcpyDeviceToDevice, ctx->stream()));
+		else vis_widen<<<blocks(op->N), 256, 0, ctx->stream()>>>(t->src[0]->data, t->data, op->N, (int)op->C);
 		rc = 0;
 		break;
 	case VIS_ERF:

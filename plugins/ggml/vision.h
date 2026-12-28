@@ -9,11 +9,14 @@
 struct ggml_backend;
 struct ggml_tensor;
 
-enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6, VIS_GEGLU = 7, VIS_ATTENTION_GRAD = 8, VIS_CROSS_ENTROPY = 9, VIS_CROSS_ENTROPY_GRAD = 10, VIS_CONV2D_GRAD = 11, VIS_BATCH_NORM = 12, VIS_BATCH_NORM_GRAD = 13, VIS_ERF = 14, VIS_LAYER_NORM_GRAD = 15, VIS_GELU_GRAD = 16, VIS_MATMUL = 17, VIS_COLSUM = 18, VIS_TO_BF16 = 19, VIS_TO_F32 = 20, VIS_ADAMW = 21 };
+enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6, VIS_GEGLU = 7, VIS_ATTENTION_GRAD = 8, VIS_CROSS_ENTROPY = 9, VIS_CROSS_ENTROPY_GRAD = 10, VIS_CONV2D_GRAD = 11, VIS_BATCH_NORM = 12, VIS_BATCH_NORM_GRAD = 13, VIS_ERF = 14, VIS_LAYER_NORM_GRAD = 15, VIS_GELU_GRAD = 16, VIS_MATMUL = 17, VIS_COLSUM = 18, VIS_TO_BF16 = 19, VIS_TO_F32 = 20, VIS_ADAMW = 21, VIS_WIDEN = 22 };
+/* VIS_WIDEN's source kinds (VisOp::C): an input's bytes as the host has them, widened on the device to the dtype ggml holds (Int32; Bool: Float32) */
+enum { VIS_SRC_U8 = 0, VIS_SRC_I8 = 1, VIS_SRC_U16 = 2, VIS_SRC_I16 = 3, VIS_SRC_BOOL = 4 };
 enum { VIS_W_F16 = 0, VIS_W_BF16 = 1, VIS_W_F32 = 2 };   /* (VIS_W_F32, widen round 11: a Float32 weight as it is, conv2d's staged path; exact: Float32 products, else TF32) */
 
 struct VisOp {
 	int kind = 0;
+	bool copy = false;   /* VIS_WIDEN: this run's input is held widened already (src[1]): copied as it is */
 	/* conv2d: srcs x [N, C, H, W] (Float32), w [O, C, KH, KW] (Float16 or BFloat16: wtype; the activation is rounded to it, the sums are Float32),
 	 * bias [O] (Float32) or none; the result [N, O, Ho, Wo] (Float32) */
 	int64_t N = 0, C = 0, H = 0, W = 0, O = 0, KH = 0, KW = 0, sh = 1, sw = 1, ph = 0, pw = 0, dh = 1, dw = 1, Ho = 0, Wo = 0;
@@ -105,3 +108,6 @@ extern "C" int skein_vision_run(ggml_backend *be, const VisOp *op, const ggml_te
  * by every plan (a plan holds the largest of its operations') */
 enum { VIS_SCRATCH_SLOTS = 7 };
 extern "C" size_t skein_vision_scratch_need(const VisOp *op);
+/* (compiler 4) n narrow integers (or Bool) of kind (VIS_SRC_*) from host memory into dst, device memory of ggml-cuda, widened there (Int32;
+ * Bool Float32): the bytes over the bus, not the widened values. Synchronous. false: dst is not device memory (nothing done) */
+extern "C" bool skein_vision_widen_set(void *dst, const void *host, int64_t n, int kind);
