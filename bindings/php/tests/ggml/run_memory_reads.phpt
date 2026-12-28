@@ -10,23 +10,29 @@ SKEIN_PROFILE=none
 --FILE--
 <?php // SPDX-License-Identifier: MIT OR Apache-2.0
 use Buffers\{Buffer, DType, CpuDevice};
-use Skein\{Graph, Input, Project, Tanh};
+use Skein\{Graph, Input, Project, Add};
 $cuda = ''; foreach (Skein\backends()['ggml'] as $d) if (!$cuda && str_starts_with($d, 'ggml-cuda')) $cuda = $d;
 $D0 = new Skein\ggml\Device($cuda);
 $T32 = fn(array $v) => Buffer::fromString(pack('g*', ...$v))->view(DType::Float32, [9, 64]);
 $a = $T32(array_fill(0, 576, 0.5))->to($D0); $b = $T32(array_fill(0, 576, 0.25))->to($D0);
-$g = new Graph(['y' => new Tanh(new Input('x', DType::Float32, [9, 64]))]);
+/* (an addition: ggml's own node on every card. Tanh was one here, but where the CUDA toolchain's tanh is the fast approximation the plugin makes its own
+ * node of it (Float32 accuracy), a plan of own nodes runs as a CUDA graph of the whole run, and the premise of this test (ggml's graphs, a plan without
+ * own nodes) did not hold: black's RTX PRO 6000) */
+$g = new Graph(['y' => new Add(new Input('x', DType::Float32, [9, 64]), 1.0)]);
 $p = new Project(backend: 'ggml', options: ['device' => $cuda]);
+$own = fn() => $p->stats($g)['plans'][0]['backend_info']['own_nodes'];
 $reads = fn() => $p->stats($g)['plans'][0]['backend_info']['run_memory_reads'];
 $val = fn($o) => round(unpack('g', $o[0]->to(CpuDevice::get())->buffer->toString())[1], 4);
 for ($i = 0; $i < 50; $i++) $o = $p->compute($g, ['x' => $a]);
 $r1 = $reads(); echo "50 runs: ", $val($o), ", memory read ", $r1 <= 3 ? 'at the first runs only' : "$r1 times", "\n";
 $o = $p->compute($g, ['x' => $b]); $r2 = $reads();
+echo "own nodes of the plan: ", $own(), "\n";
 echo "another operand: ", $val($o), ", memory read ", $r2 > $r1 ? 'again' : 'not again', "\n";
 for ($i = 0; $i < 50; $i++) $o = $p->compute($g, ['x' => $b]);
 $r3 = $reads(); echo "50 runs more: ", $val($o), ", memory read ", $r3 - $r2 <= 3 ? 'at the first runs only' : ($r3 - $r2) . ' times', "\n";
 ?>
 --EXPECT--
-50 runs: 0.4621, memory read at the first runs only
-another operand: 0.2449, memory read again
-50 runs more: 0.2449, memory read at the first runs only
+50 runs: 1.5, memory read at the first runs only
+own nodes of the plan: 0
+another operand: 1.25, memory read again
+50 runs more: 1.25, memory read at the first runs only
