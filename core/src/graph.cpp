@@ -4057,7 +4057,11 @@ uint64_t residency_identity(const DLManagedTensorVersioned *t) { return t && !t-
 void residency_note(const ResSite &s, const DLManagedTensorVersioned *const *ins, size_t nin, const DLManagedTensorVersioned *const *outs, size_t nout)
 {
 	if (device_is_host(s.dev) || !s.g) return;
-	if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: run %" PRIu64 " of a plan on %s: %zu inputs, %zu destinations\n", s.run, s.target.c_str(), nin, nout);
+	if (getenv("SKEIN_PLACE_DEBUG")) {
+		size_t host = 0, named = 0;
+		for (size_t i = 0; i < nin; i++) if (ins[i] && device_is_host(ins[i]->dl_tensor.device)) { host++; if (residency_identity(ins[i])) named++; }
+		fprintf(stderr, "residency: run %" PRIu64 " of a plan on %s: %zu inputs (%zu in host memory, %zu with an identity), %zu destinations\n", s.run, s.target.c_str(), nin, host, named, nout);
+	}
 	std::vector<std::pair<uint64_t, uintptr_t>> flagged;
 	uint64_t run = 0;
 	const bool lossy64 = (device_flags_of_name(s.target.substr(s.target.find(':') == std::string::npos ? 0 : s.target.find(':') + 1)) & SK_DEVICE_HOLDS_64BIT_AS_32) != 0;

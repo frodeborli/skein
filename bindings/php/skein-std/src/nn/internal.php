@@ -60,13 +60,3 @@ function hole_like(Expression|Tensor $x): Input
 {
     return new Input(null, $x->dtype, array_map(fn($d) => is_int($d) ? $d : null, $x->shape->toArray()));
 }
-
-/**
- * $new, loaded from a file or a checkpoint (in host memory), where $old, the value it replaces, is: on a device (a Trainer on one GPU keeps its Parameters,
- * its weights and its optimizer's state there) the load goes there too, as the one device's values stay: in host memory they went up and down with every step
- */
-function placed_like(\Buffers\Tensor $new, \Buffers\Tensor $old): \Buffers\Tensor
-{
-    $at = $old->buffer->device;
-    return $at->hostAccessible ? $new : $new->to($at);
-}

@@ -2700,11 +2700,13 @@ sk_status run_stage(PPlan *pl, const std::vector<Stage *> &stages, uint32_t si, 
 		DLDevice named{};
 		for (size_t k = 0; k < outs.size(); k++) if ((direct[k] = direct_output(pl, stages, si, sp.out_slot[k], outputs, out_of, dev_name, named)) >= 0) outs[k] = outputs[direct[k]];
 	}
+	std::vector<const DLManagedTensorVersioned *> res_in, res_out;
 	for (size_t k = 0; k < ins.size() && rs == SK_OK; k++) {
 		int32_t src = sp.in_src[k];
 		const sk_step &s = p->steps[src];
 		const DLManagedTensorVersioned *t = s.kind == SK_STEP_INPUT ? inputs[s.index] : env.v[src];
 		if (!t) { rs = pfail(SK_E_INTERNAL, "placement: the value %d of the program is not available for stage %u", src, si); break; }
+		if (s.kind == SK_STEP_INPUT && device_is_host(t->dl_tensor.device)) res_in.push_back(t);   /* (residency: the caller's host tensors, not the stage's copies of them below) */
 		if (!on_device(t, st->t)) {   /* through host memory */
 			DLManagedTensorVersioned *h = nullptr;
 			auto a = std::chrono::steady_clock::now();
@@ -2766,11 +2768,12 @@ sk_status run_stage(PPlan *pl, const std::vector<Stage *> &stages, uint32_t si, 
 		}
 		clear_error();
 		const auto rt0 = std::chrono::steady_clock::now();
+		for (size_t k = 0; k < outs.size(); k++) if (direct[k] >= 0 && outputs[direct[k]] && device_is_host(outputs[direct[k]]->dl_tensor.device)) res_out.push_back(outputs[direct[k]]);   /* (residency: the caller's destinations the stage writes) */
 		rs = st->be->b.run(st->be->b.state, st->plan, ps.data(), ins.data(), sc.data(), outs.data());
 		if (rs == SK_OK && st->t->kind != PL_CPU && tl_run_graph) {   /* (residency) */
 			DLDevice dev;
 			if (device_of_name(st->t->device, &dev))
-				residency_note({ tl_run_graph->ctx, tl_run_graph, st, st->runs.load() + 1, dev, st->t->name, (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - rt0).count() }, ins.data(), ins.size(), nullptr, 0);
+				residency_note({ tl_run_graph->ctx, tl_run_graph, st, st->runs.load() + 1, dev, st->t->name, (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - rt0).count() }, res_in.data(), res_in.size(), res_out.data(), res_out.size());
 		}
 		bool named = false;   /* the reference backend runs no named operation: a stage with one keeps its backend's error */
 		for (uint32_t i = 0; i < sp.p.nsteps && !named; i++) named = sp.p.steps[i].kind == SK_STEP_OP && SKOP_IS_NAMED(sp.p.steps[i].op);
@@ -2809,23 +2812,40 @@ done:
 
 /* the stage of a one-stage plan when it is the whole program with the same numbering of params, inputs, scalars and outputs (the arrays of a run
  * then pass through to its backend as they are), and the inputs are where it takes them; else NULL. Called with pl->mu held or from the run. */
+/* the scalars a stage's plan is run with: the program's, in the plan's order (the plan's own constants are those of its decompositions: AdamW's lowering adds some, which come
+ * first), made for the run when that is not the program's order */
+bool scalars_in_order(const Stage *st, const sk_program *p)
+{
+	const SubProg &sp = st->sub;
+	if (sp.scalar_src.size() != p->nscalars) return false;
+	for (size_t k = 0; k < sp.scalar_src.size(); k++) if (sp.scalar_src[k] != (int32_t)k) return false;
+	return true;
+}
+const sk_scalar *scalars_of(const Stage *st, const sk_program *p, const sk_scalar *scalars, std::vector<sk_scalar> &own)
+{
+	if (scalars_in_order(st, p)) return scalars;
+	const SubProg &sp = st->sub;
+	own.resize(sp.scalar_src.size());
+	for (size_t k = 0; k < own.size(); k++) own[k] = sp.scalar_src[k] >= 0 ? scalars[sp.scalar_src[k]] : sp.fixed[(size_t)(-1 - sp.scalar_src[k])];
+	return own.data();
+}
 Stage *whole_program_stage(PPlan *pl, const DLManagedTensorVersioned *const *inputs)
 {
-	if (!pl->placed || pl->stages.size() != 1) return nullptr;
+	auto no = [&](const char *why, long k = -1) -> Stage * { if (getenv("SKEIN_PLACE_DEBUG") && pl->runs < 3) fprintf(stderr, "placement: not the whole program of one stage: %s (%ld)\n", why, k); return nullptr; };
+	if (!pl->placed || pl->stages.size() != 1) return no("placed or stage count", (long)pl->stages.size());
 	const sk_program *p = pl->prog;
-	if (pl->dims.empty() && !p->ndim_ranges && observed_extent(p, inputs) > pl->planned_extent) return nullptr;   /* to plan again */
+	if (pl->dims.empty() && !p->ndim_ranges && observed_extent(p, inputs) > pl->planned_extent) return no("observed extent");   /* to plan again */
 	Stage *st = pl->stages[0].get();
 	const SubProg &sp = st->sub;
-	if (st->host_take || sp.param_src.size() != p->nparams || sp.in_src.size() != p->ninputs || sp.out_slot.size() != p->noutputs) return nullptr;
-	for (size_t k = 0; k < sp.param_src.size(); k++) if (sp.param_src[k] != (int32_t)k) return nullptr;
-	for (size_t k = 0; k < sp.scalar_src.size(); k++) if (sp.scalar_src[k] != (int32_t)k) return nullptr;
+	if (st->host_take || sp.param_src.size() != p->nparams || sp.in_src.size() != p->ninputs || sp.out_slot.size() != p->noutputs) return no("host_take or source counts", (long)st->host_take);
+	for (size_t k = 0; k < sp.param_src.size(); k++) if (sp.param_src[k] != (int32_t)k) return no("param_src", (long)k);
 	for (size_t k = 0; k < sp.in_src.size(); k++) {
 		const sk_step &s = p->steps[sp.in_src[k]];
-		if (s.kind != SK_STEP_INPUT || s.index != (int32_t)k || !inputs[k] || !on_device(inputs[k], st->t)) return nullptr;
+		if (s.kind != SK_STEP_INPUT || s.index != (int32_t)k || !inputs[k] || !on_device(inputs[k], st->t)) return no("input", (long)k);
 	}
 	for (size_t k = 0; k < sp.out_slot.size(); k++) {
-		if (sp.out_slot[k] != p->outputs[k]) return nullptr;
-		for (size_t j = 0; j < k; j++) if (p->outputs[j] == p->outputs[k]) return nullptr;
+		if (sp.out_slot[k] != p->outputs[k]) return no("out_slot", (long)k);
+		for (size_t j = 0; j < k; j++) if (p->outputs[j] == p->outputs[k]) return no("an output twice", (long)k);
 	}
 	return st;
 }
@@ -2945,7 +2965,8 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 			for (uint32_t k = 0; k < p->noutputs; k++) if (outputs[k] && device_is_host(outputs[k]->dl_tensor.device)) pl->hd_bytes += dl_bytes(outputs[k]);
 		}
 		clear_error();
-		st = one->be->b.run(one->be->b.state, one->plan, params, inputs, scalars, outputs);
+		std::vector<sk_scalar> own_scalars;
+		st = one->be->b.run(one->be->b.state, one->plan, params, inputs, scalars_of(one, p, scalars, own_scalars), outputs);
 		if (st == SK_OK) {
 			if (one->t->kind != PL_CPU && tl_run_graph) {   /* (residency) the host tensors this run was bound to */
 				DLDevice dev;
@@ -3141,7 +3162,7 @@ sk_status p_run_async(void *, void *plan, const DLManagedTensorVersioned *const 
 		}
 	}
 	std::lock_guard<std::recursive_mutex> g(pl->mu);
-	if (!pl->placed || !(st = whole_program_stage(pl, inputs)) || !st->be->b.run_async) return SK_E_UNSUPPORTED;
+	if (!pl->placed || !(st = whole_program_stage(pl, inputs)) || !st->be->b.run_async || !scalars_in_order(st, pl->prog)) return SK_E_UNSUPPORTED;   /* (the call returns before the run: no scalars of its own to keep) */
 	pl->async_runs++;
 	return st->be->b.run_async(st->be->b.state, st->plan, params, inputs, scalars, outputs, done);
 }
