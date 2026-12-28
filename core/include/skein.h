@@ -739,14 +739,13 @@ typedef struct sk_run_options {
 /* (residency) The host tensors among these (the caller's, by their data) that a plan on a device has read or written in consecutive runs, run after
  * run: out[i].device is the device each could live on (device_type 0: not one); each is handed out once per run it is seen again in. libskein
  * moves nothing: the tensor's owner (a binding that knows its object) makes the device copy, times it, and keeps the copy as the tensor's memory
- * when what a run spends crossing the link with it and the other candidates (the copy's time per byte, times `crossing`: the bytes of every candidate, times
- * its directions: 1 an input, 2 a destination the run writes) is a meaningful share (1/16) of the run's own time, run_ns (the plan's measured average). Call it after a run is done, with the tensors it was bound to */
+ * when what a run spends crossing the link with them (the copies' times, times the directions: 1 an input, 2 a destination the run writes) is a
+ * meaningful share (1/16) of the run's own time, run_ns (the plan's measured average). Call it after a run is done, with the tensors it was bound to */
 typedef struct sk_residency {
 	DLDevice device; uint64_t run_ns; int32_t directions;
 	uint64_t bytes;   /* the tensor's size */
 	uint64_t room;    /* what the device may still give it under its project's budget (UINT64_MAX: no budget): promote only if bytes <= room */
 	uint64_t token;   /* for sk_residency_charge() */
-	uint64_t crossing;   /* the bytes every candidate of this call crosses the link with in a run, times its directions (this tensor's included): what a run spends is all of them together, not each alone */
 } sk_residency;
 /* The tensor was made resident: the project counts its bytes on that device (they reduce the room of the next promotion and of the project's graphs)
  * until sk_residency_release(charge) is called (a graph's state row that names the same tensor counts it, and then it is counted once), which the tensor's storage does when it is freed (buffers_buffer_on_release): from whichever thread

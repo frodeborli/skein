@@ -12392,7 +12392,7 @@ extern "C" __attribute__((visibility("default"))) sk_status skein_plugin_init(co
 		bd.value_alignment = devs[i].dev ? (uint32_t)ggml_backend_buft_get_alignment(ggml_backend_dev_buffer_type(devs[i].dev)) : 0;   /* (widen round 12: the graph allocator rounds each value up to it) */
 		bd.max_value_elements = 2147483647ull;   /* (issue #27: too_many() below refuses a value of 2^31 elements or more) */
 		bd.host_accessible = devs[i].unified;   /* (for the planner: no link cost to the host; the tensors are still the plugin's, kDLExtDev) */
-		bd.flags = devs[i].float_qmm ? 0 : SK_DEVICE_Q8_1_PRODUCTS;   /* (ggml-cuda, ggml-cpu: MMVQ/MMQ, vec_dot) */
+		bd.flags = (devs[i].float_qmm ? 0 : SK_DEVICE_Q8_1_PRODUCTS) | SK_DEVICE_HOLDS_64BIT_AS_32;   /* (ggml-cuda, ggml-cpu: MMVQ/MMQ, vec_dot) */
 #ifdef SKEIN_GGML_CUDA_KERNELS
 		if (devs[i].cuda && !devs[i].unified) bd.flags |= SK_DEVICE_MAPPED_LOOKUPS;
 #endif

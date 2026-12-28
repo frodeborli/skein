@@ -4026,13 +4026,11 @@ std::unordered_map<uintptr_t, ResEntry> res_ledger;
 std::unordered_map<const void *, uint64_t> res_graph_runs;   /* runs noted per graph: plans of one structure are shared by graphs, so a plan's own count is not a graph's runs */
 std::vector<ResPromo> res_promos;
 size_t res_peak = 64;   /* the most tensors one run noted */
-/* below a page a crossing is a call, not a transfer: backends send such inputs together in one copy, and the time of a copy that small (an allocation on the device) says nothing of what a run spends crossing */
-constexpr uint64_t RES_MIN_BYTES = 4096;
-bool res_whole_host(const DLTensor &t, uint64_t *bytes)
+bool res_whole_host(const DLTensor &t, uint64_t *bytes, bool lossy64)
 {
 	if (!device_is_host(t.device) || t.byte_offset || !t.data) return false;
-	/* (what a device holds exactly: ggml holds Float64 values as Float32, so a Float64 tensor made resident would lose its low bits, a finite difference of 1e-6 among them) */
-	if ((t.dtype.code == kDLFloat || t.dtype.code == kDLComplex) && t.dtype.bits >= 64) return false;
+	/* (what the device holds exactly: ggml holds Float64 values as Float32, SK_DEVICE_HOLDS_64BIT_AS_32: made resident there such a tensor would lose its low bits, a finite difference of 1e-6 among them) */
+	if (lossy64 && (t.dtype.code == kDLFloat || t.dtype.code == kDLComplex) && t.dtype.bits >= 64) return false;
 	uint64_t n = 1, stride = 1;
 	for (int d = t.ndim - 1; d >= 0; d--) {
 		if (t.strides && t.shape[d] > 1 && t.strides[d] != (int64_t)stride) return false;
@@ -4050,13 +4048,14 @@ void residency_note(const ResSite &s, const DLManagedTensorVersioned *const *ins
 	if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: run %" PRIu64 " of a plan on %s: %zu inputs, %zu destinations\n", s.run, s.target.c_str(), nin, nout);
 	std::vector<uintptr_t> flagged;
 	uint64_t run = 0;
+	const bool lossy64 = (device_flags_of_name(s.target.substr(s.target.find(':') == std::string::npos ? 0 : s.target.find(':') + 1)) & SK_DEVICE_HOLDS_64BIT_AS_32) != 0;
 	auto note = [&](const DLManagedTensorVersioned *t, int32_t directions) {
 		uint64_t bytes;
-		if (!t || !res_whole_host(t->dl_tensor, &bytes) || bytes < RES_MIN_BYTES) return;
+		if (!t || !res_whole_host(t->dl_tensor, &bytes, lossy64) || !bytes) return;
 		const uintptr_t p = (uintptr_t)t->dl_tensor.data;
 		ResEntry &e = res_ledger[p];
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency:   %p %" PRIu64 " bytes, seen run %" PRIu64 " streak %d\n", (void *)p, bytes, e.run, e.streak);
-		if (e.plan == (const void *)s.g && e.ctx == s.ctx && run > e.run && run - e.run <= 64)   /* (a placed run notes once per stage: a run or two apart is still the next run) */ { if (e.streak < 1000000 && ++e.streak >= 2 && std::none_of(res_promos.begin(), res_promos.end(), [&](const ResPromo &q) { return q.p == p && q.ctx == s.ctx; })) { res_promos.push_back({ p, s.ctx, { s.dev, s.run_ns, directions, bytes, UINT64_MAX, 0, 0 }, nullptr }); flagged.push_back(p); } }
+		if (e.plan == (const void *)s.g && e.ctx == s.ctx && run > e.run && run - e.run <= 64)   /* (a placed run notes once per stage: a run or two apart is still the next run) */ { if (e.streak < 1000000 && ++e.streak >= 2 && std::none_of(res_promos.begin(), res_promos.end(), [&](const ResPromo &q) { return q.p == p && q.ctx == s.ctx; })) { res_promos.push_back({ p, s.ctx, { s.dev, s.run_ns, directions, bytes, UINT64_MAX, 0 }, nullptr }); flagged.push_back(p); } }
 		else if (e.plan == (const void *)s.g && e.ctx == s.ctx && e.run == run) { /* the same run twice (an input bound to two names) */ }
 		else e.streak = 1;
 		e.plan = s.g; e.run = run; e.ctx = s.ctx;
@@ -4077,6 +4076,17 @@ void residency_note(const ResSite &s, const DLManagedTensorVersioned *const *ins
 		std::lock_guard<std::mutex> l(res_mu);
 		for (ResPromo &q : res_promos) if (q.p == p && q.ctx == s.ctx && !q.ctr) { q.r.room = room; q.ctr = ctr; }
 	}
+}
+uint32_t device_flags_of_name(const std::string &name)
+{
+	for (size_t i = 0; i < backend_count(); i++) {
+		BackendRec *r = backend_at(i);
+		const sk_backend_device *ds;
+		size_t n = 0;
+		if (r->b.devices && backend_devices(r, &ds, &n) == SK_OK)
+			for (size_t k = 0; k < n; k++) if (name == ds[k].name) return ds[k].struct_size >= offsetof(sk_backend_device, flags) + sizeof ds[k].flags ? ds[k].flags : 0;
+	}
+	return 0;
 }
 bool device_of_name(const std::string &name, DLDevice *out)
 {
@@ -4134,16 +4144,13 @@ extern "C" SK_API size_t sk_residency_take(sk_context *ctx, const DLManagedTenso
 	size_t got = 0;
 	std::lock_guard<std::mutex> l(res_mu);
 	if (res_tokens.size() > 8 * n + 64) res_tokens.clear();   /* (tokens nobody charged) */
-	uint64_t crossing = 0;   /* (what the candidates of this context cross together: a model of hundreds of tensors each small beside its run costs a share of it as a whole) */
-	for (const ResPromo &q : res_promos) if (q.ctx == ctx) crossing += q.r.bytes * (uint64_t)q.r.directions;
 	for (size_t i = 0; i < n; i++) {
-		out[i] = sk_residency{ DLDevice{ (DLDeviceType)0, 0 }, 0, 0, 0, 0, 0, 0 };
+		out[i] = sk_residency{ DLDevice{ (DLDeviceType)0, 0 }, 0, 0, 0, 0, 0 };
 		if (!tensors[i] || res_promos.empty()) continue;
 		const uintptr_t p = (uintptr_t)tensors[i]->dl_tensor.data;
 		for (size_t k = 0; k < res_promos.size(); k++)
 			if (res_promos[k].p == p && res_promos[k].ctx == ctx) {
 				out[i] = res_promos[k].r;
-				out[i].crossing = crossing;
 				if (res_promos[k].ctr) { out[i].token = res_next_token++; res_tokens[out[i].token] = { res_promos[k].ctr, res_promos[k].r.bytes }; }
 				res_promos.erase(res_promos.begin() + (long)k); got++; break;
 			}

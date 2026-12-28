@@ -482,14 +482,17 @@ void ps_residency_rshutdown(void)
 	res_pending_cap = 0;
 }
 
-void ps_tensor_promote(zend_object *tensor, const sk_residency *res)
+/* the first time a tensor is offered it is only held; the second, it is the same object: its device copy is made and the link's time for it measured (the
+ * copy back from the device: the copy up took the device's allocation too, 0.4 ms for 72 bytes, which a run never pays, its memory being the plan's).
+ * NULL: not now (held, captured by an expression, no room, no device, the copy threw) */
+static zend_object *res_prepare(zend_object *tensor, const sk_residency *res, uint64_t *ns)
 {
-	if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: offered %p, %" PRIu64 " bytes, room %" PRIu64 "\n", (void *)tensor, res->bytes, res->room);
 	zend_object *dev_obj, *there;
 
+	if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: offered %p, %" PRIu64 " bytes, room %" PRIu64 "\n", (void *)tensor, res->bytes, res->room);
 	if (zend_hash_index_find(&PSG(leaves), PKEY(tensor)) || (PSG(snapshots_on) && zend_hash_index_find(&PSG(snapshots), PKEY(tensor)))) {
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: not made resident: an expression captured it\n");
-		return;
+		return NULL;
 	}
 	if (!res_pending_on) { zend_hash_init(&res_pending, 64, NULL, NULL, 0); res_pending_on = true; }
 	if (zend_hash_index_find(&res_pending, (zend_ulong)(uintptr_t)tensor)) {   /* the second time: the same object */
@@ -509,40 +512,69 @@ void ps_tensor_promote(zend_object *tensor, const sk_residency *res)
 		zval v;
 		ZVAL_PTR(&v, tensor);
 		zend_hash_index_add_new(&res_pending, (zend_ulong)(uintptr_t)tensor, &v);
-		return;
+		return NULL;
 	}
-	if (res->bytes > res->room) { return; }   /* the project's budget for that device has no room for it: it stays on the host */
-	if (!ps_device_object || !(dev_obj = ps_device_object(&res->device))) { if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: no device object for %d:%d\n", (int)res->device.device_type, (int)res->device.device_id); return; }
+	if (res->bytes > res->room) return NULL;   /* the project's budget for that device has no room for it: it stays on the host */
+	if (!ps_device_object || !(dev_obj = ps_device_object(&res->device))) { if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: no device object for %d:%d\n", (int)res->device.device_type, (int)res->device.device_id); return NULL; }
+	there = buffers_tensor_to(tensor, dev_obj);
+	OBJ_RELEASE(dev_obj);
+	if (!there) { if (getenv("SKEIN_PLACE_DEBUG") && EG(exception)) fprintf(stderr, "residency: the copy threw\n"); zend_clear_exception(); return NULL; }
 	struct timespec t0, t1;
 	clock_gettime(CLOCK_MONOTONIC, &t0);
-	there = buffers_tensor_to(tensor, dev_obj);
+	zend_object *back = buffers_tensor_to(there, buffers_cpu_device());
 	clock_gettime(CLOCK_MONOTONIC, &t1);
-	OBJ_RELEASE(dev_obj);
-	if (!there) { if (getenv("SKEIN_PLACE_DEBUG") && EG(exception)) fprintf(stderr, "residency: the copy threw\n"); zend_clear_exception(); return; }
-	/* the crossing as measured here (this copy: the same bytes the runs send) against the run: a share too small to matter stays on the host */
-	const uint64_t up_ns = (uint64_t)((t1.tv_sec - t0.tv_sec) * 1000000000LL + (t1.tv_nsec - t0.tv_nsec));
-	if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: copy %" PRIu64 " ns x %d (the candidates cross %" PRIu64 " bytes) against a run of %" PRIu64 " ns\n", up_ns, res->directions, res->crossing, res->run_ns);
-	const bool worth = (double)up_ns / (double)(res->bytes ? res->bytes : 1) * (double)(res->crossing > res->bytes * (uint64_t)res->directions ? res->crossing : res->bytes * (uint64_t)res->directions) * 16.0 >= (double)res->run_ns;
-	if (!worth && getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: not made resident: crossing it costs under 1/16 of the run\n");
-	if (worth && buffers_tensor_rehome(tensor, there) != SUCCESS) {
+	if (!back) { zend_clear_exception(); OBJ_RELEASE(there); return NULL; }
+	OBJ_RELEASE(back);
+	*ns = (uint64_t)((t1.tv_sec - t0.tv_sec) * 1000000000LL + (t1.tv_nsec - t0.tv_nsec));
+	return there;
+}
+
+/* the tensor takes the device copy as its memory; the project counts it on that device until the storage is freed, whoever frees it */
+static void res_commit(zend_object *tensor, zend_object *there, const sk_residency *res)
+{
+	if (buffers_tensor_rehome(tensor, there) != SUCCESS) {
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: not made resident: its buffer is held elsewhere or it is not the whole of it\n");
 		zend_clear_exception();
+		return;
 	}
-	else if (worth) {
-		/* (the project counts it on that device until the storage is freed, whoever frees it) */
-		buffers_tensor_info ti;
-		if (buffers_tensor_get_info(tensor, &ti) == FAILURE) { zend_clear_exception(); OBJ_RELEASE(there); return; }
-		void *charge = sk_residency_charge(res->token, ti.data);
-		if (charge) {
-			if (!res_promoted_on) { zend_hash_init(&res_promoted, 8, NULL, NULL, 0); res_promoted_on = true; }
-			zend_weakrefs_hash_add_ptr(&res_promoted, tensor, tensor);
-		}
-		if (charge && buffers_buffer_on_release(ti.buffer, sk_residency_release, charge) == FAILURE) {
-			zend_clear_exception();
-			sk_residency_release(charge);
+	buffers_tensor_info ti;
+	if (buffers_tensor_get_info(tensor, &ti) == FAILURE) { zend_clear_exception(); return; }
+	void *charge = sk_residency_charge(res->token, ti.data);
+	if (charge) {
+		if (!res_promoted_on) { zend_hash_init(&res_promoted, 8, NULL, NULL, 0); res_promoted_on = true; }
+		zend_weakrefs_hash_add_ptr(&res_promoted, tensor, tensor);
+	}
+	if (charge && buffers_buffer_on_release(ti.buffer, sk_residency_release, charge) == FAILURE) {
+		zend_clear_exception();
+		sk_residency_release(charge);
+	}
+}
+
+/* (residency) libskein found these host Tensors read or written by a plan on a device in run after run: made resident together when what the run spends crossing
+ * the link with all of them, as measured here (the copies' times, times their directions), is a meaningful share (1/16) of the run's own time. Together: a
+ * model of hundreds of tensors, each small beside its step, costs a share of it as a whole; and measured, not extrapolated from one copy (the time of a copy
+ * of a few bytes is a call's latency, not a rate) */
+void ps_tensors_promote(zend_object **os, const sk_residency *ds, size_t n)
+{
+	zend_object **there = ecalloc(n, sizeof *there);
+	uint64_t total = 0, run_ns = 0;
+
+	for (size_t q = 0; q < n; q++) {
+		uint64_t ns = 0;
+		if (!ds[q].device.device_type) continue;
+		if ((there[q] = res_prepare(os[q], &ds[q], &ns))) {
+			total += ns * (uint64_t)ds[q].directions;
+			if (ds[q].run_ns > run_ns) run_ns = ds[q].run_ns;
 		}
 	}
-	OBJ_RELEASE(there);
+	const bool worth = total * 16 >= run_ns;
+	if (getenv("SKEIN_PLACE_DEBUG") && run_ns) fprintf(stderr, "residency: the copies take %" PRIu64 " ns against a run of %" PRIu64 " ns: %s\n", total, run_ns, worth ? "made resident" : "not made resident (under 1/16 of the run)");
+	for (size_t q = 0; q < n; q++) {
+		if (!there[q]) continue;
+		if (worth) res_commit(os[q], there[q], &ds[q]);
+		OBJ_RELEASE(there[q]);
+	}
+	efree(there);
 }
 
 typedef struct { DLManagedTensorVersioned m; int64_t shape[SK_MAX_NDIM], strides[SK_MAX_NDIM]; sk_expr *e; } leaf_view;

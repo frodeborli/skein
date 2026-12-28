@@ -359,7 +359,7 @@ static void residency_promote(const DLManagedTensorVersioned **ts, zend_object *
 	ps_residency_reserve(n);
 	sk_residency *ds = emalloc(n * sizeof *ds);
 	if (sk_residency_take(ps_ctx(), ts, n, ds))
-		for (size_t q = 0; q < n; q++) if (ds[q].device.device_type) ps_tensor_promote(os[q], &ds[q]);
+		ps_tensors_promote(os, ds, n);
 	efree(ds);
 }
 
