@@ -105,7 +105,7 @@ if(skein_ggml_cuda)
     target_compile_definitions(${skein_ggml_target} PRIVATE SKEIN_GGML_GDN_COLS=${CMAKE_MATCH_1})
   endif()
   target_compile_options(${skein_ggml_target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
-  target_link_libraries(${skein_ggml_target} PRIVATE ${ggml_cuda_lib} CUDA::cudart CUDA::cublas CUDA::cuda_driver)
+  target_link_libraries(${skein_ggml_target} PRIVATE ${ggml_cuda_lib} CUDA::cudart CUDA::cublas CUDA::cublasLt CUDA::cuda_driver)
   set_target_properties(${skein_ggml_target} PROPERTIES CUDA_STANDARD 17)
 endif()
 # (vulkan round 1) Generated kernels on ggml-vulkan (gen_vulkan.cpp): the plugin reads ggml-vulkan's private structs (ggml/src/ggml-vulkan/

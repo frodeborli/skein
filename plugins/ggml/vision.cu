@@ -18,6 +18,7 @@
 #include "scale16.cuh"
 #include "common.cuh"
 #include "ggml-backend-impl.h"
+#include <cublasLt.h>
 #include <algorithm>
 #include <map>
 #include <mutex>
@@ -34,6 +35,7 @@ constexpr int GN_PER_THREAD = 64, GN_THREADS = 256, GN_CHUNK = GN_PER_THREAD * G
  * the graph's memory (skein_vision_scratch_need()). Round 11's kernels had a buffer per purpose, each grown to the largest of its own: ResNet-50's
  * step held a convolution's staged columns and conv2d_grad's two at once, though no two of its operations run at once */
 constexpr int SCRATCH_SLOTS = VIS_SCRATCH_SLOTS;
+constexpr size_t MATMUL_LT_WS = (size_t)4 << 20;   /* (compiler 4) cuBLASLt's workspace for a product with its add (matmul_lt()) */
 constexpr int AG_SPLIT = 64;   /* (the blocks of pass 0 per sample and key head: their largest |dy| each, which every block of the passes after reduces) */
 /* (widen round 14) attention_grad's pass 2: a block per 64 keys of a key head looped over its G query heads, one after another: SmolLM2's 9 query
  * heads on 3 key heads at 4 x 1024 tokens gave 192 blocks of 3 query heads each, 2 a multiprocessor, the longest (the first keys, seen by every
@@ -69,6 +71,9 @@ void scratch_need(const VisOp &o, size_t need[SCRATCH_SLOTS])
 		need[4] = (size_t)rows * 4;   /* (the rows' scales: stage_f16) */
 		break;
 	}
+	case VIS_MATMUL:
+		if (o.mm_bias || o.mm_acc) need[0] = MATMUL_LT_WS;   /* (cuBLASLt's workspace: matmul_lt()) */
+		break;
 	case VIS_GROUP_NORM: {
 		const int64_t nspans = o.N * o.G, L = (o.C / o.G) * o.S;
 		need[1] = (size_t)(nspans * ((L + GN_CHUNK - 1) / GN_CHUNK)) * 8;
@@ -1628,6 +1633,71 @@ int batch_norm(ggml_backend_cuda_context *ctx, const VisOp &o, const ggml_tensor
 	return 0;
 }
 
+/* (compiler 4) the product with its reader's add in cuBLASLt's epilogue, as PyTorch's addmm: a bias [M] added to each column
+ * (CUBLASLT_EPILOGUE_BIAS), and/or a value [M, N] added as C (beta 1, C apart from D). The add's pass over the result is gone (read the product and
+ * the value, write the sum: 13 of a chess encoder's step, the qkv bias of each layer). The sum is rounded once, where the product's result and the
+ * add each rounded. The algorithm cuBLASLt's heuristic gives first, kept per device and shape (a host call per product otherwise); its workspace a
+ * part of the op's scratch (MATMUL_LT_WS) */
+cublasLtHandle_t blas_lt(int device)
+{
+	static std::map<int, cublasLtHandle_t> lt;
+	std::lock_guard<std::mutex> lk(mu);
+	cublasLtHandle_t &h = lt[device];
+	if (!h && cublasLtCreate(&h) != CUBLAS_STATUS_SUCCESS) { h = nullptr; skein_dev_oom_note(); }
+	return h;
+}
+int matmul_lt(ggml_backend_cuda_context *ctx, const VisOp &o, const ggml_tensor *t)
+{
+	cudaStream_t st = ctx->stream();
+	cublasLtHandle_t h = blas_lt(ctx->device);
+	if (!h) return 1;
+	size_t need[SCRATCH_SLOTS];
+	void *at[SCRATCH_SLOTS];
+	scratch_need(o, need);
+	if (!scratch_parts(ctx->device, need, at) || !at[0]) return 1;
+	const cudaDataType et = o.half ? CUDA_R_16BF : CUDA_R_32F;
+	const cublasComputeType_t ct = o.half || o.exact ? CUBLAS_COMPUTE_32F : CUBLAS_COMPUTE_32F_FAST_TF32;
+	const cublasOperation_t ta = o.mm_ta ? CUBLAS_OP_T : CUBLAS_OP_N, tb = o.mm_tb ? CUBLAS_OP_T : CUBLAS_OP_N;
+	struct Lt { cublasLtMatmulDesc_t d = nullptr; cublasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr; cublasLtMatmulAlgo_t algo; bool ok = false; };
+	static std::map<std::vector<int64_t>, Lt> made;
+	const std::vector<int64_t> key{ ctx->device, o.O, o.N, o.C, o.mm_lda, o.mm_ldb, o.mm_ta, o.mm_tb, o.half, o.exact, o.mm_bias != 0, o.mm_acc != 0 };
+	std::lock_guard<std::mutex> lk(mu);   /* (held to the call: the descriptor's bias pointer is set for it) */
+	Lt *l = &made[key];
+	{
+		if (!l->d) {
+			bool ok = cublasLtMatmulDescCreate(&l->d, ct, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS;
+			ok = ok && cublasLtMatmulDescSetAttribute(l->d, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof ta) == CUBLAS_STATUS_SUCCESS;
+			ok = ok && cublasLtMatmulDescSetAttribute(l->d, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof tb) == CUBLAS_STATUS_SUCCESS;
+			const cublasLtEpilogue_t ep = o.mm_bias ? CUBLASLT_EPILOGUE_BIAS : CUBLASLT_EPILOGUE_DEFAULT;
+			ok = ok && cublasLtMatmulDescSetAttribute(l->d, CUBLASLT_MATMUL_DESC_EPILOGUE, &ep, sizeof ep) == CUBLAS_STATUS_SUCCESS;
+			const cudaDataType bt = CUDA_R_32F;
+			if (o.mm_bias) ok = ok && cublasLtMatmulDescSetAttribute(l->d, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bt, sizeof bt) == CUBLAS_STATUS_SUCCESS;
+			ok = ok && cublasLtMatrixLayoutCreate(&l->a, et, o.mm_ta ? o.C : o.O, o.mm_ta ? o.O : o.C, o.mm_lda) == CUBLAS_STATUS_SUCCESS;
+			ok = ok && cublasLtMatrixLayoutCreate(&l->b, et, o.mm_tb ? o.N : o.C, o.mm_tb ? o.C : o.N, o.mm_ldb) == CUBLAS_STATUS_SUCCESS;
+			ok = ok && cublasLtMatrixLayoutCreate(&l->c, CUDA_R_32F, o.O, o.N, o.O) == CUBLAS_STATUS_SUCCESS;
+			cublasLtMatmulPreference_t pr = nullptr;
+			size_t ws = MATMUL_LT_WS;
+			ok = ok && cublasLtMatmulPreferenceCreate(&pr) == CUBLAS_STATUS_SUCCESS;
+			ok = ok && cublasLtMatmulPreferenceSetAttribute(pr, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws) == CUBLAS_STATUS_SUCCESS;
+			cublasLtMatmulHeuristicResult_t hr;
+			int found = 0;
+			ok = ok && cublasLtMatmulAlgoGetHeuristic(h, l->d, l->a, l->b, l->c, l->c, pr, 1, &hr, &found) == CUBLAS_STATUS_SUCCESS && found > 0;
+			if (pr) cublasLtMatmulPreferenceDestroy(pr);
+			if (ok) l->algo = hr.algo;
+			l->ok = ok;
+		}
+	}
+	if (!l->ok) return 1;
+	const float one = 1.0f, zero = 0.0f;
+	if (o.mm_bias) {
+		const void *bias = t->src[o.mm_bias]->data;
+		if (cublasLtMatmulDescSetAttribute(l->d, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof bias) != CUBLAS_STATUS_SUCCESS) return 1;
+	}
+	const void *c = o.mm_acc ? t->src[o.mm_acc]->data : t->data;
+	return cublasLtMatmul(h, l->d, &one, t->src[0]->data, l->a, t->src[1]->data, l->b, o.mm_acc ? &one : &zero, c, l->c, t->data, l->c, &l->algo, at[0], MATMUL_LT_WS, st)
+		!= CUBLAS_STATUS_SUCCESS;
+}
+
 /* ---- matmul of views (widen round 14): ggml_mul_mat's a^T b with either operand a transposed view, as cuBLAS takes it (op T or N and its leading
  * dimension), where ggml's product needs both with K contiguous: a training step's products of gradients (dW = dy^T x, dx = dy W) copied a
  * transpose of one or both operands first, 905 copies a SmolLM2 step at 4,096 tokens */
@@ -1639,6 +1709,7 @@ int matmul_views(ggml_backend_cuda_context *ctx, const VisOp &o, const ggml_tens
 	const cudaDataType et = o.half ? CUDA_R_16BF : CUDA_R_32F;
 	const cublasComputeType_t ct = o.half || o.exact ? CUBLAS_COMPUTE_32F : CUBLAS_COMPUTE_32F_FAST_TF32;
 	const float one = 1.0f, zero = 0.0f;
+	if (o.mm_bias || o.mm_acc) return matmul_lt(ctx, o, t);
 	return cublasGemmEx(h, o.mm_ta ? CUBLAS_OP_T : CUBLAS_OP_N, o.mm_tb ? CUBLAS_OP_T : CUBLAS_OP_N, (int)o.O, (int)o.N, (int)o.C, &one, t->src[0]->data, et,
 	                    (int)o.mm_lda, t->src[1]->data, et, (int)o.mm_ldb, &zero, t->data, o.out16 ? CUDA_R_16BF : CUDA_R_32F, (int)o.O, ct, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS;
 }
