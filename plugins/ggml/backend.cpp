@@ -7983,6 +7983,10 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 			for (uint32_t r = c + 1; r < p->nsteps; r++) {
 				const sk_step &rs = p->steps[r];
 				if (rs.kind != SK_STEP_OP || is_view(rs) || rs.op == SKOP_MATMUL || !from[r]) continue;
+				/* (only the gradients of the activations autocast saves: attention's, gelu's, silu's. A forward step reads a value and something
+				 * computed from it too: an argmax's x == max(x), a softmax's x - max(x). Counted, the value was kept as its BFloat16 copy for them:
+				 * the chess model's Argmax of its policy logits gave 0 for every board, and a forward step read a rounded value) */
+				if (rs.op != SKOP_ATTENTION_GRAD && rs.op != SKOP_GELU_GRAD && rs.op != SKOP_SILU_GRAD) continue;
 				bool reads = false, grad = false;
 				for (uint32_t j = 0; j < rs.noperands; j++) {
 					const int32_t o = rs.operands[j];
