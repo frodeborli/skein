@@ -2584,14 +2584,14 @@ uint64_t dl_bytes(const DLManagedTensorVersioned *t)
 
 /* the program output a stage result can be written into directly: preallocated by the caller on the stage's device, the only output of that value,
  * and read by no later stage (a state such as a key/value cache is then updated in place where the backend does that, and never copied) */
-int32_t direct_output(PPlan *pl, const std::vector<Stage *> &stages, uint32_t si, int32_t slot, DLManagedTensorVersioned *const *outputs)
+int32_t direct_output(PPlan *pl, const std::vector<Stage *> &stages, uint32_t si, int32_t slot, DLManagedTensorVersioned *const *outputs, const std::unordered_map<int32_t, int32_t> &out_of, std::string &dev_name, DLDevice &named)
 {
-	const sk_program *p = pl->prog;
-	int32_t found = -1;
-	for (uint32_t k = 0; k < p->noutputs; k++) if (p->outputs[k] == slot) { if (found >= 0) return -1; found = (int32_t)k; }
+	auto f = out_of.find(slot);   /* (the output that is this step: -1 when two are) */
+	const int32_t found = f == out_of.end() ? -1 : f->second;
 	if (found < 0 || !outputs[found]) return -1;
 	const DLManagedTensorVersioned *o = outputs[found];
-	if (device_is_host(o->dl_tensor.device) ? stages[si]->t->kind != PL_CPU : device_name_of(o->dl_tensor.device) != stages[si]->t->device) return -1;
+	if (!device_is_host(o->dl_tensor.device) && (dev_name.empty() || named.device_type != o->dl_tensor.device.device_type || named.device_id != o->dl_tensor.device.device_id)) { named = o->dl_tensor.device; dev_name = device_name_of(named); }
+	if (device_is_host(o->dl_tensor.device) ? stages[si]->t->kind != PL_CPU : dev_name != stages[si]->t->device) return -1;
 	for (uint32_t j = si + 1; j < stages.size(); j++)
 		for (int32_t src : stages[j]->sub.in_src) if (src == slot) return -1;
 	return found;
@@ -2656,7 +2656,14 @@ sk_status run_stage(PPlan *pl, const std::vector<Stage *> &stages, uint32_t si, 
 	for (size_t k = 0; k < ps.size(); k++) ps[k] = sp.param_src[k] >= 0 ? params[sp.param_src[k]] : sp.own_params[(size_t)(-1 - sp.param_src[k])];
 	for (size_t k = 0; k < sc.size(); k++) sc[k] = sp.scalar_src[k] >= 0 ? scalars[sp.scalar_src[k]] : sp.fixed[(size_t)(-1 - sp.scalar_src[k])];
 	std::vector<int32_t> direct(outs.size(), -1);
-	for (size_t k = 0; k < outs.size(); k++) if ((direct[k] = direct_output(pl, stages, si, sp.out_slot[k], outputs)) >= 0) outs[k] = outputs[direct[k]];
+	{   /* (perf2) the program's outputs by their step, and the last device's name, found once: searched for each of the stage's results, a Trainer's
+		 * step of 461 compared 212K and asked the backends for their devices 461 times (0.2 ms of every step) */
+		std::unordered_map<int32_t, int32_t> out_of;
+		for (uint32_t k = 0; k < p->noutputs; k++) { auto r = out_of.emplace((int32_t)p->outputs[k], (int32_t)k); if (!r.second) r.first->second = -1; }
+		std::string dev_name;
+		DLDevice named{};
+		for (size_t k = 0; k < outs.size(); k++) if ((direct[k] = direct_output(pl, stages, si, sp.out_slot[k], outputs, out_of, dev_name, named)) >= 0) outs[k] = outputs[direct[k]];
+	}
 	for (size_t k = 0; k < ins.size() && rs == SK_OK; k++) {
 		int32_t src = sp.in_src[k];
 		const sk_step &s = p->steps[src];
@@ -2829,6 +2836,11 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 			std::set<std::string> on;
 			std::map<int32_t, std::pair<int32_t, std::string>> pairs;
 			if (outputs) {
+				/* (perf2) the name of the last device met: device_name_of() asks every backend for its devices, twice for each result written in
+				 * place (a Trainer's step: some 900 calls, 0.5 ms of every step) */
+				DLDevice named_dev{};
+				bool named = false;
+				std::string dev_name;
 				std::unordered_map<const void *, uint32_t> at;
 				std::vector<int32_t> in_step(pp->ninputs, -1);
 				for (uint32_t i = 0; i < pp->nsteps; i++) if (pp->steps[i].kind == SK_STEP_INPUT && pp->steps[i].index >= 0 && (uint32_t)pp->steps[i].index < pp->ninputs) in_step[pp->steps[i].index] = (int32_t)i;
@@ -2842,8 +2854,9 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 					if (a.device_type != b.device_type || a.device_id != b.device_id) continue;
 					if (!ip) ip.reset(new bool[pp->nsteps + 1]());
 					ip[pp->outputs[k]] = true;
-					on.insert(device_name_of(b));
-					pairs[(int32_t)pp->outputs[k]] = { in_step[it->second], device_name_of(b) };
+					if (!named || named_dev.device_type != b.device_type || named_dev.device_id != b.device_id) { named_dev = b; dev_name = device_name_of(b); named = true; }
+					on.insert(dev_name);
+					pairs[(int32_t)pp->outputs[k]] = { in_step[it->second], dev_name };
 				}
 			}
 			if (getenv("SKEIN_PLACE_DEBUG") && !pl->placed) { uint32_t nd = 0; for (uint32_t k = 0; outputs && k < pp->noutputs; k++) nd += outputs[k] != nullptr; fprintf(stderr, "placement: first run, %u of %u results with destinations\n", nd, pp->noutputs); }

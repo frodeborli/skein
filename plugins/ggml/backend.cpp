@@ -9434,14 +9434,20 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 	{
 		std::vector<Plan::StatePair> want;
 		for (const Plan::StatePair &sp : pl->state_pairs) if (sp.copy && sp.out->op == GGML_OP_NONE) sp.out->op = GGML_OP_CONT;   /* (the last run's copies made nothing: copies again until bound) */
+		/* (perf2) the inputs by the address of their device tensor: a result's input in its memory looked up, not searched for among all (a
+		 * Trainer's step, 461 inputs and as many results: 0.7 ms of every step) */
+		std::unordered_map<const void *, std::vector<uint32_t>> in_at;
+		for (size_t q = 0; q < pl->ins.size(); q++) if (in_gt[q] && !pl->ins[q].alias_target && pl->ins[q].leaf) in_at[in_gt[q]->t->data].push_back((uint32_t)q);
 		for (size_t k = 0; k < pl->outs.size(); k++) {
 			OutSpec &o = pl->outs[k];
 			GT *dg = out_gt[k];
 			ggml_tensor *b = copy_root(o.t);
 			if (!dg || dg->dev != pl->dev || ggml_nbytes(dg->t) != ggml_nbytes(o.t) || (o.t->view_src && !b) || o.t->op == GGML_OP_NONE || !ggml_is_contiguous(o.t)) continue;
-			for (size_t q = 0; q < pl->ins.size(); q++) {
+			auto at = in_at.find(dg->t->data);
+			if (at == in_at.end()) continue;
+			for (uint32_t q : at->second) {
 				const InSpec &is = pl->ins[q];
-				GT *ig = is.alias_target || !is.leaf ? nullptr : in_gt[q];
+				GT *ig = in_gt[q];
 				if (!ig || ig->buf != dg->buf || ig->t->data != dg->t->data || ggml_nbytes(ig->t) != ggml_nbytes(dg->t) || is.leaf->type != o.t->type || ig->layout != o.layout) continue;
 				if (pl->in_viewed[q]) continue;
 				if (b && copy_of(b, is.leaf) && !getenv("SKEIN_GGML_NO_COPY_IN_PLACE")) want.push_back({ b, is.leaf, false, true });
@@ -9461,29 +9467,56 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 		if (!o.into || o.t->src[1] != o.into) return;
 		o.t->op = GGML_OP_CONT; o.t->src[1] = nullptr; o.t->flags = o.into_flags; o.no_into = true; pl->allocated = false;
 	};
+	/* (perf2) what the loop below asks of every result, found once a run instead of searched for among all inputs, results and pairs (a
+	 * Trainer's step: 461 inputs and as many results, 1.2 ms of every step): the pairs by their result, the destinations given more than once,
+	 * the inputs in device memory by their buffer, in order of address (with the furthest end so far: the inputs that overlap a range) */
+	std::unordered_map<const ggml_tensor *, const Plan::StatePair *> copy_pair;
+	std::unordered_multimap<const ggml_tensor *, const ggml_tensor *> ok_pairs;
+	for (const Plan::StatePair &sp : pl->state_pairs) {
+		if (!sp.ok) continue;
+		if (sp.copy) copy_pair[sp.out] = &sp;   /* (the last of a result, as the search found) */
+		ok_pairs.emplace(sp.out, sp.in);
+	}
+	std::unordered_map<const DLManagedTensorVersioned *, int> given;
+	for (size_t k = 0; k < pl->outs.size(); k++) given[outputs[k]]++;
+	struct InRange { const uint8_t *i0, *i1, *far; uint32_t q; };
+	std::unordered_map<ggml_backend_buffer_t, std::vector<InRange>> in_buf;
+	for (size_t q = 0; q < pl->ins.size(); q++) if (GT *ig = in_gt[q]) { const uint8_t *i0 = (const uint8_t *)ig->t->data; in_buf[ig->buf].push_back({ i0, i0 + ggml_nbytes(ig->t), nullptr, (uint32_t)q }); }
+	for (auto &e : in_buf) {
+		std::sort(e.second.begin(), e.second.end(), [](const InRange &a, const InRange &b) { return a.i0 < b.i0 || (a.i0 == b.i0 && a.q < b.q); });
+		const uint8_t *far = nullptr;
+		for (InRange &r : e.second) { far = std::max(far, r.i1); r.far = far; }
+	}
 	for (size_t k = 0; k < pl->outs.size(); k++) {
 		OutSpec &o = pl->outs[k];
 		GT *dg = out_gt[k];
 		const Plan::StatePair *cp = nullptr;   /* (widen round 11) its memory a copy of an input computed as nothing in the input's memory */
-		if (ggml_tensor *b = copy_root(o.t)) for (const Plan::StatePair &sp : pl->state_pairs) if (sp.ok && sp.copy && sp.out == b) cp = &sp;
+		if (ggml_tensor *b = copy_root(o.t)) if (auto it = copy_pair.find(b); it != copy_pair.end()) cp = it->second;
 		if (!dg || dg->dev != pl->dev || ggml_nbytes(dg->t) != ggml_nbytes(o.t) || (o.t->view_src && !cp) || o.t->op == GGML_OP_NONE || !ggml_is_contiguous(o.t)) { unconvert(o); continue; }
-		bool twice = pl->out_twice[k];   /* a node that is two results, or a destination given twice: copied as before */
-		for (size_t j = 0; j < pl->outs.size() && !twice; j++) twice = j != k && outputs[j] == outputs[k];
+		bool twice = pl->out_twice[k] || given[outputs[k]] > 1;   /* a node that is two results, or a destination given twice: copied as before */
 		/* a destination that is an input's memory too (computeInto() with a state as its own destination): copied after the run, as the
 		 * node computing there would overwrite the input while other nodes still read it (round 46: a Qwen3.5 prefill of 3 tokens wrote a
 		 * convolution state, the last 3 rows of [old; x], before the convolution read the old one; which came first was the order ggml's
 		 * allocator found smallest, another on Apple's Metal than on the CUDA, Vulkan and x86 CPU devices) */
 		const uint8_t *d0 = (const uint8_t *)dg->t->data, *d1 = d0 + ggml_nbytes(dg->t);
-		for (size_t q = 0; q < pl->ins.size(); q++) {
-			const InSpec &is = pl->ins[q];
-			GT *ig = in_gt[q];
-			if (!ig || ig->buf != dg->buf) continue;
-			const uint8_t *i0 = (const uint8_t *)ig->t->data, *i1 = i0 + ggml_nbytes(ig->t);
-			if (!(i0 < d1 && d0 < i1)) continue;
+		auto ib = in_buf.find(dg->buf);
+		const std::vector<InRange> *rs = ib == in_buf.end() ? nullptr : &ib->second;
+		/* (the inputs that begin before the destination ends, back from the last such while one of them ends past its start) */
+		size_t hi = rs ? (size_t)(std::lower_bound(rs->begin(), rs->end(), d1, [](const InRange &r, const uint8_t *v) { return r.i0 < v; }) - rs->begin()) : 0;
+		for (size_t r = hi; r-- > 0 && (*rs)[r].far > d0;) {
+			const InRange &ir = (*rs)[r];
+			if (!(d0 < ir.i1)) continue;
+			const InSpec &is = pl->ins[ir.q];
+			GT *ig = in_gt[ir.q];
 			/* (round 83) the destination is exactly that input's memory, and the result's node comes after every read of the input: a state
 			 * updated in place, computed there */
-			bool in_place = i0 == d0 && i1 == d1 && ig->layout == o.layout;
-			if (in_place) { in_place = false; for (const Plan::StatePair &sp : pl->state_pairs) if (sp.ok && sp.out == (cp ? cp->out : o.t) && sp.in == is.leaf) in_place = true; }
+			bool in_place = ir.i0 == d0 && ir.i1 == d1 && ig->layout == o.layout;
+			if (in_place) {
+				const ggml_tensor *out = cp ? cp->out : o.t;
+				in_place = false;
+				auto er = ok_pairs.equal_range(out);
+				for (auto e = er.first; e != er.second && !in_place; ++e) in_place = e->second == is.leaf;
+			}
 			if (!in_place) twice = true;
 		}
 		if (cp && (twice || cp->out->op != GGML_OP_CONT)) continue;   /* (copied after the run as before; or its copy bound already: a second result of it) */
@@ -9889,11 +9922,12 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 		g->rlo = o.rlo; g->rhi = o.rhi;
 	};
 	std::vector<size_t> order;
+	std::unordered_set<const ggml_tensor *> leaves;   /* (perf2: looked up, not searched for: 2 x 461 x 461 of a Trainer's step, 0.4 ms) */
+	for (const InSpec &is : pl->ins) leaves.insert(is.leaf);
 	for (int pass = 0; pass < 2; pass++)
 		for (size_t k = 0; k < pl->outs.size(); k++) {
 			const ggml_tensor *r = pl->outs[k].t->view_src ? pl->outs[k].t->view_src : pl->outs[k].t;
-			bool of_input = false;
-			for (const InSpec &is : pl->ins) of_input |= is.leaf == r;
+			const bool of_input = leaves.count(r) != 0;
 			if (of_input == (pass == 0)) order.push_back(k);
 		}
 	for (size_t kk = 0; kk < order.size() && st == SK_OK; kk++) {

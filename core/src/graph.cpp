@@ -19,6 +19,7 @@ extern char **environ;   /* (POSIX: declared by no header on macOS) */
 #include <cstdlib>
 #include <chrono>
 #include <unordered_map>
+#include <string_view>
 #include <dlfcn.h>
 
 namespace sk {
@@ -3570,10 +3571,14 @@ static sk_status prepare_bound_full(sk_graph *g, Bound *b, const sk_binding *bin
 	bool bounded = false;   /* (compiler round 4) the program is planned once for its bound (below) */
 
 	rp.ins.assign(b->names.size(), nullptr);
+	/* (perf2) the bindings by name, the last of a name as the search found it: searched for every input, a Trainer's step of 461 inputs compared
+	 * 212K names, 1.2 ms of every step (a placed graph's runs are prepared here each time: no memo) */
+	std::unordered_map<std::string_view, const sk_binding *> by_name;
+	by_name.reserve(nb);
+	for (size_t k = 0; k < nb; k++) if (bindings[k].name) by_name[bindings[k].name] = &bindings[k];
 	for (size_t i = 0; i < b->names.size(); i++) {
-		const sk_binding *z = nullptr;
-
-		for (size_t k = 0; k < nb; k++) if (bindings[k].name && b->names[i] == bindings[k].name) z = &bindings[k];
+		auto zi = by_name.find(b->names[i]);
+		const sk_binding *z = zi == by_name.end() ? nullptr : zi->second;
 		if (!z) {
 			if (nb && !check_unknown(b, bindings, nb, &g->in_names)) return last_status();
 			return fail(SK_E_VALUE, "Missing input '%s'", b->names[i].c_str());
