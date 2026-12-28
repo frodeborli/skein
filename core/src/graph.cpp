@@ -4026,9 +4026,13 @@ std::unordered_map<uintptr_t, ResEntry> res_ledger;
 std::unordered_map<const void *, uint64_t> res_graph_runs;   /* runs noted per graph: plans of one structure are shared by graphs, so a plan's own count is not a graph's runs */
 std::vector<ResPromo> res_promos;
 size_t res_peak = 64;   /* the most tensors one run noted */
+/* below a page a crossing is a call, not a transfer: backends send such inputs together in one copy, and the time of a copy that small (an allocation on the device) says nothing of what a run spends crossing */
+constexpr uint64_t RES_MIN_BYTES = 4096;
 bool res_whole_host(const DLTensor &t, uint64_t *bytes)
 {
 	if (!device_is_host(t.device) || t.byte_offset || !t.data) return false;
+	/* (what a device holds exactly: ggml holds Float64 values as Float32, so a Float64 tensor made resident would lose its low bits, a finite difference of 1e-6 among them) */
+	if ((t.dtype.code == kDLFloat || t.dtype.code == kDLComplex) && t.dtype.bits >= 64) return false;
 	uint64_t n = 1, stride = 1;
 	for (int d = t.ndim - 1; d >= 0; d--) {
 		if (t.strides && t.shape[d] > 1 && t.strides[d] != (int64_t)stride) return false;
@@ -4048,7 +4052,7 @@ void residency_note(const ResSite &s, const DLManagedTensorVersioned *const *ins
 	uint64_t run = 0;
 	auto note = [&](const DLManagedTensorVersioned *t, int32_t directions) {
 		uint64_t bytes;
-		if (!t || !res_whole_host(t->dl_tensor, &bytes) || !bytes) return;
+		if (!t || !res_whole_host(t->dl_tensor, &bytes) || bytes < RES_MIN_BYTES) return;
 		const uintptr_t p = (uintptr_t)t->dl_tensor.data;
 		ResEntry &e = res_ledger[p];
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency:   %p %" PRIu64 " bytes, seen run %" PRIu64 " streak %d\n", (void *)p, bytes, e.run, e.streak);
