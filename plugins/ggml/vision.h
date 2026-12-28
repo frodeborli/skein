@@ -48,6 +48,9 @@ struct VisOp {
 	 * the kernel reads and writes them there, no copy */
 	bool q_rows_first = false, k_rows_first = false, v_rows_first = false, out_rows_first = false;
 	bool dy_rows_first = false;   /* (attention_grad, widen round 14: dy, and its results with out_rows_first, read and written in that layout too) */
+	/* (compiler 4) attention_grad: q, k, v and dy each as any view whose head dimension is contiguous: its strides in elements, of a batch, a head and a
+	 * row (sb, sh, sr; sb 0: the layout the flags above give). A slice of a fused qkv product split into heads is read where it lies */
+	int64_t lay[4][3] = {};
 	/* attention_grad (the fused backward, widen round 7): srcs q [B, H, T, D], k and v [B, Hk, S, D], dy [B, H, T, D] (Float32, contiguous), causal or
 	 * no mask; the result one buffer [dq | dk | dv | lse and Dr [B, H, T] | [B, Hk, 64] (the largest |dy|, in pieces)] (Float32): the fields of attention, Sk the keys S */
 	bool causal = false;

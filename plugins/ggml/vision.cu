@@ -779,7 +779,7 @@ __device__ __forceinline__ void vis_mma(float *d, const uint32_t *a, uint32_t b0
 __device__ __forceinline__ uint32_t vis_h2(float x, float y) { const half2 h = __floats2half2_rn(x, y); return *(const uint32_t *)&h; }
 
 /* (each of q, k, v and the result as [B][H][rows][D], or as [B][rows][H][D], the layout before a model's permute: the element strides of a head and of a row) */
-struct AttnArgs { const float *q, *k, *v; float *out; int H, Hk, T, S; float scale_log2; int qsh, qsr, ksh, ksr, vsh, vsr, osh, osr; };
+struct AttnArgs { const float *q, *k, *v; float *out; int H, Hk, T, S; float scale_log2; int qsh, qsr, ksh, ksr, vsh, vsr, osh, osr; int64_t qsb, ksb, vsb; };   /* (batch strides: compiler 4) */
 
 constexpr int AT_KT = 32;   /* (the warps of a block, 16 queries each: 8 from 256 queries on, a tile of keys staged once per 128 queries; else 4) */
 
@@ -789,8 +789,8 @@ template <int NV, int AT_WARPS> __global__ void __launch_bounds__(AT_WARPS * 32)
 	const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, g = lane / 4, t = lane % 4;
 	const int qblocks = (a.T + 16 * AT_WARPS - 1) / (16 * AT_WARPS);
 	const int qb = blockIdx.x % qblocks, bh = blockIdx.x / qblocks, h = bh % a.H, b = bh / a.H, hk = h / (a.H / a.Hk);
-	const float *q = a.q + (int64_t)b * a.H * a.T * D + (int64_t)h * a.qsh;
-	const float *k = a.k + (int64_t)b * a.Hk * a.S * D + (int64_t)hk * a.ksh, *v = a.v + (int64_t)b * a.Hk * a.S * D + (int64_t)hk * a.vsh;
+	const float *q = a.q + (int64_t)b * a.qsb + (int64_t)h * a.qsh;
+	const float *k = a.k + (int64_t)b * a.ksb + (int64_t)hk * a.ksh, *v = a.v + (int64_t)b * a.vsb + (int64_t)hk * a.vsh;
 	const int ksr = a.ksr, vsr = a.vsr;   /* (32-bit row strides: a head's rows are within 2^31 values, checked by the host) */
 	__shared__ __align__(16) half sk[AT_KT * KR];
 	__shared__ __align__(16) half sv[D * VR];
@@ -881,8 +881,13 @@ int attention(ggml_backend_cuda_context *ctx, const VisOp &o, const float *q, co
 	const int64_t D = o.D;
 	AttnArgs a = { q, k, v, out, (int)o.Hq, (int)o.Hk, (int)o.T, (int)o.Sk, o.attn_scale * 1.4426950408889634f,
 		(int)(o.q_rows_first ? D : o.T * D), (int)(o.q_rows_first ? o.Hq * D : D), (int)(o.k_rows_first ? D : o.Sk * D), (int)(o.k_rows_first ? o.Hk * D : D),
-		(int)(o.v_rows_first ? D : o.Sk * D), (int)(o.v_rows_first ? o.Hk * D : D), (int)(o.out_rows_first ? D : o.T * D), (int)(o.out_rows_first ? o.Hq * D : D) };
+		(int)(o.v_rows_first ? D : o.Sk * D), (int)(o.v_rows_first ? o.Hk * D : D), (int)(o.out_rows_first ? D : o.T * D), (int)(o.out_rows_first ? o.Hq * D : D),
+		o.Hq * o.T * D, o.Hk * o.Sk * D, o.Hk * o.Sk * D };
 	if (o.Hq * o.T * D > INT32_MAX || o.Hk * o.Sk * D > INT32_MAX) return 1;
+	/* (compiler 4) an operand as any view (VisOp::lay: q, k, v): its strides */
+	if (o.lay[0][0]) { if (o.lay[0][1] > INT32_MAX || o.lay[0][2] > INT32_MAX) return 1; a.qsb = o.lay[0][0]; a.qsh = (int)o.lay[0][1]; a.qsr = (int)o.lay[0][2]; }
+	if (o.lay[1][0]) { if (o.lay[1][1] > INT32_MAX || o.lay[1][2] > INT32_MAX) return 1; a.ksb = o.lay[1][0]; a.ksh = (int)o.lay[1][1]; a.ksr = (int)o.lay[1][2]; }
+	if (o.lay[2][0]) { if (o.lay[2][1] > INT32_MAX || o.lay[2][2] > INT32_MAX) return 1; a.vsb = o.lay[2][0]; a.vsh = (int)o.lay[2][1]; a.vsr = (int)o.lay[2][2]; }
 	cudaStream_t st = ctx->stream();
 	switch (o.D) {
 	case 32: attention_launch<4>(a, o.B, st); break;
@@ -1206,6 +1211,8 @@ int attention_grad(ggml_backend_cuda_context *ctx, const VisOp &o, const float *
 		(int)o.Hq, (int)o.Hk, (int)o.T, (int)o.Sk, o.causal ? 1 : 0, o.attn_scale * 1.4426950408889634f, o.attn_scale };
 	auto lay = [D](int64_t H, int64_t R, bool rows_first) { return rows_first ? AgLay{ R * H * D, D, H * D } : AgLay{ H * R * D, R * D, D }; };
 	a.lq = lay(o.Hq, o.T, o.q_rows_first); a.ldy = lay(o.Hq, o.T, o.dy_rows_first); a.lk = lay(o.Hk, o.Sk, o.k_rows_first); a.lv = lay(o.Hk, o.Sk, o.v_rows_first);
+	AgLay *given[4] = { &a.lq, &a.lk, &a.lv, &a.ldy };
+	for (int j = 0; j < 4; j++) if (o.lay[j][0]) *given[j] = AgLay{ o.lay[j][0], o.lay[j][1], o.lay[j][2] };
 	a.ldq = lay(o.Hq, o.T, o.out_rows_first); a.ldk = a.ldv = lay(o.Hk, o.Sk, o.out_rows_first);
 	size_t need[SCRATCH_SLOTS];
 	void *at[SCRATCH_SLOTS];
