@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <errno.h>
 
 static php_stream *job_stream_new(int handle);
@@ -168,7 +169,10 @@ bool ps_wait_tensor(const DLManagedTensorVersioned *t)
 		}
 	}
 	struct pollfd pf = { fd, POLLIN, 0 };
-	if (!EG(exception)) while (poll(&pf, 1, -1) < 0 && errno == EINTR) {}   /* (a waiter that returned early, or none: the work is waited for here) */
+	if (!EG(exception)) {
+		if (waiter && EG(active_fiber)) { while (poll(&pf, 1, -1) < 0 && errno == EINTR) {} }   /* (a waiter that returned early: the work is waited for here) */
+		else { int r; while ((r = poll(&pf, 1, 0)) == 0 || (r < 0 && errno == EINTR)) sched_yield(); }   /* (no fiber: this thread keeps its core, as the device's own waits do; a sleep makes the host code after it run 2.6x slower) */
+	}
 	close(fd);
 	return !EG(exception);
 }

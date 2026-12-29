@@ -1,5 +1,5 @@
 --TEST--
-ggml-cuda: reading the result of a deferred run on the thread that made it waits there, on its core (it does not sleep on the waiter's pipe: the host code after a sleep ran 2.6x slower)
+ggml-cuda: reading or waiting for the result of a deferred run (->value, Skein\ready()) outside a fiber waits on the thread that made it, on its core (it does not sleep on the waiter's pipe: the host code after a sleep ran 2.6x slower)
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) die('skip needs ggml-cuda:0');
 if (!is_readable('/proc/thread-self/stat')) die('skip needs /proc/thread-self/stat'); ?>
@@ -24,20 +24,25 @@ $p = new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0']);
 $out = Buffer::fromString("\0\0\0\0")->view(DType::Float32, [])->to($dev);
 for ($i = 0; $i < 3; $i++) $p->computeInto($g, ['loss' => $out], ['a' => $a, 'b' => $b, 'c' => $c]);
 $out->value;
-$best = 0.0; $seen = 0; $walls = [];
-for ($rep = 0; $rep < 5; $rep++) {
-    $was = Skein\defer_runs(true);
-    $p->computeInto($g, ['loss' => $out], ['a' => $a, 'b' => $b, 'c' => $c]);
-    Skein\defer_runs($was);
-    $t0 = $ticks(); $w0 = hrtime(true);
-    $out->value;
-    $wall = (hrtime(true) - $w0) / 1e9; $cpu = ($ticks() - $t0) / (int)shell_exec('getconf CLK_TCK');
-    $walls[] = round($wall, 3);
-    if ($wall >= 0.05) { $seen++; $best = max($best, $cpu / $wall); }
+foreach (['->value' => fn() => $out->value, 'Skein\ready()' => fn() => Skein\ready($out)] as $label => $wait) {
+    $best = 0.0; $seen = 0; $walls = [];
+    for ($rep = 0; $rep < 5; $rep++) {
+        $was = Skein\defer_runs(true);
+        $p->computeInto($g, ['loss' => $out], ['a' => $a, 'b' => $b, 'c' => $c]);
+        Skein\defer_runs($was);
+        $t0 = $ticks(); $w0 = hrtime(true);
+        $wait();
+        $wall = (hrtime(true) - $w0) / 1e9; $cpu = ($ticks() - $t0) / (int)shell_exec('getconf CLK_TCK');
+        $walls[] = round($wall, 3);
+        if ($wall >= 0.05) { $seen++; $best = max($best, $cpu / $wall); }
+        $out->value;
+    }
+    echo "$label: waits of 50 ms or more measured: ", $seen >= 2 ? 'yes' : "NO (" . implode(' ', $walls) . ")", "\n";
+    echo "$label: the waiting thread kept its core (cpu time at least half of the wait): ", $best >= 0.5 ? 'yes' : sprintf('NO (%.2f)', $best), "\n";
 }
-echo "waits of 50 ms or more measured: ", $seen >= 2 ? 'yes' : "NO (" . implode(' ', $walls) . ")", "\n";
-echo "the waiting thread kept its core (cpu time at least half of the wait): ", $best >= 0.5 ? 'yes' : sprintf('NO (%.2f)', $best), "\n";
 ?>
 --EXPECT--
-waits of 50 ms or more measured: yes
-the waiting thread kept its core (cpu time at least half of the wait): yes
+->value: waits of 50 ms or more measured: yes
+->value: the waiting thread kept its core (cpu time at least half of the wait): yes
+Skein\ready(): waits of 50 ms or more measured: yes
+Skein\ready(): the waiting thread kept its core (cpu time at least half of the wait): yes
