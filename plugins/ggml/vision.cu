@@ -42,7 +42,8 @@ constexpr int AG_SPLIT = 64;   /* (the blocks of pass 0 per sample and key head:
  * query) 3 times as long as the GPU's other work. Grouped heads now go a block per query head, the G partials summed after (scratch) */
 int ag_splits(const VisOp &o) { return o.Hk > 0 && o.Hq / o.Hk > 1 ? (int)(o.Hq / o.Hk) : 1; }
 /* (compiler 4) the parts of a column sum's rows (vis_colsum) */
-static int64_t colsum_parts(int64_t n, int64_t c) { const int64_t cb = (c + 63) / 64; return std::max<int64_t>(1, std::min<int64_t>((512 + cb - 1) / cb, n / 64)); }
+/* (about 512 groups: of 128 columns, vis_colsum_v's Float32 width) */
+static int64_t colsum_parts(int64_t n, int64_t c) { const int64_t cb = (c + 127) / 128; return std::max<int64_t>(1, std::min<int64_t>((512 + cb - 1) / cb, n / 64)); }
 void scratch_need(const VisOp &o, size_t need[SCRATCH_SLOTS])
 {
 	for (int k = 0; k < SCRATCH_SLOTS; k++) need[k] = 0;
@@ -954,6 +955,61 @@ template <bool BF> __global__ void __launch_bounds__(256) vis_colsum(const void 
 		float *o = P == 1 ? part : part + p * c;
 		o[col] = sx;
 		if (col + 1 < c) o[col + 1] = sy;
+	}
+}
+/* (compiler 4) the column sum with 16 bytes a lane: 4 Float32 or 8 BFloat16 columns, four rows in flight. One lane's 4 or 8 bytes a row left the
+ * loads too few to fill the memory system: the chess step's bias gradients, [16384, 2048] BFloat16 in 411 us (163 GB/s) and [16384, 512] Float32
+ * with its BFloat16 copy in 124 us, on the 3090. Each column summed in the same order as vis_colsum (rows in 8 runs, 4 sums interleaved) */
+template <bool BF> __global__ void __launch_bounds__(256) vis_colsum_v(const void *x, float *part, int64_t n, int64_t c, int64_t P, nv_bfloat16 *y16)
+{
+	constexpr int V = BF ? 8 : 4;
+	__shared__ float acc8[8][32 * V + 1];
+	const int lane = threadIdx.x & 31, g = threadIdx.x >> 5;
+	const int64_t col = (int64_t)blockIdx.x * 32 * V + (int64_t)lane * V, p = blockIdx.y;
+	const int64_t rows = (n + P - 1) / P, lo = p * rows, hi = lo + rows < n ? lo + rows : n;
+	float a[4][V];
+#pragma unroll
+	for (int q = 0; q < 4; q++)
+#pragma unroll
+		for (int j = 0; j < V; j++) a[q][j] = 0.0f;
+	auto ld = [&](int64_t r, float *v) {
+		const uint4 u = *(const uint4 *)((const char *)x + (size_t)(r * c + col) * (BF ? 2 : 4));
+		if (BF) {
+			const nv_bfloat162 *h = (const nv_bfloat162 *)&u;
+#pragma unroll
+			for (int j = 0; j < 4; j++) { const float2 f = __bfloat1622float2(h[j]); v[2 * j] = f.x; v[2 * j + 1] = f.y; }
+		} else { v[0] = __uint_as_float(u.x); v[1] = __uint_as_float(u.y); v[2] = __uint_as_float(u.z); v[3] = __uint_as_float(u.w); }
+	};
+	auto put16 = [&](int64_t r, const float *v) {   /* (the products' copy of x, as vis_to_bf16 rounds) */
+		if (BF || !y16) return;
+		nv_bfloat162 h[2] = { __floats2bfloat162_rn(v[0], v[1]), __floats2bfloat162_rn(v[2], v[3]) };
+		*(uint2 *)(y16 + r * c + col) = *(const uint2 *)h;
+	};
+	if (col < c) {
+		const int64_t per = (hi - lo + 7) / 8, r0 = lo + g * per, r1 = r0 + per < hi ? r0 + per : hi;
+		int64_t r = r0;
+		for (; r + 4 <= r1; r += 4) {
+			float v[4][V];
+#pragma unroll
+			for (int q = 0; q < 4; q++) ld(r + q, v[q]);
+#pragma unroll
+			for (int q = 0; q < 4; q++) {
+#pragma unroll
+				for (int j = 0; j < V; j++) a[q][j] += v[q][j];
+				put16(r + q, v[q]);
+			}
+		}
+		for (; r < r1; r++) { float v[V]; ld(r, v); for (int j = 0; j < V; j++) a[0][j] += v[j]; put16(r, v); }
+	}
+#pragma unroll
+	for (int j = 0; j < V; j++) acc8[g][lane * V + j] = (a[0][j] + a[1][j]) + (a[2][j] + a[3][j]);
+	__syncthreads();
+	for (int k = threadIdx.x; k < 32 * V; k += blockDim.x) {
+		const int64_t cc = (int64_t)blockIdx.x * 32 * V + k;
+		if (cc >= c) continue;
+		float w[8];
+		for (int q = 0; q < 8; q++) w[q] = acc8[q][k];
+		(P == 1 ? part : part + p * c)[cc] = ((w[0] + w[1]) + (w[2] + w[3])) + ((w[4] + w[5]) + (w[6] + w[7]));
 	}
 }
 __global__ void vis_colsum_finish(const float *part, float *y, int64_t c, int64_t P)
@@ -2064,9 +2120,18 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 			if (!scratch_parts(ctx->device, need, at) || !at[0]) { rc = 1; break; }
 			part = (float *)at[0];
 		}
-		const dim3 grid((unsigned)((op->C + 63) / 64), (unsigned)P);
-		if (op->io16 & 1) vis_colsum<true><<<grid, 256, 0, ctx->stream()>>>(t->src[0]->data, part, op->N, op->C, P, nullptr);
-		else vis_colsum<false><<<grid, 256, 0, ctx->stream()>>>(t->src[0]->data, part, op->N, op->C, P, op->y16_src ? (nv_bfloat16 *)t->src[op->y16_src]->data : nullptr);
+		const bool bf = op->io16 & 1;
+		nv_bfloat16 *y16 = !bf && op->y16_src ? (nv_bfloat16 *)t->src[op->y16_src]->data : nullptr;
+		const int V = bf ? 8 : 4;
+		if (op->C % V == 0 && (uintptr_t)t->src[0]->data % 16 == 0 && (uintptr_t)y16 % 8 == 0) {   /* (16 bytes a lane: aligned rows) */
+			const dim3 gv((unsigned)((op->C + 32 * V - 1) / (32 * V)), (unsigned)P);
+			if (bf) vis_colsum_v<true><<<gv, 256, 0, ctx->stream()>>>(t->src[0]->data, part, op->N, op->C, P, nullptr);
+			else vis_colsum_v<false><<<gv, 256, 0, ctx->stream()>>>(t->src[0]->data, part, op->N, op->C, P, y16);
+		} else {
+			const dim3 grid((unsigned)((op->C + 63) / 64), (unsigned)P);
+			if (bf) vis_colsum<true><<<grid, 256, 0, ctx->stream()>>>(t->src[0]->data, part, op->N, op->C, P, nullptr);
+			else vis_colsum<false><<<grid, 256, 0, ctx->stream()>>>(t->src[0]->data, part, op->N, op->C, P, y16);
+		}
 		if (P > 1) vis_colsum_finish<<<(unsigned)((op->C + 255) / 256), 256, 0, ctx->stream()>>>(part, y, op->C, P);
 		rc = 0;
 		break;
