@@ -686,6 +686,8 @@ function defer_runs(bool $on): bool {}
  * (the waiter gets a stream that becomes readable then) and the thread runs the other fibers meanwhile. Nothing to wait for: returns at once.
  */
 function ready(\Buffers\Tensor $t): void {}
+/** Whether the deferred runs (defer_runs()) that write $t are done: never waits. */
+function is_ready(\Buffers\Tensor $t): bool {}
 
 /**
  * Whether libskein made $t resident on a device (it reads a plan's memory there from now on; the Tensor still reports the device its owner put it on, and

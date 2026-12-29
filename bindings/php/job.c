@@ -125,6 +125,25 @@ PHP_FUNCTION(Skein_ready)
 	if (!ps_tensor_dlpack(t, &dl) || !ps_wait_tensor(&dl.m)) RETURN_THROWS();
 }
 
+/* Skein\is_ready(): whether the device work that writes $t is done: never waits */
+PHP_FUNCTION(Skein_is_ready)
+{
+	zend_object *t;
+	ps_dl dl;
+	sk_waitable w;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_OBJ_OF_CLASS(t, buffers_get_class(BUFFERS_CE_TENSOR))
+	ZEND_PARSE_PARAMETERS_END();
+	if (!ps_tensor_dlpack(t, &dl)) RETURN_THROWS();
+	if (sk_tensor_ready(ps_ctx(), &dl.m, &w) != SK_OK) { ps_throw(); RETURN_THROWS(); }
+	if (w.handle < 0) RETURN_TRUE;
+	struct pollfd pf = { (int)w.handle, POLLIN, 0 };
+	const bool done = poll(&pf, 1, 0) > 0;
+	close((int)w.handle);
+	RETURN_BOOL(done);
+}
+
 bool ps_wait_tensor(const DLManagedTensorVersioned *t)
 {
 	sk_waitable w;

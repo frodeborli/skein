@@ -773,30 +773,41 @@ sk_status box_raise(const std::shared_ptr<GuardBox> &b, uint64_t owner)
 /* the flags of the runs whose event has happened (all: the others too, waited for; at most 16 are kept) read: an index out of range is the error of the project whose run it was (the first of each) */
 void box_check(GuardBox &b, bool all)
 {
-	std::lock_guard<std::mutex> l(b.mu);
-	while (!b.items.empty()) {
-		GuardBox::Item &it = b.items.front();
+	/* (the items are taken under the lock and read outside it: freeing a guard tensor takes the plugin's tensor lock, which another thread may hold while it
+	 * wants this one (a run waiting on a result): reading under b.mu was a deadlock between the waiter thread and a run) */
+	std::vector<GuardBox::Item> take;
+	{
+		std::lock_guard<std::mutex> l(b.mu);
+		while (!b.items.empty()) {
+			GuardBox::Item &it = b.items.front();
 #ifdef SKEIN_GGML_CUDA_KERNELS
-		const bool done = !it.ev || !it.ev->e || skein_event_done(it.ev->e);
+			const bool done = !it.ev || !it.ev->e || skein_event_done(it.ev->e);
 #else
-		const bool done = true;
+			const bool done = true;
 #endif
-		if (!all && b.items.size() <= 16 && !done) break;
-		GuardBox::Item gd = std::move(it);
-		b.items.pop_front();
+			if (!all && b.items.size() <= 16 && !done) break;
+			take.push_back(std::move(it));
+			b.items.pop_front();
+		}
+	}
+	for (GuardBox::Item &gd : take) {
 		if (gd.ev && gd.ev->e) ggml_backend_event_synchronize(gd.ev->e);
 		std::vector<float> nb((size_t)b.nel);
 		ggml_backend_tensor_get(gd.g->t, nb.data(), 0, nb.size() * sizeof(float));
 		gd.g->m.deleter(&gd.g->m);
-		if (b.errors.count(gd.owner)) continue;
 		for (size_t k = 0; k < nb.size(); k++) if (nb[k] != 0) {
 			const size_t use = b.what[k].first;
 			double n = 0;
 			for (size_t q = k; q < nb.size() && b.what[q].first == use; q++) n += b.what[q].second ? nb[q] : nb[q] != 0;
-			if (b.msgs[use] == SK_MSG_MODULO_BY_ZERO) { b.errors[gd.owner] = { SK_MSG_MODULO_BY_ZERO, true }; break; }
-			char m[600];
-			snprintf(m, sizeof m, "%s (%.0f of them); the results of run %llu of this plan (a deferred run, reported when it was next waited for or at a later run of the plan) are not valid", b.msgs[use].c_str(), n, (unsigned long long)gd.run);
-			b.errors[gd.owner] = { m, false };
+			GuardBox::Err e;
+			if (b.msgs[use] == SK_MSG_MODULO_BY_ZERO) e = { SK_MSG_MODULO_BY_ZERO, true };
+			else {
+				char m[600];
+				snprintf(m, sizeof m, "%s (%.0f of them); the results of run %llu of this plan (a deferred run, reported when it was next waited for or at a later run of the plan) are not valid", b.msgs[use].c_str(), n, (unsigned long long)gd.run);
+				e = { m, false };
+			}
+			std::lock_guard<std::mutex> l(b.mu);
+			b.errors.emplace(gd.owner, std::move(e));   /* (the first of each project's) */
 			break;
 		}
 	}

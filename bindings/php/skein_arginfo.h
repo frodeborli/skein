@@ -20,6 +20,10 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_defer_runs, 0, 1, _IS_BOOL
 	ZEND_ARG_TYPE_INFO(0, on, _IS_BOOL, 0)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_is_ready, 0, 1, _IS_BOOL, 0)
+	ZEND_ARG_OBJ_INFO(0, t, Buffers\\Tensor, 0)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Skein_ready, 0, 1, IS_VOID, 0)
 	ZEND_ARG_OBJ_INFO(0, t, Buffers\\Tensor, 0)
 ZEND_END_ARG_INFO()
@@ -451,6 +455,7 @@ ZEND_FUNCTION(Skein_set_waiter);
 ZEND_FUNCTION(Skein_waiter);
 ZEND_FUNCTION(Skein_defer_runs);
 ZEND_FUNCTION(Skein_ready);
+ZEND_FUNCTION(Skein_is_ready);
 ZEND_FUNCTION(Skein_resident);
 ZEND_FUNCTION(Skein_backends);
 ZEND_FUNCTION(Skein_devices);
@@ -573,6 +578,11 @@ static const zend_function_entry ext_functions[] = {
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "ready"), zif_Skein_ready, arginfo_Skein_ready, 0, NULL, NULL)
 #else
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "ready"), zif_Skein_ready, arginfo_Skein_ready, 0)
+#endif
+#if (PHP_VERSION_ID >= 80400)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "is_ready"), zif_Skein_is_ready, arginfo_Skein_is_ready, 0, NULL, NULL)
+#else
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "is_ready"), zif_Skein_is_ready, arginfo_Skein_is_ready, 0)
 #endif
 #if (PHP_VERSION_ID >= 80400)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Skein", "resident"), zif_Skein_resident, arginfo_Skein_resident, 0, NULL, NULL)
