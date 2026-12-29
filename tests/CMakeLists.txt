@@ -40,6 +40,10 @@ add_executable(residency_backoff core/residency_backoff.cpp)   # (residency) a h
 target_include_directories(residency_backoff PRIVATE ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_BINARY_DIR}/core)
 target_link_libraries(residency_backoff skein)
 add_test(NAME residency_backoff COMMAND residency_backoff)
+add_executable(residency_host_read core/residency_host_read.cpp)   # (residency) a host tensor a run on the CPU read is never offered
+target_include_directories(residency_host_read PRIVATE ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_BINARY_DIR}/core)
+target_link_libraries(residency_host_read skein)
+add_test(NAME residency_host_read COMMAND residency_host_read)
 add_executable(lang_states core/lang_states.cpp)   # (round 86) a SkeinLang state equal to its input kept in the target's memory
 target_link_libraries(lang_states skein)
 add_test(NAME lang_states_reference COMMAND lang_states reference)   # (round 87) its reference part alone, in every build (tools/asan.sh runs it too)

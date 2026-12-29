@@ -2847,6 +2847,7 @@ sk_status run_stage(PPlan *pl, const std::vector<Stage *> &stages, uint32_t si, 
 		clear_error();
 		for (size_t k = 0; k < outs.size(); k++) if (direct[k] >= 0 && outputs[direct[k]] && device_is_host(outputs[direct[k]]->dl_tensor.device)) res_out.push_back(outputs[direct[k]]);   /* (residency: the caller's destinations the stage writes) */
 		rs = st->be->b.run(st->be->b.state, st->plan, ps.data(), ins.data(), sc.data(), outs.data());
+		if (rs == SK_OK && st->t->kind == PL_CPU && tl_run_graph) residency_host_read(res_in.data(), res_in.size());   /* (residency: a tensor a CPU stage reads stays in host memory) */
 		if (rs == SK_OK && st->t->kind != PL_CPU && tl_run_graph) {   /* (residency) */
 			DLDevice dev;
 			if (device_of_name(st->t->device, &dev))

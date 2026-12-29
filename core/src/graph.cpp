@@ -4292,7 +4292,7 @@ static sk_status run_reference(RunPrep &rp, DLManagedTensorVersioned **outs)
  * seen in two runs of the same plan in a row, large enough to be a transfer and not a call, is promoted: sk_residency_take() hands the binding (which
  * knows the tensor's object) the device it should move to. Nothing is moved here: the caller's buffer is the caller's. */
 namespace {
-struct ResEntry { const void *plan; uint64_t run; int streak; sk_context *ctx; int offers; bool carry; };   /* (carry: sk_residency_declined() set offers for a tensor not seen yet at this address: its first run backs off, not 1) */   /* (offers: how often it was handed to its owner; each time the next is further off) */
+struct ResEntry { const void *plan; uint64_t run; int streak; sk_context *ctx; int offers; bool carry; bool host_read; };   /* (carry: sk_residency_declined() set offers for a tensor not seen yet at this address: its first run backs off, not 1) */   /* (offers: how often it was handed to its owner; each time the next is further off; host_read: a run on the CPU read it: it stays in host memory) */
 struct ResPromo { uint64_t id; uintptr_t p; sk_context *ctx; sk_residency r; std::shared_ptr<ResCharges> ctr; };
 std::map<uint64_t, std::pair<std::shared_ptr<ResCharges>, uint64_t>> res_tokens;   /* handed out by sk_residency_take(): the project's count and the bytes, until charged */
 uint64_t res_next_token = 1;
@@ -4320,10 +4320,24 @@ bool res_whole_host(const DLTensor &t, uint64_t *bytes, bool lossy64)
 /* the identity a caller gave a host tensor bound to a run: its manager_ctx, if it has no deleter (a borrowed tensor: nobody else uses the field). 0: none, and the
  * tensor is never promoted: an address says nothing about which tensor is there (memory is freed and the same address handed out again) */
 uint64_t residency_identity(const DLManagedTensorVersioned *t) { return t && !t->deleter ? (uint64_t)(uintptr_t)t->manager_ctx : 0; }
+static uint32_t device_kind_of_name(const std::string &name);
+/* a run on the CPU read these host tensors: they are never made resident (a plan on another device reads the same memory) */
+void residency_host_read(const DLManagedTensorVersioned *const *ins, size_t nin)
+{
+	std::lock_guard<std::mutex> l(res_mu);
+	for (size_t i = 0; i < nin; i++) {
+		const uint64_t id = ins[i] && device_is_host(ins[i]->dl_tensor.device) ? residency_identity(ins[i]) : 0;
+		if (!id) continue;
+		ResEntry &e = res_ledger[id][(uintptr_t)ins[i]->dl_tensor.data];
+		e.host_read = true;
+		e.streak = 0;
+	}
+}
 /* (residency) every run on a device passes here, plain (run_sync) or placed (the whole-program stage, each stage): what was bound to it from host memory */
 void residency_note(const ResSite &s, const DLManagedTensorVersioned *const *ins, size_t nin, const DLManagedTensorVersioned *const *outs, size_t nout)
 {
 	if (device_is_host(s.dev) || !s.g) return;
+	if (device_kind_of_name(s.target.substr(s.target.find(':') == std::string::npos ? 0 : s.target.find(':') + 1)) == SK_DEVICE_KIND_CPU) { residency_host_read(ins, nin); return; }   /* (a CPU device reads host memory where it is: nothing to make resident, and what it reads must stay there: a tensor-parallel run over a GPU and the CPU reads one input) */
 	if (getenv("SKEIN_PLACE_DEBUG")) {
 		size_t host = 0, named = 0;
 		for (size_t i = 0; i < nin; i++) if (ins[i] && device_is_host(ins[i]->dl_tensor.device)) { host++; if (residency_identity(ins[i])) named++; }
@@ -4340,6 +4354,7 @@ void residency_note(const ResSite &s, const DLManagedTensorVersioned *const *ins
 		const uintptr_t p = (uintptr_t)t->dl_tensor.data;
 		ResEntry &e = res_ledger[id][p];
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency:   %p %" PRIu64 " bytes, seen run %" PRIu64 " streak %d\n", (void *)p, bytes, e.run, e.streak);
+		if (e.host_read) return;   /* (read by a CPU run too) */
 		if (e.plan == (const void *)s.g && e.ctx == s.ctx && run > e.run && run - e.run <= 64)   /* (a placed run notes once per stage: a run or two apart is still the next run) */ { if (e.streak < 1000000 && ++e.streak >= 2 && std::none_of(res_promos.begin(), res_promos.end(), [&](const ResPromo &q) { return q.id == id && q.p == p && q.ctx == s.ctx; })) { res_promos.push_back({ id, p, s.ctx, { s.dev, directions, bytes, UINT64_MAX, 0 }, nullptr }); flagged.push_back({ id, p }); } }
 		else if (e.plan == (const void *)s.g && e.ctx == s.ctx && e.run == run) { /* the same run twice (an input bound to two names) */ }
 		else if (e.carry) { e.carry = false; e.streak = 2 - (1 << e.offers); }
@@ -4362,6 +4377,18 @@ void residency_note(const ResSite &s, const DLManagedTensorVersioned *const *ins
 		std::lock_guard<std::mutex> l(res_mu);
 		for (ResPromo &q : res_promos) if (q.id == f.first && q.p == f.second && q.ctx == s.ctx && !q.ctr) { q.r.room = room; q.ctr = ctr; }
 	}
+}
+/* what computes on a device by name (sk_device_kind; 0: not known): a plugin's CPU device has the DLPack type of its own devices, its memory is the host's */
+static uint32_t device_kind_of_name(const std::string &name)
+{
+	for (size_t i = 0; i < backend_count(); i++) {
+		BackendRec *r = backend_at(i);
+		const sk_backend_device *ds;
+		size_t n = 0;
+		if (r->b.devices && backend_devices(r, &ds, &n) == SK_OK)
+			for (size_t k = 0; k < n; k++) if (name == ds[k].name) return ds[k].struct_size >= offsetof(sk_backend_device, kind) + sizeof ds[k].kind ? ds[k].kind : 0;
+	}
+	return 0;
 }
 uint32_t device_flags_of_name(const std::string &name)
 {
