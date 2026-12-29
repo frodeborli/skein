@@ -55,6 +55,22 @@ for ($k = 2; $k < 8 && $seen === null; $k++) {
 Skein\defer_runs($was);
 echo "a later run raised: ", $seen === null ? 'NO, lost' : ($at <= 6 ? 'yes' : "NO, only at run $at"), "\n";
 echo "it names the index and the run: ", $seen !== null && preg_match('/out of range for an axis of 12/', $seen) && preg_match('/run \d+ of this plan/', $seen) ? 'yes' : "NO: $seen", "\n";
+// the delayed read: an index out of range in a deferred run, the result read with no run after it: the read raises
+$was = Skein\defer_runs(true);
+$run(0, [1, 2, 3]); $run(1, [4, 1, 1]);
+Skein\defer_runs($was);
+try { $got = $rd->to(CpuDevice::get())->toArray(); $msg = 'no error: the error of the deferred run was lost'; } catch (Throwable $e) { $msg = $e->getMessage(); }
+echo "the read of a deferred result raises the run's error: ", preg_match('/out of range for an axis of 12.*run \d+ of this plan/', $msg) ? 'yes' : "NO: $msg", "\n";
+// the plan freed with flags nobody read: the next call into Skein raises
+$was = Skein\defer_runs(true);
+$p2 = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0']);
+$run2 = fn(int $s, $i) => $p2->computeInto($g, ['y' => $yd[($s + 1) % 2], 'rows' => $rd], ['x' => $yd[$s % 2], 'w' => $w, 'table' => $table, 'ids' => $i]);
+$run2(0, $good); $run2(1, $bad);
+Skein\defer_runs($was);
+unset($p2, $run2);
+gc_collect_cycles();
+try { $q = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0']); $q->computeInto($g, ['y' => $yd[1], 'rows' => $rd], ['x' => $yd[0], 'w' => $w, 'table' => $table, 'ids' => $good]); $msg = 'no error: the error of the freed plan was lost'; } catch (Throwable $e) { $msg = $e->getMessage(); }
+echo "a plan freed with an error pending: the next call raises it: ", preg_match('/out of range for an axis of 12.*run \d+ of this plan/', $msg) ? 'yes' : "NO: $msg", "\n";
 echo "the plan runs on after it: ", json_encode($p->compute($g, ['x' => $yd[0], 'w' => $w, 'table' => $table, 'ids' => $ids([0, 1, 2])])[1]->to(CpuDevice::get())->toArray()), "\n";
 ?>
 --EXPECT--
@@ -62,4 +78,6 @@ a guarded plan returns before the work is done: yes
 the call with the index out of range: returned
 a later run raised: yes
 it names the index and the run: yes
+the read of a deferred result raises the run's error: yes
+a plan freed with an error pending: the next call raises it: yes
 the plan runs on after it: [[1,2],[3,4],[9,10]]

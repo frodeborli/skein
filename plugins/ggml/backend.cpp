@@ -730,9 +730,78 @@ struct BakeEntry { std::vector<GT *> srcs; HostFill fill; };
 std::mutex bake_mu;
 std::map<std::string, BakeEntry> bake_reg;
 std::atomic<uint64_t> bake_fills{0};   /* the weights refilled so far (a test counts them: Skein\ggml\... no: plan_info) */
-struct GEv { ggml_backend_event_t e = nullptr; ~GEv() { if (e) ggml_backend_event_free(e); } };
-void gt_wait_w(GT *g) { if (g && g->ev) { std::shared_ptr<GEv> e = std::move(g->ev); ggml_backend_event_synchronize(e->e); } }   /* (before reading it) */
-void gt_wait(GT *g) { gt_wait_w(g); if (g && g->ev_r) { std::shared_ptr<GEv> e = std::move(g->ev_r); ggml_backend_event_synchronize(e->e); } }   /* (before writing or freeing it) */
+struct GuardBox;
+struct GEv { ggml_backend_event_t e = nullptr; std::weak_ptr<GuardBox> box; ~GEv() { if (e) ggml_backend_event_free(e); } };
+void box_synced(const std::shared_ptr<GEv> &e);   /* (a run's event was waited for: its guard flags, and those of the runs before it, are read) */
+void gt_wait_w(GT *g) { if (g && g->ev) { std::shared_ptr<GEv> e = std::move(g->ev); ggml_backend_event_synchronize(e->e); box_synced(e); } }   /* (before reading it) */
+void gt_wait(GT *g) { gt_wait_w(g); if (g && g->ev_r) { std::shared_ptr<GEv> e = std::move(g->ev_r); ggml_backend_event_synchronize(e->e); box_synced(e); } }
+/* the guard flags of the deferred runs of a plan: a tensor of its own on the device for each run (the plan's is written by the next one), with the run's event. They are read when the
+ * event has happened and a later run of the plan, a wait for a result of a deferred run, or the plan's end comes: an index out of range is an error then, naming the run, and one
+ * that nobody was there to receive is told to the next call into the plugin (late_take()): an error on the device is never lost */
+#ifdef SKEIN_GGML_CUDA_KERNELS
+extern "C" bool skein_event_done(ggml_backend_event_t e);
+#endif
+struct GuardBox {
+	struct Item { GT *g; std::shared_ptr<GEv> ev; uint64_t run; };
+	std::mutex mu;
+	std::deque<Item> items;
+	std::vector<std::pair<size_t, bool>> what;   /* (per flag: the guarded use it is of, and whether it is that use's count) */
+	std::vector<std::string> msgs;               /* (per guarded use) */
+	int64_t nel = 0;
+};
+std::mutex late_mu;
+std::string late_msg;
+bool late_modulo = false;
+void late_set(const std::string &m, bool modulo) { std::lock_guard<std::mutex> l(late_mu); if (late_msg.empty()) { late_msg = m; late_modulo = modulo; } }
+sk_status late_take()
+{
+	std::string m;
+	bool mod;
+	{ std::lock_guard<std::mutex> l(late_mu); if (late_msg.empty()) return SK_OK; m = std::move(late_msg); late_msg.clear(); mod = late_modulo; }
+	if (mod) return fail(SK_E_VALUE, "%s", SK_MSG_MODULO_BY_ZERO);
+	return fail(SK_E_VALUE, "%s", m.c_str());
+}
+/* the flags of the runs whose event has happened (all: the others too, waited for; at most 16 are kept): the first error among them (modulo: the message is the fixed one), else "" */
+std::string box_check(GuardBox &b, bool all, bool *modulo)
+{
+	std::string first;
+	*modulo = false;
+	std::lock_guard<std::mutex> l(b.mu);
+	while (!b.items.empty()) {
+		GuardBox::Item &it = b.items.front();
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		const bool done = !it.ev || !it.ev->e || skein_event_done(it.ev->e);
+#else
+		const bool done = true;
+#endif
+		if (!all && b.items.size() <= 16 && !done) break;
+		GuardBox::Item gd = std::move(it);
+		b.items.pop_front();
+		if (gd.ev && gd.ev->e) ggml_backend_event_synchronize(gd.ev->e);
+		std::vector<float> nb((size_t)b.nel);
+		ggml_backend_tensor_get(gd.g->t, nb.data(), 0, nb.size() * sizeof(float));
+		gd.g->m.deleter(&gd.g->m);
+		if (!first.empty()) continue;
+		for (size_t k = 0; k < nb.size() && first.empty(); k++) if (nb[k] != 0) {
+			const size_t use = b.what[k].first;
+			double n = 0;
+			for (size_t q = k; q < nb.size() && b.what[q].first == use; q++) n += b.what[q].second ? nb[q] : nb[q] != 0;
+			if (b.msgs[use] == SK_MSG_MODULO_BY_ZERO) { *modulo = true; first = SK_MSG_MODULO_BY_ZERO; break; }
+			char m[600];
+			snprintf(m, sizeof m, "%s (%.0f of them); the results of run %llu of this plan (a deferred run, reported when it was next waited for or at a later run of the plan) are not valid", b.msgs[use].c_str(), n, (unsigned long long)gd.run);
+			first = m;
+		}
+	}
+	return first;
+}
+void box_synced(const std::shared_ptr<GEv> &e)
+{
+	std::shared_ptr<GuardBox> b = e ? e->box.lock() : nullptr;
+	if (!b) return;
+	bool mod;
+	const std::string m = box_check(*b, false, &mod);
+	if (!m.empty()) late_set(m, mod);
+}   /* (before writing or freeing it) */
 enum { LAYOUT_PLAIN = 0, LAYOUT_HEADS_T = 1 };
 
 /* the live device tensors: a DLPack tensor of ggml memory has the GT as its data pointer (ggml's device addresses are not unique across buffers), so a
@@ -935,6 +1004,7 @@ sk_status g_tensor_ready(void *, const void *data, int64_t *fd)
 				std::pair<std::shared_ptr<GEv>, int> w;
 				{ std::unique_lock<std::mutex> l(ready_q.mu); ready_q.cv.wait(l, [] { return !ready_q.q.empty(); }); w = std::move(ready_q.q.front()); ready_q.q.pop_front(); }
 				ggml_backend_event_synchronize(w.first->e);
+				box_synced(w.first);   /* (a deferred run's error: told to the next call) */
 				char one = 'x'; ssize_t r = write(w.second, &one, 1); (void)r;
 				close(w.second);
 			}
@@ -1428,8 +1498,7 @@ struct Plan {
 	/* the guard flags of the deferred runs, copied on the device when the run is queued (the plan's own tensor is written by the next run) with the run's event: read
 	 * at a later run of the plan (the one after next: the next may be queued while it is read; at once when a run that waits comes), so that a guarded plan defers. A run's
 	 * error is reported by the run that reads them, naming the run it came from */
-	struct Guard { GT *g; std::shared_ptr<GEv> ev; uint64_t run; };
-	std::deque<Guard> guards;
+	std::shared_ptr<GuardBox> box;
 	std::vector<std::pair<int32_t, int64_t>> index_checks;   /* take()'s indices given as inputs: the step, the axis's length; the ones in host memory are
 	                                                          * checked before each run (ggml's get_rows reads out of range, or aborts the process) */
 	std::vector<SlotReset> slot_resets;
@@ -1481,7 +1550,7 @@ struct Plan {
 #ifdef SKEIN_GGML_CUDA_KERNELS
 		graph_plan_gone(this);
 		for (void *x : rg_exec) skein_graph_free(x);
-		for (Guard &gd : guards) { if (gd.ev && gd.ev->e) ggml_backend_event_synchronize(gd.ev->e); gd.g->m.deleter(&gd.g->m); }
+		if (box) { bool mod; const std::string m = box_check(*box, true, &mod); if (!m.empty()) late_set(m, mod); }   /* (flags nobody read: told to the next call) */
 		for (auto &m : hmaps) skein_host_unmap(m.first, m.second);
 #endif
 		for (ggml_backend_buffer_t b : mbufs) ggml_backend_buffer_free(b);
@@ -9603,53 +9672,14 @@ bool scalar_value(const sk_program *p, Plan *pl, int32_t k, const DLManagedTenso
  * on the host) returns once its work is queued; the tensors it reads and writes hold its event (GT::ev) */
 uint64_t temp_mark(const Plan *pl);
 void temp_grew(Plan *pl, uint64_t before);
-/* whether the run of a guard is done (CUDA: its event, queried, not waited for) */
-bool guard_done(const Plan::Guard &gd)
-{
-#ifdef SKEIN_GGML_CUDA_KERNELS
-	return !gd.ev || !gd.ev->e || skein_event_done(gd.ev->e);
-#else
-	(void)gd; return true;
-#endif
-}
-/* the first guarded use of the flags nb that was out of range: its message ("" when none) */
-std::string guard_message(const Plan *pl, const std::vector<float> &nb, bool &modulo)
-{
-	modulo = false;
-	for (size_t k = 0; k < nb.size(); k++) if (nb[k] != 0) {
-		const size_t use = pl->bad_index_what[k].use;
-		double n = 0;
-		for (size_t q = k; q < nb.size() && pl->bad_index_what[q].use == use; q++) n += pl->bad_index_what[q].count ? nb[q] : nb[q] != 0;
-		if (pl->bad_index_msg[use] == SK_MSG_MODULO_BY_ZERO) { modulo = true; return SK_MSG_MODULO_BY_ZERO; }
-		char m[400];
-		snprintf(m, sizeof m, "%s (%.0f of them)", pl->bad_index_msg[use].c_str(), n);
-		return m;
-	}
-	return "";
-}
-/* the guard flags of deferred runs read, the newest `keep` left: the first that found indices out of range is an error naming its run (the others are read and dropped) */
+/* the flags of a plan's deferred runs read (see GuardBox): a run that defers reads those whose event has happened, one that waits all */
 sk_status guards_check(Plan *pl, bool all)
 {
-	sk_status st = SK_OK;
-	for (;;) {
-		if (pl->guards.empty()) break;
-		/* (a run that defers: the flags of the runs that are done; not the ones still running, which would hold the host back; at most 16 kept) */
-		if (!all && pl->guards.size() <= 16 && !guard_done(pl->guards.front())) break;
-		Plan::Guard gd = std::move(pl->guards.front());
-		pl->guards.pop_front();
-		if (gd.ev && gd.ev->e) ggml_backend_event_synchronize(gd.ev->e);
-		std::vector<float> nb((size_t)ggml_nelements(pl->bad_index));
-		ggml_backend_tensor_get(gd.g->t, nb.data(), 0, nb.size() * sizeof(float));
-		gd.g->m.deleter(&gd.g->m);
-		bool modulo;
-		const std::string m = guard_message(pl, nb, modulo);
-		if (st == SK_OK && !m.empty()) {
-			char what[500];
-			snprintf(what, sizeof what, "%s; the results of run %llu of this plan (a deferred run, reported at a later run of it or when it waits) are not valid", m.c_str(), (unsigned long long)gd.run);
-			st = modulo ? fail(SK_E_VALUE, "%s", SK_MSG_MODULO_BY_ZERO) : fail(SK_E_VALUE, "%s", what);
-		}
-	}
-	return st;
+	if (!pl->box) return SK_OK;
+	bool mod;
+	const std::string m = box_check(*pl->box, all, &mod);
+	if (m.empty()) return SK_OK;
+	return mod ? fail(SK_E_VALUE, "%s", SK_MSG_MODULO_BY_ZERO) : fail(SK_E_VALUE, "%s", m.c_str());
 }
 sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs, bool may_defer)
 {
@@ -9661,7 +9691,8 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 	auto tr0 = std::chrono::steady_clock::now();
 	timespec cpu0; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu0);
 	std::lock_guard<std::mutex> g(pl->run_mu);
-	if (!pl->guards.empty()) if (sk_status ge = guards_check(pl, !may_defer)) return ge;   /* (the runs deferred before: a run that waits reads all, one that defers all but the newest) */
+	if (sk_status le = late_take()) return le;   /* (an error of a deferred run that nobody was waiting for) */
+	if (pl->box) if (sk_status ge = guards_check(pl, !may_defer)) return ge;   /* (the runs deferred before: a run that waits reads all, one that defers all but the newest) */
 	const sk_program *p = pl->p;
 	std::vector<DLManagedTensorVersioned *> made(p->noutputs, nullptr);
 	std::vector<std::pair<ggml_tensor *, std::pair<void *, ggml_backend_buffer_t>>> restore;
@@ -10683,7 +10714,12 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 			for (InSpec &is : pl->ins) if (GT *g = gt_of(inputs[is.index])) g->ev_r = ev;
 			for (GT *g : pl->pinned) g->ev_r = ev;   /* (cleanup 10) weights read in place: a write waits for this run) */
 			for (size_t k = 0; k < pl->outs.size(); k++) if (GT *g = gt_of(outputs[k])) g->ev = ev;
-			if (guard) { pl->guards.push_back({ guard, ev, (uint64_t)pl->nruns + 1 }); guard = nullptr; }
+			if (guard) {
+				if (!pl->box) { pl->box = std::make_shared<GuardBox>(); pl->box->nel = ggml_nelements(pl->bad_index); for (const Plan::BadAt &w : pl->bad_index_what) pl->box->what.push_back({ w.use, w.count }); pl->box->msgs = pl->bad_index_msg; }
+				ev->box = pl->box;
+				{ std::lock_guard<std::mutex> l(pl->box->mu); pl->box->items.push_back({ guard, ev, (uint64_t)pl->nruns + 1 }); }
+				guard = nullptr;
+			}
 			xf.pending = false;
 			xf.keep.clear();
 		}
@@ -12186,6 +12222,7 @@ sk_status g_transfer(void *, const DLManagedTensorVersioned *src, const char *ds
 	gt_wait_w(sg);
 	gt_wait_w(vg);
 	if (sg && sg->layout != LAYOUT_PLAIN) gt_wait(sg);   /* (transposed in place to be read) */
+	if (sk_status le = late_take()) return le;   /* (a deferred run's error found by the wait) */
 	if (d >= 0) {   /* into ggml memory: from the host or from a ggml device */
 		int dt;
 		sk_dtype sd;
@@ -12312,6 +12349,7 @@ sk_status g_copy(void *, DLManagedTensorVersioned *dst, const DLManagedTensorVer
 	if (!dg && !sg) return SK_E_UNSUPPORTED;
 	gt_wait(dg); gt_wait_w(sg);
 	if (sg && sg->layout != LAYOUT_PLAIN) gt_wait(sg);
+	if (sk_status le = late_take()) return le;
 	if (dg) dg->ranged = false;
 	gt_written(dg);
 	if (dg && sg) { if (ggml_nbytes(dg->t) != ggml_nbytes(sg->t)) return SK_E_UNSUPPORTED; ggml_backend_tensor_copy(sg->t, dg->t); dg->layout = sg->layout; return SK_OK; }
