@@ -211,7 +211,7 @@ t('Trainer (compiler round 9): a checkpointed step with the CPU listed beside a 
 t('Trainer on one GPU (widen round 5): the Parameters and the optimizer\'s state stay in its memory between steps (in host memory they went to the device and back with every step), with the losses of the reference backend', function () {
     $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));
     if (!$gpu) { echo "     (skipped: no GPU of the ggml plugin)\n"; return; }
-    $host = fn(array $ts) => array_keys(array_filter($ts, fn($v) => $v->buffer->device->hostAccessible));
+    $host = fn(array $ts) => array_keys(array_filter($ts, fn($v) => $v->buffer->device->hostAccessible && !Skein\resident($v)));
     $data = Skein\data\two_moons(n: 64, noise: 0.1, seed: 1);
     $l = [];
     foreach (['reference', 'gpu'] as $where) {
@@ -285,7 +285,7 @@ t('a Trainer on one GPU whose Parameters and optimizer state are in host memory 
 t('Trainer::resume() on one GPU: the Parameters (or a CausalLM\'s weights) and the optimizer\'s state are in the device\'s memory as before save(), and stay there through the steps after it (the checkpoint\'s numbers were put in host memory, and went up and down with every step: 94 to 128 ms/step on a chess model)', function () {
     $gpu = array_values(array_filter(Skein\backends()['ggml'] ?? [], fn($d) => !str_starts_with($d, 'ggml-cpu') && !str_starts_with($d, 'ggml-rpc')));
     if (!$gpu) { echo "     (skipped: no GPU of the ggml plugin)\n"; return; }
-    $host = fn(array $ts) => array_keys(array_filter($ts, fn($v) => $v->buffer->device->hostAccessible));
+    $host = fn(array $ts) => array_keys(array_filter($ts, fn($v) => $v->buffer->device->hostAccessible && !Skein\resident($v)));
     // (what libskein leaves on the host by itself is what costs next to nothing to cross: the share of the bytes in host memory is what is checked)
     $bytes = fn(array $ts) => array_sum(array_map(fn($v) => 4 * array_product($v->shape->toArray()), $ts));
     $share = fn(array $ts) => $bytes($ts) ? $bytes(array_intersect_key($ts, array_flip($host($ts)))) / $bytes($ts) : 0.0;
@@ -371,7 +371,7 @@ t('Trainer on ggml-cpu alone keeps a CausalLM\'s values and the optimizer\'s sta
     if (!in_array('ggml-cpu:0', Skein\backends()['ggml'] ?? [], true)) { echo "     (skipped: no ggml-cpu:0)\n"; return; }
     $t = new Trainer(load(__DIR__ . '/data/llama-tiny'), trainer_loss(), optimizer: new AdamW(lr: 1e-2), devices: ['ggml:ggml-cpu:0'], precision: DType::Float32, project: P());
     $state = (new ReflectionProperty(Trainer::class, 'state'))->getValue($t);
-    $where = fn(array $ts) => array_keys(array_filter($ts, fn($v) => !$v->buffer->device->hostAccessible && $v->buffer->device->name !== 'ggml-cpu:0'));
+    $where = fn(array $ts) => array_keys(array_filter($ts, fn($v) => (Skein\resident($v) || !$v->buffer->device->hostAccessible) && $v->buffer->device->name !== 'ggml-cpu:0'));
     check(!$where($t->values()) && !$where($state), 'on a device: ' . implode(', ', array_slice(array_merge($where($t->values()), $where($state)), 0, 4)));
     $loss = $t->step(next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 5]));
     check(is_finite($loss) && !$where($t->values()), "loss $loss");
