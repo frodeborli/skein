@@ -1221,13 +1221,20 @@ int attention(ggml_backend_cuda_context *ctx, const VisOp &o, const float *q, co
  * model's [B, T, H, D] before its permute to heads first (and the gradients' after the permute back): read and written there, no copies */
 struct AgLay { int64_t sb, sh, sr; };
 struct AgArgs { const void *q, *k, *v, *dy; float *dq, *dk, *dv, *lse, *dr, *cs; int H, Hk, T, S, causal; float scale_log2, scale; AgLay lq, lk, lv, ldy, ldq, ldk, ldv;
-	int gs; float *pk; int64_t nk; const float *cv; int in16, r16; };   /* (in16, compiler 4 autocast: q, k, v and dy in BFloat16) */   /* (widen round 14) gs > 1: pass 2's blocks split a key head's query heads gs ways, each its own partial dk and dv in pk
+	int gs; float *pk; int64_t nk; const float *cv; int in16, r16, o16; };   /* (in16, compiler 4 autocast: q, k, v and dy in BFloat16) */   /* (widen round 14) gs > 1: pass 2's blocks split a key head's query heads gs ways, each its own partial dk and dv in pk
 	                                     * ([gs][dk, dv][B, Hk, S, D], nk = B Hk S D), summed in order by vag_sum */
 __device__ __forceinline__ int64_t ag_at(const AgLay &l, int b, int h) { return (int64_t)b * l.sb + (int64_t)h * l.sh; }
 
 
 /* (compiler 4, autocast) r16: the gradients of BFloat16 q, k and v are BFloat16 values, as torch's (held in Float32: rounded as they are written) */
 __device__ __forceinline__ float ag_r16(float x, int r16) { return r16 ? __bfloat162float(__float2bfloat16(x)) : x; }
+/* (compiler 4, autocast) o16: dq, dk and dv stored as BFloat16 (p then the BFloat16 elements' base, i an element's index), as torch's flash backward
+ * stores them; else two Float32 */
+__device__ __forceinline__ void ag_st2(float *p, int64_t i, float x, float y, int o16)
+{
+	if (o16) *(__nv_bfloat162 *)((__nv_bfloat16 *)p + i) = __floats2bfloat162_rn(x, y);
+	else *(float2 *)(p + i) = make_float2(x, y);
+}
 
 __global__ void vag_scale(const AgArgs a, int D)   /* a sample's key head: its query heads' dy, G T D values, in AG_SPLIT pieces */
 {
@@ -1362,11 +1369,11 @@ template <int NV, bool DQ, bool BF> __global__ void __launch_bounds__(128) vag_r
 		if (t == 0 && r1 < a.T) { a.lse[qo + r1] = m1 + log2f(l1); a.dr[qo + r1] = e1 / l1; }
 	} else {
 		const float f = a.scale / (c * cvv);   /* (dS, so dq, is linear in dy and in v) */
-		float *dq = a.dq + ag_at(a.ldq, b, h);
+		const int64_t dq = ag_at(a.ldq, b, h);
 #pragma unroll
 		for (int n = 0; n < (DQ ? NV : 1); n++) {
-			if (r0 < a.T) *(float2 *)(dq + r0 * a.ldq.sr + 8 * n + 2 * t) = make_float2(ag_r16(o[n][0] * f, a.r16), ag_r16(o[n][1] * f, a.r16));
-			if (r1 < a.T) *(float2 *)(dq + r1 * a.ldq.sr + 8 * n + 2 * t) = make_float2(ag_r16(o[n][2] * f, a.r16), ag_r16(o[n][3] * f, a.r16));
+			if (r0 < a.T) ag_st2(a.dq, dq + r0 * a.ldq.sr + 8 * n + 2 * t, ag_r16(o[n][0] * f, a.r16), ag_r16(o[n][1] * f, a.r16), a.o16);
+			if (r1 < a.T) ag_st2(a.dq, dq + r1 * a.ldq.sr + 8 * n + 2 * t, ag_r16(o[n][2] * f, a.r16), ag_r16(o[n][3] * f, a.r16), a.o16);
 		}
 	}
 }
@@ -1465,13 +1472,14 @@ template <int NV, bool BF> __global__ void __launch_bounds__(128) vag_cols(const
 	const float fk = a.scale / (c * cvv), fv = 1.0f / c;   /* (dv = P^T dy: not v's) */
 	const AgLay pl = { (int64_t)a.Hk * a.S * D, (int64_t)a.S * D, D };
 	const bool parts = a.gs > 1;
-	float *dko = parts ? a.pk + 2 * split * a.nk + ag_at(pl, b, hk) : a.dk + ag_at(a.ldk, b, hk), *dvo = parts ? a.pk + (2 * split + 1) * a.nk + ag_at(pl, b, hk) : a.dv + ag_at(a.ldv, b, hk);
+	float *dkb = parts ? a.pk + 2 * split * a.nk : a.dk, *dvb = parts ? a.pk + (2 * split + 1) * a.nk : a.dv;
+	const int64_t dko = parts ? ag_at(pl, b, hk) : ag_at(a.ldk, b, hk), dvo = parts ? ag_at(pl, b, hk) : ag_at(a.ldv, b, hk);
 	const int64_t rk = parts ? D : a.ldk.sr, rv = parts ? D : a.ldv.sr;
-	const int r16 = parts ? 0 : a.r16;   /* (partials: rounded once summed, vag_sum) */
+	const int r16 = parts ? 0 : a.r16, o16 = parts ? 0 : a.o16;   /* (partials: rounded once summed, vag_sum; Float32 there) */
 #pragma unroll
 	for (int n = 0; n < NV; n++) {
-		if (k0 < a.S) { *(float2 *)(dko + k0 * rk + 8 * n + 2 * t) = make_float2(ag_r16(dk[n][0] * fk, r16), ag_r16(dk[n][1] * fk, r16)); *(float2 *)(dvo + k0 * rv + 8 * n + 2 * t) = make_float2(ag_r16(dv[n][0] * fv, r16), ag_r16(dv[n][1] * fv, r16)); }
-		if (k1 < a.S) { *(float2 *)(dko + k1 * rk + 8 * n + 2 * t) = make_float2(ag_r16(dk[n][2] * fk, r16), ag_r16(dk[n][3] * fk, r16)); *(float2 *)(dvo + k1 * rv + 8 * n + 2 * t) = make_float2(ag_r16(dv[n][2] * fv, r16), ag_r16(dv[n][3] * fv, r16)); }
+		if (k0 < a.S) { ag_st2(dkb, dko + k0 * rk + 8 * n + 2 * t, ag_r16(dk[n][0] * fk, r16), ag_r16(dk[n][1] * fk, r16), o16); ag_st2(dvb, dvo + k0 * rv + 8 * n + 2 * t, ag_r16(dv[n][0] * fv, r16), ag_r16(dv[n][1] * fv, r16), o16); }
+		if (k1 < a.S) { ag_st2(dkb, dko + k1 * rk + 8 * n + 2 * t, ag_r16(dk[n][2] * fk, r16), ag_r16(dk[n][3] * fk, r16), o16); ag_st2(dvb, dvo + k1 * rv + 8 * n + 2 * t, ag_r16(dv[n][2] * fv, r16), ag_r16(dv[n][3] * fv, r16), o16); }
 	}
 }
 
@@ -1485,7 +1493,9 @@ __global__ void vag_sum(const AgArgs a, int D)
 	float acc = 0.0f;
 	for (int sp = 0; sp < a.gs; sp++) acc += a.pk[(2 * sp + which) * a.nk + e];
 	const AgLay &l = which ? a.ldv : a.ldk;
-	(which ? a.dv : a.dk)[ag_at(l, bh / a.Hk, bh % a.Hk) + r * l.sr + e % D] = ag_r16(acc, a.r16);
+	const int64_t at = ag_at(l, bh / a.Hk, bh % a.Hk) + r * l.sr + e % D;
+	if (a.o16) ((__nv_bfloat16 *)(which ? a.dv : a.dk))[at] = __float2bfloat16(acc);
+	else (which ? a.dv : a.dk)[at] = ag_r16(acc, a.r16);
 }
 
 template <int NV, bool BF> void attention_grad_launch_t(const AgArgs &a, int64_t B, cudaStream_t st)
@@ -1518,6 +1528,13 @@ int attention_grad(ggml_backend_cuda_context *ctx, const VisOp &o, const float *
 		const int64_t W = (o.Hq + 2 * o.Hk) * D;
 		a.ldq = a.ldk = a.ldv = AgLay{ o.T * W, D, W };
 		a.dk = out + o.Hq * D; a.dv = out + (o.Hq + o.Hk) * D;
+	}
+	/* (compiler 4, autocast) io16 16: dq, dk and dv stored as BFloat16, at the same element offsets from the result's start (the rest of their
+	 * Float32 room unused: lse, Dr and the pieces where they were) */
+	a.o16 = o.attn_bf16 && (o.io16 & 16);
+	if (a.o16) {
+		__nv_bfloat16 *b16 = (__nv_bfloat16 *)out;
+		a.dq = (float *)(b16 + (a.dq - out)); a.dk = (float *)(b16 + (a.dk - out)); a.dv = (float *)(b16 + (a.dv - out));
 	}
 	size_t need[SCRATCH_SLOTS];
 	void *at[SCRATCH_SLOTS];

@@ -1304,6 +1304,7 @@ struct Plan {
 	int matmul_adds = 0;   /* (compiler 4) adds in a product's epilogue (fuse_matmul_adds()) */
 	int widened_inputs = 0;   /* (compiler 4) inputs uploaded as their bytes and widened on the device (VIS_WIDEN) */
 	int adamw_scaled = 0;   /* (compiler 4) AdamW updates of a scaled gradient by the plugin's kernel (VIS_ADAMW: the clip's coefficient read in the update) */
+	int attn_grad_bf16 = 0;   /* (compiler 4) the attention gradients that store dq, dk and dv as BFloat16 (io16 16) */
 	int colsum_bf16 = 0;   /* (compiler 4) the column sums (VIS_COLSUM) that read a BFloat16 value as it is */
 	int casts_fused = 0;   /* (compiler 4) the products' BFloat16 casts written by another node that passes over the value (fuse_bf16_casts()) */
 	int matmul_bf16_weights = 0;   /* (widen round 14) of those, the products of a weight the plan's optimizer updates, read as its BFloat16 copy (autocast) */
@@ -1826,6 +1827,7 @@ struct Tr {
 	struct Join { std::vector<uint32_t> steps; std::vector<int32_t> params; std::vector<int64_t> off; int64_t N = 0, K = 0; ggml_type type = GGML_TYPE_F32; int prec = 0; ggml_tensor *r = nullptr; };
 	std::vector<Join> joins;
 	std::map<uint32_t, size_t> join_of;   /* product step -> its join */
+	std::map<std::tuple<const ggml_tensor *, size_t, int64_t>, ggml_tensor *> bf16_of_grad;   /* (compiler 4) a backward kernel's Float32-held BFloat16 value's one conversion for its products: (data, offset, elements) */
 	/* (ternary round 8) the same for the plugin's own 4-bit AWQ products (matmul_nbits, ggml-cuda): of one activation, with the same K, scales'
 	 * dtype (Float16) and zero points or none, weights read by nothing else: one product of the weights' rows one after another (one device copy,
 	 * repacked once), each product a view of its rows. A model's gate and up, its q, k and v (and a linear attention's qkv and z) become one
@@ -4136,7 +4138,9 @@ bool Tr::step(uint32_t i)
 		 * alike: their view too, held in Float32 as they are */
 		bool wide = dt == SK_BFLOAT16 && s.noperands > 1;
 		for (uint32_t j = 0; j < s.noperands && wide; j++) wide = O(j).t->type == GGML_TYPE_F32;
-		if ((same || wide) && s.noperands > 1 && ne_of(s, ne)) {   /* (compiler 4) parts that lie side by side in one value (adjacent views of it, as an attention
+		bool narrow = dt == SK_BFLOAT16 && s.noperands > 1;   /* (or stored as BFloat16: io16 16) */
+		for (uint32_t j = 0; j < s.noperands && narrow; j++) narrow = O(j).t->type == GGML_TYPE_BF16;
+		if ((same || wide || narrow) && s.noperands > 1 && ne_of(s, ne)) {   /* (compiler 4) parts that lie side by side in one value (adjacent views of it, as an attention
 		                                                  * gradient's dq, dk and dv packed: out_packed): the view of the whole, no copy. A part copied to be
 		                                                  * reshaped (a model's join of the heads) is taken as the view of the bytes it copied (restrided()) */
 			std::vector<ggml_tensor *> parts(s.noperands);
@@ -4659,9 +4663,30 @@ bool Tr::step(uint32_t i)
 			for (int j = 0; j < 2; j++) {
 				Val &o = O(j);
 				if (o.dt != SK_BFLOAT16 || !o.t || o.t->type != GGML_TYPE_F32) continue;
-				ggml_tensor *c = own_convert(o.t, GGML_TYPE_BF16);   /* (each product its own: one shared by the forward product and dW's held the
-				                                                        * copy from the forward to the backward beside its Float32 value, 36 bytes a
-				                                                        * token per model dimension, not 34; torch's autocast shares only weights' casts) */
+				/* (compiler 4) one conversion of the same bytes for every product that reads them: the gradient's dx product and its dW product
+				 * (the chess step: two conversions of each layer's [32768, 1536] qkv gradient, 2 x 358 us). These values are a backward kernel's,
+				 * read by the products right after it; the forward's casts stay each product's own, below */
+				ggml_tensor *in = o.t, *flat = in;
+				bool tr = (in->op == GGML_OP_TRANSPOSE || in->op == GGML_OP_PERMUTE) && in->src[0];
+				if (tr) flat = in->src[0];
+				ggml_tensor *root = flat; size_t off = 0;
+				while (ggml_is_contiguous(root) && (root->op == GGML_OP_RESHAPE || root->op == GGML_OP_VIEW) && root->src[0] && ggml_is_contiguous(root->src[0])) {
+					if (root->op == GGML_OP_VIEW) { size_t o; memcpy(&o, root->op_params, sizeof o); off += o; }
+					root = root->src[0];
+				}
+				const bool keyed = ggml_is_contiguous(flat) && (!tr || ggml_nelements(flat) == ggml_nelements(in));
+				ggml_tensor *c = nullptr;
+				if (keyed) {
+					auto &e = bf16_of_grad[{ root, off, ggml_nelements(flat) }];
+					if (!e) e = own_convert(root == flat ? flat : ggml_view_1d(g, root, ggml_nelements(flat), off), GGML_TYPE_BF16);
+					if (e) {
+						c = ggml_reshape_4d(g, e, flat->ne[0], flat->ne[1], flat->ne[2], flat->ne[3]);
+						if (tr && in->op == GGML_OP_TRANSPOSE) c = ggml_transpose(g, c);
+						else if (tr) { const int32_t *ax = (const int32_t *)in->op_params; c = ggml_permute(g, c, ax[0], ax[1], ax[2], ax[3]); }
+					}
+				} else c = own_convert(o.t, GGML_TYPE_BF16);   /* (each product its own: one shared by the forward product and dW's held the
+				                                                * copy from the forward to the backward beside its Float32 value, 36 bytes a
+				                                                * token per model dimension, not 34; torch's autocast shares only weights' casts) */
 				if (!c) continue;
 				back16[j].v = &o; back16[j].t = o.t;
 				o.t = c;
@@ -6790,24 +6815,33 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				&& args[2]->view_src == args[0]->view_src && op.lay[0][2] == W && op.lay[1][2] == W && op.lay[2][2] == W && op.lay[0][1] == D && op.lay[1][1] == D
 				&& op.lay[2][1] == D && op.lay[0][0] == T * W && op.lay[1][0] == T * W && op.lay[2][0] == T * W
 				&& args[1]->view_offs == args[0]->view_offs + (size_t)(Hq * D) * es && args[2]->view_offs == args[0]->view_offs + (size_t)((Hq + Hk) * D) * es;
+			/* (compiler 4, autocast) those BFloat16 values stored as BFloat16 (io16 16), as torch's flash backward stores them (its sums in Float32
+			 * in the kernel): no conversion for the products that read them, half the bytes written, and the qkv product's bias summed as
+			 * BFloat16. Held in Float32, the chess step converted each layer's [32768, 1536] gradient twice. Not with v's scale (vinv: dq and dk
+			 * multiplied back after, in Float32) */
+			const bool o16 = (op.io16 & 8) && !vinv;
+			if (o16) op.io16 |= 16;
+			pl->attn_grad_bf16 += o16 ? 1 : 0;
 			pl->vis_ops.push_back(op);
 			pl->own_ops = true;
-			const int64_t nq = B * Hq * T * D, nk = B * Hk * S * D;
-			ggml_tensor *r = ggml_custom_4d(g, GGML_TYPE_F32, nq + 2 * nk + 2 * B * Hq * T + 2 * B * Hk * 64, 1, 1, 1, args, 4, own_op_cpu, 1, &pl->vis_ops.back());   /* [dq | dk | dv | lse, Dr | pass 0's 64 pieces of |dy|'s largest a key head (vision.cu, AG_SPLIT)] */
-			const size_t f = sizeof(float);
+			const int64_t nq = B * Hq * T * D, nk = B * Hk * S * D, nall = nq + 2 * nk + 2 * B * Hq * T + 2 * B * Hk * 64;
+			/* (BFloat16 results: the same bytes as BFloat16 elements, lse, Dr and the pieces at their Float32 offsets) */
+			ggml_tensor *r = ggml_custom_4d(g, o16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, o16 ? 2 * nall : nall, 1, 1, 1, args, 4, own_op_cpu, 1, &pl->vis_ops.back());   /* [dq | dk | dv | lse, Dr | pass 0's 64 pieces of |dy|'s largest a key head (vision.cu, AG_SPLIT)] */
+			const size_t f = o16 ? 2 : sizeof(float);
+			const int rdt = o16 ? SK_BFLOAT16 : SK_FLOAT32;
 			auto back = [&](ggml_tensor *t) { return vinv ? ggml_mul(g, t, vinv) : t; };   /* (archs round 14: dq and dk are linear in the scaled v) */
 			if (op.out_packed)
-				res[i] = { { ggml_permute(g, ggml_view_4d(g, r, D, Hq, T, B, D * f, W * f, T * W * f, 0), 0, 2, 1, 3), SK_FLOAT32 },
-				           { ggml_permute(g, ggml_view_4d(g, r, D, Hk, S, B, D * f, W * f, S * W * f, Hq * D * f), 0, 2, 1, 3), SK_FLOAT32 },
-				           { ggml_view_4d(g, r, D, S, Hk, B, W * f, D * f, S * W * f, (Hq + Hk) * D * f), SK_FLOAT32 } };
+				res[i] = { { ggml_permute(g, ggml_view_4d(g, r, D, Hq, T, B, D * f, W * f, T * W * f, 0), 0, 2, 1, 3), rdt },
+				           { ggml_permute(g, ggml_view_4d(g, r, D, Hk, S, B, D * f, W * f, S * W * f, Hq * D * f), 0, 2, 1, 3), rdt },
+				           { ggml_view_4d(g, r, D, S, Hk, B, W * f, D * f, S * W * f, (Hq + Hk) * D * f), rdt } };
 			else if (op.out_rows_first)   /* (dq and dk scaled back where they lie, [D, heads, rows, B], then the permute: no copy) */
-				res[i] = { { ggml_permute(g, back(ggml_view_4d(g, r, D, Hq, T, B, D * f, Hq * D * f, T * Hq * D * f, 0)), 0, 2, 1, 3), SK_FLOAT32 },
-				           { ggml_permute(g, back(ggml_view_4d(g, r, D, Hk, S, B, D * f, Hk * D * f, S * Hk * D * f, nq * f)), 0, 2, 1, 3), SK_FLOAT32 },
-				           { ggml_view_4d(g, r, D, S, Hk, B, Hk * D * f, D * f, S * Hk * D * f, (nq + nk) * f), SK_FLOAT32 } };
+				res[i] = { { ggml_permute(g, back(ggml_view_4d(g, r, D, Hq, T, B, D * f, Hq * D * f, T * Hq * D * f, 0)), 0, 2, 1, 3), rdt },
+				           { ggml_permute(g, back(ggml_view_4d(g, r, D, Hk, S, B, D * f, Hk * D * f, S * Hk * D * f, nq * f)), 0, 2, 1, 3), rdt },
+				           { ggml_view_4d(g, r, D, S, Hk, B, Hk * D * f, D * f, S * Hk * D * f, (nq + nk) * f), rdt } };
 			else
-				res[i] = { { back(ggml_view_4d(g, r, D, T, Hq, B, D * f, T * D * f, Hq * T * D * f, 0)), SK_FLOAT32 },
-				           { back(ggml_view_4d(g, r, D, S, Hk, B, D * f, S * D * f, Hk * S * D * f, nq * f)), SK_FLOAT32 },
-				           { ggml_view_4d(g, r, D, S, Hk, B, D * f, S * D * f, Hk * S * D * f, (nq + nk) * f), SK_FLOAT32 } };
+				res[i] = { { back(ggml_view_4d(g, r, D, T, Hq, B, D * f, T * D * f, Hq * T * D * f, 0)), rdt },
+				           { back(ggml_view_4d(g, r, D, S, Hk, B, D * f, S * D * f, Hk * S * D * f, nq * f)), rdt },
+				           { ggml_view_4d(g, r, D, S, Hk, B, D * f, S * D * f, Hk * S * D * f, (nq + nk) * f), rdt } };
 			return true;
 		}
 #endif
@@ -11906,8 +11940,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	snprintf(b, sizeof b, "},\"q2s_rows\":\"%lld:%lld\",\"q4k_mma_rows\":\"%lld:%lld\",\"awq_mmq_from\":%lld,\"quant_head\":%s,\"quant_head_sigmas\":%g,\"f16_sums\":%s,\"q4k_mma_sums\":\"%s\",", (long long)pl->q2s_from, (long long)pl->q2s_to, (long long)pl->mma_from, (long long)pl->mma_to,
 		(long long)pl->awq_mmq_from, pl->quant_head ? "true" : "false", (double)pl->quant_head_sigmas, pl->f16_sums ? "true" : "false", pl->q4k_ordered ? "ordered" : "atomic");
 	k += b;
-	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"matmul_views\":%d,\"matmul_bf16_weights\":%d,\"casts_fused\":%d,\"colsum_bf16\":%d,\"matmul_adds\":%d,\"adamw_scaled\":%d,\"widened_inputs\":%d,\"attn_bf16\":%d,\"attn_scaled\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
-		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->matmul_views, pl->matmul_bf16_weights, pl->casts_fused, pl->colsum_bf16, pl->matmul_adds, pl->adamw_scaled, pl->widened_inputs, pl->attn_bf16, pl->attn_scaled, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
+	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"matmul_views\":%d,\"matmul_bf16_weights\":%d,\"casts_fused\":%d,\"colsum_bf16\":%d,\"attn_grad_bf16\":%d,\"matmul_adds\":%d,\"adamw_scaled\":%d,\"widened_inputs\":%d,\"attn_bf16\":%d,\"attn_scaled\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
+		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->matmul_views, pl->matmul_bf16_weights, pl->casts_fused, pl->colsum_bf16, pl->attn_grad_bf16, pl->matmul_adds, pl->adamw_scaled, pl->widened_inputs, pl->attn_bf16, pl->attn_scaled, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
 	k += b;
 	snprintf(b, sizeof b, "\"tanh\":\"%s\",\"slots\":\"%d%d\",\"add_norm\":%s,\"run_graph\":%s,\"map_lookups\":%s,", pl->tanh_own_used ? "own" : "ggml", pl->conv_slots, pl->gdn_slots, pl->add_norm ? "true" : "false", pl->run_graph ? "true" : "false", pl->map_lookups ? "true" : "false");
 	k += b;
