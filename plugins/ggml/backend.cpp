@@ -34,6 +34,7 @@
 #pragma GCC diagnostic ignored "-Wunused-function"
 #include "ggml-impl.h"           /* (struct ggml_cgraph, ggml_custom_op_params) */
 #pragma GCC diagnostic pop
+#include "order_src.h"
 #include "vision.h"              /* (the own operations of convolutional models: conv2d, the norms, nearest upsampling, attention and products of many rows) */
 
 #include <chrono>
@@ -1403,10 +1404,7 @@ struct Plan {
 	int n_operands(const ggml_tensor *t) const
 	{
 		auto it = order_src.find(t);
-		const uint32_t m = it == order_src.end() ? 0 : it->second;
-		int n = 0;
-		while (n < GGML_MAX_SRC && t->src[n] && !(m >> n & 1)) n++;
-		return n;
+		return order_src_operands((const void *const *)t->src, GGML_MAX_SRC, it == order_src.end() ? 0 : it->second);
 	}
 	int casts_fused = 0;   /* (compiler 4) the products' BFloat16 casts written by another node that passes over the value (fuse_bf16_casts()) */
 	int matmul_bf16_weights = 0;   /* (widen round 14) of those, the products of a weight the plan's optimizer updates, read as its BFloat16 copy (autocast) */
