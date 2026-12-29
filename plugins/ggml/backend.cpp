@@ -2123,6 +2123,24 @@ struct Tr {
 			const int32_t *ax = (const int32_t *)t->op_params;
 			return ggml_permute(g, c, ax[0], ax[1], ax[2], ax[3]);
 		}
+		/* (compiler 4) a view whose strides are a reordering of a dense block's (an attention gradient's dv, [D, S, Hk, B] of the bytes [D, Hk,
+		 * S, B]; stored as BFloat16 since 070b8337): the block converted in its bytes' order, the same view of the result. A copy first was one
+		 * more pass and a view copy (attention_grad_views.phpt, Hq 9 against Hk 3) */
+		if (!ggml_is_contiguous(t) && t->op == GGML_OP_VIEW && t->view_src && ggml_is_contiguous(t->view_src) && t->nb[0] == ggml_type_size(t->type)) {
+			const size_t es = ggml_type_size(t->type);
+			int ax[4] = { 0, 1, 2, 3 };
+			std::sort(ax, ax + 4, [&](int a, int b) { return t->nb[a] != t->nb[b] ? t->nb[a] < t->nb[b] : a < b; });
+			size_t want = es;
+			bool dense = true;
+			for (int k = 0; k < 4 && dense; k++) { if (t->ne[ax[k]] > 1) { dense = t->nb[ax[k]] == want; want *= (size_t)t->ne[ax[k]]; } }
+			if (dense && t->view_offs + want <= ggml_nbytes(t->view_src) && t->view_offs % es == 0) {
+				ggml_tensor *flat = ggml_view_1d(g, t->view_src, ggml_nelements(t), t->view_offs);
+				ggml_tensor *c = own_convert(flat, to);
+				if (!c) return nullptr;
+				const size_t ts = ggml_type_size(to);
+				return ggml_view_4d(g, c, t->ne[0], t->ne[1], t->ne[2], t->ne[3], t->nb[1] / es * ts, t->nb[2] / es * ts, t->nb[3] / es * ts, 0);
+			}
+		}
 		if (!ggml_is_contiguous(t)) return nullptr;
 		VisOp cv;
 		cv.kind = down ? VIS_TO_BF16 : VIS_TO_F32; cv.N = ggml_nelements(t);
