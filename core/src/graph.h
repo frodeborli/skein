@@ -511,6 +511,7 @@ std::string placement_lookup_words(void *plan);
  * it has not been placed yet */
 std::string placement_record(void *plan, std::string *info, std::string *profile);
 uint64_t placement_whole_runs(void *plan);   /* the runs of a placed plan that its one stage took as the whole program */
+uint64_t placement_in_place_searches(void *plan);   /* (compiler 4) the runs of a placed plan that searched their binding for results written into inputs' memory */
 std::string skj_json(const skj *v, const char *skip);   /* a JSON value written out, without the object members whose names start with skip */
 const sk_backend_device *backend_device(BackendRec *be, const std::vector<std::string> &options);
 std::string lookup_kept_words(const sk_program *p, const DLManagedTensorVersioned *const *params, const sk_backend_device *d);   /* the tables that stay with the work, and why */   /* a placed plan's tables looked up on the host, measured */

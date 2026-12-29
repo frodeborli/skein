@@ -27,6 +27,7 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <unordered_set>
 #include <unistd.h>
 #include <condition_variable>
 namespace sk { namespace bld { extern thread_local std::map<const sk_expr *, std::vector<int64_t>> *tl_dim_hint; } }   /* (ops.cpp: the decompositions' sizes) */
@@ -312,6 +313,9 @@ struct PPlan {
 	std::recursive_mutex mu;
 	pl_plan_out out{};
 	bool placed = false, warned = false;
+	int8_t outs_unique = -1;   /* (compiler 4) whether no step is two of the program's outputs (whole_program_stage(): found once; -1 not yet) */
+	uint64_t out_sig = 0; bool out_sig_ok = false;   /* (compiler 4) the last run's destinations (their addresses and devices) */
+	std::unordered_set<const void *> out_at;      /* (compiler 4) and their addresses: the inputs at one of them are the binding's in-place part */
 	uint64_t planned_extent = 0;
 	std::vector<std::unique_ptr<Stage>> stages;
 	std::vector<std::vector<std::unique_ptr<Stage>>> retired;   /* stages of earlier placements: a run may still use them */
@@ -357,6 +361,7 @@ struct PPlan {
 	std::atomic<uint64_t> hd_bytes{0};
 	/* the backend's own memory, learned around the first run of a placement */
 	int32_t failed_stage = -1;                 /* build_stages(): the stage whose compile failed */
+	std::atomic<uint64_t> in_place_searches{0};   /* (compiler 4) runs that searched their binding for results written into inputs' memory (stats: in_place_searches) */
 	std::atomic<uint64_t> whole_runs{0};   /* runs taken by the whole-program stage's own run (stats: whole_program_runs) */
 	uint64_t async_runs = 0;         /* bytes between host and device memory: hand-overs, host inputs of GPU stages (the backend uploads them), results copied across */
 
@@ -2938,10 +2943,13 @@ Stage *whole_program_stage(PPlan *pl, const DLManagedTensorVersioned *const *inp
 		const sk_step &s = p->steps[sp.in_src[k]];
 		if (s.kind != SK_STEP_INPUT || s.index != (int32_t)k || !inputs[k] || !on_device(inputs[k], st->t)) return no("input", (long)k);
 	}
-	for (size_t k = 0; k < sp.out_slot.size(); k++) {
-		if (sp.out_slot[k] != p->outputs[k]) return no("out_slot", (long)k);
-		for (size_t j = 0; j < k; j++) if (p->outputs[j] == p->outputs[k]) return no("an output twice", (long)k);
+	for (size_t k = 0; k < sp.out_slot.size(); k++) if (sp.out_slot[k] != p->outputs[k]) return no("out_slot", (long)k);
+	if (pl->outs_unique < 0) {   /* (compiler 4) the program's outputs do not change: looked at once, not each output against those before it at every run */
+		std::unordered_set<uint32_t> seen;
+		pl->outs_unique = 1;
+		for (uint32_t k = 0; k < p->noutputs && pl->outs_unique; k++) if (!seen.insert(p->outputs[k]).second) pl->outs_unique = 0;
 	}
+	if (!pl->outs_unique) return no("an output twice");
 	return st;
 }
 
@@ -2998,15 +3006,30 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 					sig = (sig ^ (t ? (uint64_t)(uint32_t)t->dl_tensor.device.device_type << 32 | (uint32_t)t->dl_tensor.device.device_id : ~0ull)) * 0x165667b19e3779f9ull;
 					sig ^= sig >> 29;
 				};
-				for (uint32_t j = 0; j < pp->ninputs; j++) fold(inputs ? inputs[j] : nullptr);
+				/* (compiler 4) the destinations, then of the inputs only those at a destination's address (what the search below finds pairs
+				 * of): a training step's batch, new host tensors each step, made every binding a new one, and the search ran at every step
+				 * (0.17 ms of the chess model's host time a step on the 3090) */
 				for (uint32_t k = 0; outputs && k < pp->noutputs; k++) fold(outputs[k]);
 				sig ^= outputs ? 1 : 0;
+				if (sig != pl->out_sig || !pl->out_sig_ok) {
+					pl->out_at.clear();
+					for (uint32_t k = 0; outputs && k < pp->noutputs; k++)
+						if (outputs[k] && outputs[k]->dl_tensor.data) pl->out_at.insert((const char *)outputs[k]->dl_tensor.data + outputs[k]->dl_tensor.byte_offset);
+					pl->out_sig = sig; pl->out_sig_ok = true;
+				}
+				for (uint32_t j = 0; j < pp->ninputs; j++) {
+					const DLManagedTensorVersioned *t = inputs ? inputs[j] : nullptr;
+					if (!t || !t->dl_tensor.data || !pl->out_at.count((const char *)t->dl_tensor.data + t->dl_tensor.byte_offset)) continue;
+					sig = (sig ^ j) * 0x9e3779b97f4a7c15ull;
+					fold(t);
+				}
 			}
 			const bool known = pl->in_place_sig_ok && pl->in_place_sig == sig;
 			std::unique_ptr<bool[]> ip;
 			std::set<std::string> on;
 			std::map<int32_t, std::pair<int32_t, std::string>> pairs;
 			if (outputs && !known) {
+				pl->in_place_searches++;
 				/* (perf2) the name of the last device met: device_name_of() asks every backend for its devices, twice for each result written in
 				 * place (a Trainer's step: some 900 calls, 0.5 ms of every step) */
 				DLDevice named_dev{};
@@ -3069,7 +3092,7 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 		for (auto &s : pl->stages) stages.push_back(s.get());
 	}
 	auto t0 = std::chrono::steady_clock::now();
-	if (Stage *one = whole_program_stage(pl, inputs)) {   /* one stage that is the whole program: the backend's run as it is (in-place state, CUDA graphs) */
+	if (Stage *one = whole_program_stage(pl, inputs)) {
 		if (one->t->kind != PL_CPU) {
 			for (uint32_t k = 0; k < p->ninputs; k++) if (device_is_host(inputs[k]->dl_tensor.device)) pl->hd_bytes += dl_bytes(inputs[k]);
 			for (uint32_t k = 0; k < p->noutputs; k++) if (outputs[k] && device_is_host(outputs[k]->dl_tensor.device)) pl->hd_bytes += dl_bytes(outputs[k]);
@@ -4128,6 +4151,7 @@ void placement_release_input_copies(const void *host)
 	}
 }
 uint64_t placement_whole_runs(void *plan) { return ((PPlan *)plan)->whole_runs.load(); }
+uint64_t placement_in_place_searches(void *plan) { return ((PPlan *)plan)->in_place_searches.load(); }
 
 std::string placement_record(void *plan, std::string *info, std::string *profile)
 {

@@ -989,17 +989,25 @@ std::string device_name_of(const DLDevice &d)
 	char buf[64];
 
 	if (device_is_host(d)) return "cpu";
+	/* (compiler 4) the names found before, while the backends are the same ones: a backend's list of devices is asked of the plugin and copied
+	 * (with the host's memory read again), for every backend before this one, at each call. A placed training step asked it of each tensor it
+	 * binds on the device (whole_program_stage(): 461 of the chess model's, 0.17 ms a step on the 3090) */
+	struct Named { int32_t type, id; size_t backends; std::string name; };
+	thread_local std::vector<Named> named;
+	const size_t nb = backend_count();
+	for (const Named &x : named) if (x.type == (int32_t)d.device_type && x.id == d.device_id && x.backends == nb) return x.name;
+	auto keep = [&](std::string n) { if (named.size() >= 16) named.erase(named.begin()); named.push_back({ (int32_t)d.device_type, d.device_id, nb, n }); return n; };
 	for (size_t i = 0; i < backend_count(); i++) {
 		BackendRec *r = backend_at(i);
 		const sk_backend_device *ds;
 		size_t n = 0;
 
 		if (r->b.devices && backend_devices(r, &ds, &n) == SK_OK) {
-			for (size_t k = 0; k < n; k++) if (ds[k].dlpack_device_type == d.device_type && ds[k].dlpack_device_id == d.device_id) return ds[k].name;
+			for (size_t k = 0; k < n; k++) if (ds[k].dlpack_device_type == d.device_type && ds[k].dlpack_device_id == d.device_id) return keep(ds[k].name);
 		}
 	}
 	snprintf(buf, sizeof buf, "dlpack:%d:%d", (int)d.device_type, (int)d.device_id);
-	return buf;
+	return buf;   /* (not kept: a device a backend may list later) */
 }
 
 static bool supports(BackendRec *r, const sk_program *p, char *why, size_t n)
@@ -5570,6 +5578,7 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 			std::string stage_info;
 			if (!placement_record(c->plan, &stage_info, nullptr).empty()) s += ",\"stage_info\":" + stage_info;
 			s += ",\"whole_program_runs\":" + std::to_string(placement_whole_runs(c->plan));
+			s += ",\"in_place_searches\":" + std::to_string(placement_in_place_searches(c->plan));
 		}
 		s += "}";
 	}
