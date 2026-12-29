@@ -35,6 +35,15 @@ struct Type {
 	int weak = 0;            /* 0, or 1 bool, 2 int, 3 float: a scalar that has not got its dtype yet (dtype -1) */
 };
 
+/* the bytes of a value of type t, for a plan's memory measure: an unknown dimension counts 1, a sub-byte element rounds up, and an unknown dtype (-1: a weak scalar
+ * that has not got its dtype yet, or a value nothing typed) counts 4 bytes an element (desc(-1) read the table's element before the first: UBSan) */
+inline double type_bytes(const Type &t)
+{
+	double n = 1;
+	for (int a = 0; a < t.ndim; a++) n *= t.dims[a] > 0 ? (double)t.dims[a] : 1.0;
+	return n * (t.dtype >= 0 && t.dtype < SK_DTYPE_COUNT ? (double)((desc(t.dtype).bits + 7) / 8) : 4.0);
+}
+
 /* ---- errors ---- */
 
 struct Err {

@@ -2396,10 +2396,7 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 	std::vector<double> alive;
 	double alive_peak = 0;
 	auto value_bytes = [&](const sk_expr *x) -> double {
-		Type t = sized(x);
-		double n = 1;
-		for (int a = 0; a < t.ndim; a++) n *= t.dims[a] > 0 ? (double)t.dims[a] : 1.0;
-		return n * (double)((desc(t.dtype).bits + 7) / 8);
+		return type_bytes(sized(x));
 	};
 	auto alive_made = [&]() {
 		if (!alive.empty()) return;

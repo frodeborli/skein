@@ -55,6 +55,18 @@ add_test(NAME ggml_par_for COMMAND ggml_par_for)
 add_executable(ggml_order_src core/ggml_order_src.cpp)   # (ordering-only sources) the operands of a plugin node count without the sources that only order it
 target_include_directories(ggml_order_src PRIVATE ${PROJECT_SOURCE_DIR}/plugins/ggml)
 add_test(NAME ggml_order_src COMMAND ggml_order_src)
+add_executable(type_bytes core/type_bytes.cpp ${PROJECT_SOURCE_DIR}/core/src/dtype.cpp)   # (UBSan finding) the bytes a plan's memory measure counts for a value of unknown dtype
+target_include_directories(type_bytes PRIVATE ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_BINARY_DIR}/core)
+target_link_libraries(type_bytes skein)
+include(CheckCXXCompilerFlag)
+set(CMAKE_REQUIRED_FLAGS "-fsanitize=undefined")
+check_cxx_compiler_flag("-fsanitize=undefined -fno-sanitize-recover=undefined" skein_has_ubsan)
+unset(CMAKE_REQUIRED_FLAGS)
+if(skein_has_ubsan AND NOT SKEIN_ASAN)
+  target_compile_options(type_bytes PRIVATE -fsanitize=bounds -fno-sanitize-recover=bounds)
+  target_link_options(type_bytes PRIVATE -fsanitize=bounds)
+endif()
+add_test(NAME type_bytes COMMAND type_bytes)
 add_executable(callers_back core/callers_back.cpp)   # (cleanup round 1, issue #30) the batcher's callers back: their spacing measured within one pass
 target_include_directories(callers_back PRIVATE ${PROJECT_SOURCE_DIR}/core/src)
 add_test(NAME callers_back COMMAND callers_back)
