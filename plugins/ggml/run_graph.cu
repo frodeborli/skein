@@ -84,6 +84,9 @@ extern "C" int skein_capture_end(ggml_backend_t be, bool ok, void **exec)
 	return x ? 0 : r ? r : 1;
 }
 
+/* (a deferred run's guard flags) whether the event of a queued run has happened: queried, not waited for */
+extern "C" bool skein_event_done(ggml_backend_event_t e) { const cudaError_t q = cudaEventQuery((cudaEvent_t)e->context); if (q == cudaErrorNotReady) { cudaGetLastError(); return false; } return true; }
+
 extern "C" int skein_graph_launch(ggml_backend_t be, void *exec)
 {
 	ggml_backend_cuda_context *ctx = (ggml_backend_cuda_context *)be->context;

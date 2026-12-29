@@ -1262,10 +1262,15 @@ struct Plan {
 	                                         * (docs/design/quant-matvec.md: the round-91 kernel tables; the tensor cores win from 2 rows on the 27B's shapes) */
 	int64_t f16_gemm_rows = 0;              /* option f16_gemm_rows=<n>: ggml-cuda, a Float16 weight times n rows or more as one cuBLAS product of the activation
 	                                         * rounded to Float16, summed in Float32 (gemm_f16.cu), where the product's precision allows it ('high'); 0: never */
-	void *rg_exec[2] = { nullptr, nullptr };   /* (round 88, SKEIN_GGML_RUN_GRAPHS=1) the run as one CUDA graph (run_graph.cu), made for the run whose key is rg_key; (round 96)
-	                                            * two: a decode loop whose token goes from one device tensor to another and back alternates two keys */
-	uint64_t rg_key[2] = { 0, 0 }, rg_seen[2] = { 0, 0 };   /* (rg_seen: the keys of the last runs computed directly: a run of such a key again is captured) */
-	int rg_last = 0;                        /* the graph launched last (the other one is replaced by a new capture) */
+	std::vector<void *> rg_exec;            /* (round 88, SKEIN_GGML_RUN_GRAPHS=1) the run as one CUDA graph (run_graph.cu), made for the run whose key is rg_key; (round 96)
+	                                         * more than one: a decode loop whose token goes from one device tensor to another and back alternates two keys; a deferred loop's
+	                                         * results rotate through the pool's buffers, one key for each. Up to rg_cap: two, more when a graph that was let go is wanted again */
+	std::vector<uint64_t> rg_key, rg_used;  /* (per graph kept: the run's key, and when it ran last) */
+	std::vector<uint64_t> rg_evicted;       /* (the keys of the graphs let go lately: one of them wanted again says the capacity is smaller than the loop's period) */
+	size_t rg_cap = 2;
+	uint64_t rg_seen[8] = {};               /* (rg_seen: the keys of the last runs computed directly: a run of such a key again is captured; as many as the capacity can grow to) */
+	bool rg_was_seen(uint64_t key) const { for (uint64_t k : rg_seen) if (k == key) return true; return false; }
+	int rg_find(uint64_t key) const { for (size_t q = 0; q < rg_exec.size(); q++) if (rg_exec[q] && rg_key[q] == key) return (int)q; return -1; }
 	int rg_ok = -1;                         /* whether the plan can be captured (-1: not decided yet; 0 after a capture that failed) */
 	bool run_graph = true;                  /* (round 91) option run_graph=off: a plan with own nodes on ggml-cuda is not captured whole (without
 	                                         * SKEIN_GGML_RUN_GRAPHS=1, which captures every plan); on: its run is one CUDA graph, ggml's own graphs off for its parts */
@@ -1420,6 +1425,11 @@ struct Plan {
 	struct BadAt { size_t use; bool count; };
 	std::vector<BadAt> bad_index_what;           /* (per element: the guarded use it is of, and whether it is that use's count) */
 	std::vector<std::string> bad_index_msg;      /* (per guarded use: the operation's message) */
+	/* the guard flags of the deferred runs, copied on the device when the run is queued (the plan's own tensor is written by the next run) with the run's event: read
+	 * at a later run of the plan (the one after next: the next may be queued while it is read; at once when a run that waits comes), so that a guarded plan defers. A run's
+	 * error is reported by the run that reads them, naming the run it came from */
+	struct Guard { GT *g; std::shared_ptr<GEv> ev; uint64_t run; };
+	std::deque<Guard> guards;
 	std::vector<std::pair<int32_t, int64_t>> index_checks;   /* take()'s indices given as inputs: the step, the axis's length; the ones in host memory are
 	                                                          * checked before each run (ggml's get_rows reads out of range, or aborts the process) */
 	std::vector<SlotReset> slot_resets;
@@ -1470,7 +1480,8 @@ struct Plan {
 		plan_gone(this);
 #ifdef SKEIN_GGML_CUDA_KERNELS
 		graph_plan_gone(this);
-		skein_graph_free(rg_exec[0]); skein_graph_free(rg_exec[1]);
+		for (void *x : rg_exec) skein_graph_free(x);
+		for (Guard &gd : guards) { if (gd.ev && gd.ev->e) ggml_backend_event_synchronize(gd.ev->e); gd.g->m.deleter(&gd.g->m); }
 		for (auto &m : hmaps) skein_host_unmap(m.first, m.second);
 #endif
 		for (ggml_backend_buffer_t b : mbufs) ggml_backend_buffer_free(b);
@@ -1621,6 +1632,7 @@ bool skein_mmid_capturable(const ggml_tensor *node, int device);
 int skein_backend_device(ggml_backend_t be);
 void skein_ggml_graph_off(ggml_backend_t be, const void *key, bool off);
 int skein_capture_begin(ggml_backend_t be);
+bool skein_event_done(ggml_backend_event_t e);
 int skein_capture_end(ggml_backend_t be, bool ok, void **exec);
 extern bool skein_graph_fail_next;
 extern size_t *skein_graph_bytes_seen;
@@ -9171,7 +9183,7 @@ ggml_status compute_part(Plan *pl, ggml_cgraph *part)
  * that much free on the device (graph_room()), ggml's own graphs of a plan's parts the same */
 constexpr uint64_t GRAPH_NODE_BYTES = 3072, GRAPH_BASE_BYTES = 2u << 20, GRAPH_BUDGET = 256u << 20;
 uint64_t graph_bytes(const Plan *pl) { return pl->gf ? GRAPH_BASE_BYTES + GRAPH_NODE_BYTES * (uint64_t)ggml_graph_n_nodes(pl->gf) : 0; }
-uint64_t graph_held(const Plan *pl) { return (uint64_t)((pl->rg_exec[0] != nullptr) + (pl->rg_exec[1] != nullptr)) * graph_bytes(pl); }
+uint64_t graph_held(const Plan *pl) { return (uint64_t)pl->rg_exec.size() * graph_bytes(pl); }
 /* whether the device has the free memory to make a graph of the plan's run now */
 [[maybe_unused]] bool graph_room(Plan *pl)
 {
@@ -9189,7 +9201,7 @@ std::atomic<uint64_t> graph_clock{0};
 [[maybe_unused]] bool graph_make_room(Plan *pl)
 {
 	std::lock_guard<std::mutex> lk(graph_mu);
-	const uint64_t budget = pl->graph_budget ? pl->graph_budget : GRAPH_BUDGET, need = pl->rg_exec[0] && pl->rg_exec[1] ? 0 : graph_bytes(pl);   /* (both made: one is replaced) */
+	const uint64_t budget = pl->graph_budget ? pl->graph_budget : GRAPH_BUDGET, need = pl->rg_exec.size() >= pl->rg_cap ? 0 : graph_bytes(pl);   /* (all made: one is replaced) */
 	for (;;) {
 		uint64_t held = 0;
 		Plan *old = nullptr;
@@ -9201,7 +9213,8 @@ std::atomic<uint64_t> graph_clock{0};
 		if (held + need <= budget) { graph_plans.insert(pl); return true; }
 		if (!old) return false;
 #ifdef SKEIN_GGML_CUDA_KERNELS   /* (a build without ggml-cuda holds no run graph: this loop is not reached) */
-		for (int q = 0; q < 2; q++) { skein_graph_free(old->rg_exec[q]); old->rg_exec[q] = nullptr; old->rg_key[q] = 0; }
+		for (void *x : old->rg_exec) skein_graph_free(x);
+		old->rg_exec.clear(); old->rg_key.clear(); old->rg_used.clear();
 #endif
 		old->graph_lets++;
 	}
@@ -9590,6 +9603,54 @@ bool scalar_value(const sk_program *p, Plan *pl, int32_t k, const DLManagedTenso
  * on the host) returns once its work is queued; the tensors it reads and writes hold its event (GT::ev) */
 uint64_t temp_mark(const Plan *pl);
 void temp_grew(Plan *pl, uint64_t before);
+/* whether the run of a guard is done (CUDA: its event, queried, not waited for) */
+bool guard_done(const Plan::Guard &gd)
+{
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	return !gd.ev || !gd.ev->e || skein_event_done(gd.ev->e);
+#else
+	(void)gd; return true;
+#endif
+}
+/* the first guarded use of the flags nb that was out of range: its message ("" when none) */
+std::string guard_message(const Plan *pl, const std::vector<float> &nb, bool &modulo)
+{
+	modulo = false;
+	for (size_t k = 0; k < nb.size(); k++) if (nb[k] != 0) {
+		const size_t use = pl->bad_index_what[k].use;
+		double n = 0;
+		for (size_t q = k; q < nb.size() && pl->bad_index_what[q].use == use; q++) n += pl->bad_index_what[q].count ? nb[q] : nb[q] != 0;
+		if (pl->bad_index_msg[use] == SK_MSG_MODULO_BY_ZERO) { modulo = true; return SK_MSG_MODULO_BY_ZERO; }
+		char m[400];
+		snprintf(m, sizeof m, "%s (%.0f of them)", pl->bad_index_msg[use].c_str(), n);
+		return m;
+	}
+	return "";
+}
+/* the guard flags of deferred runs read, the newest `keep` left: the first that found indices out of range is an error naming its run (the others are read and dropped) */
+sk_status guards_check(Plan *pl, bool all)
+{
+	sk_status st = SK_OK;
+	for (;;) {
+		if (pl->guards.empty()) break;
+		/* (a run that defers: the flags of the runs that are done; not the ones still running, which would hold the host back; at most 16 kept) */
+		if (!all && pl->guards.size() <= 16 && !guard_done(pl->guards.front())) break;
+		Plan::Guard gd = std::move(pl->guards.front());
+		pl->guards.pop_front();
+		if (gd.ev && gd.ev->e) ggml_backend_event_synchronize(gd.ev->e);
+		std::vector<float> nb((size_t)ggml_nelements(pl->bad_index));
+		ggml_backend_tensor_get(gd.g->t, nb.data(), 0, nb.size() * sizeof(float));
+		gd.g->m.deleter(&gd.g->m);
+		bool modulo;
+		const std::string m = guard_message(pl, nb, modulo);
+		if (st == SK_OK && !m.empty()) {
+			char what[500];
+			snprintf(what, sizeof what, "%s; the results of run %llu of this plan (a deferred run, reported at a later run of it or when it waits) are not valid", m.c_str(), (unsigned long long)gd.run);
+			st = modulo ? fail(SK_E_VALUE, "%s", SK_MSG_MODULO_BY_ZERO) : fail(SK_E_VALUE, "%s", what);
+		}
+	}
+	return st;
+}
 sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs, bool may_defer)
 {
 	if (pl->delay_us < 0) return fail(SK_E_BACKEND, "ggml: every run on %s fails (the test hook pass_delay_us=-1)", devs[pl->dev].name.c_str());
@@ -9600,6 +9661,7 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 	auto tr0 = std::chrono::steady_clock::now();
 	timespec cpu0; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu0);
 	std::lock_guard<std::mutex> g(pl->run_mu);
+	if (!pl->guards.empty()) if (sk_status ge = guards_check(pl, !may_defer)) return ge;   /* (the runs deferred before: a run that waits reads all, one that defers all but the newest) */
 	const sk_program *p = pl->p;
 	std::vector<DLManagedTensorVersioned *> made(p->noutputs, nullptr);
 	std::vector<std::pair<ggml_tensor *, std::pair<void *, ggml_backend_buffer_t>>> restore;
@@ -10339,11 +10401,16 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 #ifdef SKEIN_GGML_CUDA_KERNELS
 	if (pl->own_ops && devs[pl->dev].cuda && !g_no_run_graphs) { if (pl->rg_ok < 0) pl->rg_ok = pl->op_prof ? 0 : run_capturable(pl); host_ops = !pl->rg_ok; }
 #endif
-	bool defer = may_defer && devs[pl->dev].cuda && !pl->bad_index && !host_ops && borrowed.b.empty() && !pl->host_results;   /* (ggml-cuda: one stream, its events; ggml-vulkan's
+	bool defer = may_defer && devs[pl->dev].cuda && (!pl->bad_index || std::none_of(made.begin(), made.end(), [](DLManagedTensorVersioned *m) { return m != nullptr; })) && !host_ops && borrowed.b.empty() && !pl->host_results;   /* (ggml-cuda: one stream, its events; ggml-vulkan's
 	                                                                                                                * compute keeps state of the graph until its wait) */
 	for (size_t k = 0; k < pl->outs.size() && defer; k++) {
 		GT *dg = outputs[k] ? gt_of(outputs[k]) : nullptr;
 		if (outputs[k] && (!dg || dg->dev != pl->dev || ggml_nbytes(dg->t) != ggml_nbytes(pl->outs[k].t))) defer = false;
+	}
+	GT *guard = nullptr;   /* (a deferred run of a guarded plan: its flags copied on the device, read later) */
+	if (defer && pl->bad_index) {
+		const int64_t n = ggml_nelements(pl->bad_index);
+		if (!(guard = gt_new(pl->dev, SK_FLOAT32, 1, &n))) defer = false;
 	}
 	if (host_ops) xf.finish();
 	else for (OutSpec &o : pl->outs) if (o.into && o.t->src[1] == o.into) { o.into->data = o.t->data; o.into->buffer = o.t->buffer; }   /* (the copy's view: where the node computes this run) */
@@ -10401,17 +10468,22 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 		pl->ggml_graphs_off = pl->rg_ok != 0 || pl->rg_fails > 0;   /* (op_prof: ggml's own graphs stay on, as its parts are single nodes now; ternary round 11: after a graph that failed, ggml's own would fail the same way) */
 		if (pl->rg_ok) {
 			const uint64_t key = run_key(pl->gf);
-			const int hit = pl->rg_exec[0] && pl->rg_key[0] == key ? 0 : pl->rg_exec[1] && pl->rg_key[1] == key ? 1 : -1;
+			const int hit = pl->rg_find(key);
 			if (hit >= 0) {
 				done = skein_graph_launch(pl->be, pl->rg_exec[hit]) == 0;
 				if (done && !pl->tp_colls.empty()) tp_arrive(pl->tp_colls.front(), (int64_t)pl->tp_colls.size(), false);   /* (its collectives count as reached: the peers' direct launches wait for them) */
 				pl->rg_stamp = ++graph_clock;
-				pl->rg_last = hit;
+				pl->rg_used[hit] = pl->rg_stamp;
 				if (done) pl->rg_replays++;
-			} else if ((pl->rg_seen[0] == key || pl->rg_seen[1] == key) && (!graph_make_room(pl) || !graph_room(pl))) {
+			} else if (pl->rg_was_seen(key) && (!graph_make_room(pl) || !graph_room(pl))) {
 				pl->graph_skips++;   /* (ternary round 11) not the memory to make its graph now: computed directly, captured at a later run when there is */
-			} else if ((pl->rg_seen[0] == key || pl->rg_seen[1] == key) && skein_capture_begin(pl->be) == 0) {
-				const int q = !pl->rg_exec[0] ? 0 : !pl->rg_exec[1] ? 1 : 1 - pl->rg_last;
+			} else if (pl->rg_was_seen(key) && skein_capture_begin(pl->be) == 0) {
+				/* (a key whose graph was let go to make room and is wanted again: the loop's period is longer than the capacity, which grows to it) */
+				auto ev = std::find(pl->rg_evicted.begin(), pl->rg_evicted.end(), key);
+				if (ev != pl->rg_evicted.end()) { pl->rg_evicted.erase(ev); if (pl->rg_cap < 8) pl->rg_cap++; }
+				size_t q;
+				if (pl->rg_exec.size() < pl->rg_cap) { q = pl->rg_exec.size(); pl->rg_exec.push_back(nullptr); pl->rg_key.push_back(0); pl->rg_used.push_back(0); }
+				else { q = (size_t)(std::min_element(pl->rg_used.begin(), pl->rg_used.end()) - pl->rg_used.begin()); pl->rg_evicted.push_back(pl->rg_key[q]); if (pl->rg_evicted.size() > 8) pl->rg_evicted.erase(pl->rg_evicted.begin()); }
 				if (used0 == UINT64_MAX) used0 = proc_used(pl->dev);   /* (cleanup 3: what making the graph takes, at any run) */
 				ggml_status cs = compute(true);
 				size_t took = 0;
@@ -10420,15 +10492,18 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 				const int ce = skein_capture_end(pl->be, cs == GGML_STATUS_SUCCESS, &pl->rg_exec[q]);
 				skein_graph_bytes_seen = nullptr;
 				if (tm && ce == 0) fprintf(stderr, "ggml run graph: %d nodes, %.2f MiB of device memory to make it (%.0f bytes a node)\n", ggml_graph_n_nodes(pl->gf), took / 1048576.0, (double)took / std::max(1, ggml_graph_n_nodes(pl->gf)));
-				if (ce == 0 && skein_graph_launch(pl->be, pl->rg_exec[q]) == 0) { pl->rg_key[q] = key; pl->rg_last = q; pl->rg_captures++; pl->rg_stamp = ++graph_clock; done = true; if (!pl->tp_colls.empty()) tp_arrive(pl->tp_colls.front(), (int64_t)pl->tp_colls.size(), false); }
-				else if (ce == 2) {   /* (ternary round 11, issue #6) the device's memory ran out making it: the run computed directly, with no CUDA graph (ggml's
-					                   * own would run out the same way, and ggml aborts the process then); captured again when there is room, three times at most */
-					pl->rg_key[q] = 0;
-					pl->ggml_graphs_off = true;
-					if (++pl->rg_fails >= 3) { pl->rg_ok = 0; pl->rg_key[0] = pl->rg_key[1] = 0; }
+				if (ce == 0 && skein_graph_launch(pl->be, pl->rg_exec[q]) == 0) { pl->rg_key[q] = key; pl->rg_captures++; pl->rg_stamp = ++graph_clock; pl->rg_used[q] = pl->rg_stamp; done = true; if (!pl->tp_colls.empty()) tp_arrive(pl->tp_colls.front(), (int64_t)pl->tp_colls.size(), false); }
+				else {
+					if (!pl->rg_exec[q]) { pl->rg_exec.erase(pl->rg_exec.begin() + q); pl->rg_key.erase(pl->rg_key.begin() + q); pl->rg_used.erase(pl->rg_used.begin() + q); }
+					else pl->rg_key[q] = 0;
+					if (ce == 2) {   /* (ternary round 11, issue #6) the device's memory ran out making it: the run computed directly, with no CUDA graph (ggml's
+						               * own would run out the same way, and ggml aborts the process then); captured again when there is room, three times at most */
+						pl->ggml_graphs_off = true;
+						if (++pl->rg_fails >= 3) { pl->rg_ok = 0; std::fill(pl->rg_key.begin(), pl->rg_key.end(), 0); }
+					}
+					else { pl->rg_ok = 0; std::fill(pl->rg_key.begin(), pl->rg_key.end(), 0); pl->ggml_graphs_off = pl->rg_fails > 0; }   /* (computed directly below, from now on, with ggml's graphs) */
 				}
-				else { pl->rg_ok = 0; pl->rg_key[0] = pl->rg_key[1] = 0; pl->ggml_graphs_off = pl->rg_fails > 0; }   /* (computed directly below, from now on, with ggml's graphs) */
-			} else { pl->rg_seen[1] = pl->rg_seen[0]; pl->rg_seen[0] = key; }
+			} else { for (int z = 7; z > 0; z--) pl->rg_seen[z] = pl->rg_seen[z - 1]; pl->rg_seen[0] = key; }
 		}
 	}
 #endif
@@ -10453,7 +10528,8 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 	temp_grew(pl, used0);
 	xf.pending = true;
 	std::vector<float> nb;   /* the indices out of range, read with the run's wait */
-	if (pl->bad_index && gs == GGML_STATUS_SUCCESS) { nb.resize((size_t)ggml_nelements(pl->bad_index)); xf.get_held(pl->bad_index, SK_FLOAT32, nb.data(), 1, false); }
+	if (guard && gs == GGML_STATUS_SUCCESS) xf.copy(pl->bad_index, guard->t);
+	else if (pl->bad_index && gs == GGML_STATUS_SUCCESS) { nb.resize((size_t)ggml_nelements(pl->bad_index)); xf.get_held(pl->bad_index, SK_FLOAT32, nb.data(), 1, false); }
 	if (!defer) xf.finish();   /* the run's wait, with the device's lock free (none for a deferred run: no guard to read back) */
 	g_mu.lock();
 	static std::set<const Plan *> traced;   /* (each large plan once: ternary round 10, a batched pass's plan after the prefill's) */
@@ -10487,7 +10563,7 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 		char m[300];
 		if (tp_group_error(pl->tp_colls.front().id, m, sizeof m)) st = fail(SK_E_DEVICE, "tensor-parallel run failed: %s", m);
 	}
-	if (st == SK_OK && pl->bad_index) {   /* indices out of range (clamped for the kernels): an error, the results not given */
+	if (st == SK_OK && pl->bad_index && !guard) {   /* indices out of range (clamped for the kernels): an error, the results not given */
 		for (size_t k = 0; k < nb.size(); k++) if (nb[k] != 0) {
 			size_t use = pl->bad_index_what[k].use;
 			double n = 0;
@@ -10607,11 +10683,13 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 			for (InSpec &is : pl->ins) if (GT *g = gt_of(inputs[is.index])) g->ev_r = ev;
 			for (GT *g : pl->pinned) g->ev_r = ev;   /* (cleanup 10) weights read in place: a write waits for this run) */
 			for (size_t k = 0; k < pl->outs.size(); k++) if (GT *g = gt_of(outputs[k])) g->ev = ev;
+			if (guard) { pl->guards.push_back({ guard, ev, (uint64_t)pl->nruns + 1 }); guard = nullptr; }
 			xf.pending = false;
 			xf.keep.clear();
 		}
 	}
 	xf.finish();   /* (the results' copies done: before the tensors they read from go) */
+	if (guard) guard->m.deleter(&guard->m);   /* (a deferred run that was not queued: its flags are of no use) */
 	for (auto &r : restore) { r.first->data = r.second.first; r.first->buffer = r.second.second; }
 	for (auto *m : made) if (m) m->deleter(m);
 	{
@@ -12026,7 +12104,7 @@ sk_status g_ready(void *, void *plan, const DLManagedTensorVersioned *const *par
 		if (sk_status st = instance((Plan *)plan, inputs, &ip); st != SK_OK) return st;
 		if (!devs[ip->dev].cuda || !runs) return SK_OK;
 #ifdef SKEIN_GGML_CUDA_KERNELS
-		if (!ip->rg_exec[0] && !ip->rg_exec[1]) {
+		if (ip->rg_exec.empty()) {
 			std::lock_guard<std::mutex> gl(graph_mu);
 			uint64_t held = 0;
 			for (Plan *o : graph_plans) if (o->dev == ip->dev) held += graph_held(o);
