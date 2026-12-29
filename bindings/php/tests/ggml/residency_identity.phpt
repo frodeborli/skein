@@ -27,7 +27,7 @@ for ($run = 0; $run < 12; $run++) {
 }
     $t = null;
     echo "buffers of tensors made for one call that something still holds: ", count(array_filter($refs, fn($r) => $r->get() !== null)), "\n";
-    echo "the tensor read by every run is on the device: ", $w->buffer->isHostAccessible() ? 'NO, host memory' : 'yes', "\n";
+    echo "the tensor read by every run is on the device: ", Skein\resident($w) ? 'yes' : 'NO, host memory', "\n";
     exit;
 }
 $cmd = array_map('strval', explode("\0", rtrim((string)file_get_contents('/proc/self/cmdline'), "\0")));

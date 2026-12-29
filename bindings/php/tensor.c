@@ -476,6 +476,8 @@ void ps_tensor_written(zend_object *tensor)
  * memory where it is), not one whose buffer anything else holds (buffers_tensor_rehome() says so), and nothing if the device has no room or no class here:
  * it stays where it is */
 extern zend_object *(*ps_device_object)(const DLDevice *d);
+static HashTable res_declined;   /* how often an operator took each Tensor back from the device, weakly */
+static bool res_declined_on;
 static HashTable res_promoted;   /* the Tensors made resident, weakly (by the engine's weak references: gone with the object) */
 static bool res_promoted_on;
 
@@ -487,6 +489,13 @@ void ps_residency_rshutdown(void)
 		while ((z = zend_hash_get_current_data(&res_promoted))) { zend_weakrefs_hash_del(&res_promoted, Z_PTR_P(z)); zend_hash_internal_pointer_reset(&res_promoted); }
 		zend_hash_destroy(&res_promoted);
 		res_promoted_on = false;
+	}
+	if (res_declined_on) {
+		zval *z;
+		zend_hash_internal_pointer_reset(&res_declined);
+		while ((z = zend_hash_get_current_data(&res_declined))) { zend_weakrefs_hash_del(&res_declined, ((zend_object **)Z_PTR_P(z))[0]); zend_hash_internal_pointer_reset(&res_declined); }
+		zend_hash_destroy(&res_declined);
+		res_declined_on = false;
 	}
 	if (res_ids_on) {
 		zend_ulong k;
@@ -516,16 +525,37 @@ static zend_object *res_prepare(zend_object *tensor, const sk_residency *res)
 	return there;
 }
 
+static zend_result (*ps_show_as)(zend_object *buffer, zend_object *device);   /* (ext-buffers API 6; NULL: the Tensor reports the device it is on) */
+
+/* the Device object the Tensor's buffer reports (a new reference), or NULL */
+static zend_object *res_shown_device(zend_object *tensor)
+{
+	buffers_tensor_info ti;
+	zval rv, *d;
+
+	if (!ps_show_as || buffers_tensor_get_info(tensor, &ti) == FAILURE) { zend_clear_exception(); return NULL; }
+	d = zend_read_property(ti.buffer->ce, ti.buffer, "device", sizeof("device") - 1, 1, &rv);
+	if (EG(exception) || Z_TYPE_P(d) != IS_OBJECT) { zend_clear_exception(); return NULL; }
+	GC_ADDREF(Z_OBJ_P(d));
+	return Z_OBJ_P(d);
+}
+
 /* the tensor takes the device copy as its memory; the project counts it on that device until the storage is freed, whoever frees it */
 static void res_commit(zend_object *tensor, zend_object *there, const sk_residency *res)
 {
+	zend_object *shown = res_shown_device(tensor);   /* (the device its owner put it on: PHP keeps being told it) */
 	if (buffers_tensor_rehome(tensor, there) != SUCCESS) {
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: not made resident: its buffer is held elsewhere or it is not the whole of it\n");
 		zend_clear_exception();
+		if (shown) OBJ_RELEASE(shown);
 		return;
 	}
 	buffers_tensor_info ti;
-	if (buffers_tensor_get_info(tensor, &ti) == FAILURE) { zend_clear_exception(); return; }
+	if (buffers_tensor_get_info(tensor, &ti) == FAILURE) { zend_clear_exception(); if (shown) OBJ_RELEASE(shown); return; }
+	if (shown) {
+		if (ps_show_as(ti.buffer, shown) != SUCCESS) zend_clear_exception();
+		OBJ_RELEASE(shown);
+	}
 	void *charge = sk_residency_charge(res->token, ti.data);
 	if (!res_promoted_on) { zend_hash_init(&res_promoted, 8, NULL, NULL, 0); res_promoted_on = true; }
 	zend_weakrefs_hash_add_ptr(&res_promoted, tensor, tensor);   /* (every tensor made resident, charged to a budget or not: an operator asks for it back) */
@@ -779,6 +809,25 @@ bool ps_type_of(zval *operand, int *dtype, int *ndim, int64_t *dims)
 
 /* (residency) a compile ran out of device memory and libskein asked for promoted tensors back (sk_residency_giveback): each goes back to host memory, on this
  * thread. True if any was asked for: the run that failed is worth making again */
+/* how often an operator took each Tensor back from the device (weakly: gone with the object); the count of this time, after it is added */
+typedef struct { zend_object *obj; int times; } res_decl;
+static void res_decl_dtor(zval *z) { efree(Z_PTR_P(z)); }
+static int res_decline_count(zend_object *t)
+{
+	zval *z;
+	res_decl *d = NULL;
+
+	if (!res_declined_on) { zend_hash_init(&res_declined, 8, NULL, res_decl_dtor, 0); res_declined_on = true; }
+	ZEND_HASH_FOREACH_VAL(&res_declined, z) { if (((res_decl *)Z_PTR_P(z))->obj == t) { d = Z_PTR_P(z); break; } } ZEND_HASH_FOREACH_END();
+	if (!d) {
+		d = emalloc(sizeof *d);
+		d->obj = t;
+		d->times = 0;
+		zend_weakrefs_hash_add_ptr(&res_declined, t, d);
+	}
+	return ++d->times;
+}
+
 /* (ext-buffers API 6) PHP code asks for an operation only host memory can do (an operator) of a Tensor libskein made resident: it goes back to the host here, and
  * the operation goes on there, as for any host Tensor. True if it came back */
 static bool ps_host_demand(zend_object *t)
@@ -794,13 +843,34 @@ static bool ps_host_demand(zend_object *t)
 	OBJ_RELEASE(host);
 	if (!ok) { zend_clear_exception(); return false; }
 	zend_weakrefs_hash_del(&res_promoted, t);
+	{   /* (plans and operators in turn on one tensor: not copied both ways at every step: it is offered again after 2, 4, 8 ... runs) */
+		ps_dl dl;
+		const int times = res_decline_count(t);
+		if (ps_tensor_dlpack(t, &dl)) sk_residency_declined(&dl.m, times);
+		else zend_clear_exception();
+	}
+	if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: given back to the host: an operator asked for host memory\n");
 	return true;
+}
+
+/* Skein\resident(): whether libskein made the Tensor resident on a device */
+PHP_FUNCTION(Skein_resident)
+{
+	zend_object *t;
+	zval *z;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_OBJ_OF_CLASS(t, buffers_get_class(BUFFERS_CE_TENSOR))
+	ZEND_PARSE_PARAMETERS_END();
+	if (res_promoted_on) ZEND_HASH_FOREACH_VAL(&res_promoted, z) { if (Z_PTR_P(z) == t) RETURN_TRUE; } ZEND_HASH_FOREACH_END();
+	RETURN_FALSE;
 }
 
 void ps_residency_register(void)
 {
 	void (*set)(bool (*)(zend_object *)) = (void (*)(bool (*)(zend_object *)))dlsym(RTLD_DEFAULT, "buffers_set_host_demand");
 	if (set) set(ps_host_demand);
+	ps_show_as = (zend_result (*)(zend_object *, zend_object *))dlsym(RTLD_DEFAULT, "buffers_buffer_show_as");
 }
 
 bool ps_residency_giveback(void)

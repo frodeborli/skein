@@ -25,8 +25,8 @@ for ($run = 0; $run < 8; $run++) {
     $ok = abs($y1 - $n * (2.0 + $run)) < 1e-3 * $n * 10 && abs($y2 - $n * (6.0 + $run)) < 1e-3 * $n * 10;
     if (!$ok) echo "run $run: WRONG $y1 $y2\n";
 }
-echo "the first weight is on the device: ", $w1->buffer->isHostAccessible() ? 'no' : 'yes', "\n";
-echo "the second is too: ", $w2->buffer->isHostAccessible() ? 'no, host memory' : 'yes', "\n";
+echo "the first weight is on the device: ", Skein\resident($w1) ? 'yes' : 'no', "\n";
+echo "the second is too: ", Skein\resident($w2) ? 'yes' : 'no, host memory', "\n";
 ?>
 --EXPECT--
 the first weight is on the device: yes

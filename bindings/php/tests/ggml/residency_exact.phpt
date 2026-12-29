@@ -18,7 +18,7 @@ $big = Buffer::fromString(str_repeat(pack('e', $v), $n))->view(DType::Float64, [
 $g = new Graph(['y' => new Sum(new Cast(new Input('a', DType::Float64, [256, 256]), DType::Float32))]);
 $p = new Project(backend: 'ggml', options: ['device' => $gpu]);
 for ($run = 0; $run < 8; $run++) $p->compute($g, ['a' => $big]);
-echo "the Float64 tensor is in host memory: ", $big->buffer->isHostAccessible() ? 'yes' : 'NO', "\n";
+echo "the Float64 tensor is in host memory: ", Skein\resident($big) ? 'NO' : 'yes', "\n";
 echo "its values are as they were: ", $big->toArray()[0][0] === $v ? 'yes' : 'NO ' . var_export($big->toArray()[0][0], true), "\n";
 // 2. a tiny Float32 tensor read by every run, beside a batch made new each run: the tensor lives on the device, as a model's biases do (what residency costs is memory, not time:
 //    a run of milliseconds no longer decides it); the batches, a new tensor each run, never do
@@ -31,8 +31,8 @@ for ($run = 0; $run < 8; $run++) {
     $x = Buffer::fromString(str_repeat(pack('f', 0.001), $k * $k))->view(DType::Float32, [$k, $k]);   // (a new one each run: a batch)
     $q->compute($h, ['x' => $x, 's' => $s]);
 }
-echo "the 72 bytes are on the device: ", $s->buffer->isHostAccessible() ? 'NO' : 'yes', "\n";
-echo "the last batch is in host memory: ", $x->buffer->isHostAccessible() ? 'yes' : 'NO', "\n";
+echo "the 72 bytes are on the device: ", Skein\resident($s) ? 'yes' : 'NO', "\n";
+echo "the last batch is in host memory: ", Skein\resident($x) ? 'NO' : 'yes', "\n";
 ?>
 --EXPECT--
 the Float64 tensor is in host memory: yes

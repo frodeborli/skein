@@ -4292,7 +4292,7 @@ static sk_status run_reference(RunPrep &rp, DLManagedTensorVersioned **outs)
  * seen in two runs of the same plan in a row, large enough to be a transfer and not a call, is promoted: sk_residency_take() hands the binding (which
  * knows the tensor's object) the device it should move to. Nothing is moved here: the caller's buffer is the caller's. */
 namespace {
-struct ResEntry { const void *plan; uint64_t run; int streak; sk_context *ctx; int offers; };   /* (offers: how often it was handed to its owner; each time the next is further off) */
+struct ResEntry { const void *plan; uint64_t run; int streak; sk_context *ctx; int offers; bool carry; };   /* (carry: sk_residency_declined() set offers for a tensor not seen yet at this address: its first run backs off, not 1) */   /* (offers: how often it was handed to its owner; each time the next is further off) */
 struct ResPromo { uint64_t id; uintptr_t p; sk_context *ctx; sk_residency r; std::shared_ptr<ResCharges> ctr; };
 std::map<uint64_t, std::pair<std::shared_ptr<ResCharges>, uint64_t>> res_tokens;   /* handed out by sk_residency_take(): the project's count and the bytes, until charged */
 uint64_t res_next_token = 1;
@@ -4342,6 +4342,7 @@ void residency_note(const ResSite &s, const DLManagedTensorVersioned *const *ins
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency:   %p %" PRIu64 " bytes, seen run %" PRIu64 " streak %d\n", (void *)p, bytes, e.run, e.streak);
 		if (e.plan == (const void *)s.g && e.ctx == s.ctx && run > e.run && run - e.run <= 64)   /* (a placed run notes once per stage: a run or two apart is still the next run) */ { if (e.streak < 1000000 && ++e.streak >= 2 && std::none_of(res_promos.begin(), res_promos.end(), [&](const ResPromo &q) { return q.id == id && q.p == p && q.ctx == s.ctx; })) { res_promos.push_back({ id, p, s.ctx, { s.dev, directions, bytes, UINT64_MAX, 0 }, nullptr }); flagged.push_back({ id, p }); } }
 		else if (e.plan == (const void *)s.g && e.ctx == s.ctx && e.run == run) { /* the same run twice (an input bound to two names) */ }
+		else if (e.carry) { e.carry = false; e.streak = 2 - (1 << e.offers); }
 		else e.streak = 1;
 		e.plan = s.g; e.run = run; e.ctx = s.ctx;
 	};
@@ -4439,6 +4440,19 @@ extern "C" SK_API void sk_residency_release(void *charge)
 	delete c;
 }
 /* the owner of the tensors with this identity let them go (its Buffer was freed): nothing the ledger noted of them is kept, whatever is made of the memory next */
+/* a tensor made resident was taken back to the host because the owner's code asked for host memory (an operator): a tensor used by plans and by such code in turn must
+ * not cross in both directions at every step. The host tensor `t` (its new place) goes on as one already declined `times` times: its next offer is 2, 4, 8 ... runs off */
+extern "C" SK_API void sk_residency_declined(const DLManagedTensorVersioned *t, int times)
+{
+	const uint64_t id = residency_identity(t);
+	if (!id || !t->dl_tensor.data) return;
+	std::lock_guard<std::mutex> l(res_mu);
+	ResEntry &e = res_ledger[id][(uintptr_t)t->dl_tensor.data];
+	e.offers = std::max(0, std::min(times, 10));
+	e.carry = true;
+	e.streak = 1 - (1 << e.offers);
+}
+
 extern "C" SK_API void sk_residency_forget(uint64_t identity)
 {
 	std::lock_guard<std::mutex> l(res_mu);

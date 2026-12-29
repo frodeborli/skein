@@ -30,7 +30,7 @@ for ($run = 0; $run < 10; $run++) {
     echo "run $run: ", abs($y - $want) <= 1e-4 * $want ? 'right' : "WRONG $y vs $want", "\n";
     $copies[$run] = array_values($p->stats($g)['plans'])[0]['backend_info']['run_input_copies'];
 }
-$res = count(array_filter($ws, fn($w) => !$w->buffer->isHostAccessible()));
+$res = count(array_filter($ws, fn($w) => Skein\resident($w)));
 echo "the first run copies them all: ", $copies[0] > $k ? 'yes' : "no ({$copies[0]})", "\n";
 echo "the last run copies the batch only: ", $copies[9] <= 2 ? 'yes' : "no ({$copies[9]})", "\n";
 echo "most are on the device: ", $res >= $k * 0.9 ? 'yes' : "no ($res of $k)", "\n";

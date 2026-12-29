@@ -763,6 +763,9 @@ SK_API size_t sk_residency_giveback(const void **keys, size_t cap);
  * identity (0) is never made resident: nothing can tell it from the next one at its address. When the owner frees the memory it says so, and what was noted
  * of the identity is dropped */
 SK_API void sk_residency_forget(uint64_t identity);
+/* (residency) a tensor made resident was taken back to the host because the owner's code asked for host memory: `t`, its host tensor now, is offered again only after 2, 4, 8 ... runs
+ * (`times` declined so far), so that plans and eager operations in turn do not copy it both ways at every step */
+SK_API void sk_residency_declined(const DLManagedTensorVersioned *t, int times);
 SK_API size_t sk_residency_take(sk_context *ctx, const DLManagedTensorVersioned *const *tensors, size_t n, sk_residency *out);
 SK_API sk_status sk_tensor_ready(sk_context *ctx, const DLManagedTensorVersioned *t, sk_waitable *out);
 

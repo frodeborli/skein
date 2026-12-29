@@ -32,13 +32,13 @@ $mkA = fn() => Buffer::fromString(str_repeat(pack('f', 1.0), $r * $c))->view(DTy
 for ($mb = $alone; $mb <= $alone + 512; $mb += 8) {
     $p = $mk($mb); $wa = $mkA();
     for ($i = 0; $i < 6; $i++) $y = $p->compute($ga, ['w' => $wa])[0]->toArray();
-    if (!$wa->buffer->isHostAccessible()) break;
+    if (Skein\resident($wa)) break;
 }
 echo "A is right: ", abs($y - $r * $c) < 1 ? 'yes' : "NO ($y)", "\n";
-echo "A's weight is on the card: ", $wa->buffer->isHostAccessible() ? 'no' : 'yes', "\n";
+echo "A's weight is on the card: ", Skein\resident($wa) ? 'yes' : 'no', "\n";
 $yb = $p->compute($gb, $xb)[0]->toArray()[0][0];   // (the compile runs out of memory beside A's weight)
 echo "B is right: ", $yb === 1024.0 ? 'yes' : "NO ($yb)", "\n";
-echo "A's weight is on the host again: ", $wa->buffer->isHostAccessible() ? 'yes' : 'no', "\n";
+echo "A's weight is on the host again: ", Skein\resident($wa) ? 'no' : 'yes', "\n";
 $y = $p->compute($ga, ['w' => $wa])[0]->toArray();
 echo "A is still right: ", abs($y - $r * $c) < 1 ? 'yes' : "NO ($y)", "\n";
 ?>

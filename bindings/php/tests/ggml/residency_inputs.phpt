@@ -26,8 +26,8 @@ for ($run = 0; $run < 8; $run++) {
 }
 echo "first run copies both inputs: ", $copies[0] >= 2 ? 'yes' : "no ({$copies[0]})", "\n";
 echo "last run copies the batch only: ", $copies[7] === 1 ? 'yes' : "no ({$copies[7]})", "\n";
-echo "the weights are on the device: ", $w->buffer->isHostAccessible() ? 'no, host memory' : 'yes', "\n";
-echo "the batch is not: ", $b->buffer->isHostAccessible() ? 'yes' : 'NO', "\n";
+echo "the weights are on the device: ", Skein\resident($w) ? 'yes' : 'no, host memory', "\n";
+echo "the batch is not: ", Skein\resident($b) ? 'NO' : 'yes', "\n";
 echo "PHP reads the weights: ", $w->toArray()[0][9] === 1.0 ? 'right' : 'WRONG', "\n";
 ?>
 --EXPECT--

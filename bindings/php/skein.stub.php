@@ -687,6 +687,12 @@ function defer_runs(bool $on): bool {}
  */
 function ready(\Buffers\Tensor $t): void {}
 
+/**
+ * Whether libskein made $t resident on a device (it reads a plan's memory there from now on; the Tensor still reports the device its owner put it on, and
+ * every operation on it works). Residency is transparent: this is for tests and tools that want to know.
+ */
+function resident(\Buffers\Tensor $t): bool {}
+
 /** Registered backends: name => list of the devices it computes on. */
 function backends(): array {}
 

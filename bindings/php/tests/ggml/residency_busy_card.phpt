@@ -39,8 +39,8 @@ for ($run = 0; $run < 12; $run++) {
 unlink($stop);
 proc_close($burner);
 unlink($script);
-echo "the first weight is on the device: ", $w1->buffer->isHostAccessible() ? 'no' : 'yes', "\n";
-echo "the second is too: ", $w2->buffer->isHostAccessible() ? 'no, host memory' : 'yes', "\n";
+echo "the first weight is on the device: ", Skein\resident($w1) ? 'yes' : 'no', "\n";
+echo "the second is too: ", Skein\resident($w2) ? 'yes' : 'no, host memory', "\n";
 ?>
 --EXPECT--
 the first weight is on the device: yes

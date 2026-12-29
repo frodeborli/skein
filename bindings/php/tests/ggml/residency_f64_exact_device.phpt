@@ -18,7 +18,7 @@ $g = new Graph(['y' => new Sum(new Input('w', DType::Float64, [$k, $k]))]);
 $p = new Project(backend: 'pjrt', options: ['device' => $dev]);
 for ($run = 0; $run < 8; $run++) $y = $p->compute($g, ['w' => $w])[0]->toArray();
 echo "the sum is exact: ", abs($y - $k * $k * $v) < 1e-6 ? 'yes' : "NO $y", "\n";
-echo "the Float64 tensor is on the device: ", $w->buffer->isHostAccessible() ? 'NO, host memory' : 'yes', "\n";
+echo "the Float64 tensor is on the device: ", Skein\resident($w) ? 'yes' : 'NO, host memory', "\n";
 echo "its values are as they were: ", $w->toArray()[0][0] === $v ? 'yes' : 'NO', "\n";
 ?>
 --EXPECT--
