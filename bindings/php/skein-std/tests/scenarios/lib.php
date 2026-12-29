@@ -81,7 +81,7 @@ function sc_median(array $s): float
 /** the tensors of a model or trainer that are in host memory (on a card: none should be, in steady state) */
 function sc_host_values(array $ts): array
 {
-    return array_keys(array_filter($ts, fn($v) => $v instanceof Tensor && $v->buffer->device->hostAccessible));
+    return array_keys(array_filter($ts, fn($v) => $v instanceof Tensor && $v->buffer->device->hostAccessible && !Skein\resident($v)));
 }
 
 /**

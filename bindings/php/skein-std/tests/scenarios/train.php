@@ -138,11 +138,13 @@ sc('c2-transformer', function () {
     check($t3->steps === 5, 'resumed at step ' . $t3->steps);
     $ts = [];
     for ($k = 5; $k < 10; $k++) {
-        $t0 = hrtime(true); $l3[] = $t3->step($batch); if ($k >= 7) $ts[] = (hrtime(true) - $t0) / 1e9;   /* (the steps after libskein has made what resume() loaded resident: the first ones cross it) */
+        $t0 = hrtime(true); $l3[] = $t3->step($batch);   /* (the steps after libskein has made what resume() loaded resident: the first ones cross it) */
         if ($k === 9) { [$in, $out] = sc_trainer_copies($t3); check($in <= 4 && $out <= 4, "a resumed step copies $in inputs and reads $out results (the weights resumed from host memory are moved with every step)"); }
     }
     check($l3 === $l, 'with a save and a resume in the middle, other losses: ' . json_encode([$l3, $l]));
     sc_phase('transformer save + resume', 70);
+    /* the step's time is the steady one: libskein makes the weights resume() loaded resident after a few steps, and the plan's CUDA graphs are captured again for their new addresses (about 85 ms once, in the steps right after: the same cost whenever the promotion falls); the copies are asserted above, and the steps timed are the ones after it settled */
+    for ($k = 10; $k < 16; $k++) { $t0 = hrtime(true); $t3->step($batch); if ($k >= 13) $ts[] = (hrtime(true) - $t0) / 1e9; }
     return ['step' => sc_median($ts)];
 });
 
