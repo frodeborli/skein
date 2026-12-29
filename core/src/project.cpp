@@ -275,8 +275,9 @@ struct sk_project {
 	std::deque<Event> events;
 	std::map<std::string, double> rate;        /* "<phys>|host" / "<phys>|spill": measured restore rate, bytes/s */
 	std::map<std::string, uint64_t> spilled;   /* "<name>|<rank>|<phys>": bytes of a model's weights written to the spill directory, until they come back */
-	struct Away { uint64_t bytes = 0; std::string phys; BackendRec *be = nullptr; };
+	struct Away { uint64_t bytes = 0; std::string phys; BackendRec *be = nullptr; uint64_t id = 0; bool giveback = false; };   /* id: the identity of the tensor moved (a new tensor at its address is not it) */
 	std::map<const void *, Away> st_away;      /* step 7: state tensors moved to host memory (their next lease brings them back) */
+	std::map<const void *, uint64_t> st_id;    /* the identity of the tensor a lease last bound at an address (what st_away records of it) */
 	std::map<std::string, std::shared_ptr<ResCharges>> promoted;   /* (residency) per physical device: the bytes of host tensors made resident there (released as their storage is freed) */
 	uint64_t state_moves = 0;
 	/* step 8: graphs placed over several devices, arranged together (who gets the fast devices, by how often they run) */
@@ -541,7 +542,11 @@ static size_t residency_mark_giveback_locked(sk_project *p)
 	for (auto &d : p->promoted) {
 		std::lock_guard<std::mutex> ll(d.second->mu);
 		for (auto &w : d.second->v) if (auto c = w.lock()) if (c->alive) {
-			if (!c->give_back.exchange(true)) { sk_project::Away a; a.bytes = c->bytes; a.phys = d.first; p->st_away[c->key] = a; }   /* (a graph's state row that names it no longer counts it: it is on its way to the host) */
+			if (!c->give_back.exchange(true)) {   /* (a graph's state row that names it no longer counts it: it is on its way to the host. The mark is the tensor's, by the identity the last lease bound there: a new tensor at the address is not it; compiler round 4, residency_giveback_address.phpt) */
+				sk_project::Away a; a.bytes = c->bytes; a.phys = d.first; a.giveback = true;
+				auto i = p->st_id.find(c->key); a.id = i != p->st_id.end() ? i->second : 0;
+				p->st_away[c->key] = a;
+			}
 			live++;
 		}
 	}
@@ -821,7 +826,7 @@ void move_state(sk_project *p, const StateMove &m, const std::string &phys, cons
 	clear_error();
 	double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 	std::lock_guard<std::mutex> l(p->mu);
-	for (auto &d : done) p->st_away[d.first] = d.second;
+	for (auto &d : done) { auto i = p->st_id.find(d.first); d.second.id = i != p->st_id.end() ? i->second : 0; p->st_away[d.first] = d.second; }
 	p->state_moves++;
 	p->event("moved the state of '" + m.name + "' (" + rank_name(m.rank) + ", idle) off " + device + " to host memory: " + gb(moved) + " (its KV caches, slot pools or recurrent states), in "
 		+ secs(took) + ", to make room for '" + for_whom + "' (" + rank_name(for_rank) + ", " + gb(short_by) + " short; moving weights off was not enough). Its next run brings it back.");
@@ -844,7 +849,7 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 		const DLTensor &d = t->dl_tensor;
 		uint64_t n = 1;
 		for (int i = 0; i < d.ndim; i++) n *= (uint64_t)d.shape[i];
-		st.push_back({ (const char *)d.data + d.byte_offset, (n * d.dtype.bits * std::max<uint16_t>(d.dtype.lanes, 1) + 7) / 8, d.device });
+		st.push_back({ (const char *)d.data + d.byte_offset, (n * d.dtype.bits * std::max<uint16_t>(d.dtype.lanes, 1) + 7) / 8, d.device, residency_identity(t) });
 	}
 	{
 		std::lock_guard<std::mutex> l(g->last_mu);
@@ -1110,7 +1115,16 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 		if (sched) for (const std::string &d : T) { p->busy[d]++; lease.phys.push_back(d); }
 		sk_project_retain(p);
 		std::vector<std::pair<const void *, sk_project::Away>> back;   /* its state that was moved to host memory: back now */
-		for (const StateRef &x : st) { auto a = p->st_away.find(x.data); if (a != p->st_away.end()) { back.push_back(*a); p->st_away.erase(a); } }
+		for (const StateRef &x : st) {
+			p->st_id[x.data] = x.id;
+			auto a = p->st_away.find(x.data);
+			if (a == p->st_away.end()) continue;
+			if (a->second.id != x.id) { p->st_away.erase(a); continue; }   /* (another tensor at the address of one moved off, which is gone: nothing of it to bring back; residency_giveback_address.phpt) */
+			if (a->second.giveback) {}   /* (a promoted tensor its owner was asked to give back: the owner moves it, nothing here) */
+			else if (!a->second.be) p->event("internal error: a mark of state moved off with no backend to bring it back, at " + std::to_string((uintptr_t)x.data) + ": dropped");   /* (none is made: reported, not hidden) */
+			else back.push_back(*a);
+			p->st_away.erase(a);
+		}
 		std::string myname = h.name;
 		std::map<std::string, std::string> mydev;
 		for (auto &e : h.rows) mydev[e.second.phys] = e.second.device;
@@ -1221,6 +1235,7 @@ void project_forget(sk_graph *g)
 			std::set<const void *> live;   /* (state moved to host memory that no graph of the project binds any more: forgotten) */
 			for (auto &h : g->project->holders) for (auto &x : h.second.st) live.insert(x.data);
 			for (auto it = g->project->st_away.begin(); it != g->project->st_away.end();) if (live.count(it->first)) ++it; else it = g->project->st_away.erase(it);
+			for (auto it = g->project->st_id.begin(); it != g->project->st_id.end();) if (live.count(it->first)) ++it; else it = g->project->st_id.erase(it);
 		}
 		wake_all(g->project);   /* (what it held is free) */
 	}

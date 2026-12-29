@@ -42,7 +42,8 @@ struct Prog {
 	std::vector<sk_dim_class> classes;
 };
 
-struct StateRef { const void *data; uint64_t bytes; DLDevice device; };   /* a tensor bound to a run, and where it is */
+struct StateRef { const void *data; uint64_t bytes; DLDevice device; uint64_t id = 0; };   /* a tensor bound to a run, and where it is; id: its owner's identity (residency_identity, 0: none known) */
+uint64_t residency_identity(const DLManagedTensorVersioned *t);   /* (graph.cpp) */
 
 struct LookupFront;
 struct Compiled {

@@ -2,7 +2,7 @@
 // (residency) which host tensor is which: the ledger counts a tensor's runs by the identity its caller gave it (manager_ctx of a borrowed DLPack tensor), not by its
 // address. Memory is freed and its address handed out again; a serving loop that makes a tensor per call has "the same tensor" there every run.
 // (a) the same address under a different identity each run is never promoted; (b) the same identity run after run is; (c) a tensor without an identity never is;
-// (d) an identity forgotten (its owner freed the memory) starts again.
+// (d) an identity forgotten (its owner freed the memory) starts again; (e) a new tensor at a freed one's address inherits none of its back-off.
 #include "graph.h"
 #include <cstdio>
 #include <cstdlib>
@@ -57,6 +57,17 @@ int main()
 	sk_residency_forget(300);                                   // (d) the owner freed it, and the next owner of the address has the same number by mistake or not:
 	CHECK(!run(300));                                           //     its first run is a first run
 	CHECK(run(300));
+	{   // (e) a tensor that was taken back to the host (declined 3 times: its next offers 8 runs off) and freed; a new tensor at its address, another identity,
+	    //     starts with nothing of it: no streak and no back-off (compiler round 4: marks and streaks die with their tensor; residency_giveback_address.phpt)
+		DLManagedTensorVersioned t = tensor_with(500);
+		sk_residency_declined(&t, 3);
+		sk_residency_forget(500);
+		int offered = 0;
+		for (int k = 0; k < 4; k++) offered += run(501);
+		int fresh = 0;
+		for (int k = 0; k < 4; k++) fresh += run(600);
+		CHECK(offered == 1 && fresh == 1);                      //     offered at its second run, as a new tensor never seen (declined, it would wait 8 runs)
+	}
 	sk_graph_release(g);
 	sk_expr_release(x);
 	sk_context_release(ctx);
