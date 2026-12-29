@@ -2181,6 +2181,10 @@ struct Tr {
 	}
 
 	std::map<ggml_tensor *, ggml_tensor *> as_f32;   /* one Float32 copy of a value, whatever reads it */
+	/* (compiler 4) the values rounded to BFloat16 or Float16 whose Float32 readers read the Float32 before the rounding (as_dt(), widen round 6),
+	 * and the view each of those readers reads it through (f32()), which twins_stored() points at the rounded value where it is stored */
+	std::set<ggml_tensor *> twins;
+	std::map<ggml_tensor *, ggml_tensor *> twin_view;
 	std::map<std::pair<ggml_tensor *, bool>, ggml_tensor *> signed_sin;   /* rope: the sin table with the signs of rot(x) ([-sin1, sin2], or -sin on the first of
 	                                                                         * each pair), once for every layer that reads it */
 	std::map<ggml_tensor *, int32_t> param_of;
@@ -2257,6 +2261,7 @@ struct Tr {
 	{
 		if (t->type == GGML_TYPE_F32) return t;
 		ggml_tensor *&c = as_f32[t];
+		if (c && twins.count(t)) { ggml_tensor *&tw = twin_view[t]; if (!tw) tw = ggml_view_4d(g, c, c->ne[0], c->ne[1], c->ne[2], c->ne[3], c->nb[1], c->nb[2], c->nb[3], 0); return tw; }
 		if (c) return c;
 		if (t->view_src && param_of.count(t->view_src) && ggml_is_contiguous(t) && ggml_nbytes(t) == ggml_nbytes(t->view_src) && !t->view_offs)   /* a reshape of a weight */
 			return c = ggml_reshape_4d(g, f32(t->view_src), t->ne[0], t->ne[1], t->ne[2], t->ne[3]);
@@ -2323,13 +2328,13 @@ struct Tr {
 		if (t->type == gt_) return t;
 		ggml_tensor *r = own_convert(t, gt_);
 		if (!r) r = ggml_cast(g, t, gt_);
-		/* (compiler 4: only where the value is Float32's, a conversion the plugin makes for a kernel of its own; translate() drops it for a step
-		 * of BFloat16 or Float16, whose value is the rounded one for every reader, as in PyTorch) */
+		/* (compiler 4: only while no reader reads the rounded value's bytes; one that does makes it the rounded value for every reader:
+		 * twins_stored()) */
 		/* (widen round 6) under fused_kernels a Float32 value rounded to Float16 or BFloat16 is read back by the readers that compute in Float32 as
 		 * it was, not rounded: a chain of element-wise operations keeps Float32 between its steps, as a fused kernel does (torch.compile's), and the
 		 * rounding is made only where a value is kept or read in its dtype. SmolLM2-135M's BFloat16 step at 4,096 tokens spent 135 ms of 722 in
 		 * the conversions there and back */
-		if (t->type == GGML_TYPE_F32 && (gt_ == GGML_TYPE_BF16 || gt_ == GGML_TYPE_F16) && p->fused_kernels > 0) as_f32.emplace(r, t);
+		if (t->type == GGML_TYPE_F32 && (gt_ == GGML_TYPE_BF16 || gt_ == GGML_TYPE_F16) && p->fused_kernels > 0 && as_f32.emplace(r, t).second) twins.insert(r);
 		return r;
 	}
 	/* (ternary round 10) t as a 2-dimensional view [n, rows]: its first dimensions contiguous (n elements), the others one sequence of rows a
@@ -3459,6 +3464,40 @@ struct Tr {
 		return c = { host_weight(gt_, ne, std::move(h), key), to == SK_BOOL ? SK_BOOL : held(to) };
 	}
 	bool argmax(uint32_t i);
+	/* (compiler 4) a rounded value that is stored is the rounded value for every reader, as in PyTorch */
+	void twins_stored()
+	{
+		if (twin_view.empty() || !gf) return;
+		auto base = [](ggml_tensor *t) { while (t && t->view_src) t = t->view_src; return t; };
+		auto view = [](const ggml_tensor *t) { return t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE; };
+		std::set<ggml_tensor *> stored;   /* (read in its bytes by a node, or a result of the program) */
+		const int n = ggml_graph_n_nodes(gf);
+		for (int k = 0; k < n; k++) {
+			ggml_tensor *t = ggml_graph_node(gf, k);
+			if ((t->flags & GGML_TENSOR_FLAG_OUTPUT) && twins.count(base(t))) stored.insert(base(t));
+			if (view(t)) continue;
+			for (int j = 0; j < GGML_MAX_SRC; j++) if (t->src[j] && twins.count(base(t->src[j]))) stored.insert(base(t->src[j]));
+		}
+		bool changed = false;
+		for (auto &kv : twin_view) {
+			if (!stored.count(kv.first)) continue;
+			/* (compiler 4) a value rounded to BFloat16 or Float16 that a node reads in its bytes (a product, the plugin's kernels, a generated kernel)
+			 * or that the program returns: its Float32 readers read it rounded too, not the Float32 before the rounding (widen round 6). One
+			 * stored value read two ways made the chess step's weights NaN: its log softmax kernel took its max over the rounded logits, max's
+			 * gradient compared the unrounded ones with it, no element was its row's max, and 0 / 0 went through the clip's norm. A value no
+			 * node stores keeps its Float32 (within a chain of element-wise operations, as a fused kernel's intermediate) */
+			ggml_tensor *c = own_convert(kv.first, GGML_TYPE_F32);
+			if (!c) c = ggml_cast(g, kv.first, GGML_TYPE_F32);
+			kv.second->view_src = c;
+			kv.second->src[0] = c;
+			for (int d = 0; d < GGML_MAX_DIMS; d++) kv.second->nb[d] = c->nb[d];   /* (the conversion's layout: contiguous) */
+			changed = true;
+		}
+		if (!changed) return;
+		std::vector<ggml_tensor *> order(gf->nodes, gf->nodes + n);
+		ggml_graph_clear(gf);
+		for (ggml_tensor *t : order) ggml_build_forward_expand(gf, t);
+	}
 	ggml_tensor *quant_head(int32_t base, int64_t n, int64_t rows, int32_t reader = -1);
 	/* (round 96) rms_norm(a + b) * w where the sum is a Float32 add of two values of one shape read nowhere yet: one own kernel makes the sum (still
 	 * read by what follows: a transformer's residual stream) and the norm (Plan::add_norm_own). A rule of the graph, for every model with the pattern */
@@ -8370,12 +8409,6 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 		auto ts = timing && !check ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
 		const size_t vis_before = pl->vis_ops.size();
 		bool ok = tr.step(i);
-		/* (compiler 4) a step of BFloat16 or Float16 is its rounded value for every reader, as in PyTorch: not the Float32 before the rounding
-		 * for the readers in Float32 (as_dt(), widen round 6) while the readers of its bytes (a product, the plugin's kernels, a generated
-		 * kernel) take the rounded one. One value read two ways: the chess step's log softmax kernel took its max over the rounded logits,
-		 * max's gradient compared the unrounded ones with it, no element was its row's max, and 0 / 0 made every weight NaN through the clip's
-		 * norm. A conversion the plugin makes of a Float32 value for a kernel of its own keeps its Float32 for the others: that is the value */
-		if (ok && tr.v[i].t && (p->steps[i].dtype == SK_BFLOAT16 || p->steps[i].dtype == SK_FLOAT16)) tr.as_f32.erase(tr.v[i].t);
 		if (pl->step_ws) {
 			for (ggml_tensor *t = ws_cursor ? ggml_get_next_tensor(tr.g, ws_cursor) : ggml_get_first_tensor(tr.g); t; t = ggml_get_next_tensor(tr.g, t)) { ws_made.push_back({ t, i }); ws_cursor = t; }
 #ifdef SKEIN_GGML_CUDA_KERNELS
@@ -8457,6 +8490,7 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 		ggml_set_output(b);
 		ggml_build_forward_expand(pl->gf, b);
 	}
+	tr.twins_stored();
 #ifdef SKEIN_GGML_CUDA_KERNELS
 	if (tr.cuda && pl->own_ops && !check) { fuse_matmul_adds(pl); fuse_bf16_casts(pl); }
 #endif
