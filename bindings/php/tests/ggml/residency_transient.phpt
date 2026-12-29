@@ -11,29 +11,37 @@ SKEIN_GGML_RUN_GRAPHS=1
 use Buffers\{Buffer, DType};
 use Skein\{Graph, Input, MatMul, Tanh, Project};
 
-$n = 64;
-$w = Buffer::fromString(pack('f*', ...array_map(fn($i) => sin($i * 0.37) / 8, range(0, $n * $n - 1))))->view(DType::Float32, [$n, $n]);
-$x = Buffer::fromString(pack('f*', ...array_map(fn($i) => cos($i * 0.11) / 4, range(0, $n * $n - 1))))->view(DType::Float32, [$n, $n]);
-$wi = new Input('w', DType::Float32, [$n, $n]);
-$xi = new Input('x', DType::Float32, [$n, $n]);
-$g = new Graph(['w' => new Tanh(new MatMul($xi, $wi)) * 0.5 + $wi * 0.5, 'loss' => new Skein\Sum(new MatMul($xi, $wi))]);   // (the weight updated in place)
-$p = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0']);
-$plans = $caps = [];
-for ($step = 0; $step < 24; $step++) {
-    $p->computeInto($g, ['w' => $w], ['w' => $w, 'x' => $x]);
-    if ($step === 5 || $step === 23) {
-        $s = $p->stats($g)['plans'];
-        $plans[$step] = count($s);
-        $caps[$step] = array_sum(array_map(fn($pl) => $pl['backend_info']['run_graph_captures'] ?? 0, $s));
+if (getenv('SKEIN_TEST_HINT_CHILD')) {   // a process of its own: its stderr is a terminal, the hints (one "compile:" line a compile) come with its output
+    $n = 64;
+    $w = Buffer::fromString(pack('f*', ...array_map(fn($i) => sin($i * 0.37) / 8, range(0, $n * $n - 1))))->view(DType::Float32, [$n, $n]);
+    $x = Buffer::fromString(pack('f*', ...array_map(fn($i) => cos($i * 0.11) / 4, range(0, $n * $n - 1))))->view(DType::Float32, [$n, $n]);
+    $wi = new Input('w', DType::Float32, [$n, $n]);
+    $xi = new Input('x', DType::Float32, [$n, $n]);
+    $g = new Graph(['w' => new Tanh(new MatMul($xi, $wi)) * 0.5 + $wi * 0.5, 'loss' => new Skein\Sum(new MatMul($xi, $wi))]);   // (the weight updated in place)
+    $p = new Project(backend: 'ggml', options: ['devices' => ['ggml:ggml-cuda:0']]);
+    for ($step = 0; $step < 24; $step++) {
+        $p->computeInto($g, ['w' => $w], ['w' => $w, 'x' => $x]);
+        echo "@@STEP $step\n";
     }
+    echo "the weight is resident: ", Skein\resident($w) ? 'yes' : 'no', "\n";
+    exit;
 }
-echo "the weight is resident: ", Skein\resident($w) ? 'yes' : 'no', "\n";
-echo "plans made by step 5, by step 23: ", $plans[5], " ", $plans[23], "\n";
-echo "graphs captured by step 5, by step 23: ", $caps[5], " ", $caps[23], "\n";
-echo "no plan compiled and no graph captured from step 5 to 23: ", $plans[23] === $plans[5] && $caps[23] === $caps[5] ? 'yes' : 'NO', "\n";
+$args = is_readable('/proc/self/cmdline') ? explode("\0", rtrim((string)file_get_contents('/proc/self/cmdline'), "\0"))
+    : preg_split('/\s+/', trim((string)shell_exec('ps -o args= -p ' . getmypid())));
+$php = [];
+for ($i = 1; $i < count($args) && !str_ends_with($args[$i], '.php'); $i++) if ($args[$i] !== '-f') $php[] = escapeshellarg($args[$i]);
+$cmd = 'env SKEIN_PROFILE=none SKEIN_GGML_RUN_GRAPHS=1 SKEIN_TEST_HINT_CHILD=1 ' . escapeshellarg(PHP_BINARY) . ' ' . implode(' ', $php) . ' ' . escapeshellarg(__FILE__);
+$out = str_replace("\r", '', (string)shell_exec('script -qec ' . escapeshellarg($cmd) . ' /dev/null'));
+$step = -1; $compiles = [];
+foreach (explode("\n", $out) as $l) {   // (a pty: the hints and the output in the order they were written)
+    if (preg_match('/^@@STEP (\d+)/', $l, $m)) { $step = (int)$m[1]; continue; }
+    if (str_contains($l, 'compile:')) $compiles[$step] = ($compiles[$step] ?? 0) + 1;
+}
+echo preg_replace('/^@@STEP.*\n/m', '', implode("\n", array_filter(explode("\n", $out), fn($l) => !str_contains($l, 'compile:') && $l !== '')) ) . "\n";
+echo "compiles up to step 5 (the first, and the one of the weight made resident): ", array_sum(array_filter($compiles, fn($s) => $s <= 5, ARRAY_FILTER_USE_KEY)), "\n";
+echo "compiles after the weight is resident, steps 6 to 23: ", array_sum(array_filter($compiles, fn($s) => $s > 5, ARRAY_FILTER_USE_KEY)), "\n";
 ?>
 --EXPECT--
 the weight is resident: yes
-plans made by step 5, by step 23: 1 1
-graphs captured by step 5, by step 23: 2 2
-no plan compiled and no graph captured from step 5 to 23: yes
+compiles up to step 5 (the first, and the one of the weight made resident): 2
+compiles after the weight is resident, steps 6 to 23: 0

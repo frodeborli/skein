@@ -2406,6 +2406,7 @@ sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 	pl_plan_out out;
 	sk_status st;
 	bool replan = pl->placed;
+	const auto replan_t0 = std::chrono::steady_clock::now();
 	uint64_t was = pl->planned_extent;
 	struct Making { Making() { tl_making_placement++; } ~Making() { tl_making_placement--; } } making;
 	/* (archs round 9) out of memory on a device after every attempt: the program does not fit the devices as they are now, a refusal with the
@@ -2499,6 +2500,11 @@ sk_status make_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 			if (!over) break;
 		}
 		clear_error();
+	}
+	if (replan) {   /* (a placement made again, its stages compiled again: another program, as when the weights made resident are updated in place; graph.cpp's hint is of the first one only) */
+		char m[160];
+		snprintf(m, sizeof m, "compile: graph on placement, %zu stages, placed again, %.2f s", pl->stages.size(), std::chrono::duration<double>(std::chrono::steady_clock::now() - replan_t0).count());
+		hint_code(SK_HINT_HINT, "compile", m);
 	}
 	pl->prepared.clear();   /* (decision 45: the candidates the plan did not keep) */
 	measure_stages(pl, false);   /* (memory round) what the compiled stages hold now: again after the first run, when the backend has laid them out for it */
