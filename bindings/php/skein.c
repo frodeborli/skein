@@ -248,6 +248,7 @@ PHP_MINIT_FUNCTION(skein)
 		memset(&ps_b4, 0, sizeof ps_b4);
 		sk_default_device_off("ext-buffers API 3: PHP cannot read results on a device, so the default project runs on the reference backend; ext-buffers 0.2.0-beta2 (API 4) lifts this");
 	}
+	if (buffers_api_version() >= 6) ps_residency_register();
 	if (sk_abi_version() != SKEIN_ABI_VERSION) {
 		zend_error(E_CORE_ERROR, "skein was built for libskein ABI %d, found %u", SKEIN_ABI_VERSION, sk_abi_version());
 		return FAILURE;

@@ -2,6 +2,7 @@
 /* Tensors at the boundary: ext-buffers Tensors as DLPack (captured, or borrowed for a call), DLPack results as Tensors, operands. */
 #include <time.h>
 #include "php_skein.h"
+#include <dlfcn.h>
 #include "zend_weakrefs.h"
 #include "zend_exceptions.h"
 #include "zend_interfaces.h"
@@ -526,10 +527,8 @@ static void res_commit(zend_object *tensor, zend_object *there, const sk_residen
 	buffers_tensor_info ti;
 	if (buffers_tensor_get_info(tensor, &ti) == FAILURE) { zend_clear_exception(); return; }
 	void *charge = sk_residency_charge(res->token, ti.data);
-	if (charge) {
-		if (!res_promoted_on) { zend_hash_init(&res_promoted, 8, NULL, NULL, 0); res_promoted_on = true; }
-		zend_weakrefs_hash_add_ptr(&res_promoted, tensor, tensor);
-	}
+	if (!res_promoted_on) { zend_hash_init(&res_promoted, 8, NULL, NULL, 0); res_promoted_on = true; }
+	zend_weakrefs_hash_add_ptr(&res_promoted, tensor, tensor);   /* (every tensor made resident, charged to a budget or not: an operator asks for it back) */
 	if (charge && buffers_buffer_on_release(ti.buffer, sk_residency_release, charge) == FAILURE) {
 		zend_clear_exception();
 		sk_residency_release(charge);
@@ -780,6 +779,30 @@ bool ps_type_of(zval *operand, int *dtype, int *ndim, int64_t *dims)
 
 /* (residency) a compile ran out of device memory and libskein asked for promoted tensors back (sk_residency_giveback): each goes back to host memory, on this
  * thread. True if any was asked for: the run that failed is worth making again */
+/* (ext-buffers API 6) PHP code asks for an operation only host memory can do (an operator) of a Tensor libskein made resident: it goes back to the host here, and
+ * the operation goes on there, as for any host Tensor. True if it came back */
+static bool ps_host_demand(zend_object *t)
+{
+	if (!res_promoted_on) return false;
+	bool mine = false;
+	zval *z;
+	ZEND_HASH_FOREACH_VAL(&res_promoted, z) { if (Z_PTR_P(z) == t) { mine = true; break; } } ZEND_HASH_FOREACH_END();
+	if (!mine) return false;
+	zend_object *host = buffers_tensor_to(t, buffers_cpu_device());
+	if (!host) { zend_clear_exception(); return false; }
+	const bool ok = buffers_tensor_rehome(t, host) == SUCCESS;
+	OBJ_RELEASE(host);
+	if (!ok) { zend_clear_exception(); return false; }
+	zend_weakrefs_hash_del(&res_promoted, t);
+	return true;
+}
+
+void ps_residency_register(void)
+{
+	void (*set)(bool (*)(zend_object *)) = (void (*)(bool (*)(zend_object *)))dlsym(RTLD_DEFAULT, "buffers_set_host_demand");
+	if (set) set(ps_host_demand);
+}
+
 bool ps_residency_giveback(void)
 {
 	const void *keys[64];
