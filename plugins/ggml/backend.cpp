@@ -1397,6 +1397,17 @@ struct Plan {
 	int adamw_scaled = 0;   /* (compiler 4) AdamW updates of a scaled gradient by the plugin's kernel (VIS_ADAMW: the clip's coefficient read in the update) */
 	int attn_grad_bf16 = 0;   /* (compiler 4) the attention gradients that store dq, dk and dv as BFloat16 (io16 16) */
 	int colsum_bf16 = 0;   /* (compiler 4) the column sums (VIS_COLSUM) that read a BFloat16 value as it is */
+	/* sources of a node that only order it after another (fuse_bf16_casts(): a reader of a cast that another node writes reads that node too, and ggml then runs it
+	 * after the writer): a bit for each source slot. They are no operands: whatever counts or indexes a node's operands goes through n_operands() */
+	std::unordered_map<const ggml_tensor *, uint32_t> order_src;
+	int n_operands(const ggml_tensor *t) const
+	{
+		auto it = order_src.find(t);
+		const uint32_t m = it == order_src.end() ? 0 : it->second;
+		int n = 0;
+		while (n < GGML_MAX_SRC && t->src[n] && !(m >> n & 1)) n++;
+		return n;
+	}
 	int casts_fused = 0;   /* (compiler 4) the products' BFloat16 casts written by another node that passes over the value (fuse_bf16_casts()) */
 	int matmul_bf16_weights = 0;   /* (widen round 14) of those, the products of a weight the plan's optimizer updates, read as its BFloat16 copy (autocast) */
 	int conv_bf16 = 0;   /* (widen round 13) of those and the conv2d_grads, the ones whose Float32 operands are rounded to BFloat16 in the graph (autocast at 'medium') */
@@ -9100,7 +9111,7 @@ static void fuse_bf16_casts(Plan *pl)
 		w->src[ws] = c;
 		wo->y16_src = ws;
 		wo->y16_only = only;
-		for (ggml_tensor *r : readers) if (r != w) r->src[free_slot(r)] = w;
+		for (ggml_tensor *r : readers) if (r != w) { const int rs = free_slot(r); r->src[rs] = w; pl->order_src[r] |= 1u << rs; }   /* (for ordering only: no operand) */
 		c->src[0] = nullptr;
 		co->filled = true;
 		for (ggml_tensor *r : readers) rd[w].push_back(r);
@@ -9404,9 +9415,8 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 			/* its results: the node itself, and (several) the nodes directly after it (Plan::gen_results; gen_results_adjacent()) */
 			ggml_tensor *rts[32] = { t };
 			const size_t nres = gk->row_elems.size();
-			int nops = 0;
-			while (nops < GGML_MAX_SRC && t->src[nops]) nops++;
-			if (nres < 1 || nres > 32) return GGML_STATUS_FAILED;
+			const int nops = pl->n_operands(t);   /* (not every source: fuse_bf16_casts() adds ones that only order) */
+			if (nres < 1 || nres > 32 || nops + (int)nres != gk->nptrs) { fprintf(stderr, "ggml plugin: a generated kernel of %d operands and %zu results is launched with %d pointers\n", nops, nres, gk->nptrs); return GGML_STATUS_FAILED; }
 			if (nres > 1) {
 				auto gr = pl->gen_results.find(t);
 				if (gr == pl->gen_results.end() || gr->second.size() != nres - 1 || k + (int)nres - 1 >= n) return GGML_STATUS_FAILED;
