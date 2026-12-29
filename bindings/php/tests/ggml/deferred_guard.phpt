@@ -61,16 +61,18 @@ $run(0, [1, 2, 3]); $run(1, [4, 1, 1]);
 Skein\defer_runs($was);
 try { $got = $rd->to(CpuDevice::get())->toArray(); $msg = 'no error: the error of the deferred run was lost'; } catch (Throwable $e) { $msg = $e->getMessage(); }
 echo "the read of a deferred result raises the run's error: ", preg_match('/out of range for an axis of 12.*run \d+ of this plan/', $msg) ? 'yes' : "NO: $msg", "\n";
-// the plan freed with flags nobody read: the next call into Skein raises
+// an error is its project's: a call on another project does not raise it, the owner's next call does
 $was = Skein\defer_runs(true);
-$p2 = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0']);
-$run2 = fn(int $s, $i) => $p2->computeInto($g, ['y' => $yd[($s + 1) % 2], 'rows' => $rd], ['x' => $yd[$s % 2], 'w' => $w, 'table' => $table, 'ids' => $i]);
-$run2(0, $good); $run2(1, $bad);
+$run(0, [1, 2, 3]); $run(1, [4, 1, 1]);
 Skein\defer_runs($was);
-unset($p2, $run2);
-gc_collect_cycles();
-try { $q = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0']); $q->computeInto($g, ['y' => $yd[1], 'rows' => $rd], ['x' => $yd[0], 'w' => $w, 'table' => $table, 'ids' => $good]); $msg = 'no error: the error of the freed plan was lost'; } catch (Throwable $e) { $msg = $e->getMessage(); }
-echo "a plan freed with an error pending: the next call raises it: ", preg_match('/out of range for an axis of 12.*run \d+ of this plan/', $msg) ? 'yes' : "NO: $msg", "\n";
+$q = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0']);
+$qy = Buffer::fromString(str_repeat("\0", 4 * $n * $n))->view(DType::Float32, [$n, $n])->to($dev);
+$qr = Buffer::fromString(str_repeat("\0", 24))->view(DType::Float32, [3, 2])->to($dev);
+try { $q->computeInto($g, ['y' => $qy, 'rows' => $qr], ['x' => $start, 'w' => $w, 'table' => $table, 'ids' => $good]); Skein\ready($qy); $other = 'no error'; } catch (Throwable $e) { $other = $e->getMessage(); }
+echo "a call on another project does not raise it: ", $other === 'no error' ? 'yes' : "NO: $other", "\n";
+$seen = null;
+for ($k = 2; $k < 8 && $seen === null; $k++) { try { $run($k, [1, 2, 3]); } catch (Throwable $e) { $seen = $e->getMessage(); } }
+echo "the owner's next call raises it: ", $seen !== null && preg_match('/out of range for an axis of 12.*run \d+ of this plan/', $seen) ? 'yes' : 'NO: ' . ($seen ?? 'lost'), "\n";
 echo "the plan runs on after it: ", json_encode($p->compute($g, ['x' => $yd[0], 'w' => $w, 'table' => $table, 'ids' => $ids([0, 1, 2])])[1]->to(CpuDevice::get())->toArray()), "\n";
 ?>
 --EXPECT--
@@ -79,5 +81,6 @@ the call with the index out of range: returned
 a later run raised: yes
 it names the index and the run: yes
 the read of a deferred result raises the run's error: yes
-a plan freed with an error pending: the next call raises it: yes
+a call on another project does not raise it: yes
+the owner's next call raises it: yes
 the plan runs on after it: [[1,2],[3,4],[9,10]]

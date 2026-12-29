@@ -4153,6 +4153,8 @@ static sk_status default_fall_back(sk_graph *g, Bound *b, const sk_binding *inpu
 }
 
 thread_local const sk_graph *tl_run_graph = nullptr;
+/* (a plugin's host api) the project of the run being made on this thread: the graph's project, 1 for the default project; 0 outside a run */
+uint64_t host_run_owner_api(void) { return tl_run_graph ? (uint64_t)(uintptr_t)(tl_run_graph->project ? (const void *)tl_run_graph->project : (const void *)1) : 0; }
 thread_local bool tl_report = false;
 
 /* (tp round 1) the graph whose plans this thread compiles (sk_host_api.device_memory_left: its project's budgets) */
@@ -5130,6 +5132,7 @@ SK_API void sk_graph_retain(sk_graph *g) { if (g) g->rc.fetch_add(1); }
 SK_API void sk_graph_release(sk_graph *g)
 {
 	if (!g || g->rc.fetch_sub(1) != 1) return;
+	HintScope hs(g->ctx);   /* (the plans it frees may have a warning to give: a deferred run's error nobody was told of) */
 	project_forget_recipe(g);
 	project_forget(g);
 	if (g->project) sk_project_release(g->project);

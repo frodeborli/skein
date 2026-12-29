@@ -325,6 +325,9 @@ typedef struct sk_host_api {
 	/* (cleanup round 1) the threads a computation on the host takes: the physical cores among the processors the process may run on (its affinity:
 	 * numactl, taskset, a container's cpuset), at most what its cgroup's CPU quota gives. A backend's default for its host threads */
 	uint32_t (*host_threads)(void);
+	/* the project the call being made belongs to, as an opaque id (0: none known): a backend that keeps an error of a deferred run for the project whose run it was (one plan serves
+	 * the projects that run a graph) reads it in the calls libskein makes (a run), and keeps it with what the run wrote for the reads that come without one */
+	uint64_t (*run_owner)(void);
 } sk_host_api;
 
 /* ---- a backend ---- */

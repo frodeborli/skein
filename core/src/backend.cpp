@@ -139,10 +139,11 @@ void host_value_ranges(const sk_program *p, int64_t bound, int32_t *has, int64_t
 
 uint64_t host_memory_left_api(void);   /* (memory.cpp) */
 uint32_t host_threads_api(void);       /* (memory.cpp) */
+uint64_t host_run_owner_api(void);     /* (graph.cpp) */
 uint64_t device_memory_left_api(const char *backend, const char *device);   /* (project.cpp) */
 const sk_host_api host_api = {
 	sizeof(sk_host_api), SKEIN_PLUGIN_ABI_VERSION,
-	complete_from_host, host_fail, host_log, host_cache_dir, host_fail_detail, host_value_ranges, host_memory_left_api, device_memory_left_api, host_threads_api,
+	complete_from_host, host_fail, host_log, host_cache_dir, host_fail_detail, host_value_ranges, host_memory_left_api, device_memory_left_api, host_threads_api, host_run_owner_api,
 };
 
 void backends_init(const char *const *paths)
