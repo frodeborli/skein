@@ -2323,6 +2323,8 @@ struct Tr {
 		if (t->type == gt_) return t;
 		ggml_tensor *r = own_convert(t, gt_);
 		if (!r) r = ggml_cast(g, t, gt_);
+		/* (compiler 4: only where the value is Float32's, a conversion the plugin makes for a kernel of its own; translate() drops it for a step
+		 * of BFloat16 or Float16, whose value is the rounded one for every reader, as in PyTorch) */
 		/* (widen round 6) under fused_kernels a Float32 value rounded to Float16 or BFloat16 is read back by the readers that compute in Float32 as
 		 * it was, not rounded: a chain of element-wise operations keeps Float32 between its steps, as a fused kernel does (torch.compile's), and the
 		 * rounding is made only where a value is kept or read in its dtype. SmolLM2-135M's BFloat16 step at 4,096 tokens spent 135 ms of 722 in
@@ -8368,6 +8370,12 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 		auto ts = timing && !check ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
 		const size_t vis_before = pl->vis_ops.size();
 		bool ok = tr.step(i);
+		/* (compiler 4) a step of BFloat16 or Float16 is its rounded value for every reader, as in PyTorch: not the Float32 before the rounding
+		 * for the readers in Float32 (as_dt(), widen round 6) while the readers of its bytes (a product, the plugin's kernels, a generated
+		 * kernel) take the rounded one. One value read two ways: the chess step's log softmax kernel took its max over the rounded logits,
+		 * max's gradient compared the unrounded ones with it, no element was its row's max, and 0 / 0 made every weight NaN through the clip's
+		 * norm. A conversion the plugin makes of a Float32 value for a kernel of its own keeps its Float32 for the others: that is the value */
+		if (ok && tr.v[i].t && (p->steps[i].dtype == SK_BFLOAT16 || p->steps[i].dtype == SK_FLOAT16)) tr.as_f32.erase(tr.v[i].t);
 		if (pl->step_ws) {
 			for (ggml_tensor *t = ws_cursor ? ggml_get_next_tensor(tr.g, ws_cursor) : ggml_get_first_tensor(tr.g); t; t = ggml_get_next_tensor(tr.g, t)) { ws_made.push_back({ t, i }); ws_cursor = t; }
 #ifdef SKEIN_GGML_CUDA_KERNELS

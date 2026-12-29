@@ -33,7 +33,9 @@ foreach ([[true, 4, 2, 40, 40], [false, 2, 2, 24, 40], [true, 3, 1, 32, 48]] as 
     }
     $lines[] = $ok === count(Skein\backends()['ggml']) ? "causal=" . (int)$causal . " Hq=$Hq Hk=$Hk T=$T S=$S: every device within tolerance" : "causal=" . (int)$causal . ": $ok devices";
 }
-// a softcap (Gemma 2): the decomposition (the plugin declines it), the reference's gradients
+// a softcap (Gemma 2): the decomposition (the plugin declines it), the reference's gradients, within 6e-3 of the largest: its products in
+// BFloat16 (prefer speed), each step's value rounded (compiler 4). torch 2.x under BFloat16 autocast on these inputs, against Float64: dq 5.04e-3,
+// dk 5.28e-3, dv 2.59e-3 of the largest; ggml-vulkan 4.09e-3, 5.28e-3, 2.25e-3 (5e-3 held only while Float32 readers took the unrounded values)
 $v = ['q' => $f([1, 2, 16, 64]), 'k' => $f([1, 2, 16, 64]), 'v' => $f([1, 2, 16, 64]), 'r' => $f([1, 2, 16, 64])];
 $i = [];
 foreach ($v as $k => $t) $i[$k] = new Input($k, DType::Float32, $t->shape->toArray());
@@ -44,7 +46,7 @@ foreach (Skein\backends()['ggml'] as $d) {
     if (str_starts_with($d, 'ggml-rpc')) { $ok++; continue; }
     $got = array_map(fn($t) => gfd_flat($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get())), (new Project(backend: 'ggml', options: ['device' => $d]))->compute($g, array_intersect_key($v, $g->inputs)));
     $bad = 0;
-    foreach ($want as $k => $w) { $sc = max(array_map('abs', $w)); foreach ($w as $e => $x) $bad += (int)(abs($x - $got[$k][$e]) > 5e-3 * $sc); }
+    foreach ($want as $k => $w) { $sc = max(array_map('abs', $w)); foreach ($w as $e => $x) $bad += (int)(abs($x - $got[$k][$e]) > 6e-3 * $sc); }
     $ok += (int)!$bad;
 }
 $lines[] = $ok === count(Skein\backends()['ggml']) ? 'softcap: every device within tolerance' : "softcap: $ok devices";

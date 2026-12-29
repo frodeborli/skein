@@ -1,8 +1,9 @@
 --TEST--
-ggml (widen round 6): a chain of element-wise operations on BFloat16 values keeps Float32 between its steps under fused kernels (prefer 'speed':
-the result is the chain computed in Float32 and rounded once, as a fused kernel's), and rounds after every step as the reference does where
-fused kernels are off (prefer 'accuracy'); on every ggml device. Float16 rounds after every step either way: ggml computes its element-wise
-operations in Float16 itself (no conversions there and back to save)
+ggml (widen round 6, compiler 4): a chain of element-wise operations on BFloat16 or Float16 values rounds after every step, as the reference
+and PyTorch do, under fused kernels (prefer 'speed') and without them (prefer 'accuracy'), on every ggml device. Until compiler 4 the readers
+in Float32 of a BFloat16 step took its value before the rounding under fused kernels (the chain rounded once), while the readers of its bytes
+took the rounded one: one value read two ways, which made the chess step's max gradient 0 / 0 (bf16_cast_one_value.phpt). A generated
+kernel still keeps Float32 within itself
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --FILE--
@@ -29,7 +30,7 @@ foreach ([DType::BFloat16, DType::Float16] as $dt) {
     $ref = (new Skein\Project(backend: 'reference'))->compute($g, $vals)[0]->toArray();
     if ($ref !== $steps) $bad[] = "{$dt->name}: the reference does not round at every step";
     foreach ($targets as $d) {
-        foreach (['speed' => $dt === DType::BFloat16 ? $fused : $steps, 'accuracy' => $steps] as $prefer => $want) {
+        foreach (['speed' => $steps, 'accuracy' => $steps] as $prefer => $want) {
             $t = (new Skein\Project(backend: 'ggml', options: ['device' => $d], prefer: $prefer))->compute($g, $vals)[0];
             $got = ($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get()))->toArray();
             if ($got !== $want) $bad[] = "$d {$dt->name} prefer $prefer: " . count(array_diff_assoc($got, $want)) . " of $n differ";
