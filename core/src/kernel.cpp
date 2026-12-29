@@ -2416,7 +2416,7 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 		for (size_t q = 1; q < alive.size(); q++) alive[q] += alive[q - 1];
 		for (double a : alive) alive_peak = std::max(alive_peak, a);
 	};
-	std::function<void(std::vector<size_t>, int)> try_group = [&](std::vector<size_t> mem, int depth) {
+	std::function<bool(std::vector<size_t>, int)> try_group = [&](std::vector<size_t> mem, int depth) -> bool {   /* (whether a kernel formed of the group or of a part of it) */
 		std::set<const sk_expr *> reg0;
 		for (size_t m : mem) reg0.insert(order[m]);
 		/* (compiler 4) a reshape of a member that no member reads is left out: the kernel's result is the member, and the reshape a view of
@@ -2439,7 +2439,7 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 		/* (compiler 4) floor_divide, remainder and fmod of floats: one operation here, several of a backend's (ggml lowers each as about 20). A
 		 * group of one is formed, and measured against the backend's operations as any group (a backend with its own keeps it) */
 		for (size_t m : mem) if (order[m]->op == SKOP_FLOOR_DIVIDE || order[m]->op == SKOP_REMAINDER || order[m]->op == SKOP_FMOD) cost++;
-		if (cost < 2) return;
+		if (cost < 2) return false;
 		std::vector<const sk_expr *> outs0;
 		for (size_t m : mem) {
 			const sk_expr *x = order[m];
@@ -2649,9 +2649,12 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 				std::vector<size_t> rest;
 				for (size_t m : mem) if (!drop.count(order[m])) rest.push_back(m);
 				if (views_only && !drop.empty() && rest.size() >= 2 && rest.size() < mem.size()) {
+					/* (not formed either, the fallbacks below: without its late results, halves. The retry's group declined where it would hold
+					 * more at the plan's peak was the end of the group: the chess-like layers' cast and add a kernel no more, their Float32 sums
+					 * held to the backward, saved_activations_bf16.phpt) */
 					for (sk_expr *o : outs) release(o);
-					try_group(rest, depth + 1);
-					return;
+					if (try_group(rest, depth + 1)) return true;
+					for (sk_expr *o : outs) retain(o);
 				}
 			}
 			for (sk_expr *r : res) release(r);
@@ -2659,22 +2662,22 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 				std::vector<size_t> rest;
 				for (size_t m : mem) if (std::find(late.begin(), late.end(), m) == late.end()) rest.push_back(m);
 				for (sk_expr *o : outs) release(o);
-				try_group(rest, depth + 1);
-				return;
+				return try_group(rest, depth + 1);
 			}
 			if (mem.size() >= 4 && depth < 8) {
 				std::sort(mem.begin(), mem.end());   /* (positions in `order`: the order the nodes were made) */
 				size_t h = mem.size() / 2;
 				for (sk_expr *o : outs) release(o);
-				try_group(std::vector<size_t>(mem.begin(), mem.begin() + h), depth + 1);
-				try_group(std::vector<size_t>(mem.begin() + h, mem.end()), depth + 1);
-				return;
+				const bool a = try_group(std::vector<size_t>(mem.begin(), mem.begin() + h), depth + 1);
+				const bool b = try_group(std::vector<size_t>(mem.begin() + h, mem.end()), depth + 1);
+				return a || b;
 			}
 			std::string ops;
 			for (const sk_expr *x : reg) if (ops.size() < 200) ops += std::string(ops.empty() ? "" : " ") + op_names[x->op];
 			notes.push_back("not a kernel (" + ops + "): " + w);
 		}
 		for (sk_expr *o : outs) release(o);
+		return ok;
 	};
 	for (size_t gi = 0; gi < members.size(); gi++) if (!members[gi].empty() && find((int)gi) == (int)gi) try_group(members[gi], replay ? 8 : 0);   /* (a replayed group is not split) */
 }
