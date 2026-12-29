@@ -682,7 +682,9 @@ template <int NV> __global__ void vis_layer_norm_kept(const float *x, float *y, 
  * every run). The gradient of the decomposition was about ten passes over [rows, D] and as many full-size values */
 __device__ __forceinline__ float warp_sum(float v) { for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off); return v; }
 /* (compiler 4) K: a lane's values of the row (D <= 32 K) kept in registers, read once; the sums in Float32, as torch's. K 0: any D, read again */
-template <int K> __global__ void vis_ln_grad_rows(const float *dy, const float *x, const float *w, float *dx, float *stats, int D, int64_t rows, float eps)
+/* (compiler 4) an epilogue's addend at element i: Float32, or BFloat16 (a16); none: 0 */
+__device__ __forceinline__ float epi_at(const void *ad, bool a16, int64_t i) { return !ad ? 0.0f : a16 ? __bfloat162float(((const __nv_bfloat16 *)ad)[i]) : ((const float *)ad)[i]; }
+template <int K> __global__ void vis_ln_grad_rows(const float *dy, const float *x, const float *w, float *dx, float *stats, int D, int64_t rows, float eps, const void *ad, bool a16)
 {
 	const int64_t row = (int64_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
 	if (row >= rows) return;
@@ -704,7 +706,7 @@ template <int K> __global__ void vis_ln_grad_rows(const float *dy, const float *
 		for (int k = 0; k < K; k++) { xv[k] = (xv[k] - mean) * rstd; a += gv[k]; b += lane + 32 * k < D ? gv[k] * xv[k] : 0.0f; }
 		const float ma = warp_sum(a) / D, mb = warp_sum(b) / D;
 #pragma unroll
-		for (int k = 0; k < K; k++) { const int i = lane + 32 * k; if (i < D) o[i] = rstd * (gv[k] - ma - xv[k] * mb); }
+		for (int k = 0; k < K; k++) { const int i = lane + 32 * k; if (i < D) o[i] = rstd * (gv[k] - ma - xv[k] * mb) + epi_at(ad, a16, row * D + i); }
 		if (lane == 0) { stats[2 * row] = mean; stats[2 * row + 1] = rstd; }
 		return;
 	}
@@ -717,7 +719,7 @@ template <int K> __global__ void vis_ln_grad_rows(const float *dy, const float *
 	float a = 0.0f, b = 0.0f;
 	for (int i = lane; i < D; i += 32) { const float g = dr[i] * w[i]; a += g; b += g * ((xr[i] - mean) * rstd); }
 	const float ma = warp_sum(a) / D, mb = warp_sum(b) / D;
-	for (int i = lane; i < D; i += 32) o[i] = rstd * (dr[i] * w[i] - ma - (xr[i] - mean) * rstd * mb);
+	for (int i = lane; i < D; i += 32) o[i] = rstd * (dr[i] * w[i] - ma - (xr[i] - mean) * rstd * mb) + epi_at(ad, a16, row * D + i);
 	if (lane == 0) { stats[2 * row] = mean; stats[2 * row + 1] = rstd; }
 }
 
@@ -1995,11 +1997,12 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		const float *dy = (const float *)t->src[0]->data, *x = (const float *)t->src[1]->data, *w = (const float *)t->src[2]->data;
 		cudaStream_t st = ctx->stream();
 		const unsigned rb = (unsigned)((rows + 3) / 4);
-		if (D <= 128) vis_ln_grad_rows<4><<<rb, 128, 0, st>>>(dy, x, w, dx, stats, D, rows, op->eps);
-		else if (D <= 256) vis_ln_grad_rows<8><<<rb, 128, 0, st>>>(dy, x, w, dx, stats, D, rows, op->eps);
-		else if (D <= 512) vis_ln_grad_rows<16><<<rb, 128, 0, st>>>(dy, x, w, dx, stats, D, rows, op->eps);
-		else if (D <= 1024) vis_ln_grad_rows<32><<<rb, 128, 0, st>>>(dy, x, w, dx, stats, D, rows, op->eps);
-		else vis_ln_grad_rows<0><<<rb, 128, 0, st>>>(dy, x, w, dx, stats, D, rows, op->eps);
+		const void *ad = op->epi_add ? t->src[op->epi_add]->data : nullptr;
+		if (D <= 128) vis_ln_grad_rows<4><<<rb, 128, 0, st>>>(dy, x, w, dx, stats, D, rows, op->eps, ad, op->epi16);
+		else if (D <= 256) vis_ln_grad_rows<8><<<rb, 128, 0, st>>>(dy, x, w, dx, stats, D, rows, op->eps, ad, op->epi16);
+		else if (D <= 512) vis_ln_grad_rows<16><<<rb, 128, 0, st>>>(dy, x, w, dx, stats, D, rows, op->eps, ad, op->epi16);
+		else if (D <= 1024) vis_ln_grad_rows<32><<<rb, 128, 0, st>>>(dy, x, w, dx, stats, D, rows, op->eps, ad, op->epi16);
+		else vis_ln_grad_rows<0><<<rb, 128, 0, st>>>(dy, x, w, dx, stats, D, rows, op->eps, ad, op->epi16);
 		vis_ln_grad_cols<<<dim3((unsigned)((D + 255) / 256), (unsigned)P), 256, 0, st>>>(dy, x, stats, (float *)at[1], D, rows);
 		vis_ln_grad_finish<<<(unsigned)((2 * D + 31) / 32), 256, 0, st>>>((const float *)at[1], dw, db, D, P);
 		rc = 0;

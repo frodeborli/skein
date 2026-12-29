@@ -63,6 +63,10 @@ struct VisOp {
 	 * filled: its own pass is not run); y16_only: the Float32 result has no reader, only the copy is written */
 	int y16_src = 0;
 	bool y16_only = false, filled = false;
+	/* (compiler 4) a pointwise epilogue: src[epi_add] (of the result's size: Float32, or BFloat16 with epi16) added to the result as the kernel writes
+	 * it (the add that read the result alone, fuse: epilogue_add()); 0: none. layer_norm_grad: added to dx */
+	int epi_add = 0;
+	bool epi16 = false;
 	bool out_packed = false;   /* (compiler 4) attention_grad: dq, dk and dv the slices of one [B, rows, (Hq + 2 Hk) D] (q, k and v came so) */
 	bool attn_bf16 = false;   /* (compiler 4) attention and its gradient as FlashAttention under autocast: BFloat16 operands, Float32 sums and softmax, no scales */
 	bool v_scale = false;   /* (compiler 4) attention and its gradient: v staged in Float16 times a power of two that puts its largest magnitude in range */

@@ -1393,6 +1393,7 @@ struct Plan {
 	int conv_implicit = 0, conv_staged = 0;  /* (round 99) the own convolutions by kernel: the implicit one, the staged columns and a product (g_plan_info) */
 	int matmul_views = 0;   /* (widen round 14) the products vision.cu's VIS_MATMUL computes (own_matmul()) */
 	int attn_bf16 = 0, attn_scaled = 0;   /* (compiler 4) the plugin's attention kernels (forward and gradient) in BFloat16 (no scales), and in Float16 with the powers of two of v and dy */
+	int epilogue_adds = 0;   /* (compiler 4) adds in a plugin kernel's epilogue (epilogue_add()) */
 	int matmul_adds = 0;   /* (compiler 4) adds in a product's epilogue (fuse_matmul_adds()) */
 	int widened_inputs = 0;   /* (compiler 4) inputs uploaded as their bytes and widened on the device (VIS_WIDEN) */
 	int adamw_scaled = 0;   /* (compiler 4) AdamW updates of a scaled gradient by the plugin's kernel (VIS_ADAMW: the clip's coefficient read in the update) */
@@ -2457,6 +2458,56 @@ struct Tr {
 			own_step((int32_t)i);
 			if (!check) pl->matmul_adds++;
 			return ggml_reshape_4d(g, m, ne[0], ne[1], ne[2], ne[3]);
+		}
+		return nullptr;
+	}
+#endif
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	/* (compiler 4) a pointwise epilogue: the Float32 add of a plugin kernel's result that nothing else reads and another value of its size, added
+	 * as the kernel writes its result (VisOp.epi_add), as Inductor fuses pointwise consumers into its reductions. The other value as it lies:
+	 * Float32, or the BFloat16 value under an own widening (autocast's gradient of a product), read in BFloat16. The step is the backend's own
+	 * (own_step: no generated kernel takes it). The kernels that take one: epi_takes(). nullptr: not such an add */
+	static bool epi_takes(const VisOp &o) { return o.kind == VIS_LAYER_NORM_GRAD; }
+	ggml_tensor *epilogue_add(uint32_t i, const int64_t ne[4])
+	{
+		const sk_step &s = p->steps[i];
+		if (!cuda || !pl->own_ops || s.dtype != SK_FLOAT32 || s.noperands != 2) return nullptr;
+		const int64_t pn = ne[0] * ne[1] * ne[2] * ne[3];
+		for (int side = 0; side < 2; side++) {
+			const int32_t k = s.operands[side];
+			if (uses[k] != 1 || !v[k].t || !v[s.operands[1 - side]].t) continue;
+			ggml_tensor *m = v[k].t;
+			while (m && (m->op == GGML_OP_RESHAPE || (m->op == GGML_OP_VIEW && m->view_offs == 0)) && m->src[0]) m = m->src[0];
+			if (!own_op(m) || m->type != GGML_TYPE_F32) continue;
+			VisOp *mo = nullptr;
+			for (VisOp &x : pl->vis_ops) if ((const void *)&x == custom_params(m).userdata) mo = &x;
+			if (!mo || !epi_takes(*mo) || mo->epi_add || mo->N * mo->D != pn || ggml_nelements(v[k].t) != pn || !ggml_is_contiguous(v[k].t)) continue;
+			ggml_tensor *q = v[s.operands[1 - side]].t;
+			bool q16 = false;
+			if (own_op(q) && q->src[0] && q->src[0]->type == GGML_TYPE_BF16 && ggml_is_contiguous(q->src[0])) {   /* (an own widening: its BFloat16 value) */
+				for (VisOp &x : pl->vis_ops) if ((const void *)&x == custom_params(q).userdata && x.kind == VIS_TO_F32) { q = q->src[0]; q16 = true; }
+			}
+			if ((!q16 && q->type != GGML_TYPE_F32) || !ggml_is_contiguous(q) || ggml_nelements(q) != pn) continue;
+			bool reads_m = false;   /* (the addend made from the kernel's result: no) */
+			{
+				std::vector<const ggml_tensor *> st{ q };
+				std::unordered_set<const ggml_tensor *> seen;
+				while (!st.empty() && !reads_m) {
+					const ggml_tensor *t = st.back(); st.pop_back();
+					if (!t || !seen.insert(t).second) continue;
+					reads_m = t == m;
+					for (int j = 0; j < GGML_MAX_SRC; j++) st.push_back(t->src[j]);
+				}
+			}
+			if (reads_m) continue;
+			int js = GGML_MAX_SRC - 1;
+			while (js >= 0 && !m->src[js]) js--;
+			if (++js >= GGML_MAX_SRC) continue;
+			m->src[js] = q;
+			mo->epi_add = js; mo->epi16 = q16;
+			own_step((int32_t)i);
+			if (!check) pl->epilogue_adds++;
+			return ggml_reshape_4d(g, v[k].t, ne[0], ne[1], ne[2], ne[3]);
 		}
 		return nullptr;
 	}
@@ -4551,6 +4602,7 @@ bool Tr::step(uint32_t i)
 		/* integers (positions, token ids) in Float32: exact below 2^24 in magnitude; ggml has no integer arithmetic on the GPUs */
 		if (!is_floatish(dt) && s.op == SKOP_DIV) return no("integer division");
 #ifdef SKEIN_GGML_CUDA_KERNELS
+		if (s.op == SKOP_ADD && (r = epilogue_add(i, ne))) break;
 		if (s.op == SKOP_ADD && (r = bf16_epilogue_add(i, ne))) break;
 #endif
 		r = as_dt(binop(s.op, O(0).t, O(1).t, ne, dt), dt);
@@ -12138,8 +12190,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	snprintf(b, sizeof b, "},\"q2s_rows\":\"%lld:%lld\",\"q4k_mma_rows\":\"%lld:%lld\",\"awq_mmq_from\":%lld,\"quant_head\":%s,\"quant_head_sigmas\":%g,\"f16_sums\":%s,\"q4k_mma_sums\":\"%s\",", (long long)pl->q2s_from, (long long)pl->q2s_to, (long long)pl->mma_from, (long long)pl->mma_to,
 		(long long)pl->awq_mmq_from, pl->quant_head ? "true" : "false", (double)pl->quant_head_sigmas, pl->f16_sums ? "true" : "false", pl->q4k_ordered ? "ordered" : "atomic");
 	k += b;
-	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"matmul_views\":%d,\"matmul_bf16_weights\":%d,\"casts_fused\":%d,\"colsum_bf16\":%d,\"attn_grad_bf16\":%d,\"matmul_adds\":%d,\"adamw_scaled\":%d,\"widened_inputs\":%d,\"attn_bf16\":%d,\"attn_scaled\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
-		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->matmul_views, pl->matmul_bf16_weights, pl->casts_fused, pl->colsum_bf16, pl->attn_grad_bf16, pl->matmul_adds, pl->adamw_scaled, pl->widened_inputs, pl->attn_bf16, pl->attn_scaled, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
+	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"matmul_views\":%d,\"matmul_bf16_weights\":%d,\"casts_fused\":%d,\"colsum_bf16\":%d,\"attn_grad_bf16\":%d,\"matmul_adds\":%d,\"epilogue_adds\":%d,\"adamw_scaled\":%d,\"widened_inputs\":%d,\"attn_bf16\":%d,\"attn_scaled\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
+		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->matmul_views, pl->matmul_bf16_weights, pl->casts_fused, pl->colsum_bf16, pl->attn_grad_bf16, pl->matmul_adds, pl->epilogue_adds, pl->adamw_scaled, pl->widened_inputs, pl->attn_bf16, pl->attn_scaled, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
 	k += b;
 	snprintf(b, sizeof b, "\"tanh\":\"%s\",\"slots\":\"%d%d\",\"add_norm\":%s,\"run_graph\":%s,\"map_lookups\":%s,", pl->tanh_own_used ? "own" : "ggml", pl->conv_slots, pl->gdn_slots, pl->add_norm ? "true" : "false", pl->run_graph ? "true" : "false", pl->map_lookups ? "true" : "false");
 	k += b;
