@@ -13,24 +13,18 @@ use Buffers\Tensor;
  */
 final class Loss implements \Stringable
 {
-    private bool $read = false;
+    private ?float $v = null;
 
-    /** @internal made by the optimizer's step ($v: the loss of a step that waited for it) */
-    public function __construct(private readonly ?Tensor $t, private ?float $v = null) {}
-
-    /** @internal the loss of a step that ran to its end before it returned */
-    public static function resolved(float $v): self { return new self(null, $v); }
-
-    /** @internal whether ->value was read: a loop that reads the loss of every step gains nothing from queued steps (Trainer::step() runs the next one to its end) */
-    public function wasRead(): bool { return $this->read; }
+    /** @internal made by the optimizer's step */
+    public function __construct(private readonly Tensor $t, private readonly ?\Closure $done = null) {}
 
     public function __get(string $name): float
     {
         if ($name !== 'value') throw new \Error("Undefined property: " . self::class . "::\$$name");
-        $this->read = true;
         if ($this->v === null) {
-            if (\Fiber::getCurrent()) \Skein\ready($this->t);   /* (in a fiber the fiber waits, the others run; elsewhere the read below waits itself: no pipe, no waiter thread) */
+            if (\Fiber::getCurrent()) \Skein\ready($this->t);   /* (in a fiber the fiber waits, the others run; elsewhere the read below waits itself, on this thread) */
             $this->v = (float)$this->t->value;
+            if ($this->done) ($this->done)($this->t);   /* (the tensor is free for the next step's loss) */
         }
         return $this->v;
     }

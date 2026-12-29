@@ -387,7 +387,7 @@ zend_result ps_buffer_host_copy(zend_object *buffer, void **data, void (**dtor)(
 		return FAILURE;
 	}
 	if (!bi.length) { *data = NULL; *dtor = NULL; return SUCCESS; }
-	if (!ps_wait_tensor(d->m)) return FAILURE;   /* (a deferred run that writes it: in a fiber, the fiber waits through the readable-suspend closure) */
+	if (ps_waiter() && EG(active_fiber) && !ps_wait_tensor(d->m)) return FAILURE;   /* (a deferred run that writes it: in a fiber, the fiber waits through the readable-suspend closure; elsewhere the copy below waits for it on this thread, which keeps its core: a sleep on the waiter's pipe made the host code after it run 2.6x slower) */
 	if (!(d = devbuf_of(&bi))) { zend_throw_error(NULL, "The buffer was freed while its host copy was made"); return FAILURE; }
 	if (sk_transfer(ps_ctx(), d->m, "cpu", &h) != SK_OK) { ps_throw(); return FAILURE; }
 	const DLTensor *ht = &h->dl_tensor;

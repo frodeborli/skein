@@ -57,7 +57,6 @@ final class Trainer
     public readonly ?LossScaler $lossScaler;
     /** the loss of the last step (lazy: ->value waits for it) */
     public ?Loss $lastLoss = null;
-    private ?\Buffers\Device $queueDevice = null;   /* (the device a step's loss is written to, so that the step is queued: when the loss of the step before was not read) */
 
     /** @var array<string, Tensor> the optimizer's state ("<slot>.<name>") */
     private array $state;
@@ -134,7 +133,7 @@ final class Trainer
             $b1 === 'pjrt' && $d1 !== null => new \Skein\pjrt\Device($d1),
             default => null,
         };
-        $this->queueDevice = $dev;
+        $this->optimizer->lossDevice = $dev;
         $this->model = $model instanceof CausalLM ? $model->trainable($this->precision, project: $dev ? new \Skein\Project(["$b1:$d1"]) : null) : $model;
         $this->state = $this->optimizer->state($this->values());
     }
@@ -142,7 +141,7 @@ final class Trainer
     /**
      * One training step on $batch (name => Tensor, or a list of ints for an Int64 vector): returns the loss before the update as a lazy Loss. The
      * step returns once its work is queued on the device, so the next batch can be prepared while it computes; ->value is the sync point (PyTorch's
-     * loss.item()): it waits for the step and keeps the number, and raises a device error of the step. A step after one whose loss was read runs to its end instead (the host waited for that one at once: queued, it costs more). A CausalLM reads 'tokens'
+     * loss.item()): it waits for the step and keeps the number, and raises a device error of the step. A CausalLM reads 'tokens'
      * ([T] or [B, T]); an Expression its holes; the other entries are for the loss. In Float16, a step whose gradients overflow makes no update
      * (the loss scaler halves its scale: $lossScaler->skipped counts these), so the next step on the same batch has the same loss.
      */
@@ -151,7 +150,6 @@ final class Trainer
         $batch = array_map(fn($v) => $v instanceof Tensor ? $v : Buffer::fromString(pack('q*', ...$v))->view(DType::Int64, [count($v)]), $batch);
         if ($this->model instanceof CausalLM && !isset($batch['tokens'])) throw new \ValueError("A batch for a language model needs 'tokens' (its input)");
         if ($this->schedule) $this->optimizer->lr = $this->schedule->lr($this->steps);
-        $this->optimizer->lossDevice = $this->lastLoss?->wasRead() ? null : $this->queueDevice;   /* (a loop that reads each loss waits for each step: run it to its end, as a step always did) */
         $values = $this->values();
         /* the optimizer's step number counts the updates made: a step the loss scaler skipped made none (AdamW's bias correction: the first
          * update divides its moments by 1 - beta^1, however many steps overflowed before it) */

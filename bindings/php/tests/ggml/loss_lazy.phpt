@@ -64,7 +64,6 @@ echo "the error surfaces at ->value, naming the run: ", preg_match('/out of rang
 // in a fiber with a waiter, ->value suspends only that fiber
 Skein\setup_async(function ($stream) { Fiber::suspend($stream); });
 for ($i = 0; $i < 3; $i++) $t->step($batch)->value;
-$t->step($batch);   // (its loss is not read: the next step is queued)
 $pending = $t->step($batch);   // (not in a fiber: queued)
 $ticks = 0; $got = null;
 $a = new Fiber(function () use ($pending, &$got) { $got = $pending->value; });

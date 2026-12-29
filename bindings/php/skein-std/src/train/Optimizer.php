@@ -206,10 +206,15 @@ abstract class Optimizer
      */
     public function destinations(Graph $graph, array $values, array $state, array $also = []): array
     {
-        $loss = (new Buffer($graph->outputs['loss']->dtype->byteSize()))->view($graph->outputs['loss']->dtype, []);
-        /* a step on one device writes its loss there: a run whose results all stay on the device returns once queued (Skein\defer_runs()); a loss in
-         * host memory makes every step wait for it (Trainer sets lossDevice when its model runs on one device) */
-        $into = ['loss' => $this->lossDevice ? $loss->to($this->lossDevice) : $loss] + $also;
+        $loss = $this->spareLoss;   /* (the tensor of a loss that was read: the next step's is written there, as a device allocation costs more than the step's host work) */
+        $this->spareLoss = null;
+        if (!$loss) {
+            $loss = (new Buffer($graph->outputs['loss']->dtype->byteSize()))->view($graph->outputs['loss']->dtype, []);
+            /* a step on one device writes its loss there: a run whose results all stay on the device returns once queued (Skein\defer_runs()); a loss in
+             * host memory makes every step wait for it (Trainer sets lossDevice when its model runs on one device) */
+            if ($this->lossDevice) $loss = $loss->to($this->lossDevice);
+        }
+        $into = ['loss' => $loss] + $also;
         foreach ($values as $name => $v) {
             $into[$name] = $v;
             foreach ($this->slots() as $k) if (isset($state["$k.$name"])) $into["$k.$name"] = $state["$k.$name"];
@@ -218,8 +223,9 @@ abstract class Optimizer
         return $into;
     }
 
-    /** where the loss of a step is written (null: host memory; the step then runs to its end: Trainer sets it when its model runs on one device, and not for a step after one whose loss was read, which gains nothing from being queued) */
+    /** where the loss of a step is written (null: host memory; the step then waits for it) */
     public ?\Buffers\Device $lossDevice = null;
+    private ?\Buffers\Tensor $spareLoss = null;
 
     /**
      * Runs step $t (1, 2, ...) of $graph (graph()): writes the new parameters into the tensors of $values and the new state into those of $state
@@ -231,13 +237,12 @@ abstract class Optimizer
         $into = $this->destinations($graph, $values, $state, $also);
         $loss = $into['loss'];
         $finite = $into['finite'] ?? null;
-        $queue = $this->lossDevice !== null;   /* (no device for the loss: the step runs to its end, with the loss in host memory) */
-        $was = \Skein\defer_runs($queue);
+        $was = \Skein\defer_runs(true);
         try {
             ($this->project ?? \Skein\Project::default())->computeInto($graph, $into, array_intersect_key($values + $state + $data + $this->inputs($t), $graph->inputs));   /* (Parameters bind themselves: not inputs) */
         } finally { \Skein\defer_runs($was); }
         if ($finite && $this->lossScaler) $this->lossScaler->update($finite->value > 0);
-        return $queue ? new Loss($loss) : Loss::resolved((float)$loss->value);
+        return new Loss($loss, function ($t) { $this->spareLoss = $t; });
     }
 
     /**
