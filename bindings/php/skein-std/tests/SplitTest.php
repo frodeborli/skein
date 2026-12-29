@@ -126,7 +126,7 @@ t('split: training llama-tiny (AdamW with weight decay, clipping, warmup + cosin
         $g = $opt->graph($loss, $P->inputs);
         $vals = $P->values; $st = $opt->state($vals);
         $l = [];
-        for ($k = 0; $k < 30; $k++) { $opt->lr = $s->lr($k); $l[] = $opt->step($g, $vals, $st, $k + 1, $data); }
+        for ($k = 0; $k < 30; $k++) { $opt->lr = $s->lr($k); $l[] = $opt->step($g, $vals, $st, $k + 1, $data)->value; }
         return $l;
     };
     $runs = [];

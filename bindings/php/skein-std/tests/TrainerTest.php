@@ -33,7 +33,7 @@ t('Trainer with an Expression (a classifier of two moons built from layers, no l
     $t = new Trainer($m, loss: $loss, optimizer: new AdamW(lr: 0.05), backend: 'reference', project: P());
     check(array_keys($t->parameters) === ['l2.weight', 'l2.bias', 'l1.weight', 'l1.bias'], 'found by walking: ' . json_encode(array_keys($t->parameters)));
     $l = [];
-    for ($k = 0; $k < 150; $k++) $l[] = $t->step($data);
+    for ($k = 0; $k < 150; $k++) $l[] = $t->step($data)->value;
     check($l[149] < 0.1 * $l[0], 'loss ' . json_encode([$l[0], $l[149]]));
     $s = P()->compute($m, ['points' => $data['points']])->toArray();
     $right = 0;
@@ -43,7 +43,7 @@ t('Trainer with an Expression (a classifier of two moons built from layers, no l
     $t->save($tmp);
     $r = Trainer::resume($tmp, loss: $loss, model: $make(), backend: 'reference', project: P());
     array_map('unlink', glob("$tmp/*")); rmdir($tmp);
-    close([$r->step($data)], [$t->step($data)], 1e-6, 'the next step after resume()');
+    close([$r->step($data)->value], [$t->step($data)->value], 1e-6, 'the next step after resume()');
     /* layers not named and not held by properties: the outer one's by its properties, the one inside it by position (round 58: no "weight#2") */
     $u = new Trainer(new Skein\nn\Linear(16, 2, new Tanh(new Skein\nn\Linear(2, 16, 'points'))), loss: $loss, backend: 'reference', project: P());
     check(array_keys($u->parameters) === ['weight', 'bias', 'parameter.0', 'parameter.1'], json_encode(array_keys($u->parameters)));
@@ -83,16 +83,16 @@ t('Trainer (reference backend): the loss falls; save() and resume() continue wit
         schedule: Schedule::warmupCosine(lr: 1e-2, warmup: 2, steps: 20), backend: 'reference', project: P());
     check($t->precision === DType::Float32 && $t->lossScaler === null && $t->devices() === ['reference'], 'reference: Float32, no loss scaling');
     $l = [];
-    for ($k = 0; $k < 10; $k++) $l[] = $t->step($batch);
+    for ($k = 0; $k < 10; $k++) $l[] = $t->step($batch)->value;
     check($l[9] < 0.5 * $l[0] && $t->steps === 10, 'loss ' . json_encode($l));
     $tmp = sys_get_temp_dir() . '/trainer-test-' . getmypid();
     $t->save($tmp);
     $r = Trainer::resume($tmp, loss: trainer_loss(), schedule: Schedule::warmupCosine(lr: 1e-2, warmup: 2, steps: 20), backend: 'reference', project: P());
     array_map('unlink', glob("$tmp/*")); rmdir($tmp);
     check($r->steps === 10 && $r->optimizer instanceof AdamW && $r->optimizer->clipNorm === 1.0 && $r->optimizer->weightDecay === 1e-2, 'step and settings');
-    $a = $t->step($batch); $b = $r->step($batch);
+    $a = $t->step($batch)->value; $b = $r->step($batch)->value;
     close([$b], [$a], 1e-6, 'the next step on both');
-    $a = $t->step($batch); $b = $r->step($batch);
+    $a = $t->step($batch)->value; $b = $r->step($batch)->value;
     close([$b], [$a], 1e-6, 'and the one after (the optimizer state too)');
 });
 
@@ -102,16 +102,16 @@ t('Trainer: a step returns the loss before its update and changes the weights, s
     $snap = fn(Trainer $t) => array_map(fn($v) => $v->toArray(), $t->values());
     $t = new Trainer(load($dir), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-2), precision: DType::Float32, backend: 'reference', project: P());
     $w0 = $snap($t);
-    $l1 = $t->step($batch);
+    $l1 = $t->step($batch)->value;
     $w1 = $snap($t);
-    $l2 = $t->step($batch);
+    $l2 = $t->step($batch)->value;
     check($w1 !== $w0 && $l2 < $l1, "Float32: the weights change, the loss falls: $l1, $l2");
     $f16 = fn(float $scale) => new Trainer(load($dir), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-2), precision: DType::Float16, lossScaling: new LossScaler($scale), backend: 'reference', project: P());
     $a = $f16(2.0 ** 30);   /* (far too large: the first steps overflow) */
     $w = $snap($a);
     $losses = [];
     while ($a->lossScaler->skipped === count($losses) && count($losses) < 20) {
-        $losses[] = $a->step($batch);
+        $losses[] = $a->step($batch)->value;
         if ($a->lossScaler->skipped === count($losses)) check($snap($a) === $w, 'a skipped step leaves the weights');
     }
     $skipped = $a->lossScaler->skipped;
@@ -120,7 +120,7 @@ t('Trainer: a step returns the loss before its update and changes the weights, s
     $b = $f16($a->lossScaler->scale);   /* (the scale of $a's first update: the same gradients) */
     $b->step($batch);
     check($b->lossScaler->skipped === 0 && $snap($a) === $snap($b), "the first update after $skipped skipped steps is a first update");
-    check($a->step($batch) < $losses[0], 'and the loss falls');
+    check($a->step($batch)->value < $losses[0], 'and the loss falls');
 });
 
 t('Trainer: overrides by named argument (precision, lossScaling); a [B, T] batch; Float16 brings a loss scaler that survives resume()', function () {
@@ -132,7 +132,7 @@ t('Trainer: overrides by named argument (precision, lossScaling); a [B, T] batch
     check($t2->lossScaler === null, 'lossScaling: false');
     $batch = next_token_batch([[5, 17, 3, 42, 8], [99, 1, 23, 7, 64]]);
     $l = [];
-    for ($k = 0; $k < 8; $k++) $l[] = $t->step($batch);
+    for ($k = 0; $k < 8; $k++) $l[] = $t->step($batch)->value;
     check($l[7] < $l[0], 'Float16 [B, T]: ' . json_encode($l));
     $tmp = sys_get_temp_dir() . '/trainer-test-' . getmypid();
     $t->save($tmp);
@@ -147,7 +147,7 @@ t('Trainer (default: every ggml device, placed): the loss falls as on the refere
     $batch = next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 5, 17, 3, 42, 8, 99, 1, 23]);
     $t = new Trainer(load($dir), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-2, weightDecay: 1e-2, clipNorm: 1.0), project: P());
     $l = [];
-    for ($k = 0; $k < 20; $k++) $l[] = $t->step($batch);
+    for ($k = 0; $k < 20; $k++) $l[] = $t->step($batch)->value;
     check($l[19] < 0.2 * $l[0], $t->precision->name . ' on ' . implode(', ', $t->devices()) . ': ' . json_encode($l));
 });
 
@@ -157,7 +157,7 @@ t('Trainer: activation checkpointing (checkpointLayers): the same losses on and 
     $l = [];
     foreach ([false, true] as $ck) {
         $t = new Trainer(load($dir), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-2), backend: 'reference', checkpointLayers: $ck, project: P());
-        for ($k = 0; $k < 3; $k++) $l[(int)$ck][] = $t->step($batch);
+        for ($k = 0; $k < 3; $k++) $l[(int)$ck][] = $t->step($batch)->value;
         check($t->model->checkpointLayers === $ck, 'as asked');
     }
     close($l[1], $l[0], 1e-6, 'losses with and without');
@@ -192,14 +192,14 @@ t('Trainer (compiler round 9): a checkpointed step with the CPU listed beside a 
     putenv('SKEIN_TEST_KERNEL_COST=1000 1');
     // what the step's plan holds on the card alone, before any run measured it: state, the plan's own layout, the backend's workspace
     $one = new Trainer(load($dir), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-4), devices: ["ggml:$gpu[0]"], checkpointLayers: true, project: P());
-    $l1 = $one->step($batch);
+    $l1 = $one->step($batch)->value;
     $st = $one->placement()['stages'];
     check(count($st) === 1, 'one stage on the card alone: ' . count($st));
     $need = $st[0]['state'] + $st[0]['temporary_guess'] + $st[0]['workspace'];
     unset($one);
     // the same step with the CPU listed and a budget on the card a little above that: all of it on the card, the same loss
     $two = new Trainer(load($dir), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-4), devices: ["ggml:$gpu[0]" => (string)($need + (64 << 20)), 'ggml:ggml-cpu:0' => '32G'], checkpointLayers: true, project: P());
-    $l2 = $two->step($batch);
+    $l2 = $two->step($batch)->value;
     $p = $two->placement();
     $cpu = array_values(array_filter($p['stages'], fn($s) => $s['target'] !== "ggml:$gpu[0]"));
     putenv($was === false ? 'SKEIN_TEST_KERNEL_COST' : "SKEIN_TEST_KERNEL_COST=$was");
@@ -219,7 +219,7 @@ t('Trainer on one GPU (widen round 5): the Parameters and the optimizer\'s state
         $m = new Skein\nn\Linear(16, 2, new Tanh(new Skein\nn\Linear(2, 16, 'points', rng: $rng, name: 'l1')), rng: $rng, name: 'l2');
         $t = new Trainer($m, ...['loss' => fn($s, $b) => new CrossEntropy($s, $b['labels']), 'optimizer' => new AdamW(lr: 0.05), 'project' => P()]
             + ($where === 'reference' ? ['backend' => 'reference'] : ['devices' => ["ggml:$gpu[0]"]]));
-        for ($k = 0; $k < 5; $k++) $l[$where][] = $t->step($data);
+        for ($k = 0; $k < 5; $k++) $l[$where][] = $t->step($data)->value;
         if ($where === 'gpu') {
             check(!$host($t->values()), 'the Parameters in host memory: ' . json_encode($host($t->values())));
             check(!$host((fn() => $this->state)->call($t)), 'the state in host memory: ' . json_encode($host((fn() => $this->state)->call($t))));
@@ -311,11 +311,11 @@ t('Trainer::resume() on one GPU: the Parameters (or a CausalLM\'s weights) and t
     $d = Trainer::resume("$dir/lm", trainer_loss(), devices: ["ggml:$gpu[0]"], project: P());
     // the same run without resume(): $c goes on from the step it saved, $d resumed from it
     $ms = [];
-    for ($i = 0; $i < 6; $i++) { $t0 = hrtime(true); $d->step($batch); $ms[] = (hrtime(true) - $t0) / 1e6; }
+    for ($i = 0; $i < 6; $i++) { $t0 = hrtime(true); $d->step($batch)->value; $ms[] = (hrtime(true) - $t0) / 1e6; }
     for ($i = 0; $i < 6; $i++) $c->step($batch);
     // (llama-tiny's weights cost next to nothing to cross: by the measured rule they may stay on the host, or be made resident)
     check($share($d->values()) < 0.02, 'a CausalLM after resume() and six steps: the share of its weights in host memory ' . $share($d->values()) . ' (made on the device as a Trainer made them, not left in the checkpoint\'s host memory)');
-    check(abs((float)$d->lastLoss - (float)$c->lastLoss) <= 1e-3 * max(1.0, abs((float)$c->lastLoss)), 'a CausalLM after resume() and six steps: loss ' . json_encode($d->lastLoss) . ' against the run that was not resumed: ' . json_encode($c->lastLoss));
+    check(abs($d->lastLoss->value - $c->lastLoss->value) <= 1e-3 * max(1.0, abs($c->lastLoss->value)), 'a CausalLM after resume() and six steps: loss ' . json_encode($d->lastLoss->value) . ' against the run that was not resumed: ' . json_encode($c->lastLoss->value));
     // no step after the first steady one (the second) takes more than 4 times as long, plus 20 ms for the clock's noise: a tensor going up and down the link every step, or back again after being made resident, would show
     check(max(array_slice($ms, 2)) <= 4 * $ms[1] + 20, 'step times (ms) after resume(): ' . json_encode(array_map(fn($x) => round($x, 1), $ms)));
     array_map('unlink', array_filter(array_merge(glob("$dir/lm/*") ?: [], glob("$dir/*") ?: []), 'is_file'));
@@ -331,7 +331,7 @@ t('Trainer in Float16 on a GPU (widen round 6): activation checkpointing changes
         foreach ([false, true] as $ck) {
             $t = new Trainer(load(__DIR__ . '/data/llama-tiny'), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-2), precision: DType::Float16, devices: ["ggml:$gpu[0]"],
                 checkpointLayers: $ck, project: new Skein\Project(prefer: $prefer));
-            for ($k = 0; $k < 4; $k++) $l[(int)$ck][] = $t->step($data);
+            for ($k = 0; $k < 4; $k++) $l[(int)$ck][] = $t->step($data)->value;
         }
         close([$l[1][0]], [$l[0][0]], 1e-5, "prefer $prefer, the first step");
         close($l[1], $l[0], 5e-3, "prefer $prefer");
@@ -373,7 +373,7 @@ t('Trainer on ggml-cpu alone keeps a CausalLM\'s values and the optimizer\'s sta
     $state = (new ReflectionProperty(Trainer::class, 'state'))->getValue($t);
     $where = fn(array $ts) => array_keys(array_filter($ts, fn($v) => (Skein\resident($v) || !$v->buffer->device->hostAccessible) && $v->buffer->device->name !== 'ggml-cpu:0'));
     check(!$where($t->values()) && !$where($state), 'on a device: ' . implode(', ', array_slice(array_merge($where($t->values()), $where($state)), 0, 4)));
-    $loss = $t->step(next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 5]));
+    $loss = $t->step(next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 5]))->value;
     check(is_finite($loss) && !$where($t->values()), "loss $loss");
 });
 
@@ -412,7 +412,7 @@ t('Trainer (compiler round 2): BFloat16 fine-tuning on ggml-cuda with fusion int
             $order = []; $loss = [];
             for ($s = 0; $s < 100; $s++) {
                 if (count($order) < 4) { $p = range(0, count($rows) - 1); shuffle($p); $order = array_merge($order, $p); }
-                $loss[] = $t->step(next_token_batch(array_map(fn($k) => $rows[$k], array_splice($order, 0, 4))));
+                $loss[] = $t->step(next_token_batch(array_map(fn($k) => $rows[$k], array_splice($order, 0, 4))))->value;
             }
             return array_map(fn($c) => array_sum($c) / count($c), array_chunk($loss, 20));
         } finally { putenv($was === false ? 'SKEIN_FUSE' : "SKEIN_FUSE=$was"); putenv($wasm === false ? 'SKEIN_FUSE_MEASURE' : "SKEIN_FUSE_MEASURE=$wasm"); }

@@ -23,7 +23,7 @@ if ($kind === 'full') {
     $t = new Trainer(Skein\models\load($dir), loss: fn($o, $b) => new CrossEntropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-5),
         precision: $dtype, devices: $devices, backend: $backend === 'pjrt' ? 'pjrt' : null,
         checkpointLayers: ['on' => true, 'off' => false, 'auto' => null][$ckpt], settings: getenv('MATMUL') ? ['matmulPrecision' => getenv('MATMUL')] : []);
-    $step = fn() => $t->step($batch);
+    $step = fn() => $t->step($batch)->value;
 } else {
     $m = Skein\models\load($dir, $dtype);
     $lora = new Lora($m->weights, ['q_proj', 'v_proj'], rank: 8, alpha: 16.0);
@@ -38,7 +38,7 @@ if ($kind === 'full') {
     $g = $opt->graph(new CrossEntropy($logits, $targets, Reduction::Mean), $lora->inputs);
     [$values, $state] = [$lora->values, $opt->state($lora->values)];
     $n = 0;
-    $step = function () use ($opt, $g, &$values, &$state, &$n, $batch) { return $opt->step($g, $values, $state, ++$n, $batch); };
+    $step = function () use ($opt, $g, &$values, &$state, &$n, $batch) { return $opt->step($g, $values, $state, ++$n, $batch)->value; };
 }
 $t0 = microtime(true); $l0 = $step(); $first = microtime(true) - $t0;
 for ($i = 0; $i < 2; $i++) $step();   /* (warm) */

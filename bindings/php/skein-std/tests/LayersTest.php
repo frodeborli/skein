@@ -141,13 +141,13 @@ t('layers: Trainer::resume() gives the Parameters of a model built again the sav
     $ta->step($batch); $ta->step($batch);
     $dir = sys_get_temp_dir() . '/skein-modules-resume-' . getmypid();
     $ta->save($dir);
-    $want = $ta->step($batch);
+    $want = $ta->step($batch)->value;
     $b = new TorchCnn(new Rng(seed: 2));   // other starting weights: the checkpoint's must replace them
     $tb = Trainer::resume($dir, loss: $loss, model: $b, backend: 'reference', project: P());
     array_map('unlink', glob("$dir/*")); rmdir($dir);
     check($tb->model === $b && $tb->steps === 2, 'resumed at step 2 with the model given');
     check($b->layers[1]->num_batches_tracked->value->toArray() === 2, 'the step count of batch norm restored');
-    $got = $tb->step($batch);
+    $got = $tb->step($batch)->value;
     check($got === $want, "the third step's loss $got, without stopping $want");
     check($b->layers[1]->running_var->value->toArray() === $a->layers[1]->running_var->value->toArray(), 'the same running statistics');
 });
@@ -167,7 +167,7 @@ t('layers without an Rng draw from the library\'s generator: Skein\\seed(n) befo
     $loss = function () use ($batch) {
         Skein\seed(11);
         $net = new Dropout(0.5, new TorchCnn());
-        return (new Trainer($net, loss: fn($s, $b) => new CrossEntropy($s, $b['labels']), optimizer: new SGD(lr: 0.1), backend: 'reference', project: P()))->step($batch);
+        return (new Trainer($net, loss: fn($s, $b) => new CrossEntropy($s, $b['labels']), optimizer: new SGD(lr: 0.1), backend: 'reference', project: P()))->step($batch)->value;
     };
     check($loss() === $loss(), 'the same seed: the same dropout masks, the same loss');
 });
@@ -207,8 +207,8 @@ t('the glossary\'s rules (docs/glossary.md): a layer is an Expression with its o
     /* the glossary's MLP trains */
     $train = new Trainer($y, loss: fn($out, $batch) => new MseLoss($out, $batch['y']), optimizer: new AdamW(lr: 0.01), backend: 'reference', project: P());
     $target = Skein\nn\init\normal([4, 4], new Rng(seed: 4));
-    $first = $train->step(['x' => $data, 'y' => $target]);
-    for ($k = 0; $k < 30; $k++) $last = $train->step(['x' => $data, 'y' => $target]);
+    $first = $train->step(['x' => $data, 'y' => $target])->value;
+    for ($k = 0; $k < 30; $k++) $last = $train->step(['x' => $data, 'y' => $target])->value;
     check($last < 0.5 * $first, "loss $first -> $last");
 });
 

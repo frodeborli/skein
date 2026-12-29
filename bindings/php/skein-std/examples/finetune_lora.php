@@ -67,11 +67,11 @@ if ($start === 0) {   /* the base model's validation loss */
 for ($s = $start; $s < min($steps, $stop); $s++) {
     $opt->lr = $schedule->lr($s);
     $loss = $prefetch->step(fn($batch) => $opt->step($trainGraph, $values, $state, $s + 1, $batch->inputs));
-    $log->log($s + 1, ['loss' => $loss, 'lr' => $opt->lr]);
+    $log->log($s + 1, ['loss' => $loss->value, 'lr' => $opt->lr]);
     if (($s + 1) % 100 === 0 || $s + 1 === $steps) {
         $v = Skein\text\evaluate($valGraph, $valLoader, $values, $pjrt);
         $log->log($s + 1, ['val_loss' => $v['loss'], 'val_perplexity' => $v['perplexity']]);
-        printf("step %d: loss %.4f, validation loss %.4f, perplexity %.2f\n", $s + 1, $loss, $v['loss'], $v['perplexity']);
+        printf("step %d: loss %.4f, validation loss %.4f, perplexity %.2f\n", $s + 1, $loss->value, $v['loss'], $v['perplexity']);
         Checkpoint::save($values, "$out/checkpoint.safetensors", $s + 1, $state, null, $opt, loader: $prefetch->state(), policy: end($pjrt->stats($trainGraph)['plans'])['policy']);
     }
 }

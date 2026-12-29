@@ -33,7 +33,7 @@ foreach (['reference' => ['reference', []], 'highest' => ['pjrt', ['matmul_preci
         $g = $opt->graph($case === 'regression' ? $l1 : $l2, $pp);
         $vals = []; foreach ($names as $k) $vals[$k] = $t($d['init'][$k], $d['shapes'][$k]);
         $st = $opt->state($vals);
-        for ($s = 0; $s < $steps; $s++) $loss = $opt->step($g, $vals, $st, $s + 1, array_intersect_key($data, $g->inputs));
+        for ($s = 0; $s < $steps; $s++) $loss = $opt->step($g, $vals, $st, $s + 1, array_intersect_key($data, $g->inputs))->value;
         $final[$case] = $loss;
     }
     printf("skein %-8s regression %.3e  mlp %.4e\n", $label, $final['regression'], $final['mlp']);

@@ -27,7 +27,7 @@ $train = new Trainer($scores,
 
 for ($step = 1; $step <= 300; $step++) {
     $loss = $train->step($data);                           // the whole dataset is one batch here: 'points' fills the hole, 'labels' the loss's
-    if ($step % 50 === 0) printf("step %3d: loss %.4f\n", $step, $loss);
+    if ($step % 50 === 0) printf("step %3d: loss %.4f\n", $step, $loss->value);
 }
 
 // how many points the trained network puts on the right moon

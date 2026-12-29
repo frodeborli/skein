@@ -26,7 +26,7 @@ $train = new Trainer($model,
 // One batch: the input tokens and, shifted by one, the tokens the model should predict.
 $batch = next_token_batch([5, 17, 3, 42, 8, 99, 1, 23, 5, 17, 3, 42, 8, 99, 1, 23]);
 for ($k = 1; $k <= $steps; $k++) {
-    $l = $train->step($batch);
+    $l = $train->step($batch)->value;
     if ($k === 1 || $k % 10 === 0) printf("step %3d  loss %.4f\n", $k, $l);
 }
 printf("trained in %s on %s\n", $train->precision->name, implode(', ', $train->devices()));
@@ -35,6 +35,6 @@ printf("trained in %s on %s\n", $train->precision->name, implode(', ', $train->d
 $dir = sys_get_temp_dir() . '/train_tiny-' . getmypid();
 $train->save($dir);
 $again = Trainer::resume($dir, loss: $loss);
-printf("resumed at step %d: loss %.4f\n", $again->steps, $again->step($batch));
+printf("resumed at step %d: loss %.4f\n", $again->steps, $again->step($batch)->value);
 array_map('unlink', glob("$dir/*"));
 rmdir($dir);

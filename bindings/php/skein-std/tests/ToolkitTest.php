@@ -50,7 +50,7 @@ function toolkit_run(string $name, $opt, ?Schedule $s = null, int $accumulate = 
         $g = $opt->graph($loss, $p);
         for ($k = 0; $k < 15; $k++) {
             if ($s) $opt->lr = $s->lr($k);
-            $l[] = $opt->step($g, $vals, $st, $k + 1, $data);
+            $l[] = $opt->step($g, $vals, $st, $k + 1, $data)->value;
         }
     }
     return [$l, array_map(fn($t) => flat($t), $vals)];
@@ -169,7 +169,7 @@ function toolkit_resumable(string $backend, int $from, int $steps, ?string $resu
     $l = [];
     for ($k = $from; $k < $from + $steps; $k++) {
         $opt->lr = $s->lr($k);
-        $l[] = $opt->step($g, $vals, $st, $k + 1, $data);
+        $l[] = $opt->step($g, $vals, $st, $k + 1, $data)->value;
         $rng->advance();
     }
     if ($save) Skein\train\Checkpoint::save($vals, $save, $from + $steps, $st, $rng, $opt, policy: end($pr->stats($g)['plans'])['policy']);

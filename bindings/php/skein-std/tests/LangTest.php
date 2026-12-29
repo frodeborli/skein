@@ -15,7 +15,7 @@ function lang_losses(Skein\Expression $y, Buffers\Tensor $x, Buffers\Tensor $tar
 {
     $tr = new Trainer($y, loss: fn($out, $b) => new Mean(($out - $b['target']) * ($out - $b['target'])), optimizer: new AdamW(lr: 0.01), backend: 'reference', project: P());
     $l = [];
-    for ($i = 0; $i < $steps; $i++) $l[] = $tr->step(['x' => $x, 'target' => $target]);
+    for ($i = 0; $i < $steps; $i++) $l[] = $tr->step(['x' => $x, 'target' => $target])->value;
     return $l;
 }
 

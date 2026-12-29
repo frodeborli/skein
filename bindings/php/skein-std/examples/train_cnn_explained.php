@@ -60,7 +60,7 @@ $scores = new Affine($h, $p['fc.weight'], $p['fc.bias']);                       
 $train = new Trainer($scores, loss: fn($scores, $b) => new CrossEntropy($scores, $b['labels']), optimizer: new AdamW(lr: 0.01));
 for ($step = 1; $step <= 60; $step++) {
     $loss = $train->step($batch);
-    if ($step % 20 === 0) printf("step %2d: loss %.4f\n", $step, $loss);
+    if ($step % 20 === 0) printf("step %2d: loss %.4f\n", $step, $loss->value);
 }
 
 // not training: batch norm with its running statistics, no dropout

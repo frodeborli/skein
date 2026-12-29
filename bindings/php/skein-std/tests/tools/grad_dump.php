@@ -148,7 +148,7 @@ foreach (['llama-tiny', 'qwen3_5-tiny'] as $model) {
             $opt->project = $pr;
             $tg = $opt->graph($loss, $P->inputs);
             $vals = $P->values; $state = $opt->state($vals);
-            for ($s = 1; $s <= 50; $s++) $curve[] = $opt->step($tg, $vals, $state, $s, $data);
+            for ($s = 1; $s <= 50; $s++) $curve[] = $opt->step($tg, $vals, $state, $s, $data)->value;
             $mt['curve'] = json_encode($curve);
         }
         write_safetensors("$out/$model.$backend.safetensors", $r, ['tokens' => json_encode($tokens), 'ms' => sprintf('%.1f', $ms)] + $mt);

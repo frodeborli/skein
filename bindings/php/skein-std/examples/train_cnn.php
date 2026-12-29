@@ -57,7 +57,7 @@ $net = new Net(new Input('images', DType::Float32, [64, 1, 8, 8]));
 $train = new Trainer($net, loss: fn($scores, $b) => new CrossEntropy($scores, $b['labels']), optimizer: new AdamW(lr: 0.01));
 for ($step = 1; $step <= 60; $step++) {
     $loss = $train->step($batch);   // 'images' fills the network's hole, 'labels' is the loss's
-    if ($step % 20 === 0) printf("step %2d: loss %.4f\n", $step, $loss);
+    if ($step % 20 === 0) printf("step %2d: loss %.4f\n", $step, $loss->value);
 }
 
 // not training: batch norm with its running statistics, no dropout

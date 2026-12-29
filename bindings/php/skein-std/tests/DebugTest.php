@@ -23,7 +23,7 @@ t('debugging: the models label their places (layer.<l>.<what>, embed, norm, logi
         }
         $vals = $P->values; $st = $opt->state($vals);
         Skein\eager($eager);
-        try { $l = []; for ($s = 1; $s <= 2; $s++) $l[] = $opt->step($g, $vals, $st, $s, $data); } finally { Skein\eager(false); }
+        try { $l = []; for ($s = 1; $s <= 2; $s++) $l[] = $opt->step($g, $vals, $st, $s, $data)->value; } finally { Skein\eager(false); }
         $runs[] = $l;
     }
     check($runs[0] === $runs[1], 'eager ' . json_encode($runs[1]) . ' compiled ' . json_encode($runs[0]));

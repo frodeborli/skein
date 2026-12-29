@@ -48,7 +48,7 @@ for ($s = 0; $s < $steps; $s++) {
     if ($s === 1) $tc = microtime(true) - $start;   // (the first step: compile and upload)
     if ($s === 10) $t0 = microtime(true);
     $x = array_slice($ids, $s * $T, $T + 1);
-    $losses[] = $opt->step($g, $vals, $st, $s + 1, ['tokens' => $i64(array_slice($x, 0, $T)), 'targets' => $i64(array_slice($x, 1))]);
+    $losses[] = $opt->step($g, $vals, $st, $s + 1, ['tokens' => $i64(array_slice($x, 0, $T)), 'targets' => $i64(array_slice($x, 1))])->value;
     if ($s % 50 === 0) fprintf(STDERR, "step %d loss %.4f\n", $s, $losses[$s]);
 }
 $tps = ($steps - 10) * $T / (microtime(true) - $t0);

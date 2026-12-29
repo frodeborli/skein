@@ -55,8 +55,8 @@ final class Trainer
     /** how $precision was chosen, a line of placement()'s 'explain': given, measured on a device (and its products' speeds) or taken from the cache of an earlier measurement, recorded in a checkpoint */
     private string $precisionWhy;
     public readonly ?LossScaler $lossScaler;
-    /** the loss of the last step */
-    public ?float $lastLoss = null;
+    /** the loss of the last step (lazy: ->value waits for it) */
+    public ?Loss $lastLoss = null;
 
     /** @var array<string, Tensor> the optimizer's state ("<slot>.<name>") */
     private array $state;
@@ -133,16 +133,19 @@ final class Trainer
             $b1 === 'pjrt' && $d1 !== null => new \Skein\pjrt\Device($d1),
             default => null,
         };
+        $this->optimizer->lossDevice = $dev;
         $this->model = $model instanceof CausalLM ? $model->trainable($this->precision, project: $dev ? new \Skein\Project(["$b1:$d1"]) : null) : $model;
         $this->state = $this->optimizer->state($this->values());
     }
 
     /**
-     * One training step on $batch (name => Tensor, or a list of ints for an Int64 vector): the loss before the update. A CausalLM reads 'tokens'
+     * One training step on $batch (name => Tensor, or a list of ints for an Int64 vector): returns the loss before the update as a lazy Loss. The
+     * step returns once its work is queued on the device, so the next batch can be prepared while it computes; ->value is the sync point (PyTorch's
+     * loss.item()): it waits for the step and keeps the number, and raises a device error of the step. A CausalLM reads 'tokens'
      * ([T] or [B, T]); an Expression its holes; the other entries are for the loss. In Float16, a step whose gradients overflow makes no update
      * (the loss scaler halves its scale: $lossScaler->skipped counts these), so the next step on the same batch has the same loss.
      */
-    public function step(array $batch): float
+    public function step(array $batch): Loss
     {
         $batch = array_map(fn($v) => $v instanceof Tensor ? $v : Buffer::fromString(pack('q*', ...$v))->view(DType::Int64, [count($v)]), $batch);
         if ($this->model instanceof CausalLM && !isset($batch['tokens'])) throw new \ValueError("A batch for a language model needs 'tokens' (its input)");

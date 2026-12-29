@@ -97,7 +97,7 @@ t('activation checkpointing saves memory on ggml (round 43): a 12-layer llama at
     try {
         foreach ([false, true] as $ck) {
             $t = new Trainer(load($dir), loss: fn($o, $b) => new CrossEntropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-3), devices: ['ggml:ggml-cpu:0' => '16G'], checkpointLayers: $ck, project: P());   // (a map: a placement, which gives the estimate)
-            $loss = $t->step(next_token_batch($row));
+            $loss = $t->step(next_token_batch($row))->value;
             $p = $t->placement();
             foreach ($p['beyond_estimate'] as $dev => $b) check($b === 0, sprintf('checkpointing %s: %s needed %d bytes more than estimated', $ck ? 'on' : 'off', $dev, $b));
             foreach (estimate_and_measured($p) as $dev => $x) {   /* (widen round 14) the estimate an upper bound, and not more than twice what is held: the memory gate's 0.5 .. 1 */
@@ -114,7 +114,7 @@ t('activation checkpointing saves memory on ggml (round 43): a 12-layer llama at
         $base = $off['workspace'] + $off['stable'];
         $mk = fn($cap) => new Trainer(load($dir), loss: fn($o, $b) => new CrossEntropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-3), devices: ['ggml:ggml-cpu:0' => (int)$cap], project: new Skein\Project(prefer: 'accuracy'));
         $t = $mk($base + ($off['temporary_guess'] + $on['temporary_guess']) / 2);
-        $loss = $t->step(next_token_batch($row));
+        $loss = $t->step(next_token_batch($row))->value;
         $why = implode("\n", $t->placement()['explain']);
         check($t->model->checkpointLayers && is_finite($loss), "automatic: $why");
         check(preg_match('/without it the step\'s temporary memory goes over the devices\' limits, with it it does not\. It computes the 12 layers again in the backward pass: about \d+% more compute per step, and saves about [\d.]+ GB/', $why) === 1, $why);
@@ -356,7 +356,7 @@ t('training over two devices (compiler round 16): the optimizer\'s state lives w
     $two = $mk(["ggml:$gpu[0]", 'ggml:ggml-cpu:0'], ['pins' => ['adamw' => 'ggml:ggml-cpu:0', 'matmul' => "ggml:$gpu[0]"]]);
     $b = next_token_batch($row);
     for ($s = 0; $s < 3; $s++) {
-        [$l1, $l2] = [$one->step($b), $two->step($b)];
+        [$l1, $l2] = [$one->step($b)->value, $two->step($b)->value];
         check(abs($l1 - $l2) <= 2e-3 * max(1.0, abs($l1)), "step $s: the loss over two devices $l2, on one $l1");
     }
     $p = $two->placement();

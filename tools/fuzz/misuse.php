@@ -487,18 +487,18 @@ function misuse_cases(string $set): array
     $pts = fn(array $shape, string $kind = 'n') => make_input(['dtype' => 'Float32', 'shape' => $shape, 'kind' => $kind]);
     $lab = fn(array $vals) => Buffer::fromString(pack('q*', ...$vals))->view(DType::Int64, [count($vals)]);
     $tr = [
-        ['a batch as it should be', 'value', fn($t) => [$trainer($t)->step(['points' => $pts([4, 2]), 'labels' => $lab([0, 1, 1, 0])])]],
-        ['points [4, 3] (the wrong width)', 'throw', fn($t) => [$trainer($t)->step(['points' => $pts([4, 3]), 'labels' => $lab([0, 1, 1, 0])])]],
-        ['labels of another count', 'throw', fn($t) => [$trainer($t)->step(['points' => $pts([4, 2]), 'labels' => $lab([0, 1])])]],
-        ['labels Float32', 'value', fn($t) => [$trainer($t)->step(['points' => $pts([4, 2]), 'labels' => $pts([4])])]],
-        ['labels missing', 'throw', fn($t) => [$trainer($t)->step(['points' => $pts([4, 2])])]],
-        ['an empty batch', 'value', fn($t) => [$trainer($t)->step(['points' => $pts([0, 2]), 'labels' => $lab([])])]],
-        ['NaN points', 'value', fn($t) => [$trainer($t)->step(['points' => $pts([4, 2], 'nonfinite'), 'labels' => $lab([0, 1, 1, 0])])]],
-        ['labels out of range (7 of 2 classes)', 'throw', fn($t) => [$trainer($t)->step(['points' => $pts([4, 2]), 'labels' => $lab([0, 7, 1, 0])])]],
-        ['labels -1', 'value', fn($t) => [$trainer($t)->step(['points' => $pts([4, 2]), 'labels' => $lab([0, -1, 1, 0])])]],
-        ['points rank 7', 'throw', fn($t) => [$trainer($t)->step(['points' => $pts([1, 1, 1, 1, 1, 4, 2]), 'labels' => $lab([0, 1, 1, 0])])]],
-        ['points a string', 'throw', fn($t) => [$trainer($t)->step(['points' => 'abc', 'labels' => $lab([0, 1, 1, 0])])]],
-        ['a batch of 2^40 points (broadcast view)', 'throw', fn($t) => [$trainer($t)->step(['points' => Buffer::fromString(pack('g*', 1, 2))->view(DType::Float32, [1 << 40, 2], [0, 1]), 'labels' => $lab([0])])]],
+        ['a batch as it should be', 'value', fn($t) => [$trainer($t)->step(['points' => $pts([4, 2]), 'labels' => $lab([0, 1, 1, 0])])->value]],
+        ['points [4, 3] (the wrong width)', 'throw', fn($t) => [$trainer($t)->step(['points' => $pts([4, 3]), 'labels' => $lab([0, 1, 1, 0])])->value]],
+        ['labels of another count', 'throw', fn($t) => [$trainer($t)->step(['points' => $pts([4, 2]), 'labels' => $lab([0, 1])])->value]],
+        ['labels Float32', 'value', fn($t) => [$trainer($t)->step(['points' => $pts([4, 2]), 'labels' => $pts([4])])->value]],
+        ['labels missing', 'throw', fn($t) => [$trainer($t)->step(['points' => $pts([4, 2])])->value]],
+        ['an empty batch', 'value', fn($t) => [$trainer($t)->step(['points' => $pts([0, 2]), 'labels' => $lab([])])->value]],
+        ['NaN points', 'value', fn($t) => [$trainer($t)->step(['points' => $pts([4, 2], 'nonfinite'), 'labels' => $lab([0, 1, 1, 0])])->value]],
+        ['labels out of range (7 of 2 classes)', 'throw', fn($t) => [$trainer($t)->step(['points' => $pts([4, 2]), 'labels' => $lab([0, 7, 1, 0])])->value]],
+        ['labels -1', 'value', fn($t) => [$trainer($t)->step(['points' => $pts([4, 2]), 'labels' => $lab([0, -1, 1, 0])])->value]],
+        ['points rank 7', 'throw', fn($t) => [$trainer($t)->step(['points' => $pts([1, 1, 1, 1, 1, 4, 2]), 'labels' => $lab([0, 1, 1, 0])])->value]],
+        ['points a string', 'throw', fn($t) => [$trainer($t)->step(['points' => 'abc', 'labels' => $lab([0, 1, 1, 0])])->value]],
+        ['a batch of 2^40 points (broadcast view)', 'throw', fn($t) => [$trainer($t)->step(['points' => Buffer::fromString(pack('g*', 1, 2))->view(DType::Float32, [1 << 40, 2], [0, 1]), 'labels' => $lab([0])])->value]],
     ];
     foreach ($tr as [$label, $exp, $run]) $add('trainer', "Trainer::step(): $label", $exp, $run);
 

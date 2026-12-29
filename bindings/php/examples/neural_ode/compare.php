@@ -81,7 +81,7 @@ $losses = [];
 $t0 = microtime(true);
 for ($i = 0; $i < $iters; $i++) {
     if ($i === 1) $t1 = microtime(true);
-    $losses[] = $opt->step($step, $values, $state, $i + 1, $batch($i));
+    $losses[] = $opt->step($step, $values, $state, $i + 1, $batch($i))->value;
 }
 $t2 = microtime(true);
 $tl = $flat($ref['train_loss']);

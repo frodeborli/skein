@@ -539,6 +539,8 @@ $train = new Trainer($y, loss: fn($out, $batch) => new MseLoss($out, $batch['y']
 for ($step = 0; $step < 100; $step++) $loss = $train->step(['x' => $data, 'y' => $target]);
 ```
 
+`step()` returns a lazy `Skein\train\Loss`, as a PyTorch loss is: it returns once the step's work is queued on the device, so the next batch can be made while the device computes. Reading `$loss->value` (a float; `echo $loss` too) is the sync point, as `loss.item()` is in PyTorch: it waits for that step, once. Inside a fiber with `Skein\setup_async()` the wait suspends only that fiber. `$loss->isReady()` never waits. A device error of the step (an index out of range) is raised at `->value` or at the next step, naming the step. Read the loss only when you need the number (every N steps), not after every step.
+
 The Trainer finds the Parameters by walking the Expression and updates the trainable ones. A batch fills the model's holes by name (`x`); its other entries are Inputs of the loss (`$batch['y']`). A network of its own is a class that extends Expression: its constructor builds the layers on its input and passes the last to `parent::__construct()` (`examples/train_cnn.php`). Keep the layers in properties and their Parameters are named as PyTorch names them (`$this->conv1`: `conv1.weight`):
 
 ```php

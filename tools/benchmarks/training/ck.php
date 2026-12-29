@@ -22,7 +22,7 @@ $where = function () use ($t) {
 };
 echo "before: ", $where(), "\n";
 for ($s = 0; $s < $steps; $s++) {
-    $t0 = hrtime(true); $loss = $t->step($b); $dt = (hrtime(true) - $t0) / 1e9;
+    $t0 = hrtime(true); $loss = $t->step($b)->value; $dt = (hrtime(true) - $t0) / 1e9;
     printf("step %d: %.3f s, loss %.4f\n", $s, $dt, $loss); if (getenv("CM")) { fflush(STDOUT); shell_exec("kill -USR1 " . getmypid()); usleep(200000); }
     if ($s == 0 || $s == $steps - 1) {
         $p = $t->placement();

@@ -206,7 +206,10 @@ abstract class Optimizer
      */
     public function destinations(Graph $graph, array $values, array $state, array $also = []): array
     {
-        $into = ['loss' => (new Buffer($graph->outputs['loss']->dtype->byteSize()))->view($graph->outputs['loss']->dtype, [])] + $also;
+        $loss = (new Buffer($graph->outputs['loss']->dtype->byteSize()))->view($graph->outputs['loss']->dtype, []);
+        /* a step on one device writes its loss there: a run whose results all stay on the device returns once queued (Skein\defer_runs()); a loss in
+         * host memory makes every step wait for it (Trainer sets lossDevice when its model runs on one device) */
+        $into = ['loss' => $this->lossDevice ? $loss->to($this->lossDevice) : $loss] + $also;
         foreach ($values as $name => $v) {
             $into[$name] = $v;
             foreach ($this->slots() as $k) if (isset($state["$k.$name"])) $into["$k.$name"] = $state["$k.$name"];
@@ -215,19 +218,25 @@ abstract class Optimizer
         return $into;
     }
 
+    /** where the loss of a step is written (null: host memory; the step then waits for it) */
+    public ?\Buffers\Device $lossDevice = null;
+
     /**
      * Runs step $t (1, 2, ...) of $graph (graph()): writes the new parameters into the tensors of $values and the new state into those of $state
      * (computeInto: in place, so a backend may update them in their own memory), and the outputs $also of graph() into the tensors of $also (name
-     * => Tensor); returns the loss (before the update).
+     * => Tensor); returns the loss (before the update) as a lazy Loss: the step is queued on the device (Skein\defer_runs()) and returns, Loss::$value waits for it.
      */
-    public function step(Graph $graph, array $values, array $state, int $t, array $data, array $also = []): float
+    public function step(Graph $graph, array $values, array $state, int $t, array $data, array $also = []): Loss
     {
         $into = $this->destinations($graph, $values, $state, $also);
         $loss = $into['loss'];
         $finite = $into['finite'] ?? null;
-        ($this->project ?? \Skein\Project::default())->computeInto($graph, $into, array_intersect_key($values + $state + $data + $this->inputs($t), $graph->inputs));   /* (Parameters bind themselves: not inputs) */
+        $was = \Skein\defer_runs(true);
+        try {
+            ($this->project ?? \Skein\Project::default())->computeInto($graph, $into, array_intersect_key($values + $state + $data + $this->inputs($t), $graph->inputs));   /* (Parameters bind themselves: not inputs) */
+        } finally { \Skein\defer_runs($was); }
         if ($finite && $this->lossScaler) $this->lossScaler->update($finite->value > 0);
-        return (float)$loss->value;
+        return new Loss($loss);
     }
 
     /**

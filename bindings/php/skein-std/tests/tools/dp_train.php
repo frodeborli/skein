@@ -36,7 +36,7 @@ $run = function (?string $mesh) use ($dir, $steps, $B, $T, $data, $i64, $dev) {
     $vals = $P->values; $st = $opt->state($vals);
     $l = []; $t0 = microtime(true);
     foreach ($data as $s => $rows) {
-        $l[] = $opt->step($g, $vals, $st, $s + 1, ['tokens' => $i64(array_map(fn($r) => array_slice($r, 0, $T), $rows)), 'targets' => $i64(array_map(fn($r) => array_slice($r, 1), $rows))]);
+        $l[] = $opt->step($g, $vals, $st, $s + 1, ['tokens' => $i64(array_map(fn($r) => array_slice($r, 0, $T), $rows)), 'targets' => $i64(array_map(fn($r) => array_slice($r, 1), $rows))])->value;
     }
     return [$l, microtime(true) - $t0, $pr->stats($g)['plans'][0]['backend_info']['partitions'] ?? 1];
 };

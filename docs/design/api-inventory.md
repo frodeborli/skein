@@ -118,6 +118,7 @@ carries the review's flags (`tools/api-inventory-flags.php`), marked **Flag:**. 
 | `Skein\devices_fingerprint(): string` | The identity of the devices of all loaded backends: a device profile (bin/skein-profile) carries it and is stale when it differs. | ext |
 | `Skein\eager(string\|bool\|null $backend = 'reference', array $inputs = [], array $options = []): string\|false` | Eager mode (debugging): Graph::compute() and computeInto() run one operation at a time on $backend (default 'reference'; false: off) with the same meaning, and an expression whose inputs have values ($inputs: name => Tensor; without inpu... **Flag:** see Graph::eager(); string\|bool\|null $backend: three kinds in one parameter; returns string\|false; a backend string and options outside a Project (ledger row 140: the Project is the one place for devices and settings) | ext |
 | `Skein\grad(Buffers\Tensor\|Expression $y, array $wrt, Buffers\Tensor\|Expression\|null $seed = null): array` | Reverse-mode gradients: for each value of $wrt (inputs, tensors or expressions), the gradient of $y (floating point) with respect to it, an Expression over the same inputs and tensors (keys kept). | ext |
+| `Skein\is_ready(Buffers\Tensor $t): bool` | Whether the deferred runs (defer_runs()) that write $t are done: never waits. | ext |
 | `Skein\load(string $path, array $options = []): Graph` | Tensors and models from files (libskein reads them; no other library): an .npy file, an .npz archive (stored or deflated), a .safetensors file, a model.safetensors.index.json or a directory of safetensors; the result is a Graph without i... | ext |
 | `Skein\op_schema(string $name): array` | An operation's schema: ["name", "doc", "operands" => [["name", "dtype", "optional"]...], "attributes" => [["name", "kind", "doc", "required"]...], "outputs", "contract" (the numerical contract: "exact", or the tolerance a backend's kerne... | ext |
 | `Skein\quantize_blocks(Buffers\Tensor $x, string $format): Buffers\Tensor` | The blocks of $x (a host Float32 Tensor, contiguous, its last dimension whole blocks: 32 for "q8_0" and "q5_0", 256 for "q4_k") in a GGUF format: the bytes llama.cpp's quantize_row_q8_0_ref, quantize_row_q5_0_ref and quantize_row_q4_K_re... | ext |
@@ -3153,6 +3154,15 @@ LoRA adapters (Hu et al.; PEFT's definition, dropout 0): the product y = x W^T o
 | method | `__invoke(Buffers\Tensor\|Expression $x, string $module, Expression $y, ?Closure $row = null): Expression` | The adapted product of the module (CausalLM::$adapter). |
 | method | `merged(array $values): array` | The adapted base weights, W + B A * alpha / r (in W's dtype), computed on the host from $values: name => Tensor, for a model without the adapter (Weights::withTensors()). |
 
+### final class `Loss`
+
+The loss of a training step, lazy as a PyTorch loss is: ->value (float) waits for the step once and keeps the number (Skein\ready(): in a fiber with a waiter only that fiber waits); isReady(): bool never waits; __toString() gives the value.
+
+| kind | signature | note |
+|---|---|---|
+| method | `isReady(): bool` | whether the step is done: ->value then does not wait |
+| property | `float $value` | the loss before the update (waits for the step) |
+
 ### final class `LossScaler`
 
 Dynamic loss scaling for training in Float16 (torch.amp.GradScaler's rule): the loss is multiplied by $scale before the gradients are taken, so that small gradients do not underflow Float16, and the gradients are divided by it again befo... *(std: src/train/LossScaler.php)*
@@ -3194,7 +3204,7 @@ An optimizer as part of a training-step graph: the update of every parameter wri
 | method | `gradients(Expression $loss, array $params): Graph` | Gradient accumulation, the first graph: "loss" and "grad.<name>" = its input "grad.<name>" + this micro-batch's gradient (run it into the accumulators: stepAccumulated()). |
 | method | `apply(array $params): Graph` | Gradient accumulation, the second graph: the update from the accumulated gradients divided by their count ("<prefix>.accumulated") |
 | method | `state(array $values): array` | zeros for the state of the parameters' values |
-| method | `step(Graph $graph, array $values, array $state, int $t, array $data, array $also = []): float` | Runs step $t (1, 2, ...) of $graph (graph()): writes the new parameters into the tensors of $values and the new state into those of $state (computeInto: in place, so a backend may update them in their own memory), and the outputs $also o... |
+| method | `step(Graph $graph, array $values, array $state, int $t, array $data, array $also = []): Loss` | Runs step $t (1, 2, ...) of $graph (graph()): writes the new parameters into the tensors of $values and the new state into those of $state (computeInto: in place, so a backend may update them in their own memory), and the outputs $also o... |
 | method | `stepAccumulated(Graph $gradients, Graph $apply, array $values, array $state, int $t, array $batches): float` | Step $t with gradient accumulation: the gradients of every micro-batch ($batches: a list of data arrays) added up (gradients()), then the update of their mean (apply()). |
 
 ### class `Parameters` extends `safetensors\Weights`
@@ -3279,13 +3289,13 @@ Trains a model: one call of step() per batch. *(std: src/train/Trainer.php)*
 | property | `int $steps` | steps done so far |
 | property | `readonly Buffers\DType $precision` | the dtype a CausalLM computes in (an Expression: Float32 unless given; its Parameters decide) |
 | property | `readonly ?train\LossScaler $lossScaler` | — |
-| property | `?float $lastLoss` | the loss of the last step |
+| property | `?Loss $lastLoss` | the loss of the last step (lazy: ->value waits for it) |
 | property | `readonly Project $project` | the runtime of the steps |
 | property | `readonly train\Optimizer $optimizer` | — |
 | property | `readonly ?train\Schedule $schedule` | — |
 | property | `readonly ?bool $checkpointLayers` | — |
 | method | `__construct(models\CausalLM\|Expression\|Graph $model, Closure $loss, train\Optimizer $optimizer = \Skein\train\AdamW::__set_state(array( 'project' => NULL, 'clipNorm' => NULL, 'lossScaler' => NULL, 'hyperInputs' => [], 'stateInputs' => [], 'lr' => 0.001, 'beta1' => 0.9, 'beta2' => 0.999, 'eps' => 1.0E-8, 'weightDecay' => 0.01, )), ?train\Schedule $schedule = null, ?Buffers\DType $precision = null, train\LossScaler\|bool\|null $lossScaling = null, ?array $devices = null, ?string $backend = null, array $options = [], ?bool $checkpointLayers = null, ?Project $project = null, array $settings = [])` | — **Flag:** a default optimizer object as a parameter default; ?array $devices, ?string $backend: a backend string and options outside a Project (ledger row 140: the Project is the one place for devices and settings) |
-| method | `step(array $batch): float` | One training step on $batch (name => Tensor, or a list of ints for an Int64 vector): the loss before the update. |
+| method | `step(array $batch): Loss` | One training step on $batch (name => Tensor, or a list of ints for an Int64 vector): returns the loss before the update as a lazy Loss, once the step's work is queued; ->value is the sync point (loss.item()). |
 | method | `placement(): array` | Where the last step ran and why, as Project::placement() gives it: 'explain' is the plan in plain words (which device does the main work, which weights, tables or optimizer state live on another device and what moves between them), 'stag... |
 | method | `devices(): array` | the devices the training runs on ("ggml-cuda:0", ...; "reference" for the reference backend) |
 | method | `values(): array` | the values being trained, by name |

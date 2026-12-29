@@ -242,7 +242,7 @@ foreach (array_keys(fam_ref()) as $fam) {
             $batch = array_map('fam_tensor', $ref['batch']);
             $t = new Trainer($model, loss: $loss, optimizer: new SGD(lr: fam_ref()['lr']), backend: $backend, options: $options, project: P());
             $losses = [];
-            for ($s = 0; $s < fam_ref()['steps']; $s++) $losses[] = $t->step($batch);
+            for ($s = 0; $s < fam_ref()['steps']; $s++) $losses[] = $t->step($batch)->value;
             if ($dump = getenv('FAM_LOSSES')) file_put_contents($dump, json_encode([$fam, $label, $losses]) . "\n", FILE_APPEND);   /* (to compare with another build) */
             $d = fam_diff($losses, $ref['losses']);
             check($d < 1e-3, sprintf('%s on %s: losses %s, torch %s (%.2g)', $fam, $label, json_encode($losses), json_encode($ref['losses']), $d));
@@ -274,7 +274,7 @@ t('BF16 autocast, the default (widen round 14, Frode\'s decision; an opt-in in r
         [$model, $loss] = fam_model('cnn');
         $batch = array_map('fam_tensor', fam_ref()['cnn']['batch']);
         $t = new Trainer($model, loss: $loss, optimizer: new AdamW(lr: 1e-2), backend: 'ggml', options: ['device' => 'ggml-cuda:0'], project: new Skein\Project(), settings: $settings);
-        for ($s = 0; $s < 30; $s++) $runs[$label][] = $t->step($batch);
+        for ($s = 0; $s < 30; $s++) $runs[$label][] = $t->step($batch)->value;
         $conv[$label] = $bf16($t);
     }
     check($conv['default'] > 0 && $conv['high'] === 0, 'convolutions with BFloat16 operands: ' . json_encode($conv));
@@ -324,7 +324,7 @@ t('autocast (compiler 4): the loss curve of a training step at the default preci
         $batch = array_map('fam_tensor', fam_ref()[$fam]['batch']);
         $t = new Trainer($model, loss: $loss, optimizer: new AdamW(lr: $ref['lr']), backend: 'ggml', options: ['device' => 'ggml-cuda:0'], project: new Skein\Project());
         $got = [];
-        for ($s = 0; $s < $ref['steps']; $s++) $got[] = $t->step($batch);
+        for ($s = 0; $s < $ref['steps']; $s++) $got[] = $t->step($batch)->value;
         [$f32, $b16] = [$ref[$fam]['float32'], $ref[$fam]['bfloat16']];
         $noise = 0.0; $d = 0.0;
         foreach ($f32 as $i => $v) { $noise = max($noise, abs($b16[$i] - $v) / $f32[0]); $d = max($d, abs($got[$i] - $v) / $f32[0]); }
@@ -345,7 +345,7 @@ t('BF16 autocast, the default, on a small LLM (widen round 14): SmolLM2-135M (SM
     foreach (['default' => [], 'high' => ['matmulPrecision' => 'high']] as $label => $settings) {
         $t = new Trainer(Skein\models\load($dir), loss: fn($o, $b) => new Skein\CrossEntropy($o['logits'], $b['targets']), optimizer: new AdamW(lr: 1e-4),
             precision: DType::Float32, devices: ['ggml:ggml-cuda:0'], settings: $settings);
-        for ($s = 0; $s < 12; $s++) $runs[$label][] = $t->step($batch);
+        for ($s = 0; $s < 12; $s++) $runs[$label][] = $t->step($batch)->value;
         $n = 0;   /* (widen round 14) the plan's products of a weight the optimizer updates, read as its BFloat16 copy */
         $pl = $t->project->stats((fn() => end($this->graphs))->call($t));
         array_walk_recursive($pl, function ($v, $k) use (&$n) { if ($k === 'matmul_bf16_weights') $n += $v; });
@@ -403,7 +403,7 @@ t('a VAE drawing its noise in the graph (an Rng): the same seed gives the same l
             [$model, $loss] = fam_model('vae', $rng->normal([8, 4]));
             $t = new Trainer($model, loss: $loss, optimizer: new SGD(lr: 0.0), backend: $backend, options: $options, project: P());   // (no update: the losses differ only by the noise)
             $l = [];
-            for ($s = 0; $s < 3; $s++) $l[] = $t->step(['x' => fam_tensor($ref['batch']['x'])]);
+            for ($s = 0; $s < 3; $s++) $l[] = $t->step(['x' => fam_tensor($ref['batch']['x'])])->value;
             $runs[] = $l;
             check($rng->offset > 0, 'the offset moved');
         }
@@ -424,15 +424,15 @@ t('a model\'s Parameters that are not trained in a checkpoint: the CNN (batch no
             [$m, $loss] = $model();
             $whole = new Trainer($m, loss: $loss, optimizer: new SGD(lr: 0.05), backend: 'reference', project: P());
             $want = [];
-            for ($s = 0; $s < 4; $s++) $want[] = $whole->step($batch);
+            for ($s = 0; $s < 4; $s++) $want[] = $whole->step($batch)->value;
             [$m, $loss] = $model();
             $a = new Trainer($m, loss: $loss, optimizer: new SGD(lr: 0.05), backend: 'reference', project: P());
-            $got = [$a->step($batch), $a->step($batch)];
+            $got = [$a->step($batch)->value, $a->step($batch)->value];
             $a->save($dir);
             [$m, $loss] = $model();
             $b = Trainer::resume($dir, $loss, $m, backend: 'reference', project: P());
-            $got[] = $b->step($batch);
-            $got[] = $b->step($batch);
+            $got[] = $b->step($batch)->value;
+            $got[] = $b->step($batch)->value;
             check($got === $want, "$fam: losses " . json_encode($got) . ', without the checkpoint ' . json_encode($want));
             foreach ($whole->buffers as $k => $p) check($b->buffers[$k]->value->toArray() === $p->value->toArray(), "$fam: buffer $k");
             array_map('unlink', glob("$dir/*"));

@@ -54,7 +54,7 @@ for ($k = 1; $k <= $steps; $k++) {
     $opt->lr = $schedule->lr($k - 1);
     // runs the graph: reads the weights and state, writes the new ones into the same tensors, returns the loss before the update.
     // $k is the step number: Adam corrects its averages for starting at zero by it.
-    $l = $opt->step($step, $weights, $state, $k, $batch);
+    $l = $opt->step($step, $weights, $state, $k, $batch)->value;
     if ($k === 1 || $k % 10 === 0) printf("step %3d  loss %.4f\n", $k, $l);
 }
 printf("trained in %s on %s%s\n", $dtype->name, $options['device'] ?? $backend,

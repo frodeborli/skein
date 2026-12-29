@@ -233,8 +233,8 @@ $train = new Trainer($model,
     optimizer: new AdamW(lr: 1e-3, weightDecay: 1e-2, clipNorm: 1.0),
     schedule: Schedule::warmupCosine(lr: 1e-3, warmup: 2, steps: 10));
 foreach ([[1, 5, 9, 12, 7, 3, 2], [4, 4, 8, 1, 6, 2, 9]] as $tokens) {
-    $loss = $train->step(next_token_batch($tokens));                // one optimizer step: forward, gradients, update
-    echo 'loss ', $loss, "\n";
+    $loss = $train->step(next_token_batch($tokens));                // one optimizer step: forward, gradients, update (returns once queued)
+    echo 'loss ', $loss, "\n";                                       // a lazy Loss: reading it (->value, echo) waits for the step, as loss.item() does
 }
 $train->save(__DIR__ . '/ckpt');                                    // Trainer::resume(__DIR__ . '/ckpt', loss: ...) continues it
 ```

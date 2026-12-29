@@ -38,7 +38,7 @@ sc('c1-vae', function () {
     [$model, $loss] = fam_model('vae');
     $t = new Trainer($model, loss: $loss, optimizer: new SGD(lr: $lr), backend: 'ggml', options: ['device' => $dev], project: P());
     $l = [];
-    for ($s = 0; $s < fam_ref()['steps']; $s++) $l[] = $t->step($batch);
+    for ($s = 0; $s < fam_ref()['steps']; $s++) $l[] = $t->step($batch)->value;
     check(fam_diff($l, $ref['losses']) < 1e-3, 'the losses ' . json_encode($l) . ', torch ' . json_encode($ref['losses']));
     sc_phase('vae vs torch', 15);
     // the noise only (no update: the losses differ by the noise alone): the same seed twice gives the same losses, bit for bit, though the second step graph is made from
@@ -49,7 +49,7 @@ sc('c1-vae', function () {
         [$model, $loss] = fam_model('vae', $rng->normal([8, 4]));
         $t = new Trainer($model, loss: $loss, optimizer: new SGD(lr: 0.0), backend: 'ggml', options: ['device' => $dev], project: P());
         $noise[$k] = [];
-        for ($s = 0; $s < 3; $s++) $noise[$k][] = $t->step($batch);
+        for ($s = 0; $s < 3; $s++) $noise[$k][] = $t->step($batch)->value;
         check($rng->offset > 0, 'the Rng offset did not move');
     }
     check($noise[0] === $noise[1], 'the same seed, other losses: ' . json_encode($noise));
@@ -71,7 +71,7 @@ sc('c1-vae', function () {
                 // (what resume() loaded is in host memory: libskein makes it resident once the steps show they cross the link every time; checked below)
                 check($t->steps === $stop, "resumed at step {$t->steps}");
             }
-            $l[] = $t->step($b);
+            $l[] = $t->step($b)->value;
             if ($s === 4 && $dir === null) { sc_trainer_on_device($t, 'vae'); $GLOBALS['sc_vae_copies'] = sc_trainer_copies($t); }
             if ($s === 5 && $dir !== null) sc_trainer_on_device($t, 'vae after resume and three steps');
         }
@@ -92,7 +92,7 @@ sc('c1-vae', function () {
     $t = new Trainer($model, loss: $loss, optimizer: new AdamW(lr: 0.01), backend: 'ggml', options: ['device' => $dev], project: P());
     $b = ['x' => fam_tensor(fam_ref()['vae']['batch']['x'])];
     $t->step($b); $t->step($b);
-    for ($i = 0; $i < 10; $i++) { $t0 = hrtime(true); $t->step($b); $ts[] = (hrtime(true) - $t0) / 1e9; }
+    for ($i = 0; $i < 10; $i++) { $t0 = hrtime(true); $t->step($b)->value; $ts[] = (hrtime(true) - $t0) / 1e9; }
     return ['step' => sc_median($ts)];
 });
 
@@ -106,12 +106,12 @@ sc('c2-transformer', function () {
     $r = new Trainer(load($dir), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-2, weightDecay: 1e-2, clipNorm: 1.0),
         schedule: Skein\train\Schedule::warmupCosine(lr: 1e-2, warmup: 2, steps: 20), backend: 'reference', project: P());
     $want = [];
-    for ($k = 0; $k < 10; $k++) $want[] = $r->step($batch);
+    for ($k = 0; $k < 10; $k++) $want[] = $r->step($batch)->value;
     unset($r);
     $t = $make();
     $l = [];
     for ($k = 0; $k < 10; $k++) {
-        $l[] = $t->step($batch);
+        $l[] = $t->step($batch)->value;
         if ($k === 4) { sc_trainer_on_device($t, 'transformer'); $GLOBALS['sc_tr_copies'] = sc_trainer_copies($t); }
     }
     close($l, $want, 1e-3, 'the losses against the reference backend');
@@ -122,13 +122,13 @@ sc('c2-transformer', function () {
     // the same seed (the model's initial values are the fixture's: the same run) gives bit-identical losses
     $t2 = $make();
     $l2 = [];
-    for ($k = 0; $k < 10; $k++) $l2[] = $t2->step($batch);
+    for ($k = 0; $k < 10; $k++) $l2[] = $t2->step($batch)->value;
     check($l2 === $l, 'the same run twice, other losses: ' . json_encode([$l, $l2]));
     sc_phase('transformer again', 15);
     // 5 steps, save, resume, 5 steps: the steps without the stop, bit for bit
     $t3 = $make();
     $l3 = [];
-    for ($k = 0; $k < 5; $k++) $l3[] = $t3->step($batch);
+    for ($k = 0; $k < 5; $k++) $l3[] = $t3->step($batch)->value;
     $tmp = sys_get_temp_dir() . '/sc-tr-' . getmypid();
     try {
         $t3->save($tmp);
@@ -138,13 +138,13 @@ sc('c2-transformer', function () {
     check($t3->steps === 5, 'resumed at step ' . $t3->steps);
     $ts = [];
     for ($k = 5; $k < 10; $k++) {
-        $t0 = hrtime(true); $l3[] = $t3->step($batch);   /* (the steps after libskein has made what resume() loaded resident: the first ones cross it) */
+        $t0 = hrtime(true); $l3[] = $t3->step($batch)->value;   /* (the steps after libskein has made what resume() loaded resident: the first ones cross it) */
         if ($k === 9) { [$in, $out] = sc_trainer_copies($t3); check($in <= 4 && $out <= 4, "a resumed step copies $in inputs and reads $out results (the weights resumed from host memory are moved with every step)"); }
     }
     check($l3 === $l, 'with a save and a resume in the middle, other losses: ' . json_encode([$l3, $l]));
     sc_phase('transformer save + resume', 70);
     /* the step's time is the steady one: libskein makes the weights resume() loaded resident after a few steps, and the plan's CUDA graphs are captured again for their new addresses (about 85 ms once, in the steps right after: the same cost whenever the promotion falls); the copies are asserted above, and the steps timed are the ones after it settled */
-    for ($k = 10; $k < 16; $k++) { $t0 = hrtime(true); $t3->step($batch); if ($k >= 13) $ts[] = (hrtime(true) - $t0) / 1e9; }
+    for ($k = 10; $k < 16; $k++) { $t0 = hrtime(true); $t3->step($batch)->value; if ($k >= 13) $ts[] = (hrtime(true) - $t0) / 1e9; }
     return ['step' => sc_median($ts)];
 });
 
@@ -183,15 +183,15 @@ sc('c3-placed-chess', function () {
     $weights = 4 * array_sum(array_map(fn($p) => array_product($p->value->shape->toArray()), $t->parameters));
     $link = function () use ($t) { $h = $t->placement()['handover']; return [$h['host_device_bytes_per_run'] * $h['runs'], $h['runs']]; };
     $l = [];
-    for ($i = 0; $i < 8; $i++) $l[] = $t->step($batch($seed++));
+    for ($i = 0; $i < 8; $i++) $l[] = $t->step($batch($seed++))->value;
     [$b0, $r0] = $link();
-    for ($i = 0; $i < 4; $i++) $l[] = $t->step($batch($seed++));
+    for ($i = 0; $i < 4; $i++) $l[] = $t->step($batch($seed++))->value;
     [$b1, $r1] = $link();
     $per = ($b1 - $b0) / max(1, $r1 - $r0);
     check($per < 0.03 * $weights, sprintf('bytes across the link per step after eight steps: %.0f of the Parameters\' %.0f (%.1f%%)', $per, $weights, 100 * $per / $weights));
     check(is_finite(end($l)), 'the loss: ' . json_encode($l));
     $ts = [];
-    for ($i = 0; $i < 10; $i++) { $d = $batch($seed++); $t0 = hrtime(true); $t->step($d); $ts[] = (hrtime(true) - $t0) / 1e9; }
+    for ($i = 0; $i < 10; $i++) { $d = $batch($seed++); $t0 = hrtime(true); $t->step($d)->value; $ts[] = (hrtime(true) - $t0) / 1e9; }
     $whole = 0;
     $find = function ($a) use (&$find, &$whole) { foreach ($a as $k => $x2) { if ($k === 'whole_program_runs') $whole += $x2; elseif (is_array($x2)) $find($x2); } };
     $gs = (fn() => $this->graphs)->call($t);

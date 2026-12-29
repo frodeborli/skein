@@ -59,7 +59,7 @@ t('train: Parameters + AdamW on llama-tiny, 10 steps: the loss falls; the parame
     $vals = $P->values; $st = $opt->state($vals);
     $data = ['tokens' => I($tok), 'targets' => I(array_slice($tok, 1))];
     $l = []; $before = flat($vals['model.norm.weight']);
-    for ($s = 1; $s <= 10; $s++) $l[] = $opt->step($g, $vals, $st, $s, $data);
+    for ($s = 1; $s <= 10; $s++) $l[] = $opt->step($g, $vals, $st, $s, $data)->value;
     check($l[9] < 0.5 * $l[0], 'loss ' . json_encode($l));
     check(flat($vals['model.norm.weight']) !== $before && $vals['model.norm.weight'] === $P->values['model.norm.weight'], 'the parameters updated in place');
     $opt->lr = 1e-3; $opt->beta2 = 0.99;   /* a schedule: the hyperparameters are inputs, the one plan runs on */
@@ -84,7 +84,7 @@ t('train: the layers as a scan (CausalLM::$scanLayers), and with activation chec
         $g = $opt->graph($loss, $P->inputs);
         $vals = $P->values; $st = $opt->state($vals);
         $l = [];
-        for ($s = 1; $s <= 4; $s++) $l[] = $opt->step($g, $vals, $st, $s, $data);
+        for ($s = 1; $s <= 4; $s++) $l[] = $opt->step($g, $vals, $st, $s, $data)->value;
         $runs[] = $l;
     }
     close($runs[1], $runs[0], 1e-6, 'losses');
@@ -106,7 +106,7 @@ t('train: activation checkpointing of each layer of qwen3_5-tiny (its layers dif
         $g = $opt->graph($loss, $P->inputs);
         $vals = $P->values; $st = $opt->state($vals);
         $l = [];
-        for ($s = 1; $s <= 3; $s++) $l[] = $opt->step($g, $vals, $st, $s, $data);
+        for ($s = 1; $s <= 3; $s++) $l[] = $opt->step($g, $vals, $st, $s, $data)->value;
         $runs[] = $l;
         $nodes[] = $opt->project->stats($g)['steps'] ?? 0;
     }
@@ -161,7 +161,7 @@ function tiny_train(Skein\train\Optimizer $opt, int $steps, DType $dtype = DType
     $values = $P->values; $st = $opt->state($values);
     $data = ['tokens' => I($tok), 'targets' => I(array_slice($tok, 1))];
     $l = [];
-    for ($s = 1; $s <= $steps; $s++) $l[] = $opt->step($g, $values, $st, $s, $data);
+    for ($s = 1; $s <= $steps; $s++) $l[] = $opt->step($g, $values, $st, $s, $data)->value;
     return $l;
 }
 

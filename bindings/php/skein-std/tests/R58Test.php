@@ -140,7 +140,7 @@ t('round 58: a Trainer warns when a Parameter reaches the output only through a 
     restore_error_handler();
     check(count($msgs) === 1 && str_contains($msgs[0], 'only through a callback') && substr_count($msgs[0], 'parameter.') === 2, json_encode($msgs));
     $batch = ['x' => r58_f32([1, 2, 3, 4], [2, 2]), 'y' => r58_f32([0, 0, 0, 0], [2, 2])];
-    $first = $t->step($batch);
-    for ($k = 0; $k < 20; $k++) $last = $t->step($batch);
+    $first = $t->step($batch)->value;
+    for ($k = 0; $k < 20; $k++) $last = $t->step($batch)->value;
     check($last < $first, "the stage after the callback trains: $first -> $last");
 });
