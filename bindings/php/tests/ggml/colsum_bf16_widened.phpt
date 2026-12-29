@@ -22,13 +22,20 @@ $g = new Graph(Skein\grad($loss, ['b' => $I['b'], 'w' => $I['w']]));
 $p = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0']);   /* (the default 'medium': autocast) */
 $got = array_map(fn($t) => gfd_flat($t->buffer->device->hostAccessible ? $t : $t->to(Buffers\CpuDevice::get())), $p->compute($g, $v));
 $want = array_map('gfd_flat', (new Project(backend: 'reference'))->compute($g, $v));
-preg_match_all('/"colsum_bf16":(\d+)/', json_encode($p->stats($g)), $m);   /* (the plugin's plan stats) */
-$n = array_sum(array_map('intval', $m[1]));
+/* (the nodes that compute: the same step without the bias's gradient asked has one fewer, its column sum; a Float32 copy of the gradient
+ * for the sum was a second) */
+$computing = function (Graph $gr) use ($v) {
+    $q = new Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0']);
+    $q->compute($gr, array_intersect_key($v, $gr->inputs));
+    preg_match_all('/"computing_nodes":(\d+)/', json_encode($q->stats($gr)), $m);
+    return array_sum(array_map('intval', $m[1]));
+};
+$n = $computing($g) - $computing(new Graph(Skein\grad($loss, ['w' => $I['w']])));
 $kb = array_key_first($want);   /* (the bias's: the first of the gradients asked) */
 $sc = max(array_map('abs', $want[$kb])); $d = 0.0; foreach ($want[$kb] as $e => $z) $d = max($d, abs($z - $got[$kb][$e]));
-echo $n >= 1 ? "the bias's gradient summed as BFloat16\n" : "no column sum of a BFloat16 value ($n)\n";
+echo $n === 1 ? "the bias's gradient: one node, its column sum of the BFloat16 gradient\n" : "the bias's gradient: $n nodes\n";
 echo $d <= 2e-2 * $sc ? "the bias's gradient within BFloat16's rounding of the reference's\n" : sprintf("bias gradient %.4g off (scale %.4g)\n", $d, $sc);
 ?>
 --EXPECT--
-the bias's gradient summed as BFloat16
+the bias's gradient: one node, its column sum of the BFloat16 gradient
 the bias's gradient within BFloat16's rounding of the reference's
