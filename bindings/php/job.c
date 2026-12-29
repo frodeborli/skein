@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sched.h>
+#include <time.h>
 #include <errno.h>
 
 static php_stream *job_stream_new(int handle);
@@ -171,7 +172,16 @@ bool ps_wait_tensor(const DLManagedTensorVersioned *t)
 	struct pollfd pf = { fd, POLLIN, 0 };
 	if (!EG(exception)) {
 		if (waiter && EG(active_fiber)) { while (poll(&pf, 1, -1) < 0 && errno == EINTR) {} }   /* (a waiter that returned early: the work is waited for here) */
-		else { int r; while ((r = poll(&pf, 1, 0)) == 0 || (r < 0 && errno == EINTR)) sched_yield(); }   /* (no fiber: this thread keeps its core, as the device's own waits do; a sleep makes the host code after it run 2.6x slower) */
+		else {   /* (no fiber: a short wait keeps this thread's core, yielding; a sleep makes the host code after it run 2.6x slower. A wait past 2 ms is a long run: blocked, not a core burned for seconds) */
+			struct timespec t0, t1;
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			int r;
+			while ((r = poll(&pf, 1, 0)) == 0 || (r < 0 && errno == EINTR)) {
+				clock_gettime(CLOCK_MONOTONIC, &t1);
+				if ((t1.tv_sec - t0.tv_sec) * 1000000000LL + (t1.tv_nsec - t0.tv_nsec) > 2000000LL) { while (poll(&pf, 1, -1) < 0 && errno == EINTR) {} break; }
+				sched_yield();
+			}
+		}
 	}
 	close(fd);
 	return !EG(exception);
