@@ -1334,7 +1334,7 @@ sk_status plan_placement(PPlan *pl, const DLManagedTensorVersioned *const *input
 /* a stage whose backend does not claim some of its named operations: the stage's expressions (its inputs as placeholders "#<step>"), those operations
  * replaced by their decompositions (again on the result until the backend claims every named step left), and the stage's program made from that */
 uint64_t dl_bytes(const DLManagedTensorVersioned *t);
-static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::vector<int64_t> *typ = nullptr)
+static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::vector<int64_t> *typ = nullptr, bool whole_prog = false)
 {
 	const sk_program *p = pl->prog, *sp = &st->sub.p;
 	std::vector<uint32_t> unclaimed;
@@ -1509,12 +1509,13 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::v
 	return SK_OK;
 	};
 	if (sk_status r = settle()) return r;
-	/* (gate fix) a plan of one stage on a device is the one-device compile it stands for (a Generator's sizing probe): folded below as that
-	 * compile folds, the tables made from nothing too (a decomposition's masks: weights there, uploaded with the rest) */
-	uint32_t on_devices = 0;   /* (stages of the plan that run on a device: a lookup front's gather on the host (host_take) is the compile's too) */
-	const pl_plan_out &po = pl->fit_out ? *pl->fit_out : pl->out;
-	for (uint32_t k = 0; k < po.n; k++) on_devices += !po.st[k].host_take;
-	const bool one_stage = on_devices == 1 && !unclaimed.empty();
+	/* (gate fix) a stage of the whole program is the one-device compile it stands for (a Generator's sizing probe): folded below as that
+	 * compile folds, the tables made from nothing too (a decomposition's masks: weights there, uploaded with the rest). (compiler 4) Decided by
+	 * the stage alone (whole_prog: its operations, prepare_stage()), not by the plan in hand: a placement with the CPU listed prepared its whole-
+	 * step candidate while the plan in hand was a split, folded it as a placed stage (SmolLM2's causal mask made in each of 30 layers, against one
+	 * captured table), and its plan laid out 1079 MiB where the one-device compile's took 715: TrainerTest's "checkpointed step with the CPU
+	 * listed" sized its budget from the one and was refused by the other */
+	const bool one_stage = whole_prog && !unclaimed.empty();
 	st->whole = one_stage;
 	/* (compiler round 2) the element-wise and row-wise operations left fused into generated kernels where the stage's backend launches them (those
 	 * it does not claim decomposed again: the operations they were) */
@@ -1742,7 +1743,21 @@ static sk_status prepare_stage(PPlan *pl, Stage *st, const std::vector<int32_t> 
 			if (known) for (int a = 0; a < x.ndim; a++) { differs |= st->sub.dims[k][a] != (*typ)[(size_t)src * SK_MAX_NDIM + a]; st->sub.dims[k][a] = (*typ)[(size_t)src * SK_MAX_NDIM + a]; }
 			st->as_planned |= differs; st->at_typical |= differs;
 		}
-	if (decompose) if (sk_status r = decompose_stage(pl, st, si, typ)) return r;
+	/* (compiler 4) the stage has every operation of the program, but for a lookup front's gathers on the host (host_take: by the graph's rule, the
+	 * same in every plan of it): decompose_stage() then prepares it as the one-device compile */
+	bool whole_prog = true;
+	{
+		const pl_plan_out &po = pl->fit_out ? *pl->fit_out : pl->out;
+		std::vector<char> in(pl->prog->nsteps, 0);
+		for (int32_t i : set) if (i >= 0 && (size_t)i < in.size()) in[(size_t)i] = 1;
+		for (uint32_t i = 0; i < pl->prog->nsteps && whole_prog; i++) {
+			const sk_step &x = pl->prog->steps[i];
+			if (x.kind != SK_STEP_OP || x.op == SKOP_RESULT || in[i]) continue;
+			const int32_t k = po.step_stage ? po.step_stage[i] : -1;
+			if (k >= 0 && (uint32_t)k < po.n && !po.st[k].host_take) whole_prog = false;   /* (a step of no stage: a constant each stage makes its own) */
+		}
+	}
+	if (decompose) if (sk_status r = decompose_stage(pl, st, si, typ, whole_prog)) return r;
 	stage_policy(pl, st);
 	return SK_OK;
 }

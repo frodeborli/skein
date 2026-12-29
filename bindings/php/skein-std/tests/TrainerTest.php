@@ -183,6 +183,13 @@ t('Trainer (compiler round 9): a checkpointed step with the CPU listed beside a 
     if ($dir === '' || !is_dir($dir) || !$gpu || !in_array('ggml-cpu:0', Skein\backends()['ggml'], true)) { echo "     (skipped: it needs SMOL_DIR (smollm2-135m), a GPU and the CPU of the ggml plugin)\n"; return; }
     $row = []; for ($i = 0; $i <= 256; $i++) $row[] = ($i * 7 + 3) % 100;
     $batch = next_token_batch($row);
+    /* (compiler 4) the generated kernels refused (the test hook SKEIN_TEST_KERNEL_COST: every kernel measured slower than its operations): the
+     * tied embedding's gradient sum is then no kernel, and the case does not depend on a close measurement (723 against 731 us one process, 797
+     * against 730 the next). It failed in every process where that kernel lost: the placement with the CPU listed prepared its whole-step
+     * candidate while the plan in hand was a split, folded it as a placed stage (the causal mask made in each of 30 layers), and laid it out in
+     * 1079 MiB where the one-device plan took 715 */
+    $was = getenv('SKEIN_TEST_KERNEL_COST');
+    putenv('SKEIN_TEST_KERNEL_COST=1000 1');
     // what the step's plan holds on the card alone, before any run measured it: state, the plan's own layout, the backend's workspace
     $one = new Trainer(load($dir), loss: trainer_loss(), optimizer: new AdamW(lr: 1e-4), devices: ["ggml:$gpu[0]"], checkpointLayers: true, project: P());
     $l1 = $one->step($batch);
@@ -195,7 +202,9 @@ t('Trainer (compiler round 9): a checkpointed step with the CPU listed beside a 
     $l2 = $two->step($batch);
     $p = $two->placement();
     $cpu = array_values(array_filter($p['stages'], fn($s) => $s['target'] !== "ggml:$gpu[0]"));
+    putenv($was === false ? 'SKEIN_TEST_KERNEL_COST' : "SKEIN_TEST_KERNEL_COST=$was");
     check(!$cpu, 'stages off the card: ' . json_encode(array_map(fn($s) => [$s['target'], $s['operations']], $cpu)) . '; ' . implode(' ', array_slice($p['explain'], 0, 1)));
+    if (!$cpu) check($p['stages'][0]['temporary'] === $st[0]['temporary'], 'the whole step laid out as on the card alone: ' . $p['stages'][0]['temporary'] . ' against ' . $st[0]['temporary']);
     close([$l2], [$l1], 1e-3, 'the loss with the CPU listed');
 });
 
