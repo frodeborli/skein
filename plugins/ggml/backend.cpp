@@ -10990,7 +10990,18 @@ bool order_for_memory(Plan *pl)
 	pl->compute_bytes = best;
 	if (getenv("SKEIN_GGML_MEMDUMP")) {   /* (compiler round 4) the values alive at the graph's peak, in its order, each freed after its last reader (ggml's
 	                                        * allocator's rule, without its holes): what holds the plan's memory, grouped by operation, type and shape */
-		auto own = [](const ggml_tensor *t) { return t && !t->view_src && !t->data && !t->buffer && !(t->flags & GGML_TENSOR_FLAG_INPUT); };
+		/* (compiler 4) not a result declared to be computed in an input's memory (option in_place: AdamW's p, m and v, a copy of the input
+		 * computed as nothing there): the graph does not hold it ("laid out in ..., ... with them as values"). Listed as a result's memory, it
+		 * read as a copy the step made of every parameter and moment */
+		std::unordered_set<const ggml_tensor *> nothing;
+		for (const Plan::StatePair &sp : pl->state_pairs) if (sp.copy) nothing.insert(sp.out);
+		for (const auto &db : pl->declared_bound) nothing.insert(db.first);
+		for (const auto &d : pl->declared) if (d.first >= 0 && (size_t)d.first < pl->outs.size() && pl->outs[d.first].t) {   /* (asked before declare_pairs(): the option's pairs) */
+			ggml_tensor *o = pl->outs[d.first].t, *b = copy_root(o);
+			nothing.insert(o->view_src ? o->view_src : o);
+			if (b) nothing.insert(b);
+		}
+		auto own = [&](const ggml_tensor *t) { return t && !t->view_src && !t->data && !t->buffer && !(t->flags & GGML_TENSOR_FLAG_INPUT) && !nothing.count(t); };
 		const int n = ggml_graph_n_nodes(gf);
 		std::unordered_map<const ggml_tensor *, int> last;
 		for (int k = 0; k < n; k++) { ggml_tensor *t = ggml_graph_node(gf, k); for (int j = 0; j < GGML_MAX_SRC; j++) if (ggml_tensor *s = t->src[j]) last[s->view_src ? s->view_src : s] = k; }
