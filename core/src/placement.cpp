@@ -2923,6 +2923,8 @@ Stage *whole_program_stage(PPlan *pl, const DLManagedTensorVersioned *const *inp
 	return st;
 }
 
+/* (p_run_deferred(): this call's whole-program stage is run deferred; a placement that runs stages one by one has them wait) */
+static thread_local bool tl_defer_placed = false;
 sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs)
 {
 	const sk_program *p = pl->prog;
@@ -3053,7 +3055,8 @@ sk_status run_placed(PPlan *pl, const DLManagedTensorVersioned *const *params, c
 		clear_error();
 		std::vector<sk_scalar> own_scalars;
 		std::vector<const DLManagedTensorVersioned *> own_params;
-		st = one->be->b.run(one->be->b.state, one->plan, params_of(one, p, params, own_params), inputs, scalars_of(one, p, scalars, own_scalars), outputs);
+		const bool defer = tl_defer_placed && one->be->b.struct_size >= offsetof(sk_backend, run_deferred) + sizeof(one->be->b.run_deferred) && one->be->b.run_deferred;   /* (a deferred call: the backend returns once the work is queued, when its results stay on its device) */
+		st = (defer ? one->be->b.run_deferred : one->be->b.run)(one->be->b.state, one->plan, params_of(one, p, params, own_params), inputs, scalars_of(one, p, scalars, own_scalars), outputs);
 		if (st == SK_OK) {
 			if (one->t->kind != PL_CPU && tl_run_graph) {   /* (residency) the host tensors this run was bound to */
 				DLDevice dev;
@@ -3226,6 +3229,12 @@ sk_status p_compile(void *, const sk_program *p, const char *const *options, siz
 
 void p_free(void *, void *plan) { delete (PPlan *)plan; }
 
+sk_status p_run_deferred(void *, void *plan, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs)
+{
+	struct Flag { Flag() { tl_defer_placed = true; } ~Flag() { tl_defer_placed = false; } } flag;
+	return run_placed((PPlan *)plan, params, inputs, scalars, outputs);
+}
+
 sk_status p_run(void *, void *plan, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs, const sk_scalar *scalars, DLManagedTensorVersioned **outputs)
 {
 	return run_placed((PPlan *)plan, params, inputs, scalars, outputs);
@@ -3372,6 +3381,7 @@ BackendRec placer_rec = [] {
 	r.b.free_plan = p_free;
 	r.b.run = p_run;
 	r.b.run_async = p_run_async;
+	r.b.run_deferred = p_run_deferred;
 	r.builtin = true;
 	return r;
 }();

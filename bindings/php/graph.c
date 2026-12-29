@@ -471,7 +471,7 @@ out:
 			if (Z_TYPE_P(bv) == IS_OBJECT && buffers_is_tensor(Z_OBJ_P(bv))) ps_tensor_written(Z_OBJ_P(bv));
 		} ZEND_HASH_FOREACH_END();
 	}
-	if (job && !PSG(defer_runs) && !EG(exception)) {   /* (residency: the run is done, its tensors the caller's again) */
+	if (job && !EG(exception)) {   /* (residency: the run is done, or queued with every host tensor it read copied to the device first (the backend defers no run that reads host memory in place): its tensors the caller's again) */
 		const size_t cap = (bindings ? zend_hash_num_elements(bindings) : 0) + nreq;   /* (every tensor of a model's step: hundreds) */
 		const DLManagedTensorVersioned **ts = emalloc((cap + 1) * sizeof *ts);
 		zend_object **os = emalloc((cap + 1) * sizeof *os);
@@ -946,7 +946,7 @@ PHP_METHOD(Skein_Call, run)
 	o.noutputs = c->nreq;
 	o.into = c->dlp;
 	o.ninto = c->nreq;
-	if (run_wait(rt, c->ri.b, c->ri.n, &o, &job) && !PSG(defer_runs) && !EG(exception)) {   /* (residency: a training step is a Call: its parameters and state cross every time) */
+	if (run_wait(rt, c->ri.b, c->ri.n, &o, &job) && !EG(exception)) {   /* (residency: a training step is a Call: its parameters and state cross every time) */
 		const size_t cap = zend_hash_num_elements(c->bindings) + zend_hash_num_elements(c->into) + 1;
 		const DLManagedTensorVersioned **ts = emalloc(cap * sizeof *ts);
 		zend_object **os = emalloc(cap * sizeof *os);
