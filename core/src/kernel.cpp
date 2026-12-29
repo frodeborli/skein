@@ -144,6 +144,8 @@ struct Gen {
 	bool lit_consts = false;                         /* (round 3) the kernel has a loop: its scalar constants are written as values, not operands */
 	bool split = false;                              /* (fusion) a row with no reductions or scans may be split over several groups: see S */
 	int S = 1;                                       /* the groups a row is split over: its elements are independent, and few rows would leave the device idle */
+	int R = 1;                                       /* (compiler 4) rows a group: a warp a row (T 32), set by rows_a_group() after the code is made */
+	int64_t Q = 1;                                   /* (compiler 4) sub-rows: each row run as Q rows of its elements / Q (sub_rows()) */
 	int64_t max_row_work = 0;                        /* (round 2) the most elements a row's loop goes over */
 	int64_t shared_bytes = 0;
 	int nreductions = 0, nscans = 0;
@@ -440,9 +442,21 @@ struct Gen {
 	int64_t reg_elems = 0;
 	std::map<std::string, std::string> ixdef, hoisted;
 	std::string pro_decl, pro_scalar, pro_loop;
-	void loop_open(int64_t C, int64_t stride)
+	void loop_open(int64_t C, int64_t stride, bool row_loop = false)
 	{
 		in_dom = false;
+		if (row_loop && Q > 1) {   /* (sub-rows: the sub-row's C / Q elements of the row's C; e the row's element) */
+			const int64_t c = C / Q;
+			const std::string cs = std::to_string(c);
+			if (hoist_on) {
+				if (!dom_C) { int64_t P = (c + stride - 1) / stride; if (P <= 16) { dom_C = C; dom_stride = stride; dom_P = P; } else dom_C = -1; }
+				in_dom = dom_C == C && dom_stride == stride;
+			}
+			if (in_dom) line("for (int it = 0; it < " + std::to_string(dom_P) + "; it++) { int e_ = lane + it * " + std::to_string(stride) + ";" + (c % stride ? " if (e_ >= " + cs + ") break;" : "") + " int e = sub * " + cs + " + e_;");
+			else line("for (int e_ = lane; e_ < " + cs + "; e_ += " + std::to_string(stride) + ") { int e = sub * " + cs + " + e_;");
+			ind++; push();
+			return;
+		}
 		if (hoist_on) {
 			if (!dom_C) { int64_t P = (C + stride - 1) / stride; if (P <= 16) { dom_C = C; dom_stride = stride; dom_P = P; } else dom_C = -1; }
 			in_dom = dom_C == C && dom_stride == stride;
@@ -463,7 +477,7 @@ struct Gen {
 			std::string id = s.substr(i, j - i);
 			i = j;
 			if (id == "e") { has_e = true; r += id; continue; }
-			if (id == "row") { r += id; continue; }
+			if (id == "row" || id == "sub") { r += id; continue; }
 			auto it = ixdef.find(id);
 			if (it == ixdef.end() || depth > 8) return false;
 			std::string d = it->second;
@@ -620,7 +634,7 @@ struct Gen {
 		if (mat.count(x)) {
 			auto it = ax.find(x);
 			int a = it == ax.end() ? -1 : it->second;
-			if (mat_count[x] == 1) return mat_name[x];
+			if (mat_count[x] == 1 || (Q > 1 && mat_count[x] == Q)) return mat_name[x];
 			return mat_name[x] + "[" + lin(I, x->t, a) + "]";
 		}
 		std::string key = std::to_string(x->serial) + ":" + std::to_string(dt);
@@ -888,20 +902,32 @@ struct Gen {
 			}
 			return J;
 		};
-		if (M == 1) {
-			globals += "groupshared " + std::string(ct) + " sh_" + name + "[" + std::to_string(T) + "];\n";
-			shared_bytes += (int64_t)T * (ctype(dt) == C_I64 ? 8 : 4);
+		if (M == 1 || (Q > 1 && M == Q)) {   /* (sub-rows: one result a sub-row) */
+			if (!(T == 32 && (ctype(dt) == C_F || ctype(dt) == C_I32))) {
+				globals += "groupshared " + std::string(ct) + " sh_" + name + "[" + std::to_string(T) + "];\n";
+				shared_bytes += (int64_t)T * (ctype(dt) == C_I64 ? 8 : 4);
+			}
 			line(std::string(ct) + " " + name + ";");
 			line("{");
 			ind++; push();
 			line(std::string(ct) + " acc = " + identity(m->op, dt) + ";");
-			loop_open(K, T);
-			Idx MI((size_t)m->t.ndim, "0");
-			if (a >= 0) MI[(size_t)a] = "row";
-			std::string v = opnd(m, 0, xidx(MI, delin("e", kt, -1)), dt);
+			Idx MI((size_t)m->t.ndim, "0"), KI;
+			if (Q > 1) {   /* (sub-rows: e the row's element, as the row's loops have it, so the operands read once serve both) */
+				loop_open(M * K, T, true);
+				MI = delin(ix("(e) / " + std::to_string(K)), m->t, a);
+				KI = delin(ix("(e) % " + std::to_string(K)), kt, -1);
+			} else {
+				loop_open(K, T);
+				if (a >= 0) MI[(size_t)a] = "row";
+				KI = delin("e", kt, -1);
+			}
+			std::string v = opnd(m, 0, xidx(MI, KI), dt);
 			line("acc = " + combine(m->op, dt, "acc", v) + ";");
 			loop_close();
-			if (ctype(dt) == C_F || ctype(dt) == C_I32) {
+			if (T == 32 && (ctype(dt) == C_F || ctype(dt) == C_I32)) {   /* (compiler 4) one warp: the butterfly leaves every lane the sum, no group memory */
+				line("for (int s = 16; s > 0; s >>= 1) acc = " + combine(m->op, dt, "acc", "sk_shfl(acc, (lane & 31) ^ s)") + ";");
+				line(name + " = " + (sum16 ? rnd(dt, "acc") : "acc") + ";");
+			} else if (ctype(dt) == C_F || ctype(dt) == C_I32) {
 				/* (round 2) within each warp of 32 by exchanging registers (a butterfly: every lane ends with the warp's result), then the warps'
 				 * results by the first warp: two barriers, where the tree over the group took one per level */
 				const std::string sh = "sh_" + name, bf = "for (int s = 16; s > 0; s >>= 1) acc = " + combine(m->op, dt, "acc", "sk_shfl(acc, (lane & 31) ^ s)") + ";";
@@ -915,7 +941,7 @@ struct Gen {
 				line("GroupMemoryBarrierWithGroupSync();");
 				line("for (int s = " + std::to_string(T / 2) + "; s > 0; s >>= 1) { if (lane < s) sh_" + name + "[lane] = " + combine(m->op, dt, "sh_" + name + "[lane]", "sh_" + name + "[lane + s]") + "; GroupMemoryBarrierWithGroupSync(); }");
 			}
-			line(name + " = " + (sum16 ? rnd(dt, "sh_" + name + "[0]") : "sh_" + name + "[0]") + ";");
+			if (!(T == 32 && (ctype(dt) == C_F || ctype(dt) == C_I32))) line(name + " = " + (sum16 ? rnd(dt, "sh_" + name + "[0]") : "sh_" + name + "[0]") + ";");
 			pop(); ind--;
 			line("}");
 		} else if (hoist_on && (ctype(dt) == C_F || ctype(dt) == C_I32) && K % 32 == 0 && M * (K / 32) <= 4096 && M * K < ((int64_t)1 << 30)) {
@@ -1627,9 +1653,22 @@ struct Gen {
 			}
 			for (const sk_expr *x : all) if (x->op == SKOP_MATMUL) W = std::max(W, per_row(x->t, ax.count(x) ? ax[x] : -1));
 		}
+		if (!sub_rows(order)) return false;
+		if (Q > 1) {   /* (the widest loop of a sub-row) */
+			W = 1;
+			for (size_t j = 0; j < outs.size(); j++) W = std::max(W, row_elems(j) / Q);
+			for (const sk_expr *x : order) if (x->op == SKOP_SUM || x->op == SKOP_MAX || x->op == SKOP_PROD) W = std::max(W, per_row(x->in[0]->t, -1) / std::max<int64_t>(1, per_row(x->t, -1)));
+		}
 		max_row_work = W;
 		T = 32;
 		while (T < 256 && (int64_t)T * 4 < W) T *= 2;
+		{   /* (compiler 4) a row of reductions up to 1024 elements wide: a warp a row, its sums by exchanging registers alone, several rows a group
+			 * (rows_a_group()), as Inductor's persistent reductions take a row of up to 1024 in one warp. 256 threads a row and two barriers a
+			 * sum made the chess step's residual add and layer norm, fused, slower than the plugin's layer norm and the add apart */
+			bool red = false, tiled = false;
+			for (const sk_expr *x : order) { red |= x->op == SKOP_SUM || x->op == SKOP_MAX || x->op == SKOP_PROD || x->op == SKOP_LAYER_NORM || x->op == SKOP_RMS_NORM || x->op == SKOP_SOFTMAX || x->op == SKOP_RMS_NORM_GRAD || x->op == SKOP_SOFTMAX_GRAD; tiled |= x->op == SKOP_MATMUL || x->op == SKOP_SCAN; }
+			if (red && !tiled && W <= 1024 && N * Q >= 512) T = 32;
+		}
 		if (forceT) T = forceT;
 		/* the code: the reductions and scans in order, then the outputs */
 		{
@@ -1664,7 +1703,7 @@ struct Gen {
 			const sk_expr *o = outs[j];
 			int64_t C = row_elems(j);
 			if (C < 0) return no("an output whose elements per row are known only when it runs");
-			loop_open(C, (int64_t)T * S);
+			loop_open(C, (int64_t)T * S, true);
 			Idx I = delin("e", o->t, oax[j], "row");
 			std::string at = "row * " + std::to_string(C);
 			if (jbase >= 0) at = std::to_string(jbase) + (jcols == 1 ? " + row * " + std::to_string(jstride) : " + (row / " + std::to_string(jcols) + ") * " + std::to_string(jstride) + " + (row % " + std::to_string(jcols) + ") * " + std::to_string(C));
@@ -1674,7 +1713,8 @@ struct Gen {
 		pop();
 		if (!hoisted.empty()) {
 			std::string pro = pro_decl + pro_scalar;
-			if (!pro_loop.empty()) pro += "\tfor (int it = 0; it < " + std::to_string(dom_P) + "; it++) { int e = lane + it * " + std::to_string(dom_stride) + ";" + (dom_C % dom_stride ? " if (e >= " + std::to_string(dom_C) + ") break;" : "") + "\n" + pro_loop + "\t}\n";
+			if (!pro_loop.empty() && Q > 1) pro += "\tfor (int it = 0; it < " + std::to_string(dom_P) + "; it++) { int e_ = lane + it * " + std::to_string(dom_stride) + ";" + ((dom_C / Q) % dom_stride ? " if (e_ >= " + std::to_string(dom_C / Q) + ") break;" : "") + " int e = sub * " + std::to_string(dom_C / Q) + " + e_;\n" + pro_loop + "\t}\n";   /* (sub-rows) */
+			else if (!pro_loop.empty()) pro += "\tfor (int it = 0; it < " + std::to_string(dom_P) + "; it++) { int e = lane + it * " + std::to_string(dom_stride) + ";" + (dom_C % dom_stride ? " if (e >= " + std::to_string(dom_C) + ") break;" : "") + "\n" + pro_loop + "\t}\n";
 			body.insert(pro_at, pro);
 		}
 		if (!why.empty()) return false;
@@ -1683,6 +1723,58 @@ struct Gen {
 		return true;
 	}
 
+	/* (compiler 4) sub-rows. Where every reduction of a row has Q > 1 results, over axes after the one after the row's axis, and every value
+	 * of the part with a row axis has that next axis of Q, the row is Q independent rows: the chess step's add and layer norm over a
+	 * board's 64 squares of 512 had 64 or 256 rows of 32768 elements, a group of 256 threads each and its 64 norms through the group's
+	 * memory. As Inductor takes the reduction's row for the kernel's, the kernel then runs rows * Q rows of the row's elements / Q, a
+	 * result of each reduction a row, so a warp a row and several a group where there are enough (rows_a_group) */
+	bool sub_rows(const std::vector<const sk_expr *> &order)
+	{
+		Q = 1;
+		if (N == 1 || join_groups || jbase >= 0 || !scans.empty()) return true;
+		int64_t q = 0;
+		auto next_axis = [](const Type &t, int a) { for (int b = a + 1; b < t.ndim; b++) if (t.dims[b] != 1) return b; return -1; };
+		for (const sk_expr *x : order) {
+			if (x->op == SKOP_MATMUL || x->op == SKOP_SCAN) return true;
+			/* (the values that move elements between positions: a permute's element of a sub-row reads the reductions of another; the
+			 * softcapped attention's backward, its probabilities stored transposed, read the softmax of the wrong row. A reshape that
+			 * only adds or drops axes of 1 moves none) */
+			if (x->op == SKOP_PERMUTE_DIMS || x->op == SKOP_FLIP || x->op == SKOP_CONCAT || x->op == SKOP_TAKE || x->op == SKOP_PAD || x->op == SKOP_SLICE) return true;
+			if (x->op == SKOP_RESHAPE) {
+				std::vector<int64_t> p, q;
+				for (int b = 0; b < x->t.ndim; b++) if (x->t.dims[b] != 1) p.push_back(x->t.dims[b]);
+				for (int b = 0; b < x->in[0]->t.ndim; b++) if (x->in[0]->t.dims[b] != 1) q.push_back(x->in[0]->t.dims[b]);
+				if (p != q) return true;
+			}
+			if (x->op != SKOP_SUM && x->op != SKOP_MAX && x->op != SKOP_PROD) continue;
+			auto it = ax.find(x);
+			if (it == ax.end() || it->second < 0) return true;
+			const int64_t M = per_row(x->t, it->second);
+			if (M <= 1 || (q && M != q)) return true;
+			q = M;
+			const sk_expr *in = x->in[0];
+			auto ii = ax.find(in);
+			int ia = ii != ax.end() ? ii->second : first_axis(in->t, -1);
+			int b = ia < 0 ? -1 : next_axis(in->t, ia);
+			if (b < 0 || in->t.dims[b] != q) return true;
+			if (x->iv.size() > 1 && x->iv[1] == 1) return true;
+			for (size_t j = 2; j < x->iv.size(); j++) if (x->iv[j] <= b) return true;   /* (the sub-rows' axis, or one before it, reduced) */
+		}
+		if (q <= 1) return true;
+		for (const sk_expr *y : order) {
+			auto it = ax.find(y);
+			if (it == ax.end() || it->second < 0) continue;
+			if (mult.count(y) && mult[y] != 1) return true;
+			const int b = next_axis(y->t, it->second);
+			if (b < 0 || y->t.dims[b] != q) return true;
+		}
+		for (size_t j = 0; j < outs.size(); j++) {
+			const int b = next_axis(outs[j]->t, oax[j]);
+			if (b < 0 || outs[j]->t.dims[b] != q || row_elems(j) % q) return true;
+		}
+		Q = q;
+		return true;
+	}
 	/* the elements of output j a row (all of them when there is one row) */
 	int64_t row_elems(size_t j) const { return N == 1 ? per_row(outs[j]->t, -1) : per_row(outs[j]->t, oax[j]); }
 
@@ -1749,10 +1841,18 @@ struct Gen {
 			}
 		} else
 		s += globals;
-		s += "[shader(\"compute\")]\n[numthreads(" + std::to_string(T) + ", 1, 1)]\n";
+		/* (compiler 4) a warp a row with no group memory and no barrier: 4 rows a group (128 threads), where the rows divide */
+		R = 1;
+		if (T == 32 && S == 1 && !join_groups && jbase < 0 && N * Q >= 512 && globals.find("groupshared") == std::string::npos && body.find("GroupMemoryBarrier") == std::string::npos) R = 4;
+		if (R > 1) s += "// skein-rows-param\n";
+		s += "[shader(\"compute\")]\n[numthreads(" + std::to_string(T * R) + ", 1, 1)]\n";
 		s += "void skein_kernel(uint3 sk_group : SV_GroupID, uint3 sk_thread : SV_GroupThreadID, SK_PARAMS)\n{\n";
-		if (S > 1) s += "\tint row = int(sk_group.x) / " + std::to_string(S) + ";\n\tint lane = (int(sk_group.x) % " + std::to_string(S) + ") * " + std::to_string(T) + " + int(sk_thread.x);\n";
+		const std::string rv = Q > 1 ? "rq" : "row";   /* (sub-rows: the kernel's row rq is sub-row rq % Q of row rq / Q) */
+		if (R > 1) s += "\tint " + rv + " = int(sk_group.x) * " + std::to_string(R) + " + int(sk_thread.x) / 32;\n\tint lane = int(sk_thread.x) % 32;\n#ifdef SK_ROWS\n\tif (" + rv + " >= SK_ROWS) return;\n#endif\n";   /* (the rows the launch gives: sk_kernel_compile, skein-rows-param) */
+		else if (Q > 1) s += "\tint rq = int(sk_group.x);\n\tint lane = int(sk_thread.x);\n";
+		else if (S > 1) s += "\tint row = int(sk_group.x) / " + std::to_string(S) + ";\n\tint lane = (int(sk_group.x) % " + std::to_string(S) + ") * " + std::to_string(T) + " + int(sk_thread.x);\n";
 		else s += "\tint row = int(sk_group.x);\n\tint lane = int(sk_thread.x);\n";
+		if (Q > 1) s += "\tint row = rq / " + std::to_string(Q) + ";\n\tint sub = rq % " + std::to_string(Q) + ";\n";
 		s += body;
 		s += "}\n";
 		return s;
@@ -1887,11 +1987,11 @@ bool node_of(sk_context *ctx, Gen &g, std::vector<sk_expr *> &outs, const char *
 	}
 	std::vector<int64_t> irs = g.row_strides();   /* (round 5) per operand: its elements a row where the launch gives its row stride (0: not) */
 	irs.resize(ops.size(), 0);
-	std::vector<sk_attr> at(13);
+	std::vector<sk_attr> at(15);
 	memset(at.data(), 0, sizeof(sk_attr) * at.size());
 	at[0].name = "source"; at[0].kind = SK_ATTR_STRING; at[0].u.s = src.c_str();
 	at[1].name = "entry"; at[1].kind = SK_ATTR_STRING; at[1].u.s = "skein_kernel";
-	at[2].name = "threads"; at[2].kind = SK_ATTR_INT; at[2].u.i = g.T;
+	at[2].name = "threads"; at[2].kind = SK_ATTR_INT; at[2].u.i = g.T * g.R;
 	at[3].name = "rows"; at[3].kind = SK_ATTR_INT; at[3].u.i = rows;
 	at[4].name = "shared"; at[4].kind = SK_ATTR_INT; at[4].u.i = g.shared_bytes;
 	at[5].name = "label"; at[5].kind = SK_ATTR_STRING; at[5].u.s = lb;
@@ -1902,6 +2002,8 @@ bool node_of(sk_context *ctx, Gen &g, std::vector<sk_expr *> &outs, const char *
 	at[11].name = "shared_units"; at[11].kind = SK_ATTR_INT; at[11].u.i = g.coop_bytes ? g.coop_bytes + g.coop_pad : 0;   /* (more of the group's memory where the target's matrix units are used: the operands' copies and the arrays' rounding) */
 	at[9].name = "in_static"; at[9].kind = SK_ATTR_INTS; at[9].u.ints.data = istat.data(); at[9].u.ints.count = istat.size();
 	at[12].name = "in_rowstride"; at[12].kind = SK_ATTR_INTS; at[12].u.ints.data = irs.data(); at[12].u.ints.count = irs.size();
+	at[14].name = "sub_rows"; at[14].kind = SK_ATTR_INT; at[14].u.i = g.Q;   /* (compiler 4) each row run as sub_rows rows: rows * sub_rows / rows_a_group the groups */
+	at[13].name = "rows_a_group"; at[13].kind = SK_ATTR_INT; at[13].u.i = g.R;   /* (compiler 4) rows a group: threads is the group's, rows / rows_a_group the groups */
 	std::vector<sk_dtype> odt;
 	std::vector<int32_t> ond;
 	std::vector<std::vector<int64_t>> odims;
@@ -2514,6 +2616,44 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 				notes.push_back(w + " (" + ops + ")");
 			}
 		} else {
+			/* (compiler 4) outputs of different rows where some are views (a reshape or permute of a member, as a product's transposed operand
+			 * reads it): the group without those views, which cost no kernel of their own, and without the members only they read. Halved
+			 * instead, the cut fell between a residual add and the layer norm that reads it: the add a kernel of its own, its result read back
+			 * by the norm (the chess step's 24 a step) */
+			if (w == "outputs of different rows" && depth < 8) {
+				std::map<int64_t, int> count;
+				std::vector<int64_t> rows_of(outs0.size());
+				for (size_t j = 0; j < outs0.size(); j++) {
+					const Type &t = outs[j]->t;
+					int a = -1;
+					for (int q = 0; q < t.ndim; q++) if (t.dims[q] < 0) { a = q; break; }
+					if (a < 0) for (int q = 0; q + 1 < t.ndim; q++) if (t.dims[q] != 1) { a = q; break; }
+					rows_of[j] = a < 0 ? 1 : t.dims[a];
+					count[rows_of[j]] += costs_kernel(outs0[j]) ? 2 : 1;   /* (the rows of the outputs that are kernels' count more) */
+				}
+				int64_t main_rows = 0; int best = -1;
+				for (auto &kv : count) if (kv.second > best) { best = kv.second; main_rows = kv.first; }
+				std::set<const sk_expr *> drop;
+				bool views_only = true;
+				for (size_t j = 0; j < outs0.size(); j++) if (rows_of[j] != main_rows) { if (costs_kernel(outs0[j])) views_only = false; drop.insert(outs0[j]); }
+				for (bool more = true; more && views_only;) {   /* (and the members only the dropped read) */
+					more = false;
+					for (size_t m : mem) {
+						const sk_expr *x = order[m];
+						if (drop.count(x) || rootset.count(x) || users[x].empty()) continue;
+						bool only = true;
+						for (const sk_expr *u : users[x]) if (!drop.count(u)) only = false;
+						if (only && !costs_kernel(x)) { drop.insert(x); more = true; }
+					}
+				}
+				std::vector<size_t> rest;
+				for (size_t m : mem) if (!drop.count(order[m])) rest.push_back(m);
+				if (views_only && !drop.empty() && rest.size() >= 2 && rest.size() < mem.size()) {
+					for (sk_expr *o : outs) release(o);
+					try_group(rest, depth + 1);
+					return;
+				}
+			}
 			for (sk_expr *r : res) release(r);
 			if (!late.empty() && late.size() < mem.size() && depth < 8) {   /* (the group without the results nothing reads, made later) */
 				std::vector<size_t> rest;
@@ -2768,6 +2908,9 @@ SK_API sk_status sk_kernel_compile(const char *source, const char *entry, const 
 			}
 		}
 	}
+	/* (compiler 4) a kernel of several rows a group: the rows the launch gives, an Int32 parameter after the row strides on CUDA (elsewhere none: the
+	 * backend launches it where the rows fill its groups) */
+	if (src.find("\n// skein-rows-param") != std::string::npos && !strcmp(target->target, "cuda")) { params += ", uniform int sk_rows"; pre += "#define SK_ROWS sk_rows\n"; }
 	pre += "#define SK_PARAMS " + params + "\n";
 	/* the remainder of signed integers, as C's (the dividend's sign): the SPIR-V OpSRem Slang emits is not that on NVIDIA's Vulkan driver (a negative
 	 * dividend gives the remainder of its unsigned value: -6 % 3 is 1), so there it is made of the quotient, which is truncated */

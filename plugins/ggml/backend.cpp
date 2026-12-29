@@ -1813,6 +1813,8 @@ struct GenKernel {
 	bool vulkan = false;
 	int nptrs = 0;
 	int threads = 0, splits = 1;   /* (splits: the groups a row is spread over) */
+	int rows_a_group = 1;   /* (compiler 4) rows a group (a warp a row): the launch gives the rows (sk_rows) */
+	int64_t sub_rows = 1;   /* (compiler 4) each row run as sub_rows rows */
 	int64_t shared = 0;
 	std::vector<int64_t> row_elems;   /* (compiler round 2) per result its elements a row: the rows are the run's (a node's elements / their sum) */
 	int64_t row_total = 0;
@@ -6269,6 +6271,8 @@ GenKernel *gen_kernel_get(const sk_step &s, int d, const std::vector<int32_t> &h
 	k->max_groups = max_groups;
 	k->threads = (int)attr_i(s, "threads", 0);
 	k->splits = (int)attr_i(s, "splits", 1);
+	k->sub_rows = std::max<int64_t>(1, attr_i(s, "sub_rows", 1));
+	k->rows_a_group = (int)std::max<int64_t>(1, attr_i(s, "rows_a_group", 1));   /* (compiler 4) a warp a row: rows / rows_a_group groups */
 	k->shared = attr_i(s, "shared", 0);
 	k->row_elems.assign(oe->u.ints.data, oe->u.ints.data + oe->u.ints.count);
 	for (int64_t e : k->row_elems) k->row_total += e;
@@ -6363,7 +6367,8 @@ bool Tr::gen_kernel(uint32_t i, const sk_step &s)
 	int64_t rows = gen_rows(s, rn, on, w);
 	if (rows == 0 && check) rows = 1;   /* (supports(): a program of sizes not known yet; the plan of a run knows them) */
 	if (rows <= 0) return no("%s", rows ? w.c_str() : "a generated kernel whose rows are not known");
-	if (k->vulkan && (uint64_t)rows * (uint64_t)k->splits > k->max_groups) return no("a generated kernel of %lld groups, %s takes %u", (long long)(rows * k->splits), devs[pl->dev].name.c_str(), k->max_groups);
+	const int64_t groups = (rows * k->sub_rows + k->rows_a_group - 1) / k->rows_a_group * k->splits;   /* (compiler 4: sub-rows, rows a group) */
+	if (k->vulkan && (uint64_t)groups > k->max_groups) return no("a generated kernel of %lld groups, %s takes %u", (long long)groups, devs[pl->dev].name.c_str(), k->max_groups);
 	/* one result: the kernel's node holds it. Several: the kernel's node holds the first, a node each for the others (gen_holder_own) */
 	const size_t nr = k->row_elems.size();
 	ggml_tensor *node = ggml_custom_4d(g, rt[0], rows * k->row_elems[0], 1, 1, 1, args.data(), (int)args.size(), own_op_cpu, 1, k);
@@ -9479,6 +9484,8 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 				}
 			}
 			[[maybe_unused]] int64_t rows = ggml_nelements(rts[0]) / gk->row_elems[0];   /* (a result holds rows * its elements a row: gen_kernel) */
+			rows *= gk->sub_rows;   /* (the kernel's rows) */
+			if (gk->vulkan && gk->rows_a_group > 1 && rows % gk->rows_a_group) { fprintf(stderr, "ggml plugin: a generated kernel of %d rows a group run for %lld rows on Vulkan (no rows parameter there)\n", gk->rows_a_group, (long long)rows); return GGML_STATUS_FAILED; }
 			if (gk->vulkan) {   /* (vulkan round 1) its operands' and results' buffers' addresses, on ggml-vulkan's queue */
 #ifdef SKEIN_GGML_VULKAN_KERNELS
 				ggml_tensor *ts[GGML_MAX_SRC + 32];
@@ -9487,7 +9494,7 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 				for (int j = 0; j < nops; j++) { ts[np] = t->src[j]; offs[np++] = 0; }
 				for (size_t q = 0; q < nres; q++) { ts[np] = rts[q]; offs[np++] = 0; }
 				char err[300] = "";
-				if (skein_genvk_launch(pl->be, gk->fn, (unsigned)(rows * gk->splits), ts, offs, np, err, sizeof err) != 0) { fprintf(stderr, "ggml plugin: %s\n", err); return GGML_STATUS_FAILED; }
+				if (skein_genvk_launch(pl->be, gk->fn, (unsigned)((rows + gk->rows_a_group - 1) / gk->rows_a_group * gk->splits), ts, offs, np, err, sizeof err) != 0) { fprintf(stderr, "ggml plugin: %s\n", err); return GGML_STATUS_FAILED; }
 				continue;
 #else
 				return GGML_STATUS_FAILED;
@@ -9505,7 +9512,8 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 				if (rs < 0) return GGML_STATUS_FAILED;
 				strides[ns++] = (int)rs;
 			}
-			if (skein_gen_launch(pl->be, gk->fn, (unsigned)(rows * gk->splits), (unsigned)gk->threads, ptrs, np, strides, ns) != 0) return GGML_STATUS_FAILED;
+			if (gk->rows_a_group > 1) strides[ns++] = (int)rows;   /* (compiler 4: the rows, after the row strides: sk_rows) */
+			if (skein_gen_launch(pl->be, gk->fn, (unsigned)((rows + gk->rows_a_group - 1) / gk->rows_a_group * gk->splits), (unsigned)gk->threads, ptrs, np, strides, ns) != 0) return GGML_STATUS_FAILED;
 			continue;
 #else
 			return GGML_STATUS_FAILED;
