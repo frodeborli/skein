@@ -218,7 +218,7 @@ abstract class Optimizer
         return $into;
     }
 
-    /** where the loss of a step is written (null: host memory; the step then waits for it) */
+    /** where the loss of a step is written (null: host memory; the step then runs to its end: Trainer sets it when its model runs on one device, and not for a step after one whose loss was read, which gains nothing from being queued) */
     public ?\Buffers\Device $lossDevice = null;
 
     /**
@@ -231,12 +231,13 @@ abstract class Optimizer
         $into = $this->destinations($graph, $values, $state, $also);
         $loss = $into['loss'];
         $finite = $into['finite'] ?? null;
-        $was = \Skein\defer_runs(true);
+        $queue = $this->lossDevice !== null;   /* (no device for the loss: the step runs to its end, with the loss in host memory) */
+        $was = \Skein\defer_runs($queue);
         try {
             ($this->project ?? \Skein\Project::default())->computeInto($graph, $into, array_intersect_key($values + $state + $data + $this->inputs($t), $graph->inputs));   /* (Parameters bind themselves: not inputs) */
         } finally { \Skein\defer_runs($was); }
         if ($finite && $this->lossScaler) $this->lossScaler->update($finite->value > 0);
-        return new Loss($loss);
+        return $queue ? new Loss($loss) : Loss::resolved((float)$loss->value);
     }
 
     /**

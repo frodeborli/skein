@@ -13,16 +13,23 @@ use Buffers\Tensor;
  */
 final class Loss implements \Stringable
 {
-    private ?float $v = null;
+    private bool $read = false;
 
-    /** @internal made by the optimizer's step */
-    public function __construct(private readonly Tensor $t) {}
+    /** @internal made by the optimizer's step ($v: the loss of a step that waited for it) */
+    public function __construct(private readonly ?Tensor $t, private ?float $v = null) {}
+
+    /** @internal the loss of a step that ran to its end before it returned */
+    public static function resolved(float $v): self { return new self(null, $v); }
+
+    /** @internal whether ->value was read: a loop that reads the loss of every step gains nothing from queued steps (Trainer::step() runs the next one to its end) */
+    public function wasRead(): bool { return $this->read; }
 
     public function __get(string $name): float
     {
         if ($name !== 'value') throw new \Error("Undefined property: " . self::class . "::\$$name");
+        $this->read = true;
         if ($this->v === null) {
-            \Skein\ready($this->t);
+            if (\Fiber::getCurrent()) \Skein\ready($this->t);   /* (in a fiber the fiber waits, the others run; elsewhere the read below waits itself: no pipe, no waiter thread) */
             $this->v = (float)$this->t->value;
         }
         return $this->v;
