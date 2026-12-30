@@ -2,7 +2,8 @@
 ggml-cuda (compiler 4): softmax runs as one kernel with what made its operand in its prologue (a widening of BFloat16, a product with one value,
 a mask broadcast over the rows): an attention written out, its scores a product (BFloat16 under autocast, Float32 at 'highest'). Values as the
 reference's, a mask over the leading or a middle dimension, odd widths; a row masked to -inf everywhere: NaN (as PyTorch's), a row masked to
--1e4: uniform. The gradient from y also, its y recomputed from the scores and the rows' max and sum (as torch.compile's backward).
+-1e4: uniform. The gradient from y also, its y recomputed from the scores and the rows' max and sum (as torch.compile's backward); autocast's
+scores (a BFloat16 product read in Float32) kept in BFloat16 for it, as torch.compile keeps them, not written in Float32.
 Rows of 840 (8 values a lane) and 833 (one)
 --SKIPIF--
 <?php if (!extension_loaded('skein')) die('skip skein extension not loaded');
@@ -66,7 +67,7 @@ foreach ([[[2, 2, 160, 840], [1, 2, 1, 840]], [[2, 2, 160, 833], [1, 2, 1, 833]]
         foreach ($w as $i => $x) $d = max($d, abs($a[$i] - $x));
         $out[] = "d$name " . ($d <= 3e-2 * $sc ? "within BFloat16's rounding of the reference's" : "DIFFERENT ($d of $sc)");
     }
-    printf("%s, y read by a product: fused %d, recomputed %d, y in BFloat16 alone %d; %s\n", json_encode($shape), $cnt('softmax_fused'), $cnt('softmax_recomputed'), $cnt('softmax_bf16_only'), implode('; ', $out));
+    printf("%s, y read by a product: fused %d, recomputed %d, scores kept in BFloat16 %d, y in BFloat16 alone %d; %s\n", json_encode($shape), $cnt('softmax_fused'), $cnt('softmax_recomputed'), $cnt('scores_bf16'), $cnt('softmax_bf16_only'), implode('; ', $out));
 }
 ?>
 --EXPECT--
@@ -77,5 +78,5 @@ foreach ([[[2, 2, 160, 840], [1, 2, 1, 840]], [[2, 2, 160, 833], [1, 2, 1, 833]]
 [2,2,160,833] medium, mask [1,2,1,833]: fused 1, y recomputed in the gradient 1; y the reference's, NaN 266560 of the reference's 266560; dq the reference's, NaN 2560 of the reference's 2560
 [2,3,7,41] medium, mask [1,3,7,41]: fused 0, y recomputed in the gradient 0; y the reference's, NaN 82 of the reference's 82; dq the reference's, NaN 16 of the reference's 16
 [3,2,5,9] highest, mask [3,1,1,9]: fused 0, y recomputed in the gradient 0; y the reference's, NaN 90 of the reference's 90; dq the reference's, NaN 80 of the reference's 80
-[2,2,160,840], y read by a product: fused 1, recomputed 1, y in BFloat16 alone 1; dq within BFloat16's rounding of the reference's; dv within BFloat16's rounding of the reference's
-[2,2,160,833], y read by a product: fused 1, recomputed 1, y in BFloat16 alone 1; dq within BFloat16's rounding of the reference's; dv within BFloat16's rounding of the reference's
+[2,2,160,840], y read by a product: fused 1, recomputed 1, scores kept in BFloat16 1, y in BFloat16 alone 1; dq within BFloat16's rounding of the reference's; dv within BFloat16's rounding of the reference's
+[2,2,160,833], y read by a product: fused 1, recomputed 1, scores kept in BFloat16 1, y in BFloat16 alone 1; dq within BFloat16's rounding of the reference's; dv within BFloat16's rounding of the reference's

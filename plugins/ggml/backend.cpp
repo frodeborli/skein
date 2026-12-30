@@ -1417,6 +1417,7 @@ struct Plan {
 	std::unordered_map<int32_t, SmFw> sm_fw;
 	int softmax_bf16_only = 0;   /* (compiler 4) of those, the softmaxes whose result is written in BFloat16 alone (its readers: casts to it and the gradient) */
 	int softmax_recomputed = 0;   /* (compiler 4) softmax gradients that recompute y from the scores and the rows' statistics */
+	int scores_bf16 = 0;   /* (compiler 4) of their scores, the products kept in BFloat16 (not written in Float32 for a widening): the bytes held for the backward */
 	int softmax_fused = 0;   /* (compiler 4) softmaxes with a scale, a mask or a BFloat16 widening in their kernel's prologue (vis_softmax) */
 	int gelu_colsums = 0;   /* (compiler 4) gelu_grad passes run in the prologue of the column sum of their result (fuse_gelu_colsum()) */
 	int casts_fused = 0;   /* (compiler 4) the products' BFloat16 casts written by another node that passes over the value (fuse_bf16_casts()) */
@@ -2284,12 +2285,14 @@ struct Tr {
 			}
 		}
 		if (!ggml_is_contiguous(t)) return nullptr;
+		ggml_tensor *&made = convert_made[{ t, to }];   /* (a value read by two products, dy by dx's and dW's: converted once) */
+		if (made) return made;
 		VisOp cv;
 		cv.kind = down ? VIS_TO_BF16 : VIS_TO_F32; cv.N = ggml_nelements(t);
 		pl->vis_ops.push_back(cv);
 		pl->own_ops = true;
 		ggml_tensor *a1[1] = { t };
-		return ggml_custom_4d(g, to, t->ne[0], t->ne[1], t->ne[2], t->ne[3], a1, 1, own_op_cpu, 1, &pl->vis_ops.back());
+		return made = ggml_custom_4d(g, to, t->ne[0], t->ne[1], t->ne[2], t->ne[3], a1, 1, own_op_cpu, 1, &pl->vis_ops.back());
 #else
 		(void)t; (void)to;
 		return nullptr;
@@ -2578,6 +2581,7 @@ struct Tr {
 	std::vector<int32_t> trained_steps;   /* the steps of the held tensors adamw updates */
 	bool trained_made = false;
 	std::map<std::tuple<const ggml_tensor *, size_t, int64_t, int64_t, size_t>, ggml_tensor *> bf16_copy;   /* (the producer, offset, ne0, ne1, nb1) -> its BFloat16 copy */
+	std::map<std::pair<const ggml_tensor *, int>, ggml_tensor *> convert_made;   /* (own_convert(): a value and the type) -> its conversion */
 	const ggml_tensor *trained_root(const ggml_tensor *t)
 	{
 		if (!trained_made) {
@@ -2599,6 +2603,46 @@ struct Tr {
 			if (u == r) return r;
 		}
 		return nullptr;
+	}
+	/* (compiler 4) t a Float32 value that is a widening of BFloat16 values (own_convert()'s VIS_TO_F32 or ggml's cast), seen through the views and
+	 * copies the translation made of it (a transpose, a permute, a copy of one, a reshape): the same view of the BFloat16 values, whatever its
+	 * strides. nullptr: not such */
+	ggml_tensor *b16_of(ggml_tensor *t, int depth = 0)
+	{
+		if (!t || depth > 16) return nullptr;
+		if (t->type == GGML_TYPE_BF16) return t;
+		if (t->type != GGML_TYPE_F32 || !t->src[0]) return nullptr;
+		ggml_tensor *s = t->src[0];
+		switch (t->op) {
+		case GGML_OP_CUSTOM:
+			if (!own_op(t) || s->type != GGML_TYPE_BF16 || !ggml_are_same_shape(s, t)) return nullptr;
+			for (const VisOp &cv : pl->vis_ops) if ((const void *)&cv == custom_params(t).userdata) return cv.kind == VIS_TO_F32 ? s : nullptr;
+			return nullptr;
+		case GGML_OP_CPY:   /* (a widening cast, or a copy of a view: the same values) */
+		case GGML_OP_CONT:
+			return ggml_are_same_shape(s, t) ? b16_of(s, depth + 1) : nullptr;
+		case GGML_OP_TRANSPOSE:
+			if (ggml_tensor *b = b16_of(s, depth + 1)) return ggml_transpose(g, b);
+			return nullptr;
+		case GGML_OP_PERMUTE:
+			if (ggml_tensor *b = b16_of(s, depth + 1)) { const int32_t *ax = (const int32_t *)t->op_params; return ggml_permute(g, b, ax[0], ax[1], ax[2], ax[3]); }
+			return nullptr;
+		case GGML_OP_RESHAPE:
+			if (ggml_tensor *b = b16_of(s, depth + 1)) {
+				if (ggml_are_same_shape(b, t)) return b;
+				if (ggml_is_contiguous(b)) return ggml_reshape_4d(g, b, t->ne[0], t->ne[1], t->ne[2], t->ne[3]);
+			}
+			return nullptr;
+		case GGML_OP_VIEW:   /* (a view of a whole dense value: its strides and offset in BFloat16's elements) */
+			if (t->view_src != s || !ggml_is_contiguous(s) || t->view_offs % 4 || t->nb[0] != 4) return nullptr;
+			if (ggml_tensor *b = b16_of(s, depth + 1)) {
+				if (ggml_are_same_shape(b, t) && t->view_offs == 0 && ggml_is_contiguous(t)) return b;
+				if (ggml_is_contiguous(b)) return ggml_view_4d(g, b, t->ne[0], t->ne[1], t->ne[2], t->ne[3], t->nb[1] / 2, t->nb[2] / 2, t->nb[3] / 2, t->view_offs / 2);
+			}
+			return nullptr;
+		default:
+			return nullptr;
+		}
 	}
 	/* bf16: both operands BFloat16 (a BFloat16 training step's: its activations, weights cast from their masters and gradients are BFloat16 in the
 	 * graph): the product as they are, Float32 sums, the result BFloat16 (rounded once, as the cast of a Float32 result was), where the translation
@@ -2622,6 +2666,18 @@ struct Tr {
 			else weight |= held;
 		}
 		if (x->ne[0] != wt->ne[0]) return nullptr;
+		/* (compiler 4) a Float32 product at 'medium' of operands that are widenings of BFloat16 values (a Float32 step reading autocast's BFloat16
+		 * activations): the BFloat16 values as they lie. The translation's widening was rounded back to BFloat16 for the product (by the
+		 * conversion below, or ggml's of its second operand): the same values, two passes over each operand fewer; the Float32 sums */
+		if (!bf16 && !held16 && prec <= SK_PRECISION_MEDIUM && !weight) {
+			ggml_tensor *w16 = b16_of(wt), *x16 = b16_of(x);
+			if (w16 || x16) {   /* (the other operand rounded to BFloat16 once, as the product would: a gradient's dy) */
+				if (!w16) w16 = own_convert(wt, GGML_TYPE_BF16);
+				if (!x16) x16 = own_convert(x, GGML_TYPE_BF16);
+				if (w16 && x16)
+					if (ggml_tensor *r = own_matmul(w16, x16, prec, exact, true, true)) return r;
+			}
+		}
 		/* (compiler 4) a batch of products of BFloat16 operands (autocast's batched products: an attention written out, a head a matrix):
 		 * cuBLAS's strided batch, each operand as it lies (its batch dimensions one stride apart, or a for every b). ggml's product took b
 		 * in Float32 only: the translation widened it and ggml rounded it back, two passes over b a product and its Float32 copy held for
@@ -2662,9 +2718,7 @@ struct Tr {
 		if (!la || !lb || lda > INT32_MAX || ldb > INT32_MAX) return nullptr;
 		const bool half = bf16 || (prec <= SK_PRECISION_MEDIUM && !weight);
 		if (held16 && !half) return nullptr;
-		if (half) {
-			if (!da || !db) return nullptr;
-		}
+		if (half && (!da || !db) && !(bf16 && batch > 1)) return nullptr;   /* (a batch of BFloat16 operands: rows of any stride, as cuBLAS takes them) */
 		if (half && !bf16) {
 			/* (the bytes in their own order converted, then the operand's view of them again: a contiguous conversion, not a transposing copy) */
 			auto to16 = [&](ggml_tensor *t, int l) {
@@ -8781,8 +8835,38 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 	for (uint32_t i = 0; i < p->nsteps; i++) for (uint32_t j = 0; j < p->steps[i].noperands; j++) if (p->steps[i].operands[j] >= 0) tr.uses[p->steps[i].operands[j]]++;
 	for (uint32_t k = 0; k < p->noutputs; k++) tr.uses[p->outputs[k]]++;
 	tr.to_f32.assign(p->nsteps, 0);
+	/* (compiler 4) but a widening that a softmax reads (through its scale and mask) whose gradient recomputes y from x: the product rounded to
+	 * BFloat16 as autocast's, that value read by the softmax and kept for its backward, as torch.compile keeps the scores (Float32 sums were
+	 * twice the bytes held to the backward: the chess model's looks layer, 4.6 GB at 12 heads) */
+	std::vector<char> saved16(p->nsteps, 0);
+	auto elems = [&](int32_t k) -> int64_t {   /* (-1: not known) */
+		const sk_step &e = p->steps[k];
+		if (e.ndim < 0 || !e.dims) return -1;
+		int64_t n = 1;
+		for (int32_t d = 0; d < e.ndim; d++) { if (e.dims[d] < 0) return -1; n *= e.dims[d]; }
+		return n;
+	};
+	for (uint32_t j = 0; j < p->nsteps; j++) {
+		const sk_step &u = p->steps[j];
+		if (u.kind != SK_STEP_OP || u.op != SKOP_SOFTMAX_GRAD || u.noperands != 2 || u.operands[1] < 0 || !attr_i(u, "of_output", 0)) continue;
+		const sk_step &sm = p->steps[u.operands[1]];
+		if (sm.kind != SK_STEP_OP || sm.op != SKOP_SOFTMAX || sm.noperands < 1 || sm.operands[0] < 0) continue;
+		int32_t k = sm.operands[0];
+		const int64_t n = elems(k);
+		if (n <= 0) continue;
+		for (int op : { SKOP_ADD, SKOP_MUL }) {   /* (the mask, then the scale: the operand of the softmax's size) */
+			const sk_step &a = p->steps[k];
+			if (a.kind != SK_STEP_OP || a.op != op || a.noperands != 2) continue;
+			for (int q = 0; q < 2; q++) if (a.operands[q] >= 0 && elems(a.operands[q]) == n && a.operands[1 - q] >= 0 && elems(a.operands[1 - q]) > 0 && elems(a.operands[1 - q]) < n) { k = a.operands[q]; break; }
+		}
+		if (p->steps[k].kind == SK_STEP_OP && p->steps[k].op == SKOP_CAST) saved16[k] = 1;
+	}
 	for (uint32_t i = 0; i < p->nsteps; i++) {
 		const sk_step &st = p->steps[i];
+		if (saved16[i]) {
+			if (st.dtype == SK_FLOAT32 && st.noperands == 1 && st.operands[0] >= 0 && tr.uses[st.operands[0]] == 1) pl->scores_bf16++;
+			continue;
+		}
 		if (st.kind == SK_STEP_OP && st.op == SKOP_CAST && st.dtype == SK_FLOAT32 && st.noperands == 1 && st.operands[0] >= 0 && tr.uses[st.operands[0]] == 1) {
 			/* (compiler 4) through the views read only on the way (a weight gradient's product transposed to the weight's layout, then cast) */
 			int32_t k = st.operands[0];
@@ -12792,8 +12876,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	snprintf(b, sizeof b, "},\"q2s_rows\":\"%lld:%lld\",\"q4k_mma_rows\":\"%lld:%lld\",\"awq_mmq_from\":%lld,\"quant_head\":%s,\"quant_head_sigmas\":%g,\"f16_sums\":%s,\"q4k_mma_sums\":\"%s\",", (long long)pl->q2s_from, (long long)pl->q2s_to, (long long)pl->mma_from, (long long)pl->mma_to,
 		(long long)pl->awq_mmq_from, pl->quant_head ? "true" : "false", (double)pl->quant_head_sigmas, pl->f16_sums ? "true" : "false", pl->q4k_ordered ? "ordered" : "atomic");
 	k += b;
-	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"matmul_views\":%d,\"matmul_bf16_weights\":%d,\"casts_fused\":%d,\"gelu_colsums\":%d,\"softmax_fused\":%d,\"softmax_recomputed\":%d,\"softmax_bf16_only\":%d,\"attn_fw\":%d,\"colsum_bf16\":%d,\"attn_grad_bf16\":%d,\"matmul_adds\":%d,\"epilogue_adds\":%d,\"adamw_scaled\":%d,\"widened_inputs\":%d,\"attn_bf16\":%d,\"attn_scaled\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
-		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->matmul_views, pl->matmul_bf16_weights, pl->casts_fused, pl->gelu_colsums, pl->softmax_fused, pl->softmax_recomputed, pl->softmax_bf16_only, pl->attn_fw_used, pl->colsum_bf16, pl->attn_grad_bf16, pl->matmul_adds, pl->epilogue_adds, pl->adamw_scaled, pl->widened_inputs, pl->attn_bf16, pl->attn_scaled, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
+	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"matmul_views\":%d,\"matmul_bf16_weights\":%d,\"casts_fused\":%d,\"gelu_colsums\":%d,\"softmax_fused\":%d,\"softmax_recomputed\":%d,\"scores_bf16\":%d,\"softmax_bf16_only\":%d,\"attn_fw\":%d,\"colsum_bf16\":%d,\"attn_grad_bf16\":%d,\"matmul_adds\":%d,\"epilogue_adds\":%d,\"adamw_scaled\":%d,\"widened_inputs\":%d,\"attn_bf16\":%d,\"attn_scaled\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
+		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->matmul_views, pl->matmul_bf16_weights, pl->casts_fused, pl->gelu_colsums, pl->softmax_fused, pl->softmax_recomputed, pl->scores_bf16, pl->softmax_bf16_only, pl->attn_fw_used, pl->colsum_bf16, pl->attn_grad_bf16, pl->matmul_adds, pl->epilogue_adds, pl->adamw_scaled, pl->widened_inputs, pl->attn_bf16, pl->attn_scaled, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
 	k += b;
 	snprintf(b, sizeof b, "\"multi_tensor\":{\"adamw\":[%d,%d],\"sumsq\":[%d,%d],\"to_bf16\":[%d,%d]},", pl->mt_adamw[0], pl->mt_adamw[1], pl->mt_sumsq[0], pl->mt_sumsq[1], pl->mt_casts[0], pl->mt_casts[1]);
 	k += b;
