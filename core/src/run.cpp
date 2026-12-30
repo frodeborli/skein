@@ -223,6 +223,8 @@ struct Batcher : CallersBack {
 		for (const Back &k : back_q) add(Owe{ 0, k.rows, k.tokens, 0 }, k.ready);
 		for (auto &e : owe_at) if (!e.second.onward && e.second.live && e.second.ready > 0) add(e.second, e.second.ready);
 	}
+	uint64_t rows_given_up = 0;        /* (stats) the rows of callers whose results were ready and who were not waited for any longer: back_until() */
+	uint64_t rows_unexpected = 0;      /* (stats) the rows of a pipeline call that ran in a pass without the next stage being told they were coming: their piece was not known (owe_next()) */
 	uint64_t gather_with_other = 0;    /* (round 103) decisions to wait while the stage before or after was waiting too (never, by the rule: stats) */
 	std::weak_ptr<Batcher> prev;       /* (round 103) the queue of the stage before, in a pipeline: what is on its way there comes here after its pass */
 	bool staged = false;               /* (round 104) a stage of a pipeline of several (its links to the stages before and after come later) */
@@ -313,8 +315,11 @@ struct Batcher : CallersBack {
 		 * millisecond (black, 8 callers, 20 ms passes) was given up as well: its row went to the next group, a pass late, and the groups changed
 		 * sizes from then on (pipeline_launcher_row)) */
 		while (!back_q.empty() && now - back_q.front().ready > 1000000000) back_q.pop_front();
-		for (const Back &k : back_q)
-			if (back_ns > 0 && (double)now <= back_until(k.ready, (double)k.ready + back_ns)) v.push_back(Owe{ k.ready + (int64_t)back_ns, k.rows, k.tokens, 0 });
+		for (Back &k : back_q) {
+			if (back_ns <= 0) continue;
+			if ((double)now <= back_until(k.ready, (double)k.ready + back_ns)) v.push_back(Owe{ k.ready + (int64_t)back_ns, k.rows, k.tokens, 0 });
+			else if (!k.given) { k.given = true; rows_given_up += (uint64_t)k.rows; }   /* (once: the rows of a caller no longer waited for) */
+		}
 		/* the stage before's queue: its pass starts now, when the running one ends, or when its own wait ends (that stage waits only for passes
 		 * that run, callers, or the queue before it, never for this stage: the waits point back along the pipeline and end). Tried: never two
 		 * batchers' locks in an order that could deadlock */
@@ -1214,7 +1219,10 @@ static void launch(sk_graph *g, const std::shared_ptr<Batcher> &bp)
 			ms[m]->parent = p; ms[m]->member = m; ms[m]->owes = true; b->owe(ms[m], eta, ms[m]->rows, ms[m]->tokens);
 			if (ms[m]->call) b->owe_at[ms[m]].onward = true;
 		}
-		for (sk_job *m : ms) owe_next(m, done_at);   /* (round 103: the next stage expects these rows when this pass ends) */
+		for (sk_job *m : ms) {
+			if (m->call && m->call->pipe && !m->piece) b->rows_unexpected += (uint64_t)m->rows;
+			owe_next(m, done_at);   /* (round 103: the next stage expects these rows when this pass ends) */
+		}
 	}
 	if (!p->async) {   /* it ran here: the device is free again, the calls take their results */
 		b->busy = false;
@@ -1324,7 +1332,7 @@ std::string batch_detail(sk_graph *g, std::vector<sk_graph *> *composed)
 	uint64_t np = 0, nr = 0;
 	bool first = true;
 	for (auto &e : b->sizes) { s += (first ? "\"" : ",\"") + std::to_string(e.first) + "\":" + std::to_string(e.second); first = false; np += e.second; nr += e.second * (uint64_t)e.first; }
-	snprintf(buf, sizeof buf, "},\"mean_rows\":%.3f,\"compositions\":%zu,\"padded_rows\":%llu,\"pass_ms\":{", np ? (double)nr / (double)np : 0.0, b->graphs.size(), (unsigned long long)b->padded_rows);
+	snprintf(buf, sizeof buf, "},\"mean_rows\":%.3f,\"compositions\":%zu,\"padded_rows\":%llu,\"rows_given_up\":%llu,\"rows_unexpected\":%llu,\"pass_ms\":{", np ? (double)nr / (double)np : 0.0, b->graphs.size(), (unsigned long long)b->padded_rows, (unsigned long long)b->rows_given_up, (unsigned long long)b->rows_unexpected);
 	s += buf;
 	first = true;
 	for (auto &e : b->pass_ns) { snprintf(buf, sizeof buf, "%s\"%lld\":%.4f", first ? "" : ",", (long long)e.first, e.second.ns / 1e6); s += buf; first = false; }

@@ -12,7 +12,7 @@ namespace sk {
 struct CallersBack {
 	/* (round 103) pipeline calls whose results are ready and whose callers are expected back with their next call (first stage): when the results
 	 * were ready, rows, tokens; consumed one a call, oldest first. back_ns: the time from results to the next call (an average) */
-	struct Back { int64_t ready, rows, tokens; uint64_t id = 0; };   /* (id: round 104, sk_graph_batch_leave()) */
+	struct Back { int64_t ready, rows, tokens; uint64_t id = 0; bool given = false; };   /* (id: round 104, sk_graph_batch_leave()) */
 	std::deque<Back> back_q;
 	double back_ns = 0, back_dev = 0;  /* (and its mean deviation: callers of one pass come back spread out, one host thread resuming them in turn) */
 	/* (round 104) a graph on one device: the callers of a pass come back one after another (one host thread resumes them in turn, each with its
