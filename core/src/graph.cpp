@@ -1395,6 +1395,7 @@ void plans_clear(sk_context *ctx)
 	std::lock_guard<std::mutex> g(ctx->plans->mu);
 	ctx->plans->m.clear();
 	ctx->plans->keep.clear();
+	ctx->plans->keep_bytes = 0;
 }
 
 /* (cleanup 12) the cache does not hold plans: a plan lives as long as the graphs that use it, and goes with the last of them (its weights, the tensors
@@ -1539,6 +1540,25 @@ static std::vector<std::string> front_names(const Compiled *c, const std::vector
 	std::vector<std::string> r;
 	for (int32_t k : lookup_front_inputs(c->front)) r.push_back(k >= 0 && (size_t)k < names.size() ? names[k] : std::string("(rows looked up)"));
 	return r;
+}
+
+/* A plan whose graph is gone is kept for the next graph of the same structure (PlanCache::keep) only when it holds next to nothing: at most
+ * KEEP_CAPTURED bytes of captured tensors (a recipe's own constants, a scalar or a small table: 64 KB is far above those and far below the
+ * smallest weight worth sharing, so a model's Parameters are never pinned by it) and at most KEEP_DEVICE on its device (a small graph's
+ * working memory: 1 MiB is a few hundred times a tiny init or loss graph's, and a model's plan holds its weights, orders of magnitude more) */
+static const uint64_t KEEP_CAPTURED = 64u << 10, KEEP_DEVICE = 1u << 20;
+
+/* the bytes of the tensors a plan captured (its program's params): a recipe's own constants are a few bytes, a model's weights are not */
+static uint64_t captured_bytes(const Compiled &c)
+{
+	uint64_t bytes = 0;
+	for (const DLManagedTensorVersioned *t : c.prog->params) {
+		if (!t) continue;
+		uint64_t n = 1;
+		for (int d = 0; d < t->dl_tensor.ndim; d++) n *= (uint64_t)t->dl_tensor.shape[d];
+		bytes += n * ((uint64_t)t->dl_tensor.dtype.bits * t->dl_tensor.dtype.lanes + 7) / 8;
+	}
+	return bytes;
 }
 
 static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec *be, const std::string &opt_key, const std::vector<std::string> &options_in,
@@ -1798,13 +1818,12 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		if (ctx->plans->m.size() >= 512)   /* bounded: the entries of plans that are gone */
 			for (auto it = ctx->plans->m.begin(); it != ctx->plans->m.end();) it = it->second.expired() ? ctx->plans->m.erase(it) : std::next(it);
 		ctx->plans->m[key] = c;
-		/* (a plan with nothing on a device, no tables kept in host memory and no captured tensors of its own is held: see PlanCache::keep) */
+		/* (a plan that holds next to nothing, see KEEP_CAPTURED and KEEP_DEVICE, and no tables kept in host memory is held: see PlanCache::keep) */
 		uint64_t dev_bytes = 0;
 		const bool has_mem = be->b.struct_size >= offsetof(sk_backend, plan_memory) + sizeof be->b.plan_memory && be->b.plan_memory;
-		if (be != &placer_rec && !c->front && c->held.empty() && !(has_mem && be->b.plan_memory(be->b.state, c->plan, &dev_bytes) == SK_OK && dev_bytes > 0)) {
-			ctx->plans->keep.push_back(c);
-			if (ctx->plans->keep.size() > 512) ctx->plans->keep.pop_front();
-		}
+		const uint64_t cap = captured_bytes(*c);
+		if (be != &placer_rec && !c->front && cap <= KEEP_CAPTURED && !(has_mem && be->b.plan_memory(be->b.state, c->plan, &dev_bytes) == SK_OK && dev_bytes > KEEP_DEVICE))
+			ctx->plans->hold(c, cap + dev_bytes);
 	}
 	return c;
 }
@@ -4587,6 +4606,14 @@ sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorV
 	else
 	st = c->be->b.run(c->be->b.state, c->plan, rp.params.data(), rp.ins.data(), rp.b->scalars.data(), outs);
 	if (st == SK_OK) { c->runs++; if (!rp.defer) c->run_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tr).count(); }   /* (a deferred run's time is not its work's) */
+	if (st == SK_OK && c->be == &placer_rec && !c->keep_checked.exchange(true) && !c->front && placement_holds_nothing(c->plan)) {
+		/* (a placed plan is made at its first run: only now is known whether it holds device memory. One that holds none, and only a recipe's own
+		 * small constants of captured tensors (a scalar), is kept like an unplaced one) */
+		if (captured_bytes(*c) <= KEEP_CAPTURED) {
+			std::lock_guard<std::mutex> g(rp.ctx->plans->mu);
+			rp.ctx->plans->hold(rp.c, captured_bytes(*c));
+		}
+	}
 	if (st == SK_OK && !builtin && c->dev_type >= 0) {
 		const DLDevice dev{ (DLDeviceType)c->dev_type, c->dev_id };
 		if (moved.empty() && !device_is_host(dev))

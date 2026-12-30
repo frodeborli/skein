@@ -4150,6 +4150,21 @@ void placement_release_input_copies(const void *host)
 				if (sg->keep_in[k] && sg->keep_src[k] == host) { if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: the stage's copy %zu of %p (%" PRIu64 " bytes, device %d) is freed\n", k, host, dl_bytes(sg->keep_in[k]), (int)sg->keep_in[k]->dl_tensor.device.device_type); if (sg->keep_in[k]->deleter) sg->keep_in[k]->deleter(sg->keep_in[k]); sg->keep_in[k] = nullptr; }
 	}
 }
+bool placement_holds_nothing(void *plan)   /* (at most a megabyte on its stages' devices) */
+{
+	PPlan *pl = (PPlan *)plan;
+	std::lock_guard<std::recursive_mutex> g(pl->mu);
+	if (!pl->placed || pl->stages.empty()) return false;
+	for (const auto &sp : pl->stages) {
+		const Stage &st = *sp;
+		uint64_t need = 0;
+		if (!st.plan || !st.be) return false;
+		if (st.be->b.run == reference_backend.run) continue;   /* (host memory: nothing on a device) */
+		if (!st.be->b.plan_memory || st.be->b.plan_memory(st.be->b.state, st.plan, &need) != SK_OK || need > (1u << 20)) return false;   /* (graph.cpp KEEP_DEVICE) */
+	}
+	return true;
+}
+
 uint64_t placement_whole_runs(void *plan) { return ((PPlan *)plan)->whole_runs.load(); }
 uint64_t placement_in_place_searches(void *plan) { return ((PPlan *)plan)->in_place_searches.load(); }
 

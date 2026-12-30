@@ -67,6 +67,7 @@ struct Compiled {
 	std::vector<std::string> opts;             /* (round 99) the options its backend compiled it with */
 	std::vector<std::string> kernels_declined; /* (compiler round 4) the fusion groups that are not kernels in it and why (sk_graph_stats: "kernels_declined"), as its bound has them */
 	std::vector<std::string> attention_choices; /* (compiler round 4) the attentions of its program that run as an implementation of the standard library, chosen by measurement, and why (sk_graph_stats: "attention_choices") */
+	std::atomic<bool> keep_checked{ false };   /* a placed plan: asked once after a run whether it holds nothing on a device (PlanCache::keep) */
 	std::atomic<uint64_t> hits{0}, runs{0}, run_ns{0};   /* plan cache hits after the first; synchronous runs and their time */
 	int32_t dev_type = -1, dev_id = 0;         /* (round 97) the DLPack device its backend runs it on (-1: not known): an input on another
 	                                            * device is copied to host memory for the run (run_sync), not refused */
@@ -212,7 +213,15 @@ struct PlanCache {
 	/* the plans that hold nothing on a device and no captured tensors (the reference backend's, a backend's that keeps only its own bookkeeping), the last 512 made: they
 	 * are held, so that a graph made again for the same structure (a Graph built in a loop, a test's temporary one) finds its plan instead of compiling it again.
 	 * A plan with device memory is not: it goes with its graphs (plans_released_with_project.phpt) */
-	std::deque<std::shared_ptr<sk::Compiled>> keep;
+	std::deque<std::pair<std::shared_ptr<sk::Compiled>, uint64_t>> keep;   /* (each with the bytes it holds: what it captured, what its stages hold) */
+	uint64_t keep_bytes = 0;
+	/* (mu held) holds c, the oldest first out: at most 512 plans and 64 MiB between them, so that a long session making graphs cannot pin memory without limit */
+	void hold(std::shared_ptr<sk::Compiled> c, uint64_t bytes)
+	{
+		keep.emplace_back(std::move(c), bytes);
+		keep_bytes += bytes;
+		while (keep.size() > 512 || keep_bytes > (64u << 20)) { keep_bytes -= keep.front().second; keep.pop_front(); }
+	}
 };
 
 struct JobList {
@@ -511,6 +520,7 @@ std::string placement_lookup_words(void *plan);
  * "memory"}]}, the stages' backends' plan_info in *info (one per stage), the targets' profiles as the placement used them in *profile; "" if
  * it has not been placed yet */
 std::string placement_record(void *plan, std::string *info, std::string *profile, bool counters = false);   /* counters: the stages' info with their run_ counters (stats), not as recorded (fingerprinted) */
+bool placement_holds_nothing(void *plan);   /* a placed plan whose stages are made and hold next to nothing (plan_memory of at most a megabyte each): it may be kept for a graph made again (PlanCache::keep) */
 uint64_t placement_whole_runs(void *plan);   /* the runs of a placed plan that its one stage took as the whole program */
 uint64_t placement_in_place_searches(void *plan);   /* (compiler 4) the runs of a placed plan that searched their binding for results written into inputs' memory */
 std::string skj_json(const skj *v, const char *skip);   /* a JSON value written out, without the object members whose names start with skip */
