@@ -35,7 +35,9 @@ foreach (vis_conv_cases() as $name => [$xs, $ws, $b, $st, $pad, $dil]) {
     $want = array_map('vis_flat', $ref->compute($g, $in));
     $S = array_map('vis_flat', $ref->compute($sg, $in));
     foreach ($targets as $label => $opts) foreach (['highest' => 0, 'high' => 0, 'medium' => 0] as $prec => $tol) {
-        $tol = matmul_bound($prec) + 2e-6;   /* (matmul's contract, matmul_bound.inc; the sums' order: 2e-6. 'high' (widen round 13): no operand rounded below TF32) */
+        $tol = matmul_bound($prec, 0, $prec === 'medium' && !str_starts_with($label, 'ggml-cpu') ? DType::BFloat16 : null) + 2e-6;
+        /* (compiler round 4: at 'medium' a training step on a GPU is autocast (on the CPU it is not, as torch's), the gradients BFloat16 results: one rounding more, as torch's: its dw of "one pixel" at seed 1209082369 is 0.0086398 S on the 3090, ours 0.00864, the operands' bound 0.0078278) */
+        /* (matmul's contract, matmul_bound.inc; the sums' order: 2e-6. 'high' (widen round 13): no operand rounded below TF32) */
         $n++;
         $got = array_map('vis_flat', (new Skein\Project(backend: 'ggml', options: $opts, matmulPrecision: $prec))->compute($g, $in));
         foreach ($want as $k => $wv) {
