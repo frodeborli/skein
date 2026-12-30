@@ -431,9 +431,10 @@ struct Gen {
 	 * or after a store. Why: a thread waits for each read in turn, and a store ends the compiler's knowledge of what was read (an operand
 	 * and a result may be the same memory, as far as it knows), so the three loops of add + rms_norm read the same elements three times
 	 * and their constants once an element: measured on an RTX 3090 inside a captured run, 3.1 us a launch against 1.5 with one read
-	 * (the operations apart: 3.1). The loops over a row that share their trip (the first such loop's count and step, at most 16 elements a
+	 * (the operations apart: 3.1). The loops over a row that share their trip (the first such loop's count and step, at most 32 elements a
 	 * thread) are written over `it`, the thread's it-th element; the reads go to a prologue as they are met (hoist_load), kept per operand
-	 * and index. */
+	 * and index. (compiler 4: 32, not 16: a row of up to 1024 is a warp's (the warp a row below), and a layer norm of 768, 24 elements a
+	 * thread, read its operands four times, 227 us against torch.compile's 107 on an RTX 3090) */
 	bool hoist_on = false, in_dom = false;
 	int guarded = 0;   /* inside a branch of a concatenation or a padding */
 	int64_t dom_C = 0, dom_stride = 0, dom_P = 0;
@@ -449,7 +450,7 @@ struct Gen {
 			const int64_t c = C / Q;
 			const std::string cs = std::to_string(c);
 			if (hoist_on) {
-				if (!dom_C) { int64_t P = (c + stride - 1) / stride; if (P <= 16) { dom_C = C; dom_stride = stride; dom_P = P; } else dom_C = -1; }
+				if (!dom_C) { int64_t P = (c + stride - 1) / stride; if (P <= 32) { dom_C = C; dom_stride = stride; dom_P = P; } else dom_C = -1; }
 				in_dom = dom_C == C && dom_stride == stride;
 			}
 			if (in_dom) line("for (int it = 0; it < " + std::to_string(dom_P) + "; it++) { int e_ = lane + it * " + std::to_string(stride) + ";" + (c % stride ? " if (e_ >= " + cs + ") break;" : "") + " int e = sub * " + cs + " + e_;");
@@ -458,7 +459,7 @@ struct Gen {
 			return;
 		}
 		if (hoist_on) {
-			if (!dom_C) { int64_t P = (C + stride - 1) / stride; if (P <= 16) { dom_C = C; dom_stride = stride; dom_P = P; } else dom_C = -1; }
+			if (!dom_C) { int64_t P = (C + stride - 1) / stride; if (P <= 32) { dom_C = C; dom_stride = stride; dom_P = P; } else dom_C = -1; }
 			in_dom = dom_C == C && dom_stride == stride;
 		}
 		if (in_dom) line("for (int it = 0; it < " + std::to_string(dom_P) + "; it++) { int e = lane + it * " + std::to_string(stride) + ";" + (C % stride ? " if (e >= " + std::to_string(C) + ") break;" : ""));
