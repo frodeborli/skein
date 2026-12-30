@@ -1469,6 +1469,19 @@ struct Plan {
 	ggml_backend_buffer_t spool = nullptr;
 	size_t spool_cap = 0, spool_used = 0, spool_dirty = 0;
 	int64_t last_reads = 0;   /* the copies of the last run's results from the device (plan_info: run_result_reads) */
+	/* (the binding's analysis, memoised) what a run's binding of inputs and destinations makes of the graph (state pairs, results computed in their
+	 * destinations, copies made nothing) depends on the bindings alone: bind_sig is everything it reads, bind_memory its outcome. A run whose
+	 * signature is the last one's reuses it (a Trainer's step binds the same 461 weights and as many results every step). The signature: per input
+	 * the device tensor (its address, its data, buffer, layout, size) and per result the destination (whether it is the device tensor's own wrapper, the
+	 * device tensor's data, buffer, layout, size, device); nothing else is read: the plan's own flags (in_viewed, out_twice) are fixed with the
+	 * plan, the state pairs only change here (a changed binding is a changed signature), and the allocation state is not read */
+	struct BoundAt { ggml_tensor *t; void *data; ggml_backend_buffer_t buf; bool copy; };
+	std::vector<uintptr_t> bind_sig;
+	std::vector<BoundAt> bind_memory;
+	bool bind_valid = false;
+	int64_t bind_analyses = 0;
+	std::vector<uint32_t> res_order;   /* (the order results are handed back in: fixed with the plan) */
+	bool res_order_made = false;
 	int64_t last_sets = 0;   /* the copies of the last run's inputs to the device (plan_info: run_input_copies) */
 	std::vector<uint8_t> shost;
 	std::map<const ggml_tensor *, size_t> spooled;   /* a pooled leaf: its offset in the buffer */
@@ -10223,6 +10236,7 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 	std::vector<std::pair<ggml_tensor *, std::pair<void *, ggml_backend_buffer_t>>> restore;
 	/* (the leaves bound to this run's memory unbound whichever way it returns: round 56, a run refused after a host input was bound where it is
 	 * left the leaf on the caller's memory, and the next run wrote its input into it, freed by then) */
+	restore.reserve(pl->ins.size() + pl->outs.size());   /* (a Trainer's step binds 900: not grown by doubling) */
 	struct RestoreLeaves { decltype(restore) &r; ~RestoreLeaves() { for (auto &e : r) { e.first->data = e.second.first; e.first->buffer = e.second.second; } } } restore_leaves{ restore };
 	for (auto &e : pl->small_scalars)   /* (exact_ints(): its arithmetic in Float32 took the scalar within this bound) */
 		if (scalars && (scalars[e.first].i < -e.second || scalars[e.first].i > e.second))
@@ -10621,9 +10635,23 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 	for (size_t q = 0; q < pl->ins.size(); q++) in_gt[q] = gt_of(inputs[pl->ins[q].index]);
 	for (size_t k = 0; k < pl->outs.size(); k++) out_gt[k] = pl->outs[k].alias_input < 0 ? gt_of(outputs[k]) : nullptr;
 	bool pairs_changed = false;
+	std::vector<uintptr_t> sig;   /* (the binding's signature: see Plan::bind_sig) */
+	sig.reserve(pl->ins.size() * 5 + pl->outs.size() * 7);
+	for (size_t q = 0; q < pl->ins.size(); q++) {
+		const GT *g = in_gt[q];
+		sig.insert(sig.end(), { (uintptr_t)g, g ? (uintptr_t)g->t->data : 0, g ? (uintptr_t)g->buf : 0, g ? (uintptr_t)g->layout : 0, g ? (uintptr_t)ggml_nbytes(g->t) : 0 });
+	}
+	for (size_t k = 0; k < pl->outs.size(); k++) {
+		const GT *g = out_gt[k];
+		sig.insert(sig.end(), { (uintptr_t)(g && outputs[k] != &g->m), (uintptr_t)g, g ? (uintptr_t)g->t->data : 0, g ? (uintptr_t)g->buf : 0, g ? (uintptr_t)g->layout : 0, g ? (uintptr_t)ggml_nbytes(g->t) : 0, g ? (uintptr_t)g->dev : 0 });
+	}
+	for (const Plan::StatePair &sp : pl->state_pairs) if (sp.copy && sp.out->op == GGML_OP_NONE) sp.out->op = GGML_OP_CONT;   /* (the last run's copies made nothing: copies again until bound) */
+	const bool bind_hit = pl->bind_valid && pl->bind_sig == sig;
+	if (!bind_hit) {
+	pl->bind_analyses++;
+	pl->bind_valid = false;
 	{
 		std::vector<Plan::StatePair> want;
-		for (const Plan::StatePair &sp : pl->state_pairs) if (sp.copy && sp.out->op == GGML_OP_NONE) sp.out->op = GGML_OP_CONT;   /* (the last run's copies made nothing: copies again until bound) */
 		/* (perf2) the inputs by the address of their device tensor: a result's input in its memory looked up, not searched for among all (a
 		 * Trainer's step, 461 inputs and as many results: 0.7 ms of every step) */
 		std::vector<std::pair<const void *, uint32_t>> in_at;   /* (flat and sorted: a node a map's entry is an allocation a run, 461 of them) */
@@ -10654,7 +10682,7 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 		}
 	}
 	/* results into their destinations in our memory: the node computes there (no copy after the run) */
-	std::vector<ggml_tensor *> copied;   /* (widen round 11) copies of inputs made nothing this run */
+	pl->bind_memory.clear();
 	auto unconvert = [&](OutSpec &o) {   /* (a state made ggml's copy into the input's memory but not computed there this run: a result in the graph's memory again, for good) */
 		if (!o.into || o.t->src[1] != o.into) return;
 		o.t->op = GGML_OP_CONT; o.t->src[1] = nullptr; o.t->flags = o.into_flags; o.no_into = true; pl->allocated = false;
@@ -10725,9 +10753,16 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 		if (cp && (twice || cp->out->op != GGML_OP_CONT)) continue;   /* (copied after the run as before; or its copy bound already: a second result of it) */
 		if (twice) { unconvert(o); continue; }
 		ggml_tensor *b = cp ? cp->out : o.t;
-		restore.push_back({ b, { b->data, b->buffer } });
-		b->data = dg->t->data; b->buffer = dg->buf;
-		if (cp) { b->op = GGML_OP_NONE; copied.push_back(b); }
+		pl->bind_memory.push_back({ b, dg->t->data, dg->buf, cp != nullptr });
+	}
+	pl->bind_sig = std::move(sig);
+	pl->bind_valid = true;
+	}   /* (!bind_hit) */
+	std::vector<ggml_tensor *> copied;   /* (widen round 11) copies of inputs made nothing this run */
+	for (const Plan::BoundAt &e : pl->bind_memory) {
+		restore.push_back({ e.t, { e.t->data, e.t->buffer } });
+		e.t->data = e.data; e.t->buffer = e.buf;
+		if (e.copy) { e.t->op = GGML_OP_NONE; copied.push_back(e.t); }
 	}
 	/* views of a leaf bound to other memory this run (a cache written in place): ggml set their address at the first allocation and keeps it; and
 	 * views of a leaf bound last run but not this one (round 24: a ggml tensor as the input once, a host tensor the next time: the views still read
@@ -11138,15 +11173,18 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 		g->ranged = o.ranged && (o.range_k < 0 || (scalars && scalars[o.range_k].i == o.rhi + 1));
 		g->rlo = o.rlo; g->rhi = o.rhi;
 	};
-	std::vector<size_t> order;
-	std::unordered_set<const ggml_tensor *> leaves;   /* (perf2: looked up, not searched for: 2 x 461 x 461 of a Trainer's step, 0.4 ms) */
-	for (const InSpec &is : pl->ins) leaves.insert(is.leaf);
-	for (int pass = 0; pass < 2; pass++)
-		for (size_t k = 0; k < pl->outs.size(); k++) {
-			const ggml_tensor *r = pl->outs[k].t->view_src ? pl->outs[k].t->view_src : pl->outs[k].t;
-			const bool of_input = leaves.count(r) != 0;
-			if (of_input == (pass == 0)) order.push_back(k);
-		}
+	if (!pl->res_order_made) {   /* (fixed with the plan: made once) */
+		std::unordered_set<const ggml_tensor *> leaves;   /* (perf2: looked up, not searched for: 2 x 461 x 461 of a Trainer's step, 0.4 ms) */
+		for (const InSpec &is : pl->ins) leaves.insert(is.leaf);
+		for (int pass = 0; pass < 2; pass++)
+			for (size_t k = 0; k < pl->outs.size(); k++) {
+				const ggml_tensor *r = pl->outs[k].t->view_src ? pl->outs[k].t->view_src : pl->outs[k].t;
+				const bool of_input = leaves.count(r) != 0;
+				if (of_input == (pass == 0)) pl->res_order.push_back((uint32_t)k);
+			}
+		pl->res_order_made = true;
+	}
+	const std::vector<uint32_t> &order = pl->res_order;
 	for (size_t kk = 0; kk < order.size() && st == SK_OK; kk++) {
 		const size_t k = order[kk];
 		cur_k = k;
@@ -12609,8 +12647,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	/* the device's Float32 product class (product_class(): in the record, so a plan made on another class is another plan), where it came from and
 	 * the probes that had to be tried again (run_: not in the record) */
 	const Dev *dv = pl->dev >= 0 ? &devs[pl->dev] : nullptr;
-	snprintf(b, sizeof b, "\"f32_products\":{\"precision\":\"%s\",\"chunk_rows\":%d}},\"run_f32_class_from\":\"%s\",\"run_f32_probe_retries\":%d,\"run_input_copies\":%lld,\"run_result_reads\":%lld",
-		!dv ? "highest" : dv->precision ? sk_precision_name((sk_precision)dv->precision) : "below medium", dv ? dv->chunk_rows : 0, dv && !dv->cpu ? dv->class_from : "cpu", dv ? dv->probe_retries : 0, (long long)pl->last_sets, (long long)pl->last_reads);
+	snprintf(b, sizeof b, "\"f32_products\":{\"precision\":\"%s\",\"chunk_rows\":%d}},\"run_f32_class_from\":\"%s\",\"run_f32_probe_retries\":%d,\"run_input_copies\":%lld,\"run_result_reads\":%lld,\"run_binding_analyses\":%lld",
+		!dv ? "highest" : dv->precision ? sk_precision_name((sk_precision)dv->precision) : "below medium", dv ? dv->chunk_rows : 0, dv && !dv->cpu ? dv->class_from : "cpu", dv ? dv->probe_retries : 0, (long long)pl->last_sets, (long long)pl->last_reads, (long long)pl->bind_analyses);
 	k += b;
 	if (pl->op_prof) {   /* (archs round 11) SKEIN_GGML_OP_TIMES: run_op_total_ns of all and the 14 costliest "<skein op> > <ggml op> <type>" as [name, nodes, ns] (the nodes of every run, their time summed) */
 		std::vector<std::pair<int64_t, std::string>> v;
