@@ -68,8 +68,15 @@ $st = $two->stats($g)['pipeline']['stages'];
 $d = 0;
 foreach ([0, 3, 7] as $k) foreach ($got[$k] as $r => $v) foreach ($host($plain->compute($g, ['x' => $row($k * 100 + $r)])[0])[0] as $j => $w) $d = max($d, abs($v[$j] - $w));
 echo "results: ", $d < 2e-3 ? 'as on one device' : "differ by $d", "\n";
+/* The passes counted, not their timing: a caller the host holds up for a few ms joins the pass of the other group once (a pass of another size: one in
+ * a run of 42 on a loaded machine, {"1":22,"6":1,"7":19}); the groups are the same. Where the groups changed (the fault above) the passes of other
+ * sizes than the two usual ones were most of them: 6 or 7 sizes in 20 steps. So: all but 3 of the passes are of the two commonest sizes, and at most
+ * two passes a step */
 $sizes = $st[0]['batch_rows'];
-echo "groups: ", count($sizes) <= 2 && array_sum($sizes) <= 2 * $steps + 2 ? 'stay as they formed' : json_encode([$st[0]['batch_rows'], $st[1]['batch_rows']]), "\n";
+$n_passes = array_sum($sizes);
+rsort($sizes);
+$strays = $n_passes - ($sizes[0] ?? 0) - ($sizes[1] ?? 0);
+echo "groups: ", $strays <= 3 && $n_passes <= 2 * $steps + 2 ? 'stay as they formed' : json_encode([$st[0]['batch_rows'], $st[1]['batch_rows']]), "\n";
 ?>
 --EXPECT--
 results: as on one device

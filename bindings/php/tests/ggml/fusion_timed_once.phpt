@@ -46,7 +46,7 @@ $under = $counts($p);
 while (!$f->isTerminated()) { $r = [$s]; $w = $e = null; stream_select($r, $w, $e, 10); $s = $f->resume(); }
 Skein\reset_async();
 echo "under load (a run live: ", $live ? 'yes' : 'no', "): ", json_encode($under), "\n";
-for ($t = 0; $t < 100 && $counts($p)[1] > 0; $t++) usleep(100000);   // (the compile thread times them when no run runs)
+for ($t = 0; $t < 20000 && $counts($p)[1] > 0; $t++) usleep(1000);   // (the compile thread times them when no run runs; polled every ms: the one being timed counts as waiting until it is counted as measured)
 echo "then, with no run: ", json_encode($counts($p)), "\n";
 exec('rm -rf ' . escapeshellarg($dir));
 ?>

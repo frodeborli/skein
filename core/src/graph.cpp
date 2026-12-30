@@ -3062,7 +3062,9 @@ bool retime_one()
 	return !pends().q.empty();
 }
 bool retime_waiting() { std::lock_guard<std::mutex> l(pends().mu); return !g_exiting && !pends().q.empty(); }
-void timing_counts(uint64_t *timed, uint64_t *waiting) { std::lock_guard<std::mutex> l(pends().mu); *timed = g_timed.load(); *waiting = pends().q.size(); }
+/* (waiting: the keys pended and not yet kept, so the one being timed now too: it was left out when this counted the queue, which retime_one() has taken it from
+ * by then, and a caller that waits for 0 read it before the measurement was counted: fusion_timed_once saw 5 measured, 0 waiting on a loaded machine) */
+void timing_counts(uint64_t *timed, uint64_t *waiting) { std::lock_guard<std::mutex> l(pends().mu); *timed = g_timed.load(); *waiting = pends().keys.size(); }
 
 std::set<const sk_expr *> q8_1_readbacks(const Bound *b)
 {
