@@ -99,7 +99,7 @@ foreach ([[[12, 96, 64], [12, 64, 80], [1, 0, 2]], [[2, 3, 72, 64], [2, 3, 64, 1
         foreach ($wv as $i => $v) $d = max($d, abs($xv[$i] - $v));
         $out[] = "$kk " . ($d <= 2e-2 * $sc ? "within BFloat16's rounding" : "DIFFERENT ($d of $sc)");
     }
-    printf("heads split, their gradient's transpose: copies of views %d; %s\n", $cnt('view_copies') + $cnt('view_copies_own'), implode(', ', $out));
+    printf("heads split, their gradient's transpose: copies of views %d (the plugin's %d); %s\n", $cnt('view_copies'), $cnt('view_copies_own'), implode(', ', $out));
 }
 ?>
 --EXPECT--
@@ -110,4 +110,4 @@ Float32 of widened [96,12,64] x [80,12,64] (permuted): products of views 3; y wi
 Float32 of widened [12,96,64] x [12,64,80]: products of views 3; y within BFloat16's rounding, da within BFloat16's rounding, db within BFloat16's rounding
 [12,96,64] x [12,64,80], joined [1,0,2]: written joined 1; y within BFloat16's rounding, da within BFloat16's rounding, db within BFloat16's rounding
 [2,3,72,64] x [2,3,64,136], joined [0,2,1,3]: written joined 0; y within BFloat16's rounding, da within BFloat16's rounding, db within BFloat16's rounding
-heads split, their gradient's transpose: copies of views 0; dx within BFloat16's rounding, dk within BFloat16's rounding
+heads split, their gradient's transpose: copies of views 0 (the plugin's 0); dx within BFloat16's rounding, dk within BFloat16's rounding

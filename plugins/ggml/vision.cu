@@ -978,6 +978,25 @@ __global__ void __launch_bounds__(256) vis_softmax_grad(const void *y, const voi
 }
 
 
+/* (compiler 4) a view whose rows are contiguous (a permute of a model's heads, [D, heads, rows] of [D, rows, heads]) made contiguous, 16 bytes a
+ * load where the rows and strides allow, one element otherwise. ggml's copy moved an element a thread: 84 copies of the chess model's step,
+ * 5.2 ms */
+__global__ void __launch_bounds__(256) vis_view_copy(const char *s, char *d, int64_t ne0, int64_t ne1, int64_t ne2, int64_t s1, int64_t s2, int64_t s3, int64_t off, int es, int ch, int64_t n)
+{
+	const int64_t t = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+	if (t >= n) return;
+	const int64_t c0 = ne0 / ch;
+	int64_t r = t / c0;
+	const int64_t i0 = (t % c0) * ch, i1 = r % ne1; r /= ne1;
+	const int64_t i2 = r % ne2, i3 = r / ne2;
+	const int64_t se = off + i0 + i1 * s1 + i2 * s2 + i3 * s3;
+	const int bytes = ch * es;
+	const char *sp = s + se * es;
+	char *dp = d + t * (int64_t)bytes;
+	if (bytes % 16 == 0) { for (int b = 0; b < bytes; b += 16) *(uint4 *)(dp + b) = *(const uint4 *)(sp + b); }
+	else if (es == 4) *(uint32_t *)dp = *(const uint32_t *)sp;
+	else *(uint16_t *)dp = *(const uint16_t *)sp;
+}
 /* y [N][C][H s][W s]: each value of x [N][C][H][W] repeated s times along H and W */
 /* (compiler 4) the sum of the rows of x [n][c]: a block of 32 columns x 8 parts of the rows; a warp reads 32 adjacent columns of a row (one 128-byte
  * line), each part its rows in order, the 8 parts added in order (deterministic). A sum over a value's leading axes, a bias's gradient: it took a
@@ -2651,6 +2670,18 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		else if (it == 2) vis_softmax_grad_v<2><<<nb, 256, 0, ctx->stream()>>>(y, dy, t->data, op->N, op->C, op->io16, a);
 		else if (it == 3) vis_softmax_grad_v<3><<<nb, 256, 0, ctx->stream()>>>(y, dy, t->data, op->N, op->C, op->io16, a);
 		else vis_softmax_grad_v<4><<<nb, 256, 0, ctx->stream()>>>(y, dy, t->data, op->N, op->C, op->io16, a);
+		rc = 0;
+		break;
+	}
+	case VIS_VIEW_COPY: {
+		const char *s = (const char *)t->src[0]->data;
+		const int64_t *ne = op->vc_ne;
+		const int es = op->vc_es;
+		const int v = 16 / es;   /* (elements a 16-byte load) */
+		const bool vec = ne[0] % v == 0 && op->vc_off % v == 0 && op->vc_s[0] % v == 0 && op->vc_s[1] % v == 0 && op->vc_s[2] % v == 0 && al16(s) && al16(t->data);
+		const int ch = vec ? v : 1;
+		const int64_t n = ne[0] / ch * ne[1] * ne[2] * ne[3];
+		vis_view_copy<<<blocks(n), 256, 0, ctx->stream()>>>(s, (char *)t->data, ne[0], ne[1], ne[2], op->vc_s[0], op->vc_s[1], op->vc_s[2], op->vc_off, es, ch, n);
 		rc = 0;
 		break;
 	}
