@@ -45,7 +45,19 @@ struct G : Builder {
 		std::vector<int64_t> p;
 		for (int a = 0; a < nd; a++) p.push_back(a);
 		std::swap(p[(size_t)nd - 1], p[(size_t)nd - 2]);
-		return permute(x, p);
+		return permute_of(x, p);
+	}
+	/* (compiler 4) x permuted; a permute of a permute that undoes it is the value itself (a weight's gradient through its transpose: the product
+	 * made in the transpose's layout was copied back to the weight's, a copy of every weight a step) */
+	Ref permute_of(const Ref &x, const std::vector<int64_t> &axes)
+	{
+		const sk_expr *e = x.p;
+		if (e && e->op == SKOP_PERMUTE_DIMS && !SKOP_IS_NAMED(e->op) && e->n == 1 && e->iv.size() == axes.size()) {
+			bool id = true;
+			for (size_t a = 0; a < axes.size() && id; a++) id = axes[a] >= 0 && (size_t)axes[a] < e->iv.size() && e->iv[(size_t)axes[a]] == (int64_t)a;
+			if (id) return ref(e->in[0]);
+		}
+		return permute(x, axes);
 	}
 	/* g summed down to the shape of target (the inverse of broadcasting: leading axes away, axes of 1 kept) */
 	Ref unbroadcast(Ref g, const Ref &target)
@@ -137,7 +149,7 @@ void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
 	case SKOP_PERMUTE_DIMS: {
 		std::vector<int64_t> inv(x->iv.size());
 		for (size_t a = 0; a < x->iv.size(); a++) inv[(size_t)x->iv[a]] = (int64_t)a;
-		if (diff(0)) out[0] = b.permute(g, inv);
+		if (diff(0)) out[0] = b.permute_of(g, inv);
 		break;
 	}
 	case SKOP_FLIP: {
@@ -311,6 +323,11 @@ void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
 		}
 		if (diff(0)) out[0] = b.cast(b.unbroadcast(b.matmul(g, b.cj(b.transpose2(c))), a), grad_dtype(x->in[0]->t.dtype));
 		Items ad = b.dims(a), gd = b.dims(g);
+		/* (compiler 4) c a matrix's transpose (x W^T, torch's Linear): its gradient made as g^T a, in W's layout, and passed back through the
+		 * transpose as its transpose (permute_of() cancels the two). As a^T g it was made in the transpose's layout and copied back: the chess
+		 * step's 48 copies of [512, 2048]-sized gradients */
+		const sk_expr *ce = x->in[1];
+		const bool wt = nc == 2 && ce->op == SKOP_PERMUTE_DIMS && !SKOP_IS_NAMED(ce->op) && ce->iv.size() == 2 && ce->iv[0] == 1 && ce->iv[1] == 0;
 		bool known = true;
 		for (int k = 0; k < na - 1; k++) known = known && ad[k].is_int;
 		if (diff(1) && nc == 2 && na > 2 && known) {   /* (widen round 6) a matrix c (a weight) under a batched a of known sizes: the batch axes folded
@@ -320,8 +337,11 @@ void rule(G &b, sk_expr *x, const Ref &g, std::vector<Ref> &out)
 			                                            * the run, which a backend of static shapes cannot build) */
 			int64_t rows = 1;
 			for (int k = 0; k < na - 1; k++) rows = wmul(rows, ad[k].v);
-			out[1] = b.cast(b.matmul(b.cj(b.transpose2(b.reshape(a, { Item(rows), ad[na - 1] }))), b.reshape(g, { Item(rows), gd[gd.size() - 1] })), grad_dtype(x->in[1]->t.dtype));
-		} else if (diff(1)) out[1] = b.cast(b.unbroadcast(b.matmul(b.cj(b.transpose2(a)), g), c), grad_dtype(x->in[1]->t.dtype));
+			Ref a2 = b.reshape(a, { Item(rows), ad[na - 1] }), g2 = b.reshape(g, { Item(rows), gd[gd.size() - 1] });
+			out[1] = wt ? b.transpose2(b.cast(b.matmul(b.transpose2(g2), b.cj(a2)), grad_dtype(x->in[1]->t.dtype)))
+			            : b.cast(b.matmul(b.cj(b.transpose2(a2)), g2), grad_dtype(x->in[1]->t.dtype));
+		} else if (diff(1) && wt && na == 2) out[1] = b.transpose2(b.cast(b.matmul(b.transpose2(g), b.cj(a)), grad_dtype(x->in[1]->t.dtype)));
+		else if (diff(1)) out[1] = b.cast(b.unbroadcast(b.matmul(b.cj(b.transpose2(a)), g), c), grad_dtype(x->in[1]->t.dtype));
 		break;
 	}
 	case SKOP_TAKE: if (diff(0)) out[0] = b.apply("scatter_add", { b.zeros(in(0)), in(1), g }, { Builder::a_int("axis", x->iv[0]) }); break;
