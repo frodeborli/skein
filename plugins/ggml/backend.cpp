@@ -12995,10 +12995,11 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 		if (made_nothing.count(t)) continue;
 		bool o = own_op(t);
 		concats += t->op == GGML_OP_CONCAT;
+		const bool own_copy = o && own_copies.count(custom_params(t).userdata);   /* (compiler 4) a copy of a view own_view_copies() made the plugin's */
 		const bool vcopy = ((t->op == GGML_OP_CONT || t->op == GGML_OP_CPY) && t->src[0]->view_src && t->src[0]->view_src->op != GGML_OP_NONE && t->src[0]->type == t->type)
-			|| (o && own_copies.count(custom_params(t).userdata));   /* (compiler 4: the plugin's copies of views are copies of views too: own_view_copies()) */
+			|| own_copy;   /* (the plugin's copies of views are copies of views too, and not of its own operations: own_nodes counts what ggml's copy did not) */
 		view_copies += vcopy;   /* (ternary round 10: copies that only lay a view of a computed tensor out; not an input's or a weight's) */
-		own += o;
+		own += o && !own_copy;
 		/* (compiler round 7) the nodes that compute: what a run launches on a GPU, one kernel each or more (not the views, and not the
 		 * nodes that only hold a result of a generated kernel) */
 		computing += !no_op(t) && !(o && custom_params(t).userdata == &gen_holder_own);
