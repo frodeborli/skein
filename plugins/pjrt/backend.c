@@ -437,6 +437,9 @@ static size_t compile_options(uint8_t *o, int64_t replicas, int64_t partitions, 
 	o[n++] = 0x1a; n += pb_varint(o + n, e); memcpy(o + n, eb, e); n += e;
 	n += option_override(o + n, "xla_allow_excess_precision", 2, NULL, 0);
 	if (strcmp(platform, "cuda") == 0 && autotune_dir()) n += option_override(o + n, "xla_gpu_per_fusion_autotune_cache_dir", 1, autotune_dir(), 0);
+	/* XLA's Triton GEMM fusion (jax 0.12) computes a product whose fused producers include exp(where(mask, a - b, -inf)) wrongly when another output
+	 * of the program uses the same operands: ssm_scan's decomposition gave y off by 50x the result (named_ops.phpt, grad.phpt). cuBLAS takes the products */
+	if (strcmp(platform, "cuda") == 0) n += option_override(o + n, "xla_gpu_enable_triton_gemm", 2, NULL, 0);
 	if (det) n += option_override(o + n, "xla_gpu_exclude_nondeterministic_ops", 2, NULL, 1);   /* (the policy's deterministic: XLA's deterministic algorithms, scatters without atomics) */
 	return n;
 }
