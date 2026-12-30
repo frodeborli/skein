@@ -1332,7 +1332,7 @@ std::string batch_detail(sk_graph *g, std::vector<sk_graph *> *composed)
 	uint64_t np = 0, nr = 0;
 	bool first = true;
 	for (auto &e : b->sizes) { s += (first ? "\"" : ",\"") + std::to_string(e.first) + "\":" + std::to_string(e.second); first = false; np += e.second; nr += e.second * (uint64_t)e.first; }
-	snprintf(buf, sizeof buf, "},\"mean_rows\":%.3f,\"compositions\":%zu,\"padded_rows\":%llu,\"rows_given_up\":%llu,\"rows_unexpected\":%llu,\"pass_ms\":{", np ? (double)nr / (double)np : 0.0, b->graphs.size(), (unsigned long long)b->padded_rows, (unsigned long long)b->rows_given_up, (unsigned long long)b->rows_unexpected);
+	snprintf(buf, sizeof buf, "},\"mean_rows\":%.3f,\"compositions\":%zu,\"padded_rows\":%llu,\"rows_given_up\":%llu,\"rows_unexpected\":%llu,\"callers_expected\":%zu,\"pass_ms\":{", np ? (double)nr / (double)np : 0.0, b->graphs.size(), (unsigned long long)b->padded_rows, (unsigned long long)b->rows_given_up, (unsigned long long)b->rows_unexpected, b->back_q.size());   /* (callers_expected: the callers whose results were taken and who are waited for to come back: one that said it leaves is not (Project::leave())) */
 	s += buf;
 	first = true;
 	for (auto &e : b->pass_ns) { snprintf(buf, sizeof buf, "%s\"%lld\":%.4f", first ? "" : ",", (long long)e.first, e.second.ns / 1e6); s += buf; first = false; }
