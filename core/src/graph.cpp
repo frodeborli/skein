@@ -527,6 +527,20 @@ static bool autocast_values(const std::vector<sk_expr *> &roots, std::vector<sk_
 		std::vector<sk_expr *> ops(x->n);
 		bool changed = false;
 		for (uint32_t k = 0; k < x->n; k++) { auto it = memo.find(x->in[k]); ops[k] = it != memo.end() ? it->second : x->in[k]; if (ops[k] != x->in[k]) changed = true; }
+		/* (a value of the backward read outside it, by the update or an output: in its dtype as written, as torch's .grad of a Float32 parameter is
+		 * Float32, rounded once from the BFloat16 product; clip_grad_norm_ squares it in Float32. Narrowed, the clip norm's squares and the clipped
+		 * gradient were BFloat16 products: compiler round 4, autocast_grad_boundary.phpt. A named operation (AdamW's update) reads the narrow
+		 * value: it computes in Float32 from it, the same numbers, and no Float32 copy is made for it) */
+		if (!x->grad && !SKOP_IS_NAMED(x->op))
+			for (uint32_t k = 0; k < x->n; k++) {
+				const int wdt = x->in[k]->t.dtype;
+				if (!x->in[k]->grad || ops[k]->t.dtype == wdt || !floaty(wdt) || !floaty(ops[k]->t.dtype)) continue;
+				sk_expr *c = cast_to(ops[k], wdt);
+				if (!c) { ok = false; break; }
+				ops[k] = c;
+				changed = true;
+			}
+		if (!ok) break;
 		/* (a cast to the dtype its operand had, an identity as written: the value as autocast made it, not a widening) */
 		if (!SKOP_IS_NAMED(x->op) && x->op == SKOP_CAST && x->n == 1 && x->t.dtype == x->in[0]->t.dtype && floaty(x->t.dtype) && ops[0] != x->in[0]) {
 			memo[x] = retain(ops[0]);
