@@ -64,6 +64,11 @@ struct VisOp {
 	 * filled: its own pass is not run); y16_only: the Float32 result has no reader, only the copy is written */
 	int y16_src = 0;
 	bool y16_only = false, filled = false;
+	/* (compiler 4) VIS_COLSUM: gelu_grad's pass in its prologue, as Inductor fuses GeluBackward into the bias gradient's sum (fuse_gelu_colsum()):
+	 * src[gg_dy] and src[gg_x] are gelu_grad's operands (gg_io16: 1 dy BFloat16, 2 x), the column sum's operand is its result, written by this
+	 * node as the gelu_grad node (filled) would; 0: none */
+	int gg_dy = 0, gg_x = 0, gg_io16 = 0;
+	bool gg_tanh = false;
 	/* (compiler 4) a multi-tensor launch, as torch's fused AdamW and foreach norm: the last node of a group runs the work of every node of it
 	 * (group: its nodes in order, itself last; group_ops: their VisOps), the others are filled (no pass of their own). group_together() keeps a
 	 * group's nodes together at its last's place, which is valid as no node outside the group reads what a node of it writes */

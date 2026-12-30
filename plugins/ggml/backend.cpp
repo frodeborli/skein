@@ -1408,6 +1408,7 @@ struct Plan {
 		auto it = order_src.find(t);
 		return order_src_operands((const void *const *)t->src, GGML_MAX_SRC, it == order_src.end() ? 0 : it->second);
 	}
+	int gelu_colsums = 0;   /* (compiler 4) gelu_grad passes run in the prologue of the column sum of their result (fuse_gelu_colsum()) */
 	int casts_fused = 0;   /* (compiler 4) the products' BFloat16 casts written by another node that passes over the value (fuse_bf16_casts()) */
 	int matmul_bf16_weights = 0;   /* (widen round 14) of those, the products of a weight the plan's optimizer updates, read as its BFloat16 copy (autocast) */
 	int conv_bf16 = 0;   /* (widen round 13) of those and the conv2d_grads, the ones whose Float32 operands are rounded to BFloat16 in the graph (autocast at 'medium') */
@@ -8469,6 +8470,7 @@ struct BoundMark {
 void g_units(void *, const sk_program *p, int32_t *unit_of);   /* (below; step_workspace's walk) */
 #ifdef SKEIN_GGML_CUDA_KERNELS
 static void fuse_bf16_casts(Plan *pl);
+static void fuse_gelu_colsum(Plan *pl);
 static void fuse_matmul_adds(Plan *pl);
 static void group_adamw(Plan *pl);
 #endif
@@ -8683,7 +8685,7 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 	}
 	tr.twins_stored();
 #ifdef SKEIN_GGML_CUDA_KERNELS
-	if (tr.cuda && pl->own_ops && !check) { fuse_matmul_adds(pl); fuse_bf16_casts(pl); group_adamw(pl); }
+	if (tr.cuda && pl->own_ops && !check) { fuse_matmul_adds(pl); fuse_bf16_casts(pl); fuse_gelu_colsum(pl); group_adamw(pl); }
 #endif
 	if (pl->step_ws) {   /* (widen round 12) step_workspace(): per step, the most memory of values that are no step's results (copies, index conversions, a
 		                  * lowering's intermediates) alive while its nodes run, as ggml's allocator lays them out (the device's alignment; an operation
@@ -9362,6 +9364,62 @@ static void fuse_bf16_casts(Plan *pl)
 	/* the nodes again in an order where each comes after its sources (the order they had, but for the new sources: a cast that now reads nothing
 	 * is moved before its writer) */
 	std::vector<ggml_tensor *> order;
+	std::unordered_set<const ggml_tensor *> in, done;
+	for (int k = 0; k < n; k++) in.insert(ggml_graph_node(gf, k));
+	std::function<void(ggml_tensor *)> put = [&](ggml_tensor *t) {
+		if (!in.count(t) || done.count(t)) return;
+		done.insert(t);
+		for (int j = 0; j < GGML_MAX_SRC; j++) if (t->src[j]) put(t->src[j]);
+		order.push_back(t);
+	};
+	for (int k = 0; k < n; k++) put(ggml_graph_node(gf, k));
+	for (int k = 0; k < n; k++) gf->nodes[k] = order[k];
+}
+/* (compiler 4) gelu_grad's pass in the prologue of the column sum of its result (a bias's gradient: Inductor fuses GeluBackward into that sum):
+ * one pass over the value instead of a write and a read again, one launch less a layer. The column sum computes the value from gelu_grad's
+ * operands as vis_gelu_grad does and writes it where the gelu_grad node's result lies (its other readers read it there, ordered after the sum),
+ * then sums what it wrote: the same bytes and the same sums as the two passes */
+static void fuse_gelu_colsum(Plan *pl)
+{
+	ggml_cgraph *gf = pl->gf;
+	const int n = ggml_graph_n_nodes(gf);
+	std::unordered_map<const void *, VisOp *> vo;
+	for (VisOp &x : pl->vis_ops) vo[&x] = &x;
+	auto vis = [&](const ggml_tensor *t) -> VisOp * { if (!own_op(t)) return nullptr; auto it = vo.find(custom_params(t).userdata); return it == vo.end() ? nullptr : it->second; };
+	auto is_view = [](const ggml_tensor *t) { return t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE; };
+	auto base = [&](ggml_tensor *t) { while (t && is_view(t) && t->src[0]) t = t->src[0]; return t; };
+	std::unordered_map<const ggml_tensor *, std::vector<ggml_tensor *>> rd;
+	for (int k = 0; k < n; k++) {
+		ggml_tensor *t = ggml_graph_node(gf, k);
+		if (is_view(t)) continue;
+		for (int j = 0; j < GGML_MAX_SRC; j++) if (t->src[j]) { auto &v = rd[base(t->src[j])]; if (v.empty() || v.back() != t) v.push_back(t); }
+	}
+	auto free_slot = [](const ggml_tensor *t, int after = 0) { int j = GGML_MAX_SRC - 1; while (j >= 0 && !t->src[j]) j--; j = std::max(j + 1, after); return j < GGML_MAX_SRC ? j : -1; };
+	bool changed = false;
+	for (int k = 0; k < n; k++) {
+		ggml_tensor *c = ggml_graph_node(gf, k);
+		VisOp *co = vis(c);
+		if (!co || co->kind != VIS_COLSUM || co->filled || co->gg_dy || !c->src[0]) continue;
+		ggml_tensor *kv = c->src[0], *G = base(kv);
+		VisOp *go = vis(G);
+		if (!go || go->kind != VIS_GELU_GRAD || go->filled || !G->src[0] || !G->src[1] || co->N * co->C != go->N) continue;
+		if (!ggml_is_contiguous(kv) || kv->type != G->type || ggml_nelements(kv) != ggml_nelements(G) || (kv != G && (kv->view_src != G || kv->view_offs != 0))) continue;
+		if (!ggml_is_contiguous(G->src[0]) || !ggml_is_contiguous(G->src[1])) continue;
+		const int s1 = free_slot(c), s2 = s1 < 0 ? -1 : free_slot(c, s1 + 1);
+		if (s2 < 0) continue;
+		bool room = true;
+		for (ggml_tensor *r : rd[G]) room = room && (r == c || free_slot(r) >= 0);
+		if (!room) continue;
+		c->src[s1] = G->src[0]; c->src[s2] = G->src[1];
+		co->gg_dy = s1; co->gg_x = s2; co->gg_io16 = go->io16 & 3; co->gg_tanh = go->tanh_form;
+		go->filled = true;
+		for (ggml_tensor *r : rd[G]) if (r != c) { const int rs = free_slot(r); r->src[rs] = c; pl->order_src[r] |= 1u << rs; }   /* (for ordering only) */
+		rd[c].insert(rd[c].end(), rd[G].begin(), rd[G].end());
+		pl->gelu_colsums++;
+		changed = true;
+	}
+	if (!changed) return;
+	std::vector<ggml_tensor *> order;   /* (the nodes again in an order where each comes after its sources, as fuse_bf16_casts()) */
 	std::unordered_set<const ggml_tensor *> in, done;
 	for (int k = 0; k < n; k++) in.insert(ggml_graph_node(gf, k));
 	std::function<void(ggml_tensor *)> put = [&](ggml_tensor *t) {
@@ -12432,8 +12490,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	snprintf(b, sizeof b, "},\"q2s_rows\":\"%lld:%lld\",\"q4k_mma_rows\":\"%lld:%lld\",\"awq_mmq_from\":%lld,\"quant_head\":%s,\"quant_head_sigmas\":%g,\"f16_sums\":%s,\"q4k_mma_sums\":\"%s\",", (long long)pl->q2s_from, (long long)pl->q2s_to, (long long)pl->mma_from, (long long)pl->mma_to,
 		(long long)pl->awq_mmq_from, pl->quant_head ? "true" : "false", (double)pl->quant_head_sigmas, pl->f16_sums ? "true" : "false", pl->q4k_ordered ? "ordered" : "atomic");
 	k += b;
-	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"matmul_views\":%d,\"matmul_bf16_weights\":%d,\"casts_fused\":%d,\"colsum_bf16\":%d,\"attn_grad_bf16\":%d,\"matmul_adds\":%d,\"epilogue_adds\":%d,\"adamw_scaled\":%d,\"widened_inputs\":%d,\"attn_bf16\":%d,\"attn_scaled\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
-		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->matmul_views, pl->matmul_bf16_weights, pl->casts_fused, pl->colsum_bf16, pl->attn_grad_bf16, pl->matmul_adds, pl->epilogue_adds, pl->adamw_scaled, pl->widened_inputs, pl->attn_bf16, pl->attn_scaled, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
+	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"matmul_views\":%d,\"matmul_bf16_weights\":%d,\"casts_fused\":%d,\"gelu_colsums\":%d,\"colsum_bf16\":%d,\"attn_grad_bf16\":%d,\"matmul_adds\":%d,\"epilogue_adds\":%d,\"adamw_scaled\":%d,\"widened_inputs\":%d,\"attn_bf16\":%d,\"attn_scaled\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
+		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->matmul_views, pl->matmul_bf16_weights, pl->casts_fused, pl->gelu_colsums, pl->colsum_bf16, pl->attn_grad_bf16, pl->matmul_adds, pl->epilogue_adds, pl->adamw_scaled, pl->widened_inputs, pl->attn_bf16, pl->attn_scaled, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
 	k += b;
 	snprintf(b, sizeof b, "\"multi_tensor\":{\"adamw\":[%d,%d],\"sumsq\":[%d,%d]},", pl->mt_adamw[0], pl->mt_adamw[1], pl->mt_sumsq[0], pl->mt_sumsq[1]);
 	k += b;

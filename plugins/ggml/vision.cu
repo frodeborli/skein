@@ -1089,7 +1089,23 @@ template <bool BF> __global__ void __launch_bounds__(256) vis_colsum(const void 
 /* (compiler 4) the column sum with 16 bytes a lane: 4 Float32 or 8 BFloat16 columns, four rows in flight. One lane's 4 or 8 bytes a row left the
  * loads too few to fill the memory system: the chess step's bias gradients, [16384, 2048] BFloat16 in 411 us (163 GB/s) and [16384, 512] Float32
  * with its BFloat16 copy in 124 us, on the 3090. Each column summed in the same order as vis_colsum (rows in 8 runs, 4 sums interleaved) */
-template <bool BF> __global__ void __launch_bounds__(256) vis_colsum_v(const void *x, float *part, int64_t n, int64_t c, int64_t P, nv_bfloat16 *y16)
+/* V values from element e on, Float32 or BFloat16 (bf), 16-byte aligned at a multiple of V */
+template <int V> __device__ __forceinline__ void ldv(const void *p, bool bf, int64_t e, float *v)
+{
+	if (bf) {
+		const nv_bfloat162 *h = (const nv_bfloat162 *)((const nv_bfloat16 *)p + e);
+#pragma unroll
+		for (int j = 0; j < V / 2; j++) { const float2 f = __bfloat1622float2(h[j]); v[2 * j] = f.x; v[2 * j + 1] = f.y; }
+	} else {
+		const float4 *f = (const float4 *)((const float *)p + e);
+#pragma unroll
+		for (int j = 0; j < V / 4; j++) { const float4 q = f[j]; v[4 * j] = q.x; v[4 * j + 1] = q.y; v[4 * j + 2] = q.z; v[4 * j + 3] = q.w; }
+	}
+}
+/* (GG) gelu_grad's pass before the sum (VisOp::gg_*): the operand x is gelu_grad's result, made here from dy and gx as vis_gelu_grad makes it
+ * (dy gelu'(gx), rounded to x's dtype) and written to x, the sum reading the value written */
+struct GeluPro { const void *dy, *gx; int io16; bool tanh_form; };
+template <bool BF, bool GG = false> __global__ void __launch_bounds__(256) vis_colsum_v(const void *x, float *part, int64_t n, int64_t c, int64_t P, nv_bfloat16 *y16, GeluPro gp = {})
 {
 	constexpr int V = BF ? 8 : 4;
 	__shared__ float acc8[8][32 * V + 1];
@@ -1102,6 +1118,24 @@ template <bool BF> __global__ void __launch_bounds__(256) vis_colsum_v(const voi
 #pragma unroll
 		for (int j = 0; j < V; j++) a[q][j] = 0.0f;
 	auto ld = [&](int64_t r, float *v) {
+		if (GG) {
+			float d[V], gx[V];
+			ldv<V>(gp.dy, gp.io16 & 1, r * c + col, d);
+			ldv<V>(gp.gx, gp.io16 & 2, r * c + col, gx);
+#pragma unroll
+			for (int j = 0; j < V; j++) d[j] = d[j] * gelu_d(gx[j], gp.tanh_form);
+			if (BF) {
+				nv_bfloat162 h[V / 2];
+#pragma unroll
+				for (int j = 0; j < V / 2; j++) { h[j] = __floats2bfloat162_rn(d[2 * j], d[2 * j + 1]); const float2 f = __bfloat1622float2(h[j]); v[2 * j] = f.x; v[2 * j + 1] = f.y; }
+				*(uint4 *)((nv_bfloat16 *)x + r * c + col) = *(const uint4 *)h;
+			} else {
+#pragma unroll
+				for (int j = 0; j < V; j++) v[j] = d[j];
+				*(float4 *)((float *)x + r * c + col) = make_float4(d[0], d[1], d[2], d[3]);
+			}
+			return;
+		}
 		const uint4 u = *(const uint4 *)((const char *)x + (size_t)(r * c + col) * (BF ? 2 : 4));
 		if (BF) {
 			const nv_bfloat162 *h = (const nv_bfloat162 *)&u;
@@ -2195,6 +2229,7 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		break;
 	}
 	case VIS_GELU_GRAD:
+		if (op->filled) { rc = 0; break; }   /* (the column sum of its result runs its pass: fuse_gelu_colsum()) */
 		vis_gelu_grad<<<blocks((op->N + 3) / 4), 256, 0, ctx->stream()>>>(t->src[0]->data, t->src[1]->data, t->data, op->N, op->tanh_form, op->io16,
 			al4(t->src[0]->data, op->io16 & 1) && al4(t->src[1]->data, op->io16 & 2) && al4(t->data, op->io16 & 4));
 		rc = 0;
@@ -2290,9 +2325,20 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		const bool bf = op->io16 & 1;
 		nv_bfloat16 *y16 = !bf && op->y16_src ? (nv_bfloat16 *)t->src[op->y16_src]->data : nullptr;
 		const int V = bf ? 8 : 4;
-		if (op->C % V == 0 && (uintptr_t)t->src[0]->data % 16 == 0 && (uintptr_t)y16 % 8 == 0) {   /* (16 bytes a lane: aligned rows) */
+		const bool aligned = op->C % V == 0 && (uintptr_t)t->src[0]->data % 16 == 0 && (uintptr_t)y16 % 8 == 0;
+		GeluPro gp = {};
+		if (op->gg_dy) gp = { t->src[op->gg_dy]->data, t->src[op->gg_x]->data, op->gg_io16, op->gg_tanh };
+		if (op->gg_dy && !(aligned && (uintptr_t)gp.dy % 16 == 0 && (uintptr_t)gp.gx % 16 == 0)) {   /* (not aligned: gelu_grad's own pass first) */
+			const int io = op->gg_io16 | (bf ? 4 : 0);
+			vis_gelu_grad<<<blocks((op->N * op->C + 3) / 4), 256, 0, ctx->stream()>>>(gp.dy, gp.gx, t->src[0]->data, op->N * op->C, op->gg_tanh, io,
+				al4(gp.dy, io & 1) && al4(gp.gx, io & 2) && al4(t->src[0]->data, io & 4));
+			gp.dy = nullptr;
+		}
+		if (aligned) {   /* (16 bytes a lane: aligned rows) */
 			const dim3 gv((unsigned)((op->C + 32 * V - 1) / (32 * V)), (unsigned)P);
-			if (bf) vis_colsum_v<true><<<gv, 256, 0, ctx->stream()>>>(t->src[0]->data, part, op->N, op->C, P, nullptr);
+			if (gp.dy && bf) vis_colsum_v<true, true><<<gv, 256, 0, ctx->stream()>>>(t->src[0]->data, part, op->N, op->C, P, nullptr, gp);
+			else if (gp.dy) vis_colsum_v<false, true><<<gv, 256, 0, ctx->stream()>>>(t->src[0]->data, part, op->N, op->C, P, y16, gp);
+			else if (bf) vis_colsum_v<true><<<gv, 256, 0, ctx->stream()>>>(t->src[0]->data, part, op->N, op->C, P, nullptr);
 			else vis_colsum_v<false><<<gv, 256, 0, ctx->stream()>>>(t->src[0]->data, part, op->N, op->C, P, y16);
 		} else {
 			const dim3 grid((unsigned)((op->C + 63) / 64), (unsigned)P);
