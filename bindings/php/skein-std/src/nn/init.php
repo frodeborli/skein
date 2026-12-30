@@ -32,9 +32,10 @@ function gain(string $nonlinearity, ?float $param = null): float
     };
 }
 
+/** $e computed by the library's default project: placement puts it where it runs fastest (a host tensor back) */
 function compute(\Skein\Expression $e): Tensor
 {
-    return \Skein\internal\reference()->compute(new \Skein\Graph([$e]))[0];
+    return \Skein\Project::default()->compute(new \Skein\Graph([$e]))[0]->to(\Buffers\CpuDevice::get());
 }
 
 function uniform(array $shape, ?Rng $rng = null, float $a = 0.0, float $b = 1.0, DType $dtype = DType::Float32): Tensor
@@ -48,7 +49,10 @@ function uniform(array $shape, ?Rng $rng = null, float $a = 0.0, float $b = 1.0,
 function normal(array $shape, ?Rng $rng = null, float $mean = 0.0, float $std = 1.0, DType $dtype = DType::Float32): Tensor
 {
     $rng ??= Rng::default();   // (none given: the library's generator, Skein\seed())
-    $t = compute(new RandomNormal($rng->seed, $rng->offset, $shape, $mean, $std, $dtype));
+    // (the uniforms are exact on every backend, so they are computed where it is fastest; the transform's log and cos are rounded the same way
+    // on every machine only by the reference backend: one seed, the same normals everywhere)
+    $u = compute(new RandomUniform($rng->seed, $rng->offset, [2, (int)array_product($shape)]));
+    $t = \Skein\internal\reference()->compute(new \Skein\Graph([RandomNormal::transform($u, $shape, $mean, $std, $dtype)]))[0];
     $rng->offset += \Skein\random_blocks($shape, 2);
     return $t;
 }
