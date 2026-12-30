@@ -61,7 +61,7 @@ $run = function (Graph $g) use (&$in, $bytes) {
     $r = $p->compute($g, array_intersect_key($in, $g->inputs));
     $o = []; foreach (array_keys($g->outputs) as $j => $k) $o[$k] = $bytes($r[$j]);
     $info = json_encode($p->plan($g));
-    preg_match('/"multi_tensor":\{"adamw":\[(\d+),(\d+)\],"sumsq":\[(\d+),(\d+)\]\}/', str_replace('\\"', '"', $info), $m);
+    preg_match('/"multi_tensor":\{"adamw":\[(\d+),(\d+)\],"sumsq":\[(\d+),(\d+)\]/', str_replace('\\"', '"', $info), $m);
     return [$o, $m ? array_map('intval', array_slice($m, 1)) : [0, 0, 0, 0]];
 };
 [$all, $mt] = $run($step(array_keys($shapes), false));
