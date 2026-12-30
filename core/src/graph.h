@@ -510,7 +510,7 @@ std::string placement_lookup_words(void *plan);
 /* (round 99) a placed plan as recorded (sk_graph_plan_json): {"stages": [{"target", "steps": "0-11,14"}], "devices": [{"target", "physical",
  * "memory"}]}, the stages' backends' plan_info in *info (one per stage), the targets' profiles as the placement used them in *profile; "" if
  * it has not been placed yet */
-std::string placement_record(void *plan, std::string *info, std::string *profile);
+std::string placement_record(void *plan, std::string *info, std::string *profile, bool counters = false);   /* counters: the stages' info with their run_ counters (stats), not as recorded (fingerprinted) */
 uint64_t placement_whole_runs(void *plan);   /* the runs of a placed plan that its one stage took as the whole program */
 uint64_t placement_in_place_searches(void *plan);   /* (compiler 4) the runs of a placed plan that searched their binding for results written into inputs' memory */
 std::string skj_json(const skj *v, const char *skip);   /* a JSON value written out, without the object members whose names start with skip */

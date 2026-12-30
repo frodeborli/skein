@@ -4153,7 +4153,7 @@ void placement_release_input_copies(const void *host)
 uint64_t placement_whole_runs(void *plan) { return ((PPlan *)plan)->whole_runs.load(); }
 uint64_t placement_in_place_searches(void *plan) { return ((PPlan *)plan)->in_place_searches.load(); }
 
-std::string placement_record(void *plan, std::string *info, std::string *profile)
+std::string placement_record(void *plan, std::string *info, std::string *profile, bool counters)
 {
 	PPlan *pl = (PPlan *)plan;
 	std::lock_guard<std::recursive_mutex> g(pl->mu);
@@ -4183,7 +4183,7 @@ std::string placement_record(void *plan, std::string *info, std::string *profile
 		if (st.plan && st.be && st.be->b.struct_size >= offsetof(sk_backend, plan_info) + sizeof st.be->b.plan_info && st.be->b.plan_info) {
 			char buf[4096] = "";
 			st.be->b.plan_info(st.be->b.state, st.plan, buf, sizeof buf);
-			if (skj *d = buf[0] ? skj_parse(buf) : nullptr) { one = skj_json(d, "run_"); skj_free(d); }
+			if (skj *d = buf[0] ? skj_parse(buf) : nullptr) { one = skj_json(d, counters ? nullptr : "run_"); skj_free(d); }
 		}
 		inf += (i ? "," : "") + one;
 	}

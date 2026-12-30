@@ -28,8 +28,15 @@ $a = $t->step($batch); $b = $t->step($batch); $c = $t->step($batch);   // none r
 $same = $tensor($a) === $tensor($b) || $tensor($b) === $tensor($c) || $tensor($a) === $tensor($c);
 echo "not read: each step has its own: ", $same ? 'NO' : 'yes', "\n";
 echo "the values are right: ", is_finite($c->value) && is_finite($a->value) && $a->value > 0 ? 'yes' : 'no', "\n";
+// (reads every 100 steps: the CUDA graph is captured a few times, not once per step)
+for ($i = 1; $i <= 200; $i++) { $l = $t->step($batch); if ($i % 100 === 0) $l->value; }
+$graphs = (new ReflectionProperty($t, 'graphs'))->getValue($t);
+$caps = $reps = 0;
+foreach ($t->project->stats(end($graphs))['plans'] as $pl) foreach ($pl['stage_info'] ?? [$pl['backend_info'] ?? []] as $s) { $caps += $s['run_graph_captures'] ?? 0; $reps += $s['run_graph_replays'] ?? 0; }
+echo "graph captures over 200 steps: ", $caps >= 1 && $caps <= 6 ? 'a few' : "NO ($caps)", "; replays: ", $reps >= 150 ? 'most steps' : "NO ($reps)", "\n";
 ?>
 --EXPECT--
 read each: one tensor for the steps after the first: yes
 not read: each step has its own: yes
 the values are right: yes
+graph captures over 200 steps: a few; replays: most steps
