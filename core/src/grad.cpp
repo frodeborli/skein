@@ -102,7 +102,7 @@ const char *grad_contract(int op)
 	case SKOP_LESS: case SKOP_EQUAL: case SKOP_FLOOR_DIVIDE: case SKOP_BITWISE_AND: case SKOP_BITWISE_OR: case SKOP_BITWISE_XOR: case SKOP_BITWISE_LEFT_SHIFT:
 	case SKOP_BITWISE_RIGHT_SHIFT: case SKOP_TOPK_INDICES: case SKOP_BITCAST: case SKOP_FULL: case SKOP_ARANGE: case SKOP_SHAPE_OF: case SKOP_DIM:
 		return "none (not differentiable)";
-	case SKOP_EXTERNAL: return "none (opaque)";
+	case SKOP_EXTERNAL: return "the gradient of its decomposition (a generated kernel's); one with none: an error";
 	default:
 		if (op == SKOP_ATTENTION) return "attention_grad (a backward kernel, or the gradient of the decomposition: its definition); the mask: none";
 		if (op == SKOP_RMS_NORM) return "rms_norm_grad with a weight (a backward kernel, or the gradient of the decomposition); without: the gradient of its decomposition";
@@ -483,7 +483,7 @@ std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &se
 		sk_expr *x = order[i];
 		if (stop.count(x) || x->n == 0) continue;
 		settle(x);
-		if (x->op == SKOP_RESULT && SKOP_IS_NAMED(x->in[0]->op)) {
+		if (x->op == SKOP_RESULT && (SKOP_IS_NAMED(x->in[0]->op) || x->in[0]->op == SKOP_EXTERNAL)) {
 			auto it = grads.find(x);
 			if (it == grads.end()) continue;
 			auto &pv = parts[x->in[0]];
@@ -493,7 +493,28 @@ std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &se
 			if (!asked.count(x)) grads.erase(x);
 			continue;
 		}
-		if (SKOP_IS_NAMED(x->op)) {
+		if (x->op == SKOP_EXTERNAL && x->ext) {
+			/* (compiler round 4) an external node: the gradient of its decomposition, as a named operation's. A SkeinLang loop made a
+			 * generated kernel when it is built ('kernels' => true) is one, before grad() sees it: opaque, its gradients were 0, with no
+			 * error (lang_kernel_grad.phpt). One with no decomposition that a gradient must pass is an error, never zeros */
+			std::vector<Ref> gk;
+			{ auto it = parts.find(x); if (it != parts.end()) gk = it->second; }
+			bool any = false, needs = false;
+			for (const Ref &r : gk) if (r.p) any = true;
+			for (uint32_t k = 0; k < x->n; k++) if (reach.count(x->in[k]) && is_diff(x->in[k]->t.dtype)) needs = true;
+			if (!any || !needs) { if (!asked.count(x)) grads.erase(x); continue; }
+			if (!x->ext->decompose) { fail(SK_E_UNSUPPORTED, "grad(): the gradient reaches the opaque node '%s' (only the backend that claims it runs it, and it has no decomposition): it cannot be differentiated", x->ext->name.c_str()); raise_last(); }
+			std::vector<sk_expr *> outs(x->ext->outputs.size(), nullptr);
+			clear_error();
+			if (x->ext->decompose(x->ext->user_data, b.ctx, (const sk_expr *const *)x->in, x->n, x->ext->attrs.v.data(), x->ext->attrs.v.size(), outs.data(), outs.size()) != SK_OK) raise_last();
+			std::vector<Ref> owned;
+			for (sk_expr *o : outs) owned.push_back(Ref(o));
+			std::vector<std::pair<sk_expr *, Ref>> sd;
+			for (size_t k = 0; k < gk.size() && k < owned.size(); k++) if (gk[k].p && owned[k].p && is_diff(owned[k].p->t.dtype)) sd.push_back({ owned[k].p, gk[k] });
+			std::vector<sk_expr *> ops(x->in, x->in + x->n);
+			std::set<const sk_expr *> st2(ops.begin(), ops.end());
+			share = backprop(b, sd, ops, st2, depth + 1);
+		} else if (SKOP_IS_NAMED(x->op)) {
 			std::vector<Ref> gk;
 			if (named_noutputs(x->op) == 1) { auto it = grads.find(x); if (it != grads.end()) gk.push_back(it->second); }
 			else { auto it = parts.find(x); if (it != parts.end()) gk = it->second; }
@@ -590,7 +611,7 @@ std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &se
 		for (uint32_t k = 0; k < x->n && k < share.size(); k++) {
 			if (!share[k].p) continue;
 			bool dup = false;   /* (an operand given twice to a named operation: its gradient once, from the inner pass) */
-			if (SKOP_IS_NAMED(x->op) && x->op != SKOP_SCAN && !is_ctl(x->op)) for (uint32_t j = 0; j < k; j++) if (x->in[j] == x->in[k]) dup = true;
+			if (((SKOP_IS_NAMED(x->op) && x->op != SKOP_SCAN && !is_ctl(x->op)) || x->op == SKOP_EXTERNAL)) for (uint32_t j = 0; j < k; j++) if (x->in[j] == x->in[k]) dup = true;
 			if (!dup) acc(x->in[k], share[k]);
 		}
 		if (!asked.count(x)) grads.erase(x);
