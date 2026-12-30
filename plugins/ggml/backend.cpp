@@ -1515,6 +1515,7 @@ struct Plan {
 	/* (round 84) what a run's binding looks at that the plan fixes, found once: per input, whether a result is it or a view of it; per result,
 	 * whether another result is its node; per tensor, the graph's views of it (a run binding it elsewhere moves them along) */
 	std::vector<char> in_viewed, out_twice;
+	std::vector<char> in_fast;   /* (per input: bound by its device tensor alone for this binding: the loop of a run with the same signature binds it without a look) */
 	std::unordered_map<ggml_tensor *, std::vector<ggml_tensor *>> views_of;
 	int views_nodes = -1;
 	std::vector<StatePair> state_pairs;
@@ -9701,6 +9702,7 @@ void group_own_ops(ggml_cgraph *gf)
  * chain between them: a tensor's 32 words take some 30 cycles), and the sums go into four chains side by side, each step a bijection of its chain
  * (a changed tensor changes the key unless its fields' sum is unchanged: two fields changing so that their sum stays has the chance of 2^-64 of the
  * constants). Fields one by one in a chain of three operations each took 240 us for a step of 1800 nodes on the host's path between two steps */
+
 [[maybe_unused]] uint64_t run_key(const ggml_cgraph *gf)
 {
 	constexpr int W = 4 + 2 * GGML_MAX_DIMS + GGML_MAX_OP_PARAMS / 8 + GGML_MAX_SRC + 3;   /* (type and op, flags, buffer, ne, nb, op_params, src, view_src, view_offs, data) */
@@ -10245,12 +10247,34 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 	std::unordered_set<ggml_tensor *> uploaded;
 	struct Borrowed { std::vector<ggml_backend_buffer_t> b; ~Borrowed() { for (ggml_backend_buffer_t x : b) ggml_backend_buffer_free(x); } } borrowed;   /* (host inputs read where they are) */
 	struct XferRun : Xfer { using Xfer::Xfer; ~XferRun() { if (pending) ggml_backend_synchronize(be); } } xf(pl->be);   /* (the run's copies; ended before what they read goes) */
+	/* the binding of this run, looked up once (and its signature: see Plan::bind_sig; the input loop below changes a layout at most once, the run after it is another signature) */
+	std::vector<GT *> in_gt(pl->ins.size()), out_gt(pl->outs.size());   /* (each input's and destination's device tensor, looked up once) */
+	for (size_t q = 0; q < pl->ins.size(); q++) in_gt[q] = gt_of(inputs[pl->ins[q].index]);
+	for (size_t k = 0; k < pl->outs.size(); k++) out_gt[k] = pl->outs[k].alias_input < 0 ? gt_of(outputs[k]) : nullptr;
+	std::vector<uintptr_t> sig;   /* (the binding's signature: see Plan::bind_sig) */
+	sig.reserve(pl->ins.size() * 6 + pl->outs.size() * 7);
+	for (size_t q = 0; q < pl->ins.size(); q++) {
+		const GT *g = in_gt[q];
+		sig.insert(sig.end(), { (uintptr_t)g, g ? (uintptr_t)g->t->data : 0, g ? (uintptr_t)g->buf : 0, g ? (uintptr_t)g->layout : 0, g ? (uintptr_t)ggml_nbytes(g->t) : 0, g ? (uintptr_t)g->t->type : 0 });
+	}
+	for (size_t k = 0; k < pl->outs.size(); k++) {
+		const GT *g = out_gt[k];
+		sig.insert(sig.end(), { (uintptr_t)(g && outputs[k] != &g->m), (uintptr_t)g, g ? (uintptr_t)g->t->data : 0, g ? (uintptr_t)g->buf : 0, g ? (uintptr_t)g->layout : 0, g ? (uintptr_t)ggml_nbytes(g->t) : 0, g ? (uintptr_t)g->dev : 0 });
+	}
+	const bool bind_hit = pl->bind_valid && pl->bind_sig == sig;
+	if (!bind_hit) { pl->bind_valid = false; pl->in_fast.assign(pl->ins.size(), 0); }   /* (what the analysis and the loop below make is valid when the run ends: a refused run leaves no half-made one) */
 	/* inputs */
 	for (size_t q = 0; q < pl->ins.size(); q++) {
 		InSpec &is = pl->ins[q];
-		const DLManagedTensorVersioned *t = inputs[is.index];
-		GT *gt = gt_of(t);
 		ggml_tensor *leaf = is.leaf;
+		if (bind_hit && pl->in_fast[q]) {   /* (a device tensor of this device used where it is, as the last run with this binding found: nothing else to look at) */
+			restore.push_back({ leaf, { leaf->data, leaf->buffer } });
+			leaf->data = in_gt[q]->t->data; leaf->buffer = in_gt[q]->buf;
+			continue;
+		}
+		const DLManagedTensorVersioned *t = inputs[is.index];
+		GT *gt = in_gt[q];
+		const bool plain_now = gt && gt->layout == is.layout;
 		if (is.raw) {   /* (VIS_WIDEN) a device tensor of ours, held widened: read there, copied as it is; else the bytes uploaded, widened (below) */
 			is.wop->copy = gt && gt->dev == pl->dev && gt->t->type == is.wide->type && ggml_nbytes(gt->t) == ggml_nbytes(is.wide) && gt->layout == LAYOUT_PLAIN;
 			if (is.wop->copy) {
@@ -10306,6 +10330,7 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 			}
 			restore.push_back({ leaf, { leaf->data, leaf->buffer } });
 			leaf->data = gt->t->data; leaf->buffer = gt->buf;
+			if (!bind_hit && plain_now && !is.bound && !is.raw && !is.alias_target) pl->in_fast[q] = 1;
 			continue;
 		}
 		if (ggml_nbytes(leaf) == 0) continue;   /* (no elements: nothing to upload, and ggml gives such a leaf no memory) */
@@ -10631,22 +10656,8 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 	 * that input (writes_after_reads()) and the graph's memory laid out again. Only the pairs the binding makes: a pair of every result and input
 	 * of the same size (another layer's state) reordered the whole graph and lost ggml-cuda's fusions */
 	view_flags(pl);
-	std::vector<GT *> in_gt(pl->ins.size()), out_gt(pl->outs.size());   /* (each input's and destination's device tensor, looked up once) */
-	for (size_t q = 0; q < pl->ins.size(); q++) in_gt[q] = gt_of(inputs[pl->ins[q].index]);
-	for (size_t k = 0; k < pl->outs.size(); k++) out_gt[k] = pl->outs[k].alias_input < 0 ? gt_of(outputs[k]) : nullptr;
 	bool pairs_changed = false;
-	std::vector<uintptr_t> sig;   /* (the binding's signature: see Plan::bind_sig) */
-	sig.reserve(pl->ins.size() * 5 + pl->outs.size() * 7);
-	for (size_t q = 0; q < pl->ins.size(); q++) {
-		const GT *g = in_gt[q];
-		sig.insert(sig.end(), { (uintptr_t)g, g ? (uintptr_t)g->t->data : 0, g ? (uintptr_t)g->buf : 0, g ? (uintptr_t)g->layout : 0, g ? (uintptr_t)ggml_nbytes(g->t) : 0 });
-	}
-	for (size_t k = 0; k < pl->outs.size(); k++) {
-		const GT *g = out_gt[k];
-		sig.insert(sig.end(), { (uintptr_t)(g && outputs[k] != &g->m), (uintptr_t)g, g ? (uintptr_t)g->t->data : 0, g ? (uintptr_t)g->buf : 0, g ? (uintptr_t)g->layout : 0, g ? (uintptr_t)ggml_nbytes(g->t) : 0, g ? (uintptr_t)g->dev : 0 });
-	}
 	for (const Plan::StatePair &sp : pl->state_pairs) if (sp.copy && sp.out->op == GGML_OP_NONE) sp.out->op = GGML_OP_CONT;   /* (the last run's copies made nothing: copies again until bound) */
-	const bool bind_hit = pl->bind_valid && pl->bind_sig == sig;
 	if (!bind_hit) {
 	pl->bind_analyses++;
 	pl->bind_valid = false;
