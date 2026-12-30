@@ -46,7 +46,7 @@ const NOp &nop(int op)
 		{ "matmul_nbits", 3, 4, 1, { { "N", SK_ATTR_INT, 0, true }, { "K", SK_ATTR_INT, 0, true }, { "bits", SK_ATTR_INT, 4, false }, { "block_size", SK_ATTR_INT, 32, false } } },
 		{ "attention_grad", 4, 5, 3, { { "scale", SK_ATTR_FLOAT, AUTO, false }, { "causal", SK_ATTR_BOOL, 0, false }, { "softcap", SK_ATTR_FLOAT, 0, false } } },
 		{ "rms_norm_grad", 3, 3, 2, { { "eps", SK_ATTR_FLOAT, 1e-6, false }, { "offset", SK_ATTR_BOOL, 0, false }, { "cast_before_scale", SK_ATTR_BOOL, 0, false } } },
-		{ "softmax_grad", 2, 2, 1, { { "axis", SK_ATTR_INT, -1, false } } },
+		{ "softmax_grad", 2, 2, 1, { { "axis", SK_ATTR_INT, -1, false }, { "of_output", SK_ATTR_BOOL, 0, false } } },
 		{ "silu_grad", 2, 2, 1, {} },
 		{ "rope_grad", 3, 4, 1, { { "theta", SK_ATTR_FLOAT, 0, true }, { "rotary_dim", SK_ATTR_INT, 0, false }, { "interleaved", SK_ATTR_BOOL, 0, false }, { "attn_factor", SK_ATTR_FLOAT, 1.0, false } } },
 		{ "cross_entropy", 2, 2, 1, { { "reduction", SK_ATTR_INT, 0, false }, { "ignore_index", SK_ATTR_INT, (double)SK_NO_IGNORE_INDEX, false } } },   /* reduction: 0 mean, 1 sum, 2 none */
@@ -1263,6 +1263,13 @@ std::vector<Ref> decompose_op(Dec &b, int op, const std::vector<Ref> &o, const A
 		 * factors, a constant of the model, get none); cross_entropy: of the logits; conv2d: of x and the weight */
 		int base = op == SKOP_RMS_NORM_GRAD ? SKOP_RMS_NORM : op == SKOP_SOFTMAX_GRAD ? SKOP_SOFTMAX : op == SKOP_SILU_GRAD ? SKOP_SILU : op == SKOP_ROPE_GRAD ? SKOP_ROPE
 			: op == SKOP_CONV2D_GRAD ? SKOP_CONV2D : op == SKOP_BATCH_NORM_GRAD ? SKOP_BATCH_NORM : op == SKOP_LAYER_NORM_GRAD ? SKOP_LAYER_NORM : op == SKOP_GELU_GRAD ? SKOP_GELU : SKOP_CROSS_ENTROPY;
+		if (op == SKOP_SOFTMAX_GRAD && attr_i(at, "of_output")) {   /* y = softmax(x) given: dx = y (dy - sum(y dy)), in y's compute dtype */
+			int yt = dtype(o[1]), c = compute_of(yt), nd = ndim(o[1]);
+			int64_t ax = attr_i(at, "axis"); if (ax < 0) ax += nd;
+			Ref y = yt == c ? o[1] : b.cast(o[1], c), dy = dtype(o[0]) == c ? o[0] : b.cast(o[0], c);
+			Ref dx = b.mul(y, b.sub(dy, b.sum1(b.mul(y, dy), ax, true)));
+			return { dtype(dx) != yt ? b.cast(dx, yt) : dx };
+		}
 		std::vector<Ref> ao(o.begin() + 1, o.end());
 		Ref y = decompose_op(b, base, ao, at)[0];
 		uint32_t nw = op == SKOP_BATCH_NORM_GRAD || op == SKOP_LAYER_NORM_GRAD ? 3 : op == SKOP_RMS_NORM_GRAD || op == SKOP_CONV2D_GRAD ? 2 : 1;

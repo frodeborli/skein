@@ -7125,9 +7125,9 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		res[i] = { { as_dt(dx, dxt), dxt }, { as_dt(ggml_reshape_4d(g, dw, nw[0], nw[1], nw[2], nw[3]), dwt), dwt } };
 		return true;
 	}
-	case SKOP_SOFTMAX_GRAD: {   /* dy, x: SOFT_MAX_BACK(dy, softmax(x)) */
+	case SKOP_SOFTMAX_GRAD: {   /* dy, x: SOFT_MAX_BACK(dy, softmax(x)); of_output: dy, y (grad()'s: the forward's result, not softmax again) */
 		ggml_tensor *dy = f32(cont(O(0).t)), *x = f32(cont(O(1).t));
-		ggml_tensor *y = ggml_soft_max(g, x), *r = runs(ggml_soft_max_ext_back(g, dy, y, 1.0f, 0.0f));
+		ggml_tensor *y = attr_i(s, "of_output", 0) ? x : ggml_soft_max(g, x), *r = runs(ggml_soft_max_ext_back(g, dy, y, 1.0f, 0.0f));
 		if (!r) r = ggml_mul(g, y, ggml_sub(g, dy, ggml_sum_rows(g, ggml_mul(g, y, dy))));   /* (ggml-metal has no SOFT_MAX_BACK) y (dy - sum(y dy)) per row */
 		v[i] = { as_dt(r, s.dtype), s.dtype };
 		return true;

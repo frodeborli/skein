@@ -581,7 +581,12 @@ std::vector<Ref> backprop(G &b, const std::vector<std::pair<sk_expr *, Ref>> &se
 					for (uint32_t k = 0; k < nin; k++) { v[k + 1].kind = SK_OPERAND_EXPR; v[k + 1].u.expr = x->in[k]; }
 					uint32_t ng = named_noutputs(gop);
 					sk_expr *r[3] = { nullptr, nullptr, nullptr };
-					if (sk_apply(b.ctx, b.id(named_name(gop)), v.data(), v.size(), x->ext->attrs.v.data(), x->ext->attrs.v.size(), r, ng) != SK_OK) raise_last();
+					std::vector<sk_attr> at(x->ext->attrs.v.begin(), x->ext->attrs.v.end());
+					/* (compiler 4) softmax: its gradient from its result y, as PyTorch's (dx = y (dy - sum(y dy))): y is what the backward keeps, not x, and
+					 * softmax is not run again. From x, the chess model's looks layer kept each [12, 8192, 832] Float32 input (327 MB a layer) and ran
+					 * every softmax twice */
+					if (gop == SKOP_SOFTMAX_GRAD) { v[1].u.expr = x; at.push_back(Builder::a_bool("of_output", true)); }
+					if (sk_apply(b.ctx, b.id(named_name(gop)), v.data(), v.size(), at.data(), at.size(), r, ng) != SK_OK) raise_last();
 					share.assign(x->n, Ref());
 					for (uint32_t k = 0; k < ng; k++) share[k] = Ref(r[k]);
 					if (gop == SKOP_CONV2D_GRAD && x->n > 2) {
