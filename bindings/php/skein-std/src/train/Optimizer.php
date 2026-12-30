@@ -214,11 +214,16 @@ abstract class Optimizer
              * host memory makes every step wait for it (Trainer sets lossDevice when its model runs on one device) */
             if ($this->lossDevice) $loss = $loss->to($this->lossDevice);
         }
-        $into = ['loss' => $loss] + $also;
-        foreach ($values as $name => $v) {
-            $into[$name] = $v;
-            foreach ($this->slots() as $k) if (isset($state["$k.$name"])) $into["$k.$name"] = $state["$k.$name"];
+        /* (the parameters' and the state's destinations are the same tensors every step: made again only when the sets are not the same ones) */
+        if ($this->destCache === null || $this->destCache[0] !== $values || $this->destCache[1] !== $state) {
+            $params = [];
+            foreach ($values as $name => $v) {
+                $params[$name] = $v;
+                foreach ($this->slots() as $k) if (isset($state["$k.$name"])) $params["$k.$name"] = $state["$k.$name"];
+            }
+            $this->destCache = [$values, $state, $params];
         }
+        $into = array_replace(['loss' => $loss] + $also, $this->destCache[2]);
         if (isset($graph->outputs['finite'])) $into['finite'] = (new Buffer(4))->view(DType::Float32, []);
         return $into;
     }
@@ -226,20 +231,22 @@ abstract class Optimizer
     /** where the loss of a step is written (null: host memory; the step then waits for it) */
     public ?\Buffers\Device $lossDevice = null;
     private ?\Buffers\Tensor $spareLoss = null;
+    /** @var array{0: array, 1: array, 2: array}|null the $values and $state destinations() last made its parameter destinations from, and those */
+    private ?array $destCache = null;
 
     /**
      * Runs step $t (1, 2, ...) of $graph (graph()): writes the new parameters into the tensors of $values and the new state into those of $state
      * (computeInto: in place, so a backend may update them in their own memory), and the outputs $also of graph() into the tensors of $also (name
-     * => Tensor); returns the loss (before the update) as a lazy Loss: the step is queued on the device (Skein\defer_runs()) and returns, Loss::$value waits for it.
+     * => Tensor); $inputs: inputs($t), when the caller has them already; returns the loss (before the update) as a lazy Loss: the step is queued on the device (Skein\defer_runs()) and returns, Loss::$value waits for it.
      */
-    public function step(Graph $graph, array $values, array $state, int $t, array $data, array $also = []): Loss
+    public function step(Graph $graph, array $values, array $state, int $t, array $data, array $also = [], ?array $inputs = null): Loss
     {
         $into = $this->destinations($graph, $values, $state, $also);
         $loss = $into['loss'];
         $finite = $into['finite'] ?? null;
         $was = \Skein\defer_runs(true);
         try {
-            ($this->project ?? \Skein\Project::default())->computeInto($graph, $into, array_intersect_key($values + $state + $data + $this->inputs($t), $graph->inputs));   /* (Parameters bind themselves: not inputs) */
+            ($this->project ?? \Skein\Project::default())->computeInto($graph, $into, array_intersect_key($values + $state + $data + ($inputs ?? $this->inputs($t)), $graph->inputs));   /* (Parameters bind themselves: not inputs) */
         } finally { \Skein\defer_runs($was); }
         if ($finite && $this->lossScaler) $this->lossScaler->update($finite->value > 0);
         return new Loss($loss, function ($t) { $this->spareLoss = $t; });

@@ -154,13 +154,14 @@ final class Trainer
         /* the optimizer's step number counts the updates made: a step the loss scaler skipped made none (AdamW's bias correction: the first
          * update divides its moments by 1 - beta^1, however many steps overflowed before it) */
         $t = $this->steps - ($this->lossScaler?->skipped ?? 0) + 1;
-        $all = $values + $this->state + $batch + $this->optimizer->inputs($t);
+        $opt = $this->optimizer->inputs($t);
+        $all = $values + $this->state + $batch + $opt;
         try {
             $g = $this->graph($batch, $all);
-            if ($this->settle($g, $values, $all)) $all = $values + $this->state + $batch + $this->optimizer->inputs($t);
+            if ($this->settle($g, $values, $all)) $all = $values + $this->state + $batch + $opt;
             $also = [];
             foreach ($this->buffers as $n => $p) if (isset($g->outputs["update.$n"])) $also["update.$n"] = $p->value;   /* (new values from the old: written over them) */
-            $this->lastLoss = $this->optimizer->step($g, $values, $this->state, $t, array_intersect_key($batch, $g->inputs), $also);
+            $this->lastLoss = $this->optimizer->step($g, $values, $this->state, $t, array_intersect_key($batch, $g->inputs), $also, $opt);
         } catch (\Skein\DoesNotFitException|\RuntimeException $e) {
             if (!$e instanceof \Skein\DoesNotFitException && !str_contains($e->getMessage(), 'no memory')) throw $e;
             $ck = $this->model instanceof CausalLM && $this->model->checkpointable() ? ($this->model->checkpointLayers ? 'activation checkpointing is on already' : 'activation checkpointing (checkpointLayers: true)') : 'activation checkpointing (this model has none)';

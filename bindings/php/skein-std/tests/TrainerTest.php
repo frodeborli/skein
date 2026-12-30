@@ -427,3 +427,22 @@ t('Trainer (compiler round 2): BFloat16 fine-tuning on ggml-cuda with fusion int
     }
     check(!$bad && $fused[0][4] < 0.5 * $fused[0][0], implode('; ', $bad) . sprintf(' (fused first window %.3f, last %.3f)', $fused[0][0], $fused[0][4]));
 });
+
+t('Optimizer::destinations: the parameters\' destinations are made once for the same tensors, and again when a parameter\'s tensor is another one (the step writes into the new one)', function () {
+    $data = Skein\data\two_moons(n: 64, noise: 0.1, seed: 1);
+    $rng = new Skein\train\Rng(seed: 7);
+    $l1 = new Skein\nn\Linear(2, 4, 'points', rng: $rng, name: 'l1');
+    $m = new Skein\nn\Linear(4, 2, new Tanh($l1), rng: $rng, name: 'l2');
+    $t = new Trainer($m, loss: fn($scores, $b) => new CrossEntropy($scores, $b['labels']), optimizer: new AdamW(lr: 0.05), backend: 'reference', project: P());
+    for ($k = 0; $k < 3; $k++) $t->step($data)->value;
+    $old = $t->parameters['l1.bias']->value;
+    $before = $old->toArray();
+    $new = Buffers\Buffer::fromString(pack('f*', ...$before))->view(DType::Float32, [4]);   /* (the same values in another tensor) */
+    $p = $t->parameters['l1.bias']; $p->value = $new;
+    $t->step($data)->value;
+    check($old->toArray() === $before, 'the old tensor is not written any more');
+    check($new->toArray() !== $before, 'the new tensor holds the step\'s update');
+    $after = $new->toArray();
+    $t->step($data)->value;
+    check($new->toArray() !== $after && $old->toArray() === $before, 'and the next step too');
+});
