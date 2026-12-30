@@ -84,8 +84,19 @@ static zend_object *device_for(const DLDevice *d)
 	zval z;
 	ggml_dev tmp;
 
+	/* (a device's name and kind stay what they are: found once through sk_devices(), which reads the devices' live free memory (the cgroup's files,
+	 * the driver) and is not what every result tensor of a run should cost: 0.1 ms and 80 system calls) */
+	static struct { int id; const dev_kind *k; ggml_dev dev; } known[16];
+	static int nknown;
 	const dev_kind *k = NULL;
-	if (d->device_type == kDLExtDev) for (int j = NKINDS - 1; j >= 0 && !k; j--) if (d->device_id >= kinds[j].base && find_device(&kinds[j], NULL, d->device_id, &tmp)) k = &kinds[j];
+	if (d->device_type == kDLExtDev) {
+		for (int i = 0; i < nknown && !k; i++) if (known[i].id == d->device_id) { k = known[i].k; tmp = known[i].dev; }
+		for (int j = NKINDS - 1; j >= 0 && !k; j--)
+			if (d->device_id >= kinds[j].base && find_device(&kinds[j], NULL, d->device_id, &tmp)) {
+				k = &kinds[j];
+				if (nknown < 16) { known[nknown].id = d->device_id; known[nknown].k = k; known[nknown].dev = tmp; nknown++; }
+			}
+	}
 	if (!k) return prev_device_object ? prev_device_object(d) : NULL;
 	object_init_ex(&z, k->ce);
 	dev_from(Z_OBJ(z))->id = tmp.id;
