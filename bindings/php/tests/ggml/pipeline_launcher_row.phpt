@@ -61,22 +61,29 @@ sort($zi);
 $base = $zi[intdiv(count($zi), 2)];
 /* the passes' fixed cost, 20 ms where the machine is idle: at least 6 times the step's own cost (at most 1 s) */
 $delay = (int)min(1000000, max(20000, 6e6 * $base));
-$two = $pipe($delay);
-$two->compute($g, ['x' => $row(0)]);
-[$got] = $drive($two);
-$st = $two->stats($g)['pipeline']['stages'];
-$d = 0;
-foreach ([0, 3, 7] as $k) foreach ($got[$k] as $r => $v) foreach ($host($plain->compute($g, ['x' => $row($k * 100 + $r)])[0])[0] as $j => $w) $d = max($d, abs($v[$j] - $w));
+/* The passes counted, not their timing. On a loaded machine the callers settle in another formation (all 8 together, 2 and 6, 1 and 7: each a stable
+ * two groups a step) and a few passes of other sizes come while they settle ({"1":22,"6":1,"7":19}, {"1":3,"2":1,"6":1,"7":2,"8":17},
+ * {"1":3,"2":19,"5":1,"6":18,"7":1}). Where the groups changed (the fault above) the passes of other sizes than the two commonest were 8 to 24 of 42
+ * (6 runs), the rest of the sizes 1 to 7 spread. So: the groups stayed as they formed when at most 6 passes are not of the two commonest sizes (or
+ * the callers are all in one group, the passes fewer than a step and a half), and at most two a step. Where a run settled badly (a caller held up
+ * across a pass is the host's, not the pipeline's) it is made again, up to three times: the fault gave an unstable run every time */
+$ok = false; $d = 0; $hist = '';
+for ($attempt = 0; $attempt < 3 && !$ok; $attempt++) {
+    $two = $pipe($delay);
+    $two->compute($g, ['x' => $row(0)]);
+    [$got] = $drive($two);
+    $st = $two->stats($g)['pipeline']['stages'];
+    $d = 0;
+    foreach ([0, 3, 7] as $k) foreach ($got[$k] as $r => $v) foreach ($host($plain->compute($g, ['x' => $row($k * 100 + $r)])[0])[0] as $j => $w) $d = max($d, abs($v[$j] - $w));
+    $sizes = $st[0]['batch_rows'];
+    $hist = json_encode([$st[0]['batch_rows'], $st[1]['batch_rows']]);
+    $n_passes = array_sum($sizes);
+    rsort($sizes);
+    $strays = $n_passes - ($sizes[0] ?? 0) - ($sizes[1] ?? 0);
+    $ok = ($strays <= 6 || $n_passes <= 1.5 * $steps) && $n_passes <= 2 * $steps + 2;
+}
 echo "results: ", $d < 2e-3 ? 'as on one device' : "differ by $d", "\n";
-/* The passes counted, not their timing: a caller the host holds up for a few ms joins the pass of the other group once (a pass of another size: one in
- * a run of 42 on a loaded machine, {"1":22,"6":1,"7":19}); the groups are the same. Where the groups changed (the fault above) the passes of other
- * sizes than the two usual ones were most of them: 6 or 7 sizes in 20 steps. So: all but 3 of the passes are of the two commonest sizes, and at most
- * two passes a step */
-$sizes = $st[0]['batch_rows'];
-$n_passes = array_sum($sizes);
-rsort($sizes);
-$strays = $n_passes - ($sizes[0] ?? 0) - ($sizes[1] ?? 0);
-echo "groups: ", $strays <= 3 && $n_passes <= 2 * $steps + 2 ? 'stay as they formed' : json_encode([$st[0]['batch_rows'], $st[1]['batch_rows']]), "\n";
+echo "groups: ", $ok ? 'stay as they formed' : $hist, "\n";
 ?>
 --EXPECT--
 results: as on one device
