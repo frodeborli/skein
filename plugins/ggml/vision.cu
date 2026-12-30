@@ -1281,7 +1281,7 @@ __global__ void vis_absmax(const float *x, int64_t sb, int64_t sh, int64_t sr, i
 
 /* (each of q, k, v and the result as [B][H][rows][D], or as [B][rows][H][D], the layout before a model's permute: the element strides of a head and of a row) */
 struct AttnArgs { const void *q, *k, *v; void *out; int H, Hk, T, S; float scale_log2; int qsh, qsr, ksh, ksr, vsh, vsr, osh, osr; int64_t qsb, ksb, vsb; int causal; const float *vc;
-	int in16, out16; };   /* (compiler 4: batch strides, causal, v's scale; autocast: q, k, v in BFloat16 (in16), the result written in BFloat16 (out16)) */
+	int in16, out16; float *lse; };   /* (lse: attn_lse's rows, else nullptr) (compiler 4: batch strides, causal, v's scale; autocast: q, k, v in BFloat16 (in16), the result written in BFloat16 (out16)) */
 /* (compiler 4, autocast) two adjacent values of an operand, element i, Float32 or BFloat16 (h) */
 __device__ __forceinline__ float2 at_ld2(const void *p, int64_t i, int h)
 {
@@ -1376,6 +1376,11 @@ template <int NV, int AT_WARPS, bool BF> __global__ void __launch_bounds__(AT_WA
 	}
 	l0 += __shfl_xor_sync(0xffffffffu, l0, 1); l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
 	l1 += __shfl_xor_sync(0xffffffffu, l1, 1); l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+	if (a.lse && t == 0) {   /* (BF only: cv is 1) */
+		const int64_t lo = ((int64_t)b * a.H + h) * a.T;
+		if (r0 < a.T) a.lse[lo + r0] = m0 + log2f(l0);
+		if (r1 < a.T) a.lse[lo + r1] = m1 + log2f(l1);
+	}
 	l0 *= cv; l1 *= cv;
 	const int64_t ob = (int64_t)b * a.H * a.T * D + (int64_t)h * a.osh;
 #pragma unroll
@@ -1400,7 +1405,7 @@ template <int NV> void attention_launch(const AttnArgs &a, int64_t B, cudaStream
 	else vis_attention<NV, 4, false><<<(unsigned)(B * a.H * qblocks), 128, 0, st>>>(a);
 }
 
-int attention(ggml_backend_cuda_context *ctx, const VisOp &o, const float *q, const float *k, const float *v, float *out)
+int attention(ggml_backend_cuda_context *ctx, const VisOp &o, const float *q, const float *k, const float *v, float *out, float *lse)
 {
 	const int64_t D = o.D;
 	AttnArgs a = { q, k, v, out, (int)o.Hq, (int)o.Hk, (int)o.T, (int)o.Sk, o.attn_scale * 1.4426950408889634f,
@@ -1415,6 +1420,7 @@ int attention(ggml_backend_cuda_context *ctx, const VisOp &o, const float *q, co
 	cudaStream_t st = ctx->stream();
 	a.causal = o.causal ? 1 : 0;
 	a.in16 = o.attn_bf16 && (o.io16 & 1); a.out16 = o.attn_bf16 && (o.io16 & 4);
+	a.lse = o.attn_lse && o.attn_bf16 ? lse : nullptr;
 	if (o.causal && o.Sk < o.T) return 1;
 	if (o.v_scale && !o.attn_bf16) {   /* (compiler 4) v's scale: its largest magnitude per sample and key head, in the operation's scratch */
 		size_t need[SCRATCH_SLOTS];
@@ -1457,7 +1463,7 @@ int attention(ggml_backend_cuda_context *ctx, const VisOp &o, const float *q, co
  * model's [B, T, H, D] before its permute to heads first (and the gradients' after the permute back): read and written there, no copies */
 struct AgLay { int64_t sb, sh, sr; };
 struct AgArgs { const void *q, *k, *v, *dy; float *dq, *dk, *dv, *lse, *dr, *cs; int H, Hk, T, S, causal; float scale_log2, scale; AgLay lq, lk, lv, ldy, ldq, ldk, ldv;
-	int gs; float *pk; int64_t nk; const float *cv; int in16, r16, o16; };   /* (in16, compiler 4 autocast: q, k, v and dy in BFloat16) */   /* (widen round 14) gs > 1: pass 2's blocks split a key head's query heads gs ways, each its own partial dk and dv in pk
+	int gs; float *pk; int64_t nk; const float *cv; int in16, r16, o16; const void *o; AgLay lo; int oi16; };   /* (o, lo, oi16: VisOp::ag_fw's forward result) */   /* (in16, compiler 4 autocast: q, k, v and dy in BFloat16) */   /* (widen round 14) gs > 1: pass 2's blocks split a key head's query heads gs ways, each its own partial dk and dv in pk
 	                                     * ([gs][dk, dv][B, Hk, S, D], nk = B Hk S D), summed in order by vag_sum */
 __device__ __forceinline__ int64_t ag_at(const AgLay &l, int b, int h) { return (int64_t)b * l.sb + (int64_t)h * l.sh; }
 
@@ -1492,6 +1498,20 @@ __global__ void vag_scale(const AgArgs a, int D)   /* a sample's key head: its q
 	}
 }
 
+
+/* (compiler 4) VisOp::ag_fw: Dr = rowsum(dy o) from the forward's result, a warp a row (FlashAttention-2's dot_do_o), in place of pass 1 */
+__global__ void vag_dot(const AgArgs a, int D, int64_t rows)
+{
+	const int64_t w = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) / 32;
+	const int lane = threadIdx.x % 32;
+	if (w >= rows) return;
+	const int r = (int)(w % a.T), bh = (int)(w / a.T), h = bh % a.H, b = bh / a.H;
+	const int64_t dy = ag_at(a.ldy, b, h) + r * a.ldy.sr, o = ag_at(a.lo, b, h) + r * a.lo.sr;
+	float s = 0.0f;
+	for (int d = 2 * lane; d < D; d += 64) { const float2 x = at_ld2(a.dy, dy + d, a.in16), y = at_ld2(a.o, o + d, a.oi16); s += x.x * y.x + x.y * y.y; }
+	for (int m = 16; m; m /= 2) s += __shfl_xor_sync(0xffffffffu, s, m);
+	if (lane == 0) a.dr[w] = s;
+}
 
 /* passes 1 (DQ false: lse and Dr) and 3 (DQ true: dq) */
 template <int NV, bool DQ, bool BF> __global__ void __launch_bounds__(128) vag_rows(const AgArgs a)
@@ -1737,7 +1757,8 @@ __global__ void vag_sum(const AgArgs a, int D)
 template <int NV, bool BF> void attention_grad_launch_t(const AgArgs &a, int64_t B, cudaStream_t st)
 {
 	const unsigned rows = (unsigned)(B * a.H * ((a.T + 63) / 64)), cols = (unsigned)(B * a.Hk * a.gs * ((a.S + 63) / 64));
-	vag_rows<NV, false, BF><<<rows, 128, 0, st>>>(a);
+	if (a.o) { const int64_t n = B * a.H * a.T; vag_dot<<<(unsigned)((n * 32 + 255) / 256), 256, 0, st>>>(a, 8 * NV, n); }   /* (lse: the forward's) */
+	else vag_rows<NV, false, BF><<<rows, 128, 0, st>>>(a);
 	vag_cols<NV, BF><<<cols, 128, 0, st>>>(a);
 	if (a.gs > 1) vag_sum<<<blocks(2 * a.nk), 256, 0, st>>>(a, 8 * NV);
 	vag_rows<NV, true, BF><<<rows, 128, 0, st>>>(a);
@@ -1749,7 +1770,7 @@ template <int NV> void attention_grad_launch(const AgArgs &a, int64_t B, cudaStr
 
 /* q [B, H, T, D], k and v [B, Hk, S, D], dy [B, H, T, D] (Float32; each contiguous, or [B, T, H, D] where its *_rows_first says); out: dq, dk, dv in their
  * shapes (out_rows_first: [B, T, H, D], [B, S, Hk, D]), then lse and Dr [B, H, T], pass 0's pieces [B, Hk, AG_SPLIT] */
-int attention_grad(ggml_backend_cuda_context *ctx, const VisOp &o, const float *q, const float *k, const float *v, const float *dy, float *out)
+int attention_grad(ggml_backend_cuda_context *ctx, const VisOp &o, const float *q, const float *k, const float *v, const float *dy, float *out, const void *fo, const float *flse)
 {
 	const int64_t D = o.D, nq = o.B * o.Hq * o.T * D, nk = o.B * o.Hk * o.Sk * D, nr = o.B * o.Hq * o.T;
 	if (o.Hq * o.T * D > INT32_MAX || o.Hk * o.Sk * D > INT32_MAX || o.Hq % o.Hk) return 1;
@@ -1779,6 +1800,10 @@ int attention_grad(ggml_backend_cuda_context *ctx, const VisOp &o, const float *
 	a.gs = ag_splits(o); a.pk = (float *)at[0]; a.nk = nk;
 	a.in16 = o.attn_bf16 && (o.io16 & 1); a.r16 = o.attn_bf16 && (o.io16 & 8);
 	if (a.gs > 1 && !a.pk) return 1;
+	if (o.ag_fw && o.attn_bf16 && fo && flse) {   /* (the forward's o and its lse) */
+		a.o = fo; a.lo = o.ag_o_rows ? AgLay{ o.T * o.Hq * D, D, o.Hq * D } : AgLay{ o.Hq * o.T * D, o.T * D, D }; a.oi16 = o.ag_o16 ? 1 : 0;
+		a.lse = (float *)flse;
+	}
 	cudaStream_t st = ctx->stream();
 	if (!o.attn_bf16) vag_scale<<<(unsigned)(o.B * o.Hk * AG_SPLIT), 256, 0, st>>>(a, (int)D);   /* (BF16: no scales) */
 	if (o.v_scale && !o.attn_bf16) {   /* (compiler 4) v's pieces after dy's in the result's last part */
@@ -2264,10 +2289,12 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		break;
 	}
 	case VIS_ATTENTION:
-		rc = attention(ctx, *op, (const float *)t->src[0]->data, (const float *)t->src[1]->data, (const float *)t->src[2]->data, (float *)t->data);
+		rc = attention(ctx, *op, (const float *)t->src[0]->data, (const float *)t->src[1]->data, (const float *)t->src[2]->data, (float *)t->data,
+			op->attn_lse ? (float *)t->src[3]->data : nullptr);
 		break;
 	case VIS_ATTENTION_GRAD:
-		rc = attention_grad(ctx, *op, (const float *)t->src[0]->data, (const float *)t->src[1]->data, (const float *)t->src[2]->data, (const float *)t->src[3]->data, (float *)t->data);
+		rc = attention_grad(ctx, *op, (const float *)t->src[0]->data, (const float *)t->src[1]->data, (const float *)t->src[2]->data, (const float *)t->src[3]->data, (float *)t->data,
+			op->ag_fw ? t->src[4]->data : nullptr, op->ag_fw ? (const float *)t->src[5]->data : nullptr);
 		break;
 	case VIS_CROSS_ENTROPY: case VIS_CROSS_ENTROPY_GRAD:
 		rc = cross_entropy(ctx, *op, t);

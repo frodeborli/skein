@@ -1408,6 +1408,9 @@ struct Plan {
 		auto it = order_src.find(t);
 		return order_src_operands((const void *const *)t->src, GGML_MAX_SRC, it == order_src.end() ? 0 : it->second);
 	}
+	struct AttnFw { ggml_tensor *o, *lse; bool rows_first; };
+	std::unordered_map<int32_t, AttnFw> attn_fw;   /* (compiler 4) an attention step's plugin result o ([B, H, T, D], rows_first: [B, T, H, D]) and its lse (VisOp::attn_lse) */
+	int attn_fw_used = 0;   /* (compiler 4) attention gradients that read their forward's o and lse (VisOp::ag_fw) */
 	int gelu_colsums = 0;   /* (compiler 4) gelu_grad passes run in the prologue of the column sum of their result (fuse_gelu_colsum()) */
 	int casts_fused = 0;   /* (compiler 4) the products' BFloat16 casts written by another node that passes over the value (fuse_bf16_casts()) */
 	int matmul_bf16_weights = 0;   /* (widen round 14) of those, the products of a weight the plan's optimizer updates, read as its BFloat16 copy (autocast) */
@@ -4371,8 +4374,9 @@ bool Tr::step(uint32_t i)
 				VisOp op = ao;
 				op.out_rows_first = true;
 				pl->vis_ops.push_back(op);
-				ggml_tensor *args[3] = { at->src[0], at->src[1], at->src[2] };
-				r = ggml_custom_4d(g, at->type, at->ne[0], at->ne[2], at->ne[1], at->ne[3], args, 3, own_op_cpu, 1, &pl->vis_ops.back());   /* (autocast: BFloat16 where the kernel writes it so) */
+				ggml_tensor *args[4] = { at->src[0], at->src[1], at->src[2], op.attn_lse ? at->src[3] : nullptr };
+				r = ggml_custom_4d(g, at->type, at->ne[0], at->ne[2], at->ne[1], at->ne[3], args, op.attn_lse ? 4 : 3, own_op_cpu, 1, &pl->vis_ops.back());   /* (autocast: BFloat16 where the kernel writes it so) */
+				if (op.attn_lse) for (auto &fw : pl->attn_fw) if (fw.second.o == at) { fw.second.o = r; fw.second.rows_first = true; }   /* (its gradient reads this o, [B, T, H, D]) */
 				if (vinv) r = ggml_mul(g, r, vinv);
 				break;
 			}
@@ -6239,6 +6243,20 @@ Blocks32 blocks32(const uint8_t *sb, const uint8_t *zb, int64_t N, int64_t K, in
 	return b;
 }
 
+/* (compiler 4) whether an attention_grad step's q, k and v are its forward's: the same steps, or casts of them between floating dtypes (autocast
+ * gives the gradient BFloat16 copies of the forward's Float32 operands; the BFloat16 kernels round both alike, to nearest even), Float32 and BFloat16 only */
+[[maybe_unused]] static bool attn_same_qkv(const sk_program *p, const sk_step &grad, const sk_step &fw)
+{
+	auto bf_or_f32 = [](int dt) { return dt == SK_FLOAT32 || dt == SK_BFLOAT16; };   /* (Float16 rounds otherwise) */
+	auto strip = [&](int32_t k) {
+		while (k >= 0 && p->steps[k].kind == SK_STEP_OP && p->steps[k].op == SKOP_CAST && bf_or_f32(p->steps[k].dtype) && bf_or_f32(p->steps[p->steps[k].operands[0]].dtype))
+			k = p->steps[k].operands[0];
+		return k;
+	};
+	for (int j = 0; j < 3; j++) if (strip(grad.operands[j]) != strip(fw.operands[j])) return false;
+	return true;
+}
+
 /* the GT of a captured tensor of the program that is one of ggml's own device tensors, whole (not a view into one), or nullptr */
 GT *param_gt(const sk_program *p, int32_t slot)
 {
@@ -7169,8 +7187,35 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			pl->vis_ops.push_back(op);
 			pl->own_ops = true;
 			const int64_t nq = B * Hq * T * D, nk = B * Hk * S * D, nall = nq + 2 * nk + 2 * B * Hq * T + 2 * B * Hk * 64;
+			/* (compiler 4) the forward of the same q, k and v in this plan kept its o and lse (attn_lse): read, as FlashAttention-2's backward */
+			ggml_tensor *args6[6] = { args[0], args[1], args[2], args[3], nullptr, nullptr };
+			int nargs = 4;
+			if (op.attn_bf16 && !vinv)
+				for (int32_t j = (int32_t)i - 1; j >= 0; j--) {
+					const sk_step &u = p->steps[j];
+					if (u.kind != SK_STEP_OP || u.op != SKOP_ATTENTION || u.noperands != 3 || !attn_same_qkv(p, s, u)) continue;
+					auto it = pl->attn_fw.find(j);
+					if (it == pl->attn_fw.end()) break;
+					/* o: its BFloat16 copy where the plan casts it (autocast's, for the output projection: the value saved for that product's
+					 * gradient, as torch saves attention's BFloat16 result), else o; the Float32 o is then not held until the backward */
+					ggml_tensor *o = it->second.o;
+					for (int32_t u = j + 1; u < (int32_t)i && o->type != GGML_TYPE_BF16; u++) {   /* (a cast of o, or of its permute or reshape: the conversion of o's bytes) */
+						const sk_step &cs = p->steps[u];
+						if (cs.kind != SK_STEP_OP || cs.op != SKOP_CAST || cs.dtype != SK_BFLOAT16 || !v[u].t) continue;
+						int32_t src = cs.operands[0];
+						while (src > j && p->steps[src].kind == SK_STEP_OP && (p->steps[src].op == SKOP_PERMUTE_DIMS || p->steps[src].op == SKOP_RESHAPE)) src = p->steps[src].operands[0];
+						if (src != j) continue;
+						ggml_tensor *c = v[u].t;
+						while (c && (c->op == GGML_OP_PERMUTE || c->op == GGML_OP_RESHAPE || c->op == GGML_OP_TRANSPOSE || (c->op == GGML_OP_VIEW && c->view_offs == 0)) && c->src[0]) c = c->src[0];
+						if (c && c->type == GGML_TYPE_BF16 && ggml_is_contiguous(c) && ggml_nelements(c) == ggml_nelements(o) && c->src[0] == o) o = c;
+					}
+					args6[4] = o; args6[5] = it->second.lse; nargs = 6;
+					pl->vis_ops.back().ag_fw = true; pl->vis_ops.back().ag_o16 = o->type == GGML_TYPE_BF16; pl->vis_ops.back().ag_o_rows = it->second.rows_first;
+					pl->attn_fw_used++;
+					break;
+				}
 			/* (BFloat16 results: the same bytes as BFloat16 elements, lse, Dr and the pieces at their Float32 offsets) */
-			ggml_tensor *r = ggml_custom_4d(g, o16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, o16 ? 2 * nall : nall, 1, 1, 1, args, 4, own_op_cpu, 1, &pl->vis_ops.back());   /* [dq | dk | dv | lse, Dr | pass 0's 64 pieces of |dy|'s largest a key head (vision.cu, AG_SPLIT)] */
+			ggml_tensor *r = ggml_custom_4d(g, o16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, o16 ? 2 * nall : nall, 1, 1, 1, args6, nargs, own_op_cpu, 1, &pl->vis_ops.back());   /* [dq | dk | dv | lse, Dr | pass 0's 64 pieces of |dy|'s largest a key head (vision.cu, AG_SPLIT)] */
 			const size_t f = o16 ? 2 : sizeof(float);
 			const int rdt = o16 ? SK_BFLOAT16 : SK_FLOAT32;
 			auto back = [&](ggml_tensor *t) { return vinv ? ggml_mul(g, t, vinv) : t; };   /* (archs round 14: dq and dk are linear in the scaled v) */
@@ -7639,7 +7684,22 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			pl->own_ops = true;
 			if (out16) pl->vis_ops.back().io16 |= 4;
 			ggml_tensor *args[3] = { q2 ? q2 : q, k2 ? k2 : f32(k), v2 ? v2 : f32(vv) };
-			ggml_tensor *r = ggml_custom_4d(g, out16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, Dv, T, H, B, args, 3, own_op_cpu, 1, &pl->vis_ops.back());
+			/* (compiler 4) a gradient of this attention in the plan (attention_grad of the same q, k and v): the rows' lse kept after the result
+			 * for it (VisOp::attn_lse), as FlashAttention-2's forward saves it */
+			bool lse = false;
+			if (op.attn_bf16 && !vinv && !check)
+				for (uint32_t j = (uint32_t)i + 1; j < p->nsteps && !lse; j++) {
+					const sk_step &u = p->steps[j];
+					lse = u.kind == SK_STEP_OP && u.op == SKOP_ATTENTION_GRAD && u.noperands == 4 && attn_same_qkv(p, u, s)
+						&& attr_i(u, "causal", 0) == attr_i(s, "causal", 0) && attr_f(u, "scale", -1.0) == attr_f(s, "scale", -1.0);
+				}
+			ggml_tensor *r;
+			if (lse) {   /* (its own tensor, which the kernel writes: o's memory is not held for it) */
+				pl->vis_ops.back().attn_lse = true;
+				ggml_tensor *lt = ggml_new_tensor_1d(g, GGML_TYPE_F32, T * H * B), *args4[4] = { args[0], args[1], args[2], lt };
+				r = ggml_custom_4d(g, out16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, Dv, T, H, B, args4, 4, own_op_cpu, 1, &pl->vis_ops.back());
+				pl->attn_fw[(int32_t)i] = { r, lt, false };
+			} else r = ggml_custom_4d(g, out16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, Dv, T, H, B, args, 3, own_op_cpu, 1, &pl->vis_ops.back());
 			if (vinv) r = ggml_mul(g, r, vinv);
 			v[i] = { as_dt(r, dt), dt };
 			return true;
@@ -12539,8 +12599,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	snprintf(b, sizeof b, "},\"q2s_rows\":\"%lld:%lld\",\"q4k_mma_rows\":\"%lld:%lld\",\"awq_mmq_from\":%lld,\"quant_head\":%s,\"quant_head_sigmas\":%g,\"f16_sums\":%s,\"q4k_mma_sums\":\"%s\",", (long long)pl->q2s_from, (long long)pl->q2s_to, (long long)pl->mma_from, (long long)pl->mma_to,
 		(long long)pl->awq_mmq_from, pl->quant_head ? "true" : "false", (double)pl->quant_head_sigmas, pl->f16_sums ? "true" : "false", pl->q4k_ordered ? "ordered" : "atomic");
 	k += b;
-	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"matmul_views\":%d,\"matmul_bf16_weights\":%d,\"casts_fused\":%d,\"gelu_colsums\":%d,\"colsum_bf16\":%d,\"attn_grad_bf16\":%d,\"matmul_adds\":%d,\"epilogue_adds\":%d,\"adamw_scaled\":%d,\"widened_inputs\":%d,\"attn_bf16\":%d,\"attn_scaled\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
-		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->matmul_views, pl->matmul_bf16_weights, pl->casts_fused, pl->gelu_colsums, pl->colsum_bf16, pl->attn_grad_bf16, pl->matmul_adds, pl->epilogue_adds, pl->adamw_scaled, pl->widened_inputs, pl->attn_bf16, pl->attn_scaled, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
+	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"matmul_views\":%d,\"matmul_bf16_weights\":%d,\"casts_fused\":%d,\"gelu_colsums\":%d,\"attn_fw\":%d,\"colsum_bf16\":%d,\"attn_grad_bf16\":%d,\"matmul_adds\":%d,\"epilogue_adds\":%d,\"adamw_scaled\":%d,\"widened_inputs\":%d,\"attn_bf16\":%d,\"attn_scaled\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
+		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->matmul_views, pl->matmul_bf16_weights, pl->casts_fused, pl->gelu_colsums, pl->attn_fw_used, pl->colsum_bf16, pl->attn_grad_bf16, pl->matmul_adds, pl->epilogue_adds, pl->adamw_scaled, pl->widened_inputs, pl->attn_bf16, pl->attn_scaled, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
 	k += b;
 	snprintf(b, sizeof b, "\"multi_tensor\":{\"adamw\":[%d,%d],\"sumsq\":[%d,%d],\"to_bf16\":[%d,%d]},", pl->mt_adamw[0], pl->mt_adamw[1], pl->mt_sumsq[0], pl->mt_sumsq[1], pl->mt_casts[0], pl->mt_casts[1]);
 	k += b;

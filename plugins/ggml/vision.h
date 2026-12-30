@@ -84,6 +84,10 @@ struct VisOp {
 	 * it (the add that read the result alone, fuse: epilogue_add()); 0: none. layer_norm_grad: added to dx */
 	int epi_add = 0;
 	bool epi16 = false;
+	/* (compiler 4) attention: attn_lse, its rows' log-sum-exp (log2, the BFloat16 kernel's) written into src[3] (Float32 [B, H, T]) for its
+	 * gradient; attention_grad: ag_fw, src[4] the forward's result o ([B, H, T, D] heads first; ag_o16: BFloat16) and src[5] that lse, so
+	 * Dr = rowsum(dy o) is one pass and the probabilities' first pass (lse and Dr from the scores again) is not run, as FlashAttention-2's */
+	bool attn_lse = false, ag_fw = false, ag_o16 = false, ag_o_rows = false;   /* (ag_o_rows: o as [B, T, H, D]) */
 	bool out_packed = false;   /* (compiler 4) attention_grad: dq, dk and dv the slices of one [B, rows, (Hq + 2 Hk) D] (q, k and v came so) */
 	bool attn_bf16 = false;   /* (compiler 4) attention and its gradient as FlashAttention under autocast: BFloat16 operands, Float32 sums and softmax, no scales */
 	bool v_scale = false;   /* (compiler 4) attention and its gradient: v staged in Float16 times a power of two that puts its largest magnitude in range */
