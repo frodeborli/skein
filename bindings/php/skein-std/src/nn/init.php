@@ -32,10 +32,19 @@ function gain(string $nonlinearity, ?float $param = null): float
     };
 }
 
-/** $e computed by the library's default project: placement puts it where it runs fastest (a host tensor back) */
+/** the project that makes parameters' first values: the CPU, as PyTorch's (a Parameter is moved to its device when a Trainer or a model takes it: the numbers
+ * are made on the host and read back to it anyway, and a plan of the host's memory is kept for the next call of the same shape: Project::default() puts a
+ * graph this small on a GPU, whose plan goes with its graph), the default project where ggml has no CPU device */
+function project(): \Skein\Project
+{
+    static $p = null;
+    return $p ??= in_array('ggml-cpu:0', \Skein\backends()['ggml'] ?? [], true) ? new \Skein\Project(['ggml:ggml-cpu:0', 'reference:cpu']) : \Skein\Project::default();
+}
+
+/** $e computed by project() (a host tensor back) */
 function compute(\Skein\Expression $e, array $inputs = []): Tensor
 {
-    return \Skein\Project::default()->compute(new \Skein\Graph([$e]), $inputs)[0]->to(\Buffers\CpuDevice::get());
+    return project()->compute(new \Skein\Graph([$e]), $inputs)[0]->to(\Buffers\CpuDevice::get());
 }
 
 /** the Philox seed and counter offset as the graph's inputs, with their values: the graph of one shape is the same for every call (a plan made once), not one per offset */

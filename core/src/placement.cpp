@@ -4160,6 +4160,7 @@ bool placement_holds_nothing(void *plan)   /* (at most a megabyte on its stages'
 		uint64_t need = 0;
 		if (!st.plan || !st.be) return false;
 		if (st.be->b.run == reference_backend.run) continue;   /* (host memory: nothing on a device) */
+		if (!st.t || st.t->kind != PL_CPU) return false;   /* (a device's plan goes with its graph: graph.cpp KEEP_CAPTURED) */
 		if (!st.be->b.plan_memory || st.be->b.plan_memory(st.be->b.state, st.plan, &need) != SK_OK || need > (1u << 20)) return false;   /* (graph.cpp KEEP_DEVICE) */
 	}
 	return true;

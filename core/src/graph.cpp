@@ -1542,7 +1542,9 @@ static std::vector<std::string> front_names(const Compiled *c, const std::vector
 	return r;
 }
 
-/* A plan whose graph is gone is kept for the next graph of the same structure (PlanCache::keep) only when it holds next to nothing: at most
+/* A plan whose graph is gone is kept for the next graph of the same structure (PlanCache::keep) only when it lives in host memory (a plan of a
+ * device has its memory, its queued runs and the errors of its deferred runs: all go with its graph and project, as plans_released_with_project,
+ * deferred_guard_freed and oom_replaced have it) and holds next to nothing: at most
  * KEEP_CAPTURED bytes of captured tensors (a recipe's own constants, a scalar or a small table: 64 KB is far above those and far below the
  * smallest weight worth sharing, so a model's Parameters are never pinned by it) and at most KEEP_DEVICE on its device (a small graph's
  * working memory: 1 MiB is a few hundred times a tiny init or loss graph's, and a model's plan holds its weights, orders of magnitude more) */
@@ -1822,7 +1824,9 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		uint64_t dev_bytes = 0;
 		const bool has_mem = be->b.struct_size >= offsetof(sk_backend, plan_memory) + sizeof be->b.plan_memory && be->b.plan_memory;
 		const uint64_t cap = captured_bytes(*c);
-		if (be != &placer_rec && !c->front && cap <= KEEP_CAPTURED && !(has_mem && be->b.plan_memory(be->b.state, c->plan, &dev_bytes) == SK_OK && dev_bytes > KEEP_DEVICE))
+		const sk_backend_device *kd = be != &placer_rec && be->b.run != reference_backend.run ? backend_device(be, options) : nullptr;
+		const bool in_host = be->b.run == reference_backend.run || (kd && kd->host_accessible);
+		if (be != &placer_rec && in_host && !c->front && cap <= KEEP_CAPTURED && !(has_mem && be->b.plan_memory(be->b.state, c->plan, &dev_bytes) == SK_OK && dev_bytes > KEEP_DEVICE))
 			ctx->plans->hold(c, cap + dev_bytes);
 	}
 	return c;
