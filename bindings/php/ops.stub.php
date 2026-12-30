@@ -1006,7 +1006,9 @@ final class RmsNormGrad extends Operation
 }
 
 /**
- * The gradient of softmax: dy, x; result dx. Defined by its decomposition: grad() of softmax's.
+ * The gradient of softmax: dy, x; result dx. Defined by its decomposition: grad() of softmax's. of_output: the second operand is softmax's
+ * result y, not x, and dx = y (dy - sum(y dy)) along the axis (PyTorch's _softmax_backward_data; what grad() writes: y is kept for the
+ * backward, x need not be).
  *
  * One operation: $e->op is Op::SoftmaxGrad; every node of it Skein makes (gradients, ONNX imports, decompositions) is an object of this class.
  * An operand given as null or a name (a string) is a hole: an Input of that name (null: the operand's own name, dy, x).
