@@ -820,7 +820,7 @@ __global__ void vis_gelu(const void *x_, void *y_, int64_t n, bool tanh_form, in
  * out (a product, a scale, a mask, softmax) ran ggml's Float32 softmax after the passes that widened the scores, scaled them and added the mask,
  * and one that rounded the result: the chess model's looks layer, [12, 8192, 832] a layer, 6.4 ms of passes where torch.compile's one kernel
  * takes 1.15. A row of -inf only: NaN, as PyTorch's. y16: a BFloat16 copy of the result too (fuse_bf16_casts()); only: that copy alone */
-struct SmArgs { const void *x, *m; const float *s; void *y; nv_bfloat16 *y16; int64_t R, C, ne1, ne2, ms1, ms2, ms3; int io16, m16; bool only; float *st; };
+struct SmArgs { const void *x, *m; const float *s; void *y; nv_bfloat16 *y16; int64_t R, C, ne1, ne2, ms1, ms2, ms3; int io16, m16; bool only; float *st; const float *os; bool os16; };
 __device__ __forceinline__ float sm_e(float v, float mx) { return v == -INFINITY ? 0.0f : expf(v - mx); }   /* (-inf: 0, also where the max is -inf) */
 __global__ void __launch_bounds__(256) vis_softmax(SmArgs a)
 {
@@ -939,18 +939,19 @@ template <int IT> __global__ void __launch_bounds__(256) vis_softmax_grad_v(cons
 		}
 	}
 	for (int k = 16; k; k >>= 1) d += __shfl_xor_sync(0xffffffffu, d, k);
+	const float os = a.os ? *a.os : 1.0f;   /* (a following scale in the epilogue: epilogue_scale()) */
 #pragma unroll
 	for (int it = 0; it < IT; it++) {
 		const int64_t c = ((int64_t)it * 32 + lane) * 8;
 		if (c < C) {
 #pragma unroll
-			for (int j = 0; j < 8; j++) gv[it][j] = yv[it][j] * (gv[it][j] - d);
+			for (int j = 0; j < 8; j++) { const float w = yv[it][j] * (gv[it][j] - d); gv[it][j] = (a.os16 ? __bfloat162float(__float2bfloat16(w)) : w) * os; }
 			sm_st8(dx, io16 & 4, o + c, gv[it]);
 		}
 	}
 }
 /* (compiler 4) softmax's gradient from its result: dx = y (dy - sum(y dy)) along rows of C; y, dy Float32 or BFloat16 (io16 1, 2), dx too (4),
- * the sum Float32. One warp a row. ggml's SOFT_MAX_BACK reads Float32: the autocast step widened both and rounded the result */
+ * the sum Float32; dx times a following scale (a.os) where one is in its epilogue. One warp a row. ggml's SOFT_MAX_BACK reads Float32: the autocast step widened both and rounded the result */
 __global__ void __launch_bounds__(256) vis_softmax_grad(const void *y, const void *dy, void *dx, int64_t R, int64_t C, int io16, SmArgs a)
 {
 	const int lane = threadIdx.x & 31;
@@ -968,8 +969,10 @@ __global__ void __launch_bounds__(256) vis_softmax_grad(const void *y, const voi
 	float d = 0.0f;
 	for (int64_t c = lane; c < C; c += 32) d += yat(c) * epi_at(dy, io16 & 2, o + c);
 	for (int k = 16; k; k >>= 1) d += __shfl_xor_sync(0xffffffffu, d, k);
+	const float os = a.os ? *a.os : 1.0f;
 	for (int64_t c = lane; c < C; c += 32) {
-		const float v = yat(c) * (epi_at(dy, io16 & 2, o + c) - d);
+		float v = yat(c) * (epi_at(dy, io16 & 2, o + c) - d);
+		v = (a.os16 ? __bfloat162float(__float2bfloat16(v)) : v) * os;
 		if (io16 & 4) ((nv_bfloat16 *)dx)[o + c] = __float2bfloat16(v); else ((float *)dx)[o + c] = v;
 	}
 }
@@ -2617,7 +2620,7 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		break;
 	case VIS_SOFTMAX: {
 		SmArgs a = { t->src[0]->data, op->sm_m ? t->src[op->sm_m]->data : nullptr, op->sm_s ? (const float *)t->src[op->sm_s]->data : nullptr, t->data,
-			op->y16_src ? (nv_bfloat16 *)t->src[op->y16_src]->data : nullptr, op->N, op->C, op->sm_ne[0], op->sm_ne[1], op->sm_ms[0], op->sm_ms[1], op->sm_ms[2], op->io16, op->sm_m16, op->y16_only, op->sm_st ? (float *)t->src[op->sm_st]->data : nullptr };
+			op->y16_src ? (nv_bfloat16 *)t->src[op->y16_src]->data : nullptr, op->N, op->C, op->sm_ne[0], op->sm_ne[1], op->sm_ms[0], op->sm_ms[1], op->sm_ms[2], op->io16, op->sm_m16, op->y16_only, op->sm_st ? (float *)t->src[op->sm_st]->data : nullptr, nullptr, false };
 		const unsigned nb = blocks((op->N + 7) / 8 * 256);
 		const bool v8 = op->C % 8 == 0 && op->C <= 1024 && al16(a.x) && (!a.m || (al16(a.m) && (op->sm_ms[0] | op->sm_ms[1] | op->sm_ms[2]) % 8 == 0)) && al16(a.y) && (!a.y16 || al16(a.y16));
 		const int it = (int)((op->C + 255) / 256);
@@ -2638,6 +2641,7 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 			a.st = (float *)t->src[op->sm_st]->data; a.ne1 = op->sm_ne[0]; a.ne2 = op->sm_ne[1];
 			a.ms1 = op->sm_ms[0]; a.ms2 = op->sm_ms[1]; a.ms3 = op->sm_ms[2]; a.m16 = op->sm_m16;
 		}
+		if (op->sm_os) { a.os = (const float *)t->src[op->sm_os]->data; a.os16 = op->sm_os16; }
 		const unsigned nb = blocks((op->N + 7) / 8 * 256);
 		const int it = (int)((op->C + 255) / 256);
 		const bool v8 = op->C % 8 == 0 && op->C <= 1024 && al16(y) && al16(dy) && al16(t->data) && (!a.m || (al16(a.m) && (a.ms1 | a.ms2 | a.ms3) % 8 == 0));

@@ -68,6 +68,8 @@ struct VisOp {
 	/* sm_st: src of the rows' max and 1 / sum (Float32, 2 a row: the forward writes them; 0: none). softmax_grad with sm_rec: srcs dy, x, the
 	 * mask and scale (sm_m, sm_s), the statistics (sm_st), the forward's layout; y recomputed from them (io16 1: x BFloat16) */
 	int sm_s = 0, sm_m = 0, sm_m16 = 0, sm_st = 0;
+	int sm_os = 0;   /* (softmax_grad) src of a following scale applied as dx is written (one Float32: epilogue_scale()); 0: none */
+	bool sm_os16 = false;   /* (and dx rounded to BFloat16 before it: the scale of the BFloat16 result) */
 	bool sm_rec = false;
 	int64_t sm_ne[2] = { 1, 1 }, sm_ms[3] = {};
 	int y16_src = 0;
