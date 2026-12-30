@@ -121,6 +121,7 @@ struct VisOp {
 	/* (compiler 4) a batch of mm_batch such products (BFloat16 both, autocast's: an attention written out, its heads), the matrices of a and b
 	 * mm_sa and mm_sb elements apart (mm_sa 0: one a for all), the result's M N apart: [M, N, batch] */
 	int64_t mm_batch = 1, mm_sa = 0, mm_sb = 0;
+	int64_t mm_ldc = 0, mm_sc = 0;   /* (a batch) the result's row and batch strides in elements, 0: O and O N (dense): a permuted layout its reader wants */
 	/* (compiler 4) the add of the product's reader in cuBLASLt's epilogue (fuse_matmul_adds()): mm_bias the source of a bias [M] added to each column,
 	 * mm_acc the source of a value [M, N] added (beta 1); 0: none */
 	int mm_bias = 0, mm_acc = 0;

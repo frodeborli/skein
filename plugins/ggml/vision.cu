@@ -977,6 +977,7 @@ __global__ void __launch_bounds__(256) vis_softmax_grad(const void *y, const voi
 	}
 }
 
+
 /* y [N][C][H s][W s]: each value of x [N][C][H][W] repeated s times along H and W */
 /* (compiler 4) the sum of the rows of x [n][c]: a block of 32 columns x 8 parts of the rows; a warp reads 32 adjacent columns of a row (one 128-byte
  * line), each part its rows in order, the 8 parts added in order (deterministic). A sum over a value's leading axes, a bias's gradient: it took a
@@ -2375,8 +2376,8 @@ int matmul_views(ggml_backend_cuda_context *ctx, const VisOp &o, const ggml_tens
 	if (o.mm_bias || o.mm_acc) return matmul_lt(ctx, o, t);
 	if (o.mm_batch > 1)
 		return cublasGemmStridedBatchedEx(h, o.mm_ta ? CUBLAS_OP_T : CUBLAS_OP_N, o.mm_tb ? CUBLAS_OP_T : CUBLAS_OP_N, (int)o.O, (int)o.N, (int)o.C, &one, t->src[0]->data, et,
-		                                  (int)o.mm_lda, o.mm_sa, t->src[1]->data, et, (int)o.mm_ldb, o.mm_sb, &zero, t->data, o.out16 ? CUDA_R_16BF : CUDA_R_32F, (int)o.O,
-		                                  o.O * o.N, (int)o.mm_batch, ct, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS;
+		                                  (int)o.mm_lda, o.mm_sa, t->src[1]->data, et, (int)o.mm_ldb, o.mm_sb, &zero, t->data, o.out16 ? CUDA_R_16BF : CUDA_R_32F, (int)(o.mm_ldc ? o.mm_ldc : o.O),
+		                                  o.mm_ldc ? o.mm_sc : o.O * o.N, (int)o.mm_batch, ct, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS;
 	return cublasGemmEx(h, o.mm_ta ? CUBLAS_OP_T : CUBLAS_OP_N, o.mm_tb ? CUBLAS_OP_T : CUBLAS_OP_N, (int)o.O, (int)o.N, (int)o.C, &one, t->src[0]->data, et,
 	                    (int)o.mm_lda, t->src[1]->data, et, (int)o.mm_ldb, &zero, t->data, o.out16 ? CUDA_R_16BF : CUDA_R_32F, (int)o.O, ct, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS;
 }

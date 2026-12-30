@@ -1394,6 +1394,7 @@ struct Plan {
 	int matmul_views = 0;   /* (widen round 14) the products vision.cu's VIS_MATMUL computes (own_matmul()) */
 	int attn_bf16 = 0, attn_scaled = 0;   /* (compiler 4) the plugin's attention kernels (forward and gradient) in BFloat16 (no scales), and in Float16 with the powers of two of v and dy */
 	int epilogue_adds = 0;   /* (compiler 4) adds in a plugin kernel's epilogue (epilogue_add()) */
+	int matmul_permuted = 0;   /* (compiler 4) batches of products written in their permute's layout (a head merge): no copy */
 	int epilogue_scales = 0;   /* (compiler 4) scales by one value in a plugin kernel's epilogue (epilogue_scale()) */
 	int epilogue_narrows = 0;   /* (compiler 4) casts to BFloat16 written by the plugin kernel itself (epilogue_narrow()) */
 	int matmul_adds = 0;   /* (compiler 4) adds in a product's epilogue (fuse_matmul_adds()) */
@@ -2612,7 +2613,20 @@ struct Tr {
 	 * model's split into heads). nullptr: not such a permute */
 	/* (widen round 14) a permute's copy (permute() copies every permute that is not contiguous): the permuted view it copied, for a reader that takes
 	 * strided operands (the product of views) */
-	static ggml_tensor *uncopied(ggml_tensor *t) { return t && t->op == GGML_OP_CONT && (t->src[0]->op == GGML_OP_PERMUTE || t->src[0]->op == GGML_OP_TRANSPOSE) ? t->src[0] : t; }
+	ggml_tensor *uncopied(ggml_tensor *t)
+	{
+		auto view_op = [](const ggml_tensor *x) { return x && (x->op == GGML_OP_PERMUTE || x->op == GGML_OP_TRANSPOSE); };
+		if (t && t->op == GGML_OP_CONT && view_op(t->src[0])) t = t->src[0];
+		/* (compiler 4) a permute of such a copy (a backward's transpose back of a forward's permute, the copy made for it): the permute of the
+		 * view it copied, composed. The copy is left to its other readers or to none (24 a step of the chess model's) */
+		if (view_op(t) && t->src[0] && t->src[0]->op == GGML_OP_CONT && view_op(t->src[0]->src[0])) {
+			ggml_tensor *in = t->src[0]->src[0];
+			if (t->op == GGML_OP_TRANSPOSE) return ggml_transpose(g, in);
+			const int32_t *ax = (const int32_t *)t->op_params;
+			return ggml_permute(g, in, ax[0], ax[1], ax[2], ax[3]);
+		}
+		return t;
+	}
 	/* (compiler 4) t, or the view a copy of t copied: an operand of attention's kernels read where it lies, its head dimension contiguous (Float32,
 	 * even strides: the kernels' two-value loads). lay: its strides in elements of a batch, a head and a row ([D, rows, heads, B] in ggml's order) */
 	ggml_tensor *heads_split(ggml_tensor *t)
@@ -4533,6 +4547,34 @@ bool Tr::step(uint32_t i)
 				break;
 			}
 			if (r) { dt = O(0).dt; break; }
+		}
+		/* (compiler 4) the permute of a batch of products (own_matmul()'s), read by nothing else, whose permuted layout cuBLAS can write: the
+		 * rows of each product one stride apart, the products another (a model's join of its heads after an attention written out, the
+		 * gradients' of its heads into the linears'). The product writes that layout; no copy (one a head merge: 84 of the chess model's
+		 * step at 12 heads, 5.2 ms) */
+		if (nd <= 4 && uses[s.operands[0]] == 1 && O(0).t && (O(0).dt == SK_FLOAT32 || O(0).dt == SK_BFLOAT16)) {
+			ggml_tensor *m = O(0).t;
+			while (m->op == GGML_OP_RESHAPE && m->src[0] && ggml_are_same_shape(m, m->src[0])) m = m->src[0];
+			VisOp *mo = own_kernel(m);
+			if (mo && mo->kind == VIS_MATMUL && mo->mm_batch > 1 && !mo->mm_ldc && ggml_are_same_shape(m, O(0).t) && ggml_is_contiguous(m)) {
+				int ax[4] = { 0, 1, 2, 3 };
+				for (int a = 0; a < nd; a++) ax[nd - 1 - s.iv[a]] = nd - 1 - a;
+				int64_t rne[4], cs[4];   /* (the result's dims, and its dense strides in elements) */
+				for (int j = 0; j < 4; j++) rne[ax[j]] = m->ne[j];
+				cs[0] = 1;
+				for (int k = 1; k < 4; k++) cs[k] = cs[k - 1] * rne[k - 1];
+				const int64_t s1 = cs[ax[1]], s2 = cs[ax[2]], s3 = cs[ax[3]];
+				if (ax[0] == 0 && (m->ne[2] == 1 || m->ne[3] == 1 || s3 == s2 * m->ne[2]) && s1 <= INT32_MAX) {
+					VisOp op = *mo;
+					op.mm_ldc = s1; op.mm_sc = m->ne[2] > 1 ? s2 : s3;
+					pl->vis_ops.push_back(op);
+					ggml_tensor *args[2] = { m->src[0], m->src[1] };
+					r = ggml_custom_4d(g, m->type, rne[0], rne[1], rne[2], rne[3], args, 2, own_op_cpu, 1, &pl->vis_ops.back());
+					if (!check) pl->matmul_permuted++;
+					dt = O(0).dt;
+					break;
+				}
+			}
 		}
 #endif
 		r = permute(*this, O(0).t, nd, s.iv, p->steps[s.operands[0]].dims); dt = O(0).dt; break;
@@ -9657,6 +9699,7 @@ static void group_casts(Plan *pl)
 	for (int k = 0; k < n; k++) gf->nodes[k] = order[(size_t)k];   /* (each node once: a member at its group's first's place) */
 }
 
+
 static void fuse_matmul_adds(Plan *pl)
 {
 	ggml_cgraph *gf = pl->gf;
@@ -12936,8 +12979,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	snprintf(b, sizeof b, "},\"q2s_rows\":\"%lld:%lld\",\"q4k_mma_rows\":\"%lld:%lld\",\"awq_mmq_from\":%lld,\"quant_head\":%s,\"quant_head_sigmas\":%g,\"f16_sums\":%s,\"q4k_mma_sums\":\"%s\",", (long long)pl->q2s_from, (long long)pl->q2s_to, (long long)pl->mma_from, (long long)pl->mma_to,
 		(long long)pl->awq_mmq_from, pl->quant_head ? "true" : "false", (double)pl->quant_head_sigmas, pl->f16_sums ? "true" : "false", pl->q4k_ordered ? "ordered" : "atomic");
 	k += b;
-	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"matmul_views\":%d,\"matmul_bf16_weights\":%d,\"casts_fused\":%d,\"gelu_colsums\":%d,\"softmax_fused\":%d,\"softmax_recomputed\":%d,\"scores_bf16\":%d,\"softmax_bf16_only\":%d,\"attn_fw\":%d,\"colsum_bf16\":%d,\"attn_grad_bf16\":%d,\"matmul_adds\":%d,\"epilogue_adds\":%d,\"epilogue_scales\":%d,\"epilogue_narrows\":%d,\"adamw_scaled\":%d,\"widened_inputs\":%d,\"attn_bf16\":%d,\"attn_scaled\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
-		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->matmul_views, pl->matmul_bf16_weights, pl->casts_fused, pl->gelu_colsums, pl->softmax_fused, pl->softmax_recomputed, pl->scores_bf16, pl->softmax_bf16_only, pl->attn_fw_used, pl->colsum_bf16, pl->attn_grad_bf16, pl->matmul_adds, pl->epilogue_adds, pl->epilogue_scales, pl->epilogue_narrows, pl->adamw_scaled, pl->widened_inputs, pl->attn_bf16, pl->attn_scaled, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
+	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"matmul_views\":%d,\"matmul_bf16_weights\":%d,\"casts_fused\":%d,\"gelu_colsums\":%d,\"softmax_fused\":%d,\"softmax_recomputed\":%d,\"scores_bf16\":%d,\"softmax_bf16_only\":%d,\"attn_fw\":%d,\"colsum_bf16\":%d,\"attn_grad_bf16\":%d,\"matmul_adds\":%d,\"epilogue_adds\":%d,\"epilogue_scales\":%d,\"epilogue_narrows\":%d,\"matmul_permuted\":%d,\"adamw_scaled\":%d,\"widened_inputs\":%d,\"attn_bf16\":%d,\"attn_scaled\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
+		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->matmul_views, pl->matmul_bf16_weights, pl->casts_fused, pl->gelu_colsums, pl->softmax_fused, pl->softmax_recomputed, pl->scores_bf16, pl->softmax_bf16_only, pl->attn_fw_used, pl->colsum_bf16, pl->attn_grad_bf16, pl->matmul_adds, pl->epilogue_adds, pl->epilogue_scales, pl->epilogue_narrows, pl->matmul_permuted, pl->adamw_scaled, pl->widened_inputs, pl->attn_bf16, pl->attn_scaled, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
 	k += b;
 	snprintf(b, sizeof b, "\"multi_tensor\":{\"adamw\":[%d,%d],\"sumsq\":[%d,%d],\"to_bf16\":[%d,%d]},", pl->mt_adamw[0], pl->mt_adamw[1], pl->mt_sumsq[0], pl->mt_sumsq[1], pl->mt_casts[0], pl->mt_casts[1]);
 	k += b;
