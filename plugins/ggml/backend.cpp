@@ -1397,6 +1397,7 @@ struct Plan {
 	int matmul_adds = 0;   /* (compiler 4) adds in a product's epilogue (fuse_matmul_adds()) */
 	int widened_inputs = 0;   /* (compiler 4) inputs uploaded as their bytes and widened on the device (VIS_WIDEN) */
 	int adamw_scaled = 0;   /* (compiler 4) AdamW updates of a scaled gradient by the plugin's kernel (VIS_ADAMW: the clip's coefficient read in the update) */
+	int mt_adamw[2] = {}, mt_sumsq[2] = {};   /* (compiler 4) multi-tensor launches (VisOp::group): the AdamW updates and the sums of squares in them, and the launches */
 	int attn_grad_bf16 = 0;   /* (compiler 4) the attention gradients that store dq, dk and dv as BFloat16 (io16 16) */
 	int colsum_bf16 = 0;   /* (compiler 4) the column sums (VIS_COLSUM) that read a BFloat16 value as it is */
 	/* sources of a node that only order it after another (fuse_bf16_casts(): a reader of a cast that another node writes reads that node too, and ggml then runs it
@@ -3560,6 +3561,11 @@ struct Tr {
 		ggml_graph_clear(gf);
 		for (ggml_tensor *t : order) ggml_build_forward_expand(gf, t);
 	}
+	/* (compiler 4) the clip's sum of squares over every gradient (sumsq_chains(), sumsq()) */
+	std::vector<char> mt_skip;
+	std::unordered_map<int32_t, std::vector<int32_t>> mt_roots;
+	void sumsq_chains();
+	bool sumsq(uint32_t i, const std::vector<int32_t> &gs);
 	ggml_tensor *quant_head(int32_t base, int64_t n, int64_t rows, int32_t reader = -1);
 	/* (round 96) rms_norm(a + b) * w where the sum is a Float32 add of two values of one shape read nowhere yet: one own kernel makes the sum (still
 	 * read by what follows: a transformer's residual stream) and the norm (Plan::add_norm_own). A rule of the graph, for every model with the pattern */
@@ -3688,6 +3694,114 @@ ggml_tensor *Tr::quant_head(int32_t base, int64_t n, int64_t rows, int32_t reade
 /* (compiler round 4) sk_backend.own_steps: the steps a translation finds computed inside an operation of its own that spans several (set while
  * g_own_steps translates a program to see; tl_own_steps declared above) */
 static void own_step(int32_t k) { if (tl_own_steps && k >= 0 && (size_t)k < tl_own_steps->size()) (*tl_own_steps)[(size_t)k] = 1; }
+
+#ifdef SKEIN_GGML_CUDA_KERNELS
+/* (compiler 4) a sum of squares over many gradients, as the clip's norm adds it (Optimizer::updates(): ((s0 + s1) + s2) + ..., each s_k the sum
+ * of every element of w_k w_k, w_k a gradient or its Float32 cast): its additions and the steps of each s_k are computed at the chain's last
+ * addition by sumsq(), as torch's foreach norm does, in launches of many gradients. Each was a product, a column sum, a sum of a row and an
+ * addition: about 600 launches of the chess step's 1,550. The steps are the plugin's own (no generated kernel takes them) */
+void Tr::sumsq_chains()
+{
+	auto at = [&](int32_t k) -> const sk_step & { return p->steps[k]; };
+	auto op = [&](int32_t k, int o) { return k >= 0 && at(k).kind == SK_STEP_OP && at(k).op == o; };
+	auto scalar32 = [&](int32_t k) { return at(k).ndim == 0 && at(k).dtype == SK_FLOAT32; };
+	/* a leaf: [cast to Float32 of] sum of all of mul(w, w), w = [cast to Float32 of] g; the gradient g (Float32, BFloat16 or Float16) or -1 */
+	auto leaf = [&](int32_t k, std::vector<int32_t> &steps) -> int32_t {
+		if (op(k, SKOP_CAST) && scalar32(k) && uses[k] == 1 && at(k).noperands == 1) { steps.push_back(k); k = at(k).operands[0]; }
+		if (!op(k, SKOP_SUM) || !scalar32(k) || uses[k] != 1 || at(k).iv[1] == 0) return -1;
+		steps.push_back(k);
+		const int32_t m = at(k).operands[0];
+		if (!op(m, SKOP_MUL) || at(m).noperands != 2 || at(m).operands[0] != at(m).operands[1] || at(m).dtype != SK_FLOAT32 || uses[m] != 1) return -1;
+		steps.push_back(m);
+		int32_t w = at(m).operands[0];
+		if (op(w, SKOP_CAST) && at(w).dtype == SK_FLOAT32 && at(w).noperands == 1) w = at(w).operands[0];
+		const int dt = at(w).dtype;
+		if (dt != SK_FLOAT32 && dt != SK_BFLOAT16 && dt != SK_FLOAT16) return -1;
+		for (int a = 0; a < at(w).ndim; a++) if (at(w).dims[a] < 0) return -1;
+		return w;
+	};
+	std::vector<char> seen(p->nsteps, 0);
+	for (int32_t i = (int32_t)p->nsteps - 1; i >= 0; i--) {
+		if (seen[i] || !op(i, SKOP_ADD) || !scalar32(i) || at(i).noperands != 2) continue;
+		std::vector<int32_t> gs, steps;
+		int32_t cur = i;
+		bool ok = true;
+		for (;;) {
+			const int32_t g = leaf(at(cur).operands[1], steps);
+			if (g < 0) { ok = false; break; }
+			gs.push_back(g);
+			const int32_t l = at(cur).operands[0];
+			if (op(l, SKOP_ADD) && scalar32(l) && uses[l] == 1 && at(l).noperands == 2) { steps.push_back(l); cur = l; continue; }
+			const int32_t g0 = leaf(l, steps);
+			if (g0 < 0) ok = false; else gs.push_back(g0);
+			break;
+		}
+		for (int32_t k : steps) seen[k] = 1;
+		if (!ok || gs.size() < 2) continue;
+		std::reverse(gs.begin(), gs.end());
+		own_step(i);
+		for (int32_t k : steps) own_step(k);
+		if (check) continue;
+		if (mt_skip.empty()) mt_skip.assign(p->nsteps, 0);
+		for (int32_t k : steps) mt_skip[k] = 1;
+		mt_roots[i] = gs;
+	}
+}
+
+extern "C" int64_t skein_vision_colsum_parts(int64_t n, int64_t c);
+/* the sums of squares of the gradients gs, and their total in their order, into one buffer T: the per-tensor path's order bit for bit (VIS_SUMSQ,
+ * vision.cu), MT_MAX gradients a launch (the chain's nodes kept together at the last of each group: group_together()) */
+bool Tr::sumsq(uint32_t i, const std::vector<int32_t> &gs)
+{
+	constexpr size_t MT_MAX = 48;   /* (vision.cu's) */
+	const int64_t count = (int64_t)gs.size();
+	int64_t size = count + 1;
+	std::vector<VisOp> ops(gs.size());
+	std::vector<ggml_tensor *> xs(gs.size());
+	for (size_t k = 0; k < gs.size(); k++) {
+		ggml_tensor *x = v[gs[k]].t;
+		if (!x) return no("sumsq: a gradient without a value");
+		if (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_BF16 && x->type != GGML_TYPE_F16) x = f32(x);
+		if (!ggml_is_contiguous(x)) x = ggml_cont(g, x);
+		xs[k] = x;
+		const int64_t n = ggml_nelements(x);
+		int64_t C = 0;
+		for (int64_t c = 1024; c >= 64 && !C; c /= 2) if (n % c == 0 && n / c >= 64) C = c;   /* (as SKOP_SUM's: its column sum of a value of every element) */
+		VisOp &o = ops[k];
+		o.kind = VIS_SUMSQ;
+		o.sq[0] = n; o.sq[1] = C; o.sq[3] = (int64_t)k; o.sq[6] = count;
+		if (C) {
+			o.sq[2] = skein_vision_colsum_parts(n / C, C);
+			o.sq[4] = size; size += C;
+			if (o.sq[2] > 1) { o.sq[5] = size; size += o.sq[2] * C; }
+		}
+	}
+	ggml_tensor *prev = nullptr;
+	std::vector<ggml_tensor *> chunk;
+	std::vector<const VisOp *> chunk_ops;
+	for (size_t k = 0; k < gs.size(); k++) {
+		pl->vis_ops.push_back(ops[k]);
+		VisOp *o = &pl->vis_ops.back();
+		ggml_tensor *args[1] = { xs[k] };
+		prev = prev ? ggml_custom_inplace(g, prev, args, 1, own_op_cpu, 1, o) : ggml_custom_4d(g, GGML_TYPE_F32, size, 1, 1, 1, args, 1, own_op_cpu, 1, o);
+		chunk.push_back(prev); chunk_ops.push_back(o);
+		if (chunk.size() == MT_MAX || k + 1 == gs.size()) {
+			o->group = chunk; o->group_ops = chunk_ops;
+			bool cols = false, parts = false;
+			for (const VisOp *c : chunk_ops) { cols = cols || c->sq[1] > 0; parts = parts || c->sq[2] > 1; }
+			for (size_t q = 0; q + 1 < chunk_ops.size(); q++) const_cast<VisOp *>(chunk_ops[q])->filled = true;
+			pl->mt_sumsq[1] += 1 + (int)cols + (int)parts;   /* (its launches: the parts, their finish, the rows) */
+			chunk.clear(); chunk_ops.clear();
+		}
+	}
+	pl->vis_ops.back().sq_total = true;
+	pl->mt_sumsq[0] += (int)count;
+	pl->mt_sumsq[1] += 1;
+	pl->own_ops = true;
+	v[i] = { ggml_view_1d(g, prev, 1, (size_t)count * sizeof(float)), SK_FLOAT32 };
+	return true;
+}
+#endif
 
 bool Tr::argmax(uint32_t i)
 {
@@ -4108,6 +4222,10 @@ bool Tr::step(uint32_t i)
 		int hd = s.dtype == SK_BOOL ? SK_BOOL : held(s.dtype);
 		if (known && n == 0 && s.dtype >= 0 && gtype(hd == SK_BOOL ? SK_FLOAT32 : hd) != GGML_TYPE_COUNT && ne_of(s, ne)) { v[i] = { as_dt(filled(ne, 0.0f), hd), hd }; return true; }
 	}
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	if (!mt_skip.empty() && mt_skip[i]) { v[i] = { nullptr, s.dtype }; return true; }   /* (a step of a sum of squares sumsq() computes at its root) */
+	if (!mt_roots.empty()) { auto it = mt_roots.find((int32_t)i); if (it != mt_roots.end()) return sumsq(i, it->second); }
+#endif
 	if (s.op == SKOP_CAST && !is_floatish(s.dtype) && argmax(i)) { argmax_n[(int32_t)i] = argmax_last_n; return true; }
 	if (s.op == SKOP_CAST && p->steps[s.operands[0]].kind == SK_STEP_OP && p->steps[s.operands[0]].op == SKOP_BITWISE_RIGHT_SHIFT) {   /* random numbers (philox_as_floats) */
 		const sk_step &sh = p->steps[s.operands[0]], &ph = p->steps[sh.operands[0]];
@@ -7321,12 +7439,15 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		}
 		memo = prm;
 #ifdef SKEIN_GGML_CUDA_KERNELS
+		/* (compiler 4) an update of an unscaled gradient too, of scale 1 (g 1 is g, and vis_adamw has ggml's operations in their order): every
+		 * update of a step by the plugin's kernel, which runs them in launches of many (group_adamw()) */
+		if (cuda && !check && !scale) scale = c1(1.0);
 		if (scale) {
-			ggml_tensor *&pr8 = adamw_prm[key + "|scale:" + expr_key(sc_step)];
+			ggml_tensor *&pr8 = adamw_prm[key + "|scale:" + (sc_step >= 0 ? expr_key(sc_step) : std::string("1"))];
 			if (!pr8 || no_share) pr8 = ggml_concat(g, prm, scale, 0);
 			VisOp op;
 			op.kind = VIS_ADAMW; op.N = ggml_nelements(pc);
-			pl->adamw_scaled++;
+			if (sc_step >= 0) pl->adamw_scaled++;
 			pl->vis_ops.push_back(op);
 			pl->own_ops = true;
 			/* (in place on p's copy, as ggml's AdamW: the copy is the input's memory for the run, set_state_pairs(). As a result of its own the
@@ -8349,6 +8470,7 @@ void g_units(void *, const sk_program *p, int32_t *unit_of);   /* (below; step_w
 #ifdef SKEIN_GGML_CUDA_KERNELS
 static void fuse_bf16_casts(Plan *pl);
 static void fuse_matmul_adds(Plan *pl);
+static void group_adamw(Plan *pl);
 #endif
 bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_t whylen)
 {
@@ -8449,6 +8571,9 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 		}
 	}
 	for (uint32_t k = 0; k < p->noutputs; k++) tr.to_f32[p->outputs[k]] = 0;
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	if (tr.cuda) tr.sumsq_chains();
+#endif
 	tr.res.resize(p->nsteps);
 	tr.find_lookups();
 	static const bool timing = getenv("SKEIN_TIMING") != nullptr;   /* (widen round 4) stderr: where a large plan's translation time goes, by step operation */
@@ -8558,7 +8683,7 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 	}
 	tr.twins_stored();
 #ifdef SKEIN_GGML_CUDA_KERNELS
-	if (tr.cuda && pl->own_ops && !check) { fuse_matmul_adds(pl); fuse_bf16_casts(pl); }
+	if (tr.cuda && pl->own_ops && !check) { fuse_matmul_adds(pl); fuse_bf16_casts(pl); group_adamw(pl); }
 #endif
 	if (pl->step_ws) {   /* (widen round 12) step_workspace(): per step, the most memory of values that are no step's results (copies, index conversions, a
 		                  * lowering's intermediates) alive while its nodes run, as ggml's allocator lays them out (the device's alignment; an operation
@@ -8860,6 +8985,7 @@ static bool copy_of(const ggml_tensor *b, const ggml_tensor *leaf)
  * stable topological order (the order they had, where the edges allow) with an edge from each such read to the write */
 static ggml_tensor *gf_node(Plan *pl, int k) { return ggml_graph_node(pl->gf, k); }
 
+void group_together(Plan *pl, ggml_cgraph *gf);
 void writes_after_reads(ggml_cgraph *gf, std::vector<Plan::StatePair> *pairs)
 {
 	const int n = ggml_graph_n_nodes(gf);
@@ -8950,6 +9076,7 @@ static void set_state_pairs(Plan *pl, const std::vector<Plan::StatePair> &want)
 	pl->declared_order.clear();
 	pl->state_pairs = want;
 	writes_after_reads(pl->gf, &pl->state_pairs);
+	group_together(pl, pl->gf);
 	/* (round 84) a state computed in place by a contiguous copy: ggml's copy into a view of the input's memory, the same work, the
 	 * form a backend fuses into the node that makes the state (ggml-cuda's gated_delta_net writes it there itself; the copy was a 1 MB
 	 * memcpy per layer of Qwen3.5-0.8B, 18 of them per token). Its view follows the node's memory at every run */
@@ -9059,6 +9186,64 @@ static void declare_pairs(Plan *pl)
  * cuBLASLt's, as PyTorch's addmm and its linear's bias): a bias [M] added to each of the result's columns, or a value of the result's size added
  * (beta 1). The add's node becomes a view of the product's bytes; the bias or value a source of the product, and the nodes put in an order where
  * each comes after its sources. A chess encoder's step: the 13 bias adds of its qkv and head products */
+/* (compiler 4) a step's AdamW updates as torch's fused (multi-tensor) AdamW: the plugin's updates (VIS_ADAMW) that share their hyperparameters
+ * (one vector: a step's) and whose weights' copy, moments and result nothing else in the graph reads run in launches of MT_MAX tensors
+ * (VisOp::group), at the place of the last of each (group_together()). They allocate nothing (each updates its copies in place), so the
+ * gradients they read are kept until the launch. The chess step's 153 updates were 153 launches */
+static void group_adamw(Plan *pl)
+{
+	constexpr size_t MT_MAX = 48;   /* (vision.cu's) */
+	ggml_cgraph *gf = pl->gf;
+	const int n = ggml_graph_n_nodes(gf);
+	std::unordered_map<const void *, VisOp *> vo;
+	for (VisOp &x : pl->vis_ops) vo[&x] = &x;
+	auto vis = [&](const ggml_tensor *t) -> VisOp * { if (!own_op(t)) return nullptr; auto it = vo.find(custom_params(t).userdata); return it == vo.end() ? nullptr : it->second; };
+	auto base = [](const ggml_tensor *t) { while (t && t->view_src) t = t->view_src; return t; };
+	std::unordered_map<const ggml_tensor *, std::unordered_set<const ggml_tensor *>> rd;
+	for (int k = 0; k < n; k++) {
+		ggml_tensor *t = ggml_graph_node(gf, k);
+		for (int j = 0; j < GGML_MAX_SRC; j++) if (t->src[j]) rd[base(t->src[j])].insert(t);
+		if (t->view_src) rd[base(t)].insert(t);
+	}
+	std::unordered_map<const ggml_tensor *, int> at;
+	for (int k = 0; k < n; k++) at[ggml_graph_node(gf, k)] = k;
+	std::map<const ggml_tensor *, std::vector<ggml_tensor *>> by;   /* (by the hyperparameters' vector, in the graph's order) */
+	std::vector<const ggml_tensor *> keys;
+	for (int k = 0; k < n; k++) {
+		ggml_tensor *u = ggml_graph_node(gf, k);
+		VisOp *o = vis(u);
+		if (!o || o->kind != VIS_ADAMW || o->filled || !o->group.empty() || !u->src[4]) continue;
+		/* p's copy, m and v: read by u, or after it by a node nothing reads (the result's conversion to a BFloat16 weight or moment, which
+		 * group_together() moves after the launch); the gradient: by any */
+		bool alone = true;
+		for (int j = 0; j < 4 && alone; j++) {
+			if (j == 1) continue;
+			for (const ggml_tensor *r : rd[base(u->src[j])]) {
+				if (r == u) continue;
+				auto it = at.find(r);
+				const auto rr = rd.find(r);
+				if (it == at.end() || it->second < k || r->view_src || (rr != rd.end() && !rr->second.empty())) { alone = false; break; }
+			}
+		}
+		if (!alone) continue;
+		if (!by.count(u->src[4])) keys.push_back(u->src[4]);
+		by[u->src[4]].push_back(u);
+	}
+	for (const ggml_tensor *key : keys) {
+		const std::vector<ggml_tensor *> &all = by[key];
+		if (all.size() < 2) continue;
+		for (size_t a = 0; a < all.size(); a += MT_MAX) {
+			std::vector<ggml_tensor *> gr(all.begin() + (long)a, all.begin() + (long)std::min(all.size(), a + MT_MAX));
+			VisOp *last = vis(gr.back());
+			last->group = gr;
+			for (ggml_tensor *u : gr) last->group_ops.push_back(vis(u));
+			for (size_t q = 0; q + 1 < gr.size(); q++) vis(gr[q])->filled = true;
+			pl->mt_adamw[0] += (int)gr.size();
+			pl->mt_adamw[1]++;
+		}
+	}
+}
+
 static void fuse_matmul_adds(Plan *pl)
 {
 	ggml_cgraph *gf = pl->gf;
@@ -9192,6 +9377,53 @@ static void fuse_bf16_casts(Plan *pl)
 
 /* (compiler round 7) the results of a generated kernel of several results directly after their kernel's node, in their order (see
  * gen_holder_own): they read the kernel's node and its operands only, so that is an order of the graph wherever they were */
+/* (compiler 4) the nodes of each multi-tensor group (VisOp::group) together, in the group's order, at the place of the latest of them: the last
+ * runs the group's work, so each node's sources are made by then (a node only moves later), and no node outside the group reads what one of
+ * it writes (group_adamw(), Tr::sumsq()). None allocates, so what a node reads is kept until the launch */
+void group_together(Plan *pl, ggml_cgraph *gf)
+{
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	std::unordered_map<const ggml_tensor *, const VisOp *> member;   /* (each node of a group: its group's last VisOp) */
+	for (const VisOp &x : pl->vis_ops) if (!x.group.empty()) for (const ggml_tensor *u : x.group) member[u] = &x;
+	if (member.empty()) return;
+	const int n = ggml_graph_n_nodes(gf);
+	std::unordered_map<const VisOp *, int> left;   /* (a group's nodes not yet seen) */
+	for (auto &kv : member) left[kv.second]++;
+	/* (a node after a member that reads what the member writes, its result's memory or the moments' (a conversion of the new weights):
+	 * after the group's launch, as it was after the member) */
+	auto base = [](const ggml_tensor *t) { while (t && t->view_src) t = t->view_src; return t; };
+	std::unordered_map<const ggml_tensor *, const VisOp *> writes;   /* (the memory a seen member writes, until its group is placed) */
+	std::vector<ggml_tensor *> order, later;
+	order.reserve((size_t)n);
+	auto waits = [&](const ggml_tensor *t) {
+		for (int j = 0; j < GGML_MAX_SRC; j++) if (t->src[j]) { if (writes.count(base(t->src[j]))) return true; for (ggml_tensor *l : later) if (l == t->src[j]) return true; }
+		return false;
+	};
+	for (int k = 0; k < n; k++) {
+		ggml_tensor *t = ggml_graph_node(gf, k);
+		auto it = member.find(t);
+		if (it == member.end()) { (waits(t) ? later : order).push_back(t); continue; }
+		if (it->second->kind == VIS_ADAMW) for (int j : { 0, 2, 3 }) if (t->src[j]) writes[base(t->src[j])] = it->second;   /* (VIS_SUMSQ: T alone) */
+		writes[base(t)] = it->second;
+		if (--left[it->second] != 0) continue;
+		for (ggml_tensor *u : it->second->group) order.push_back(u);
+		for (auto w = writes.begin(); w != writes.end();) w = w->second == it->second ? writes.erase(w) : std::next(w);
+		std::vector<ggml_tensor *> still;
+		for (ggml_tensor *l : later) {
+			bool w = false;
+			for (int j = 0; j < GGML_MAX_SRC && !w; j++) if (l->src[j]) { if (writes.count(base(l->src[j]))) w = true; for (ggml_tensor *x : still) if (x == l->src[j]) w = true; }
+			(w ? still : order).push_back(l);
+		}
+		later.swap(still);
+	}
+	order.insert(order.end(), later.begin(), later.end());
+	if ((int)order.size() != n) return;   /* (a group's node not in this graph: keep the order) */
+	for (int k = 0; k < n; k++) gf->nodes[k] = order[(size_t)k];
+#else
+	(void)pl; (void)gf;
+#endif
+}
+
 void gen_results_adjacent(Plan *pl, ggml_cgraph *gf)
 {
 	if (pl->gen_results.empty()) return;
@@ -11085,6 +11317,7 @@ bool order_for_memory(Plan *pl)
 		if (pl->own_ops) group_own_ops(gf);
 		gen_results_adjacent(pl, gf);
 		writes_after_reads(gf, &pl->state_pairs);
+		group_together(pl, gf);
 	};
 	auto real = [](const ggml_tensor *t, int j) { return t->src[j] && t->src[j] != t; };   /* (ggml_cast() names its result as its own second source) */
 	std::unordered_map<const ggml_tensor *, int> depth;   /* the longest chain of nodes behind each */
@@ -11671,6 +11904,7 @@ static sk_status compile_front(const sk_program *p, const char *const *options, 
 	auto to2 = std::chrono::steady_clock::now();
 	gen_results_adjacent(pl.get(), pl->gf);
 	writes_after_reads(pl->gf, &pl->state_pairs);
+	group_together(pl.get(), pl->gf);
 	auto to3 = std::chrono::steady_clock::now();
 	if (pl->from && getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] ggml: ordering: the backend's %.1f ms, own nodes grouped %.1f ms, writes after reads %.1f ms\n",
 		std::chrono::duration<double, std::milli>(to1 - to0).count(), std::chrono::duration<double, std::milli>(to2 - to1).count(), std::chrono::duration<double, std::milli>(to3 - to2).count());
@@ -12200,6 +12434,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	k += b;
 	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"matmul_views\":%d,\"matmul_bf16_weights\":%d,\"casts_fused\":%d,\"colsum_bf16\":%d,\"attn_grad_bf16\":%d,\"matmul_adds\":%d,\"epilogue_adds\":%d,\"adamw_scaled\":%d,\"widened_inputs\":%d,\"attn_bf16\":%d,\"attn_scaled\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
 		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->matmul_views, pl->matmul_bf16_weights, pl->casts_fused, pl->colsum_bf16, pl->attn_grad_bf16, pl->matmul_adds, pl->epilogue_adds, pl->adamw_scaled, pl->widened_inputs, pl->attn_bf16, pl->attn_scaled, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
+	k += b;
+	snprintf(b, sizeof b, "\"multi_tensor\":{\"adamw\":[%d,%d],\"sumsq\":[%d,%d]},", pl->mt_adamw[0], pl->mt_adamw[1], pl->mt_sumsq[0], pl->mt_sumsq[1]);
 	k += b;
 	snprintf(b, sizeof b, "\"tanh\":\"%s\",\"slots\":\"%d%d\",\"add_norm\":%s,\"run_graph\":%s,\"map_lookups\":%s,", pl->tanh_own_used ? "own" : "ggml", pl->conv_slots, pl->gdn_slots, pl->add_norm ? "true" : "false", pl->run_graph ? "true" : "false", pl->map_lookups ? "true" : "false");
 	k += b;

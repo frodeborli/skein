@@ -5,11 +5,12 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 struct ggml_backend;
 struct ggml_tensor;
 
-enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6, VIS_GEGLU = 7, VIS_ATTENTION_GRAD = 8, VIS_CROSS_ENTROPY = 9, VIS_CROSS_ENTROPY_GRAD = 10, VIS_CONV2D_GRAD = 11, VIS_BATCH_NORM = 12, VIS_BATCH_NORM_GRAD = 13, VIS_ERF = 14, VIS_LAYER_NORM_GRAD = 15, VIS_GELU_GRAD = 16, VIS_MATMUL = 17, VIS_COLSUM = 18, VIS_TO_BF16 = 19, VIS_TO_F32 = 20, VIS_ADAMW = 21, VIS_WIDEN = 22, VIS_GELU = 23 };
+enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6, VIS_GEGLU = 7, VIS_ATTENTION_GRAD = 8, VIS_CROSS_ENTROPY = 9, VIS_CROSS_ENTROPY_GRAD = 10, VIS_CONV2D_GRAD = 11, VIS_BATCH_NORM = 12, VIS_BATCH_NORM_GRAD = 13, VIS_ERF = 14, VIS_LAYER_NORM_GRAD = 15, VIS_GELU_GRAD = 16, VIS_MATMUL = 17, VIS_COLSUM = 18, VIS_TO_BF16 = 19, VIS_TO_F32 = 20, VIS_ADAMW = 21, VIS_WIDEN = 22, VIS_GELU = 23, VIS_SUMSQ = 24 };
 /* VIS_WIDEN's source kinds (VisOp::C): an input's bytes as the host has them, widened on the device to the dtype ggml holds (Int32; Bool: Float32) */
 enum { VIS_SRC_U8 = 0, VIS_SRC_I8 = 1, VIS_SRC_U16 = 2, VIS_SRC_I16 = 3, VIS_SRC_BOOL = 4 };
 enum { VIS_W_F16 = 0, VIS_W_BF16 = 1, VIS_W_F32 = 2 };   /* (VIS_W_F32, widen round 11: a Float32 weight as it is, conv2d's staged path; exact: Float32 products, else TF32) */
@@ -63,6 +64,17 @@ struct VisOp {
 	 * filled: its own pass is not run); y16_only: the Float32 result has no reader, only the copy is written */
 	int y16_src = 0;
 	bool y16_only = false, filled = false;
+	/* (compiler 4) a multi-tensor launch, as torch's fused AdamW and foreach norm: the last node of a group runs the work of every node of it
+	 * (group: its nodes in order, itself last; group_ops: their VisOps), the others are filled (no pass of their own). group_together() keeps a
+	 * group's nodes together at its last's place, which is valid as no node outside the group reads what a node of it writes */
+	std::vector<ggml_tensor *> group;
+	std::vector<const VisOp *> group_ops;
+	/* (compiler 4) VIS_SUMSQ: one gradient's sum of squares, in the order the per-tensor path sums them (Tr::sumsq()), into one buffer T (in
+	 * place: src[0] T as the node before left it, src[1] the gradient, Float32 or BFloat16 or Float16: io16 1 or 2). sq: elements n, its
+	 * columns C (0: the whole as one row), the parts P, the sum's slot in T, the columns' sums' place in T, the parts' place, the count of sums
+	 * (T[count] the total, which the node of sq_total adds in the sums' order) */
+	int64_t sq[7] = {};
+	bool sq_total = false;
 	/* (compiler 4) a pointwise epilogue: src[epi_add] (of the result's size: Float32, or BFloat16 with epi16) added to the result as the kernel writes
 	 * it (the add that read the result alone, fuse: epilogue_add()); 0: none. layer_norm_grad: added to dx */
 	int epi_add = 0;

@@ -836,6 +836,135 @@ __global__ void __launch_bounds__(256) vis_adamw(const float *p, const float *g,
 	const float vh = sqrtf(gvi * beta2h) + eps;
 	y[i] = p[i] * (1.0f - alpha * wd) - alpha * mh / vh;
 }
+/* (compiler 4) the updates of up to MT_MAX tensors in one launch (VisOp::group), each element's as vis_adamw's: blocks of 1024 values of one
+ * tensor (bfirst: each tensor's first block). The chess step's 153 updates were 153 launches of a few microseconds' work each; torch's fused
+ * AdamW runs a step's in a few (multi_tensor_apply) */
+constexpr int MT_MAX = 48;   /* (the tables go by value: a kernel's parameters are 4 KB) */
+struct AdamwTab { const float *g[MT_MAX]; float *m[MT_MAX], *v[MT_MAX], *p[MT_MAX]; int64_t n[MT_MAX]; unsigned bfirst[MT_MAX + 1]; const float *pr; int count; };
+__device__ int mt_member(const unsigned *bfirst, int count)   /* (the tensor of this block: the last whose first block is at most it) */
+{
+	int lo = 0, hi = count - 1;
+	while (lo < hi) { const int mid = (lo + hi + 1) / 2; if (bfirst[mid] <= blockIdx.x) lo = mid; else hi = mid - 1; }
+	return lo;
+}
+__global__ void __launch_bounds__(256) vis_adamw_multi(const AdamwTab a)
+{
+	const int k = mt_member(a.bfirst, a.count);
+	const float *pr = a.pr, *g = a.g[k];
+	float *m = a.m[k], *v = a.v[k], *p = a.p[k];
+	const float alpha = pr[0], beta1 = pr[1], beta2 = pr[2], eps = pr[3], wd = pr[4], beta1h = pr[5], beta2h = pr[6], s = pr[7];
+	const int64_t base = (int64_t)(blockIdx.x - a.bfirst[k]) * 1024;
+#pragma unroll
+	for (int e = 0; e < 4; e++) {
+		const int64_t i = base + e * 256 + threadIdx.x;
+		if (i >= a.n[k]) return;
+		const float gi = g[i] * s;
+		const float gmi = m[i] * beta1 + gi * (1.0f - beta1);
+		const float gvi = v[i] * beta2 + gi * gi * (1.0f - beta2);
+		m[i] = gmi;
+		v[i] = gvi;
+		const float mh = gmi * beta1h;
+		const float vh = sqrtf(gvi * beta2h) + eps;
+		p[i] = p[i] * (1.0f - alpha * wd) - alpha * mh / vh;
+	}
+}
+/* (compiler 4) VIS_SUMSQ of up to MT_MAX gradients a launch, each summed in the order of the per-tensor path it replaces (Tr::sumsq()): the
+ * product x x (Float32, rounded as the product's node wrote it: __fmul_rn, no fused multiply-add), then where n has columns C, vis_colsum_v's
+ * order (pass A), vis_colsum_finish's (pass B) and ggml's sum of one row of C (pass C, reduce_row_f32: ggml-cuda's sum_rows of one row, 512
+ * threads); else that sum of one row of all n. The sums are bit for bit the per-tensor path's */
+struct SqTab { const void *x[MT_MAX]; int64_t n[MT_MAX], c[MT_MAX], P[MT_MAX], slot[MT_MAX], csum[MT_MAX], part[MT_MAX]; int dt[MT_MAX]; unsigned bfirst[MT_MAX + 1]; float *T; int count; };
+__device__ __forceinline__ float mt_sq(const void *x, int dt, int64_t i)
+{
+	const float v = dt == 1 ? __bfloat162float(((const nv_bfloat16 *)x)[i]) : dt == 2 ? __half2float(((const __half *)x)[i]) : ((const float *)x)[i];
+	return __fmul_rn(v, v);
+}
+__global__ void __launch_bounds__(256) mt_sumsq_cols(const SqTab a)   /* (pass A: blocks of (column block, part) per gradient with columns) */
+{
+	constexpr int V = 4;
+	__shared__ float acc8[8][32 * V + 1];
+	const int k = mt_member(a.bfirst, a.count);
+	const void *x = a.x[k];
+	const int dt = a.dt[k];
+	const int64_t c = a.c[k], n = a.n[k] / c, P = a.P[k], cb = (c + 32 * V - 1) / (32 * V), b = blockIdx.x - a.bfirst[k];
+	float *part = a.T + (P == 1 ? a.csum[k] : a.part[k]);
+	const int lane = threadIdx.x & 31, g = threadIdx.x >> 5;
+	const int64_t col = (b % cb) * 32 * V + (int64_t)lane * V, p = b / cb;
+	const int64_t rows = (n + P - 1) / P, lo = p * rows, hi = lo + rows < n ? lo + rows : n;
+	float acc[4][V];
+#pragma unroll
+	for (int q = 0; q < 4; q++)
+#pragma unroll
+		for (int j = 0; j < V; j++) acc[q][j] = 0.0f;
+	if (col < c) {
+		const int64_t per = (hi - lo + 7) / 8, r0 = lo + g * per, r1 = r0 + per < hi ? r0 + per : hi;
+		int64_t r = r0;
+		for (; r + 4 <= r1; r += 4) {
+			float v[4][V];
+#pragma unroll
+			for (int q = 0; q < 4; q++)
+#pragma unroll
+				for (int j = 0; j < V; j++) v[q][j] = mt_sq(x, dt, (r + q) * c + col + j);
+#pragma unroll
+			for (int q = 0; q < 4; q++)
+#pragma unroll
+				for (int j = 0; j < V; j++) acc[q][j] += v[q][j];
+		}
+		for (; r < r1; r++) for (int j = 0; j < V; j++) acc[0][j] += mt_sq(x, dt, r * c + col + j);
+	}
+#pragma unroll
+	for (int j = 0; j < V; j++) acc8[g][lane * V + j] = (acc[0][j] + acc[1][j]) + (acc[2][j] + acc[3][j]);
+	__syncthreads();
+	for (int q8 = threadIdx.x; q8 < 32 * V; q8 += blockDim.x) {
+		const int64_t cc = (b % cb) * 32 * V + q8;
+		if (cc >= c) continue;
+		float w[8];
+		for (int q = 0; q < 8; q++) w[q] = acc8[q][q8];
+		(P == 1 ? part : part + p * c)[cc] = ((w[0] + w[1]) + (w[2] + w[3])) + ((w[4] + w[5]) + (w[6] + w[7]));
+	}
+}
+__global__ void mt_sumsq_finish(const SqTab a)   /* (pass B: vis_colsum_finish's, blocks of 256 columns per gradient of several parts) */
+{
+	const int k = mt_member(a.bfirst, a.count);
+	const int64_t c = a.c[k], P = a.P[k], col = (int64_t)(blockIdx.x - a.bfirst[k]) * blockDim.x + threadIdx.x;
+	if (col >= c) return;
+	const float *part = a.T + a.part[k];
+	float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+	int64_t p = 0;
+	for (; p + 4 <= P; p += 4) { a0 += part[p * c + col]; a1 += part[(p + 1) * c + col]; a2 += part[(p + 2) * c + col]; a3 += part[(p + 3) * c + col]; }
+	for (; p < P; p++) a0 += part[p * c + col];
+	a.T[a.csum[k] + col] = (a0 + a1) + (a2 + a3);
+}
+/* (pass C: a block of 512 threads per gradient, the loop of ggml-cuda's reduce_row_f32 (reduce_rows.cuh, MIT: ggml authors) and its
+ * block_reduce, over the columns' sums or over all n squares) */
+__global__ void __launch_bounds__(512) mt_sumsq_rows(const SqTab a)
+{
+	const int k = blockIdx.x;
+	const bool cols = a.c[k] > 0;
+	const int ncols = (int)(cols ? a.c[k] : a.n[k]);
+	const float *cs = a.T + a.csum[k];
+	const int col = threadIdx.x;
+	float sum = 0.0f;
+	constexpr int num_unroll = 8;
+	float temp[num_unroll];
+	float sum_temp[num_unroll] = { 0.0f };
+	for (int i = col; i < ncols;) {
+		for (int j = 0; j < num_unroll; ++j) {
+			temp[j] = i < ncols ? (cols ? cs[i] : mt_sq(a.x[k], a.dt[k], i)) : 0.0f;
+			i += blockDim.x;
+		}
+		for (int j = 0; j < num_unroll; ++j) sum_temp[j] += temp[j];
+	}
+	for (int j = 0; j < num_unroll; ++j) sum += sum_temp[j];
+	__shared__ float shared_vals[32];
+	sum = block_reduce<block_reduce_method::SUM>(sum, shared_vals);
+	if (col == 0) a.T[a.slot[k]] = sum;
+}
+__global__ void mt_sumsq_total(float *T, int count)   /* (the sums added in their order, as the chain of additions did) */
+{
+	float s = T[0];
+	for (int k = 1; k < count; k++) s = s + T[k];
+	T[count] = s;
+}
 /* (compiler 4) VIS_WIDEN: an input of narrow integers (or Bool) uploaded as its bytes, widened here to the dtype ggml holds it as: Int32 (Bool:
  * Float32 0 and 1). Widened on the host it was 4 times the bytes over the bus, and the host's conversion (the chess step's board bytes: 2.0 ms a step
  * at 64 rows) */
@@ -2013,6 +2142,7 @@ int matmul_views(ggml_backend_cuda_context *ctx, const VisOp &o, const ggml_tens
 }   // namespace
 
 /* (widen round 12) the scratch memory an operation asks for: its parts' total in the device's one buffer */
+extern "C" int64_t skein_vision_colsum_parts(int64_t n, int64_t c) { return colsum_parts(n, c); }   /* (Tr::sumsq(): VIS_SUMSQ in its order) */
 extern "C" size_t skein_vision_scratch_need(const VisOp *op) { size_t need[SCRATCH_SLOTS]; scratch_need(*op, need); return scratch_total(need); }
 
 extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_tensor *t)
@@ -2109,6 +2239,43 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 	case VIS_LINEAR:
 		rc = linear(ctx, *op, (const float *)t->src[0]->data, t->src[1]->data, (float *)t->data);
 		break;
+	case VIS_SUMSQ: {
+		rc = 0;
+		if (op->filled || op->group.empty()) break;   /* (its group's last node sums it) */
+		SqTab a = {};
+		a.T = (float *)t->data;
+		unsigned na = 0, nf = 0;
+		for (size_t q = 0; q < op->group.size(); q++) {
+			const VisOp &o = *op->group_ops[q];
+			const ggml_tensor *x = op->group[q]->src[o.sq[3] == 0 ? 0 : 1];   /* (the first node makes T: its gradient is its only source) */
+			const int k = a.count++;
+			a.x[k] = x->data; a.dt[k] = x->type == GGML_TYPE_BF16 ? 1 : x->type == GGML_TYPE_F16 ? 2 : 0;
+			a.n[k] = o.sq[0]; a.c[k] = o.sq[1]; a.P[k] = o.sq[2]; a.slot[k] = o.sq[3]; a.csum[k] = o.sq[4]; a.part[k] = o.sq[5];
+		}
+		/* pass A: the gradients with columns, a block per 128 columns and part */
+		SqTab pa = a; pa.count = 0;
+		for (int k = 0; k < a.count; k++) if (a.c[k] > 0) {
+			const int q = pa.count++;
+			pa.x[q] = a.x[k]; pa.dt[q] = a.dt[k]; pa.n[q] = a.n[k]; pa.c[q] = a.c[k]; pa.P[q] = a.P[k]; pa.slot[q] = a.slot[k]; pa.csum[q] = a.csum[k]; pa.part[q] = a.part[k];
+			pa.bfirst[q] = na;
+			na += (unsigned)(((a.c[k] + 127) / 128) * a.P[k]);
+		}
+		pa.bfirst[pa.count] = na;
+		if (na) mt_sumsq_cols<<<na, 256, 0, ctx->stream()>>>(pa);
+		/* pass B: the gradients of several parts */
+		SqTab pb = pa; pb.count = 0;
+		for (int k = 0; k < pa.count; k++) if (pa.P[k] > 1) {
+			const int q = pb.count++;
+			pb.c[q] = pa.c[k]; pb.P[q] = pa.P[k]; pb.csum[q] = pa.csum[k]; pb.part[q] = pa.part[k];
+			pb.bfirst[q] = nf;
+			nf += (unsigned)((pa.c[k] + 255) / 256);
+		}
+		pb.bfirst[pb.count] = nf;
+		if (nf) mt_sumsq_finish<<<nf, 256, 0, ctx->stream()>>>(pb);
+		if (a.count) mt_sumsq_rows<<<(unsigned)a.count, 512, 0, ctx->stream()>>>(a);
+		if (op->sq_total) mt_sumsq_total<<<1, 1, 0, ctx->stream()>>>(a.T, (int)op->sq[6]);
+		break;
+	}
 	case VIS_COLSUM:
 	{
 		const int64_t P = colsum_parts(op->N, op->C);
@@ -2154,6 +2321,23 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		break;
 	}
 	case VIS_ADAMW:
+		if (op->filled) { rc = 0; break; }   /* (its group's last node updates it) */
+		if (!op->group.empty()) {
+			AdamwTab a = {};
+			unsigned nb = 0;
+			for (ggml_tensor *u : op->group) {
+				const int k = a.count++;
+				a.p[k] = (float *)u->src[0]->data; a.g[k] = (const float *)u->src[1]->data; a.m[k] = (float *)u->src[2]->data; a.v[k] = (float *)u->src[3]->data;
+				a.n[k] = ggml_nelements(u->src[0]);
+				a.bfirst[k] = nb;
+				nb += (unsigned)((a.n[k] + 1023) / 1024);
+			}
+			a.bfirst[a.count] = nb;
+			a.pr = (const float *)t->src[4]->data;
+			if (nb) vis_adamw_multi<<<nb, 256, 0, ctx->stream()>>>(a);
+			rc = 0;
+			break;
+		}
 		vis_adamw<<<blocks(op->N), 256, 0, ctx->stream()>>>((const float *)t->src[0]->data, (const float *)t->src[1]->data, (float *)t->src[2]->data, (float *)t->src[3]->data,
 			(const float *)t->src[4]->data, (float *)t->data, op->N);
 		rc = 0;
