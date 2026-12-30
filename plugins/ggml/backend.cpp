@@ -7288,6 +7288,34 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		 * ((x s) + m): a sum with an addend broadcast over the rows (a mask), a product with one value (a scale), a widening of BFloat16 (each
 		 * optional, in that order from the outside in); x read as it is, the result in the step's dtype. The passes that made the operand are left
 		 * to their other readers or to none. An attention written out (the chess model's looks layer) ran five passes over its scores for this */
+		bool sm_grad = false;   /* (a gradient of this softmax from its result: the plugin's kernel keeps the rows' max and sum for it, y not held) */
+		if (cuda && s.op == SKOP_SOFTMAX)
+			for (uint32_t j = (uint32_t)i + 1; j < p->nsteps && !sm_grad; j++) {
+				const sk_step &u = p->steps[j];
+				sm_grad = u.kind == SK_STEP_OP && u.op == SKOP_SOFTMAX_GRAD && u.noperands == 2 && u.operands[1] == (int32_t)i && attr_i(u, "of_output", 0);
+			}
+		if (cuda && s.op == SKOP_SOFTMAX && tl_own_steps && sm_grad) {
+			/* (asked for its own steps, in a training step: the softmax, and the mask's sum, the scale's product and the widening that make its
+			 * operand (the prologue's), so that fusion leaves them. A generated kernel took the first looks layer's sum with its mask, the mask
+			 * computed in the step too: the scores written in Float32, that layer's BFloat16 scores lost, 0.16 GB more held; and where fusion
+			 * is not measured its cost model gave the softmax with its prologue to a generated kernel, y then held for the gradient) */
+			own_step((int32_t)i);
+			auto same = [&](int32_t a, int32_t b) { const sk_step &x = p->steps[a], &y = p->steps[b]; if (x.ndim != y.ndim) return false; for (int d = 0; d < x.ndim; d++) if (x.dims[d] != y.dims[d]) return false; return true; };
+			auto single = [&](int32_t a) { const sk_step &x = p->steps[a]; int64_t n = 1; for (int d = 0; d < x.ndim; d++) n *= x.dims[d]; return x.ndim >= 0 && n == 1; };
+			auto isop = [&](int32_t k, int op) { return k >= 0 && p->steps[k].kind == SK_STEP_OP && p->steps[k].op == op; };
+			int32_t x = s.operands[0];
+			if (isop(x, SKOP_ADD) && uses[x] == 1) {
+				const sk_step &a = p->steps[x];
+				int32_t in = same(a.operands[0], x) && !same(a.operands[1], x) ? a.operands[0] : same(a.operands[1], x) && !same(a.operands[0], x) ? a.operands[1] : -1;
+				if (in >= 0) { own_step(x); x = in; }
+			}
+			if (isop(x, SKOP_MUL) && uses[x] == 1) {
+				const sk_step &a = p->steps[x];
+				int32_t in = single(a.operands[1]) && same(a.operands[0], x) ? a.operands[0] : single(a.operands[0]) && same(a.operands[1], x) ? a.operands[1] : -1;
+				if (in >= 0) { own_step(x); x = in; }
+			}
+			if (isop(x, SKOP_CAST) && p->steps[x].dtype == SK_FLOAT32 && p->steps[p->steps[x].operands[0]].dtype == SK_BFLOAT16 && uses[x] == 1) own_step(x);
+		}
 		if (cuda && s.op == SKOP_SOFTMAX && (s.dtype == SK_FLOAT32 || s.dtype == SK_BFLOAT16) && O(0).t && ggml_is_contiguous(O(0).t)
 			&& (O(0).t->type == GGML_TYPE_F32 || O(0).t->type == GGML_TYPE_BF16)) {
 			ggml_tensor *x = O(0).t, *m = nullptr, *sc = nullptr;
