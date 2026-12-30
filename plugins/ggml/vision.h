@@ -116,6 +116,9 @@ struct VisOp {
 	bool mm_ta = false, mm_tb = false;
 	bool out16 = false;   /* (half, operands already BFloat16: no rounding pass) the result [M, N] in BFloat16, the sums rounded once in the product */
 	int64_t mm_lda = 0, mm_ldb = 0;
+	/* (compiler 4) a batch of mm_batch such products (BFloat16 both, autocast's: an attention written out, its heads), the matrices of a and b
+	 * mm_sa and mm_sb elements apart (mm_sa 0: one a for all), the result's M N apart: [M, N, batch] */
+	int64_t mm_batch = 1, mm_sa = 0, mm_sb = 0;
 	/* (compiler 4) the add of the product's reader in cuBLASLt's epilogue (fuse_matmul_adds()): mm_bias the source of a bias [M] added to each column,
 	 * mm_acc the source of a value [M, N] added (beta 1); 0: none */
 	int mm_bias = 0, mm_acc = 0;

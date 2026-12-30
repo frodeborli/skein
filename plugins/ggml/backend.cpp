@@ -2472,7 +2472,7 @@ struct Tr {
 			if (!own_op(m) || m->type != GGML_TYPE_BF16 || !q || !pv || !ggml_is_contiguous(pv) || ggml_nelements(pv) != ggml_nelements(m)) continue;
 			VisOp *mo = nullptr;
 			for (VisOp &x : pl->vis_ops) if ((const void *)&x == custom_params(m).userdata) mo = &x;
-			if (!mo || mo->kind != VIS_MATMUL || !mo->out16 || mo->mm_bias || mo->mm_acc) continue;
+			if (!mo || mo->kind != VIS_MATMUL || !mo->out16 || mo->mm_bias || mo->mm_acc || mo->mm_batch > 1) continue;
 			const int64_t pn = ne[0] * ne[1] * ne[2] * ne[3];
 			if (pn != ggml_nelements(m)) continue;
 			const bool bias = ggml_nelements(q) == mo->O && ne[0] == mo->O && (q->type == GGML_TYPE_F32 || q->type == GGML_TYPE_BF16);
@@ -2621,10 +2621,32 @@ struct Tr {
 			if (prec <= SK_PRECISION_MEDIUM && trained_root(t)) trained_w = true;
 			else weight |= held;
 		}
-		if (wt->ne[2] != 1 || wt->ne[3] != 1 || x->ne[0] != wt->ne[0]) return nullptr;
+		if (x->ne[0] != wt->ne[0]) return nullptr;
+		/* (compiler 4) a batch of products of BFloat16 operands (autocast's batched products: an attention written out, a head a matrix):
+		 * cuBLAS's strided batch, each operand as it lies (its batch dimensions one stride apart, or a for every b). ggml's product took b
+		 * in Float32 only: the translation widened it and ggml rounded it back, two passes over b a product and its Float32 copy held for
+		 * the backward's (the chess model's looks layer: 3.6 GB at 12 heads) */
+		int64_t batch = 1, sa = 0, sb = 0;
+		if (wt->ne[2] != 1 || wt->ne[3] != 1 || (bf16 && !ggml_is_contiguous(x) && (x->ne[2] != 1 || x->ne[3] != 1))) {
+			if (!bf16) return nullptr;
+			auto stride = [](const ggml_tensor *t, int64_t *s) {   /* (dimensions 2 and 3 as one, of one stride: elements) */
+				const size_t e = ggml_type_size(t->type);
+				if (t->ne[2] > 1 && t->ne[3] > 1 && t->nb[3] != t->nb[2] * (size_t)t->ne[2]) return false;
+				const size_t nb = t->ne[2] > 1 ? t->nb[2] : t->nb[3];
+				if (nb % e) return false;
+				*s = (int64_t)(nb / e);
+				return true;
+			};
+			batch = x->ne[2] * x->ne[3];
+			if (!stride(x, &sb)) return nullptr;
+			if (wt->ne[2] * wt->ne[3] == 1) sa = 0;
+			else if (wt->ne[2] != x->ne[2] || wt->ne[3] != x->ne[3] || !stride(wt, &sa)) return nullptr;
+		}
 		const int64_t K = wt->ne[0], M = wt->ne[1];
-		if (ggml_is_contiguous(x)) x = ggml_reshape_2d(g, x, K, ggml_nelements(x) / K);
-		else if (x->ne[2] != 1 || x->ne[3] != 1) return nullptr;
+		if (batch == 1) {
+			if (ggml_is_contiguous(x)) x = ggml_reshape_2d(g, x, K, ggml_nelements(x) / K);
+			else if (x->ne[2] != 1 || x->ne[3] != 1) return nullptr;
+		}
 		const int64_t N = x->ne[1];
 		if (M < 64 || N < 64 || K < 64 || M > INT32_MAX || N > INT32_MAX || K > INT32_MAX) return nullptr;
 		/* an operand's layout: 1, its K axis of unit stride (rows of K); 2, its other axis (a transposed view); 0 neither. dense: no gaps */
@@ -2670,11 +2692,12 @@ struct Tr {
 		op.kind = VIS_MATMUL; op.O = M; op.N = N; op.C = K; op.half = half; op.exact = false;
 		op.out16 = bf16 && !out32;   /* (out32: BFloat16 operands, the Float32 sums written as they are: a widening cast fused into the product) */
 		op.mm_ta = la == 1; op.mm_tb = lb == 2; op.mm_lda = lda; op.mm_ldb = ldb;
+		op.mm_batch = batch; op.mm_sa = sa; op.mm_sb = sb;
 		if (!check) { pl->matmul_views++; if (half && trained_w) pl->matmul_bf16_weights++; }
 		pl->vis_ops.push_back(op);
 		pl->own_ops = true;
 		ggml_tensor *args[2] = { wt, x };
-		return ggml_custom_4d(g, bf16 && !out32 ? GGML_TYPE_BF16 : GGML_TYPE_F32, M, N, 1, 1, args, 2, own_op_cpu, 1, &pl->vis_ops.back());
+		return ggml_custom_4d(g, bf16 && !out32 ? GGML_TYPE_BF16 : GGML_TYPE_F32, M, N, batch > 1 ? x->ne[2] : 1, batch > 1 ? x->ne[3] : 1, args, 2, own_op_cpu, 1, &pl->vis_ops.back());
 	}
 #endif
 	/* (widen round 6) a view of contiguous bytes whose axes, adjacent ones in memory merged, are [b][a] or [b][a][c] of the bytes' [a][b][c]: made
@@ -9512,7 +9535,7 @@ static void fuse_matmul_adds(Plan *pl)
 			bool alone = true;   /* the product read by the add only (through its reshapes) */
 			while (m && m->op == GGML_OP_RESHAPE && m->src[0]) { alone = alone && readers[m] == 1 && !(m->flags & GGML_TENSOR_FLAG_OUTPUT); m = m->src[0]; }
 			VisOp *mo = m ? vis(m) : nullptr;
-			if (!mo || mo->kind != VIS_MATMUL || mo->out16 || mo->mm_bias || mo->mm_acc || m->type != GGML_TYPE_F32) continue;
+			if (!mo || mo->kind != VIS_MATMUL || mo->out16 || mo->mm_bias || mo->mm_acc || mo->mm_batch > 1 || m->type != GGML_TYPE_F32) continue;
 			if (!alone || readers[m] != 1 || (m->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_nelements(m) != ggml_nelements(a) || !ggml_is_contiguous(pv)) continue;
 			if (!q || q->type != GGML_TYPE_F32 || !ggml_is_contiguous(q) || free_slot(m) < 0) continue;
 			const bool bias = q->ne[0] == mo->O && ggml_nelements(q) == mo->O && a->ne[0] == mo->O;
