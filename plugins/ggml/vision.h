@@ -10,7 +10,7 @@
 struct ggml_backend;
 struct ggml_tensor;
 
-enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6, VIS_GEGLU = 7, VIS_ATTENTION_GRAD = 8, VIS_CROSS_ENTROPY = 9, VIS_CROSS_ENTROPY_GRAD = 10, VIS_CONV2D_GRAD = 11, VIS_BATCH_NORM = 12, VIS_BATCH_NORM_GRAD = 13, VIS_ERF = 14, VIS_LAYER_NORM_GRAD = 15, VIS_GELU_GRAD = 16, VIS_MATMUL = 17, VIS_COLSUM = 18, VIS_TO_BF16 = 19, VIS_TO_F32 = 20, VIS_ADAMW = 21, VIS_WIDEN = 22, VIS_GELU = 23, VIS_SUMSQ = 24 };
+enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6, VIS_GEGLU = 7, VIS_ATTENTION_GRAD = 8, VIS_CROSS_ENTROPY = 9, VIS_CROSS_ENTROPY_GRAD = 10, VIS_CONV2D_GRAD = 11, VIS_BATCH_NORM = 12, VIS_BATCH_NORM_GRAD = 13, VIS_ERF = 14, VIS_LAYER_NORM_GRAD = 15, VIS_GELU_GRAD = 16, VIS_MATMUL = 17, VIS_COLSUM = 18, VIS_TO_BF16 = 19, VIS_TO_F32 = 20, VIS_ADAMW = 21, VIS_WIDEN = 22, VIS_GELU = 23, VIS_SUMSQ = 24, VIS_SOFTMAX = 25, VIS_SOFTMAX_GRAD = 26 };
 /* VIS_WIDEN's source kinds (VisOp::C): an input's bytes as the host has them, widened on the device to the dtype ggml holds (Int32; Bool: Float32) */
 enum { VIS_SRC_U8 = 0, VIS_SRC_I8 = 1, VIS_SRC_U16 = 2, VIS_SRC_I16 = 3, VIS_SRC_BOOL = 4 };
 enum { VIS_W_F16 = 0, VIS_W_BF16 = 1, VIS_W_F32 = 2 };   /* (VIS_W_F32, widen round 11: a Float32 weight as it is, conv2d's staged path; exact: Float32 products, else TF32) */
@@ -62,6 +62,14 @@ struct VisOp {
 	int64_t lay[4][3] = {};
 	/* (compiler 4) a BFloat16 copy of the result (layer_norm) or of the operand (colsum), written into src[y16_src] (a VIS_TO_BF16 node of that value,
 	 * filled: its own pass is not run); y16_only: the Float32 result has no reader, only the copy is written */
+	/* (compiler 4) softmax: src x [N rows][C] (contiguous; io16 2: BFloat16), the result (io16 4: BFloat16); z = x s + m: s src[sm_s] (one Float32,
+	 * 0: none), m src[sm_m] (Float32, or BFloat16: sm_m16; 0: none) at row r = i1 + ne1 (i2 + ne2 i3) (sm_ne = {ne1, ne2}) element
+	 * i1 ms[0] + i2 ms[1] + i3 ms[2] of its row. softmax_grad: srcs dy, y [N][C] (io16 2, 1: BFloat16), the result dx (4) */
+	/* sm_st: src of the rows' max and 1 / sum (Float32, 2 a row: the forward writes them; 0: none). softmax_grad with sm_rec: srcs dy, x, the
+	 * mask and scale (sm_m, sm_s), the statistics (sm_st), the forward's layout; y recomputed from them (io16 1: x BFloat16) */
+	int sm_s = 0, sm_m = 0, sm_m16 = 0, sm_st = 0;
+	bool sm_rec = false;
+	int64_t sm_ne[2] = { 1, 1 }, sm_ms[3] = {};
 	int y16_src = 0;
 	bool y16_only = false, filled = false;
 	/* (compiler 4) VIS_COLSUM: gelu_grad's pass in its prologue, as Inductor fuses GeluBackward into the bias gradient's sum (fuse_gelu_colsum()):

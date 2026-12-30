@@ -777,6 +777,7 @@ __device__ __forceinline__ void st4(void *p, bool bf, int64_t i, int64_t n, cons
 }
 /* (the arrays' alignment for ld4/st4: 16 bytes for Float32, 8 for BFloat16) */
 __host__ __device__ __forceinline__ bool al4(const void *p, bool bf) { return (uintptr_t)p % (bf ? 8 : 16) == 0; }
+__host__ __device__ __forceinline__ bool al16(const void *p) { return (uintptr_t)p % 16 == 0; }
 
 /* (widen round 13) gelu's gradient in one pass: dy (Phi(x) + x phi(x)); the tanh form's: dy (0.5 (1 + t) + 0.5 x (1 - t^2) c (1 + 3 k x^2)),
  * t = tanh(c (x + k x^3)). The gradient of the decomposition was about ten passes (erf's own since round 12). (compiler 4) Four values a thread
@@ -811,6 +812,166 @@ __global__ void vis_gelu(const void *x_, void *y_, int64_t n, bool tanh_form, in
 	ld4(x_, io16 & 2, i, n, v, vec);
 	for (int k = 0; k < 4; k++) y[k] = tanh_form ? 0.5f * v[k] * (1.0f + tanhf(0.7978845608028654f * (v[k] + 0.044715f * v[k] * v[k] * v[k]))) : 0.5f * v[k] * (1.0f + erff(v[k] * 0.7071067811865476f));
 	st4(y_, io16 & 4, i, n, y, vec);
+}
+
+/* (compiler 4) softmax along rows of C: z = x s + m, x Float32 or BFloat16 (io16 2), s one Float32 value on the device (or 1), m an addend
+ * (Float32 or BFloat16: m16) broadcast over x's rows (its element strides ms, 0 where broadcast) or none; the result Float32 or BFloat16 (io16 4),
+ * statistics in Float32. One warp a row: an online max and sum (each lane's), joined across the warp, then the row again. An attention written
+ * out (a product, a scale, a mask, softmax) ran ggml's Float32 softmax after the passes that widened the scores, scaled them and added the mask,
+ * and one that rounded the result: the chess model's looks layer, [12, 8192, 832] a layer, 6.4 ms of passes where torch.compile's one kernel
+ * takes 1.15. A row of -inf only: NaN, as PyTorch's. y16: a BFloat16 copy of the result too (fuse_bf16_casts()); only: that copy alone */
+struct SmArgs { const void *x, *m; const float *s; void *y; nv_bfloat16 *y16; int64_t R, C, ne1, ne2, ms1, ms2, ms3; int io16, m16; bool only; float *st; };
+__device__ __forceinline__ float sm_e(float v, float mx) { return v == -INFINITY ? 0.0f : expf(v - mx); }   /* (-inf: 0, also where the max is -inf) */
+__global__ void __launch_bounds__(256) vis_softmax(SmArgs a)
+{
+	const int lane = threadIdx.x & 31;
+	const int64_t r = (int64_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+	if (r >= a.R) return;
+	const int64_t i1 = r % a.ne1, i2 = (r / a.ne1) % a.ne2, i3 = r / (a.ne1 * a.ne2), xo = r * a.C, mo = i1 * a.ms1 + i2 * a.ms2 + i3 * a.ms3;
+	const float s = a.s ? *a.s : 1.0f;
+	const bool x16 = a.io16 & 2;
+	auto z = [&](int64_t c) { float v = epi_at(a.x, x16, xo + c) * s; if (a.m) v += epi_at(a.m, a.m16, mo + c); return v; };
+	float mx = -INFINITY, sm = 0.0f;
+	for (int64_t c = lane; c < a.C; c += 32) { const float v = z(c); if (v > mx) { sm *= sm_e(mx, v); mx = v; } sm += sm_e(v, mx); }
+	for (int o = 16; o; o >>= 1) {
+		const float m2 = __shfl_xor_sync(0xffffffffu, mx, o), s2 = __shfl_xor_sync(0xffffffffu, sm, o), M = fmaxf(mx, m2);
+		sm = sm * sm_e(mx, M) + s2 * sm_e(m2, M); mx = M;
+	}
+	const float inv = mx == -INFINITY ? NAN : 1.0f / sm;   /* (a row of -inf: NaN, as PyTorch's) */
+	if (a.st && lane == 0) { a.st[2 * r] = mx; a.st[2 * r + 1] = inv; }
+	for (int64_t c = lane; c < a.C; c += 32) {
+		const float v = z(c), y = sm_e(v, mx) * inv;
+		if (a.only) {} else if (a.io16 & 4) ((nv_bfloat16 *)a.y)[xo + c] = __float2bfloat16(y); else ((float *)a.y)[xo + c] = y;
+		if (a.y16) a.y16[xo + c] = __float2bfloat16(y);
+	}
+}
+/* 8 values from element e on (16-byte aligned: a BFloat16 load of 16 bytes, two of Float32), and the store */
+__device__ __forceinline__ void sm_ld8(const void *p, bool bf, int64_t e, float v[8])
+{
+	if (bf) {
+		const uint4 u = *(const uint4 *)((const nv_bfloat16 *)p + e);
+		const nv_bfloat162 *h = (const nv_bfloat162 *)&u;
+#pragma unroll
+		for (int j = 0; j < 4; j++) { const float2 f = __bfloat1622float2(h[j]); v[2 * j] = f.x; v[2 * j + 1] = f.y; }
+	} else {
+		const float4 a = ((const float4 *)((const float *)p + e))[0], b = ((const float4 *)((const float *)p + e))[1];
+		v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w; v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+	}
+}
+__device__ __forceinline__ void sm_st8(void *p, bool bf, int64_t e, const float v[8])
+{
+	if (bf) {
+		uint4 u;
+		nv_bfloat162 *h = (nv_bfloat162 *)&u;
+#pragma unroll
+		for (int j = 0; j < 4; j++) h[j] = __floats2bfloat162_rn(v[2 * j], v[2 * j + 1]);
+		*(uint4 *)((nv_bfloat16 *)p + e) = u;
+	} else {
+		((float4 *)((float *)p + e))[0] = make_float4(v[0], v[1], v[2], v[3]);
+		((float4 *)((float *)p + e))[1] = make_float4(v[4], v[5], v[6], v[7]);
+	}
+}
+/* (the row in registers, 8 values a lane at a time: rows of up to IT 256 values, each a multiple of 8 and every row 16-byte aligned. The
+ * one-element kernel above read 2 bytes a lane: 1.88 ms for the looks layer's [12, 8192, 832], torch.compile's kernel 1.15) */
+template <int IT> __global__ void __launch_bounds__(256) vis_softmax_v(SmArgs a)
+{
+	const int lane = threadIdx.x & 31;
+	const int64_t r = (int64_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+	if (r >= a.R) return;
+	const int64_t i1 = r % a.ne1, i2 = (r / a.ne1) % a.ne2, i3 = r / (a.ne1 * a.ne2), xo = r * a.C, mo = i1 * a.ms1 + i2 * a.ms2 + i3 * a.ms3;
+	const float s = a.s ? *a.s : 1.0f;
+	float v[IT][8], mx = -INFINITY;
+#pragma unroll
+	for (int it = 0; it < IT; it++) {
+		const int64_t c = ((int64_t)it * 32 + lane) * 8;
+		if (c < a.C) {
+			sm_ld8(a.x, a.io16 & 2, xo + c, v[it]);
+			float m[8];
+			if (a.m) sm_ld8(a.m, a.m16, mo + c, m);
+#pragma unroll
+			for (int j = 0; j < 8; j++) { v[it][j] = v[it][j] * s + (a.m ? m[j] : 0.0f); mx = fmaxf(mx, v[it][j]); }
+		}
+	}
+	for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+	float sm = 0.0f;
+#pragma unroll
+	for (int it = 0; it < IT; it++)
+		if (((int64_t)it * 32 + lane) * 8 < a.C)
+#pragma unroll
+			for (int j = 0; j < 8; j++) { v[it][j] = sm_e(v[it][j], mx); sm += v[it][j]; }
+	for (int o = 16; o; o >>= 1) sm += __shfl_xor_sync(0xffffffffu, sm, o);
+	const float inv = mx == -INFINITY ? NAN : 1.0f / sm;   /* (a row of -inf: NaN, as PyTorch's) */
+	if (a.st && lane == 0) { a.st[2 * r] = mx; a.st[2 * r + 1] = inv; }
+#pragma unroll
+	for (int it = 0; it < IT; it++) {
+		const int64_t c = ((int64_t)it * 32 + lane) * 8;
+		if (c < a.C) {
+#pragma unroll
+			for (int j = 0; j < 8; j++) v[it][j] *= inv;
+			if (!a.only) sm_st8(a.y, a.io16 & 4, xo + c, v[it]);
+			if (a.y16) sm_st8(a.y16, true, xo + c, v[it]);
+		}
+	}
+}
+template <int IT> __global__ void __launch_bounds__(256) vis_softmax_grad_v(const void *y, const void *dy, void *dx, int64_t R, int64_t C, int io16, SmArgs a)
+{
+	const int lane = threadIdx.x & 31;
+	const int64_t r = (int64_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+	if (r >= R) return;
+	const int64_t o = r * C;
+	const int64_t i1 = r % a.ne1, i2 = (r / a.ne1) % a.ne2, i3 = r / (a.ne1 * a.ne2), mo = i1 * a.ms1 + i2 * a.ms2 + i3 * a.ms3;
+	const float s = a.s ? *a.s : 1.0f, mx = a.st ? a.st[2 * r] : 0.0f, inv = a.st ? a.st[2 * r + 1] : 0.0f;
+	float yv[IT][8], gv[IT][8], d = 0.0f;
+#pragma unroll
+	for (int it = 0; it < IT; it++) {
+		const int64_t c = ((int64_t)it * 32 + lane) * 8;
+		if (c < C) {
+			if (a.st) {   /* (y as the forward made it: x s + m, exp of that less the max, times 1 / sum) */
+				sm_ld8(a.x, io16 & 1, o + c, yv[it]);
+				float m[8];
+				if (a.m) sm_ld8(a.m, a.m16, mo + c, m);
+#pragma unroll
+				for (int j = 0; j < 8; j++) yv[it][j] = sm_e(yv[it][j] * s + (a.m ? m[j] : 0.0f), mx) * inv;
+			} else sm_ld8(y, io16 & 1, o + c, yv[it]);
+			sm_ld8(dy, io16 & 2, o + c, gv[it]);
+#pragma unroll
+			for (int j = 0; j < 8; j++) d += yv[it][j] * gv[it][j];
+		}
+	}
+	for (int k = 16; k; k >>= 1) d += __shfl_xor_sync(0xffffffffu, d, k);
+#pragma unroll
+	for (int it = 0; it < IT; it++) {
+		const int64_t c = ((int64_t)it * 32 + lane) * 8;
+		if (c < C) {
+#pragma unroll
+			for (int j = 0; j < 8; j++) gv[it][j] = yv[it][j] * (gv[it][j] - d);
+			sm_st8(dx, io16 & 4, o + c, gv[it]);
+		}
+	}
+}
+/* (compiler 4) softmax's gradient from its result: dx = y (dy - sum(y dy)) along rows of C; y, dy Float32 or BFloat16 (io16 1, 2), dx too (4),
+ * the sum Float32. One warp a row. ggml's SOFT_MAX_BACK reads Float32: the autocast step widened both and rounded the result */
+__global__ void __launch_bounds__(256) vis_softmax_grad(const void *y, const void *dy, void *dx, int64_t R, int64_t C, int io16, SmArgs a)
+{
+	const int lane = threadIdx.x & 31;
+	const int64_t r = (int64_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+	if (r >= R) return;
+	const int64_t o = r * C;
+	/* (a.st: y recomputed from x, the mask, the scale and the row's max and 1 / sum, as the forward made it) */
+	const int64_t i1 = r % a.ne1, i2 = (r / a.ne1) % a.ne2, i3 = r / (a.ne1 * a.ne2), mo = i1 * a.ms1 + i2 * a.ms2 + i3 * a.ms3;
+	const float s = a.s ? *a.s : 1.0f, mx = a.st ? a.st[2 * r] : 0.0f, inv = a.st ? a.st[2 * r + 1] : 0.0f;
+	auto yat = [&](int64_t c) {
+		if (!a.st) return epi_at(y, io16 & 1, o + c);
+		float v = epi_at(a.x, io16 & 1, o + c) * s; if (a.m) v += epi_at(a.m, a.m16, mo + c);
+		return sm_e(v, mx) * inv;
+	};
+	float d = 0.0f;
+	for (int64_t c = lane; c < C; c += 32) d += yat(c) * epi_at(dy, io16 & 2, o + c);
+	for (int k = 16; k; k >>= 1) d += __shfl_xor_sync(0xffffffffu, d, k);
+	for (int64_t c = lane; c < C; c += 32) {
+		const float v = yat(c) * (epi_at(dy, io16 & 2, o + c) - d);
+		if (io16 & 4) ((nv_bfloat16 *)dx)[o + c] = __float2bfloat16(v); else ((float *)dx)[o + c] = v;
+	}
 }
 
 /* y [N][C][H s][W s]: each value of x [N][C][H][W] repeated s times along H and W */
@@ -2450,6 +2611,40 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		else vis_widen<<<blocks(op->N), 256, 0, ctx->stream()>>>(t->src[0]->data, t->data, op->N, (int)op->C);
 		rc = 0;
 		break;
+	case VIS_SOFTMAX: {
+		SmArgs a = { t->src[0]->data, op->sm_m ? t->src[op->sm_m]->data : nullptr, op->sm_s ? (const float *)t->src[op->sm_s]->data : nullptr, t->data,
+			op->y16_src ? (nv_bfloat16 *)t->src[op->y16_src]->data : nullptr, op->N, op->C, op->sm_ne[0], op->sm_ne[1], op->sm_ms[0], op->sm_ms[1], op->sm_ms[2], op->io16, op->sm_m16, op->y16_only, op->sm_st ? (float *)t->src[op->sm_st]->data : nullptr };
+		const unsigned nb = blocks((op->N + 7) / 8 * 256);
+		const bool v8 = op->C % 8 == 0 && op->C <= 1024 && al16(a.x) && (!a.m || (al16(a.m) && (op->sm_ms[0] | op->sm_ms[1] | op->sm_ms[2]) % 8 == 0)) && al16(a.y) && (!a.y16 || al16(a.y16));
+		const int it = (int)((op->C + 255) / 256);
+		if (!v8) vis_softmax<<<nb, 256, 0, ctx->stream()>>>(a);
+		else if (it == 1) vis_softmax_v<1><<<nb, 256, 0, ctx->stream()>>>(a);
+		else if (it == 2) vis_softmax_v<2><<<nb, 256, 0, ctx->stream()>>>(a);
+		else if (it == 3) vis_softmax_v<3><<<nb, 256, 0, ctx->stream()>>>(a);
+		else vis_softmax_v<4><<<nb, 256, 0, ctx->stream()>>>(a);
+		rc = 0;
+		break;
+	}
+	case VIS_SOFTMAX_GRAD: {
+		const void *y = t->src[1]->data, *dy = t->src[0]->data;
+		SmArgs a = {};
+		a.ne1 = 1; a.ne2 = 1;
+		if (op->sm_rec) {
+			a.x = y; a.m = op->sm_m ? t->src[op->sm_m]->data : nullptr; a.s = op->sm_s ? (const float *)t->src[op->sm_s]->data : nullptr;
+			a.st = (float *)t->src[op->sm_st]->data; a.ne1 = op->sm_ne[0]; a.ne2 = op->sm_ne[1];
+			a.ms1 = op->sm_ms[0]; a.ms2 = op->sm_ms[1]; a.ms3 = op->sm_ms[2]; a.m16 = op->sm_m16;
+		}
+		const unsigned nb = blocks((op->N + 7) / 8 * 256);
+		const int it = (int)((op->C + 255) / 256);
+		const bool v8 = op->C % 8 == 0 && op->C <= 1024 && al16(y) && al16(dy) && al16(t->data) && (!a.m || (al16(a.m) && (a.ms1 | a.ms2 | a.ms3) % 8 == 0));
+		if (!v8) vis_softmax_grad<<<nb, 256, 0, ctx->stream()>>>(y, dy, t->data, op->N, op->C, op->io16, a);
+		else if (it == 1) vis_softmax_grad_v<1><<<nb, 256, 0, ctx->stream()>>>(y, dy, t->data, op->N, op->C, op->io16, a);
+		else if (it == 2) vis_softmax_grad_v<2><<<nb, 256, 0, ctx->stream()>>>(y, dy, t->data, op->N, op->C, op->io16, a);
+		else if (it == 3) vis_softmax_grad_v<3><<<nb, 256, 0, ctx->stream()>>>(y, dy, t->data, op->N, op->C, op->io16, a);
+		else vis_softmax_grad_v<4><<<nb, 256, 0, ctx->stream()>>>(y, dy, t->data, op->N, op->C, op->io16, a);
+		rc = 0;
+		break;
+	}
 	case VIS_GELU:
 		vis_gelu<<<blocks((op->N + 3) / 4), 256, 0, ctx->stream()>>>(t->src[0]->data, t->data, op->N, op->tanh_form, op->io16, al4(t->src[0]->data, op->io16 & 2) && al4(t->data, op->io16 & 4));
 		rc = 0;

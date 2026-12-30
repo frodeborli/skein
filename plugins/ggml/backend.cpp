@@ -1411,6 +1411,13 @@ struct Plan {
 	struct AttnFw { ggml_tensor *o, *lse; bool rows_first; };
 	std::unordered_map<int32_t, AttnFw> attn_fw;   /* (compiler 4) an attention step's plugin result o ([B, H, T, D], rows_first: [B, T, H, D]) and its lse (VisOp::attn_lse) */
 	int attn_fw_used = 0;   /* (compiler 4) attention gradients that read their forward's o and lse (VisOp::ag_fw) */
+	/* (compiler 4) a softmax step's plugin kernel whose gradient (softmax_grad of its result) recomputes y as torch.compile's backward does:
+	 * its operand's tensors (x, mask, scale), the rows' statistics it writes (st: max and 1 / sum a row) and its VisOp (the layout) */
+	struct SmFw { ggml_tensor *x, *m, *sc, *st; VisOp op; };
+	std::unordered_map<int32_t, SmFw> sm_fw;
+	int softmax_bf16_only = 0;   /* (compiler 4) of those, the softmaxes whose result is written in BFloat16 alone (its readers: casts to it and the gradient) */
+	int softmax_recomputed = 0;   /* (compiler 4) softmax gradients that recompute y from the scores and the rows' statistics */
+	int softmax_fused = 0;   /* (compiler 4) softmaxes with a scale, a mask or a BFloat16 widening in their kernel's prologue (vis_softmax) */
 	int gelu_colsums = 0;   /* (compiler 4) gelu_grad passes run in the prologue of the column sum of their result (fuse_gelu_colsum()) */
 	int casts_fused = 0;   /* (compiler 4) the products' BFloat16 casts written by another node that passes over the value (fuse_bf16_casts()) */
 	int matmul_bf16_weights = 0;   /* (widen round 14) of those, the products of a weight the plan's optimizer updates, read as its BFloat16 copy (autocast) */
@@ -4602,6 +4609,7 @@ bool Tr::step(uint32_t i)
 		if (O(0).dt == SK_BOOL) { r = as_dt(f32(O(0).t), dt); break; }
 		/* (compiler 4) a value its producer wrote in the dtype cast to (a BFloat16 product's Float32 sums, to_f32): as it is */
 		if (dt == SK_FLOAT32 && O(0).dt == SK_BFLOAT16 && O(0).t->type == GGML_TYPE_F32) { v[i] = { O(0).t, dt }; return true; }
+		if (dt == SK_BFLOAT16 && O(0).dt == SK_FLOAT32 && O(0).t->type == GGML_TYPE_BF16) { v[i] = { O(0).t, dt }; return true; }   /* (and the converse: a softmax whose readers are this cast and its gradient) */
 		if (dt == SK_FLOAT64 || O(0).dt == SK_FLOAT64) { r = as_dt(f32(O(0).t), held(dt)); break; }   /* (Float64 held as Float32 where that is exact: f64_ok) */
 		if (held(O(0).dt) == SK_INT32 && O(0).t->type == GGML_TYPE_F32 && is_floatish(dt)) { r = as_dt(O(0).t, dt); break; }   /* (an integer scalar, held in Float32) */   /* (ggml's conversion to I32 truncates, as the cast does) */
 		if (!is_floatish(dt) || !(is_floatish(O(0).dt) || O(0).t->type == GGML_TYPE_I32 || (O(0).t->type >= GGML_TYPE_Q4_0 && O(0).t->type < GGML_TYPE_COUNT)))
@@ -7097,6 +7105,86 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			return true;
 		}
 #endif
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		/* (compiler 4) softmax on ggml-cuda: the plugin's kernel (vis_softmax), with what made its operand in its prologue where that is
+		 * ((x s) + m): a sum with an addend broadcast over the rows (a mask), a product with one value (a scale), a widening of BFloat16 (each
+		 * optional, in that order from the outside in); x read as it is, the result in the step's dtype. The passes that made the operand are left
+		 * to their other readers or to none. An attention written out (the chess model's looks layer) ran five passes over its scores for this */
+		if (cuda && s.op == SKOP_SOFTMAX && (s.dtype == SK_FLOAT32 || s.dtype == SK_BFLOAT16) && O(0).t && ggml_is_contiguous(O(0).t)
+			&& (O(0).t->type == GGML_TYPE_F32 || O(0).t->type == GGML_TYPE_BF16)) {
+			ggml_tensor *x = O(0).t, *m = nullptr, *sc = nullptr;
+			auto f16 = [](const ggml_tensor *t) { return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_BF16; };
+			if (x->op == GGML_OP_ADD && x->type == GGML_TYPE_F32)
+				for (int j = 0; j < 2 && !m; j++) {
+					ggml_tensor *a = x->src[j], *b = x->src[1 - j];
+					if (a && b && ggml_are_same_shape(a, x) && ggml_is_contiguous(a) && !ggml_are_same_shape(b, x) && b->ne[0] == x->ne[0] && ggml_can_repeat(b, x)
+						&& f16(b) && b->nb[0] == ggml_type_size(b->type)) { m = b; x = a; }
+				}
+			if (x->op == GGML_OP_MUL && x->type == GGML_TYPE_F32)
+				for (int j = 0; j < 2 && !sc; j++) {
+					ggml_tensor *a = x->src[j], *b = x->src[1 - j];
+					if (a && b && ggml_are_same_shape(a, x) && ggml_is_contiguous(a) && ggml_nelements(b) == 1 && b->type == GGML_TYPE_F32 && ggml_nelements(a) > 1) { sc = b; x = a; }
+				}
+			if (x->type == GGML_TYPE_F32 && x->src[0] && x->src[0]->type == GGML_TYPE_BF16 && ggml_is_contiguous(x->src[0]) && ggml_nelements(x->src[0]) == ggml_nelements(x)) {
+				bool widen = x->op == GGML_OP_CPY;
+				if (own_op(x)) for (const VisOp &cv : pl->vis_ops) if ((const void *)&cv == custom_params(x).userdata) { widen = cv.kind == VIS_TO_F32; break; }
+				if (widen) x = x->src[0];
+			}
+			if (ggml_is_contiguous(x)) {
+				VisOp op;
+				op.kind = VIS_SOFTMAX; op.C = x->ne[0]; op.N = ggml_nelements(x) / op.C;
+				op.io16 = (x->type == GGML_TYPE_BF16 ? 2 : 0) | (s.dtype == SK_BFLOAT16 ? 4 : 0);
+				op.sm_ne[0] = O(0).t->ne[1]; op.sm_ne[1] = O(0).t->ne[2];
+				ggml_tensor *args[3] = { x, nullptr, nullptr };
+				int na = 1;
+				if (m) {
+					op.sm_m = na; op.sm_m16 = m->type == GGML_TYPE_BF16;
+					for (int d = 1; d < 4; d++) op.sm_ms[d - 1] = m->ne[d] == 1 ? 0 : (int64_t)(m->nb[d] / ggml_type_size(m->type));
+					args[na++] = m;
+				}
+				if (sc) { op.sm_s = na; args[na++] = sc; }
+				/* (a gradient of this softmax in the plan, from its result: the rows' max and 1 / sum kept for it, its y recomputed from x
+				 * there, as torch.compile's backward does from the saved BFloat16 scores: y is not held for the backward) */
+				bool rec = false;
+				if (!check)
+					for (uint32_t j = (uint32_t)i + 1; j < p->nsteps && !rec; j++) {
+						const sk_step &u = p->steps[j];
+						rec = u.kind == SK_STEP_OP && u.op == SKOP_SOFTMAX_GRAD && u.noperands == 2 && u.operands[1] == (int32_t)i && attr_i(u, "of_output", 0);
+					}
+				ggml_tensor *stt = nullptr;
+				if (rec) { stt = ggml_new_tensor_1d(g, GGML_TYPE_F32, 2 * op.N); op.sm_st = na; args[na++] = stt; }
+				/* (and where its readers are that gradient and casts to BFloat16 (autocast's, for the product with the values): the result
+				 * written in BFloat16 alone, as the casts round it. Written in Float32 and copied, the Float32 y was held to the backward:
+				 * the readers of the copy are ordered after its writer, and ggml's allocator counts that order as a read) */
+				/* (its readers: the gradient, casts to BFloat16, and permutes or reshapes read only by such casts: the gradient's product's
+				 * transposed operand) */
+				std::function<bool(int32_t, int)> only = [&](int32_t k, int depth) {
+					for (uint32_t q = 0; q < p->noutputs; q++) if (p->outputs[q] == k) return false;
+					for (uint32_t j = (uint32_t)k + 1; j < p->nsteps; j++) {
+						const sk_step &u = p->steps[j];
+						for (uint32_t q = 0; q < u.noperands; q++) {
+							if (u.operands[q] != k) continue;
+							const bool ok = u.kind == SK_STEP_OP && ((u.op == SKOP_CAST && u.dtype == SK_BFLOAT16)
+								|| (depth == 0 && u.op == SKOP_SOFTMAX_GRAD && q == 1 && u.operands[0] != k && attr_i(u, "of_output", 0))
+								|| ((u.op == SKOP_PERMUTE_DIMS || u.op == SKOP_RESHAPE) && depth < 4 && only((int32_t)j, depth + 1)));
+							if (!ok) return false;
+						}
+					}
+					return true;
+				};
+				const bool only16 = rec && s.dtype == SK_FLOAT32 && only((int32_t)i, 0);
+				if (only16) { op.io16 |= 4; pl->softmax_bf16_only++; }
+				pl->vis_ops.push_back(op);
+				pl->own_ops = true;
+				const ggml_tensor *o = O(0).t;
+				ggml_tensor *r = ggml_custom_4d(g, op.io16 & 4 ? GGML_TYPE_BF16 : GGML_TYPE_F32, o->ne[0], o->ne[1], o->ne[2], o->ne[3], args, na, own_op_cpu, 1, &pl->vis_ops.back());
+				if (rec) pl->sm_fw[(int32_t)i] = { x, m, sc, stt, op };
+				v[i] = { r, s.dtype };
+				pl->softmax_fused += (m ? 1 : 0) + (sc ? 1 : 0) + (x->type == GGML_TYPE_BF16 ? 1 : 0) > 0;
+				return true;
+			}
+		}
+#endif
 		ggml_tensor *x = f32(cont(O(0).t)), *r;
 		if (s.op == SKOP_SILU) r = ggml_silu(g, x);
 		else if (s.op == SKOP_SOFTMAX) r = ggml_soft_max(g, x);
@@ -7126,6 +7214,39 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		return true;
 	}
 	case SKOP_SOFTMAX_GRAD: {   /* dy, x: SOFT_MAX_BACK(dy, softmax(x)); of_output: dy, y (grad()'s: the forward's result, not softmax again) */
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		/* (compiler 4) from y on ggml-cuda: the plugin's kernel (vis_softmax_grad), y and dy read as they are, dx in the step's dtype */
+		if (cuda && attr_i(s, "of_output", 0) && (s.dtype == SK_FLOAT32 || s.dtype == SK_BFLOAT16)) {
+			ggml_tensor *dy = cont(O(0).t), *y = cont(O(1).t);
+			/* dy: the BFloat16 value a widening read, as it is */
+			if (dy->type == GGML_TYPE_F32 && own_op(dy) && dy->src[0] && dy->src[0]->type == GGML_TYPE_BF16 && ggml_is_contiguous(dy->src[0]) && ggml_are_same_shape(dy->src[0], dy))
+				for (const VisOp &cv : pl->vis_ops) if ((const void *)&cv == custom_params(dy).userdata) { if (cv.kind == VIS_TO_F32) dy = dy->src[0]; break; }
+			if ((dy->type == GGML_TYPE_F32 || dy->type == GGML_TYPE_BF16) && (y->type == GGML_TYPE_F32 || y->type == GGML_TYPE_BF16) && ggml_are_same_shape(dy, y)) {
+				VisOp op;
+				op.kind = VIS_SOFTMAX_GRAD; op.C = y->ne[0]; op.N = ggml_nelements(y) / op.C;
+				ggml_tensor *args[5] = { dy, y, nullptr, nullptr, nullptr };
+				int na = 2;
+				auto fw = pl->sm_fw.find(s.operands[1]);
+				if (fw != pl->sm_fw.end() && fw->second.op.N == op.N && fw->second.op.C == op.C && (int64_t)ggml_nelements(fw->second.x) == ggml_nelements(y)) {
+					/* (y recomputed: srcs dy, x, the mask, the scale, the statistics; the forward's layout) */
+					const Plan::SmFw &f = fw->second;
+					op = f.op; op.kind = VIS_SOFTMAX_GRAD; op.y16_src = 0; op.y16_only = false;
+					op.sm_rec = true;
+					args[1] = f.x;
+					if (f.m) { op.sm_m = na; args[na++] = f.m; }
+					if (f.sc) { op.sm_s = na; args[na++] = f.sc; }
+					op.sm_st = na; args[na++] = f.st;
+					op.io16 = (f.x->type == GGML_TYPE_BF16 ? 1 : 0);
+					pl->softmax_recomputed++;
+				} else op.io16 = y->type == GGML_TYPE_BF16 ? 1 : 0;
+				op.io16 |= (dy->type == GGML_TYPE_BF16 ? 2 : 0) | (s.dtype == SK_BFLOAT16 ? 4 : 0);
+				pl->vis_ops.push_back(op);
+				pl->own_ops = true;
+				v[i] = { ggml_custom_4d(g, s.dtype == SK_BFLOAT16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, y->ne[0], y->ne[1], y->ne[2], y->ne[3], args, na, own_op_cpu, 1, &pl->vis_ops.back()), s.dtype };
+				return true;
+			}
+		}
+#endif
 		ggml_tensor *dy = f32(cont(O(0).t)), *x = f32(cont(O(1).t));
 		ggml_tensor *y = attr_i(s, "of_output", 0) ? x : ggml_soft_max(g, x), *r = runs(ggml_soft_max_ext_back(g, dy, y, 1.0f, 0.0f));
 		if (!r) r = ggml_mul(g, y, ggml_sub(g, dy, ggml_sum_rows(g, ggml_mul(g, y, dy))));   /* (ggml-metal has no SOFT_MAX_BACK) y (dy - sum(y dy)) per row */
@@ -9463,7 +9584,7 @@ static void fuse_bf16_casts(Plan *pl)
 		bool only = false;
 		if (!w) {   /* its producer */
 			VisOp *po = vis(p);
-			if (!po || po->kind != VIS_LAYER_NORM || po->y16_src || po->D > 1280 || !whole(kv, p)) continue;
+			if (!po || !((po->kind == VIS_LAYER_NORM && po->D <= 1280) || (po->kind == VIS_SOFTMAX && !(po->io16 & 4))) || po->y16_src || !whole(kv, p)) continue;   /* (softmax: compiler 4) */
 			w = p; wo = po;
 			only = !(p->flags & GGML_TENSOR_FLAG_OUTPUT);
 			for (ggml_tensor *r : rd[p]) only = only && r == c;
@@ -12648,8 +12769,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	snprintf(b, sizeof b, "},\"q2s_rows\":\"%lld:%lld\",\"q4k_mma_rows\":\"%lld:%lld\",\"awq_mmq_from\":%lld,\"quant_head\":%s,\"quant_head_sigmas\":%g,\"f16_sums\":%s,\"q4k_mma_sums\":\"%s\",", (long long)pl->q2s_from, (long long)pl->q2s_to, (long long)pl->mma_from, (long long)pl->mma_to,
 		(long long)pl->awq_mmq_from, pl->quant_head ? "true" : "false", (double)pl->quant_head_sigmas, pl->f16_sums ? "true" : "false", pl->q4k_ordered ? "ordered" : "atomic");
 	k += b;
-	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"matmul_views\":%d,\"matmul_bf16_weights\":%d,\"casts_fused\":%d,\"gelu_colsums\":%d,\"attn_fw\":%d,\"colsum_bf16\":%d,\"attn_grad_bf16\":%d,\"matmul_adds\":%d,\"epilogue_adds\":%d,\"adamw_scaled\":%d,\"widened_inputs\":%d,\"attn_bf16\":%d,\"attn_scaled\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
-		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->matmul_views, pl->matmul_bf16_weights, pl->casts_fused, pl->gelu_colsums, pl->attn_fw_used, pl->colsum_bf16, pl->attn_grad_bf16, pl->matmul_adds, pl->epilogue_adds, pl->adamw_scaled, pl->widened_inputs, pl->attn_bf16, pl->attn_scaled, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
+	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"matmul_views\":%d,\"matmul_bf16_weights\":%d,\"casts_fused\":%d,\"gelu_colsums\":%d,\"softmax_fused\":%d,\"softmax_recomputed\":%d,\"softmax_bf16_only\":%d,\"attn_fw\":%d,\"colsum_bf16\":%d,\"attn_grad_bf16\":%d,\"matmul_adds\":%d,\"epilogue_adds\":%d,\"adamw_scaled\":%d,\"widened_inputs\":%d,\"attn_bf16\":%d,\"attn_scaled\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
+		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->matmul_views, pl->matmul_bf16_weights, pl->casts_fused, pl->gelu_colsums, pl->softmax_fused, pl->softmax_recomputed, pl->softmax_bf16_only, pl->attn_fw_used, pl->colsum_bf16, pl->attn_grad_bf16, pl->matmul_adds, pl->epilogue_adds, pl->adamw_scaled, pl->widened_inputs, pl->attn_bf16, pl->attn_scaled, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
 	k += b;
 	snprintf(b, sizeof b, "\"multi_tensor\":{\"adamw\":[%d,%d],\"sumsq\":[%d,%d],\"to_bf16\":[%d,%d]},", pl->mt_adamw[0], pl->mt_adamw[1], pl->mt_sumsq[0], pl->mt_sumsq[1], pl->mt_casts[0], pl->mt_casts[1]);
 	k += b;
