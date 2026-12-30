@@ -1397,7 +1397,7 @@ struct Plan {
 	int matmul_adds = 0;   /* (compiler 4) adds in a product's epilogue (fuse_matmul_adds()) */
 	int widened_inputs = 0;   /* (compiler 4) inputs uploaded as their bytes and widened on the device (VIS_WIDEN) */
 	int adamw_scaled = 0;   /* (compiler 4) AdamW updates of a scaled gradient by the plugin's kernel (VIS_ADAMW: the clip's coefficient read in the update) */
-	int mt_adamw[2] = {}, mt_sumsq[2] = {};   /* (compiler 4) multi-tensor launches (VisOp::group): the AdamW updates and the sums of squares in them, and the launches */
+	int mt_adamw[2] = {}, mt_sumsq[2] = {}, mt_casts[2] = {};   /* (compiler 4) multi-tensor launches (VisOp::group): the AdamW updates and the sums of squares in them, and the launches */
 	int attn_grad_bf16 = 0;   /* (compiler 4) the attention gradients that store dq, dk and dv as BFloat16 (io16 16) */
 	int colsum_bf16 = 0;   /* (compiler 4) the column sums (VIS_COLSUM) that read a BFloat16 value as it is */
 	/* sources of a node that only order it after another (fuse_bf16_casts(): a reader of a cast that another node writes reads that node too, and ggml then runs it
@@ -8471,6 +8471,7 @@ void g_units(void *, const sk_program *p, int32_t *unit_of);   /* (below; step_w
 #ifdef SKEIN_GGML_CUDA_KERNELS
 static void fuse_bf16_casts(Plan *pl);
 static void fuse_gelu_colsum(Plan *pl);
+static void group_casts(Plan *pl);
 static void fuse_matmul_adds(Plan *pl);
 static void group_adamw(Plan *pl);
 #endif
@@ -8685,7 +8686,7 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 	}
 	tr.twins_stored();
 #ifdef SKEIN_GGML_CUDA_KERNELS
-	if (tr.cuda && pl->own_ops && !check) { fuse_matmul_adds(pl); fuse_bf16_casts(pl); fuse_gelu_colsum(pl); group_adamw(pl); }
+	if (tr.cuda && pl->own_ops && !check) { fuse_matmul_adds(pl); fuse_bf16_casts(pl); fuse_gelu_colsum(pl); group_adamw(pl); group_casts(pl); }
 #endif
 	if (pl->step_ws) {   /* (widen round 12) step_workspace(): per step, the most memory of values that are no step's results (copies, index conversions, a
 		                  * lowering's intermediates) alive while its nodes run, as ggml's allocator lays them out (the device's alignment; an operation
@@ -9244,6 +9245,54 @@ static void group_adamw(Plan *pl)
 			pl->mt_adamw[1]++;
 		}
 	}
+}
+
+/* (compiler 4) the BFloat16 copies of the run's Float32 inputs (an autocast step's weights, cast for its products: the chess step's 74) in
+ * launches of up to MT_MAX (VisOp::group), as torch's foreach kernels: each copy was a launch of a few microseconds' work. A group's nodes are
+ * moved together to the place of its first, which is valid as each reads an input of the run only (made before any node) and is read after
+ * its own place; the last runs the group's work, the others are filled. The same conversion (rounded to nearest even): the same bits */
+static void group_casts(Plan *pl)
+{
+	constexpr size_t MT_MAX = 48;   /* (vision.cu's) */
+	ggml_cgraph *gf = pl->gf;
+	const int n = ggml_graph_n_nodes(gf);
+	std::unordered_map<const void *, VisOp *> vo;
+	for (VisOp &x : pl->vis_ops) vo[&x] = &x;
+	auto vis = [&](const ggml_tensor *t) -> VisOp * { if (!own_op(t)) return nullptr; auto it = vo.find(custom_params(t).userdata); return it == vo.end() ? nullptr : it->second; };
+	auto base = [](const ggml_tensor *t) { while (t && t->view_src) t = t->view_src; return t; };
+	std::unordered_set<const ggml_tensor *> node;
+	for (int k = 0; k < n; k++) node.insert(ggml_graph_node(gf, k));
+	std::vector<ggml_tensor *> all;
+	for (int k = 0; k < n; k++) {
+		ggml_tensor *c = ggml_graph_node(gf, k);
+		VisOp *o = vis(c);
+		if (!o || o->kind != VIS_TO_BF16 || o->filled || !o->group.empty() || !c->src[0] || c->src[1]) continue;
+		const ggml_tensor *x = c->src[0], *b = base(x);
+		if (node.count(x) || node.count(b) || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || ggml_nelements(x) != o->N) continue;
+		all.push_back(c);
+	}
+	if (all.size() < 2) return;
+	std::unordered_map<const ggml_tensor *, ggml_tensor *> first;   /* (each member: its group's first node) */
+	for (size_t a = 0; a < all.size(); a += MT_MAX) {
+		std::vector<ggml_tensor *> gr(all.begin() + (long)a, all.begin() + (long)std::min(all.size(), a + MT_MAX));
+		if (gr.size() < 2) break;
+		VisOp *last = vis(gr.back());
+		last->group = gr;
+		for (ggml_tensor *u : gr) { last->group_ops.push_back(vis(u)); first[u] = gr.front(); }
+		for (size_t q = 0; q + 1 < gr.size(); q++) vis(gr[q])->filled = true;
+		pl->mt_casts[0] += (int)gr.size();
+		pl->mt_casts[1]++;
+	}
+	std::vector<ggml_tensor *> order;
+	order.reserve((size_t)n);
+	for (int k = 0; k < n; k++) {
+		ggml_tensor *t = ggml_graph_node(gf, k);
+		auto it = first.find(t);
+		if (it == first.end()) { order.push_back(t); continue; }
+		if (it->second != t) continue;   /* (placed with its group's first) */
+		for (const VisOp &x : pl->vis_ops) if (!x.group.empty() && x.group.front() == t) { for (ggml_tensor *u : x.group) order.push_back(u); break; }
+	}
+	for (int k = 0; k < n; k++) gf->nodes[k] = order[(size_t)k];   /* (each node once: a member at its group's first's place) */
 }
 
 static void fuse_matmul_adds(Plan *pl)
@@ -12493,7 +12542,7 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	snprintf(b, sizeof b, "\"conv2d_kernel\":\"%s\",\"conv_implicit\":%d,\"conv_staged\":%d,\"conv_bf16\":%d,\"matmul_views\":%d,\"matmul_bf16_weights\":%d,\"casts_fused\":%d,\"gelu_colsums\":%d,\"colsum_bf16\":%d,\"attn_grad_bf16\":%d,\"matmul_adds\":%d,\"epilogue_adds\":%d,\"adamw_scaled\":%d,\"widened_inputs\":%d,\"attn_bf16\":%d,\"attn_scaled\":%d,\"vision\":\"%d%d%d%d%d%d%d%d\",\"attn_decode\":%s,", pl->vis_conv_kind == 1 ? "gemm" : pl->vis_conv_kind == 2 ? "implicit" : "by shape",
 		pl->conv_implicit, pl->conv_staged, pl->conv_bf16, pl->matmul_views, pl->matmul_bf16_weights, pl->casts_fused, pl->gelu_colsums, pl->colsum_bf16, pl->attn_grad_bf16, pl->matmul_adds, pl->epilogue_adds, pl->adamw_scaled, pl->widened_inputs, pl->attn_bf16, pl->attn_scaled, pl->vis_conv, pl->vis_norm, pl->vis_up, pl->vis_attn, pl->vis_linear, pl->vis_attn_grad, pl->vis_ce, pl->vis_conv_grad, pl->attn_decode ? "true" : "false");
 	k += b;
-	snprintf(b, sizeof b, "\"multi_tensor\":{\"adamw\":[%d,%d],\"sumsq\":[%d,%d]},", pl->mt_adamw[0], pl->mt_adamw[1], pl->mt_sumsq[0], pl->mt_sumsq[1]);
+	snprintf(b, sizeof b, "\"multi_tensor\":{\"adamw\":[%d,%d],\"sumsq\":[%d,%d],\"to_bf16\":[%d,%d]},", pl->mt_adamw[0], pl->mt_adamw[1], pl->mt_sumsq[0], pl->mt_sumsq[1], pl->mt_casts[0], pl->mt_casts[1]);
 	k += b;
 	snprintf(b, sizeof b, "\"tanh\":\"%s\",\"slots\":\"%d%d\",\"add_norm\":%s,\"run_graph\":%s,\"map_lookups\":%s,", pl->tanh_own_used ? "own" : "ggml", pl->conv_slots, pl->gdn_slots, pl->add_norm ? "true" : "false", pl->run_graph ? "true" : "false", pl->map_lookups ? "true" : "false");
 	k += b;

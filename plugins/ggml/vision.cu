@@ -847,6 +847,21 @@ __device__ int mt_member(const unsigned *bfirst, int count)   /* (the tensor of 
 	while (lo < hi) { const int mid = (lo + hi + 1) / 2; if (bfirst[mid] <= blockIdx.x) lo = mid; else hi = mid - 1; }
 	return lo;
 }
+/* (compiler 4) up to MT_MAX conversions to BFloat16 in one launch (group_casts()), each element's as vis_to_bf16's: blocks of 1024 values of one
+ * tensor. The chess step's weights for its products were 74 launches of a few microseconds' work each */
+struct CastTab { const float *x[MT_MAX]; nv_bfloat16 *y[MT_MAX]; int64_t n[MT_MAX]; unsigned bfirst[MT_MAX + 1]; int count; };
+__global__ void __launch_bounds__(256) vis_to_bf16_multi(const CastTab a)
+{
+	const int k = mt_member(a.bfirst, a.count);
+	const float *x = a.x[k];
+	nv_bfloat16 *y = a.y[k];
+	const int64_t n = a.n[k], i = (int64_t)(blockIdx.x - a.bfirst[k]) * 1024 + threadIdx.x * 4;
+	if ((uintptr_t)x % 16 == 0 && (uintptr_t)y % 8 == 0 && i + 3 < n) {
+		const float4 v = *(const float4 *)(x + i);
+		nv_bfloat162 p[2] = { __floats2bfloat162_rn(v.x, v.y), __floats2bfloat162_rn(v.z, v.w) };
+		*(uint2 *)(y + i) = *(const uint2 *)p;
+	} else for (int64_t e = i; e < n && e < i + 4; e++) y[e] = __float2bfloat16(x[e]);
+}
 __global__ void __launch_bounds__(256) vis_adamw_multi(const AdamwTab a)
 {
 	const int k = mt_member(a.bfirst, a.count);
@@ -2351,6 +2366,21 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 	}
 	case VIS_TO_BF16: {
 		if (op->filled) { rc = 0; break; }   /* (its producer or another reader of the value wrote it: fuse_bf16_casts()) */
+		if (!op->group.empty()) {   /* (group_casts(): the group's conversions, this node's too) */
+			CastTab a = {};
+			unsigned nb = 0;
+			for (ggml_tensor *u : op->group) {
+				const int k = a.count++;
+				a.x[k] = (const float *)u->src[0]->data; a.y[k] = (nv_bfloat16 *)u->data;
+				a.n[k] = ggml_nelements(u);
+				a.bfirst[k] = nb;
+				nb += (unsigned)((a.n[k] + 1023) / 1024);
+			}
+			a.bfirst[a.count] = nb;
+			if (nb) vis_to_bf16_multi<<<nb, 256, 0, ctx->stream()>>>(a);
+			rc = 0;
+			break;
+		}
 		const float *x = (const float *)t->src[0]->data;
 		const int vec = (uintptr_t)x % 16 == 0 && (uintptr_t)t->data % 8 == 0;
 		const int64_t n = op->N, threads = vec ? (n + 3) / 4 : n;
