@@ -7386,7 +7386,9 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				ggml_tensor *r = ggml_custom_4d(g, op.io16 & 4 ? GGML_TYPE_BF16 : GGML_TYPE_F32, o->ne[0], o->ne[1], o->ne[2], o->ne[3], args, na, own_op_cpu, 1, &pl->vis_ops.back());
 				/* (the gradient reads the statistics the forward writes, a tensor of no operation: nothing made it run before the gradient, nor
 				 * run at all where nothing else reads y (y (dy - sum(y dy)) of one element was not 0: the statistics were never written). It
-				 * reads done, one value of y converted (a conversion: not a copy of a view): after the forward, y kept only until then) */
+				 * reads done, one value of y converted (a conversion: not a copy of a view), as a source that only orders (Plan::order_src):
+				 * after the forward, y kept only until then. The forward itself as that source, or one tensor [y | statistics] whose view the
+				 * gradient read, would hold y until the backward: the 1.96 GB of BFloat16 probabilities the recomputation saves at looks 12) */
 				if (rec) pl->sm_fw[(int32_t)i] = { x, m, sc, stt, ggml_cast(g, ggml_view_1d(g, r, 1, 0), r->type == GGML_TYPE_F32 ? GGML_TYPE_F16 : GGML_TYPE_F32), op };
 				v[i] = { r, s.dtype };
 				pl->softmax_fused += (m ? 1 : 0) + (sc ? 1 : 0) + (x->type == GGML_TYPE_BF16 ? 1 : 0) > 0;
@@ -7434,7 +7436,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				VisOp op;
 				op.kind = VIS_SOFTMAX_GRAD; op.C = y->ne[0]; op.N = ggml_nelements(y) / op.C;
 				ggml_tensor *args[6] = { dy, y, nullptr, nullptr, nullptr, nullptr };
-				int na = 2;
+				int na = 2, done_at = -1;
 				auto fw = pl->sm_fw.find(s.operands[1]);
 				if (fw != pl->sm_fw.end() && fw->second.op.N == op.N && fw->second.op.C == op.C && (int64_t)ggml_nelements(fw->second.x) == ggml_nelements(y)) {
 					/* (y recomputed: srcs dy, x, the mask, the scale, the statistics; the forward's layout) */
@@ -7445,7 +7447,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 					if (f.m) { op.sm_m = na; args[na++] = f.m; }
 					if (f.sc) { op.sm_s = na; args[na++] = f.sc; }
 					op.sm_st = na; args[na++] = f.st;
-					args[na++] = f.done;
+					done_at = na; args[na++] = f.done;
 					op.io16 = (f.x->type == GGML_TYPE_BF16 ? 1 : 0);
 					pl->softmax_recomputed++;
 				} else op.io16 = y->type == GGML_TYPE_BF16 ? 1 : 0;
@@ -7453,6 +7455,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				pl->vis_ops.push_back(op);
 				pl->own_ops = true;
 				v[i] = { ggml_custom_4d(g, s.dtype == SK_BFLOAT16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, y->ne[0], y->ne[1], y->ne[2], y->ne[3], args, na, own_op_cpu, 1, &pl->vis_ops.back()), s.dtype };
+				if (done_at >= 0) pl->order_src[v[i].t] |= 1u << done_at;   /* (done orders the gradient after the forward: no operand) */
 				return true;
 			}
 		}
