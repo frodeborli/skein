@@ -821,12 +821,23 @@ __global__ void vis_gelu(const void *x_, void *y_, int64_t n, bool tanh_form, in
  * and one that rounded the result: the chess model's looks layer, [12, 8192, 832] a layer, 6.4 ms of passes where torch.compile's one kernel
  * takes 1.15. A row of -inf only: NaN, as PyTorch's. y16: a BFloat16 copy of the result too (fuse_bf16_casts()); only: that copy alone */
 struct SmArgs { const void *x, *m; const float *s; void *y; nv_bfloat16 *y16; int64_t R, C, ne1, ne2, ms1, ms2, ms3; int io16, m16; bool only; float *st; const float *os; bool os16; };
+/* (compiler 4) the row a warp takes: where the mask is read again for every head (broadcast over x's dim 2, not over dim 1: an attention's
+ * mask per query, the same for its heads), a query's heads one after the other, so that its mask row is read from L2 and not from memory
+ * once a head. In order, the looks layer's [12, 8192, 832] scores read their Float32 mask [8192, 832] 12 times: 327 MB a pass, as much as
+ * the scores, the probabilities and dy together */
+__device__ __forceinline__ int64_t sm_row(int64_t t, const SmArgs &a)
+{
+	if (!a.m || a.ms2 != 0 || a.ms1 == 0 || a.ne2 < 2) return t;
+	const int64_t i2 = t % a.ne2, rest = t / a.ne2;
+	return rest % a.ne1 + a.ne1 * (i2 + a.ne2 * (rest / a.ne1));
+}
 __device__ __forceinline__ float sm_e(float v, float mx) { return v == -INFINITY ? 0.0f : expf(v - mx); }   /* (-inf: 0, also where the max is -inf) */
 __global__ void __launch_bounds__(256) vis_softmax(SmArgs a)
 {
 	const int lane = threadIdx.x & 31;
-	const int64_t r = (int64_t)blockIdx.x * 8 + (threadIdx.x >> 5);
-	if (r >= a.R) return;
+	const int64_t r0 = (int64_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+	if (r0 >= a.R) return;
+	const int64_t r = sm_row(r0, a);
 	const int64_t i1 = r % a.ne1, i2 = (r / a.ne1) % a.ne2, i3 = r / (a.ne1 * a.ne2), xo = r * a.C, mo = i1 * a.ms1 + i2 * a.ms2 + i3 * a.ms3;
 	const float s = a.s ? *a.s : 1.0f;
 	const bool x16 = a.io16 & 2;
@@ -876,8 +887,9 @@ __device__ __forceinline__ void sm_st8(void *p, bool bf, int64_t e, const float 
 template <int IT> __global__ void __launch_bounds__(256) vis_softmax_v(SmArgs a)
 {
 	const int lane = threadIdx.x & 31;
-	const int64_t r = (int64_t)blockIdx.x * 8 + (threadIdx.x >> 5);
-	if (r >= a.R) return;
+	const int64_t r0 = (int64_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+	if (r0 >= a.R) return;
+	const int64_t r = sm_row(r0, a);
 	const int64_t i1 = r % a.ne1, i2 = (r / a.ne1) % a.ne2, i3 = r / (a.ne1 * a.ne2), xo = r * a.C, mo = i1 * a.ms1 + i2 * a.ms2 + i3 * a.ms3;
 	const float s = a.s ? *a.s : 1.0f;
 	float v[IT][8], mx = -INFINITY;
@@ -916,8 +928,9 @@ template <int IT> __global__ void __launch_bounds__(256) vis_softmax_v(SmArgs a)
 template <int IT> __global__ void __launch_bounds__(256) vis_softmax_grad_v(const void *y, const void *dy, void *dx, int64_t R, int64_t C, int io16, SmArgs a)
 {
 	const int lane = threadIdx.x & 31;
-	const int64_t r = (int64_t)blockIdx.x * 8 + (threadIdx.x >> 5);
-	if (r >= R) return;
+	const int64_t r0 = (int64_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+	if (r0 >= R) return;
+	const int64_t r = sm_row(r0, a);
 	const int64_t o = r * C;
 	const int64_t i1 = r % a.ne1, i2 = (r / a.ne1) % a.ne2, i3 = r / (a.ne1 * a.ne2), mo = i1 * a.ms1 + i2 * a.ms2 + i3 * a.ms3;
 	const float s = a.s ? *a.s : 1.0f, mx = a.st ? a.st[2 * r] : 0.0f, inv = a.st ? a.st[2 * r + 1] : 0.0f;
@@ -955,8 +968,9 @@ template <int IT> __global__ void __launch_bounds__(256) vis_softmax_grad_v(cons
 __global__ void __launch_bounds__(256) vis_softmax_grad(const void *y, const void *dy, void *dx, int64_t R, int64_t C, int io16, SmArgs a)
 {
 	const int lane = threadIdx.x & 31;
-	const int64_t r = (int64_t)blockIdx.x * 8 + (threadIdx.x >> 5);
-	if (r >= R) return;
+	const int64_t r0 = (int64_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+	if (r0 >= R) return;
+	const int64_t r = sm_row(r0, a);
 	const int64_t o = r * C;
 	/* (a.st: y recomputed from x, the mask, the scale and the row's max and 1 / sum, as the forward made it) */
 	const int64_t i1 = r % a.ne1, i2 = (r / a.ne1) % a.ne2, i3 = r / (a.ne1 * a.ne2), mo = i1 * a.ms1 + i2 * a.ms2 + i3 * a.ms3;
