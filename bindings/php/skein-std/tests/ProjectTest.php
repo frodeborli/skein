@@ -694,8 +694,16 @@ t('project: models made for one device are arranged when the user allows it (loa
     foreach ($gq as $x) project_tokens($x, $prompt, 1);
     $budget = project_budget_for_pair(['chat' => project_card_held($q, $gpu[0], 'chat'), 'batch' => project_card_held($q, $gpu[0], 'batch')]);
     unset($gq, $q);
+    // (this test is about who is arranged, not about what the arrangement measures: swapping or the CPU was chosen by costs that differ by 10% (1.4 s a round
+    // swapping at the default link of 7 GB/s, 1.5 to 1.7 s on the CPU at the speed measured that time), and where the model sat then moved between runs.
+    // The estimates alone, from the fixed profile the sibling test uses: the swap at its link of 2.19 GB/s costs 4 s a round, the CPU 1.7 s)
+    $cache = project_fixed_profile($gpu[0]);
+    $envProfile = getenv('SKEIN_PROFILE');
+    putenv('SKEIN_PROFILE');
+    putenv('SKEIN_ARRANGE_MEASURED=0');
+    try {
     foreach (['per model', 'project-wide'] as $how) {
-        $p = $how === 'project-wide' ? new Project([$gpu[0] => ['budget' => $budget], 'ggml:ggml-cpu:0'], movable: true, prefer: 'speed') : new Project([$gpu[0] => ['budget' => $budget], 'ggml:ggml-cpu:0'], prefer: 'speed');
+        $p = $how === 'project-wide' ? new Project([$gpu[0] => ['budget' => $budget], 'ggml:ggml-cpu:0'], movable: true, prefer: 'speed', cache: $cache) : new Project([$gpu[0] => ['budget' => $budget], 'ggml:ggml-cpu:0'], prefer: 'speed', cache: $cache);
         $any = $how === 'project-wide' ? null : 'any';
         $g = ['chat' => new Skein\models\Generator($p->load($dirs['chat'], 'chat', 'interactive', devices: $any), 512, $opts),
               'batch' => new Skein\models\Generator($p->load($dirs['batch'], 'batch', 'background', devices: $any), 512, $opts)];
@@ -704,6 +712,12 @@ t('project: models made for one device are arranged when the user allows it (loa
         explain_consistent($p, $x, __LINE__ . '');
         check(str_contains($x, 'weights moved off a device 0 times') && preg_match("/'batch' \\(background, [^\\n]*ggml-cpu:0/", $x) === 1, "$how: not arranged:\n$x");
         unset($g, $p);
+    }
+    } finally {
+        putenv('SKEIN_ARRANGE_MEASURED');
+        putenv($envProfile === false ? 'SKEIN_PROFILE' : "SKEIN_PROFILE=$envProfile");
+        array_map('unlink', glob("$cache/*") ?: []);
+        @rmdir($cache);
     }
     // pinned (the default): they take turns on the card, and explain() says how to avoid it
     $p = new Project([$gpu[0] => ['budget' => $budget]], prefer: 'speed');
