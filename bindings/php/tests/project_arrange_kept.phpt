@@ -28,4 +28,4 @@ echo "c: ", preg_match("/its budget holds ('[a-z]'(, '[a-z]')*)/", $line('c'), $
 ?>
 --EXPECT--
 b: 1 'the rest'
-c: 'a'
+c: 'a', 'b'

@@ -297,7 +297,7 @@ struct sk_project {
 	 * the budget), Swap (the whole budget when it runs; explain() says what came of it) or None (1 byte). The rest is what commit() applies and what
 	 * a later arrangement keeps: the budget taken, what is still to place, the model's own memory there, the words */
 	enum class Place { None, Fit, Split, Swap };
-	struct Slot { Place how = Place::None; uint64_t cap = 1, take = 0, need = 0, ws = 0, work = 0; bool unused = false, kept = false; std::string reason, decision; };
+	struct Slot { Place how = Place::None; uint64_t cap = 1, take = 0, need = 0, ws = 0, work = 0; bool unused = false; std::string reason, decision; };
 	struct Arr { std::map<std::string, uint64_t> caps; std::map<std::string, Slot> slot; std::string why; double score = 0; };
 	/* everything arrange() reads: the members, the devices' caps, the hints, and per model in order what its runs changed (measured yet; the specialised program its estimate comes from) */
 	typedef std::tuple<std::vector<std::tuple<std::string, int, uint64_t>>, std::vector<std::pair<std::string, uint64_t>>, std::map<std::string, double>, std::vector<std::tuple<std::pair<std::string, int>, bool, uint64_t>>> ArrKey;
@@ -1441,7 +1441,7 @@ static void arrange(sk_project *p)
 	}
 	const char *per = any_hint ? "per round" : "per 256 runs of the project";
 	auto caps_json = [&](const std::map<std::string, uint64_t> &c) { std::string s; for (auto &x : c) if (x.second) s += (s.empty() ? "{\"" : ",\"") + esc(x.first) + "\":" + std::to_string(x.second); return s.empty() ? s : s + "}"; };
-	auto costed = [](const sk_project::Arr &a) { for (auto &x : a.slot) if (x.second.kept || x.second.how == sk_project::Place::Swap || !x.second.decision.empty()) return true; return false; };
+	auto costed = [](const sk_project::Arr &a) { for (auto &x : a.slot) if (x.second.how == sk_project::Place::Swap || !x.second.decision.empty()) return true; return false; };
 	auto shares_work = [&](const sk_project::Target &t) { BackendRec *be = backend_find(t.name.substr(0, t.name.find(':')).c_str()); return be && has_shared(be); };
 
 	/* what model m gets of device t, with `need` of it left to place and `caps` given on the devices before: Fit (what is left of it fits next to the
@@ -1504,7 +1504,6 @@ static void arrange(sk_project *p)
 		auto os = o != old.end() ? o->second.slot.find(t.phys) : std::map<std::string, sk_project::Slot>::const_iterator();
 		if (!m->hinted && !m->measured && o != old.end() && (costed(o->second) || m->ran_any) && os != o->second.slot.end()) {   /* (counted runs: once it has run, only its measured runs move it) */
 			s = os->second;   /* (its how says it chose swapping: the note of what came of it is made from this) */
-			s.kept = true;
 			if (s.cap >= cap_of[t.phys]) { s.take = l; s.need = 0; }   /* (swapped: the whole budget is its when it runs, nothing is arranged beside it) */
 			else if (s.cap > 1) { s.take = std::min<uint64_t>(l, s.cap); s.need = need - std::min(need, s.take); }
 			else { s.take = 0; s.need = need; }
@@ -1570,7 +1569,7 @@ static void arrange(sk_project *p)
 	auto commit = [&](const M *m, const sk_project::Target &t, const sk_project::Slot &s) {
 		uint64_t &l = left[t.phys];
 		if (l != UINT64_MAX) l -= s.take;
-		if (s.kept || (s.how != sk_project::Place::Fit && s.how != sk_project::Place::Split)) return;   /* (a kept slot holds nothing: as before) */
+		if (s.how != sk_project::Place::Fit && s.how != sk_project::Place::Split) return;
 		if (!ws_paid[t.phys]) ws_paid[t.phys] = s.ws;
 		if (shares_work(t) && s.work > work_max[t.phys]) work_max[t.phys] = s.work;
 		holders_of[t.phys].push_back(m->k.first);
