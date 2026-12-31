@@ -1417,7 +1417,7 @@ struct Plan {
 	int attn_fw_used = 0;   /* (compiler 4) attention gradients that read their forward's o and lse (VisOp::ag_fw) */
 	/* (compiler 4) a softmax step's plugin kernel whose gradient (softmax_grad of its result) recomputes y as torch.compile's backward does:
 	 * its operand's tensors (x, mask, scale), the rows' statistics it writes (st: max and 1 / sum a row) and its VisOp (the layout) */
-	struct SmFw { ggml_tensor *x, *m, *sc, *st; VisOp op; };
+	struct SmFw { ggml_tensor *x, *m, *sc, *st, *done; VisOp op; };   /* (done: a node after the forward, which the gradient reads: see SKOP_SOFTMAX) */
 	std::unordered_map<int32_t, SmFw> sm_fw;
 	int softmax_bf16_only = 0;   /* (compiler 4) of those, the softmaxes whose result is written in BFloat16 alone (its readers: casts to it and the gradient) */
 	int softmax_recomputed = 0;   /* (compiler 4) softmax gradients that recompute y from the scores and the rows' statistics */
@@ -7384,7 +7384,10 @@ bool Tr::named(uint32_t i, const sk_step &s)
 				pl->own_ops = true;
 				const ggml_tensor *o = O(0).t;
 				ggml_tensor *r = ggml_custom_4d(g, op.io16 & 4 ? GGML_TYPE_BF16 : GGML_TYPE_F32, o->ne[0], o->ne[1], o->ne[2], o->ne[3], args, na, own_op_cpu, 1, &pl->vis_ops.back());
-				if (rec) pl->sm_fw[(int32_t)i] = { x, m, sc, stt, op };
+				/* (the gradient reads the statistics the forward writes, a tensor of no operation: nothing made it run before the gradient, nor
+				 * run at all where nothing else reads y (y (dy - sum(y dy)) of one element was not 0: the statistics were never written). It
+				 * reads done, one value of y converted (a conversion: not a copy of a view): after the forward, y kept only until then) */
+				if (rec) pl->sm_fw[(int32_t)i] = { x, m, sc, stt, ggml_cast(g, ggml_view_1d(g, r, 1, 0), r->type == GGML_TYPE_F32 ? GGML_TYPE_F16 : GGML_TYPE_F32), op };
 				v[i] = { r, s.dtype };
 				pl->softmax_fused += (m ? 1 : 0) + (sc ? 1 : 0) + (x->type == GGML_TYPE_BF16 ? 1 : 0) > 0;
 				return true;
@@ -7430,7 +7433,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			if ((dy->type == GGML_TYPE_F32 || dy->type == GGML_TYPE_BF16) && (y->type == GGML_TYPE_F32 || y->type == GGML_TYPE_BF16) && ggml_are_same_shape(dy, y)) {
 				VisOp op;
 				op.kind = VIS_SOFTMAX_GRAD; op.C = y->ne[0]; op.N = ggml_nelements(y) / op.C;
-				ggml_tensor *args[5] = { dy, y, nullptr, nullptr, nullptr };
+				ggml_tensor *args[6] = { dy, y, nullptr, nullptr, nullptr, nullptr };
 				int na = 2;
 				auto fw = pl->sm_fw.find(s.operands[1]);
 				if (fw != pl->sm_fw.end() && fw->second.op.N == op.N && fw->second.op.C == op.C && (int64_t)ggml_nelements(fw->second.x) == ggml_nelements(y)) {
@@ -7442,6 +7445,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 					if (f.m) { op.sm_m = na; args[na++] = f.m; }
 					if (f.sc) { op.sm_s = na; args[na++] = f.sc; }
 					op.sm_st = na; args[na++] = f.st;
+					args[na++] = f.done;
 					op.io16 = (f.x->type == GGML_TYPE_BF16 ? 1 : 0);
 					pl->softmax_recomputed++;
 				} else op.io16 = y->type == GGML_TYPE_BF16 ? 1 : 0;

@@ -38,7 +38,26 @@ foreach ([false, true] as $made) {
     }
     printf("mask %s: the plugin's softmax %d, y recomputed %d, scores and dy kept in BFloat16 %d; %s\n", $made ? 'made in the step' : 'an input', $cnt('softmax_fused'), $cnt('softmax_recomputed'), $cnt('scores_bf16'), implode(', ', $out));
 }
+/* a softmax read by its gradient alone (a loss linear in y): the gradient's statistics are the forward's, which then must run, and before it.
+ * They were read unwritten: one element's y (dy - sum(y dy)) not 0, rows of 2 and 3 a hundredth of the reference's */
+foreach ([[1], [2], [3], [1, 1], [4, 1], [3, 5], [2, 7], [1, 33]] as $s) {
+    $x = new Input('x', DType::Float32, $s); $r = new Input('r', DType::Float32, $s);
+    $g = new Graph(['dx' => grad(new Sum(new Mul(new Softmax($x, -1), $r)), ['x' => $x])['x']]);
+    $n = array_product($s);
+    $vals = ['x' => T(DType::Float32, $s, array_map(fn($i) => sin($i * 0.7 + 0.3), range(0, $n - 1))), 'r' => T(DType::Float32, $s, array_map(fn($i) => cos($i * 1.3 + 0.1) * 0.77, range(0, $n - 1)))];
+    $got = $flat((new Skein\Project(backend: 'ggml', options: ['device' => 'ggml-cuda:0']))->compute($g, $vals)[0]); $want = $flat((new Skein\Project(backend: 'reference'))->compute($g, $vals)[0]);
+    $d = 0.0; foreach ($want as $i => $v) $d = max($d, abs($got[$i] - $v));
+    printf("y read by its gradient alone, %s: %s\n", json_encode($s), $n === 1 ? ($got[0] === 0.0 ? '0, as the reference' : "{$got[0]}, not 0") : ($d <= 1e-6 ? "the reference's" : "DIFFERENT by $d"));
+}
 ?>
 --EXPECT--
 mask an input: the plugin's softmax 1, y recomputed 1, scores and dy kept in BFloat16 2; dq within BFloat16's rounding, dv within BFloat16's rounding
 mask made in the step: the plugin's softmax 1, y recomputed 1, scores and dy kept in BFloat16 2; dq within BFloat16's rounding, dv within BFloat16's rounding
+y read by its gradient alone, [1]: 0, as the reference
+y read by its gradient alone, [2]: the reference's
+y read by its gradient alone, [3]: the reference's
+y read by its gradient alone, [1,1]: 0, as the reference
+y read by its gradient alone, [4,1]: the reference's
+y read by its gradient alone, [3,5]: the reference's
+y read by its gradient alone, [2,7]: the reference's
+y read by its gradient alone, [1,33]: the reference's
