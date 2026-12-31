@@ -11327,8 +11327,14 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 	}
 	if (!same && pairs_changed && !copied.empty()) {   /* (only for copies made nothing: the allocator is the device's
 		 * plans'; made again for a generator's state in place it laid the other plans out again on each turn, and a project's eviction test counted more) */
+		/* (compiler 4) measured with an allocator of its own: ggml_gallocr_reserve_n_size() frees a buffer the graph outgrows and leaves
+		 * it NULL, and the shared one, its layout now this graph's, then placed it in no memory at all (a segfault in
+		 * ggml_gallocr_alloc_graph(): skein-std's CNN trained with BF16 autocast, after its pooling and relu gradient were fused) */
 		size_t have = ggml_gallocr_get_buffer_size(pl->alloc->ga, 0), need = 0;
-		if (measure_values(pl->alloc->ga, pl->gf, nullptr, nullptr, &need) && have > need + std::max<size_t>(need / 4, (size_t)1 << 20)) {
+		ggml_gallocr_t mga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(pl->be));
+		const bool measured = mga && measure_values(mga, pl->gf, nullptr, nullptr, &need);
+		if (mga) ggml_gallocr_free(mga);
+		if (measured && have > need + std::max<size_t>(need / 4, (size_t)1 << 20)) {
 			ggml_gallocr_free(pl->alloc->ga);
 			pl->alloc->ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(pl->be));
 			if (getenv("SKEIN_PLACE_DEBUG") || getenv("SKEIN_GGML_MEMDUMP")) fprintf(stderr, "ggml: the graph's memory made again for results computed in their destinations: %.1f MiB, was %.1f MiB\n", need / 1048576.0, have / 1048576.0);
@@ -13499,7 +13505,8 @@ void g_units(void *, const sk_program *p, int32_t *unit_of)
 
 /* ggml_gallocr_reserve_n_size(), but false where ggml's allocator gives up (GGML_ASSERT "out of free blocks": it aborts the process). The
  * allocator only plans here (no memory is allocated) and starts every plan from scratch, so leaving it by longjmp from ggml's abort callback
- * leaves nothing behind */
+ * leaves nothing behind. But a buffer the graph outgrows is freed and left NULL, and the layout is this graph's: an allocator that is to place
+ * a graph after it is reserved again first (compile_back() does), or the measure is made with one of its own */
 thread_local jmp_buf *measure_jmp = nullptr;
 void measure_abort(const char *) { if (measure_jmp) longjmp(*measure_jmp, 1); }
 bool measure_values(ggml_gallocr_t ga, ggml_cgraph *gf, const int *nodes, const int *leafs, size_t *sizes)
