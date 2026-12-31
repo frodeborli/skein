@@ -2218,10 +2218,7 @@ namespace {
 bool fusable_op(const sk_expr *x)
 {
 	switch (x->op) {
-	case SKOP_RESHAPE: case SKOP_PERMUTE_DIMS: case SKOP_BROADCAST_TO: case SKOP_FLIP: case SKOP_CONTIGUOUS: case SKOP_CONCAT: case SKOP_TAKE: case SKOP_PAD: case SKOP_SLICE:
-	case SKOP_NEG: case SKOP_EXP: case SKOP_LOG: case SKOP_SQRT: case SKOP_SIN: case SKOP_COS: case SKOP_TANH: case SKOP_SIGMOID: case SKOP_RECIPROCAL: case SKOP_ERF:
-	case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_LESS: case SKOP_EQUAL: case SKOP_WHERE: case SKOP_CAST:
-	case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER: case SKOP_FMOD:   /* (compiler 4) of floats (integers: below): the generator's sk_fdiv. Left to the backend, ggml's
+	SKOP_CASES_UNARY_FLOAT case SKOP_RESHAPE: case SKOP_PERMUTE_DIMS: case SKOP_BROADCAST_TO: case SKOP_FLIP: case SKOP_CONTIGUOUS: case SKOP_CONCAT: case SKOP_TAKE: case SKOP_PAD: case SKOP_SLICE: case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_LESS: case SKOP_EQUAL: case SKOP_WHERE: case SKOP_CAST: case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER: case SKOP_FMOD:   /* (compiler 4) of floats (integers: below): the generator's sk_fdiv. Left to the backend, ggml's
 	                                                   * lowering is about 20 operations over the value (the chess step's board bits: 2.3 ms) */
 	case SKOP_SUM: case SKOP_MAX:
 	case SKOP_RMS_NORM: case SKOP_LAYER_NORM: case SKOP_SOFTMAX: case SKOP_SILU: case SKOP_GELU: case SKOP_SOFTPLUS: case SKOP_CLAMP:

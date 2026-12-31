@@ -112,6 +112,10 @@ typedef enum sk_program_op {
 	SKOP_COUNT
 } sk_program_op;
 #define SKOP_FIRST_NAMED SKOP_RMS_NORM
+/* the case labels of the ten float unary operations (one operand, one float result, a derivative that is float): written once here; every switch that
+ * classes them (the reference backend's evaluation, shape inference, grad, fusion, bf16 staging, the placement's and the plugins' lowering) takes
+ * these, so a new unary operation is added in one place. Used as `SKOP_CASES_UNARY_FLOAT case SKOP_ADD: ...` */
+#define SKOP_CASES_UNARY_FLOAT case SKOP_NEG: case SKOP_EXP: case SKOP_LOG: case SKOP_SQRT: case SKOP_SIN: case SKOP_COS: case SKOP_RECIPROCAL: case SKOP_TANH: case SKOP_ERF: case SKOP_SIGMOID:
 #define SKOP_IS_NAMED(op) ((op) >= SKOP_FIRST_NAMED && (op) < SKOP_COUNT)
 
 #define SK_DYN 1000          /* shape codes <= -SK_DYN: a dynamic dimension, the operand -v - SK_DYN */

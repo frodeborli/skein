@@ -435,8 +435,7 @@ sk_status apply(Args &A, int op, sk_expr **out, size_t nout)
 		return apply_named(A.ctx, op, es.data(), n, A.attrs, A.nattrs, out, nout);
 	}
 	switch (op) {
-	case SKOP_NEG: case SKOP_EXP: case SKOP_LOG: case SKOP_SQRT: case SKOP_SIN: case SKOP_RECIPROCAL: case SKOP_COS: case SKOP_TANH:
-	case SKOP_ERF: case SKOP_SIGMOID: case SKOP_CONTIGUOUS: case SKOP_SHAPE_OF: case SKOP_REAL: case SKOP_IMAG:
+	SKOP_CASES_UNARY_FLOAT case SKOP_CONTIGUOUS: case SKOP_SHAPE_OF: case SKOP_REAL: case SKOP_IMAG:
 		if (!need(1, 1)) return last_status();
 		r = build(A.ctx, op, ops.data(), 1, nullptr, 0, 0, -1);
 		break;

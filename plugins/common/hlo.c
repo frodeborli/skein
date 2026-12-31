@@ -1652,8 +1652,7 @@ static void step_op(T *c, int slot)
 		break;
 	}
 	case SKOP_UPDATE_SLICE: r = update_slice_step(c, s, OPV(0), OPV(1)); break;
-	case SKOP_NEG: case SKOP_EXP: case SKOP_LOG: case SKOP_SQRT: case SKOP_SIN: case SKOP_RECIPROCAL:
-	case SKOP_COS: case SKOP_TANH: case SKOP_ERF: case SKOP_SIGMOID:
+	SKOP_CASES_UNARY_FLOAT
 		r = unary_step(c, s, OPV(0)); break;
 	case SKOP_POW:
 		if (is_sint(s->dtype)) {   /* an integer to a negative power is an error (the reference backend's); XLA's integer power wraps as the reference does */

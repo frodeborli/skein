@@ -1355,8 +1355,7 @@ rv *eval_step(const sk_step *s, rv **ops, const sk_scalar *scalars)
 	case SKOP_SLICE: return do_slice(s, ops, s->noperands);
 	case SKOP_PAD: return do_pad(s, ops[0]);
 	case SKOP_UPDATE_SLICE: return do_update_slice(s, ops, s->noperands);
-	case SKOP_NEG: case SKOP_EXP: case SKOP_LOG: case SKOP_SQRT: case SKOP_SIN: case SKOP_RECIPROCAL:
-	case SKOP_COS: case SKOP_TANH: case SKOP_ERF: case SKOP_SIGMOID:
+	SKOP_CASES_UNARY_FLOAT
 		return do_unary(s->op, ops[0]);
 	case SKOP_CONCAT: return do_concat(s, ops, s->noperands);
 	case SKOP_WHERE: return do_where(ops[0], ops[1], ops[2]);

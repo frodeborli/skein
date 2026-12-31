@@ -2192,9 +2192,7 @@ struct Tr {
 				if (!same && !ones) return false;
 			}
 			return true;
-		case SKOP_BROADCAST_TO: case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_LESS: case SKOP_EQUAL:
-		case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER: case SKOP_FMOD: case SKOP_NEG: case SKOP_EXP: case SKOP_LOG: case SKOP_SQRT: case SKOP_SIN: case SKOP_COS: case SKOP_RECIPROCAL:
-		case SKOP_TANH: case SKOP_ERF: case SKOP_SIGMOID: case SKOP_WHERE:
+		SKOP_CASES_UNARY_FLOAT case SKOP_BROADCAST_TO: case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_LESS: case SKOP_EQUAL: case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER: case SKOP_FMOD: case SKOP_WHERE:
 			if (s.ndim <= 4) return false;
 			return true;   /* (an operand that does not tile the merged axes: broadcast first, bcast_nd()) */
 		default: return false;

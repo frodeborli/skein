@@ -430,8 +430,7 @@ bool infer(int op, const int64_t *iv, uint32_t niv, int adt, const Type *in, uin
 		out->weak = 0;
 		return true;
 	}
-	case SKOP_NEG: case SKOP_EXP: case SKOP_LOG: case SKOP_SQRT: case SKOP_SIN: case SKOP_RECIPROCAL:
-	case SKOP_COS: case SKOP_TANH: case SKOP_ERF: case SKOP_SIGMOID:
+	SKOP_CASES_UNARY_FLOAT
 		if (x->dtype >= 0) {
 			int k = kind_of(x->dtype);
 			bool real_only = op == SKOP_TANH || op == SKOP_ERF || op == SKOP_SIGMOID;   /* (cos of complex values: widen round 15, sin's gradient) */

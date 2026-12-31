@@ -592,8 +592,7 @@ static uint64_t bf16_staging(const pctx *c, const sk_step *s, uint32_t q)
 
 	if (s->kind != SK_STEP_OP || s->dtype != SK_BFLOAT16) return 0;
 	switch (s->op) {
-	case SKOP_NEG: case SKOP_EXP: case SKOP_LOG: case SKOP_SQRT: case SKOP_SIN: case SKOP_COS: case SKOP_RECIPROCAL: case SKOP_TANH: case SKOP_ERF: case SKOP_SIGMOID:
-	case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_WHERE: break;
+	SKOP_CASES_UNARY_FLOAT case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_WHERE: break;
 	default: if (!SKOP_IS_NAMED(s->op)) return 0;   /* (a named operation's kernel: silu, rms_norm ... the same) */
 	}
 	b = c->bytes_max[q];

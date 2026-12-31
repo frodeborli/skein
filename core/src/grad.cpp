@@ -91,7 +91,7 @@ const char *grad_contract(int op)
 	case SKOP_SLICE: return "placed back into zeros (other steps: scattered; their bounds static)";
 	case SKOP_PAD: return "the unpadded part";
 	case SKOP_UPDATE_SLICE: return "x: the gradient with the slice zeroed; values: the slice (the positions: none)";
-	case SKOP_NEG: case SKOP_EXP: case SKOP_LOG: case SKOP_SQRT: case SKOP_SIN: case SKOP_COS: case SKOP_RECIPROCAL: case SKOP_TANH: case SKOP_ERF: case SKOP_SIGMOID:
+	SKOP_CASES_UNARY_FLOAT
 		return "the derivative (float)";
 	case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: return "the partial derivatives, summed over broadcast axes (float)";
 	case SKOP_MAXIMUM: return "to the larger operand, to x on ties";
