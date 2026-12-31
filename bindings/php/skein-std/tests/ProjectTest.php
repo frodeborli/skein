@@ -670,6 +670,22 @@ t('project: arranging weighs the costs per round: a model that runs once per rou
     echo preg_replace('/^/m', '     | ', rtrim($x)), "\n";
     check(preg_match("/'encoder' \\(normal, 1 run per round \\(given\\)\\): [^\\n]*On ggml-cpu:0: about [^\\n]* more per round[^\\n]*Swapping: about [^\\n]*Chose swapping/", $x) === 1, "the encoder was not swapped, with the numbers:\n$x");
     check(str_contains($x, "moved 'chat'") && str_contains($x, "brought 'chat' back"), "the models were not swapped:\n$x");
+    // (cleanup 4) a swapped model that has run and is arranged again, with no hint of its own (the encoder runs once per round, as counted): the arrangement
+    // keeps its place and its why says "Chose swapping", and the note of what came of it ("So far ...") went missing with the kept swap, while the device
+    // section listed its runs
+    $q = new Project([$gpu[0] => ['budget' => $budget], 'ggml:ggml-cpu:0'], prefer: 'accuracy', cache: $cache);
+    $q->setRunsPerRound('chat', 30);
+    $chat2 = new Skein\models\Generator($q->load($dirs['chat'], 'chat', 'interactive'), 512, ['backend' => 'auto'] + $placed);
+    $enc2 = load($dirs['encoder'])->forward(512);
+    $q->add($enc2, name: 'encoder', backend: 'auto', options: $placed);
+    for ($round = 0; $round < 2; $round++) {
+        project_tokens($chat2, [9707, 11, 1879], 30);
+        $q->compute($enc2, $in, 'logits');
+    }
+    $q->setRunsPerRound('chat', 31);   // arranged again
+    $x2 = $q->explain();
+    explain_consistent($q, $x2, __LINE__ . '');
+    check(preg_match("/^  'encoder' \\(normal, [^\\n]*Chose swapping[^\\n]*So far /m", $x2) === 1, "the encoder's arranged line does not say what came of its swapping:\n$x2");
     } finally {
         putenv('SKEIN_ARRANGE_MEASURED');
         putenv($envProfile === false ? 'SKEIN_PROFILE' : "SKEIN_PROFILE=$envProfile");

@@ -1493,6 +1493,7 @@ static void arrange(sk_project *p)
 					if (oc->second >= cap_of[t.phys]) need = 0;
 					else if (oc->second > 1) { need -= std::min(need, std::min<uint64_t>(l, oc->second)); l -= std::min<uint64_t>(l, oc->second); }
 					why = o->second.why;
+					a.swap_on = o->second.swap_on;   /* (its why says it chose swapping: the note of what came of it is made from this) */
 					a.costed = true;
 					continue;
 				}
