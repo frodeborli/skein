@@ -22,7 +22,7 @@ function project_for(string $backend): Skein\Project
     if ($backend === 'reference') return Skein\internal\reference();
     if (str_starts_with($backend, 'pjrt-')) {   /* pjrt-cuda:0, or pjrt-cuda:0@high: the precision of the products */
         [$d, $prec] = explode('@', $backend . '@highest');
-        return new Skein\Project(backend: 'pjrt', options: ['device' => $d, 'precision' => $prec]);
+        return new Skein\Project(backend: 'pjrt', options: ['device' => $d, 'matmul_precision' => $prec]);
     }
     return new Skein\Project(backend: 'ggml', options: ['device' => $backend]);
 }

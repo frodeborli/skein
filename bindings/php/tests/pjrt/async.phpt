@@ -16,7 +16,7 @@ $x = new Input('x', DType::Float32, [$n, $n]);
 $y = $x;
 for ($i = 0; $i < 8; $i++) $y = new Tanh(new MatMul($y, $x));
 $g = new Graph(['y' => $y]);
-$pp = new Skein\Project(backend: 'pjrt', options: ['precision' => 'highest']);
+$pp = new Skein\Project(backend: 'pjrt', options: ['matmul_precision' => 'highest']);
 $sync = $pp->compute($g, ['x' => $a])[0]->to(CpuDevice::get())->buffer->toString();   /* (also the compile: a later run is timed) */
 
 /* the waiter gives the thread back (the fiber suspends with the job's stream) and the main loop resumes it when the stream is readable: other

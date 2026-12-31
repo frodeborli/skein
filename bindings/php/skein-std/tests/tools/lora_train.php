@@ -30,7 +30,7 @@ $loss = new CrossEntropy(new Slice($m->forward($T)->outputs['logits'], [[0, $T]]
 $opt = new AdamW($cfg['lr'], 0.9, 0.999, 1e-8, 0.0);
 $g = $opt->graph($loss, $lora->inputs);
 if ($backend === 'reference') $pr = new Skein\Project(backend: 'reference');
-elseif (str_starts_with($backend, 'pjrt-')) { [$d, $prec] = explode('@', $backend . '@highest'); $pr = new Skein\Project(backend: 'pjrt', options: ['device' => $d, 'precision' => $prec, 'cache' => getenv('SKEIN_PJRT_CACHE') !== '0']); }   /* (SKEIN_PJRT_CACHE=0: compile, not the disk cache) */
+elseif (str_starts_with($backend, 'pjrt-')) { [$d, $prec] = explode('@', $backend . '@highest'); $pr = new Skein\Project(backend: 'pjrt', options: ['device' => $d, 'matmul_precision' => $prec, 'cache' => getenv('SKEIN_PJRT_CACHE') !== '0']); }   /* (SKEIN_PJRT_CACHE=0: compile, not the disk cache) */
 else $pr = new Skein\Project(backend: 'ggml', options: ['device' => $backend]);
 $opt->project = $pr;
 

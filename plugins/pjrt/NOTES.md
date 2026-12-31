@@ -22,7 +22,7 @@ each is a class, `Op::Take` being `Skein\Take`; no function of that name exists 
   operation is claimed: XLA gets the decompositions and fuses them itself. 4-bit tensors are passed as their bytes and unpacked in the module (XLA's host
   layout of U4 is a byte per value). Every named operation is within its contract (tests/pjrt/named_ops.phpt); gradients within 1e-5 of the reference
   (tests/pjrt/grad.phpt).
-- Precision of the products: the StableHLO `precision_config` of every `dot_general` (option `precision`: `highest` default, `high`, `default`). XLA's
+- Precision of the products: the StableHLO `precision_config` of every `dot_general` (the project's `matmul_precision`: `medium` default, `high`, `highest`; the old option `precision` is gone). XLA's
   default on Ampere is TF32. On the tiny Llama's gradients: `highest` 7.4e-7 from PyTorch Float64 (as the reference backend), `default` 1.3e-3.
 - Executables: in memory by a hash of the module text, the plugin file and the device; on disk as serialized executables (`<cache dir>/pjrt/<key>.xla`).
   The LoRA step of Llama 3.2 1B (1.5 MB of StableHLO): compiled in 66 s (`highest`; 20 s at `default`), loaded from the disk cache in 0.4 s.

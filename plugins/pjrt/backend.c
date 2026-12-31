@@ -7,8 +7,8 @@
  * Programs are compiled with static shapes (one executable per input shape signature), cached in memory by the module text and the options, and
  * on disk as serialized executables (the host's cache directory, pjrt/<key>). Captured tensors that are read-only are uploaded once per plan.
  * Results are tensors in the device's memory (DLPack kDLExtDev, device id 200 + device); host tensors and our own device tensors are accepted as
- * inputs; transfer() and copy() move them. Backend options (new Project(backend: 'pjrt', options: [...])): device ("pjrt-cuda:0"), precision (legacy: the plan's matmul
- * precision, as the option matmul_precision: "highest", "high", "medium"), cache (false: no disk cache). */
+ * inputs; transfer() and copy() move them. Backend options (new Project(backend: 'pjrt', options: [...])): device ("pjrt-cuda:0"), cache (false: no disk cache), mesh ("2x2": SPMD);
+ * the matmul precision is the policy's matmul_precision ('highest', 'high', 'medium'), the same option key as for every backend. Any other key is an error. */
 #include "../common/hlo.h"
 #include "../common/json.h"
 #include "third_party/pjrt_c_api.h"
@@ -358,7 +358,6 @@ static exe_entry *exes;   /* the executables of every plan, by key (programs of 
 typedef struct {
 	const sk_program *p;
 	int dev;
-	char prec[64];
 	bool disk_cache;
 	hlo_module hm;
 	exe_entry *ee;
@@ -366,7 +365,7 @@ typedef struct {
 	PJRT_Buffer **sbuf;        /* per argument: the scalar of the last run on the device, and its value (most scalars never change: no upload) */
 	uint8_t (*sval)[8];
 	double compile_ms;
-	const char *precv;         /* the legacy option precision: every dot_general's precision config ("HIGHEST", ...); NULL: per product (mprec) */
+	const char *precv;         /* every dot_general's precision config ("HIGHEST", ...); NULL: per product (mprec) */
 	int32_t mprec;             /* the program's resolved matmul precision (sk_program.matmul_precision) */
 	bool det;                  /* the program's deterministic (sk_program.deterministic): XLA's deterministic ops */
 	/* donation: executables where results reuse the buffers of arguments (computeInto with a destination that is also an input), by the pattern */
@@ -582,14 +581,12 @@ static sk_status pj_compile(void *state, const sk_program *p, const char *const 
 	pl->p = p;
 	pl->disk_cache = true;
 	pl->dump_id = -1;
-	snprintf(pl->prec, sizeof pl->prec, "%s", getenv("SKEIN_PJRT_PRECISION") ? getenv("SKEIN_PJRT_PRECISION") : "");
 	char dev[64] = "";
 	for (size_t q = 0; q < noptions; q++) {
 		char key[64], tb[64];
 		skj *v = skj_parse(skj_option(options[q], key, sizeof key));
 		const char *t = skj_text(v, tb, sizeof tb);
 		if (!strcmp(key, "device") || !strcmp(key, "target")) snprintf(dev, sizeof dev, "%s", t);
-		else if (!strcmp(key, "precision")) snprintf(pl->prec, sizeof pl->prec, "%s", t);
 		else if (!strcmp(key, "cache")) pl->disk_cache = !(v->kind == SKJ_BOOL && !v->b);
 		else if (!strcmp(key, "mesh")) {   /* "4", "2x2": the sizes of the mesh's axes */
 			const char *q2 = t;
@@ -600,12 +597,8 @@ static sk_status pj_compile(void *state, const sk_program *p, const char *const 
 		skj_free(v);
 	}
 	if ((pl->dev = dev_by_name(dev)) < 0) { free(pl); return failf(SK_E_VALUE, "pjrt: no device '%s' (the plugin's: %s)", dev, ndev ? dnames[0] : "none"); }
-	/* the legacy option precision ('highest', 'high', 'medium'; 'default' or absent: the graph's matmul_precision): this plan's level of the
-	 * products that do not say their own, as the option matmul_precision */
-	sk_precision lp = SK_PRECISION_DEFAULT;
-	if (*pl->prec && sk_precision_parse(pl->prec, &lp) != SK_OK) { sk_status st = failf(SK_E_VALUE, "pjrt: the precision is 'highest', 'high', 'medium' or 'default', not '%s'", pl->prec); free(pl); return st; }
 	pl->precv = NULL;
-	pl->mprec = lp ? (int32_t)lp : p->matmul_precision > 0 ? p->matmul_precision : SK_MATMUL_PRECISION_DEFAULT;
+	pl->mprec = p->matmul_precision > 0 ? p->matmul_precision : SK_MATMUL_PRECISION_DEFAULT;
 	pl->det = p->deterministic > 0;
 	for (uint32_t i = 0; pl->nmesh && i < p->nsteps; i++) {   /* every split dimension divides evenly */
 		const int64_t *ax = hlo_shard_axes(&p->steps[i]);
@@ -1210,7 +1203,7 @@ SK_API sk_status skein_plugin_init(const sk_host_api *h, sk_register_backend_fn 
 	sk_backend b;
 	memset(&b, 0, sizeof b);
 	b.struct_size = sizeof b;
-	static const char *const option_keys[] = { "device", "target", "cache", "mesh", "precision", NULL };
+	static const char *const option_keys[] = { "device", "target", "cache", "mesh", NULL };
 	b.option_keys = option_keys;
 	b.name = "pjrt";
 	b.priority = 2;   /* (below the other backends: XLA is chosen by name, backend "pjrt") */
