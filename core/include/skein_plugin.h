@@ -524,6 +524,10 @@ typedef struct sk_backend {
 	 * the function libskein only compiles the plan. Errors as run()'s */
 	sk_status (*ready)(void *state, void *plan, const DLManagedTensorVersioned *const *params, const DLManagedTensorVersioned *const *inputs,
 	                   const sk_scalar *scalars, DLManagedTensorVersioned **outputs, int runs);
+	/* Optional (cleanup): the option keys compile() reads, NULL-terminated, the array static. A project's option no backend names (and libskein and
+	 * the policy do not read) is an error that names the key and the accepted ones, as an unexpected keyword is in PyTorch. NULL, or a struct too
+	 * small to hold it: the backend's options are not checked (a backend that forwards them, as the node's). */
+	const char *const *option_keys;
 } sk_backend;
 
 typedef struct sk_plan_memory {

@@ -56,7 +56,7 @@ echo get_debug_type($gi2->outputs['out']), ' ', S($gi2->compute([])[0]) === S($t
 // a Project with a backend
 $pb = new Skein\Project(backend: 'reference');
 echo get_debug_type($g), ' ', implode(',', array_keys($g->inputs)), ' ', json_encode(array_map('S', $pb->compute($g, ['x' => $tx, 'w' => $tw]))), ' ', json_encode(array_keys($g->withInputs(['w' => 2])->inputs)), ' ', json_encode(array_map('S', $pb->compute($g->withInputs(['w' => 2]), ['x' => $tx]))), "\n";
-echo E(fn() => new Skein\Project(backend: 'nope')), "\n", E(fn() => (new Skein\Project(backend: 'reference', options: ['threads' => 4]))->compute($g, ['x' => $tx, 'w' => $tw])[0]), "\n";
+echo E(fn() => new Skein\Project(backend: 'nope')), "\n", E(fn() => (new Skein\Project(backend: 'reference', options: ['matmul_precision' => 'highest']))->compute($g, ['x' => $tx, 'w' => $tw])[0]), "\n";
 echo json_encode(Skein\backends()['reference']), "\n";
 --EXPECTF--
 Float32[11.0,41.0] ["x","Tensor"] Skein\Tensor its numbers

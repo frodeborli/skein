@@ -1210,6 +1210,8 @@ SK_API sk_status skein_plugin_init(const sk_host_api *h, sk_register_backend_fn 
 	sk_backend b;
 	memset(&b, 0, sizeof b);
 	b.struct_size = sizeof b;
+	static const char *const option_keys[] = { "device", "target", "cache", "mesh", "precision", NULL };
+	b.option_keys = option_keys;
 	b.name = "pjrt";
 	b.priority = 2;   /* (below the other backends: XLA is chosen by name, backend "pjrt") */
 	b.flags = SK_BACKEND_STATIC_SHAPES | SK_BACKEND_CONST_PARAMS;   /* (CONST_PARAMS: the plan holds its captured tensors, which the upload cache relies on) */

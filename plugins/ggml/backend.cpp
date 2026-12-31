@@ -14142,6 +14142,8 @@ static sk_status plugin_init(const sk_host_api *h, sk_register_backend_fn reg)
 	memset(&b, 0, sizeof b);
 	b.struct_size = sizeof b;
 	b.name = "ggml";
+	static const char *const option_keys[] = { "add_delay_us", "add_norm", "attention_grad_kernel", "attention_kernel", "attention_length", "attn_decode", "awq_kernel", "awq_mmq_from", "awq_mv_rows", "batch_norm_kernel", "conv2d_grad_kernel", "conv2d_kernel", "conv_slots", "cross_entropy_kernel", "device", "exact_tanh", "f16_gemm_rows", "f16_sums", "gdn_slots", "graph_budget", "graph_test", "group_norm_kernel", "host_results", "in_place", "linear_kernel", "mmq_from", "mv16", "pass_delay_us", "pool_test", "q2s_rows", "q4k_mma", "q4k_mma_rows", "q4k_mma_sums", "q8k_direct", "quant_head", "quant_head_sigmas", "run_graph", "temp_test", "threads", "upsample_kernel", NULL };   /* (what compile() reads: a project's other keys are an error) */
+	b.option_keys = option_keys;
 	b.priority = 1;
 	b.flags = SK_BACKEND_STATIC_SHAPES | SK_BACKEND_CONST_PARAMS | SK_BACKEND_BOUNDED_SHAPES;   /* (compiler round 4: bounded programs once, at the bound) */
 	b.devices = g_devices;

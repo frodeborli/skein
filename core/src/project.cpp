@@ -1869,6 +1869,32 @@ bool is_policy_setting(const std::string &k)
 		|| k == "plan" || k == "replan";
 }
 
+/* A project's option no backend reads is an error (as PyTorch's unexpected keyword): a misspelled key, or one a backend has dropped, would
+ * otherwise run the plan under another setting than the one asked for. Accepted: the policy's settings, libskein's own options, and the keys the
+ * backend names (sk_backend.option_keys; all declaring backends' when none is named; a named backend that declares none is not checked) */
+std::string unknown_option(const std::map<std::string, std::string> &om, const std::string &be)
+{
+	static const char *const core_keys[] = { "device", "devices", "placement", "simulate", "async_min_ns", "profile", "lower", "lookup_tables", "tp_collectives",
+		"tp_test_delay_ms", "tp_test_delay_rank", "tp_test_fail_rank", "tp_test_late_rank", "tp_timeout_ms", "pins", "workload", "dimensions", "stage_options", "keep_apart", "project_caps", "project_cache" };
+	std::set<std::string> ok;
+	for (const char *k : core_keys) ok.insert(k);
+	for (const char *k : SETTING_KEYS) ok.insert(k);
+	for (size_t i = 0; i < backend_count(); i++) {
+		BackendRec *r = backend_at(i);
+		if (!be.empty() && r->name != be) continue;
+		const bool named = r->b.struct_size >= offsetof(sk_backend, option_keys) + sizeof r->b.option_keys && r->b.option_keys;
+		if (named) { for (const char *const *k = r->b.option_keys; *k; k++) ok.insert(*k); }
+		else if (r->name != "reference" && !be.empty()) return "";   /* (the backend named, and it names none: any key may be its own; when it is chosen by the project's devices, only the others' count) */
+	}
+	for (auto &e : om) {
+		if (ok.count(e.first) || !e.first.compare(0, 2, "__")) continue;
+		std::string all;
+		for (auto &k : ok) all += (all.empty() ? "" : ", ") + k;
+		return "Project: no option '" + e.first + "' for " + (be.empty() ? std::string("any backend") : "the backend '" + be + "'") + " (accepted: " + all + ")";
+	}
+	return "";
+}
+
 std::string trim(const std::string &s)
 {
 	size_t a = s.find_first_not_of(" \t\n\r"), b = s.find_last_not_of(" \t\n\r");
@@ -2373,6 +2399,7 @@ SK_API sk_status sk_project_graph(sk_project *p, const sk_graph *recipe_c, sk_gr
 				devs.clear();
 			}
 		}
+		{ std::string bad = unknown_option(om, be); if (!bad.empty()) return fail(SK_E_VALUE, "%s", bad.c_str()); }
 		std::vector<const char *> ov, dv;
 		for (auto &o : opts) ov.push_back(o.c_str());
 		for (auto &d : devs) dv.push_back(d.c_str());
