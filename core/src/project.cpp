@@ -47,8 +47,8 @@ struct Holder {
 	int rank = SK_RANK_NORMAL;
 	std::chrono::steady_clock::time_point used{};   /* its last lease */
 	std::chrono::steady_clock::time_point started{};   /* its last run's start: the lease granted and what it needed brought back */
-	std::chrono::steady_clock::time_point ended{};  /* the end of its last lease */
-	double gap = -1;                                /* seconds between the end of one of its runs and its next lease (a moving average; -1: none) */
+	std::optional<std::chrono::steady_clock::time_point> ended;   /* the end of its last lease (none yet) */
+	std::optional<double> gap;                      /* seconds between the end of one of its runs and its next lease (a moving average) */
 	int running = 0;
 	uint64_t runs = 0;
 	std::weak_ptr<Compiled> c;
@@ -905,18 +905,18 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 		if (sched)
 			for (auto &o : p->holders) {
 				bool mine_ = o.second.name == h.name && o.second.rank == rank;
-				if (o.first == g || o.second.running || o.second.ended == std::chrono::steady_clock::time_point{}) continue;
-				if (p->hold >= 0 ? o.second.rank < rank : (mine_ || o.second.rank <= rank || o.second.gap < 0)) continue;
+				if (o.first == g || o.second.running || !o.second.ended) continue;
+				if (p->hold >= 0 ? o.second.rank < rank : (mine_ || o.second.rank <= rank || !o.second.gap)) continue;
 				bool shares = false;
 				for (auto &r : o.second.rows) if (std::find(T.begin(), T.end(), turn_of(r.second)) != T.end()) shares = true;
 				if (!shares) continue;
-				double win = p->hold >= 0 ? p->hold : std::min(0.05, std::max(0.0005, 2 * o.second.gap));
-				auto until = o.second.ended + std::chrono::microseconds((int64_t)(win * 1e6));
+				double win = p->hold >= 0 ? p->hold : std::min(0.05, std::max(0.0005, 2 * *o.second.gap));
+				auto until = *o.second.ended + std::chrono::microseconds((int64_t)(win * 1e6));
 				if (now0 >= until) continue;
 				bool superseded = false;   /* (the device is kept for the model that ran there last: another model's lease since ends the window) */
 				for (auto &x : p->holders) {
 					if (x.second.name == o.second.name && x.second.rank == o.second.rank) continue;
-					if (x.second.used <= o.second.ended) continue;
+					if (x.second.used <= *o.second.ended) continue;
 					for (auto &r : x.second.rows) if (std::find(T.begin(), T.end(), turn_of(r.second)) != T.end()) superseded = true;
 				}
 				if (superseded) continue;
@@ -1023,10 +1023,10 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 		h.c = rp.c;
 		h.st = st;
 		h.used = Clock::now();
-		if (h.ended != Clock::time_point{}) {   /* its usual gap between runs (gaps of a second or more: it paused) */
-			double gp = std::chrono::duration<double>(requested - h.ended).count();
-			if (gp < 1) h.gap = h.gap < 0 ? gp : 0.7 * h.gap + 0.3 * gp;
-			else h.gap = -1;
+		if (h.ended) {   /* its usual gap between runs (gaps of a second or more: it paused) */
+			double gp = std::chrono::duration<double>(requested - *h.ended).count();
+			if (gp < 1) h.gap = h.gap ? 0.7 * *h.gap + 0.3 * gp : gp;
+			else h.gap.reset();
 		}
 		bool away = false;
 		if (check || sched) { for (auto &e : mine) if (!e.second.resident) away = true; h.rows = std::move(mine); h.ckey = rp.c; }
@@ -1209,7 +1209,7 @@ void lease_end(Lease &lease, const sk_graph *g)
 			it->second.ended = std::chrono::steady_clock::now();
 			if (lease.turn) {   /* (a turn: the lease is the run) */
 				auto &m = p->run_s[{ it->second.name, it->second.rank }];
-				double sec = std::chrono::duration<double>(it->second.ended - std::max(it->second.used, it->second.started)).count();   /* (the run, not bringing its weights back) */
+				double sec = std::chrono::duration<double>(*it->second.ended - std::max(it->second.used, it->second.started)).count();   /* (the run, not bringing its weights back) */
 				if (m.n >= 3) m.secs = m.n > 3 ? 0.8 * m.secs + 0.2 * sec : sec;   /* (the first runs of an arrangement left out: they bring weights in, warm caches) */
 				m.n++;
 			}
