@@ -550,16 +550,37 @@ t('project: two real models placed over the 3090 and the CPU, over the card\'s b
     try {
         $g = ['chat' => new Skein\models\Generator($p->load($dirs['chat'], 'chat', 'interactive'), 512, $placed),
               'batch' => new Skein\models\Generator($p->load($dirs['batch'], 'batch', 'background'), 512, $placed)];
-        for ($round = 0; $round < 3; $round++) foreach ($g as $n => $x) check(project_tokens($x, $prompt, 6) === $alone[$n], "round $round: $n gave other tokens");
+        // what the arrangement guards, counted from memory() and not read off explain()'s wording (which says "all of it", "3.11 GB of it ... 76 MB in host
+        // memory" or "up to 3.12 GB ... the rest (73 MB) on ggml-cpu:0" for the same arrangement: the chat's estimate is within 100 MB of its budget, and what
+        // the estimate says moves by that between runs): the chat's weights on the card, the batch's on the CPU, both resident after every round (a swap
+        // leaves the one that ran first moved off), and the bytes where they were after the first round
+        $where = function () use ($p, $gpu): array {
+            $w = [];
+            foreach ($p->memory()['graphs'] as $h) foreach ($h['memory'] as $dev => $m) {
+                $w[$h['name']][$dev]['bytes'] = ($w[$h['name']][$dev]['bytes'] ?? 0) + $m['weights'] + $m['state'];
+                $w[$h['name']][$dev]['resident'] = ($w[$h['name']][$dev]['resident'] ?? true) && (!$m['weights'] || $m['resident']);
+            }
+            return $w;
+        };
+        $card = "ggml:$gpu[0]"; $cpu = 'ggml:ggml-cpu:0'; $first = null;
+        for ($round = 0; $round < 3; $round++) {
+            foreach ($g as $n => $x) check(project_tokens($x, $prompt, 6) === $alone[$n], "round $round: $n gave other tokens");
+            $w = $where();
+            foreach ($w as $n => $devs) foreach ($devs as $dev => $d) check($d['resident'], "round $round: '$n' was moved off $dev: " . json_encode($w));
+            $chat = $w['chat'][$card]['bytes'] ?? 0; $chatCpu = $w['chat'][$cpu]['bytes'] ?? 0; $batch = $w['batch'][$card]['bytes'] ?? 0; $batchCpu = $w['batch'][$cpu]['bytes'] ?? 0;
+            check($chat > 0 && $chat >= 3 * $chatCpu, "round $round: the chat is not on the card: " . json_encode($w));
+            check($batchCpu > 0 && $batch * 10 <= $batchCpu, "round $round: the batch is not on the CPU: " . json_encode($w));
+            $first ??= $w;
+            check($w === $first, "round $round: the weights moved between turns: " . json_encode([$first, $w]));
+        }
         $x = $p->explain();
         explain_consistent($p, $x, __LINE__ . '');
         echo preg_replace('/^/m', '     | ', rtrim($x)), "\n";
         check(str_contains($x, 'at 2.19 GB/s, the device\'s link'), "the arrangement did not use the pinned profile (link 2.19 GB/s):\n$x");
         check(str_contains($x, 'weights moved off a device 0 times'), "models were moved on and off:\n$x");
-        // (compiler round 8) explain() says where the memory is: the chat is on the card but for the table it looks up in, which its
-        // placement has in host memory (474 MB; "all of it (2.63 GB) on ggml-cuda:0" named the card's part as the whole)
-        check(preg_match("/'chat' \\(interactive, [^\\n]*\\): (all of it \\([^)]*\\)|[0-9.]+ GB of it) on $gpu[0](, [0-9.]+ MB in host memory \\([^)]*\\))?$/m", $x) === 1, "the chat is not on the card:\n$x");
-        check(preg_match("/'batch' \\(background, [^\\n]*the rest \\([^)]*\\) on ggml-cpu:0[^\\n]*On ggml-cpu:0: about [^\\n]*Swapping: about [^\\n]*Chose ggml-cpu:0/", $x) === 1, "the background job is not on the CPU, with the numbers:\n$x");
+        // (explain() names the chat's card, in whichever of the three forms; the batch's numbers and its choice are the same in all of them)
+        check(preg_match("/'chat' \\(interactive, [^\\n]*: (all of it \\([^)]*\\)|[0-9.]+ GB of it|up to [0-9.]+ GB) on $gpu[0]/m", $x) === 1, "explain() does not put the chat on the card:\n$x");
+        check(preg_match("/'batch' \\(background, [^\\n]*On ggml-cpu:0: about [^\\n]*Swapping: about [^\\n]*Chose ggml-cpu:0/", $x) === 1, "explain() does not give the batch's numbers and its choice of the CPU:\n$x");
         check($p->memory()['refused'] === 0, 'refused');
     } finally {
         putenv('SKEIN_ARRANGE_MEASURED');
