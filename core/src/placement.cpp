@@ -2374,10 +2374,20 @@ static void measure_stages(PPlan *pl, bool after_run)
 
 /* (memory limits are guidance) after a run: a device with a cap (a user's, a project's budget) that the stages on it hold more than between runs (their weights, the
  * state that stays, and the backend's working memory it keeps allocated: ggml's one graph buffer per device) is let go of that working memory, so that it does not
- * stay over the cap; the next run allocates it again. A cap that even the weights and state exceed is refused when planned, not here */
+ * stay over the cap; the next run allocates it again. A cap that even the weights and state exceed is refused when planned, not here.
+ * (compiler 4) Only a cap: the host's (the process's memory limit) or one given for the device. A device without one was planned in what it had free then, which
+ * did not count what the caller held there already (a Trainer's weights and moments, written in place: they are the stage's state): its stages held more than
+ * that figure while within the device, and the graph buffer of Qwen3-0.6B's training step (8.5 GB) was given back after every run, made again at the next (203
+ * ms a step on the 3090) at other addresses, so that its CUDA graph was never replayed */
 static void release_over_cap(PPlan *pl)
 {
 	std::lock_guard<std::recursive_mutex> g(pl->mu);
+	auto cap_of = [&](const pl_target *t) -> uint64_t {
+		uint64_t c = 0;
+		for (size_t i = 0; i < pl->targets.size() && i < pl->caps.size(); i++) if (pl->targets[i].get() == t) c = pl->caps[i];
+		if (local_host(t)) { const uint64_t h = host_memory_cap(); if (h != UINT64_MAX && (!c || h < c)) c = h; }
+		return c;
+	};
 	std::map<const pl_target *, uint64_t> held;
 	for (uint32_t i = 0; i < pl->out.n && i < pl->stages.size(); i++) {
 		Stage *sg = pl->stages[i].get();
@@ -2392,8 +2402,9 @@ static void release_over_cap(PPlan *pl)
 		Stage *sg = pl->stages[i].get();
 		const pl_stage &ps = pl->out.st[i];
 		auto h = held.find(ps.dev);
-		if (h == held.end() || h->second <= ps.usable + ps.reused || !sg->plan || sg->be->b.struct_size < offsetof(sk_backend, release_working) + sizeof sg->be->b.release_working || !sg->be->b.release_working) continue;
-		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: %s holds %.2f GB, over its cap (%.2f GB): the working memory is given back\n", ps.dev->name, h->second / 1e9, ps.usable / 1e9);
+		const uint64_t cap = cap_of(ps.dev), lim = cap > ps.workspace ? cap - ps.workspace : 0;   /* (what the device may hold for these stages under it, as the plan's usable) */
+		if (!cap || h == held.end() || h->second <= lim + ps.reused || !sg->plan || sg->be->b.struct_size < offsetof(sk_backend, release_working) + sizeof sg->be->b.release_working || !sg->be->b.release_working) continue;
+		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "placement: %s holds %.2f GB, over its cap (%.2f GB): the working memory is given back\n", ps.dev->name, h->second / 1e9, lim / 1e9);
 		sg->be->b.release_working(sg->be->b.state, sg->plan);
 	}
 }

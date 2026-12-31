@@ -1364,6 +1364,9 @@ struct Plan {
 	bool ggml_graphs_off = false;           /* (round 91) ggml-cuda's own graphs are off for this plan's parts (its whole run is captured) */
 	bool ggml_short = false;                /* (ternary round 11) ggml-cuda's own graphs off for this run: the device has not the memory to make one (graph_room()) */
 	int64_t rg_captures = 0, rg_replays = 0;
+	int64_t rg_misses = 0;                  /* (compiler 4) runs whose key was not the last run's: a binding or a layout that changes each run is never replayed */
+	uint64_t rg_last = 0;
+	int64_t layouts = 0;                    /* (compiler 4) runs that laid the graph out in the device's shared buffer again (the first, after another plan's run, after the working memory was given back) */
 	int64_t graph_lets = 0;                 /* (ternary round 11) its run graphs let go for another plan's (graph_make_room()) */
 	uint64_t gg_key = 0; int gg_same = 0; int64_t mem_reads = 0;   /* (compiler round 3) the key of the last run given to ggml's own graphs, and the runs in a row it had (0, 1, 2 = ggml has its graph: no memory read) */
 	int64_t rg_fails = 0, graph_skips = 0;  /* (ternary round 11) instantiations of the run's graph that failed; runs made without a CUDA graph for want of memory */
@@ -1371,7 +1374,7 @@ struct Plan {
 	uint64_t graph_budget = 0;              /* (ternary round 11) option graph_budget=<bytes>: the run graphs a device holds at most (0: GRAPH_BUDGET) */
 	bool pool_test = false;                 /* (issue #6) option pool_test=1, a test hook, never a default: each run first asks ggml-cuda's pool of temporary memory for more than the device has free (what a server's decode step does when its pool must grow on a full card) */
 	int64_t graph_test = 0;                 /* (ternary round 11) option graph_test=<n>, a test hook, never a default: n > 0, the device memory free for a CUDA graph is
-	                                         * seen as at most n bytes; -1: every instantiation of the run's graph fails as out of memory */
+	                                         * seen as at most n bytes; -n: the instantiations of the run's graph from the n-th on fail as out of memory (-1: every one) */
 	int64_t io_ns = 0, all_ns = 0, nruns = 0;
 	int64_t delay_us = 0;                   /* (round 103) option pass_delay_us="<device>=<us>;...": a test hook, a slower device (each run of a plan on that device
 	                                         * computes this much longer; -1: every run fails, a device that breaks; -2: every compile runs out of memory); never a default */
@@ -10203,6 +10206,16 @@ ggml_status compute_part(Plan *pl, ggml_cgraph *part)
 constexpr uint64_t GRAPH_NODE_BYTES = 3072, GRAPH_BASE_BYTES = 2u << 20, GRAPH_BUDGET = 256u << 20;
 uint64_t graph_bytes(const Plan *pl) { return pl->gf ? GRAPH_BASE_BYTES + GRAPH_NODE_BYTES * (uint64_t)ggml_graph_n_nodes(pl->gf) : 0; }
 uint64_t graph_held(const Plan *pl) { return (uint64_t)pl->rg_exec.size() * graph_bytes(pl); }
+/* (compiler 4) the plan's run graphs off for good: the graphs it made are let go. Kept, they held their memory and counted against the device's
+ * budget (graph_held()), so that graph_make_room() let go of other plans' graphs for graphs never launched again */
+[[maybe_unused]] void rg_off(Plan *pl)
+{
+	pl->rg_ok = 0;
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	for (void *x : pl->rg_exec) if (x) skein_graph_free(x);
+#endif
+	pl->rg_exec.clear(); pl->rg_key.clear(); pl->rg_used.clear();
+}
 /* whether the device has the free memory to make a graph of the plan's run now */
 [[maybe_unused]] bool graph_room(Plan *pl)
 {
@@ -11206,6 +11219,7 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 	std::vector<ggml_tensor *> bound;
 	for (auto &r : restore) bound.push_back(r.first);
 	bool same = pl->allocated && bound == pl->last_bound && pl->alloc->last == pl;
+	if (!same) pl->layouts++;
 	const bool took_over = pl->alloc->last != pl;
 	pl->last_bound = bound;
 	pl->allocated = false;
@@ -11479,6 +11493,8 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 		pl->ggml_graphs_off = pl->rg_ok != 0 || pl->rg_fails > 0;   /* (op_prof: ggml's own graphs stay on, as its parts are single nodes now; ternary round 11: after a graph that failed, ggml's own would fail the same way) */
 		if (pl->rg_ok) {
 			const uint64_t key = run_key(pl->gf);
+			if (pl->rg_last && key != pl->rg_last) pl->rg_misses++;
+			pl->rg_last = key;
 			const int hit = pl->rg_find(key);
 			if (hit >= 0) {
 				done = skein_graph_launch(pl->be, pl->rg_exec[hit]) == 0;
@@ -11498,7 +11514,7 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 				if (used0 == UINT64_MAX) used0 = proc_used(pl->dev);   /* (cleanup 3: what making the graph takes, at any run) */
 				ggml_status cs = compute(true);
 				size_t took = 0;
-				skein_graph_fail_next = pl->graph_test == -1;
+				skein_graph_fail_next = pl->graph_test < 0 && pl->rg_captures + pl->rg_fails + 1 >= -pl->graph_test;
 				skein_graph_bytes_seen = tm ? &took : nullptr;
 				const int ce = skein_capture_end(pl->be, cs == GGML_STATUS_SUCCESS, &pl->rg_exec[q]);
 				skein_graph_bytes_seen = nullptr;
@@ -11510,9 +11526,9 @@ sk_status run_plan_raw(Plan *pl, const DLManagedTensorVersioned *const *inputs, 
 					if (ce == 2) {   /* (ternary round 11, issue #6) the device's memory ran out making it: the run computed directly, with no CUDA graph (ggml's
 						               * own would run out the same way, and ggml aborts the process then); captured again when there is room, three times at most */
 						pl->ggml_graphs_off = true;
-						if (++pl->rg_fails >= 3) { pl->rg_ok = 0; std::fill(pl->rg_key.begin(), pl->rg_key.end(), 0); }
+						if (++pl->rg_fails >= 3) rg_off(pl);
 					}
-					else { pl->rg_ok = 0; std::fill(pl->rg_key.begin(), pl->rg_key.end(), 0); pl->ggml_graphs_off = pl->rg_fails > 0; }   /* (computed directly below, from now on, with ggml's graphs) */
+					else { rg_off(pl); pl->ggml_graphs_off = pl->rg_fails > 0; }   /* (computed directly below, from now on, with ggml's graphs) */
 				}
 			} else { for (int z = 7; z > 0; z--) pl->rg_seen[z] = pl->rg_seen[z - 1]; pl->rg_seen[0] = key; }
 		}
@@ -13050,8 +13066,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	/* (compiler 4) the plans of counts made from a bound's (Plan::Bounded), and their CUDA graphs: captured, replayed */
 	long long cplans = 0, ccaps = 0, creps = 0;
 	if (pl->bounded) for (auto &kv : pl->bounded->at) { cplans++; ccaps += kv.second->rg_captures; creps += kv.second->rg_replays; }
-	snprintf(buf, n, "{\"nodes\":%d,\"computing_nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"elementwise_nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"temp_bytes\":%" PRIu64 ",\"temp_fixed_bytes\":%" PRIu64 ",\"temporaries\":%lld,\"fixed_bytes\":%lld,\"held_bytes\":%" PRIu64 ",\"run_graph_exec_bytes\":%" PRIu64 ",\"run_graph_held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_count_plans\":%lld,\"run_count_graph_captures\":%lld,\"run_count_graph_replays\":%lld,\"run_graph_fails\":%lld,\"run_graph_skips\":%lld,\"run_graph_lets\":%lld,\"run_memory_reads\":%lld,\"run_ggml_graphs_off\":%s,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"weights_refilled\":%" PRIu64 ",\"gen_kernels\":%d,\"gen_fused\":%d,\"gen_split\":%d,\"gen_result_nodes\":%d}", nodes, computing, concats, view_copies, elementwise, own, parts, pl->compute_bytes, vis_scratch(pl), pl->temp_bytes, pl->temp_fixed, plan_temps(pl) == UINT64_MAX ? -1LL : (long long)plan_temps(pl), devs[pl->dev].fixed == UINT64_MAX ? -1LL : (long long)devs[pl->dev].fixed, plan_need(pl) - plan_values(pl), devs[pl->dev].cuda ? graph_bytes(pl) : (uint64_t)0, graph_held(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
-		(long long)pl->rg_captures, (long long)pl->rg_replays, cplans, ccaps, creps, (long long)pl->rg_fails, (long long)pl->graph_skips, (long long)pl->graph_lets, (long long)pl->mem_reads, pl->ggml_graphs_off || pl->ggml_short ? "true" : "false", (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->refilled, pl->gen_kernels, pl->gen_fused, pl->gen_split, pl->gen_result_nodes);
+	snprintf(buf, n, "{\"nodes\":%d,\"computing_nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"elementwise_nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"temp_bytes\":%" PRIu64 ",\"temp_fixed_bytes\":%" PRIu64 ",\"temporaries\":%lld,\"fixed_bytes\":%lld,\"held_bytes\":%" PRIu64 ",\"run_graph_exec_bytes\":%" PRIu64 ",\"run_graph_held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_graph_misses\":%lld,\"run_layouts\":%lld,\"run_count_plans\":%lld,\"run_count_graph_captures\":%lld,\"run_count_graph_replays\":%lld,\"run_graph_fails\":%lld,\"run_graph_skips\":%lld,\"run_graph_lets\":%lld,\"run_memory_reads\":%lld,\"run_ggml_graphs_off\":%s,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"weights_refilled\":%" PRIu64 ",\"gen_kernels\":%d,\"gen_fused\":%d,\"gen_split\":%d,\"gen_result_nodes\":%d}", nodes, computing, concats, view_copies, elementwise, own, parts, pl->compute_bytes, vis_scratch(pl), pl->temp_bytes, pl->temp_fixed, plan_temps(pl) == UINT64_MAX ? -1LL : (long long)plan_temps(pl), devs[pl->dev].fixed == UINT64_MAX ? -1LL : (long long)devs[pl->dev].fixed, plan_need(pl) - plan_values(pl), devs[pl->dev].cuda ? graph_bytes(pl) : (uint64_t)0, graph_held(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
+		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->rg_misses, (long long)pl->layouts, cplans, ccaps, creps, (long long)pl->rg_fails, (long long)pl->graph_skips, (long long)pl->graph_lets, (long long)pl->mem_reads, pl->ggml_graphs_off || pl->ggml_short ? "true" : "false", (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->refilled, pl->gen_kernels, pl->gen_fused, pl->gen_split, pl->gen_result_nodes);
 	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
 	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */
 	std::string k = "\"kernels\":{\"mmq_from\":{";
