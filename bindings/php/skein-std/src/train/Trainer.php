@@ -68,8 +68,11 @@ final class Trainer
     public readonly \Skein\Project $project;
     /** the inputs of the last step (placement() plans for them) */
     private array $lastInputs = [];
-    /** @var array<int, true> the graphs (by object id) whose optimizer state was put where their plan reads it: settle() */
-    private array $settled = [];
+    /** @var \WeakMap<Graph, true> the graphs whose optimizer state was put where their plan reads it: settle() (an object id is reused once its graph is gone) */
+    private \WeakMap $settled;
+    /** the graph the last step ran (placement() and save() describe it) and its key in $graphs */
+    private ?Graph $lastGraph = null;
+    private ?string $lastKey = null;
     /** per batch shape: why activation checkpointing is on or off (a line of placement()'s 'explain'), when it was decided by the plan */
     private array $checkpointWhy = [];
 
@@ -93,6 +96,7 @@ final class Trainer
         public readonly ?bool $checkpointLayers = null, ?\Skein\Project $project = null, private array $settings = [])
     {
         $this->project = $project ?? \Skein\Project::default();
+        $this->settled = new \WeakMap();
         $this->optimizer->project = $this->project;
         [$this->backend, $this->options, $measure] = self::target($devices, $backend, $options);
         if ($precision !== null) [$this->precision, $this->precisionWhy] = [$precision, "Training precision: {$precision->name} (given)."];
@@ -169,6 +173,8 @@ final class Trainer
             throw new \RuntimeException("The training step does not fit the devices: {$e->getMessage()} To make it fit: $smaller, $ck, or another device (or a larger memory cap for one)", 0, $e);
         }
         $this->lastInputs = array_intersect_key($all, $g->inputs);
+        $this->lastGraph = $g;
+        $this->lastKey = array_search($g, $this->graphs, true);
         $this->steps++;
         return $this->lastLoss;
     }
@@ -181,8 +187,8 @@ final class Trainer
      */
     private function settle(Graph $g, array $values, array $all): bool
     {
-        if (isset($this->settled[$id = spl_object_id($g)]) || $this->backend !== 'auto' || count($this->options['devices'] ?? []) < 2) return false;
-        $this->settled[$id] = true;
+        if (isset($this->settled[$g]) || $this->backend !== 'auto' || count($this->options['devices'] ?? []) < 2) return false;
+        $this->settled[$g] = true;
         $also = [];
         foreach ($this->buffers as $n => $p) if (isset($g->outputs["update.$n"])) $also["update.$n"] = $p->value;
         $plan = $this->project->placement($g, array_intersect_key($all, $g->inputs), $this->optimizer->destinations($g, $values, $this->state, $also));
@@ -337,10 +343,10 @@ final class Trainer
      */
     public function placement(): array
     {
-        $g = end($this->graphs) ?: throw new \LogicException('No step has run yet: the plan is made at the first step');
+        $g = $this->lastGraph ?? throw new \LogicException('No step has run yet: the plan is made at the first step');
         $p = $this->project->placement($g, $this->lastInputs);
         $p['explain'][] = $this->precisionWhy;
-        if (isset($this->checkpointWhy[key($this->graphs)])) $p['explain'][] = $this->checkpointWhy[key($this->graphs)];
+        if (isset($this->checkpointWhy[$this->lastKey])) $p['explain'][] = $this->checkpointWhy[$this->lastKey];
         return $p;
     }
 
@@ -375,7 +381,7 @@ final class Trainer
         if (!is_dir($dir) && !mkdir($dir, 0777, true)) throw new \RuntimeException("Cannot make the directory $dir");
         $meta = ['trainer.precision' => $this->precision->name] + ($this->model instanceof CausalLM ? ['trainer.model' => (string)$this->model->source] : []);
         if ($this->lossScaler) $meta += ['trainer.loss_scale' => (string)$this->lossScaler->scale, 'trainer.loss_scale_skipped' => (string)$this->lossScaler->skipped];
-        $g = end($this->graphs) ?: null;
+        $g = $this->lastGraph;
         $buffers = [];
         foreach ($this->buffers as $k => $p) $buffers["buffer.$k"] = $p->value;
         $plans = $g ? ($this->project->stats($g)['plans'] ?? []) : [];

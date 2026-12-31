@@ -446,3 +446,23 @@ t('Optimizer::destinations: the parameters\' destinations are made once for the 
     $t->step($data)->value;
     check($new->toArray() !== $after && $old->toArray() === $before, 'and the next step too');
 });
+
+// (cleanup 4) placement() and save() describe the graph the last step ran, not the last one made: two batch shapes alternating left the plan of the
+// other shape beside the inputs of this one
+t('Trainer: placement() after steps of two batch shapes is the plan of the shape that ran last', function () {
+    $make = function () {
+        $rng = new Skein\train\Rng(seed: 7);
+        $l1 = new Skein\nn\Linear(2, 16, 'points', rng: $rng, name: 'l1');
+        return new Skein\nn\Linear(16, 2, new Tanh($l1), rng: $rng, name: 'l2');
+    };
+    $loss = fn($scores, $b) => new CrossEntropy($scores, $b['labels']);
+    $big = Skein\data\two_moons(n: 64, noise: 0.1, seed: 1);
+    $small = Skein\data\two_moons(n: 32, noise: 0.1, seed: 2);
+    $a = new Trainer($make(), loss: $loss, optimizer: new AdamW(lr: 0.05), backend: 'reference', project: P());
+    foreach ([$big, $small, $big] as $b) $a->step($b);
+    $b = new Trainer($make(), loss: $loss, optimizer: new AdamW(lr: 0.05), backend: 'reference', project: P());
+    $b->step($big);
+    $shape = fn(array $p) => json_encode(array_map(fn($s) => [$s['target'], $s['state'], $s['activations']], $p['stages']));
+    $pa = $a->placement(); $pb = $b->placement();
+    check($shape($pa) === $shape($pb) && count($pa['stages']) === count($pb['stages']), "after big, small, big the plan is not the big one's:\n" . json_encode([$pa, $pb]));
+});
