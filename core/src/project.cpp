@@ -835,6 +835,8 @@ void move_state(sk_project *p, const StateMove &m, const std::string &phys, cons
 } // namespace
 
 namespace sk {
+
+static void arrange(sk_project *p);   /* (below) */
 std::string project_graph_name(const sk_graph *g) { return graph_name(g); }   /* (for the compile hint: graph_name is in this file's unnamed namespace) */
 
 void (*lease_wake)(void *job) = nullptr;
@@ -1079,6 +1081,7 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 				p->waiting.erase(me);
 			}
 		}
+		const bool new_plan = h.ckey != rp.c.get();
 		h.c = rp.c;
 		h.st = st;
 		h.used = std::chrono::steady_clock::now();
@@ -1090,6 +1093,7 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 		bool away = false;
 		if (check || sched) { for (auto &e : mine) if (!e.second.resident) away = true; h.rows = std::move(mine); h.ckey = rp.c.get(); h.fresh = true; }
 		else if (h.ckey != rp.c.get()) { h.fresh = false; h.ckey = rp.c.get(); }
+		if (new_plan) arrange(p);   /* (a graph of it has a plan now: its specialised program is what the arrangement estimates from) */
 		h.running++;
 		h.runs++;
 		p->leases++;
@@ -1336,7 +1340,7 @@ static std::string secs_words(double s) { char b[32]; snprintf(b, sizeof b, s < 
  * device's link), times how often it follows another model there per round. */
 static void arrange(sk_project *p)
 {
-	struct M { std::pair<std::string, int> k; uint64_t size = 0, moved = 0, seq = 0; double score = 0, runs = 0, swaps = 0; bool hinted = false, measured = false, ran_any = false; std::vector<sk_project::Target> ts; const sk_project::Member *mem = nullptr; std::shared_ptr<Prog> ran; };
+	struct M { std::pair<std::string, int> k; uint64_t size = 0, moved = 0, seq = 0; double score = 0, runs = 0, swaps = 0; bool hinted = false, measured = false, ran_any = false; std::vector<sk_project::Target> ts; const sk_project::Member *mem = nullptr; std::shared_ptr<Prog> ran; uint64_t ran_est = 0, ran_seq = 0; };
 	std::map<std::pair<std::string, int>, M> ms;
 	uint64_t now = p->leases;
 	bool any_hint = false;
@@ -1350,11 +1354,14 @@ static void arrange(sk_project *p)
 		M &m = ms[k];
 		if (m.ts.empty()) { m.k = k; m.seq = e.second.seq; m.ts = e.second.ts; }
 		m.seq = std::min(m.seq, e.second.seq);
-		if (e.second.prog && (!m.mem || e.second.est > m.mem->est)) m.mem = &e.second;
+		if (e.second.prog && (!m.mem || e.second.est > m.mem->est || (e.second.est == m.mem->est && e.second.seq < m.mem->seq))) m.mem = &e.second;
 		{   /* the program it last ran (specialised to its inputs' shapes: what the placement planned) in place of its bound's */
 			auto h = p->holders.find(e.first);
 			std::shared_ptr<Compiled> c = h != p->holders.end() ? h->second.c.lock() : nullptr;
-			if (c && c->be == &placer_rec && c->prog) m.ran = c->prog;
+			/* (members are kept by address, and the last of them in that order was taken: the arrangement estimated by whichever graph of the model the
+			 * allocator put last, a Generator's prompt piece or its decode step, which differ in working memory by tens of MB. The largest estimate,
+			 * the earliest made among equals) */
+			if (c && c->be == &placer_rec && c->prog && (!m.ran || e.second.est > m.ran_est || (e.second.est == m.ran_est && e.second.seq < m.ran_seq))) { m.ran = c->prog; m.ran_est = e.second.est; m.ran_seq = e.second.seq; }
 		}
 		uint64_t size = e.second.est, moved = e.second.est;
 		auto h = p->holders.find(e.first);   /* measured: what its plan holds over all its devices */
@@ -1395,7 +1402,7 @@ static void arrange(sk_project *p)
 	std::string key;
 	for (auto &e : p->members) key += e.second.name + "|" + std::to_string(e.second.rank) + ";";
 	for (auto &d : p->devs) key += d.phys + "=" + std::to_string(p->cap(d.phys)) + ";";
-	for (M *m : v) key += "#" + m->k.first + "|" + std::to_string(m->k.second) + (m->measured ? "+" : "");   /* (once a model's runs are measured: arranged again with them, once) */
+	for (M *m : v) key += "#" + m->k.first + "|" + std::to_string(m->k.second) + (m->measured ? "+" : "") + (m->ran ? "r" + std::to_string(m->ran_est) : "");   /* (once a model's runs are measured: arranged again with them, once; once a graph of it has run: its specialised program is a closer estimate than the bound's) */
 	if (key == p->arr_key) return;   /* (nothing changed: the caps stay, and the plans with them) */
 	auto old = p->arr;
 	p->arr_key = key;
@@ -1490,7 +1497,7 @@ static void arrange(sk_project *p)
 				auto oc = o != old.end() ? o->second.caps.find(t.phys) : std::map<std::string, uint64_t>::const_iterator();
 				if (!m->hinted && !m->measured && o != old.end() && (o->second.costed || m->ran_any) && oc != o->second.caps.end()) {   /* (counted runs: once it has run, only its measured runs move it) */
 					a.caps[t.phys] = oc->second;
-					if (oc->second >= cap_of[t.phys]) need = 0;
+					if (oc->second >= cap_of[t.phys]) { need = 0; if (l != UINT64_MAX) l = 0; }   /* (swapped: the whole budget is its when it runs, nothing is arranged beside it) */
 					else if (oc->second > 1) { need -= std::min(need, std::min<uint64_t>(l, oc->second)); l -= std::min<uint64_t>(l, oc->second); }
 					why = o->second.why;
 					a.swap_on = o->second.swap_on;   /* (its why says it chose swapping: the note of what came of it is made from this) */
@@ -1541,6 +1548,7 @@ static void arrange(sk_project *p)
 				why += (why.empty() ? "" : "; ") + std::string(nb);
 				a.costed = true;
 				need = 0;
+				if (l != UINT64_MAX) l = 0;   /* (it gets the whole budget when it runs: the models after it are arranged beside nothing here. Before, they were given what the swap evicts them from: the batch got the card, and the interactive model was moved off it each turn) */
 				continue;
 			}
 			a.caps[t.phys] = share > 1 ? share + credit() : share;
