@@ -51,11 +51,12 @@ struct Holder {
 	int running = 0;
 	uint64_t runs = 0;
 	std::weak_ptr<Compiled> c;
-	const Compiled *ckey = nullptr;            /* the plan its rows were made from */
+	std::weak_ptr<Compiled> ckey;              /* the plan its rows were made from (compared by its control block, which no other plan can reuse while this holds it: a raw address was reused by a later plan) */
 	std::vector<StateRef> st;
 	Rows rows;
-	bool fresh = false;
 };
+
+static bool same_plan_as(const std::weak_ptr<Compiled> &a, const std::shared_ptr<Compiled> &b) { return !a.owner_before(b) && !b.owner_before(a); }
 
 /* a device of a backend by its name (or "cuda:0" for "ggml-cuda:0"): its physical id and memory; false: none */
 bool find_device(BackendRec *be, const std::string &name, std::string *dev, std::string *phys, uint64_t *total)
@@ -525,8 +526,7 @@ void refresh(sk_project *p)
 		auto it = p->holders.find(todo[i].first);
 		if (it == p->holders.end() || it->second.c.lock() != todo[i].second.first) continue;
 		it->second.rows = std::move(made[i]);
-		it->second.ckey = todo[i].second.first.get();
-		it->second.fresh = true;
+		it->second.ckey = todo[i].second.first;
 	}
 }
 
@@ -576,8 +576,10 @@ Held held_on(sk_project *p, const std::string &phys, const sk_graph *self)
 			} else w.resident = false;
 			for (auto &s : r.st) if (!h.st.count(s.first) && !p->st_away.count(s.first)) { h.st[s.first] = s.second; h.state += s.second; w.state += s.second; }
 			if (r.placed) { h.state += r.state; w.state += r.state; }
-			h.working = std::max(h.working, r.working);
-			w.working = std::max(w.working, r.working);
+			if (!e.second.c.expired()) {   /* (working memory is its plan's: a plan that is gone holds none, whatever its rows said when they were made) */
+				h.working = std::max(h.working, r.working);
+				w.working = std::max(w.working, r.working);
+			}
 		}
 	}
 	return h;
@@ -1081,7 +1083,7 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 				p->waiting.erase(me);
 			}
 		}
-		const bool new_plan = h.ckey != rp.c.get();
+		const bool new_plan = !same_plan_as(h.ckey, rp.c);
 		h.c = rp.c;
 		h.st = st;
 		h.used = std::chrono::steady_clock::now();
@@ -1091,8 +1093,8 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 			else h.gap = -1;
 		}
 		bool away = false;
-		if (check || sched) { for (auto &e : mine) if (!e.second.resident) away = true; h.rows = std::move(mine); h.ckey = rp.c.get(); h.fresh = true; }
-		else if (h.ckey != rp.c.get()) { h.fresh = false; h.ckey = rp.c.get(); }
+		if (check || sched) { for (auto &e : mine) if (!e.second.resident) away = true; h.rows = std::move(mine); h.ckey = rp.c; }
+		else if (new_plan) h.ckey = rp.c;
 		if (new_plan) arrange(p);   /* (a graph of it has a plan now: its specialised program is what the arrangement estimates from) */
 		h.running++;
 		h.runs++;
