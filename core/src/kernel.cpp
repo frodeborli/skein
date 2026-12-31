@@ -2213,11 +2213,34 @@ bool form_joined(sk_context *ctx, const std::vector<JoinPart> &parts, uint64_t s
 
 /* ---- (round 2) fusion: the element-wise and row-wise operations of a graph in groups, each group one generated kernel ---- */
 namespace {
+/* (compiler 4) the row's own result of a norm's gradient (rms_norm_grad, layer_norm_grad: dx, of dy's shape; the weight's and the bias's are
+ * sums over the rows): its operation, else null. The result is a member, its operation computed inside the kernel from the operation's
+ * operands; the other results stay the operation's (the backend computes what is read of it). The result of a node of several results was
+ * never a member, and Qwen3's backward norms stayed the backend's apart from the products' widenings and the residual adds around them, where
+ * torch.compile makes each one kernel */
+const sk_expr *row_result_of(const sk_expr *x)
+{
+	if (x->op != SKOP_RESULT || x->n != 1 || x->iv.empty() || x->iv[0] != 0) return nullptr;
+	const sk_expr *o = x->in[0];
+	if ((o->op != SKOP_RMS_NORM_GRAD && o->op != SKOP_LAYER_NORM_GRAD) || o->n < 2) return nullptr;
+	const sk::Type &d = o->in[0]->t;
+	if (d.ndim != x->t.ndim) return nullptr;
+	for (int a = 0; a < d.ndim; a++) if (d.dims[a] != x->t.dims[a]) return nullptr;
+	return o;
+}
+/* a node's operands as grouping sees them: a row result's are its operation's */
+std::pair<sk_expr *const *, uint32_t> group_operands(const sk_expr *x)
+{
+	const sk_expr *o = row_result_of(x);
+	return o ? std::make_pair((sk_expr *const *)o->in, o->n) : std::make_pair((sk_expr *const *)x->in, x->n);
+}
+
 /* an operation a kernel can compute, by itself (a group's member): the generator's primitives, and the named operations whose decompositions are
  * made of them (the products, attention, sorting and the rest keep their kernels: cuBLAS, ggml's, the plugin's) */
 bool fusable_op(const sk_expr *x)
 {
 	switch (x->op) {
+	case SKOP_RESULT: if (!row_result_of(x)) return false; break;
 	SKOP_CASES_UNARY_FLOAT case SKOP_RESHAPE: case SKOP_PERMUTE_DIMS: case SKOP_BROADCAST_TO: case SKOP_FLIP: case SKOP_CONTIGUOUS: case SKOP_CONCAT: case SKOP_TAKE: case SKOP_PAD: case SKOP_SLICE: case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_LESS: case SKOP_EQUAL: case SKOP_WHERE: case SKOP_CAST: case SKOP_FLOOR_DIVIDE: case SKOP_REMAINDER: case SKOP_FMOD:   /* (compiler 4) of floats (integers: below): the generator's sk_fdiv. Left to the backend, ggml's
 	                                                   * lowering is about 20 operations over the value (the chess step's board bits: 2.3 ms) */
 	case SKOP_SUM: case SKOP_MAX:
@@ -2230,9 +2253,10 @@ bool fusable_op(const sk_expr *x)
 	/* (integer values stay the backend's: its proof that they are within range (ggml computes integers in Float32, 2^24) reads the operations
 	 * that make them, which a kernel's result hides; index arithmetic is cheap) */
 	if (ctype(x->t.dtype) == C_I32 || ctype(x->t.dtype) == C_I64) return false;
-	for (uint32_t k = 0; k < x->n; k++) if (x->in[k]->t.dtype >= 0 && ctype(x->in[k]->t.dtype) < 0) return false;   /* (a block-quantised operand: its own kernel) */
-	for (uint32_t k = 0; k < x->n; k++) {   /* (a block-quantised value widened: a backend may hold the widened value in its blocks (ggml reads a weight so)) */
-		const sk_expr *o = x->in[k];
+	const auto in = group_operands(x);
+	for (uint32_t k = 0; k < in.second; k++) if (in.first[k]->t.dtype >= 0 && ctype(in.first[k]->t.dtype) < 0) return false;   /* (a block-quantised operand: its own kernel) */
+	for (uint32_t k = 0; k < in.second; k++) {   /* (a block-quantised value widened: a backend may hold the widened value in its blocks (ggml reads a weight so)) */
+		const sk_expr *o = in.first[k];
 		while (o->op == SKOP_RESHAPE || o->op == SKOP_PERMUTE_DIMS || o->op == SKOP_BROADCAST_TO || o->op == SKOP_SLICE) o = o->in[0];
 		if (o->op == SKOP_CAST && o->in[0]->t.dtype >= 0 && ctype(o->in[0]->t.dtype) < 0) return false;
 	}
@@ -2326,23 +2350,24 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 			ids.emplace_back(); ids.back().set((size_t)g);
 			members.emplace_back();
 			/* the operands' groups, joined one by one while no path leaves the union and comes back */
-			for (uint32_t k = 0; k < x->n; k++) {
-				const sk_expr *u = x->in[k];
+			const auto xin = group_operands(x);
+			for (uint32_t k = 0; k < xin.second; k++) {
+				const sk_expr *u = xin.first[k];
 				int ug = gid[pos[u]] >= 0 ? find(gid[pos[u]]) : -1;
 				if (ug < 0 || ug == find(g)) continue;
 				Bits S = ids[(size_t)find(g)];
 				S.merge(ids[(size_t)ug]);
 				bool cyc = false;
 				/* x's other operands outside the union must not be reached from it */
-				for (uint32_t j = 0; j < x->n && !cyc; j++) {
-					const sk_expr *w = x->in[j];
+				for (uint32_t j = 0; j < xin.second && !cyc; j++) {
+					const sk_expr *w = xin.first[j];
 					int wg = gid[pos[w]] >= 0 ? find(gid[pos[w]]) : -1;
 					if (wg == ug || wg == find(g)) continue;
 					if (reach[pos[w]].meets(S)) cyc = true;
 				}
 				/* the members' operands outside the union likewise */
-				for (int gg : { ug, find(g) }) for (size_t m : members[(size_t)gg]) for (uint32_t j = 0; j < order[m]->n && !cyc; j++) {
-					const sk_expr *w = order[m]->in[j];
+				for (int gg : { ug, find(g) }) for (size_t m : members[(size_t)gg]) for (uint32_t j = 0; j < group_operands(order[m]).second && !cyc; j++) {
+					const sk_expr *w = group_operands(order[m]).first[j];
 					int wg = gid[pos[w]] >= 0 ? find(gid[pos[w]]) : -1;
 					if (wg == ug || wg == find(g)) continue;
 					if (reach[pos[w]].meets(S)) cyc = true;
@@ -2429,6 +2454,12 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 				reg0.erase(x); mem.erase(mem.begin() + (long)k); more = true; break;
 			}
 		}
+		/* (compiler 4) a row result's operation that only members read is inside the kernel: what it reads is not read outside for it */
+		for (size_t m : mem) if (const sk_expr *o = row_result_of(order[m])) {
+			bool inside = !rootset.count(o);
+			for (const sk_expr *u : users[o]) if (!reg0.count(u)) inside = false;
+			if (inside) reg0.insert(o);
+		}
 		int cost = 0;
 		for (size_t m : mem) if (costs_kernel(order[m])) cost++;
 		/* (compiler 4) floor_divide, remainder and fmod of floats: one operation here, several of a backend's (ggml lowers each as about 20). A
@@ -2503,8 +2534,8 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 			/* the operands outside the group: read at the members' places unfused, all at the kernel's place fused (a sum of the gradients of
 			 * eight layers keeps all eight until the last is made); only where no other reader of the operand is as late */
 			std::unordered_map<const sk_expr *, size_t> opl;
-			for (size_t m : mem) for (uint32_t j = 0; j < order[m]->n; j++) {
-				const sk_expr *o = order[m]->in[j];
+			for (size_t m : mem) for (uint32_t j = 0; j < group_operands(order[m]).second; j++) {
+				const sk_expr *o = group_operands(order[m]).first[j];
 				if (reg0.count(o)) continue;
 				if (leaf_op(o)) continue;   /* (compiler round 3) an input, a weight or a constant is held whenever it is read: the plan frees none of them (a chain that reads the graph's inputs first and ends ten operations later was refused for holding them) */
 				size_t &l = opl[o];
@@ -2544,6 +2575,7 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 		if (sizes) {
 			std::vector<const sk_expr *> ms;
 			for (size_t m : mem) ms.push_back(order[m]);
+			for (size_t m : mem) if (const sk_expr *o = row_result_of(order[m])) if (std::find(ms.begin(), ms.end(), o) == ms.end()) ms.push_back(o);   /* (a row result's operation: computed inside) */
 			std::sort(ms.begin(), ms.end(), [](const sk_expr *a, const sk_expr *b) { return a->serial < b->serial; });
 			for (const sk_expr *x : ms) {
 				std::vector<sk_expr *> ops;
@@ -2565,6 +2597,7 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 		}
 		std::set<const sk_expr *> reg;
 		for (const sk_expr *x : reg0) reg.insert(sizes ? clone[x] : x);
+		for (const sk_expr *x : reg0) if (const sk_expr *o = row_result_of(x)) reg.insert(sizes ? clone[o] : o);   /* (inside the kernel: read by its result there) */
 		std::vector<sk_expr *> outs;
 		for (const sk_expr *x : outs0) outs.push_back(retain(sizes ? clone[x] : const_cast<sk_expr *>(x)));
 		/* the rows: each output's dimension known only when it runs, else its outermost dimension above 1 */
@@ -2604,7 +2637,11 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 				for (auto &c : copies) for (size_t q = std::get<0>(c); q <= std::get<1>(c) && q < alive.size(); q++) alive[q] += std::get<2>(c);
 			}
 			for (size_t j = 0; j < outs.size(); j++) replace[outs0[j]] = res[j];   /* (res: the kernel's results, references taken over) */
-			if (formed && !res.empty() && res[0]->op == SKOP_RESULT && res[0]->n == 1 && res[0]->in[0]->ext) (*formed)[res[0]->in[0]->ext.get()].assign(reg0.begin(), reg0.end());
+			if (formed && !res.empty() && res[0]->op == SKOP_RESULT && res[0]->n == 1 && res[0]->in[0]->ext) {   /* (the members: not a row result's operation inside) */
+				std::vector<const sk_expr *> &f = (*formed)[res[0]->in[0]->ext.get()];
+				f.clear();
+				for (const sk_expr *x : reg0) if (std::find_if(mem.begin(), mem.end(), [&](size_t m) { return order[m] == x; }) != mem.end()) f.push_back(x);
+			}
 			{   /* (the members' operations named, as a refusal's are: which operations a kernel took) */
 				std::string ops;
 				for (const sk_expr *x : reg) if (ops.size() < 200) ops += std::string(ops.empty() ? "" : " ") + op_names[x->op];

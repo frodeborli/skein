@@ -1920,7 +1920,13 @@ Bound *bound_fused(sk_context *ctx, Bound *b, const std::map<const sk_expr *, st
 		if (be->b.own_steps(be->b.state, p, taken.data()))
 			for (uint32_t i = 0; i < p->nsteps && i < b->prog->step_expr.size(); i++) if (taken[i] && b->prog->step_expr[i]) leave.insert(b->prog->step_expr[i]);
 		clear_error();
-		if (getenv("SKEIN_FUSE_DEBUG") && !leave.empty()) fprintf(stderr, "fusion: %zu steps left to %s's own operations\n", leave.size(), be->name.c_str());
+		if (getenv("SKEIN_FUSE_DEBUG") && !leave.empty()) {   /* (and which operations: how many of each) */
+			std::map<std::string, int> by;
+			for (const sk_expr *x : leave) by[op_names[x->op]]++;
+			std::string l;
+			for (auto &kv : by) l += " " + kv.first + " " + std::to_string(kv.second);
+			fprintf(stderr, "fusion: %zu steps left to %s's own operations:%s\n", leave.size(), be->name.c_str(), l.c_str());
+		}
 	}
 	g_fusion_passes++;
 	kgen::fuse(ctx, b->roots, repl, notes, sizes, leave.empty() ? nullptr : &leave, members, groups);
