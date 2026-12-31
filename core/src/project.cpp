@@ -5,6 +5,7 @@
  * they run. The default project only counts, and checks budgets once some are set: code that does not use a project behaves as before. */
 #include "graph.h"
 #include "place/plc.h"
+#include <optional>
 #include <algorithm>
 #include <chrono>
 #include <cinttypes>
@@ -292,8 +293,14 @@ struct sk_project {
 	 * depends on which models ran, never on how fast the machine was (a loaded machine let a 30 s window drop the early leases) */
 	static constexpr uint64_t ARR_WINDOW = 256;
 	std::map<std::pair<std::string, int>, std::deque<uint64_t>> run_times;   /* each model's leases (their numbers) among the last ARR_WINDOW */
-	struct Arr { std::map<std::string, uint64_t> caps; std::string why; double score = 0; bool hinted = false, costed = false;
-		std::string swap_on; };   /* swap_on: the device it was arranged to be swapped onto ("": none); explain() says what came of it */
+	/* what a model was arranged to get of one fast device (arrange()): Fit (what is left of it fits next to the models before), Split (what is left of
+	 * the budget), Swap (the whole budget when it runs; explain() says what came of it) or None (1 byte). The rest is what commit() applies and what
+	 * a later arrangement keeps: the budget taken, what is still to place, the model's own memory there, the words */
+	enum class Place { None, Fit, Split, Swap };
+	struct Slot { Place how = Place::None; uint64_t cap = 1, take = 0, need = 0, ws = 0, work = 0; bool unused = false, kept = false; std::string reason, decision; };
+	struct Arr { std::map<std::string, uint64_t> caps; std::map<std::string, Slot> slot; std::string why; double score = 0; };
+	/* everything arrange() reads: the members, the devices' caps, the hints, and per model in order what its runs changed (measured yet; the specialised program its estimate comes from) */
+	typedef std::tuple<std::vector<std::tuple<std::string, int, uint64_t>>, std::vector<std::pair<std::string, uint64_t>>, std::map<std::string, double>, std::vector<std::tuple<std::pair<std::string, int>, bool, uint64_t>>> ArrKey;
 	std::map<std::pair<std::string, int>, uint64_t> pushed;   /* per model: how often models were moved off to make room for it */
 	std::map<std::pair<std::string, int>, std::deque<uint64_t>> switch_times;   /* a model's leases that followed another model's on its device */
 	std::map<std::string, std::pair<std::string, int>> last_on;   /* "": the model whose lease was granted last */
@@ -319,7 +326,7 @@ struct sk_project {
 	~sk_project();
 	std::map<std::pair<std::string, int>, Arr> arr;   /* the arrangement in force */
 	std::vector<std::pair<std::string, int>> arr_order;
-	std::string arr_key;                       /* what it was made from (members, budgets): made again when that changes or the order does */
+	std::optional<ArrKey> arr_made;            /* what it was made from: made again when that changes */
 
 	/* the most the project's graphs may hold on a physical device together (UINT64_MAX: no budget there) */
 	uint64_t cap(const std::string &phys) const
@@ -1401,24 +1408,26 @@ static void arrange(sk_project *p)
 	for (size_t i = 1; i < v.size(); i++) for (size_t j = i; j > 0 && before(v[j], v[j - 1]); j--) std::swap(v[j], v[j - 1]);
 	std::vector<std::pair<std::string, int>> order;
 	for (M *m : v) order.push_back(m->k);
-	std::string key;
-	for (auto &e : p->members) key += e.second.name + "|" + std::to_string(e.second.rank) + ";";
-	for (auto &d : p->devs) key += d.phys + "=" + std::to_string(p->cap(d.phys)) + ";";
-	for (M *m : v) key += "#" + m->k.first + "|" + std::to_string(m->k.second) + (m->measured ? "+" : "") + (m->ran ? "r" + std::to_string(m->ran_est) : "");   /* (once a model's runs are measured: arranged again with them, once; once a graph of it has run: its specialised program is a closer estimate than the bound's) */
-	if (key == p->arr_key) return;   /* (nothing changed: the caps stay, and the plans with them) */
+	sk_project::ArrKey key;
+	for (auto &e : p->members) std::get<0>(key).emplace_back(e.second.name, e.second.rank, e.second.est);
+	for (auto &d : p->devs) std::get<1>(key).emplace_back(d.phys, p->cap(d.phys));
+	std::get<2>(key) = p->hints;
+	for (M *m : v) std::get<3>(key).emplace_back(m->k, m->measured, m->ran ? m->ran_est + 1 : 0);
+	if (key == p->arr_made) return;   /* (nothing changed: the caps stay, and the plans with them) */
 	auto old = p->arr;
-	p->arr_key = key;
+	p->arr_made = std::move(key);
 	p->arr_order = order;
 	p->arr.clear();
-	std::map<std::string, uint64_t> left, cap_of;   /* per fast physical device: what is not given yet; its budget */
-	std::map<std::string, uint64_t> work_max;   /* per device: the largest working memory given there, on a backend whose plans share their working
-	                                            * memory (ggml: one compute buffer per device, the largest plan's), so a model after it needs only what
-	                                            * its own is more (round 54: every model's was added, and the SD VAE "did not fit" next to the UNet
-	                                            * though their working memory is the same memory) */
-	std::map<std::string, uint64_t> ws_paid;   /* per device: the backend's own memory there (its workspace), paid once, by the first model given room
-	                                           * on it (round 53: before, every model paid it; a model's placement takes it from its cap, so the caps
-	                                           * of the models after the first are what is left and that) */
-	std::map<std::string, std::vector<std::string>> holders_of;   /* per device: who got it, for the reasons */
+	/* the budget of the fast physical devices, and what is taken from it: commit() below is the only code that changes them */
+	std::map<std::string, uint64_t> left, cap_of;   /* what is not given yet; the whole budget */
+	std::map<std::string, uint64_t> work_max;   /* the largest working memory given there, on a backend whose plans share their working memory (ggml: one
+	                                            * compute buffer per device, the largest plan's), so a model after it needs only what its own is more
+	                                            * (round 54: every model's was added, and the SD VAE "did not fit" next to the UNet though their working
+	                                            * memory is the same memory) */
+	std::map<std::string, uint64_t> ws_paid;   /* the backend's own memory there (its workspace), paid once, by the first model given room on it (round
+	                                           * 53: before, every model paid it; a model's placement takes it from its cap, so the caps of the models
+	                                           * after the first are what is left and that) */
+	std::map<std::string, std::vector<std::string>> holders_of;   /* who got it, for the reasons */
 	std::map<std::string, std::string> label;
 	for (M *m : v) for (auto &t : m->ts) {
 		if (t.host || left.count(t.phys)) continue;
@@ -1429,152 +1438,171 @@ static void arrange(sk_project *p)
 		label[t.phys] = t.name.find(':') != std::string::npos ? t.name.substr(t.name.find(':') + 1) : t.name;
 	}
 	const char *per = any_hint ? "per round" : "per 256 runs of the project";
+	auto caps_json = [&](const std::map<std::string, uint64_t> &c) { std::string s; for (auto &x : c) if (x.second) s += (s.empty() ? "{\"" : ",\"") + esc(x.first) + "\":" + std::to_string(x.second); return s.empty() ? s : s + "}"; };
+	auto costed = [](const sk_project::Arr &a) { for (auto &x : a.slot) if (x.second.kept || x.second.how == sk_project::Place::Swap || !x.second.decision.empty()) return true; return false; };
+	auto shares_work = [&](const sk_project::Target &t) { BackendRec *be = backend_find(t.name.substr(0, t.name.find(':')).c_str()); return be && has_shared(be); };
+
+	/* what model m gets of device t, with `need` of it left to place and `caps` given on the devices before: Fit (what is left of it fits next to the
+	 * models before), Split (what is left of the budget), Swap (the whole budget when it runs; the eviction makes room) or None (1 byte). Changes
+	 * nothing: commit() applies it */
+	auto decide = [&](const M *m, const sk_project::Target &t, uint64_t need, const std::map<std::string, uint64_t> &caps, bool given, const std::string &slow) {
+		sk_project::Slot s;
+		s.need = need;
+		if (need == 0) return s;
+		const uint64_t l = left[t.phys], paid = ws_paid[t.phys], wmax = work_max[t.phys];
+		uint64_t rest = 0;   /* (tp round 2) what its estimate puts on the fast devices not arranged yet: what is left to give after this one. A model
+		                      * over three L4s was given "all of it (5.56 GB) on ggml-cuda:0", the part there, and the other two caps of 1 byte */
+		uint64_t host_part = 0;   /* (compiler round 8) what its estimate puts in host memory with this budget */
+		uint64_t ws_here = 0, work_here = 0;
+		const bool shares = shares_work(t);
+		auto credit = [&]() { return paid + (shares ? std::min(wmax, work_here) : 0); };   /* (what its cap gets beyond what is left: what it shares) */
+		/* what its placement would put here given the whole budget, by its own estimate (the one it fits the caps with; what a model was
+		 * measured to hold can be far less): nothing, and the device is left to the others */
+		if (m->mem && m->mem->prog) {
+			std::map<std::string, uint64_t> c = caps, planned, wsm, wkm;
+			c[t.phys] = cap_of[t.phys] == UINT64_MAX ? 0 : cap_of[t.phys];
+			/* (tp round 2) the fast devices not arranged yet at what is left of their budgets: left out, they were uncapped (a whole L4), the
+			 * estimate put the rest of Llama-3.1-8B on the last of three, and the second was said not to be used */
+			for (auto &x : m->ts) if (!x.host && !c.count(x.phys) && left.count(x.phys) && left[x.phys] != UINT64_MAX) c[x.phys] = std::max<uint64_t>(left[x.phys], 1);
+			double ts_ = 0;
+			const Prog &pg = m->ran ? *m->ran : *m->mem->prog;
+			if (placement_estimate(pg, m->mem->scalars, m->mem->opts, caps_json(c), &ts_, nullptr, &planned, &wsm, &wkm) == SK_OK) {
+				uint64_t b = planned.count(t.phys) ? planned[t.phys] : 0;
+				ws_here = wsm.count(t.phys) ? wsm[t.phys] : 0;
+				work_here = wkm.count(t.phys) ? wkm[t.phys] : 0;
+				if (b == 0) {
+					s.unused = true;
+					s.reason = "none on " + label[t.phys] + ": its placement does not use it even with the whole budget (" + gb(cap_of[t.phys]) + "): by its estimate it needs more there, or runs as well elsewhere";
+					return s;
+				}
+				need = b - std::min(b, (paid ? std::min(paid, ws_here) : 0) + (shares ? std::min(wmax, work_here) : 0));
+				for (auto &x : m->ts) if (!x.host && x.phys != t.phys && !caps.count(x.phys) && planned.count(x.phys)) rest += planned[x.phys];
+				std::set<std::string> hosts;
+				for (auto &x : m->ts) if (x.host && planned.count(x.phys) && hosts.insert(x.phys).second) host_part += planned[x.phys];
+			}
+			clear_error();
+		}
+		s.need = need;
+		s.ws = ws_here; s.work = work_here;
+		if (l == UINT64_MAX || need <= l) {
+			s.how = sk_project::Place::Fit;
+			s.cap = l == UINT64_MAX ? 0 : l + credit();
+			s.take = l == UINT64_MAX ? 0 : need;
+			/* (compiler round 8) where its memory is: a model whose placement has part of it on the CPU within this budget was reported as
+			 * "all of it (600 MB) on ggml-cuda:0" (the card's part; the 92 MB of a UNet's convolutions in host memory not said, nor the
+			 * 474 MB of a language model whose table is looked up in host memory) */
+			s.reason = (rest || host_part ? gb(need) + " of it on " : given ? "the rest (" + gb(need) + ") on " : std::string("all of it (") + gb(need) + ") on ") + label[t.phys];
+			if (host_part) s.reason += ", " + gb(host_part) + " in host memory" + (slow.empty() ? std::string() : " (its placement runs that part on " + slow + " within this budget)");
+			s.need = rest;
+			return s;
+		}
+		/* it does not fit next to the models before it: the slower devices (and what is left here), or swapping, whichever costs less.
+		 * A model already arranged and not measured yet keeps its place (the estimates alone do not move it) */
+		auto o = old.find(m->k);
+		auto os = o != old.end() ? o->second.slot.find(t.phys) : std::map<std::string, sk_project::Slot>::const_iterator();
+		if (!m->hinted && !m->measured && o != old.end() && (costed(o->second) || m->ran_any) && os != o->second.slot.end()) {   /* (counted runs: once it has run, only its measured runs move it) */
+			s = os->second;   /* (its how says it chose swapping: the note of what came of it is made from this) */
+			s.kept = true; s.reason.clear(); s.decision.clear(); s.unused = false;
+			if (s.cap >= cap_of[t.phys]) { s.take = l; s.need = 0; }   /* (swapped: the whole budget is its when it runs, nothing is arranged beside it) */
+			else if (s.cap > 1) { s.take = std::min<uint64_t>(l, s.cap); s.need = need - std::min(need, s.take); }
+			else { s.take = 0; s.need = need; }
+			return s;
+		}
+		uint64_t share = l > need / 20 && l > (64ull << 20) ? l : 1;
+		std::map<std::string, uint64_t> c_split = caps, c_full = caps;
+		c_split[t.phys] = share > 1 ? share + credit() : share;
+		c_full[t.phys] = cap_of[t.phys];
+		double t_split = -1, t_full = -1;
+		std::map<std::string, double> links;
+		if (m->mem && m->mem->prog) {
+			const Prog &pg = m->ran ? *m->ran : *m->mem->prog;
+			if (placement_estimate(pg, m->mem->scalars, m->mem->opts, caps_json(c_split), &t_split, &links) != SK_OK) t_split = -1;
+			if (placement_estimate(pg, m->mem->scalars, m->mem->opts, caps_json(c_full), &t_full, nullptr) != SK_OK) t_full = -1;
+			/* measured: its runs under the arrangement in force give the time of that arrangement; the other is scaled by the estimates' ratio
+			 * (a ratio holds better than the estimates themselves: a model's runs are of several sizes, a prompt's and a token's) */
+			if (use_measured && m->measured && o != old.end() && t_split > 0 && t_full > 0) {
+				double meas = p->run_s.find(m->k)->second.secs;
+				auto oc = o->second.caps.find(t.phys);
+				bool was_full = oc != o->second.caps.end() && oc->second >= cap_of[t.phys];
+				if (was_full) { t_split = meas * t_split / t_full; t_full = meas; }
+				else { t_full = meas * t_full / t_split; t_split = meas; }
+			}
+			clear_error();
+		}
+		auto rt = use_measured ? p->rate.find(t.phys + "|host") : p->rate.end();
+		double rate = rt != p->rate.end() ? rt->second : links.count(t.phys) && links[t.phys] > 0 ? links[t.phys] : 3e9;
+		bool rate_measured = rt != p->rate.end();
+		/* what a swap moves: its weights and state, and those of the models before it that it pushes off (at most what they have) */
+		uint64_t others = 0;
+		for (auto &n : holders_of[t.phys]) for (M *x : v) if (x->k.first == n) others += x->moved;
+		uint64_t displaced = std::min<uint64_t>(std::min<uint64_t>(need > l ? need - l : 0, cap_of[t.phys] - l), others);
+		double cost_slow = t_split >= 0 && t_full >= 0 ? m->runs * std::max(0.0, t_split - t_full) : -1;
+		double cost_swap = m->swaps * (double)(m->moved + displaced) / rate;
+		const std::string other = slow.empty() ? "the other devices" : slow;
+		auto costs = [&](const char *push) {   /* what each way costs, in words */
+			char nb[1024];
+			snprintf(nb, sizeof nb, "On %s: about %s more %s (%g run%s at %s instead of %s). Swapping: about %s %s (%g swap%s of %s: its weights and state, and those of the models it %s off, at %.3g GB/s%s)",
+				other.c_str(), secs_words(cost_slow).c_str(), per, m->runs, m->runs == 1 ? "" : "s", secs_words(t_split).c_str(), secs_words(t_full).c_str(), secs_words(cost_swap).c_str(), per,
+				m->swaps, m->swaps == 1 ? "" : "s", gb(m->moved + displaced).c_str(), push, rate / 1e9, rate_measured ? ", measured" : ", the device's link");
+			return std::string(nb);
+		};
+		if (cost_slow >= 0 && cost_slow > cost_swap) {   /* swapping: the whole budget when it runs; the eviction makes room */
+			s.reason = "by the estimates it does not fit next to the models before it on " + label[t.phys] + " (it needs up to " + gb(need) + " there, " + gb(l) + " is left). " + costs("pushes")
+				+ ". Chose swapping: it gets " + label[t.phys] + " when it runs";
+			s.how = sk_project::Place::Swap;
+			s.cap = cap_of[t.phys];
+			s.take = l;   /* (it gets the whole budget when it runs: the models after it are arranged beside nothing here. Before, they were given what the swap evicts them from: the batch got the card, and the interactive model was moved off it each turn) */
+			s.need = 0;
+			return s;
+		}
+		s.how = share > 1 ? sk_project::Place::Split : sk_project::Place::None;
+		s.cap = share > 1 ? share + credit() : share;
+		std::string who;
+		for (auto &n : holders_of[t.phys]) who += (who.empty() ? "'" : ", '") + n + "'";
+		if (share > 1) { s.reason = "up to " + gb(l) + " on " + label[t.phys] + " (what is left of its budget)"; s.take = l; s.need = need - l; }
+		else s.reason = "none on " + label[t.phys] + (who.empty() ? std::string(" (no room)") : ": its budget holds " + who + ", which run" + (holders_of[t.phys].size() == 1 ? "s" : "") + " more often or rank higher");
+		if (cost_slow >= 0) s.decision = ". " + costs("would push") + ". Chose " + other + ": nothing is moved between its turns";
+		return s;
+	};
+	/* the only code that changes what is left of a budget, and who holds it */
+	auto commit = [&](const M *m, const sk_project::Target &t, const sk_project::Slot &s) {
+		uint64_t &l = left[t.phys];
+		if (l != UINT64_MAX) l -= s.take;
+		if (s.kept || (s.how != sk_project::Place::Fit && s.how != sk_project::Place::Split)) return;   /* (a kept slot holds nothing: as before) */
+		if (!ws_paid[t.phys]) ws_paid[t.phys] = s.ws;
+		if (shares_work(t) && s.work > work_max[t.phys]) work_max[t.phys] = s.work;
+		holders_of[t.phys].push_back(m->k.first);
+	};
+
 	for (M *m : v) {
 		sk_project::Arr a;
-		a.score = m->score; a.hinted = m->hinted;
+		a.score = m->score;
 		std::string why, slow, decision;
-		bool unused = false;   /* (a fast device its placement would not use) */
+		bool unused = false, given = false;   /* (unused: a fast device its placement would not use. given: a part of it given to a device before this one) */
 		for (auto &t : m->ts) if (t.host) slow = t.name.find(':') != std::string::npos ? t.name.substr(t.name.find(':') + 1) : t.name;
 		uint64_t need = std::max<uint64_t>(m->size, 1);   /* (a model of no weights measured or estimated yet still runs somewhere: round 60, a weightless graph got
 		                                                    * caps of 1 byte, the "nothing left to place" of the devices after the one that took it all) */
-		auto caps_json = [&](const std::map<std::string, uint64_t> &c) { std::string s; for (auto &x : c) if (x.second) s += (s.empty() ? "{\"" : ",\"") + esc(x.first) + "\":" + std::to_string(x.second); return s.empty() ? s : s + "}"; };
 		for (auto &t : m->ts) if (t.host) { uint64_t c = p->cap(t.phys); if (c != UINT64_MAX) a.caps[t.phys] = c; }
-		bool given = false;   /* (tp round 2) a part of it given to a device before this one */
 		for (auto &t : m->ts) {
 			if (t.host) continue;
-			uint64_t rest = 0;   /* (tp round 2) what its estimate puts on the fast devices not arranged yet: what is left to give after this one. A model
-			                      * over three L4s was given "all of it (5.56 GB) on ggml-cuda:0", the part there, and the other two caps of 1 byte */
-			uint64_t host_part = 0;   /* (compiler round 8) what its estimate puts in host memory with this budget */
-			uint64_t &l = left[t.phys], &paid = ws_paid[t.phys], &wmax = work_max[t.phys], ws_here = 0, work_here = 0;
-			BackendRec *tbe = backend_find(t.name.substr(0, t.name.find(':')).c_str());
-			bool shares = tbe && has_shared(tbe);
-			auto credit = [&]() { return paid + (shares ? std::min(wmax, work_here) : 0); };   /* (what its cap gets beyond what is left: what it shares) */
-			if (need == 0) { a.caps[t.phys] = 1; continue; }
-			/* what its placement would put here given the whole budget, by its own estimate (the one it fits the caps with; what a model was
-			 * measured to hold can be far less): nothing, and the device is left to the others */
-			if (m->mem && m->mem->prog) {
-				std::map<std::string, uint64_t> c = a.caps, planned, wsm, wkm;
-				c[t.phys] = cap_of[t.phys] == UINT64_MAX ? 0 : cap_of[t.phys];
-				/* (tp round 2) the fast devices not arranged yet at what is left of their budgets: left out, they were uncapped (a whole L4), the
-				 * estimate put the rest of Llama-3.1-8B on the last of three, and the second was said not to be used */
-				for (auto &x : m->ts) if (!x.host && !c.count(x.phys) && left.count(x.phys) && left[x.phys] != UINT64_MAX) c[x.phys] = std::max<uint64_t>(left[x.phys], 1);
-				double ts_ = 0;
-				const Prog &pg = m->ran ? *m->ran : *m->mem->prog;
-				if (placement_estimate(pg, m->mem->scalars, m->mem->opts, caps_json(c), &ts_, nullptr, &planned, &wsm, &wkm) == SK_OK) {
-					uint64_t b = planned.count(t.phys) ? planned[t.phys] : 0;
-					ws_here = wsm.count(t.phys) ? wsm[t.phys] : 0;
-					work_here = wkm.count(t.phys) ? wkm[t.phys] : 0;
-					if (b == 0) {
-						a.caps[t.phys] = 1;
-						unused = true;
-						why += (why.empty() ? "" : "; ") + std::string("none on ") + label[t.phys] + ": its placement does not use it even with the whole budget (" + gb(cap_of[t.phys]) + "): by its estimate it needs more there, or runs as well elsewhere";
-						continue;
-					}
-					need = b - std::min(b, (paid ? std::min(paid, ws_here) : 0) + (shares ? std::min(wmax, work_here) : 0));
-					for (auto &x : m->ts) if (!x.host && x.phys != t.phys && !a.caps.count(x.phys) && planned.count(x.phys)) rest += planned[x.phys];
-					std::set<std::string> hosts;
-					for (auto &x : m->ts) if (x.host && planned.count(x.phys) && hosts.insert(x.phys).second) host_part += planned[x.phys];
-				}
-				clear_error();
-			}
-			if (l == UINT64_MAX || need <= l) {
-				a.caps[t.phys] = l == UINT64_MAX ? 0 : l + credit();
-				/* (compiler round 8) where its memory is: a model whose placement has part of it on the CPU within this budget was reported as
-				 * "all of it (600 MB) on ggml-cuda:0" (the card's part; the 92 MB of a UNet's convolutions in host memory not said, nor the
-				 * 474 MB of a language model whose table is looked up in host memory) */
-				why += (why.empty() ? "" : "; ") + (rest || host_part ? gb(need) + " of it on " : given ? "the rest (" + gb(need) + ") on " : std::string("all of it (") + gb(need) + ") on ") + label[t.phys];
-				if (host_part) why += ", " + gb(host_part) + " in host memory" + (slow.empty() ? std::string() : " (its placement runs that part on " + slow + " within this budget)");
-				if (l != UINT64_MAX) l -= need;
-				if (!paid) paid = ws_here;
-				if (shares && work_here > wmax) wmax = work_here;
-				need = rest;
-				given = true;
-				holders_of[t.phys].push_back(m->k.first);
-				continue;
-			}
-			/* it does not fit next to the models before it: the slower devices (and what is left here), or swapping, whichever costs less.
-			 * A model already arranged and not measured yet keeps its place (the estimates alone do not move it) */
-			{
-				auto o = old.find(m->k);
-				auto oc = o != old.end() ? o->second.caps.find(t.phys) : std::map<std::string, uint64_t>::const_iterator();
-				if (!m->hinted && !m->measured && o != old.end() && (o->second.costed || m->ran_any) && oc != o->second.caps.end()) {   /* (counted runs: once it has run, only its measured runs move it) */
-					a.caps[t.phys] = oc->second;
-					if (oc->second >= cap_of[t.phys]) { need = 0; if (l != UINT64_MAX) l = 0; }   /* (swapped: the whole budget is its when it runs, nothing is arranged beside it) */
-					else if (oc->second > 1) { need -= std::min(need, std::min<uint64_t>(l, oc->second)); l -= std::min<uint64_t>(l, oc->second); }
-					why = o->second.why;
-					a.swap_on = o->second.swap_on;   /* (its why says it chose swapping: the note of what came of it is made from this) */
-					a.costed = true;
-					continue;
-				}
-			}
-			uint64_t share = l > need / 20 && l > (64ull << 20) ? l : 1;
-			std::map<std::string, uint64_t> c_split = a.caps, c_full = a.caps;
-			c_split[t.phys] = share > 1 ? share + credit() : share;
-			c_full[t.phys] = cap_of[t.phys];
-			double t_split = -1, t_full = -1, t_cur = -1;
-			std::map<std::string, double> links;
-			if (m->mem && m->mem->prog) {
-				const Prog &pg = m->ran ? *m->ran : *m->mem->prog;
-				if (placement_estimate(pg, m->mem->scalars, m->mem->opts, caps_json(c_split), &t_split, &links) != SK_OK) t_split = -1;
-				if (placement_estimate(pg, m->mem->scalars, m->mem->opts, caps_json(c_full), &t_full, nullptr) != SK_OK) t_full = -1;
-				auto o = old.find(m->k);
-				auto ms_ = p->run_s.find(m->k);
-				/* measured: its runs under the arrangement in force give the time of that arrangement; the other is scaled by the estimates' ratio
-				 * (a ratio holds better than the estimates themselves: a model's runs are of several sizes, a prompt's and a token's) */
-				if (use_measured && m->measured && o != old.end() && t_split > 0 && t_full > 0) {
-					double meas = ms_->second.secs;
-					auto oc = o->second.caps.find(t.phys);
-					bool was_full = oc != o->second.caps.end() && oc->second >= cap_of[t.phys];
-					if (was_full) { t_split = meas * t_split / t_full; t_full = meas; }
-					else { t_full = meas * t_full / t_split; t_split = meas; }
-					(void)t_cur;
-				}
-				clear_error();
-			}
-			auto rt = use_measured ? p->rate.find(t.phys + "|host") : p->rate.end();
-			double rate = rt != p->rate.end() ? rt->second : links.count(t.phys) && links[t.phys] > 0 ? links[t.phys] : 3e9;
-			bool rate_measured = rt != p->rate.end();
-			/* what a swap moves: its weights and state, and those of the models before it that it pushes off (at most what they have) */
-			uint64_t others = 0;
-			for (auto &n : holders_of[t.phys]) for (M *o : v) if (o->k.first == n) others += o->moved;
-			uint64_t displaced = std::min<uint64_t>(std::min<uint64_t>(need > l ? need - l : 0, cap_of[t.phys] - l), others);
-			double cost_slow = t_split >= 0 && t_full >= 0 ? m->runs * std::max(0.0, t_split - t_full) : -1;
-			double cost_swap = m->swaps * (double)(m->moved + displaced) / rate;
-			char nb[1024];
-			if (cost_slow >= 0 && cost_slow > cost_swap) {   /* swapping: the whole budget when it runs; the eviction makes room */
-				a.caps[t.phys] = cap_of[t.phys];
-				a.swap_on = t.phys;
-				snprintf(nb, sizeof nb, "by the estimates it does not fit next to the models before it on %s (it needs up to %s there, %s is left). On %s: about %s more %s (%g run%s at %s instead of %s). Swapping: about %s %s (%g swap%s of %s: its weights and state, and those of the models it pushes off, at %.3g GB/s%s). Chose swapping: it gets %s when it runs",
-					label[t.phys].c_str(), gb(need).c_str(), gb(l).c_str(), slow.empty() ? "the other devices" : slow.c_str(), secs_words(cost_slow).c_str(), per, m->runs, m->runs == 1 ? "" : "s", secs_words(t_split).c_str(), secs_words(t_full).c_str(),
-					secs_words(cost_swap).c_str(), per, m->swaps, m->swaps == 1 ? "" : "s", gb(m->moved + displaced).c_str(), rate / 1e9, rate_measured ? ", measured" : ", the device's link", label[t.phys].c_str());
-				why += (why.empty() ? "" : "; ") + std::string(nb);
-				a.costed = true;
-				need = 0;
-				if (l != UINT64_MAX) l = 0;   /* (it gets the whole budget when it runs: the models after it are arranged beside nothing here. Before, they were given what the swap evicts them from: the batch got the card, and the interactive model was moved off it each turn) */
-				continue;
-			}
-			a.caps[t.phys] = share > 1 ? share + credit() : share;
-			std::string who;
-			for (auto &n : holders_of[t.phys]) who += (who.empty() ? "'" : ", '") + n + "'";
-			if (share > 1) { why += (why.empty() ? "" : "; ") + std::string("up to ") + gb(l) + " on " + label[t.phys] + " (what is left of its budget)"; need -= l; l = 0; if (!paid) paid = ws_here; if (shares && work_here > wmax) wmax = work_here; holders_of[t.phys].push_back(m->k.first); }
-			else why += (why.empty() ? "" : "; ") + std::string("none on ") + label[t.phys] + (who.empty() ? std::string(" (no room)") : ": its budget holds " + who + ", which run" + (holders_of[t.phys].size() == 1 ? "s" : "") + " more often or rank higher");
-			if (cost_slow >= 0) {
-				snprintf(nb, sizeof nb, ". On %s: about %s more %s (%g run%s at %s instead of %s). Swapping: about %s %s (%g swap%s of %s: its weights and state, and those of the models it would push off, at %.3g GB/s%s). Chose %s: nothing is moved between its turns",
-					slow.empty() ? "the other devices" : slow.c_str(), secs_words(cost_slow).c_str(), per, m->runs, m->runs == 1 ? "" : "s", secs_words(t_split).c_str(), secs_words(t_full).c_str(),
-					secs_words(cost_swap).c_str(), per, m->swaps, m->swaps == 1 ? "" : "s", gb(m->moved + displaced).c_str(), rate / 1e9, rate_measured ? ", measured" : ", the device's link",
-					slow.empty() ? "the other devices" : slow.c_str());
-				decision = nb;
-				a.costed = true;
-			}
+			sk_project::Slot s = decide(m, t, need, a.caps, given, slow);
+			commit(m, t, s);
+			a.caps[t.phys] = s.cap;
+			need = s.need;
+			given |= s.how == sk_project::Place::Fit;
+			unused |= s.unused;
+			if (s.kept) why = old.find(m->k)->second.why;   /* (all of its old words, and what is added to them below) */
+			else if (!s.reason.empty()) why += (why.empty() ? "" : "; ") + s.reason;
+			if (!s.decision.empty()) decision = s.decision;
+			a.slot[t.phys] = std::move(s);
 		}
 		bool any_fast = false;
 		std::string shared;
 		for (auto &t : m->ts) { if (!t.host) any_fast = true; else shared += (shared.empty() ? "" : " and ") + (t.name.find(':') != std::string::npos ? t.name.substr(t.name.find(':') + 1) : t.name); }
 		if (!any_fast) why = "all of it (" + gb(m->size) + ") in host memory, which " + shared + " share: nothing to arrange; its placement chooses where it runs";
 		else if (need && !slow.empty()) why += "; the rest (" + gb(need) + ") on " + slow + (decision.empty() && !unused ? ", where it runs more slowly but nothing is moved between its turns" : "");
-		why += decision;
-		p->arr[m->k] = a;
-		p->arr[m->k].why = why;
+		a.why = why + decision;
+		p->arr[m->k] = std::move(a);
 	}
 	for (auto &e : p->arr) { auto o = old.find(e.first); if (o == old.end() || o->second.caps != e.second.caps) p->run_s.erase(e.first); }   /* (a new arrangement: measured again) */
 }
@@ -2741,12 +2769,14 @@ SK_API sk_status sk_project_explain(sk_project *p, const sk_graph *recipe, char 
 			bool on_given = false;
 			for (auto &c : a->second.caps) if (c.first != "host" && c.second > 1 && on.count(c.first) && on[c.first] > 0) on_given = true;
 			std::string note = given_unused && !on_given && any_held ? " (its placement put it on " + where + " instead: the best it found within that room)" : "";
-			if (!a->second.swap_on.empty()) {   /* what came of swapping it so far: models moved off for it, or none (the device had room when it ran) */
+			std::string swap_on;
+			for (auto &sl : a->second.slot) if (sl.second.how == sk_project::Place::Swap) swap_on = sl.first;
+			if (!swap_on.empty()) {   /* what came of swapping it so far: models moved off for it, or none (the device had room when it ran) */
 				uint64_t runs = 0, n = p->pushed.count(k) ? p->pushed[k] : 0;
 				for (auto &e : p->holders) if (e.second.name == k.first && e.second.rank == k.second) runs += e.second.runs;
 				if (n) note += ". So far models were moved off " + std::to_string(n) + " time" + (n == 1 ? "" : "s") + " to make room for it (Events)";
-				else if (runs) note += ". So far nothing was moved for it: each time it ran, " + (dname.count(a->second.swap_on) ? dname[a->second.swap_on] : a->second.swap_on) + " had room for it next to the others (it held "
-					+ gb(on.count(a->second.swap_on) ? on[a->second.swap_on] : 0) + " there; the estimates are an upper bound)";
+				else if (runs) note += ". So far nothing was moved for it: each time it ran, " + (dname.count(swap_on) ? dname[swap_on] : swap_on) + " had room for it next to the others (it held "
+					+ gb(on.count(swap_on) ? on[swap_on] : 0) + " there; the estimates are an upper bound)";
 			}
 			s += "  '" + k.first + "' (" + rank_name(k.second) + ", " + sc + "): " + a->second.why + note + "\n";
 		}
@@ -2844,7 +2874,6 @@ SK_API sk_status sk_project_set_runs_per_round(sk_project *p, const char *name, 
 	if (!(runs >= 0) || std::isinf(runs)) return fail(SK_E_VALUE, "Runs per round is a number of 0 or more (it is %g for '%s')", runs, name);
 	std::lock_guard<std::mutex> l(p->mu);
 	if (runs > 0) p->hints[name] = runs; else p->hints.erase(name);
-	p->arr_key.clear();   /* (arranged again at the next plan) */
 	return SK_OK;
 }
 
