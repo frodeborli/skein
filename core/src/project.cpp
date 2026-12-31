@@ -303,7 +303,7 @@ struct sk_project {
 	typedef std::tuple<std::vector<std::tuple<std::string, int, uint64_t>>, std::vector<std::pair<std::string, uint64_t>>, std::map<std::string, double>, std::vector<std::tuple<std::pair<std::string, int>, bool, uint64_t>>> ArrKey;
 	std::map<std::pair<std::string, int>, uint64_t> pushed;   /* per model: how often models were moved off to make room for it */
 	std::map<std::pair<std::string, int>, std::deque<uint64_t>> switch_times;   /* a model's leases that followed another model's on its device */
-	std::map<std::string, std::pair<std::string, int>> last_on;   /* "": the model whose lease was granted last */
+	std::optional<std::pair<std::string, int>> last_model;   /* the model whose lease was granted last */
 	struct Measured { double secs = 0; uint64_t n = 0; };
 	std::map<std::pair<std::string, int>, Measured> run_s;   /* a model's seconds per run under the arrangement in force (cleared when it changes) */
 	bool movable = false;                      /* step 8: models pinned to one device may be placed over the project's devices (every model) */
@@ -878,31 +878,29 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 	 * Mac: 72 rows a second against 147). Two targets of one card (its memory its own) still take turns */
 	auto turn_of = [](const Row &r) { return r.phys == "host" ? r.device : r.phys; };
 	for (auto &e : mine) if (std::find(T.begin(), T.end(), turn_of(e.second)) == T.end()) T.push_back(turn_of(e.second));
-	for (int round = 0;; round++) {
-		std::unique_lock<std::mutex> l(p->mu);
-		auto it = p->holders.find(g);
-		bool fresh_holder = it == p->holders.end();
-		if (fresh_holder) {
-			Holder h;
-			h.name = graph_name(g);
-			h.rank = g->proj_rank;
-			it = p->holders.emplace(g, std::move(h)).first;
-			if (p->is_default) g->in_default = true;
-		}
-		Holder &h = it->second;
-		std::shared_ptr<WakeToken> mytok = token && *token ? std::static_pointer_cast<WakeToken>(*token) : nullptr;
-		auto me = std::find_if(p->waiting.begin(), p->waiting.end(), [&](const Waiter &w) { return mytok && w.tok == mytok; });
+	using Clock = std::chrono::steady_clock;
+	using WaitIt = std::vector<Waiter>::iterator;
+	/* what a round of looking comes to */
+	struct Verdict {
+		enum { Grant, Wait, Evict, MoveState, Refuse } k = Grant;
+		std::string why;                          /* Wait: what for */
+		Clock::time_point hold_until{};           /* Wait: the end of the hold it waits for (a timer) */
+		Candidate cand; StateMove sm;             /* Evict, MoveState: what makes room, on which device, by how much */
+		std::string phys, device;
+		uint64_t over = 0;
+		std::string msg, detail;                  /* Refuse */
+	};
+	/* p->mu held. Its turn (the device is free, and no lease of a higher rank, or of its rank and earlier, waits for it, and no graph of a higher
+	 * rank that runs again and again (a chat generating) is between two of its runs: the device is kept for it for twice its usual gap (at most
+	 * 50 ms). An explicit hold window (sk_project_set_hold_window) keeps it that long after any model's run, against models of its rank or lower,
+	 * and the model's own next run in that window goes before the leases waiting there. Either way it is kept for the model that ran there
+	 * last: another model's lease since ends the window); then memory: what it needs on each device next to what the others hold, against the
+	 * budget, idle models' weights moved off to make room */
+	auto evaluate = [&](Holder &h, WaitIt me, std::unique_lock<std::mutex> &) {
+		Verdict v;
 		int rank = h.rank;
 		uint64_t myseq = me != p->waiting.end() ? me->seq : UINT64_MAX;
-		std::string why, why_dev;
-		bool can_wait = false;
-		/* its turn: the device is free, and no lease of a higher rank (or of its rank, earlier) waits for it, and no graph of a higher rank that
-		 * runs again and again (a chat generating) is between two of its runs: the device is kept for it for twice its usual gap (at most 50 ms).
-		 * An explicit hold window (sk_project_set_hold_window) keeps it that long after any model's run, against models of its rank or lower,
-		 * and the model's own next run in that window goes before the leases waiting there. Either way it is kept for the model that ran there
-		 * last: another model's lease since ends the window */
-		auto now0 = std::chrono::steady_clock::now();
-		std::chrono::steady_clock::time_point hold_until{};
+		auto now0 = Clock::now();
 		bool kept_for_me = false;
 		if (sched)
 			for (auto &o : p->holders) {
@@ -923,178 +921,109 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 				}
 				if (superseded) continue;
 				if (mine_) { kept_for_me = true; continue; }
-				if (until > hold_until) {
-					hold_until = until;
-					why = "its turn: the device is kept for '" + o.second.name + "' (" + rank_name(o.second.rank) + ") between its runs";
-					can_wait = true;
+				if (until > v.hold_until) {
+					v.hold_until = until;
+					v.why = "its turn: the device is kept for '" + o.second.name + "' (" + rank_name(o.second.rank) + ") between its runs";
+					v.k = Verdict::Wait;
 				}
 			}
-		if (sched && why.empty())
+		if (sched && v.why.empty())
 			for (const std::string &d : T) {
 				bool ahead = false;
 				for (const Waiter &w : p->waiting)
 					if (w.seq != myseq && std::find(w.phys.begin(), w.phys.end(), d) != w.phys.end() && (w.rank > rank || (w.rank == rank && w.seq < myseq && !kept_for_me))) ahead = true;   /* (in its own model's window: before those of its rank) */
 				int depth = 1;   /* (round 104: a device that queues runs itself takes several) */
-				for (auto &e : mine) if (turn_of(e.second) == d) depth = std::max(depth, in_flight_of(e.second.device));
+				std::string why_dev;
+				for (auto &e : mine) if (turn_of(e.second) == d) { depth = std::max(depth, in_flight_of(e.second.device)); why_dev = e.second.device; }
 				if (p->busy[d] >= depth || ahead) {
-					for (auto &e : mine) if (turn_of(e.second) == d) why_dev = e.second.device;
-					why = "its turn on " + (why_dev.empty() ? d : why_dev);
-					can_wait = true;
-					break;
+					v.why = "its turn on " + (why_dev.empty() ? d : why_dev);
+					v.k = Verdict::Wait;
+					return v;
 				}
 			}
-		/* memory: what it needs on each device next to what the others hold, against the budget; idle models' weights moved off to make room */
-		std::string refuse_msg, refuse_detail;
-		bool evicted = false;
-		if (why.empty() && check) {
-			std::map<std::string, Row> need;
-			for (auto &e : mine) {
-				Row &n = need[e.second.phys];
-				if (n.device.empty()) n.device = e.second.device;
-				n.phys = e.second.phys;
-				n.weights += e.second.ids.empty() ? e.second.weights : 0;
-				for (auto &i : e.second.ids) n.ids[i.first] = std::max(n.ids[i.first], i.second);
-				for (auto &s : e.second.st) n.st[s.first] = s.second;
-				if (e.second.placed) n.state += e.second.state;
-				n.working = std::max(n.working, e.second.working);
-			}
-			for (auto &e : need) {
-				uint64_t cap = p->cap(e.first);
-				if (cap == UINT64_MAX) continue;
-				Held o = held_on(p, e.first, g);
-				uint64_t w = e.second.weights, w_new = e.second.weights, s = e.second.state, s_new = e.second.state;
-				for (auto &i : e.second.ids) { w += i.second; if (!o.ids.count(i.first)) w_new += i.second; }
-				for (auto &x : e.second.st) { s += x.second; if (!o.st.count(x.first)) s_new += x.second; }
-				uint64_t held = o.weights + o.state + o.working;
-				uint64_t total = o.weights + w_new + o.state + s_new + std::max(o.working, e.second.working);
-				if (total <= cap) continue;
-				/* (memory limits are guidance) the budget is checked against what stays: weights and state. Working memory is temporary, so a model whose
-				 * weights and state fit is let run (it may go over the budget while it runs, and is released after: held_on / release_working) */
-				const uint64_t stable = o.weights + w_new + o.state + s_new;
-				if (stable <= cap) continue;
-				std::vector<Candidate> cs = w + s <= cap ? candidates(p, e.first, g, mine) : std::vector<Candidate>();
-				if (!cs.empty()) {   /* the first in the order makes room; then everything is looked at again */
-					Candidate c = cs[0];
-					std::string dev = e.second.device, nm = h.name;
-					l.unlock();
-					evict(p, c, e.first, dev, nm, rank, stable - cap);
-					evicted = true;
-					break;
-				}
-				if (w + s <= cap) {   /* rule 6: an idle lower-ranked model's state to host memory */
-					StateMove sm = state_candidate(p, e.first, g, e.second, rank);
-					if (sm.bytes) {
-						std::string dev = e.second.device, nm = h.name;
-						l.unlock();
-						move_state(p, sm, e.first, dev, nm, rank, stable - cap);
-						evicted = true;
-						break;
-					}
-				}
-				if (w + s <= cap && o.running) {   /* what a running graph holds is free to move once its run ends */
-					why = gb(stable - cap) + " more on " + e.second.device;
-					can_wait = true;
-					break;
-				}
-				residency_mark_giveback_locked(p);   /* (tensors made resident on the device come back to the host: the owner is asked, and the call that is refused here is made again on its thread) */
-				std::string name = h.name;
-				refuse_msg = "'" + name + "' does not fit on " + e.second.device + " in this project: it keeps " + gb(w + s)
-					+ " there (weights " + gb(w) + (s ? ", state " + gb(s) : std::string()) + "; working memory, " + gb(e.second.working) + ", is temporary and not counted), and the project allows "
-					+ gb(cap) + " there, ";
-				if (o.who.empty() || w + s > cap) refuse_msg += o.who.empty() ? "so it does not fit even alone. Give the project more of " + e.second.device + " (Project::setBudget()), or run it on a device with more memory."
-					: "so it does not fit even with every other model's weights moved off. Give the project more of " + e.second.device + " (Project::setBudget()), or run it on a device with more memory.";
-				else refuse_msg += "of which " + gb(held) + " is held by " + held_words(o) + ", and none of it can be moved off: what is held is state (a sequence's KV cache, optimizer moments), weights that '" + name
-					+ "' shares, or weights with nowhere to go (host memory full and no spill directory). To make room: give the project more of " + e.second.device
-					+ " (Project::setBudget()), let go of a model you no longer use (unset it so its graphs are released), give the project a spill directory, or run '"
-					+ name + "' on another device.";
-				char b[512];
-				snprintf(b, sizeof b, "{\"device\":\"%s\",\"physical\":\"%s\",\"graph\":\"%s\",\"budget\":%" PRIu64 ",\"needs\":{\"weights\":%" PRIu64 ",\"state\":%" PRIu64 ",\"working\":%" PRIu64 ",\"total\":%" PRIu64 "},\"held\":",
-					esc(e.second.device).c_str(), esc(e.first).c_str(), esc(name).c_str(), cap, w, s, e.second.working, w + s + e.second.working);
-				refuse_detail = b + held_json(o) + "}";
-				break;
-			}
+		if (!v.why.empty() || !check) return v;
+		std::map<std::string, Row> need;
+		for (auto &e : mine) {
+			Row &n = need[e.second.phys];
+			if (n.device.empty()) n.device = e.second.device;
+			n.phys = e.second.phys;
+			n.weights += e.second.ids.empty() ? e.second.weights : 0;
+			for (auto &i : e.second.ids) n.ids[i.first] = std::max(n.ids[i.first], i.second);
+			for (auto &s : e.second.st) n.st[s.first] = s.second;
+			if (e.second.placed) n.state += e.second.state;
+			n.working = std::max(n.working, e.second.working);
 		}
-		if (evicted) {
-			if (round > 64) return fail(SK_E_INTERNAL, "project: eviction did not settle");
-			continue;
+		for (auto &e : need) {
+			uint64_t cap = p->cap(e.first);
+			if (cap == UINT64_MAX) continue;
+			Held o = held_on(p, e.first, g);
+			uint64_t w = e.second.weights, w_new = e.second.weights, s = e.second.state, s_new = e.second.state;
+			for (auto &i : e.second.ids) { w += i.second; if (!o.ids.count(i.first)) w_new += i.second; }
+			for (auto &x : e.second.st) { s += x.second; if (!o.st.count(x.first)) s_new += x.second; }
+			uint64_t held = o.weights + o.state + o.working;
+			uint64_t total = o.weights + w_new + o.state + s_new + std::max(o.working, e.second.working);
+			if (total <= cap) continue;
+			/* (memory limits are guidance) the budget is checked against what stays: weights and state. Working memory is temporary, so a model whose
+			 * weights and state fit is let run (it may go over the budget while it runs, and is released after: held_on / release_working) */
+			const uint64_t stable = o.weights + w_new + o.state + s_new;
+			if (stable <= cap) continue;
+			v.phys = e.first; v.device = e.second.device; v.over = stable - cap;
+			std::vector<Candidate> cs = w + s <= cap ? candidates(p, e.first, g, mine) : std::vector<Candidate>();
+			if (!cs.empty()) { v.k = Verdict::Evict; v.cand = cs[0]; return v; }   /* the first in the order makes room; then everything is looked at again */
+			if (w + s <= cap) {   /* rule 6: an idle lower-ranked model's state to host memory */
+				v.sm = state_candidate(p, e.first, g, e.second, rank);
+				if (v.sm.bytes) { v.k = Verdict::MoveState; return v; }
+			}
+			if (w + s <= cap && o.running) {   /* what a running graph holds is free to move once its run ends */
+				v.k = Verdict::Wait;
+				v.why = gb(stable - cap) + " more on " + e.second.device;
+				return v;
+			}
+			residency_mark_giveback_locked(p);   /* (tensors made resident on the device come back to the host: the owner is asked, and the call that is refused here is made again on its thread) */
+			const std::string &name = h.name;
+			v.k = Verdict::Refuse;
+			v.msg = "'" + name + "' does not fit on " + e.second.device + " in this project: it keeps " + gb(w + s)
+				+ " there (weights " + gb(w) + (s ? ", state " + gb(s) : std::string()) + "; working memory, " + gb(e.second.working) + ", is temporary and not counted), and the project allows "
+				+ gb(cap) + " there, ";
+			if (o.who.empty() || w + s > cap) v.msg += o.who.empty() ? "so it does not fit even alone. Give the project more of " + e.second.device + " (Project::setBudget()), or run it on a device with more memory."
+				: "so it does not fit even with every other model's weights moved off. Give the project more of " + e.second.device + " (Project::setBudget()), or run it on a device with more memory.";
+			else v.msg += "of which " + gb(held) + " is held by " + held_words(o) + ", and none of it can be moved off: what is held is state (a sequence's KV cache, optimizer moments), weights that '" + name
+				+ "' shares, or weights with nowhere to go (host memory full and no spill directory). To make room: give the project more of " + e.second.device
+				+ " (Project::setBudget()), let go of a model you no longer use (unset it so its graphs are released), give the project a spill directory, or run '"
+				+ name + "' on another device.";
+			char b[512];
+			snprintf(b, sizeof b, "{\"device\":\"%s\",\"physical\":\"%s\",\"graph\":\"%s\",\"budget\":%" PRIu64 ",\"needs\":{\"weights\":%" PRIu64 ",\"state\":%" PRIu64 ",\"working\":%" PRIu64 ",\"total\":%" PRIu64 "},\"held\":",
+				esc(e.second.device).c_str(), esc(e.first).c_str(), esc(name).c_str(), cap, w, s, e.second.working, w + s + e.second.working);
+			v.detail = b + held_json(o) + "}";
+			return v;
 		}
-		if (!why.empty() && can_wait) {
-			auto now = std::chrono::steady_clock::now();
-			if (me == p->waiting.end() && job && p->timeout > 0) {   /* it waits (its job is woken when something changes, or at its deadline) */
-				Waiter w;
-				auto tok = std::make_shared<WakeToken>();
-				tok->job = job;
-				*token = tok;
-				w.tok = tok; w.g = g; w.rank = rank; w.seq = p->seq++; w.phys = T; w.since = now;
-				w.deadline = now + std::chrono::microseconds((int64_t)(p->timeout * 1e6));
-				w.why = why;
-				p->waiting.push_back(w);
-				p->waited++;
-				timer_add(w.deadline, tok);
-				if (hold_until != std::chrono::steady_clock::time_point{}) timer_add(hold_until, tok);
-				*wait = true;
-				return SK_OK;
-			}
-			if (me != p->waiting.end() && now < me->deadline) {
-				me->why = why;
-				if (hold_until != std::chrono::steady_clock::time_point{}) timer_add(hold_until, me->tok);   /* (looks again when the hold ends) */
-				*wait = true;
-				return SK_OK;
-			}
-			/* its time is up (or it may not wait): refused, with who holds the device */
-			double waited = me != p->waiting.end() ? std::chrono::duration<double>(now - me->since).count() : 0;
-			if (me != p->waiting.end()) p->waiting.erase(me);
-			std::string devs;
-			std::string detail = "{\"graph\":\"" + esc(h.name) + "\",\"waited\":" + std::to_string(waited) + ",\"for\":\"" + esc(why) + "\",\"held\":{";
-			bool first = true;
-			for (const std::string &d : D) {
-				Held o = held_on(p, d, g);
-				o.who.erase(std::remove_if(o.who.begin(), o.who.end(), [&](const Held::Who &w) { return w.name == h.name && w.rank == rank; }), o.who.end());   /* (its own model's other graphs: not who is in the way) */
-				if (o.who.empty()) continue;
-				std::string dn = d == "host" ? "host memory" : d;   /* (the device's name, not its physical id) */
-				for (auto &e : mine) if (e.second.phys == d && d != "host") dn = e.second.device;
-				devs += (devs.empty() ? std::string() : std::string(" ")) + "On " + dn + ": " + held_words(o) + ".";
-				detail += (first ? "\"" : ",\"") + esc(d) + "\":" + held_json(o);
-				first = false;
-			}
-			detail += "}}";
-			p->refused++;
-			std::string msg = "'" + h.name + "' (" + rank_name(rank) + ") " + (waited > 0 ? "waited " + secs(waited) + " for " : "could not get ") + why
-				+ (p->timeout > 0 ? " (the project's lease timeout is " + secs(p->timeout) + ")." : " (the project does not let leases wait: lease timeout 0).") + (devs.empty() ? "" : " " + devs)
-				+ " To run it sooner: give it a higher rank, give the project more memory there, or a longer lease timeout.";
-			p->event("refused '" + h.name + "' after " + secs(waited) + " waiting for " + why);
-			if (fresh_holder) p->holders.erase(it);
-			l.unlock();
-			wake_all(p);
-			return fail_detail(SK_E_DOES_NOT_FIT, msg.c_str(), detail.c_str());
-		}
-		if (!refuse_msg.empty()) {
-			bool shared = false;   /* its weights also another holder's: they stay */
-			for (auto &x : p->holders) if (x.first != g) for (auto &rr : x.second.rows) for (auto &e : mine) for (auto &i : e.second.ids) if (rr.second.ids.count(i.first)) shared = true;
-			p->refused++;
-			p->event("refused '" + h.name + "': " + refuse_msg);
-			if (me != p->waiting.end()) p->waiting.erase(me);
-			if (fresh_holder) p->holders.erase(it);   /* (a refused run holds nothing: what it brought is given back below) */
-			l.unlock();
-			/* the weights compile put on the device for this run are given back (the next run brings them back) */
-			if (!shared && rp.c->be != &placer_rec && has_reside(rp.c->be)) { rp.c->be->b.plan_reside(rp.c->be->b.state, rp.c->plan, SK_RESIDE_DROP, nullptr); refresh(p); }
-			wake_all(p);
-			return fail_detail(SK_E_DOES_NOT_FIT, refuse_msg.c_str(), refuse_detail.c_str());
-		}
-		/* granted */
-		auto requested = me != p->waiting.end() ? me->since : std::chrono::steady_clock::now();
-		{
-			double waited = me != p->waiting.end() ? std::chrono::duration<double>(std::chrono::steady_clock::now() - me->since).count() : 0;
-			if (me != p->waiting.end()) {
-				if (waited >= 0.5) p->event("'" + h.name + "' (" + rank_name(rank) + ") waited " + secs(waited) + " for " + me->why);
-				p->waiting.erase(me);
-			}
+		return v;
+	};
+	/* the one way out of a refusal: it leaves the queue, a holder made for this run is dropped (a refused run holds nothing), p->mu is released and
+	 * the others look again. With drop_weights, what compile put on the device for this run is given back first (the next run brings it back) */
+	auto finish = [&](std::unique_lock<std::mutex> &l, std::map<const sk_graph *, Holder>::iterator it, bool fresh_holder, WaitIt me, bool drop_weights) {
+		bool shared = false;   /* its weights also another holder's: they stay */
+		if (drop_weights) for (auto &x : p->holders) if (x.first != g) for (auto &rr : x.second.rows) for (auto &e : mine) for (auto &i : e.second.ids) if (rr.second.ids.count(i.first)) shared = true;
+		if (me != p->waiting.end()) p->waiting.erase(me);
+		if (fresh_holder) p->holders.erase(it);
+		l.unlock();
+		if (drop_weights && !shared && rp.c->be != &placer_rec && has_reside(rp.c->be)) { rp.c->be->b.plan_reside(rp.c->be->b.state, rp.c->plan, SK_RESIDE_DROP, nullptr); refresh(p); }
+		wake_all(p);
+	};
+	/* granted, p->mu held (released on the way): its bookkeeping, and what it needs brought back before it runs */
+	auto after_grant = [&](std::unique_lock<std::mutex> &l, Holder &h, WaitIt me) {
+		int rank = h.rank;
+		auto requested = me != p->waiting.end() ? me->since : Clock::now();
+		if (me != p->waiting.end()) {
+			double waited = std::chrono::duration<double>(Clock::now() - me->since).count();
+			if (waited >= 0.5) p->event("'" + h.name + "' (" + rank_name(rank) + ") waited " + secs(waited) + " for " + me->why);
+			p->waiting.erase(me);
 		}
 		const bool new_plan = !same_plan_as(h.ckey, rp.c);
 		h.c = rp.c;
 		h.st = st;
-		h.used = std::chrono::steady_clock::now();
-		if (h.ended != std::chrono::steady_clock::time_point{}) {   /* its usual gap between runs (gaps of a second or more: it paused) */
+		h.used = Clock::now();
+		if (h.ended != Clock::time_point{}) {   /* its usual gap between runs (gaps of a second or more: it paused) */
 			double gp = std::chrono::duration<double>(requested - h.ended).count();
 			if (gp < 1) h.gap = h.gap < 0 ? gp : 0.7 * h.gap + 0.3 * gp;
 			else h.gap = -1;
@@ -1111,16 +1040,13 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 			uint64_t nowr = p->leases;
 			q.push_back(nowr);
 			while (!q.empty() && nowr - q.front() >= sk_project::ARR_WINDOW) q.pop_front();
-			{   /* a lease that follows another model's (anywhere in the project: models that take turns would swap at each) */
-				auto lo = p->last_on.find("");
-				std::pair<std::string, int> me_k{ h.name, h.rank };
-				if (lo != p->last_on.end() && lo->second != me_k) {
-					auto &w = p->switch_times[me_k];
-					w.push_back(nowr);
-					while (!w.empty() && nowr - w.front() >= sk_project::ARR_WINDOW) w.pop_front();
-				}
-				p->last_on[""] = me_k;
+			std::pair<std::string, int> me_k{ h.name, h.rank };
+			if (p->last_model && *p->last_model != me_k) {   /* a lease that follows another model's (anywhere in the project: models that take turns would swap at each) */
+				auto &w = p->switch_times[me_k];
+				w.push_back(nowr);
+				while (!w.empty() && nowr - w.front() >= sk_project::ARR_WINDOW) w.pop_front();
 			}
+			p->last_model = me_k;
 		}
 		lease.p = p;
 		lease.phys.clear();
@@ -1145,9 +1071,7 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 			std::map<std::string, std::pair<uint64_t, uint64_t>> by;   /* per device: bytes from host memory or a file, from the spill directory */
 			std::map<std::string, std::string> devname;
 			for (auto &e : h.rows) if (!e.second.resident) {
-				for (auto &i : e.second.ids) {
-					by[e.second.phys].first += i.second;
-				}
+				for (auto &i : e.second.ids) by[e.second.phys].first += i.second;
 				devname[e.second.phys] = e.second.device;
 			}
 			for (auto &d : by) {   /* what the eviction wrote to the spill directory comes from there (only that: round 49 counted rounding as spilled) */
@@ -1157,12 +1081,11 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 				d.second.first -= disk; d.second.second += disk;
 				p->spilled.erase(sp);
 			}
-			std::string name = h.name;
 			l.unlock();
 			for (auto &d : by) {
-				auto t0 = std::chrono::steady_clock::now();
+				auto t0 = Clock::now();
 				for (auto &pl : plans_on(rp.c, d.first)) if (has_reside(pl.first)) pl.first->b.plan_reside(pl.first->b.state, pl.second, SK_RESIDE_DEVICE, nullptr);
-				double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+				double took = std::chrono::duration<double>(Clock::now() - t0).count();
 				clear_error();
 				std::lock_guard<std::mutex> l2(p->mu);
 				uint64_t tot = d.second.first + d.second.second;
@@ -1170,28 +1093,107 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 				if (took > 0 && d.second.second) { double hr = p->rate.count(d.first + "|host") ? p->rate[d.first + "|host"] : 0; double rest = took - (hr > 0 ? d.second.first / hr : 0); if (rest > 0) p->rate[d.first + "|spill"] = d.second.second / rest; }
 				char rb[64];
 				snprintf(rb, sizeof rb, "%.1f GB/s", took > 0 ? tot / took / 1e9 : 0.0);
-				p->event("brought '" + name + "' back to " + devname[d.first] + ": " + gb(tot) + " of weights in " + secs(took) + " (" + rb + (d.second.second ? ", " + gb(d.second.second) + " of it from the spill directory" : std::string()) + ")");
+				p->event("brought '" + myname + "' back to " + devname[d.first] + ": " + gb(tot) + " of weights in " + secs(took) + " (" + rb + (d.second.second ? ", " + gb(d.second.second) + " of it from the spill directory" : std::string()) + ")");
 			}
 			refresh(p);
 		}
 		if (!back.empty()) {
 			if (l.owns_lock()) l.unlock();
-			auto t0 = std::chrono::steady_clock::now();
+			auto t0 = Clock::now();
 			uint64_t n = 0;
 			std::string dev;
 			for (auto &b : back) { uint64_t k = 0; if (b.second.be->b.tensor_reside(b.second.be->b.state, b.first, SK_RESIDE_DEVICE, &k) == SK_OK) n += k; dev = mydev.count(b.second.phys) ? mydev[b.second.phys] : b.second.phys; }
 			clear_error();
-			double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+			double took = std::chrono::duration<double>(Clock::now() - t0).count();
 			std::lock_guard<std::mutex> l2(p->mu);
 			p->event("brought the state of '" + myname + "' back to " + dev + ": " + gb(n) + " in " + secs(took));
 		}
-		{
-			if (l.owns_lock()) l.unlock();
-			std::lock_guard<std::mutex> l3(p->mu);
-			auto hh = p->holders.find(g);
-			if (hh != p->holders.end()) hh->second.started = std::chrono::steady_clock::now();
+		if (l.owns_lock()) l.unlock();
+		std::lock_guard<std::mutex> l3(p->mu);
+		auto hh = p->holders.find(g);
+		if (hh != p->holders.end()) hh->second.started = Clock::now();
+	};
+	for (int round = 0;; round++) {
+		std::unique_lock<std::mutex> l(p->mu);
+		auto it = p->holders.find(g);
+		bool fresh_holder = it == p->holders.end();
+		if (fresh_holder) {
+			Holder h;
+			h.name = graph_name(g);
+			h.rank = g->proj_rank;
+			it = p->holders.emplace(g, std::move(h)).first;
+			if (p->is_default) g->in_default = true;
 		}
-		return SK_OK;
+		Holder &h = it->second;
+		std::shared_ptr<WakeToken> mytok = token && *token ? std::static_pointer_cast<WakeToken>(*token) : nullptr;
+		auto me = std::find_if(p->waiting.begin(), p->waiting.end(), [&](const Waiter &w) { return mytok && w.tok == mytok; });
+		Verdict v = evaluate(h, me, l);
+		switch (v.k) {
+		case Verdict::Evict: case Verdict::MoveState: {
+			std::string nm = h.name;
+			int rank = h.rank;
+			l.unlock();
+			if (v.k == Verdict::Evict) evict(p, v.cand, v.phys, v.device, nm, rank, v.over);
+			else move_state(p, v.sm, v.phys, v.device, nm, rank, v.over);
+			if (round > 64) return fail(SK_E_INTERNAL, "project: eviction did not settle");
+			continue;
+		}
+		case Verdict::Wait: {
+			auto now = Clock::now();
+			if (me == p->waiting.end() && job && p->timeout > 0) {   /* it waits (its job is woken when something changes, or at its deadline) */
+				Waiter w;
+				auto tok = std::make_shared<WakeToken>();
+				tok->job = job;
+				*token = tok;
+				w.tok = tok; w.g = g; w.rank = h.rank; w.seq = p->seq++; w.phys = T; w.since = now;
+				w.deadline = now + std::chrono::microseconds((int64_t)(p->timeout * 1e6));
+				w.why = v.why;
+				p->waiting.push_back(w);
+				p->waited++;
+				timer_add(w.deadline, tok);
+				if (v.hold_until != Clock::time_point{}) timer_add(v.hold_until, tok);
+				*wait = true;
+				return SK_OK;
+			}
+			if (me != p->waiting.end() && now < me->deadline) {
+				me->why = v.why;
+				if (v.hold_until != Clock::time_point{}) timer_add(v.hold_until, me->tok);   /* (looks again when the hold ends) */
+				*wait = true;
+				return SK_OK;
+			}
+			/* its time is up (or it may not wait): refused, with who holds the device */
+			double waited = me != p->waiting.end() ? std::chrono::duration<double>(now - me->since).count() : 0;
+			std::string devs;
+			std::string detail = "{\"graph\":\"" + esc(h.name) + "\",\"waited\":" + std::to_string(waited) + ",\"for\":\"" + esc(v.why) + "\",\"held\":{";
+			bool first = true;
+			for (const std::string &d : D) {
+				Held o = held_on(p, d, g);
+				o.who.erase(std::remove_if(o.who.begin(), o.who.end(), [&](const Held::Who &w) { return w.name == h.name && w.rank == h.rank; }), o.who.end());   /* (its own model's other graphs: not who is in the way) */
+				if (o.who.empty()) continue;
+				std::string dn = d == "host" ? "host memory" : d;   /* (the device's name, not its physical id) */
+				for (auto &e : mine) if (e.second.phys == d && d != "host") dn = e.second.device;
+				devs += (devs.empty() ? std::string() : std::string(" ")) + "On " + dn + ": " + held_words(o) + ".";
+				detail += (first ? "\"" : ",\"") + esc(d) + "\":" + held_json(o);
+				first = false;
+			}
+			detail += "}}";
+			p->refused++;
+			std::string msg = "'" + h.name + "' (" + rank_name(h.rank) + ") " + (waited > 0 ? "waited " + secs(waited) + " for " : "could not get ") + v.why
+				+ (p->timeout > 0 ? " (the project's lease timeout is " + secs(p->timeout) + ")." : " (the project does not let leases wait: lease timeout 0).") + (devs.empty() ? "" : " " + devs)
+				+ " To run it sooner: give it a higher rank, give the project more memory there, or a longer lease timeout.";
+			p->event("refused '" + h.name + "' after " + secs(waited) + " waiting for " + v.why);
+			finish(l, it, fresh_holder, me, false);
+			return fail_detail(SK_E_DOES_NOT_FIT, msg.c_str(), detail.c_str());
+		}
+		case Verdict::Refuse:
+			p->refused++;
+			p->event("refused '" + h.name + "': " + v.msg);
+			finish(l, it, fresh_holder, me, true);   /* (a refused run holds nothing: what it brought is given back) */
+			return fail_detail(SK_E_DOES_NOT_FIT, v.msg.c_str(), v.detail.c_str());
+		case Verdict::Grant:
+			after_grant(l, h, me);
+			return SK_OK;
+		}
 	}
 }
 
