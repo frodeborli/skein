@@ -1504,7 +1504,7 @@ static void arrange(sk_project *p)
 		auto os = o != old.end() ? o->second.slot.find(t.phys) : std::map<std::string, sk_project::Slot>::const_iterator();
 		if (!m->hinted && !m->measured && o != old.end() && (costed(o->second) || m->ran_any) && os != o->second.slot.end()) {   /* (counted runs: once it has run, only its measured runs move it) */
 			s = os->second;   /* (its how says it chose swapping: the note of what came of it is made from this) */
-			s.kept = true; s.reason.clear(); s.decision.clear(); s.unused = false;
+			s.kept = true;
 			if (s.cap >= cap_of[t.phys]) { s.take = l; s.need = 0; }   /* (swapped: the whole budget is its when it runs, nothing is arranged beside it) */
 			else if (s.cap > 1) { s.take = std::min<uint64_t>(l, s.cap); s.need = need - std::min(need, s.take); }
 			else { s.take = 0; s.need = need; }
@@ -1593,8 +1593,7 @@ static void arrange(sk_project *p)
 			need = s.need;
 			given |= s.how == sk_project::Place::Fit;
 			unused |= s.unused;
-			if (s.kept) why = old.find(m->k)->second.why;   /* (all of its old words, and what is added to them below) */
-			else if (!s.reason.empty()) why += (why.empty() ? "" : "; ") + s.reason;
+			if (!s.reason.empty()) why += (why.empty() ? "" : "; ") + s.reason;
 			if (!s.decision.empty()) decision = s.decision;
 			a.slot[t.phys] = std::move(s);
 		}
