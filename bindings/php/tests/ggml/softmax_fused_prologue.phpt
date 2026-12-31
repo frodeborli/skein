@@ -17,8 +17,10 @@ use Skein\{Add, Cast, Graph, Input, MatMul, Mul, Softmax, Sum};
 use function Skein\grad;
 
 $flat = function ($t) { $a = ($t->buffer->device->hostAccessible ? $t : $t->to(CpuDevice::get()))->toArray(); $f = []; array_walk_recursive($a, function ($v) use (&$f) { $f[] = $v; }); return $f; };
-/* (a training step's softmax, its gradient read from its result, is the plugin's, whatever its rows (softmax_grad_own_steps.phpt): before,
- * a generated kernel took the small ones with their operand's passes, fused 0 here) */
+/* (a training step's softmax, its gradient read from its result, is the plugin's, whatever its rows: before, a generated kernel took the
+ * small ones with their operand's passes, fused 0 here. Compiler 4: the gradient and the widening of its dy are the plugin's own steps too
+ * (softmax_grad_own_step.phpt), so vis_softmax_grad recomputes y at every shape: before, a generated kernel took the small ones' gradients,
+ * recomputed 0 here) */
 foreach ([[[3, 5, 9], [1, 5, 9], 'medium'], [[2, 320, 833], [2, 1, 833], 'highest'], [[2, 2, 160, 840], [1, 2, 1, 840], 'medium'], [[2, 2, 160, 840], [1, 2, 1, 840], 'highest'], [[2, 2, 160, 833], [1, 2, 1, 833], 'medium'], [[2, 3, 7, 41], [1, 3, 7, 41], 'medium'], [[3, 2, 5, 9], [3, 1, 1, 9], 'highest'], [[2, 3, 160, 840], [2, 1, 160, 840], 'medium']] as [$shape, $ms, $prec]) {
     $n = array_product($shape); $nm = array_product($ms); $C = end($shape); $D = 8;
     $qs = $shape; $qs[count($qs) - 1] = $D; $ks = $shape; $ks[count($ks) - 2] = $D;
@@ -72,13 +74,13 @@ foreach ([[[2, 2, 160, 840], [1, 2, 1, 840]], [[2, 2, 160, 833], [1, 2, 1, 833]]
 }
 ?>
 --EXPECT--
-[3,5,9] medium, mask [1,5,9]: fused 1, y recomputed in the gradient 0; y the reference's, NaN 27 of the reference's 27; dq the reference's, NaN 24 of the reference's 24
-[2,320,833] highest, mask [2,1,833]: fused 1, y recomputed in the gradient 0; y the reference's, NaN 266560 of the reference's 266560; dq the reference's, NaN 2560 of the reference's 2560
+[3,5,9] medium, mask [1,5,9]: fused 1, y recomputed in the gradient 1; y the reference's, NaN 27 of the reference's 27; dq the reference's, NaN 24 of the reference's 24
+[2,320,833] highest, mask [2,1,833]: fused 1, y recomputed in the gradient 1; y the reference's, NaN 266560 of the reference's 266560; dq the reference's, NaN 2560 of the reference's 2560
 [2,2,160,840] medium, mask [1,2,1,840]: fused 1, y recomputed in the gradient 1; y the reference's, NaN 268800 of the reference's 268800; dq the reference's, NaN 2560 of the reference's 2560
 [2,2,160,840] highest, mask [1,2,1,840]: fused 1, y recomputed in the gradient 1; y the reference's, NaN 268800 of the reference's 268800; dq the reference's, NaN 2560 of the reference's 2560
 [2,2,160,833] medium, mask [1,2,1,833]: fused 1, y recomputed in the gradient 1; y the reference's, NaN 266560 of the reference's 266560; dq the reference's, NaN 2560 of the reference's 2560
-[2,3,7,41] medium, mask [1,3,7,41]: fused 1, y recomputed in the gradient 0; y the reference's, NaN 82 of the reference's 82; dq the reference's, NaN 16 of the reference's 16
-[3,2,5,9] highest, mask [3,1,1,9]: fused 1, y recomputed in the gradient 0; y the reference's, NaN 90 of the reference's 90; dq the reference's, NaN 80 of the reference's 80
+[2,3,7,41] medium, mask [1,3,7,41]: fused 1, y recomputed in the gradient 1; y the reference's, NaN 82 of the reference's 82; dq the reference's, NaN 16 of the reference's 16
+[3,2,5,9] highest, mask [3,1,1,9]: fused 1, y recomputed in the gradient 1; y the reference's, NaN 90 of the reference's 90; dq the reference's, NaN 80 of the reference's 80
 [2,3,160,840] medium, mask [2,1,160,840]: fused 1, y recomputed in the gradient 1; y the reference's, NaN 2520 of the reference's 2520; dq the reference's, NaN 24 of the reference's 24
 [2,2,160,840], y read by a product: fused 1, recomputed 1, scores and dy kept in BFloat16 2, y in BFloat16 alone 1, dx written in BFloat16 1 and scaled 1 by the kernel; dq within BFloat16's rounding of the reference's; dv within BFloat16's rounding of the reference's
 [2,2,160,833], y read by a product: fused 1, recomputed 1, scores and dy kept in BFloat16 2, y in BFloat16 alone 1, dx written in BFloat16 1 and scaled 1 by the kernel; dq within BFloat16's rounding of the reference's; dv within BFloat16's rounding of the reference's
