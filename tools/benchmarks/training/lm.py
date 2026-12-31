@@ -43,6 +43,8 @@ def step():
 torch.cuda.synchronize(); t0 = time.time(); l0 = step(); first = time.time() - t0
 for _ in range(2): step()
 torch.cuda.reset_peak_memory_stats(); t0 = time.time()
-for _ in range(steps): l = step()
+ls = []
+for _ in range(steps): ls.append(step()); l = ls[-1]
+print('losses ' + ' '.join(f'{v:.4f}' for v in ls))
 el = time.time() - t0
 print(f"torch-{mode} {d.rstrip('/').split('/')[-1]} {kind} B={B} T={T} {prec}{'' if tf32 else ' notf32'} ckpt={ckpt}: first step {first:.2f} s (loss {l0:.4f}), {steps} steps {el/steps:.3f} s/step, {B*T*steps/el:.0f} tokens/s (loss {l:.4f}), torch peak allocated {torch.cuda.max_memory_allocated()/2**20:.0f} MiB")

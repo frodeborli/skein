@@ -43,7 +43,9 @@ if ($kind === 'full') {
 $t0 = microtime(true); $l0 = $step(); $first = microtime(true) - $t0;
 for ($i = 0; $i < 2; $i++) $step();   /* (warm) */
 $t0 = microtime(true);
-for ($i = 0; $i < $steps; $i++) $l = $step();
+$ls = [];
+for ($i = 0; $i < $steps; $i++) $ls[] = $l = $step();
+echo 'losses ', implode(' ', array_map(fn($x) => sprintf('%.4f', $x), $ls)), "\n";
 $dt = microtime(true) - $t0;
 printf("skein %s %s B=%d T=%d %s%s ckpt=%s: first step %.2f s (loss %.4f), %d steps %.3f s/step, %.0f tokens/s (loss %.4f)\n",
     basename($dir), $kind, $B, $T, $prec, getenv('MATMUL') ? ' ' . getenv('MATMUL') : '', $ckpt, $first, $l0, $steps, $dt / $steps, $B * $T * $steps / $dt, $l);
