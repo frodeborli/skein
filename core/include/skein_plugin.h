@@ -116,6 +116,9 @@ typedef enum sk_program_op {
  * classes them (the reference backend's evaluation, shape inference, grad, fusion, bf16 staging, the placement's and the plugins' lowering) takes
  * these, so a new unary operation is added in one place. Used as `SKOP_CASES_UNARY_FLOAT case SKOP_ADD: ...` */
 #define SKOP_CASES_UNARY_FLOAT case SKOP_NEG: case SKOP_EXP: case SKOP_LOG: case SKOP_SQRT: case SKOP_SIN: case SKOP_COS: case SKOP_RECIPROCAL: case SKOP_TANH: case SKOP_ERF: case SKOP_SIGMOID:
+/* the operations whose kernels in a backend take Float32 and Float16 (the unary ones, add sub mul div pow maximum, where): a BFloat16 value goes through
+ * them in Float32, so graph.cpp's decomposition costs and place.c's staging count the copies of those operations alike */
+#define SKOP_CASES_FLOAT_KERNEL SKOP_CASES_UNARY_FLOAT case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_WHERE:
 #define SKOP_IS_NAMED(op) ((op) >= SKOP_FIRST_NAMED && (op) < SKOP_COUNT)
 
 #define SK_DYN 1000          /* shape codes <= -SK_DYN: a dynamic dimension, the operand -v - SK_DYN */

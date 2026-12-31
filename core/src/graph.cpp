@@ -2084,7 +2084,7 @@ Bound *bound_decomposed(sk_context *ctx, Bound *b)
 static bool elementwise_op(int32_t op)
 {
 	switch (op) {
-	SKOP_CASES_UNARY_FLOAT case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_POW: case SKOP_MAXIMUM: case SKOP_WHERE: return true;
+	SKOP_CASES_FLOAT_KERNEL return true;
 	default: return false;
 	}
 }
