@@ -31,6 +31,10 @@ add_test(NAME device_index COMMAND device_index)
 add_executable(kcost_enough core/kcost_enough.cpp)   # (compiler 4) a measurement's rounds: a far call stops at 4, a close one gets all 16
 target_include_directories(kcost_enough PRIVATE ${PROJECT_SOURCE_DIR}/core/src)
 add_test(NAME kcost_enough COMMAND kcost_enough)
+add_executable(decomp_memo core/decomp_memo.cpp)   # (compiler 4) a gradient operation decomposed once in a fusion pass: counted by the nodes made
+target_include_directories(decomp_memo PRIVATE ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_BINARY_DIR}/core)
+target_link_libraries(decomp_memo skein)
+add_test(NAME decomp_memo COMMAND decomp_memo)
 add_executable(residency_room core/residency_room.cpp)   # (residency) the room a promoted tensor may take under a project's budget: counted once, refused past the cap
 target_include_directories(residency_room PRIVATE ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_BINARY_DIR}/core)
 target_link_libraries(residency_room skein)

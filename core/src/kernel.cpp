@@ -176,12 +176,13 @@ struct Gen {
 	{
 		for (int round = 0; round < 8; round++) {
 			std::set<const sk_expr *> named, seen;
+			std::map<const sk_expr *, sk_expr *> edge;   /* (what the part reads: kept as it is, and substitute() walks no further) */
 			std::vector<const sk_expr *> st(roots.begin(), roots.end());
 			while (!st.empty()) {
 				const sk_expr *x = st.back();
 				st.pop_back();
 				if (!seen.insert(x).second) continue;
-				if (stop ? stop->count(x) || leaf_op(x) : !in_part(x)) continue;
+				if (stop ? stop->count(x) || leaf_op(x) : !in_part(x)) { edge[x] = const_cast<sk_expr *>(x); continue; }
 				if (x->op == SKOP_SCAN) continue;   /* (its body: expanded on its own; the loop itself stays a loop: a scan is among the named operations
 				                                     * now, and decomposing it here unrolled every loop of a kernel, one copy of its body per step) */
 				if (SKOP_IS_NAMED(x->op)) named.insert(x);
@@ -189,7 +190,7 @@ struct Gen {
 			}
 			if (named.empty()) return true;
 			std::vector<sk_expr *> res;
-			if (!substitute(ctx, nullptr, 0, roots, res, nullptr, &named)) return no(std::string("its named operations do not decompose: ") + (last_error()->message ? last_error()->message : ""));
+			if (!substitute(ctx, nullptr, 0, roots, res, nullptr, &named, &edge)) return no(std::string("its named operations do not decompose: ") + (last_error()->message ? last_error()->message : ""));
 			if (owned_inputs) for (sk_expr *r : roots) release(r);
 			roots = res;
 			owned_inputs = true;
@@ -2300,6 +2301,7 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 	const std::map<const sk_expr *, std::vector<int64_t>> *sizes, const std::set<const sk_expr *> *leave, std::map<const void *, std::vector<const sk_expr *>> *formed,
 	const std::vector<std::vector<const sk_expr *>> *replay, double *peak)
 {
+	DecompMemoScope decomps;   /* (a gradient operation decomposed once for every try of its groups: core.h) */
 	/* the nodes, operands first */
 	std::vector<const sk_expr *> order;
 	{

@@ -1605,7 +1605,87 @@ static Ref attention_std(Dec &b, const std::vector<Ref> &o, const AttrList &at, 
 	return b.reshape(y, { qd[0], qd[1], qd[2], vd[3] });
 }
 
+namespace {
+/* (DecompMemoScope) a decomposition over inputs of the operands' types: the inputs, and what the decomposition gave (held) */
+struct DecompMemo { std::vector<sk_expr *> ins, outs, consts; bool ok = true; };   /* (consts: its scalar constants, made again at each use as a
+                                                                                    * fresh decomposition makes them: the same steps either way; ok: false where it has other leaves) */
+struct DecompMemos { sk_context *ctx = nullptr; std::map<std::string, DecompMemo> m; };
+thread_local DecompMemos *tl_decomp_memo = nullptr;
+bool decompose_once(sk_context *ctx, const sk_expr *x, const std::vector<sk_expr *> &ops, std::vector<sk_expr *> &outs);
+/* the key of x's decomposition over operands of these types, or "" where it is not kept: an operation decomposed by autodiff, operands of
+ * known sizes and none a constant (a decomposition may fold a constant), attributes of single values */
+std::string decomp_key(const sk_expr *x, const std::vector<sk_expr *> &ops)
+{
+	switch (x->op) {
+	case SKOP_RMS_NORM_GRAD: case SKOP_SOFTMAX_GRAD: case SKOP_SILU_GRAD: case SKOP_ROPE_GRAD: case SKOP_LAYER_NORM_GRAD: case SKOP_GELU_GRAD: break;
+	default: return "";
+	}
+	std::string k = std::to_string(x->op);
+	for (const sk_expr *o : ops) {
+		if (o->op == SKOP_CONSTANT || o->t.ndim < 0 || o->t.dtype < 0) return "";
+		k += "|" + std::to_string(o->t.dtype) + ":";
+		for (int a = 0; a < o->t.ndim; a++) { if (o->t.dims[a] < 0) return ""; k += std::to_string(o->t.dims[a]) + ","; }
+	}
+	char b[64];
+	for (const sk_attr &a : x->ext->attrs.v) {
+		k += std::string("|") + (a.name ? a.name : "") + "=";
+		switch (a.kind) {
+		case SK_ATTR_INT: k += std::to_string(a.u.i); break;
+		case SK_ATTR_FLOAT: snprintf(b, sizeof b, "%a", a.u.f); k += b; break;
+		case SK_ATTR_BOOL: k += a.u.b ? "1" : "0"; break;
+		case SK_ATTR_DTYPE: k += std::to_string((int)a.u.dtype); break;
+		case SK_ATTR_STRING: k += a.u.s ? a.u.s : ""; break;
+		default: return "";
+		}
+	}
+	return k;
+}
+}
+
 bool decompose_named(sk_context *ctx, const sk_expr *x, const std::vector<sk_expr *> &ops, std::vector<sk_expr *> &outs)
+{
+	std::string key = tl_decomp_memo && (!tl_decomp_memo->ctx || tl_decomp_memo->ctx == ctx) ? decomp_key(x, ops) : "";
+	if (key.empty()) return decompose_once(ctx, x, ops, outs);
+	tl_decomp_memo->ctx = ctx;
+	auto it = tl_decomp_memo->m.find(key);
+	if (it == tl_decomp_memo->m.end()) {
+		DecompMemo d;
+		for (size_t j = 0; j < ops.size(); j++) {
+			d.ins.push_back(expr_new(ctx, SKOP_INPUT, ops[j]->t, nullptr, 0, nullptr, 0, 0));
+			d.ins.back()->name = strdup(("dm" + std::to_string(j)).c_str());
+		}
+		if (!decompose_once(ctx, x, d.ins, d.outs)) { for (sk_expr *e : d.ins) release(e); return false; }
+		std::set<const sk_expr *> seen(d.ins.begin(), d.ins.end());
+		std::vector<sk_expr *> st;
+		for (sk_expr *o : d.outs) if (o) st.push_back(o);
+		while (!st.empty()) {
+			sk_expr *y = st.back();
+			st.pop_back();
+			if (!seen.insert(y).second) continue;
+			if (y->n == 0) { if (y->op == SKOP_CONSTANT && !y->tensor && y->t.ndim == 0) d.consts.push_back(y); else d.ok = false; }
+			for (uint32_t k = 0; k < y->n; k++) st.push_back(y->in[k]);
+		}
+		it = tl_decomp_memo->m.emplace(key, std::move(d)).first;
+	}
+	if (!it->second.ok) return decompose_once(ctx, x, ops, outs);
+	/* (the operands in the inputs' places and new constants: the decomposition's nodes made again, new) */
+	std::map<const sk_expr *, sk_expr *> put;
+	std::vector<sk_expr *> made;
+	for (size_t j = 0; j < ops.size(); j++) put[it->second.ins[j]] = ops[j];
+	for (const sk_expr *c : it->second.consts) { made.push_back(expr_new(ctx, SKOP_CONSTANT, c->t, nullptr, 0, c->iv.data(), (uint32_t)c->iv.size(), c->fv)); put[c] = made.back(); }
+	std::vector<sk_expr *> roots, res;
+	for (sk_expr *o : it->second.outs) if (o) roots.push_back(o);
+	const bool done = substitute(ctx, nullptr, 0, roots, res, nullptr, nullptr, &put);
+	for (sk_expr *m : made) release(m);
+	if (!done) return false;
+	outs.clear();
+	size_t k = 0;
+	for (sk_expr *o : it->second.outs) outs.push_back(o ? res[k++] : nullptr);
+	return true;
+}
+
+namespace {
+bool decompose_once(sk_context *ctx, const sk_expr *x, const std::vector<sk_expr *> &ops, std::vector<sk_expr *> &outs)
 {
 	if (x->op == SKOP_SCAN) return scan_unroll(ctx, x, ops, outs);
 	if (is_ctl(x->op)) return ctl_decompose(ctx, x, ops, outs);
@@ -1632,6 +1712,16 @@ bool decompose_named(sk_context *ctx, const sk_expr *x, const std::vector<sk_exp
 		fail(f.st, "The decomposition of %s(): %s", nop(x->op).name, f.msg.c_str());
 		return false;
 	}
+}
+}
+
+DecompMemoScope::DecompMemoScope() : outer(tl_decomp_memo == nullptr) { if (outer) tl_decomp_memo = new DecompMemos; }
+DecompMemoScope::~DecompMemoScope()
+{
+	if (!outer) return;
+	for (auto &kv : tl_decomp_memo->m) { for (sk_expr *e : kv.second.ins) release(e); for (sk_expr *e : kv.second.outs) if (e) release(e); }
+	delete tl_decomp_memo;
+	tl_decomp_memo = nullptr;
 }
 
 } // namespace sk

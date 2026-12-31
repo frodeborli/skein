@@ -173,7 +173,7 @@ namespace sk {
 sk_expr *expr_new(sk_context *ctx, int op, const Type &t, sk_expr **operands, uint32_t n, const int64_t *iv, uint32_t niv, double fv);   /* takes the operand references */
 extern thread_local int backprop_depth;   /* (compiler 4) > 0 while grad()'s backprop builds: the nodes it makes are sk_expr::grad */
 sk_expr *constant_new(sk_context *ctx, int kind, int64_t i, double d, int dtype);
-uint64_t expr_serial_now();   /* the serial of the last node made: a node made later has a larger one (compiler round 1: a foreach's part of a graph) */    /* kind 1 bool, 2 int, 3 float */
+SK_API uint64_t expr_serial_now();   /* the serial of the last node made: a node made later has a larger one (compiler round 1: a foreach's part of a graph) */    /* kind 1 bool, 2 int, 3 float */
 sk_expr *tensor_new(sk_context *ctx, DLManagedTensorVersioned *t);                   /* takes the tensor */
 inline sk_expr *retain(sk_expr *e) { e->rc.fetch_add(1, std::memory_order_relaxed); return e; }
 void release(sk_expr *e);
@@ -217,9 +217,13 @@ int64_t attention_std_chunks(int64_t s, int tpp);   /* (compiler round 10) flash
 extern thread_local const std::map<const sk_expr *, int> *tl_attention_impl;   /* (compiler round 4) attention nodes decomposed as the standard library's flashAttention (1) or flashDecoding (2, + its tiles a part << 8): ops.cpp */
 bool attention_std_tiles_differ(int64_t t, int64_t s);   /* (compiler round 12) flashAttention's dividing tiles are not the library's 32 */
 bool attention_std_fits(const sk_expr *x);
-bool decompose_named(sk_context *ctx, const sk_expr *x, const std::vector<sk_expr *> &ops, std::vector<sk_expr *> &outs);   /* new references */
+SK_API bool decompose_named(sk_context *ctx, const sk_expr *x, const std::vector<sk_expr *> &ops, std::vector<sk_expr *> &outs);   /* new references */
 /* while one lives (one expansion of a graph's named operations: substitute()), rope's decompositions share their tables (ops.cpp) */
 struct RopeMemoScope { RopeMemoScope(); ~RopeMemoScope(); bool outer; };
+/* (compiler 4) while one is alive on the thread, the gradient operations' decompositions (rms_norm_grad, silu_grad, ...: autodiff of the
+ * operation's decomposition, about 3 ms each) are made once for each operation, attributes and operand types, over inputs, and given again
+ * with the operands in their place (decompose_named()): a fusion pass decomposes the same node at every try of a group, a part and a split */
+struct SK_API DecompMemoScope { DecompMemoScope(); ~DecompMemoScope(); bool outer; };   /* (SK_API, with expr_serial_now and decompose_named: tests/core/decomp_memo.cpp) */
 /* an external node made by the ONNX importer: with a decomposition (no backend list: a backend claims it) */
 sk_status external_decomposable(sk_context *ctx, const sk_external_def *def, sk_decompose_fn decompose, const sk_operand *operands, size_t n, sk_expr **out, size_t nout);
 

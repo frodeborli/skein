@@ -55,6 +55,7 @@ struct ShapeCtx {
 struct Dfs {
 	std::vector<sk_expr *> order;
 	std::unordered_map<const sk_expr *, uint32_t> seen;   /* discovery index + 1 (0 while on the stack) */
+	const std::map<const sk_expr *, sk_expr *> *stop = nullptr;   /* (compiler 4) nodes visited but not their operands */
 
 	void visit(sk_expr *root)
 	{
@@ -67,7 +68,7 @@ struct Dfs {
 		while (!stack.empty()) {
 			Frame &f = stack.back();
 
-			if (f.i < f.o->n) {
+			if (f.i < f.o->n && !(stop && stop->count(f.o))) {
 				sk_expr *c = f.o->in[f.i++];
 
 				if (!seen.count(c)) {
@@ -837,6 +838,10 @@ bool substitute(sk_context *ctx, const sk_binding *bindings, size_t nb, const st
 	const std::vector<std::string> *known_inputs, const std::set<const sk_expr *> *expand, const std::map<const sk_expr *, sk_expr *> *replace, bool placed)
 {
 	Dfs d;
+	/* (compiler 4) without bindings, a replaced node's operands are not walked: a generated kernel's part, its operands replaced by themselves
+	 * (kgen's expand_named()), was walked back to the model's inputs at every try of a group, a part of it or a split (Qwen3-0.6B's first step:
+	 * 300 of them, 0.5 s) */
+	if (replace && !nb) d.stop = replace;
 	RopeMemoScope rope_tables;   /* (the expansion's ropes share their tables) */
 	std::unordered_map<const sk_expr *, sk_expr *> memo;                     /* node -> its replacement (owned) */
 	std::unordered_map<const sk_expr *, std::vector<sk_expr *>> xout;        /* a node with several results -> the outputs of its decomposition (owned) */
