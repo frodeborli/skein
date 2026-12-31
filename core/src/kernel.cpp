@@ -1734,13 +1734,23 @@ struct Gen {
 		Q = 1;
 		if (N == 1 || join_groups || jbase >= 0 || !scans.empty()) return true;
 		int64_t q = 0;
-		auto next_axis = [](const Type &t, int a) { for (int b = a + 1; b < t.ndim; b++) if (t.dims[b] != 1) return b; return -1; };
+		/* (compiler 4) the sub-rows' axes: those after the row's axis a whose sizes make q, the last of them (-1: they do not). One axis or
+		 * several: a per-head norm over [batch, tokens, heads, head_dim] has tokens x heads sub-rows (Qwen3's q and k norms; their gradients
+		 * ran as 4 rows of 1M elements, a thread a norm in turn: 3.8 ms against 0.16 for their operations) */
+		auto span = [](const Type &t, int a, int64_t want) -> int {
+			int64_t m = 1;
+			for (int b = a + 1; b < t.ndim && m < want; b++) { if (t.dims[b] == 1) continue; m *= t.dims[b]; if (m == want) return b; }
+			return -1;
+		};
+		std::vector<const sk_expr *> perms;
 		for (const sk_expr *x : order) {
 			if (x->op == SKOP_MATMUL || x->op == SKOP_SCAN) return true;
 			/* (the values that move elements between positions: a permute's element of a sub-row reads the reductions of another; the
 			 * softcapped attention's backward, its probabilities stored transposed, read the softmax of the wrong row. A reshape that
-			 * only adds or drops axes of 1 moves none) */
-			if (x->op == SKOP_PERMUTE_DIMS || x->op == SKOP_FLIP || x->op == SKOP_CONCAT || x->op == SKOP_TAKE || x->op == SKOP_PAD || x->op == SKOP_SLICE) return true;
+			 * only adds or drops axes of 1 moves none. A permute of the sub-rows' axes alone over what reads only the part's operands
+			 * element by element moves no reduction's result: checked below) */
+			if (x->op == SKOP_PERMUTE_DIMS) { perms.push_back(x); continue; }
+			if (x->op == SKOP_FLIP || x->op == SKOP_CONCAT || x->op == SKOP_TAKE || x->op == SKOP_PAD || x->op == SKOP_SLICE) return true;
 			if (x->op == SKOP_RESHAPE) {
 				std::vector<int64_t> p, q;
 				for (int b = 0; b < x->t.ndim; b++) if (x->t.dims[b] != 1) p.push_back(x->t.dims[b]);
@@ -1756,22 +1766,35 @@ struct Gen {
 			const sk_expr *in = x->in[0];
 			auto ii = ax.find(in);
 			int ia = ii != ax.end() ? ii->second : first_axis(in->t, -1);
-			int b = ia < 0 ? -1 : next_axis(in->t, ia);
-			if (b < 0 || in->t.dims[b] != q) return true;
+			int b = ia < 0 ? -1 : span(in->t, ia, q);
+			if (b < 0) return true;
 			if (x->iv.size() > 1 && x->iv[1] == 1) return true;
-			for (size_t j = 2; j < x->iv.size(); j++) if (x->iv[j] <= b) return true;   /* (the sub-rows' axis, or one before it, reduced) */
+			for (size_t j = 2; j < x->iv.size(); j++) if (x->iv[j] <= b) return true;   /* (the sub-rows' axes, or one before them, reduced) */
 		}
 		if (q <= 1) return true;
 		for (const sk_expr *y : order) {
 			auto it = ax.find(y);
 			if (it == ax.end() || it->second < 0) continue;
 			if (mult.count(y) && mult[y] != 1) return true;
-			const int b = next_axis(y->t, it->second);
-			if (b < 0 || y->t.dims[b] != q) return true;
+			if (span(y->t, it->second, q) < 0) return true;
 		}
-		for (size_t j = 0; j < outs.size(); j++) {
-			const int b = next_axis(outs[j]->t, oax[j]);
-			if (b < 0 || outs[j]->t.dims[b] != q || row_elems(j) % q) return true;
+		for (size_t j = 0; j < outs.size(); j++) if (span(outs[j]->t, oax[j], q) < 0 || row_elems(j) % q) return true;
+		for (const sk_expr *x : perms) {
+			auto it = ax.find(x);
+			if (it == ax.end() || it->second < 0) return true;
+			const int a = it->second, b = span(x->t, a, q);
+			if (b < 0 || x->iv.size() != (size_t)x->t.ndim) return true;
+			for (int k = 0; k < x->t.ndim; k++) if ((k <= a || k > b) && x->iv[k] != k) return true;   /* (the row's axis and the sub-rows' elements stay) */
+			/* (below it only what reads the part's operands element by element: no reduction's result to move) */
+			std::vector<const sk_expr *> st(1, x->in[0]);
+			std::set<const sk_expr *> seen;
+			while (!st.empty()) {
+				const sk_expr *y = st.back();
+				st.pop_back();
+				if (!seen.insert(y).second || !in_part(y)) continue;
+				if (y->op == SKOP_SUM || y->op == SKOP_MAX || y->op == SKOP_PROD || y->op == SKOP_PERMUTE_DIMS || y->op == SKOP_BROADCAST_TO || y->op == SKOP_RESHAPE) return true;
+				for (uint32_t k = 0; k < y->n; k++) st.push_back(y->in[k]);
+			}
 		}
 		Q = q;
 		return true;
