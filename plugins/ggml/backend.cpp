@@ -7418,8 +7418,34 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		return true;
 	}
 	case SKOP_RMS_NORM_GRAD: {   /* dy, x, w: dx = RMS_NORM_BACK(dy w', x), dw = the sum over the rows of dy rms_norm(x) (w' = w, or 1 + w) */
-		ggml_tensor *dy = f32(cont(O(0).t)), *x = f32(cont(O(1).t)), *w_ = f32(cont(O(2).t));
 		float eps = (float)attr_f(s, "eps", 1e-6);
+#ifdef SKEIN_GGML_CUDA_KERNELS
+		{   /* (compiler 4) dx not read (a generated kernel computes it, the operation kept for dw): dw alone by the plugin's kernel (VIS_RMS_DW),
+			 * dy and x read as they are (Float32 or BFloat16), as torch's weight gradient reads them */
+			bool dx_read = false;
+			for (uint32_t j = i + 1; j < p->nsteps && !dx_read; j++) {
+				const sk_step &u = p->steps[j];
+				dx_read = u.kind == SK_STEP_OP && u.op == SKOP_RESULT && u.noperands == 1 && u.operands[0] == (int32_t)i && u.niv > 0 && u.iv[0] == 0;
+			}
+			ggml_tensor *dy0 = cont(O(0).t), *x0 = cont(O(1).t);
+			auto ok16 = [](const ggml_tensor *t) { return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_BF16; };
+			int64_t nw[4];
+			if (cuda && pl->vis_norm && !dx_read && ok16(dy0) && ok16(x0) && ggml_are_same_shape(dy0, x0) && ne_of(st(2), nw)) {
+				const int64_t D = x0->ne[0], R = ggml_nelements(x0) / D;
+				VisOp op;
+				op.kind = VIS_RMS_DW; op.N = R; op.D = D; op.eps = eps;
+				op.io16 = (dy0->type == GGML_TYPE_BF16 ? 1 : 0) | (x0->type == GGML_TYPE_BF16 ? 2 : 0);
+				pl->vis_ops.push_back(op);
+				pl->own_ops = true;
+				ggml_tensor *args[2] = { dy0, x0 };
+				ggml_tensor *r = ggml_custom_4d(g, GGML_TYPE_F32, 2 * D, 1, 1, 1, args, 2, own_op_cpu, 1, &pl->vis_ops.back());   /* [dw | D unused] */
+				const int dwt = p->steps[s.operands[2]].dtype;
+				res[i] = { { nullptr, p->steps[s.operands[1]].dtype }, { as_dt(ggml_reshape_4d(g, ggml_view_1d(g, r, D, 0), nw[0], nw[1], nw[2], nw[3]), dwt), dwt } };
+				return true;
+			}
+		}
+#endif
+		ggml_tensor *dy = f32(cont(O(0).t)), *x = f32(cont(O(1).t)), *w_ = f32(cont(O(2).t));
 		if (attr_i(s, "offset", 0)) w_ = ggml_scale_bias(g, w_, 1.0f, 1.0f);
 		int64_t D = x->ne[0], R = ggml_nelements(x) / D;
 		ggml_tensor *dz = ggml_mul(g, dy, ggml_reshape_1d(g, w_, D)), *dx = runs(ggml_rms_norm_back(g, dz, x, eps));
@@ -7636,6 +7662,13 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		if (cuda && pl->vis_norm) {
 			VisOp op;
 			op.kind = VIS_LAYER_NORM_GRAD; op.N = rows; op.D = D; op.eps = eps;
+			/* (compiler 4) its dx is this kernel's (with the residual add as its epilogue: epilogue_add()): the result's step is the plugin's own,
+			 * no generated kernel takes it. A generated kernel took dx with its widenings, the kernel here ran for dw and db anyway, and the add
+			 * ran apart: the chess step 150.5 -> 155 ms */
+			for (uint32_t j = i + 1; j < p->nsteps; j++) {
+				const sk_step &u = p->steps[j];
+				if (u.kind == SK_STEP_OP && u.op == SKOP_RESULT && u.noperands == 1 && u.operands[0] == (int32_t)i && u.niv > 0 && u.iv[0] == 0) own_step((int32_t)j);
+			}
 			pl->vis_ops.push_back(op);
 			pl->own_ops = true;
 			ggml_tensor *args[3] = { dy, x, w };

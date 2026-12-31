@@ -101,7 +101,7 @@ void scratch_need(const VisOp &o, size_t need[SCRATCH_SLOTS])
 		if (gs > 1) need[0] = (size_t)(2 * gs * o.B * o.Hk * o.Sk * o.D) * 4;
 		break;
 	}
-	case VIS_LAYER_NORM_GRAD: {   /* (widen round 13) each row's mean and rstd; the column sums' partials per band of LNG_ROWS rows */
+	case VIS_LAYER_NORM_GRAD: case VIS_RMS_DW: {   /* (widen round 13) each row's mean and rstd; the column sums' partials per band of LNG_ROWS rows */
 		need[1] = (size_t)(2 * o.D * ((o.N + LNG_ROWS - 1) / LNG_ROWS)) * sizeof(float);
 		need[2] = (size_t)(2 * o.N) * sizeof(float);
 		break;
@@ -722,6 +722,31 @@ template <int K> __global__ void vis_ln_grad_rows(const float *dy, const float *
 	const float ma = warp_sum(a) / D, mb = warp_sum(b) / D;
 	for (int i = lane; i < D; i += 32) o[i] = rstd * (dr[i] * w[i] - ma - (xr[i] - mean) * rstd * mb) + epi_at(ad, a16, row * D + i);
 	if (lane == 0) { stats[2 * row] = mean; stats[2 * row + 1] = rstd; }
+}
+
+/* (compiler 4) rms_norm_grad's dw alone (its dx a generated kernel's): each row's rstd, then the column sums of dy x rstd per band of LNG_ROWS
+ * rows (vis_ln_grad_finish adds the bands), dy and x Float32 or BFloat16 (io16 1, 2) read as they are, as torch's weight gradient reads them.
+ * ggml's was the product of dy and rms_norm(x) widened, its transposed copy and a sum of rows */
+__device__ __forceinline__ float ld1(const void *p, bool bf, int64_t i) { return bf ? __bfloat162float(((const __nv_bfloat16 *)p)[i]) : ((const float *)p)[i]; }
+__global__ void vis_rms_dw_rows(const void *x, bool x16, float *stats, int D, int64_t rows, float eps)
+{
+	const int64_t row = (int64_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+	if (row >= rows) return;
+	const int lane = threadIdx.x % 32;
+	float acc = 0.0f;
+	for (int i = lane; i < D; i += 32) { const float v = ld1(x, x16, row * D + i); acc += v * v; }
+	const float s = warp_sum(acc);
+	if (lane == 0) { stats[2 * row] = 0.0f; stats[2 * row + 1] = rsqrtf(s / D + eps); }
+}
+__global__ void vis_rms_dw_cols(const void *dy, const void *x, int io16, const float *stats, float *part, int D, int64_t rows)
+{
+	const int d = blockIdx.x * blockDim.x + threadIdx.x;
+	if (d >= D) return;
+	const int64_t r0 = (int64_t)blockIdx.y * LNG_ROWS, r1 = min(rows, r0 + LNG_ROWS);
+	float sw = 0.0f;
+	for (int64_t r = r0; r < r1; r++) sw += ld1(dy, io16 & 1, r * D + d) * (ld1(x, io16 & 2, r * D + d) * stats[2 * r + 1]);
+	part[((int64_t)blockIdx.y * D + d) * 2] = sw;
+	part[((int64_t)blockIdx.y * D + d) * 2 + 1] = 0.0f;
 }
 
 __global__ void vis_ln_grad_cols(const float *dy, const float *x, const float *stats, float *part, int D, int64_t rows)
@@ -2467,6 +2492,21 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		else vis_ln_grad_rows<0><<<rb, 128, 0, st>>>(dy, x, w, dx, stats, D, rows, op->eps, ad, op->epi16);
 		vis_ln_grad_cols<<<dim3((unsigned)((D + 255) / 256), (unsigned)P), 256, 0, st>>>(dy, x, stats, (float *)at[1], D, rows);
 		vis_ln_grad_finish<<<(unsigned)((2 * D + 31) / 32), 256, 0, st>>>((const float *)at[1], dw, db, D, P);
+		rc = 0;
+		break;
+	}
+	case VIS_RMS_DW: {   /* srcs dy, x [rows][D]; the result [dw | D unused] */
+		const int64_t rows = op->N;
+		const int D = (int)op->D, P = (int)((rows + LNG_ROWS - 1) / LNG_ROWS);
+		size_t need[SCRATCH_SLOTS];
+		void *at[SCRATCH_SLOTS];
+		scratch_need(*op, need);
+		if (!scratch_parts(ctx->device, need, at) || !at[1] || !at[2]) { rc = 1; break; }
+		float *dw = (float *)t->data, *stats = (float *)at[2];
+		cudaStream_t st = ctx->stream();
+		vis_rms_dw_rows<<<(unsigned)((rows + 3) / 4), 128, 0, st>>>(t->src[1]->data, op->io16 & 2, stats, D, rows, op->eps);
+		vis_rms_dw_cols<<<dim3((unsigned)((D + 255) / 256), (unsigned)P), 256, 0, st>>>(t->src[0]->data, t->src[1]->data, op->io16, stats, (float *)at[1], D, rows);
+		vis_ln_grad_finish<<<(unsigned)((2 * D + 31) / 32), 256, 0, st>>>((const float *)at[1], dw, dw + D, D, P);
 		rc = 0;
 		break;
 	}

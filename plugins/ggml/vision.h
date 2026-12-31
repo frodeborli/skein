@@ -10,7 +10,7 @@
 struct ggml_backend;
 struct ggml_tensor;
 
-enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6, VIS_GEGLU = 7, VIS_ATTENTION_GRAD = 8, VIS_CROSS_ENTROPY = 9, VIS_CROSS_ENTROPY_GRAD = 10, VIS_CONV2D_GRAD = 11, VIS_BATCH_NORM = 12, VIS_BATCH_NORM_GRAD = 13, VIS_ERF = 14, VIS_LAYER_NORM_GRAD = 15, VIS_GELU_GRAD = 16, VIS_MATMUL = 17, VIS_COLSUM = 18, VIS_TO_BF16 = 19, VIS_TO_F32 = 20, VIS_ADAMW = 21, VIS_WIDEN = 22, VIS_GELU = 23, VIS_SUMSQ = 24, VIS_SOFTMAX = 25, VIS_SOFTMAX_GRAD = 26, VIS_VIEW_COPY = 27 };
+enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6, VIS_GEGLU = 7, VIS_ATTENTION_GRAD = 8, VIS_CROSS_ENTROPY = 9, VIS_CROSS_ENTROPY_GRAD = 10, VIS_CONV2D_GRAD = 11, VIS_BATCH_NORM = 12, VIS_BATCH_NORM_GRAD = 13, VIS_ERF = 14, VIS_LAYER_NORM_GRAD = 15, VIS_GELU_GRAD = 16, VIS_MATMUL = 17, VIS_COLSUM = 18, VIS_TO_BF16 = 19, VIS_TO_F32 = 20, VIS_ADAMW = 21, VIS_WIDEN = 22, VIS_GELU = 23, VIS_SUMSQ = 24, VIS_SOFTMAX = 25, VIS_SOFTMAX_GRAD = 26, VIS_VIEW_COPY = 27, VIS_RMS_DW = 28 };
 /* VIS_WIDEN's source kinds (VisOp::C): an input's bytes as the host has them, widened on the device to the dtype ggml holds (Int32; Bool: Float32) */
 enum { VIS_SRC_U8 = 0, VIS_SRC_I8 = 1, VIS_SRC_U16 = 2, VIS_SRC_I16 = 3, VIS_SRC_BOOL = 4 };
 enum { VIS_W_F16 = 0, VIS_W_BF16 = 1, VIS_W_F32 = 2 };   /* (VIS_W_F32, widen round 11: a Float32 weight as it is, conv2d's staged path; exact: Float32 products, else TF32) */
@@ -128,7 +128,7 @@ struct VisOp {
 	/* (compiler 4) the add of the product's reader in cuBLASLt's epilogue (fuse_matmul_adds()): mm_bias the source of a bias [M] added to each column,
 	 * mm_acc the source of a value [M, N] added (beta 1); 0: none */
 	int mm_bias = 0, mm_acc = 0;
-	int io16 = 0;   /* (compiler 4, autocast) BFloat16 operands and results where set, else Float32. gelu, gelu_grad: 1 dy, 2 x, 4 the result; attention and its gradient (attn_bf16 only): 1 q, k, v and dy, 4 attention's result, 8 the gradient's dq, dk and dv BFloat16 values (held in Float32), 16 those stored as BFloat16; colsum: 1 x */
+	int io16 = 0;   /* (compiler 4, autocast) BFloat16 operands and results where set, else Float32. rms_dw: 1 dy, 2 x; gelu, gelu_grad: 1 dy, 2 x, 4 the result; attention and its gradient (attn_bf16 only): 1 q, k, v and dy, 4 attention's result, 8 the gradient's dq, dk and dv BFloat16 values (held in Float32), 16 those stored as BFloat16; colsum: 1 x */
 	/* batch_norm (widen round 11): srcs x [N, C, S], weight [C] and bias [C] or none (Float32); the result [y | mean [C] | biased var [C]]. Its
 	 * gradient: srcs dy, x, weight, mean, var; the result [dx | dweight | dbias]. N, C, S, eps, weight, bias */
 };

@@ -2460,6 +2460,24 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 			for (const sk_expr *u : users[o]) if (!reg0.count(u)) inside = false;
 			if (inside) reg0.insert(o);
 		}
+		/* (compiler 4) where it stays (its weight's gradient read outside), a widening among the members that only it reads outside is not a
+		 * result: the operation kept reads the narrow value as it is (the backend widens it for itself), as torch's weight gradient reads
+		 * the BFloat16 values. As a result the kernel wrote both Float32 widenings for it, 16 MB of a [2048, 1024] norm: the chess step's
+		 * layer norms fused so, 150.5 -> 155 ms */
+		std::set<const sk_expr *> narrow_for;   /* (those widenings) */
+		for (size_t m : mem) {
+			const sk_expr *x = order[m];
+			if (x->op != SKOP_CAST || x->n != 1 || x->t.dtype != SK_FLOAT32 || reg0.count(x->in[0]) || rootset.count(x)) continue;
+			if (x->in[0]->t.dtype != SK_BFLOAT16 && x->in[0]->t.dtype != SK_FLOAT16) continue;
+			bool only = false, other = false;
+			for (const sk_expr *u : users[x]) {
+				if (reg0.count(u)) continue;
+				bool kept = false;
+				for (size_t q : mem) if (row_result_of(order[q]) == u) kept = true;
+				(kept ? only : other) = true;
+			}
+			if (only && !other) narrow_for.insert(x);
+		}
 		int cost = 0;
 		for (size_t m : mem) if (costs_kernel(order[m])) cost++;
 		/* (compiler 4) floor_divide, remainder and fmod of floats: one operation here, several of a backend's (ggml lowers each as about 20). A
@@ -2471,7 +2489,7 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 			const sk_expr *x = order[m];
 			bool out = rootset.count(x) > 0;
 			for (const sk_expr *u : users[x]) if (!reg0.count(u)) out = true;
-			if (out) outs0.push_back(x);
+			if (out && !narrow_for.count(x)) outs0.push_back(x);
 		}
 		std::sort(outs0.begin(), outs0.end(), [](const sk_expr *a, const sk_expr *b) { return a->serial < b->serial; });
 		/* (compiler round 6) a kernel's results are values of their own, each alive from the kernel's place to its own last reader (the backend
@@ -2640,6 +2658,24 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 				for (auto &c : copies) for (size_t q = std::get<0>(c); q <= std::get<1>(c) && q < alive.size(); q++) alive[q] += std::get<2>(c);
 			}
 			for (size_t j = 0; j < outs.size(); j++) replace[outs0[j]] = res[j];   /* (res: the kernel's results, references taken over) */
+			if (!narrow_for.empty()) {   /* (the operation kept, its widenings among the members: made again of the narrow values; its results read there) */
+				for (size_t m : mem) if (const sk_expr *o = row_result_of(order[m])) {
+					if (reg0.count(o)) continue;
+					std::vector<sk_expr *> ops;
+					for (uint32_t k = 0; k < o->n; k++) ops.push_back(retain(narrow_for.count(o->in[k]) ? o->in[k]->in[0] : o->in[k]));
+					sk_expr *o2 = expr_new(ctx, o->op, o->t, ops.data(), (uint32_t)ops.size(), o->iv.data(), (uint32_t)o->iv.size(), o->fv);
+					o2->ext = o->ext;
+					o2->made = o->made;
+					for (const sk_expr *u : users[o]) {
+						if (reg0.count(u) || u->op != SKOP_RESULT || replace.count(u)) continue;
+						sk_expr *in1[1] = { retain(o2) };
+						sk_expr *r = expr_new(ctx, SKOP_RESULT, u->t, in1, 1, u->iv.data(), (uint32_t)u->iv.size(), u->fv);
+						r->made = u->made;
+						replace[u] = r;   /* (held by the map, as a kernel's results) */
+					}
+					release(o2);
+				}
+			}
 			if (formed && !res.empty() && res[0]->op == SKOP_RESULT && res[0]->n == 1 && res[0]->in[0]->ext) {   /* (the members: not a row result's operation inside) */
 				std::vector<const sk_expr *> &f = (*formed)[res[0]->in[0]->ext.get()];
 				f.clear();
