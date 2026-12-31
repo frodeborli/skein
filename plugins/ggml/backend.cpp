@@ -7290,10 +7290,12 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		 * optional, in that order from the outside in); x read as it is, the result in the step's dtype. The passes that made the operand are left
 		 * to their other readers or to none. An attention written out (the chess model's looks layer) ran five passes over its scores for this */
 		bool sm_grad = false;   /* (a gradient of this softmax from its result: the plugin's kernel keeps the rows' max and sum for it, y not held) */
+		uint32_t sm_gi = 0;
 		if (cuda && s.op == SKOP_SOFTMAX)
 			for (uint32_t j = (uint32_t)i + 1; j < p->nsteps && !sm_grad; j++) {
 				const sk_step &u = p->steps[j];
 				sm_grad = u.kind == SK_STEP_OP && u.op == SKOP_SOFTMAX_GRAD && u.noperands == 2 && u.operands[1] == (int32_t)i && attr_i(u, "of_output", 0);
+				if (sm_grad) sm_gi = j;
 			}
 		if (cuda && s.op == SKOP_SOFTMAX && tl_own_steps && sm_grad) {
 			/* (asked for its own steps, in a training step: the softmax, and the mask's sum, the scale's product and the widening that make its
@@ -7301,6 +7303,14 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			 * computed in the step too: the scores written in Float32, that layer's BFloat16 scores lost, 0.16 GB more held; and where fusion
 			 * is not measured its cost model gave the softmax with its prologue to a generated kernel, y then held for the gradient) */
 			own_step((int32_t)i);
+			/* (compiler 4) and the gradient, with the widening of its dy: the plugin's kernel recomputes y from x and the statistics
+			 * (vis_softmax_grad), dy read as BFloat16. Once fusion's memory rule counted casts, a generated kernel took the widening and the
+			 * gradient (measured as fast as its operations), y was held for it: the chess step 150 -> 182 ms, 8.2 -> 10.2 GB of working memory */
+			own_step((int32_t)sm_gi);
+			{
+				const int32_t d = p->steps[sm_gi].operands[0];
+				if (d >= 0 && p->steps[d].kind == SK_STEP_OP && p->steps[d].op == SKOP_CAST && p->steps[d].dtype == SK_FLOAT32 && p->steps[p->steps[d].operands[0]].dtype == SK_BFLOAT16 && uses[d] == 1) own_step(d);
+			}
 			auto same = [&](int32_t a, int32_t b) { const sk_step &x = p->steps[a], &y = p->steps[b]; if (x.ndim != y.ndim) return false; for (int d = 0; d < x.ndim; d++) if (x.dims[d] != y.dims[d]) return false; return true; };
 			auto single = [&](int32_t a) { const sk_step &x = p->steps[a]; int64_t n = 1; for (int d = 0; d < x.ndim; d++) n *= x.dims[d]; return x.ndim >= 0 && n == 1; };
 			auto isop = [&](int32_t k, int op) { return k >= 0 && p->steps[k].kind == SK_STEP_OP && p->steps[k].op == op; };
