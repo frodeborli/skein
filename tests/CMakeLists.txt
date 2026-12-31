@@ -28,6 +28,9 @@ add_executable(device_index core/device_index.cpp)   # (archs round 6) a policy'
 target_include_directories(device_index PRIVATE ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_BINARY_DIR}/core)
 target_link_libraries(device_index skein)
 add_test(NAME device_index COMMAND device_index)
+add_executable(kcost_enough core/kcost_enough.cpp)   # (compiler 4) a measurement's rounds: a far call stops at 4, a close one gets all 16
+target_include_directories(kcost_enough PRIVATE ${PROJECT_SOURCE_DIR}/core/src)
+add_test(NAME kcost_enough COMMAND kcost_enough)
 add_executable(residency_room core/residency_room.cpp)   # (residency) the room a promoted tensor may take under a project's budget: counted once, refused past the cap
 target_include_directories(residency_room PRIVATE ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_BINARY_DIR}/core)
 target_link_libraries(residency_room skein)

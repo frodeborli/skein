@@ -8,6 +8,7 @@ extern char **environ;   /* (POSIX: declared by no header on macOS) */
 #endif
 #include "graph.h"
 #include "kernel.h"
+#include "kcost.h"
 #include <algorithm>
 #include <set>
 #include <deque>
@@ -2502,14 +2503,10 @@ static bool time_bounds(BackendRec *be, Policy pol, const std::string &device, B
 	const auto m0 = std::chrono::steady_clock::now();
 	for (int r = 0; r < 96 && ok; r++) {
 		for (int w = 0; w < n; w++) { double us = run(w); if (us < 0) ok = false; t[w].push_back(us); }
-		if (ok && (r + 1) % 16 == 0) {
+		if (ok && ((r + 1) % 16 == 0 || r + 1 == 4)) {   /* (kcost.h) */
 			std::vector<double> l;
 			for (int w = 0; w < n; w++) l.push_back(kcost_least(t[w]));
-			std::sort(l.begin(), l.end());
-			if (n < 2 || l[1] > 1.15 * l[0]) break;
-			/* (perf2) bounded in time: past a tenth of a second the least of 16 runs or more each stands (large operands, now measured too:
-			 * a run of milliseconds varies by less than its own length tells apart) */
-			if (std::chrono::steady_clock::now() - m0 > std::chrono::milliseconds(100)) break;
+			if (kcost_enough(l, r + 1, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m0).count())) break;
 		}
 	}
 	for (int w = 0; w < n; w++) least[w] = ok ? (median ? kcost_median(t[w]) : kcost_least(t[w])) : 0;   /* (median: a kernel's decision, kernel_measure()) */
