@@ -25,6 +25,7 @@
  * (transfer, copy, or as inputs, which are used where they are). PHP: Skein\ggml\Device.
  * (transfer, copy, or as inputs, which are used where they are). */
 #include "skein_plugin.h"
+#include <cassert>
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -13511,6 +13512,12 @@ thread_local jmp_buf *measure_jmp = nullptr;
 void measure_abort(const char *) { if (measure_jmp) longjmp(*measure_jmp, 1); }
 bool measure_values(ggml_gallocr_t ga, ggml_cgraph *gf, const int *nodes, const int *leafs, size_t *sizes)
 {
+#ifndef NDEBUG
+	{   /* (compiler 4) never a device's shared allocator: the plan that ran last would be placed in the freed buffer at its next run */
+		std::lock_guard<std::recursive_mutex> lk(g_mu);
+		for (auto &kv : shared_allocs) if (auto a = kv.second.lock()) assert(a->ga != ga && "measure_values() on a device's shared allocator");
+	}
+#endif
 	jmp_buf jb;
 	ggml_abort_callback_t was = ggml_set_abort_callback(measure_abort);
 	bool ok = true;
