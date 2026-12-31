@@ -2275,7 +2275,7 @@ struct Bits {
 
 void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const sk_expr *, sk_expr *> &replace, std::vector<std::string> &notes,
 	const std::map<const sk_expr *, std::vector<int64_t>> *sizes, const std::set<const sk_expr *> *leave, std::map<const void *, std::vector<const sk_expr *>> *formed,
-	const std::vector<std::vector<const sk_expr *>> *replay)
+	const std::vector<std::vector<const sk_expr *>> *replay, double *peak)
 {
 	/* the nodes, operands first */
 	std::vector<const sk_expr *> order;
@@ -2426,7 +2426,7 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 		alive.assign(order.size() + 1, 0.0);
 		for (size_t i = 0; i < order.size(); i++) {
 			const sk_expr *x = order[i];
-			if (leaf_op(x) || x->op == SKOP_RESHAPE || x->op == SKOP_CAST) continue;   /* (what may be a view counts nothing toward the peak: see the rule) */
+			if (leaf_op(x) || x->op == SKOP_RESHAPE) continue;   /* (what is a view counts nothing toward the peak: see the rule) */
 			size_t last = rootset.count(x) ? order.size() : i;
 			for (const sk_expr *u : users[x]) last = std::max(last, pos[u]);
 			double b = value_bytes(x);
@@ -2509,12 +2509,15 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 				bool out = false;
 				for (const sk_expr *o : outs0) if (o == x) out = true;
 				double b = bytes(x);
-				/* (compiler round 6) a reshape or a cast of a value from outside the group is counted as a view unfused (no bytes): a
-				 * reshape is one, and a cast is where the backend holds both dtypes alike (ggml: a BFloat16 product is held in Float32,
-				 * and its cast to Float32 is the product itself); as a kernel's result it is a copy. (A gradient's group with the
-				 * product's cast among its results copied it, 8 MB a layer of tests/ggml/fusion_checkpoint_memory.phpt) */
+				/* (compiler round 6) a reshape of a value from outside the group is counted as a view unfused (no bytes); as a kernel's
+				 * result it is a copy. (A gradient's group with the product's cast among its results copied it, 8 MB a layer of
+				 * tests/ggml/fusion_checkpoint_memory.phpt.) (compiler 4) A cast is a value of its own: it was counted as a view while ggml
+				 * held a BFloat16 product in Float32 (its widening the product itself). The plugin holds BFloat16 as it is now, and its
+				 * widening is a copy: counted as none, the unfused plan's peak was 2.5 times below ggml's (16.8 MB against 41.9 of a norm
+				 * and residual add of BFloat16 rows), and Qwen3's backward norms with their widenings were refused as holding more
+				 * (tests/ggml/fusion_peak_casts.phpt) */
 				bool view = false;
-				for (const sk_expr *y = x; (y->op == SKOP_RESHAPE || y->op == SKOP_CAST) && y->n == 1; y = y->in[0]) if (!reg0.count(y->in[0])) { view = true; break; }
+				for (const sk_expr *y = x; y->op == SKOP_RESHAPE && y->n == 1; y = y->in[0]) if (!reg0.count(y->in[0])) { view = true; break; }
 				/* (compiler round 4) a result of the graph that nothing reads: unfused, the plan may make it last (its order is chosen by the memory
 				 * it holds: order_for_memory()); in a kernel it is made at the kernel's place and held from there to the end, through every peak
 				 * after it, those of what the backend holds too (the weights' copies it makes for its products, which this measure does not see):
@@ -2527,7 +2530,7 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 				if (out) { fused += b * (double)(lastuse[x] > place ? lastuse[x] - place : 0); if (!view) unfused += b * (double)(lastuse[x] - m); }
 				else if (!view) unfused += b * (double)(lastuse[x] - m);
 				/* (the positions: unfused alive from m to its last reader; fused a result from the kernel's place, the rest never) */
-				const bool counted = x->op != SKOP_RESHAPE && x->op != SKOP_CAST;   /* (as alive_made counts them) */
+				const bool counted = x->op != SKOP_RESHAPE;   /* (as alive_made counts them) */
 				if (counted) for (size_t q = m; q <= std::max(m, lastuse[x]) && (out ? q < place : q <= place); q++) delta.push_back({ q, -b });
 				if (out && !counted) copies.push_back(std::make_tuple(place, std::max(place, lastuse[x]), b));
 			}
@@ -2711,7 +2714,13 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 		for (sk_expr *o : outs) release(o);
 		return ok;
 	};
+	if (peak) alive_made();   /* (made before the groups: each formed one's change is added to it) */
 	for (size_t gi = 0; gi < members.size(); gi++) if (!members[gi].empty() && find((int)gi) == (int)gi) try_group(members[gi], replay ? 8 : 0);   /* (a replayed group is not split) */
+	if (peak) {   /* (alive_peak: the unfused plan's; the formed groups' changes are in alive) */
+		alive_made();
+		peak[0] = alive_peak; peak[1] = 0;
+		for (double a : alive) peak[1] = std::max(peak[1], a);
+	}
 }
 
 } // namespace kgen

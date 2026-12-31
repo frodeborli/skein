@@ -1798,6 +1798,7 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		 * the expressions its program borrows (Prog::step_expr, read when the placer decomposes and infers sizes: another graph's call of placement()
 		 * after the graph that made the plan is gone read freed expressions) */
 		c->kernels_declined = b->kernels_declined;
+		c->fusion_peak[0] = b->fusion_peak[0]; c->fusion_peak[1] = b->fusion_peak[1];
 		for (const std::string &w : b->decomposed) if (!w.compare(0, 13, "attention on ") && w.find("the standard library's ") != std::string::npos) c->attention_choices.push_back(w);
 			if (be->b.flags & SK_BACKEND_CONST_PARAMS) {
 			for (sk_expr *e : b->params) c->held.push_back(retain(e));
@@ -1929,7 +1930,9 @@ Bound *bound_fused(sk_context *ctx, Bound *b, const std::map<const sk_expr *, st
 		}
 	}
 	g_fusion_passes++;
-	kgen::fuse(ctx, b->roots, repl, notes, sizes, leave.empty() ? nullptr : &leave, members, groups);
+	double peak[2] = { -1, -1 };
+	kgen::fuse(ctx, b->roots, repl, notes, sizes, leave.empty() ? nullptr : &leave, members, groups, peak);
+	b->fusion_peak[0] = peak[0]; b->fusion_peak[1] = peak[1];   /* (the plan's figures whether or not a kernel formed) */
 	if (getenv("SKEIN_FUSE_DEBUG")) for (const std::string &n : notes) fprintf(stderr, "fusion: %s\n", n.c_str());
 	if (repl.empty()) { clear_error(); return nullptr; }
 	/* a kernel runs where its operands are made, and each of its results where the value it stands for was (rebuild_placed() keeps these places) */
@@ -1998,7 +2001,7 @@ Bound *bound_fused(sk_context *ctx, Bound *b, const std::map<const sk_expr *, st
 	for (sk_expr *r : res) release(r);
 	if (!nb && getenv("SKEIN_FUSE_DEBUG")) fprintf(stderr, "fusion: the program with its kernels was not made: %s\n", last_error() && last_error()->message ? last_error()->message : "?");
 	if (!nb) clear_error();
-	else nb->decomposed = b->decomposed;   /* (what b decomposed and why, as its expansions keep it: the plan's attention_choices) */
+	else { nb->decomposed = b->decomposed; nb->fusion_peak[0] = peak[0]; nb->fusion_peak[1] = peak[1]; }   /* (what b decomposed and why, as its expansions keep it: the plan's attention_choices) */
 	return nb;
 }
 
@@ -3312,6 +3315,7 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 		if (slot) {
 			Bound *f = settle(slot.get());
 			if (!f) return nullptr;
+			if (f->fusion_peak[0] < 0) { f->fusion_peak[0] = slot->fusion_peak[0]; f->fusion_peak[1] = slot->fusion_peak[1]; }   /* (its kernels declined: decomposed again) */
 			if (made && !known) for (const std::string &w : f->decomposed) if (!w.compare(0, 17, "generated kernel ")) declined.push_back(w);
 			if (fused_kernels_in(f)) cur = f;
 		}
@@ -5612,6 +5616,8 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 			s += ",\"value_dtypes\":" + obj(all) + ",\"product_dtypes\":" + obj(mm);
 		}
 		if (!c->policy.empty()) { s += ",\"policy\":"; s += c->policy; }
+		/* (compiler 4) fusion's measure of the plan's peak: [unfused, its groups formed] (the memory rule's figures) */
+		if (c->fusion_peak[0] >= 0) s += ",\"fusion_peak_bytes\":[" + std::to_string((long long)c->fusion_peak[0]) + "," + std::to_string((long long)c->fusion_peak[1]) + "]";
 		/* (compiler round 4) the generated kernels that run as their operations, and the attentions that run as an implementation of the
 		 * standard library, each with why: [what and why, how many] */
 		for (const auto &kv : { std::make_pair("kernels_declined", &c->kernels_declined), std::make_pair("attention_choices", &c->attention_choices) }) {

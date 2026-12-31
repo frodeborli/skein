@@ -35,7 +35,8 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 	const std::map<const sk_expr *, std::vector<int64_t>> *sizes = nullptr,   /* sizes: per node its dimensions at a run's sizes (kernels made for them) */
 	const std::set<const sk_expr *> *leave = nullptr,   /* leave: nodes no group takes (what the backend computes inside operations of its own: sk_backend.own_steps) */
 	std::map<const void *, std::vector<const sk_expr *>> *formed = nullptr,   /* formed: per kernel formed (by its node's ext), the graph's nodes it computes */
-	const std::vector<std::vector<const sk_expr *>> *replay = nullptr);   /* replay: the groups of an earlier plan of the same class, formed as they are, none split: fusion's cache */
+	const std::vector<std::vector<const sk_expr *>> *replay = nullptr,   /* replay: the groups of an earlier plan of the same class, formed as they are, none split: fusion's cache */
+	double *peak = nullptr);   /* peak[2]: the most bytes the plan holds at once by fusion's measure (the memory rule's figures), unfused and its groups formed */
 
 /* a generated kernel step's id: the first 8 hex digits of its source's hash, as SKEIN_FUSE_DEBUG's notes name it ("kernel d315c1ff: ..."); ""
  * for a step without a source */

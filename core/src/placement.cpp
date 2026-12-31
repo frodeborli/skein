@@ -1532,7 +1532,10 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::v
 			const sk_step &q = cp_prog->steps[i];
 			if (cur->prog->step_expr[i] && q.ndim > 0 && q.dims) sizes[cur->prog->step_expr[i]] = std::vector<int64_t>(q.dims, q.dims + q.ndim);
 		}
+		const auto tf = std::chrono::steady_clock::now();
+		const bool made = !slot;
 		if (!slot && (slot.reset(bound_fused(ctx, cur, &sizes, st->be, &cp_prog->p)), slot)) slot->fused = true;
+		const auto ts = std::chrono::steady_clock::now();
 		if (slot) {
 			Bound *c0 = cur;
 			const Prog *p0 = cp_prog;
@@ -1542,6 +1545,9 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::v
 			if (!(fused = fused_kernels_in(cur))) { cur = c0; cp_prog = p0; }
 			else st->named.push_back("generated kernels: " + std::to_string(fused) + " fused");
 		}
+		if (made && getenv("SKEIN_TIMING"))   /* (compiler 4) as for_backend()'s: a placed stage's fusion */
+			fprintf(stderr, "[timing] libskein: fusion of a stage's %u steps for %s: groups formed in %.1f ms, claimed and measured in %.1f ms (%d kernels)\n", (unsigned)cp_prog->p.nsteps, st->be->name.c_str(),
+				std::chrono::duration<double, std::milli>(ts - tf).count(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count(), fused);
 	}
 	if (unclaimed.empty() && !fused) return SK_OK;
 	/* (ternary round 8) the parts of weights only that the decompositions made, folded into weights of their own, as on one device (an

@@ -637,6 +637,7 @@ Bound *bound_folded(sk_context *ctx, Bound *b, bool stage)
 	if (!nb) { b->expanded[key].reset(); return b; }
 	nb->decomposed = b->decomposed;
 	nb->kernels_declined = b->kernels_declined;   /* (compiler round 4: the plan is made of nb) */
+	nb->fusion_peak[0] = b->fusion_peak[0]; nb->fusion_peak[1] = b->fusion_peak[1];
 	nb->expanded[key].reset();   /* (folded: nothing more, until a decomposition makes new parts) */
 	b->expanded[key].reset(nb);
 	return nb;

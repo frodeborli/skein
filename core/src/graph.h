@@ -66,6 +66,7 @@ struct Compiled {
 	std::string rkey;                          /* (round 99) the program's structure (and shapes), hashed: its entry in a recorded plan (sk_graph_plan_json) */
 	std::vector<std::string> opts;             /* (round 99) the options its backend compiled it with */
 	std::vector<std::string> kernels_declined; /* (compiler round 4) the fusion groups that are not kernels in it and why (sk_graph_stats: "kernels_declined"), as its bound has them */
+	double fusion_peak[2] = { -1, -1 };        /* (compiler 4) the most bytes its program holds at once by fusion's measure, unfused and its groups formed (sk_graph_stats: "fusion_peak_bytes"; -1: not fused) */
 	std::vector<std::string> attention_choices; /* (compiler round 4) the attentions of its program that run as an implementation of the standard library, chosen by measurement, and why (sk_graph_stats: "attention_choices") */
 	std::atomic<bool> keep_checked{ false };   /* a placed plan: asked once after a run whether it holds nothing on a device (PlanCache::keep) */
 	std::atomic<uint64_t> hits{0}, runs{0}, run_ns{0};   /* plan cache hits after the first; synchronous runs and their time */
@@ -108,6 +109,7 @@ struct Bound {
 	std::map<std::string, Bound *> resolved;  /* per backend: the bound it runs (this one, or the end of the chain of expansions) */
 	std::vector<std::string> decomposed;      /* this bound as an expansion: "op on backend: reason" for every named step it decomposed */
 	std::vector<std::string> last_shapes;      /* the input shapes of the last compile of this program ("x[1,4]", per input; empty: not compiled yet): the compile hint says which changed */
+	double fusion_peak[2] = { -1, -1 };        /* (compiler 4) fusion's measure of the most bytes it holds at once, unfused and its groups formed (-1: fusion did not see it) */
 	std::vector<std::string> kernels_declined; /* (compiler round 4) the fusion groups formed for this bound that are not kernels in it: "<what the group is> on <backend>: <why>" (the backend did not claim it, or it was measured slower than its operations) */
 	std::map<std::string, std::shared_ptr<Compiled>> spec;   /* SK_BACKEND_STATIC_SHAPES: per input shape signature */
 	std::vector<bool> spec_sread; bool spec_sread_known = false;   /* the scalars that shape values are computed from (structural: found once) */
