@@ -4900,8 +4900,11 @@ bool Tr::step(uint32_t i)
 			if (a->op == GGML_OP_RESHAPE && b->op == GGML_OP_RESHAPE && a->src[0]->op == GGML_OP_MUL_MAT_ID && b->src[0]->op == GGML_OP_MUL_MAT_ID
 				&& ggml_are_same_shape(a->src[0], b->src[0]) && a->type == gtype(dt) && b->type == gtype(dt)) {   /* the experts' gate and up products: the GLU on
 				                                                                                                * their own results, which ggml-cuda fuses into them */
-				if ((r = runs(glu(a->src[0], b->src[0])))) { r = shaped(r, ne); break; }
+				if ((r = runs(glu(a->src[0], b->src[0])))) { r = shaped(r, ne); own_step((int32_t)i); own_step(s.operands[j]); break; }
 			}
+			/* (compiler 4) the GLU inside the products' kernel (ggml-cuda's, of one row; the experts' above): its steps this backend's own, kept
+			 * from fusion (sk_backend.own_steps; it was a rule of kernel.cpp's for every GLU of two products) */
+			if (a->op == GGML_OP_MUL_MAT && b->op == GGML_OP_MUL_MAT && a->src[1] == b->src[1] && a->ne[1] == 1 && cuda) { own_step((int32_t)i); own_step(s.operands[j]); }
 			if (a->op == GGML_OP_MUL_MAT && b->op == GGML_OP_MUL_MAT && a->src[1] == b->src[1] && a->ne[1] == 1 && !check) {
 				/* (round 83) the gate and up products of one row: ggml-cuda runs them with their GLU as one kernel, unless the GLU's result lies
 				 * in memory that held the products' activation (a fused kernel may not write what it reads). Where ggml's allocator put the

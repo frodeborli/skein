@@ -2331,14 +2331,9 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 			default: return false;
 			}
 		};
-		/* a GLU (silu or gelu of one product times another product of the same activation): ggml-cuda computes it inside the products' kernel */
-		for (const sk_expr *x : order) {
-			if (x->op != SKOP_MUL) continue;
-			for (int j = 0; j < 2; j++) {
-				const sk_expr *a = x->in[j], *b = x->in[1 - j];
-				if ((a->op == SKOP_SILU || a->op == SKOP_GELU) && a->in[0]->op == SKOP_MATMUL && b->op == SKOP_MATMUL && a->in[0]->in[0] == b->in[0]) { keep.insert(x); keep.insert(a); }
-			}
-		}
+		/* (a GLU, silu or gelu of one product times another of the same activation: the backend that computes it inside its products' kernel
+		 * says so, sk_backend.own_steps. A rule here kept every such pair from fusion, where under autocast the products are the plugin's own
+		 * BFloat16 ones and ggml-cuda fuses nothing: Qwen3's MLP ran as silu and mul with five conversions around them, 28 layers) */
 		for (const sk_expr *x : order) {
 			if (x->op != SKOP_MATMUL) continue;
 			for (uint32_t k = 0; k < x->n; k++) {
