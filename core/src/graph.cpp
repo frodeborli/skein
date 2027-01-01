@@ -1484,6 +1484,20 @@ static bool recorded_option(const std::string &o)
 	return true;
 }
 static std::string jtext(const skj *v) { return v && v->kind == SKJ_STR && v->str ? v->str : ""; }
+/* (compiler 4) the backend's plan_info() of a plan, whole: asked again with more room while it fills the buffer (sk_backend.plan_info: cut
+ * there). A fixed 4 KB buffer left a big plan's "kernels" out without a word. "" without the function */
+SK_API std::string plan_info_of(const sk_backend &b, void *plan)
+{
+	if (!plan || b.struct_size < offsetof(sk_backend, plan_info) + sizeof b.plan_info || !b.plan_info) return "";
+	for (size_t n = 4096; n <= ((size_t)1 << 24); n *= 4) {
+		std::string s(n, '\0');
+		b.plan_info(b.state, plan, &s[0], n);
+		size_t l = strlen(s.c_str());
+		if (l + 1 < n) { s.resize(l); return s; }
+	}
+	return "";
+}
+
 static std::string json_s(const std::string &t) { std::string r = "\""; for (char c : t) { if (c == '"' || c == '\\') r += '\\'; if ((unsigned char)c < 0x20) { r += ' '; continue; } r += c; } return r + "\""; }
 
 /* one compiled plan as recorded: {"key", "backend", "device", "policy", "options", "caps", "placement", "info", "profile"} ("": a
@@ -1509,10 +1523,9 @@ static std::string plan_entry(Compiled *c, std::string *core)
 			snprintf(m, sizeof m, ",\"memory\":%" PRIu64 "}", bd->memory_bytes);
 			dev = "{\"target\":" + json_s(c->be->name + ":" + (bd->name ? bd->name : "")) + ",\"physical\":" + json_s(bd->physical_id ? bd->physical_id : "") + m;
 		}
-		if (c->be->b.struct_size >= offsetof(sk_backend, plan_info) + sizeof(c->be->b.plan_info) && c->be->b.plan_info) {
-			char buf[4096] = "";
-			c->be->b.plan_info(c->be->b.state, c->plan, buf, sizeof buf);
-			if (skj *d = buf[0] ? skj_parse(buf) : nullptr) { info = skj_json(d, "run_"); skj_free(d); }
+		{
+			std::string buf = plan_info_of(c->be->b, c->plan);
+			if (skj *d = !buf.empty() ? skj_parse(buf.c_str()) : nullptr) { info = skj_json(d, "run_"); skj_free(d); }
 		}
 	}
 	std::string k = "{\"key\":" + json_s(c->rkey) + ",\"backend\":" + json_s(c->be->name) + ",\"device\":" + dev + ",\"policy\":" + (c->policy.empty() ? "null" : c->policy)
@@ -5602,10 +5615,9 @@ static void plans_io(sk_graph *g, int64_t &io, int64_t &all, int64_t &n)
 		if (b->compiled) cs.push_back(b->compiled.get());
 		for (auto &e : b->spec) if (e.second) cs.push_back(e.second.get());
 		for (Compiled *c : cs) {
-			if (!done.insert(c).second || !c->plan || c->be->b.struct_size < offsetof(sk_backend, plan_info) + sizeof(c->be->b.plan_info) || !c->be->b.plan_info) continue;
-			char info[4096] = "";
-			c->be->b.plan_info(c->be->b.state, c->plan, info, sizeof info);
-			auto num = [&](const char *k) { const char *at = strstr(info, k); return at ? atoll(at + strlen(k)) : 0LL; };
+			if (!done.insert(c).second || !c->plan) continue;
+			const std::string info = plan_info_of(c->be->b, c->plan);
+			auto num = [&](const char *k) { const char *at = strstr(info.c_str(), k); return at ? atoll(at + strlen(k)) : 0LL; };
 			io += num("\"run_io_ns\":"); all += num("\"run_ns\":"); n += num("\"run_count\":");
 		}
 		for (auto &e : b->expanded) walk(e.second.get());
@@ -5709,10 +5721,9 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 			s += "]";
 		}
 		if (c->front) { s += ",\"lookups\":"; s += lookup_front_json(c->front); }
-		if (c->be->b.struct_size >= offsetof(sk_backend, plan_info) + sizeof(c->be->b.plan_info) && c->be->b.plan_info) {
-			char info[4096] = "";
-			c->be->b.plan_info(c->be->b.state, c->plan, info, sizeof info);
-			if (info[0]) { s += ",\"backend_info\":"; s += info; }
+		{
+			const std::string info = plan_info_of(c->be->b, c->plan);
+			if (!info.empty()) { s += ",\"backend_info\":"; s += info; }
 		}
 		if (c->be->name == "placement") {   /* a placed plan: what each stage's backend knows of its own plan (the counters of its compile, e.g. the ggml plugin's matmul_bf16_weights), in stage order */
 			std::string stage_info;

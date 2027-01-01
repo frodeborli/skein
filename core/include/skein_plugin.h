@@ -448,7 +448,9 @@ typedef struct sk_backend {
 	 * steps of a group, -1 for the others (the array arrives filled with -1). A placement keeps a group in one stage and asks supports() about the
 	 * group as a whole, never about one of its steps alone. NULL: no groups. */
 	void (*units)(void *state, const sk_program *program, int32_t *unit_of);
-	/* Optional: what the backend knows of a plan, as a JSON object (sk_graph_stats' "backend_info"): written into buf (n bytes), NUL-terminated */
+	/* Optional: what the backend knows of a plan, as a JSON object (sk_graph_stats' "backend_info"): written into buf (n bytes), NUL-terminated.
+	 * (compiler 4) An object longer than n - 1 bytes is cut there (buf filled): libskein then asks again with more room, so a backend never
+	 * leaves parts out to fit */
 	void (*plan_info)(void *state, void *plan, char *buf, size_t n);
 	/* Optional: the part of plan_memory that the plan shares with this backend's other plans on the same device (one buffer that each plan
 	 * uses in turn while it runs): a device holds the largest of these once, not their sum. NULL: nothing is shared. */

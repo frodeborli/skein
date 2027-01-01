@@ -3641,10 +3641,9 @@ sk_status placement_json(void *plan, const DLManagedTensorVersioned *const *inpu
 		if (!st->plan || st->be->b.struct_size < offsetof(sk_backend, plan_memory_shared) + sizeof st->be->b.plan_memory_shared || !st->be->b.plan_memory_shared
 			|| st->be->b.plan_memory_shared(st->be->b.state, st->plan, &shared) != SK_OK) shared = 0;
 		uint64_t wup = 0, wsh = 0;   /* (memory round) what the backend's plan wrote to the device as weights, and the weights it shares with the device's other plans: the stable estimate's weights are held so */
-		if (st->plan && st->be->b.struct_size >= offsetof(sk_backend, plan_info) + sizeof st->be->b.plan_info && st->be->b.plan_info) {
-			char buf[4096] = "";
-			st->be->b.plan_info(st->be->b.state, st->plan, buf, sizeof buf);
-			if (skj *d = buf[0] ? skj_parse(buf) : nullptr) {
+		if (st->plan) {
+			const std::string buf = plan_info_of(st->be->b, st->plan);
+			if (skj *d = !buf.empty() ? skj_parse(buf.c_str()) : nullptr) {
 				const skj *u = skj_get(d, "weights_uploaded"), *h = skj_get(d, "weights_shared");
 				if (u && u->kind == SKJ_NUM) wup = (uint64_t)u->num;
 				if (h && h->kind == SKJ_NUM) wsh = (uint64_t)h->num;
@@ -4223,10 +4222,9 @@ std::string placement_record(void *plan, std::string *info, std::string *profile
 		}
 		s += std::string(i ? "," : "") + "{\"target\":" + str(t ? t->name : "?") + ",\"steps\":" + str(rl.c_str()) + "}";
 		std::string one = "null";
-		if (st.plan && st.be && st.be->b.struct_size >= offsetof(sk_backend, plan_info) + sizeof st.be->b.plan_info && st.be->b.plan_info) {
-			char buf[4096] = "";
-			st.be->b.plan_info(st.be->b.state, st.plan, buf, sizeof buf);
-			if (skj *d = buf[0] ? skj_parse(buf) : nullptr) { one = skj_json(d, counters ? nullptr : "run_"); skj_free(d); }
+		if (st.plan && st.be) {
+			const std::string buf = plan_info_of(st.be->b, st.plan);
+			if (skj *d = !buf.empty() ? skj_parse(buf.c_str()) : nullptr) { one = skj_json(d, counters ? nullptr : "run_"); skj_free(d); }
 		}
 		inf += (i ? "," : "") + one;
 	}
