@@ -43,3 +43,13 @@ extern "C" int skein_dev_malloc(void **p, size_t n)
 }
 extern "C" void skein_dev_oom_note(void) { dev_oom = true; }
 extern "C" int skein_dev_oom_take(void) { const bool b = dev_oom; dev_oom = false; return b; }
+
+/* (compiler 4) the PCI bus id of ggml-cuda's device `device` without making its CUDA context (the runtime's device queries make none; ggml-cuda's
+ * props read its memory through cudaMemGetInfo, which does): the plugin's listing of the devices names a card and reads its memory through NVML, so
+ * that a process whose graphs run elsewhere holds nothing on it. 0: written */
+extern "C" int skein_cuda_pci(int device, char *buf, int n)
+{
+	const ggml_cuda_device_info &info = ggml_cuda_info();
+	if (device < 0 || device >= info.device_count) return 1;
+	return cudaDeviceGetPCIBusId(buf, n, info.devices[device].physical_device) == cudaSuccess ? 0 : 1;
+}

@@ -181,6 +181,8 @@ sk_status fail(sk_status st, const char *fmt, ...)
 struct Dev {
 	ggml_backend_dev_t dev = nullptr;
 	ggml_backend_t be = nullptr;          /* made on first use */
+	std::string start_error;              /* (compiler 4) why the device did not start at its first use (empty: started, or not yet asked): it is then
+	                                       * listed with SK_DEVICE_UNAVAILABLE, and every plan or buffer there fails with this */
 	ggml_backend_t probe_be = nullptr;    /* the precision probes' own instance (product_exact(), tanh_exact()), made with be, its cuBLAS handle too
 	                                       * (cublas_ready()): before, each probe made an instance of its own, and with it a handle at its product */
 	std::string name;                     /* "ggml-vulkan:0" */
@@ -232,10 +234,12 @@ uint64_t proc_used(int d);
  * probe while they are not there. A plugin built without its own CUDA kernels cannot reach ggml-cuda's context: as before */
 #ifdef SKEIN_GGML_CUDA_KERNELS
 extern "C" int skein_cublas_ready(ggml_backend_t be);
+extern "C" int skein_cuda_pci(int device, char *buf, int n);   /* (cublas_ready.cu) */
 #include "dev_oom.h"
 static bool cublas_ready(ggml_backend_t be) { return skein_cublas_ready(be) == 0; }
 #else
 static bool cublas_ready(ggml_backend_t) { return true; }
+static int skein_cuda_pci(int, char *, int) { return 1; }   /* (no PCI id without the plugin's CUDA part: ggml's props, as before) */
 #endif
 /* the probes' backend of device d (made, and warmed, with the device's backend when that is made first), and the lock around its use: one
  * probe at a time on it. Before, each probe made an instance of its own, and with it cuBLAS's handle at its product */
@@ -251,15 +255,37 @@ uint64_t dev_free_raw(int d);
 ggml_backend_t backend_of(int d)
 {
 	std::lock_guard<std::mutex> g(mu);
-	if (!devs[d].be) {
-		devs[d].be = ggml_backend_dev_init(devs[d].dev, nullptr);
-		if (devs[d].be && devs[d].cuda) cublas_ready(devs[d].be);   /* (before the fixed part is read: the handle and its workspace are of it) */
-		if (!devs[d].probe_be && !devs[d].cpu && (devs[d].probe_be = ggml_backend_dev_init(devs[d].dev, nullptr)) && devs[d].cuda) cublas_ready(devs[d].probe_be);
+	if (!devs[d].be && devs[d].start_error.empty()) {
+		/* (compiler 4) the device starts here, at its first plan or buffer, not when the plugin lists it: a process whose graphs run elsewhere holds
+		 * nothing on the card (a project on ggml-cpu took 719 MiB of the 3090 through CUDA, 433 MiB through Vulkan). ggml-vulkan makes its VkDevice
+		 * here, and throws where that fails (a process short of memory: device_start_fails.phpt); the device is then unavailable, said why */
+		try {
+			devs[d].be = ggml_backend_dev_init(devs[d].dev, nullptr);
+			if (!devs[d].be) throw std::runtime_error("ggml made no backend for it");
+			if (devs[d].cuda) cublas_ready(devs[d].be);   /* (before the fixed part is read: the handle and its workspace are of it) */
+			if (!devs[d].probe_be && !devs[d].cpu && (devs[d].probe_be = ggml_backend_dev_init(devs[d].dev, nullptr)) && devs[d].cuda) cublas_ready(devs[d].probe_be);
+			dev_list[d].value_alignment = (uint32_t)ggml_backend_buft_get_alignment(ggml_backend_dev_buffer_type(devs[d].dev));
+		} catch (const std::exception &e) { devs[d].start_error = e.what(); }
+		catch (...) { devs[d].start_error = "an exception of ggml's"; }
+		if (!devs[d].start_error.empty()) {
+			if (devs[d].be) ggml_backend_free(devs[d].be);
+			if (devs[d].probe_be) ggml_backend_free(devs[d].probe_be);
+			devs[d].be = devs[d].probe_be = nullptr;
+			dev_list[d].flags |= SK_DEVICE_UNAVAILABLE;
+			return nullptr;
+		}
 		/* (cleanup 3) the device's fixed part: what the process holds there before any buffer of the plugin's (every buffer is made through this
 		 * backend). ggml-cpu: none of its own (its graphs' work memory is a temporary). Other GPUs: not known */
 		devs[d].fixed = devs[d].cpu ? 0 : proc_used(d);
 	}
 	return devs[d].be;
+}
+
+/* (compiler 4) SK_OK: device d started (backend_of()); else the error of its start, said for the call that needs it */
+sk_status dev_start(int d)
+{
+	if (backend_of(d)) return SK_OK;
+	return fail(SK_E_DEVICE, "ggml: %s did not start (%s); it is unavailable in this process", devs[d].name.c_str(), devs[d].start_error.c_str());
 }
 
 /* what tensor t takes in a buffer of type bt: its allocation size padded to the buffer's alignment, as ggml lays the tensors of a context or a
@@ -623,8 +649,9 @@ void heads_transpose(ggml_tensor *t, int dev)
 	ggml_tensor *o = ggml_cont(c, ggml_transpose(c, t));
 	ggml_cgraph *gf = ggml_new_graph_custom(c, 8, false);
 	ggml_build_forward_expand(gf, o);
-	ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_of(dev)));
-	bool ok = ggml_gallocr_alloc_graph(ga, gf) && ggml_backend_graph_compute(backend_of(dev), gf) == GGML_STATUS_SUCCESS;
+	ggml_backend_t be = backend_of(dev);   /* (a plan's state: its device started) */
+	ggml_gallocr_t ga = be ? ggml_gallocr_new(ggml_backend_get_default_buffer_type(be)) : nullptr;
+	bool ok = ga && ggml_gallocr_alloc_graph(ga, gf) && ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS;
 	if (ok) ggml_backend_tensor_copy(o, t);
 	else fprintf(stderr, "ggml plugin: a state could not be turned around (%s)\n", devs[dev].name.c_str());
 	ggml_gallocr_free(ga);
@@ -944,6 +971,7 @@ uint64_t packed_strides(int dt, int nd, const int64_t *shape, int64_t *strides)
 GT *gt_new(int d, int dt, int nd, const int64_t *shape)
 {
 	if (nd > SK_MAX_NDIM) return nullptr;
+	if (dev_start(d) != SK_OK) return nullptr;   /* (compiler 4: a device that did not start holds no buffer) */
 	GT *g = new GT();
 	static std::atomic<uint64_t> serials{0};
 	g->serial = ++serials;
@@ -986,6 +1014,7 @@ bool gt_home(GT *g)
 {
 	std::lock_guard<std::recursive_mutex> lk(g_mu);
 	if (!g->away) return true;
+	if (dev_start(g->dev) != SK_OK) return false;
 	ggml_backend_buffer_type_t bt = ggml_backend_get_default_buffer_type(backend_of(g->dev));
 	size_t sz = ggml_backend_buft_get_alloc_size(bt, g->t);
 	ggml_backend_buffer_t b = ggml_backend_buft_alloc_buffer(bt, sz);
@@ -6622,6 +6651,7 @@ GenKernel *gen_kernel_get(const sk_step &s, int d, const std::vector<int32_t> &h
 #ifdef SKEIN_GGML_VULKAN_KERNELS
 		SkGenVkInfo vi;
 		char e[300] = "";
+		if (!backend_of(d)) { why = devs[d].name + " did not start (" + devs[d].start_error + ")"; return nullptr; }
 		if (skein_genvk_device(backend_of(d), &vi, e, sizeof e)) { why = e; return nullptr; }
 		if (!vi.bda) { why = nm + " has no buffer device addresses"; return nullptr; }
 		if (!vi.infnan32) { why = nm + " does not preserve infinity and NaN in Float32 (shaderSignedZeroInfNanPreserveFloat32)"; return nullptr; }
@@ -6686,6 +6716,7 @@ GenKernel *gen_kernel_get(const sk_step &s, int d, const std::vector<int32_t> &h
 	if (k->threads <= 0 || k->row_total <= 0) { why = "a generated kernel's launch shape is out of range"; failed[key] = why; return nullptr; }
 	if (vk) {
 #ifdef SKEIN_GGML_VULKAN_KERNELS
+		if (!backend_of(d)) { why = devs[d].name + " did not start (" + devs[d].start_error + ")"; return nullptr; }
 		if (skein_genvk_load(backend_of(d), k->ptx.data(), k->ptx.size(), k->nptrs, &k->fn, err, sizeof err)) { why = err; failed[key] = why; return nullptr; }
 #endif
 	} else {
@@ -9048,7 +9079,8 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 		return false;
 	}
 	ggml_init_params gp = { nt * ggml_tensor_overhead() + ggml_graph_overhead_custom(nt, false), nullptr, true };
-	tr.be = backend_of(pl->dev);
+	tr.be = pl->dev >= 0 ? backend_of(pl->dev) : nullptr;
+	if (pl->dev >= 0 && !tr.be) { snprintf(why, whylen, "%s did not start (%s)", devs[pl->dev].name.c_str(), devs[pl->dev].start_error.c_str()); return false; }   /* (Tr's checks ask its backend) */
 	if (pl->dev >= 0) {   /* the device's products: a Float32 x Float32 matmul at a precision above the device's is not this device's */
 		/* an operand that is a narrower value widened (a Float16, BFloat16 or block-quantised tensor cast to Float32, through shape operations) makes a
 		 * product of that narrower operand: its own contract (a quantised weight's, a Float16 product's), not the Float32 precision's */
@@ -11920,8 +11952,8 @@ int option_device(const char *const *options, size_t n)
 std::vector<int> preferred_devs()
 {
 	std::vector<int> o;
-	for (size_t i = 0; i < devs.size(); i++) if (devs[i].float_qmm) o.push_back((int)i);
-	for (size_t i = 0; i < devs.size(); i++) if (!devs[i].float_qmm) o.push_back((int)i);
+	for (size_t i = 0; i < devs.size(); i++) if (devs[i].float_qmm && devs[i].start_error.empty()) o.push_back((int)i);   /* (compiler 4: not one that did not start) */
+	for (size_t i = 0; i < devs.size(); i++) if (!devs[i].float_qmm && devs[i].start_error.empty()) o.push_back((int)i);
 	return o;
 }
 
@@ -12642,6 +12674,7 @@ static sk_status compile_front(const sk_program *p, const char *const *options, 
 		}
 	}
 	if (pl->threads <= 0) pl->threads = (int)host_threads();   /* (cleanup round 1: the cores the process may run on; it was half the machine's hardware threads whatever the affinity) */
+	if (sk_status st = dev_start(pl->dev)) return st;   /* (compiler 4) a device that did not start: its error, every time it is named */
 	pl->be = backend_of(pl->dev);
 	if (devs[dev].cuda && !cublas_ready(pl->be)) {   /* (made at device start unless the card was full then: tried again here, an error instead of ggml's abort at the
 		                                            * plan's first product) */
@@ -14160,6 +14193,18 @@ uint64_t proc_used(int d)
 /* (cleanup 4) what is free on device d now: NVML's count for a card it has (about 7 us), else ggml's (ggml-cuda: cudaMemGetInfo, about 1 ms once the
  * context has run work: it waits for the device; 7 us idle, RTX 3090). The room of every run's plan reads it: grad_fd.phpt's 12919 plans took
  * 14 s longer through cudaMemGetInfo. 0: not known (a unified device: its memory is the host's) */
+/* (compiler 4) a card's memory by NVML (h: nvml_dev()): false where NVML does not say */
+bool nvml_memory(void *h, size_t *free, size_t *total)
+{
+	struct Mem { unsigned long long total, free, used; };   /* (nvmlMemory_t) */
+	typedef int (*mem_fn)(void *, Mem *);
+	static mem_fn mem = [] { void *nvml = nvml_lib(); return nvml ? (mem_fn)dlsym(nvml, "nvmlDeviceGetMemoryInfo") : nullptr; }();
+	Mem m;
+	if (!mem || !h || mem(h, &m) != 0) return false;
+	*free = (size_t)m.free; *total = (size_t)m.total;
+	return true;
+}
+
 uint64_t dev_free_raw(int d)
 {
 	struct Mem { unsigned long long total, free, used; };   /* (nvmlMemory_t) */
@@ -14248,14 +14293,15 @@ static sk_status plugin_init(const sk_host_api *h, sk_register_backend_fn reg)
 		ggml_backend_dev_t d = ggml_backend_dev_get(i);
 		enum ggml_backend_dev_type ty = ggml_backend_dev_type(d);
 		if (ty != GGML_BACKEND_DEVICE_TYPE_GPU && ty != GGML_BACKEND_DEVICE_TYPE_CPU) continue;
-		/* A device starts at its first buffer-type query: ggml-vulkan creates its VkDevice there. That fails when the GPU or the process is short of
-		 * memory, and ggml-vulkan throws. Uncaught, it aborted the process at load (control.phpt under the ggml suite's load:
-		 * vk::InitializationFailedError). Query it here, so that a device that does not start is left out; dev_list stays in devs' order */
+		/* (compiler 4) A Vulkan device starts at its first use (backend_of()): ggml-vulkan creates its VkDevice at the first buffer-type query, which
+		 * fails, and throws, when the GPU or the process is short of memory (vk::InitializationFailedError: uncaught, it aborted the process at load,
+		 * control.phpt under the ggml suite's load). It is listed from its physical device alone; one that does not start is unavailable then. The
+		 * others' buffer types are queried here (no context of their own); dev_list stays in devs' order */
 		/* (the rest of its start too: a std::bad_alloc in a device's memory query, its properties or the measure of its fixed part, under a
 		 * process short of memory, ended the process as uncaught at load, device_start_fails.phpt. The device is left out, as one whose start failed) */
 		const size_t had = devs.size();
 		try {
-			(void)ggml_backend_dev_buffer_type(d);
+			if (ty == GGML_BACKEND_DEVICE_TYPE_CPU || strncmp(ggml_backend_dev_name(d), "Vulkan", 6)) (void)ggml_backend_dev_buffer_type(d);   /* (ggml-vulkan's makes its VkDevice: at the device's first use, backend_of()) */
 			Dev x;
 			std::string n = ggml_backend_dev_name(d), kind = ty == GGML_BACKEND_DEVICE_TYPE_CPU ? "cpu" : n.rfind("Vulkan", 0) == 0 ? "vulkan" : n.rfind("CUDA", 0) == 0 ? "cuda"
 				: n.rfind("ROCm", 0) == 0 || n.rfind("HIP", 0) == 0 ? "hip" : n.rfind("MTL", 0) == 0 || n.rfind("Metal", 0) == 0 ? "metal" : n.rfind("RPC", 0) == 0 ? "rpc" : "gpu";
@@ -14270,20 +14316,27 @@ static sk_status plugin_init(const sk_host_api *h, sk_register_backend_fn reg)
 			x.unified = x.cpu || kind == "metal";
 			x.precision = x.cpu ? SK_PRECISION_HIGHEST : 0;   /* (a GPU's: product_class(), when it is first planned for) */
 			x.name = "ggml-" + kind + ":" + std::to_string(idx);
+			/* (compiler 4) a card's name and memory without its CUDA context: ggml-cuda's memory query and props (cudaMemGetInfo) make it, 300 MB
+			 * held on every card by a process whose graphs all run on the CPU (SkeinApp: 719 MiB on the 3090). NVML reads the card by its PCI bus
+			 * id; the context is made with the device's backend (backend_of()), as PyTorch makes it at the device's first use. Without NVML, ggml's */
 			size_t fr = 0, tot = 0;
-			ggml_backend_dev_memory(d, &fr, &tot);
+			char pci[32] = "";
+			const bool quiet = x.cuda && !skein_cuda_pci(idx, pci, sizeof pci) && (x.nvml = nvml_dev(pci)) && nvml_memory(x.nvml, &fr, &tot);
+			const char *device_id = pci[0] ? pci : nullptr;
+			if (!quiet) {
+				ggml_backend_dev_memory(d, &fr, &tot);
+				ggml_backend_dev_props props;
+				ggml_backend_dev_get_props(d, &props);
+				device_id = props.device_id;
+				if (x.cuda && props.device_id) x.nvml = nvml_dev(props.device_id);
+			}
 			x.total = tot;
 			x.free = fr;
-			ggml_backend_dev_props props;
-			ggml_backend_dev_get_props(d, &props);
-			x.phys = x.unified ? "host" : props.device_id ? phys_of(props.device_id) : x.name;   /* (one memory: the planner counts it once) */
-			if (x.cuda && props.device_id) x.nvml = nvml_dev(props.device_id);
+			x.phys = x.unified ? "host" : device_id ? phys_of(device_id) : x.name;   /* (one memory: the planner counts it once) */
 			if (kind == "rpc") x.phys = std::string("rpc://") + (ggml_backend_dev_description(d) ? ggml_backend_dev_description(d) : "") + "#" + std::to_string(idx);   /* (its server: SKEIN_DEVICES names it rpc://host:port) */
 			devs.push_back(x);
-			/* (cleanup 4) ggml-cuda's fixed part from the start: ggml_backend_dev_memory() above made the device's CUDA context, which is most of it, so a
-			 * placement before the device's backend is made counts it (backend_of() measures it again then). Else a budget planned before the first
-			 * compile had the context's 300 MB in the plan's room, and the next plan, with it measured, did not */
-			if (devs.back().cuda) devs.back().fixed = proc_used((int)devs.size() - 1);
+			/* (cleanup 4) ggml-cuda's fixed part: measured when the device's backend is made (backend_of(), at its first plan: compile_front());
+			 * not known before (0), as on the other GPUs */
 		}
 		catch (const std::exception &e) { devs.resize(had); fprintf(stderr, "ggml plugin: %s did not start (%s); it is left out\n", ggml_backend_dev_name(d), e.what()); continue; }
 		catch (...) { devs.resize(had); fprintf(stderr, "ggml plugin: %s did not start; it is left out\n", ggml_backend_dev_name(d)); continue; }
@@ -14310,7 +14363,7 @@ static sk_status plugin_init(const sk_host_api *h, sk_register_backend_fn reg)
 		bd.dlpack_device_type = kDLExtDev;
 		bd.dlpack_device_id = DEV_BASE + (int)i;
 		bd.memory_bytes = devs[i].total;
-		bd.value_alignment = devs[i].dev ? (uint32_t)ggml_backend_buft_get_alignment(ggml_backend_dev_buffer_type(devs[i].dev)) : 0;   /* (widen round 12: the graph allocator rounds each value up to it) */
+		bd.value_alignment = devs[i].dev && !devs[i].vulkan ? (uint32_t)ggml_backend_buft_get_alignment(ggml_backend_dev_buffer_type(devs[i].dev)) : 0;   /* (Vulkan: when it starts) */   /* (widen round 12: the graph allocator rounds each value up to it) */
 		bd.max_value_elements = 2147483647ull;   /* (issue #27: too_many() below refuses a value of 2^31 elements or more) */
 		bd.host_accessible = devs[i].unified;   /* (for the planner: no link cost to the host; the tensors are still the plugin's, kDLExtDev) */
 		bd.flags = (devs[i].float_qmm ? 0 : SK_DEVICE_Q8_1_PRODUCTS) | SK_DEVICE_HOLDS_64BIT_AS_32;   /* (ggml-cuda, ggml-cpu: MMVQ/MMQ, vec_dot) */

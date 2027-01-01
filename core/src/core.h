@@ -282,11 +282,12 @@ inline bool plan_memory_of(const BackendRec *be, void *plan, sk_plan_memory &m)
 	m.temporaries = m.fixed = SK_MEMORY_UNKNOWN;
 	return plan && has_kinds(be) && be->b.plan_memory_kinds(be->b.state, plan, &m) == SK_OK;
 }
-/* the device a policy or option names among be's devices (ds, n from backend_devices): empty is the first, else its name as the backend lists it or
- * qualified by the backend ("node:black/ggml-cuda:0" for the node backend's "black/ggml-cuda:0"); -1: none */
+/* the device a policy or option names among be's devices (ds, n from backend_devices): empty is the first that is not SK_DEVICE_UNAVAILABLE, else its
+ * name as the backend lists it or qualified by the backend ("node:black/ggml-cuda:0" for the node backend's "black/ggml-cuda:0"), available or not
+ * (its backend says why not); -1: none */
 inline int device_index(const BackendRec *be, const sk_backend_device *ds, size_t n, const std::string &dev)
 {
-	if (dev.empty()) return n ? 0 : -1;
+	if (dev.empty()) { for (size_t i = 0; i < n; i++) if (!(ds[i].flags & SK_DEVICE_UNAVAILABLE)) return (int)i; return -1; }
 	for (size_t i = 0; i < n; i++) if (ds[i].name && (dev == ds[i].name || (be && dev == be->name + ":" + ds[i].name))) return (int)i;
 	return -1;
 }

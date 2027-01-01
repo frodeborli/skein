@@ -93,6 +93,20 @@ static bool device_is_gpu(const std::string &name)
 	return false;
 }
 
+/* (compiler 4) whether a device ("backend:device") did not start: SK_DEVICE_UNAVAILABLE, set once by its backend. The default device and a saved
+ * project's devices are chosen again without it */
+static bool target_unavailable(const std::string &target)
+{
+	for (size_t i = 0; i < backend_count(); i++) {
+		BackendRec *be = backend_at(i);
+		const sk_backend_device *ds = nullptr;
+		size_t n = 0;
+		if (be == &placer_rec || !be->b.devices || backend_devices(be, &ds, &n) != SK_OK) { clear_error(); continue; }
+		for (size_t k = 0; k < n; k++) if (ds[k].name && target == be->name + ":" + ds[k].name) return (ds[k].flags & SK_DEVICE_UNAVAILABLE) != 0;
+	}
+	return false;
+}
+
 /* (round 104) the runs a device takes in flight at once (sk_backend_device.max_in_flight; at least one) */
 static int in_flight_of(const std::string &name)
 {
@@ -375,7 +389,7 @@ static const std::pair<std::string, std::string> &pick_target_locked(const std::
 {
 	static std::map<std::string, std::pair<std::string, std::string>> done;
 	auto f = done.find(only);
-	if (f != done.end()) return f->second;
+	if (f != done.end() && !(f->second.first.size() && target_unavailable(f->second.first))) return f->second;
 	std::pair<std::string, std::string> &t = done[only];
 	std::string gpu, cpu;
 	uint64_t gpu_free = 0;
@@ -387,7 +401,7 @@ static const std::pair<std::string, std::string> &pick_target_locked(const std::
 		size_t n = 0;
 		if (be == &placer_rec || be->name == "reference" || (!only.empty() && be->name != only) || !be->b.devices || backend_devices(be, &ds, &n) != SK_OK) { clear_error(); continue; }
 		for (size_t k = 0; k < n; k++) {
-			if (!ds[k].name || remote_phys(ds[k].physical_id)) continue;
+			if (!ds[k].name || remote_phys(ds[k].physical_id) || (ds[k].flags & SK_DEVICE_UNAVAILABLE)) continue;
 			std::string full = be->name + ":" + ds[k].name;
 			if (ds[k].kind == SK_DEVICE_KIND_GPU) {
 				if (ds[k].physical_id && *ds[k].physical_id && !cards.insert(ds[k].physical_id).second) continue;
@@ -409,7 +423,7 @@ static const std::pair<std::string, std::string> &default_target()
 	static bool done;
 	static std::pair<std::string, std::string> t;
 	std::lock_guard<std::mutex> l(default_target_mu);
-	if (done) return t;
+	if (done && !(t.first.size() && target_unavailable(t.first))) return t;
 	done = true;
 	if (!default_target_off.empty()) { t = { "", default_target_off }; return t; }
 	t = pick_target_locked("");
@@ -427,7 +441,7 @@ static std::string default_target_stable()
 		size_t n = 0;
 		if (be == &placer_rec || be->name == "reference" || !be->b.devices || backend_devices(be, &ds, &n) != SK_OK) { clear_error(); continue; }
 		for (size_t k = 0; k < n; k++)
-			if (ds[k].name && ds[k].kind == SK_DEVICE_KIND_GPU && !remote_phys(ds[k].physical_id) && (gpu.empty() || ds[k].memory_bytes > mem)) { gpu = be->name + ":" + ds[k].name; mem = ds[k].memory_bytes; }
+			if (ds[k].name && ds[k].kind == SK_DEVICE_KIND_GPU && !remote_phys(ds[k].physical_id) && !(ds[k].flags & SK_DEVICE_UNAVAILABLE) && (gpu.empty() || ds[k].memory_bytes > mem)) { gpu = be->name + ":" + ds[k].name; mem = ds[k].memory_bytes; }
 	}
 	return gpu.empty() ? default_target().first : gpu;
 }
@@ -2983,6 +2997,7 @@ std::vector<CurDev> current_devices()
 		size_t n = 0;
 		if (backend_devices(be, &ds, &n) != SK_OK) continue;
 		for (size_t k = 0; k < n; k++) {
+			if (ds[k].flags & SK_DEVICE_UNAVAILABLE) continue;   /* (compiler 4: a saved project's devices are matched to those that started) */
 			CurDev d;
 			std::string dn = ds[k].name;
 			d.target = be->name + ":" + dn;

@@ -373,6 +373,12 @@ typedef struct sk_backend_device {
                                               one shares its pages with other allocations of the heap (an input that starts in them and ends past
                                               them makes CUDA's copies of it fail: "invalid argument"); a table this large is in a mapping of its own
                                               (a file's, or an allocator's mmap). Smaller tables keep libskein's lookup front */
+#define SK_DEVICE_UNAVAILABLE 32u           /* (compiler 4) the device did not start (its first plan or buffer: a backend starts a device then, not when it lists
+                                              it). Set by the backend once, never cleared within the process; the backend's error of the start says why.
+                                              libskein's automatic choices leave it out (the default device, the default project's device, a placement's
+                                              targets, the budgets' devices); a device named explicitly still reaches the backend, whose compile and
+                                              buffers fail with that error. (An added flag: SKEIN_PLUGIN_ABI_VERSION unchanged, an older libskein
+                                              ignores it, an older plugin never sets it) */
 #define SK_DEVICE_HOLDS_64BIT_AS_32 16u     /* a Float64 or Complex128 value on this device is held as Float32 (Complex64): not exactly (ggml); a tensor of those dtypes stays where it
                                               * is in host memory: libskein never makes it resident there. Not set: the device holds them exactly */
 #define SK_DEVICE_DEFERRED_RUNS 8u          /* (cleanup round 1) run_deferred() defers runs on this device: a run whose results stay there returns once

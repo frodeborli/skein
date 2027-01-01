@@ -2976,8 +2976,9 @@ int attention_choice(BackendRec *be, const sk_program *p, uint32_t i, const sk_e
 	if (device.empty()) {
 		const sk_backend_device *ds = nullptr;
 		size_t n = 0;
-		if (!be->b.devices || backend_devices(be, &ds, &n) != SK_OK || !n || !ds[0].name) { clear_error(); return 0; }
-		device = ds[0].name;
+		const int i0 = be->b.devices && backend_devices(be, &ds, &n) == SK_OK ? device_index(be, ds, n, "") : -1;   /* (the first available) */
+		if (i0 < 0 || !ds[i0].name) { clear_error(); return 0; }
+		device = ds[i0].name;
 	}
 	if (!backend_runs_kernels(be, device.c_str())) return 0;
 	static const char *const names[3] = { "the attention as the backend runs it", "flashAttention", "flashDecoding" };
@@ -3077,8 +3078,9 @@ bool kernel_cost_declines(BackendRec *be, const sk_program *p, uint32_t i, const
 	if (device.empty()) {
 		const sk_backend_device *ds = nullptr;
 		size_t n = 0;
-		if (!be->b.devices || backend_devices(be, &ds, &n) != SK_OK || !n || !ds[0].name) { clear_error(); return false; }
-		device = ds[0].name;
+		const int i0 = be->b.devices && backend_devices(be, &ds, &n) == SK_OK ? device_index(be, ds, n, "") : -1;   /* (the first available) */
+		if (i0 < 0 || !ds[i0].name) { clear_error(); return false; }
+		device = ds[i0].name;
 	}
 	std::string key = be->name + "\n" + device + "\n" + skein_build() + "\n" + plugin_build(be) + "\n" + std::to_string(bucket) + "\n" + src->u.s;
 	/* (tests) SKEIN_TEST_KERNEL_COST="<kernel us> <operations us>[ <text>]": every measurement's answer (text: of the kernels whose label has
