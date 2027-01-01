@@ -127,6 +127,12 @@ if(SKEIN_PLUGIN_GGML)
   add_test(NAME skeinlang_bind_checkpoint_ggml COMMAND skl run --lower ${skl_ggml_device} ${skl_bind})
   add_test(NAME lang_states COMMAND lang_states)   # (the reference backend, then the first ggml device not in host memory)
   set_tests_properties(lang_states PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "SKEIN_PLUGIN_PATH=$<TARGET_FILE:skein-backend-ggml>;SKEIN_PROFILE=none")
+  # (compiler 4) a plan begun on a host-made weight another plan placed, that plan freed before the begun one is finished: the weight is still there
+  add_executable(shared_weight_begun core/shared_weight_begun.cpp)
+  target_include_directories(shared_weight_begun PRIVATE ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_BINARY_DIR}/core)
+  target_link_libraries(shared_weight_begun skein)
+  add_test(NAME shared_weight_begun COMMAND shared_weight_begun)
+  set_tests_properties(shared_weight_begun PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "SKEIN_PLUGIN_PATH=$<TARGET_FILE:skein-backend-ggml>;SKEIN_PROFILE=none")
   add_test(NAME skeinlang_compiled_decode_ggml COMMAND skl generate --lower ${skl_ggml_device} ${skl_decode})
   # (compiler round 1) generated kernels on ggml-cuda (the plugin claims them where Slang is found: bundled beside libskein): each one formed must run as generated code
   # and agree with the interpreter (a build with ggml-cuda, the plugin's CUDA kernels and Slang)

@@ -239,7 +239,7 @@ void backends_init(const char *const *paths);
 size_t backend_count();
 void backends_shutdown();
 BackendRec *backend_at(size_t i);         /* by priority, highest first */
-BackendRec *backend_find(const char *name);
+SK_API BackendRec *backend_find(const char *name);
 /* copies libskein makes by itself so that a computation can read its inputs (round 97, Frode's rule: results stay where they were computed,
  * whatever needs them elsewhere gets a copy): a device tensor read by the reference backend; an input on a device other than its plan's
  * (through host memory). Counted for explain() (the process's) */

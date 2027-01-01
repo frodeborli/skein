@@ -3585,7 +3585,10 @@ struct Tr {
 
 	/* a host-made weight of the plan (Float32, or a GGUF block type), shape ne, bytes */
 	/* whether the device holds this host-made weight already (another plan of the same weights made it): its bytes need not be made again (a
-	 * dequantised 1B model: 10 s a plan). The entry is held, so the plan finds it when it is compiled */
+	 * dequantised 1B model: 10 s a plan). The entry is held, and the plan is one of the weight's readers from here on, so the plan finds it when
+	 * its weights are placed. (compiler 4) Held only, the entry went when the last plan that read it went between this plan's compile_begin and
+	 * its compile_finish (a model placed again: its old plan freed after the new one was begun), and the weight was placed with no bytes: a
+	 * joined gate and up product of uninitialised memory (skein-std ProjectTest, step 8) */
 	bool bake_ok = true;
 	bool have_weight(ggml_type type, const int64_t ne[4], const std::string &key)
 	{
@@ -3595,8 +3598,10 @@ struct Tr {
 		auto it = wcache.find(k);
 		if (it == wcache.end()) return false;
 		std::shared_ptr<WBuf> h = it->second.owner.lock();
-		if (h) pl->held.push_back(h);
-		return h != nullptr;
+		if (!h) return false;
+		pl->held.push_back(h);
+		if (it->second.ti < h->readers.size()) { h->readers[it->second.ti]++; pl->vouch.push_back({ h.get(), it->second.ti }); }   /* (plan_gone() counts it off) */
+		return true;
 	}
 
 	ggml_tensor *host_weight(ggml_type type, const int64_t ne[4], HostBytes &&bytes, const std::string &key = "")
