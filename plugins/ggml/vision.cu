@@ -2110,19 +2110,28 @@ __global__ void vce_total(const float *loss, const float *tk, const float *dy, f
 	}
 }
 
-template <typename T> __global__ void vce_grad(const T *l, const float *tk, const float *scale, float *g, int64_t V)
+/* (compiler 4) g16: a BFloat16 copy of the gradient too, rounded as vis_to_bf16 (fuse_bf16_casts()); only: that copy alone */
+template <typename T> __global__ void vce_grad(const T *l, const float *tk, const float *scale, float *g, int64_t V, nv_bfloat16 *g16, bool only)
 {
 	const T *x = l + (int64_t)blockIdx.x * V;
 	float *y = g + (int64_t)blockIdx.x * V;
+	nv_bfloat16 *y16 = g16 ? g16 + (int64_t)blockIdx.x * V : nullptr;
 	const float t = tk[blockIdx.x];
-	if (t < 0.0f) { for (int64_t v = threadIdx.x; v < V; v += blockDim.x) y[v] = 0.0f; return; }
+	if (t < 0.0f) {
+		for (int64_t v = threadIdx.x; v < V; v += blockDim.x) { if (!only) y[v] = 0.0f; if (y16) y16[v] = __float2bfloat16(0.0f); }
+		return;
+	}
 	const float lse = vce_lse(x, V), sc = scale[0];
 	const int64_t ti = (int64_t)t;
-	for (int64_t v = threadIdx.x; v < V; v += blockDim.x) y[v] = (expf(vce_ld(x, v) - lse) - (v == ti ? 1.0f : 0.0f)) * sc;
+	for (int64_t v = threadIdx.x; v < V; v += blockDim.x) {
+		const float r = (expf(vce_ld(x, v) - lse) - (v == ti ? 1.0f : 0.0f)) * sc;
+		if (!only) y[v] = r;
+		if (y16) y16[v] = __float2bfloat16(r);
+	}
 }
 
 /* forward: srcs logits [N][V] (Float32 or BFloat16), tk [N] (Float32: the target, below 0 a row that does not count); out [N + 1]: the rows'
- * losses, then the result. Gradient: srcs dy [1], logits, tk; out [N V + 1]: the gradient, then dy / the count (or dy) */
+ * losses, then the result. Gradient: srcs dy [1], logits, tk; out [N V + 1]: the gradient, then dy / the count (or dy); y16_src: its BFloat16 copy */
 int cross_entropy(ggml_backend_cuda_context *ctx, const VisOp &o, const ggml_tensor *t)
 {
 	cudaStream_t st = ctx->stream();
@@ -2137,7 +2146,9 @@ int cross_entropy(ggml_backend_cuda_context *ctx, const VisOp &o, const ggml_ten
 		vce_total<<<1, 1024, 0, st>>>(out, tk, nullptr, out + N, N, o.ce_sum);
 	} else {
 		vce_total<<<1, 1024, 0, st>>>(nullptr, tk, (const float *)t->src[0]->data, out + N * V, N, o.ce_sum);
-		if (bf) vce_grad<<<(unsigned)N, 256, 0, st>>>((const uint16_t *)l, tk, out + N * V, out, V); else vce_grad<<<(unsigned)N, 256, 0, st>>>((const float *)l, tk, out + N * V, out, V);
+		nv_bfloat16 *g16 = o.y16_src ? (nv_bfloat16 *)t->src[o.y16_src]->data : nullptr;
+		if (bf) vce_grad<<<(unsigned)N, 256, 0, st>>>((const uint16_t *)l, tk, out + N * V, out, V, g16, o.y16_only);
+		else vce_grad<<<(unsigned)N, 256, 0, st>>>((const float *)l, tk, out + N * V, out, V, g16, o.y16_only);
 	}
 	return 0;
 }

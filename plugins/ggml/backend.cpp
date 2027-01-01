@@ -9276,6 +9276,7 @@ bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_
 	tr.twins_stored();
 #ifdef SKEIN_GGML_CUDA_KERNELS
 	if (tr.cuda && pl->own_ops && !check) { fuse_matmul_adds(pl); fuse_bf16_casts(pl); fuse_gelu_colsum(pl); group_adamw(pl); group_casts(pl); }
+
 	if (tr.cuda && !check) own_view_copies(pl);
 #endif
 	if (pl->step_ws) {   /* (widen round 12) step_workspace(): per step, the most memory of values that are no step's results (copies, index conversions, a
@@ -10022,7 +10023,9 @@ static void fuse_bf16_casts(Plan *pl)
 		bool only = false;
 		if (!w) {   /* its producer */
 			VisOp *po = vis(p);
-			if (!po || !((po->kind == VIS_LAYER_NORM && po->D <= 1280) || (po->kind == VIS_SOFTMAX && !(po->io16 & 4))) || po->y16_src || !whole(kv, p)) continue;   /* (softmax: compiler 4) */
+			/* (compiler 4) cross_entropy's gradient: its N V values, the start of its result (dy / the count follows) */
+			const bool ce = po && po->kind == VIS_CROSS_ENTROPY_GRAD && ggml_is_contiguous(kv) && kv->view_src == p && kv->view_offs == 0 && ggml_nelements(kv) == po->N * po->ce_V;
+			if (!po || !((po->kind == VIS_LAYER_NORM && po->D <= 1280) || (po->kind == VIS_SOFTMAX && !(po->io16 & 4)) || ce) || po->y16_src || !(ce || whole(kv, p))) continue;   /* (softmax: compiler 4) */
 			w = p; wo = po;
 			only = !(p->flags & GGML_TENSOR_FLAG_OUTPUT);
 			for (ggml_tensor *r : rd[p]) only = only && r == c;
