@@ -270,7 +270,7 @@ class Llama extends CausalLM
             $t = $slots ? $b : 1;
         }
         $x = \Skein\tap(new RmsNorm($x, $this->w('norm.weight'), $eps, castBeforeScale: true), 'norm');
-        $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
+        $headName = $this->headName();
         $headW = $this->held($headName);
         $lshape = $batch ? [$batch, $t, $this->vocabSize()] : [$t, $this->vocabSize()];
         $logits = $this->productDtype

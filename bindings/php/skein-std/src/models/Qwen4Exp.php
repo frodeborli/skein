@@ -398,7 +398,7 @@ final class Qwen4Exp extends Qwen3_5
         $r = new Sum($r * $last, 1, true);
         }
         [$x] = $this->hcMix($r, 'hc_head.', false);                                    // the output norm
-        $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
+        $headName = $this->headName();
         $logits = \Skein\tap($this->cast(new Reshape(new MatMul($this->act($x, $headName), new Permute($this->held($headName), [1, 0])), [$nb, $this->vocabSize()]), DType::Float32), 'logits');
         $extra = [];
         if ($sampleK > 0) {

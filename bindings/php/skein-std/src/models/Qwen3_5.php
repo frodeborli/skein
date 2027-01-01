@@ -335,7 +335,7 @@ class Qwen3_5 extends CausalLM
         foreach ($this->speculativeStateSpec($maxLen) as $name => [$dt, $shape]) {
             $state[$name] = new Input($name, $dt, $shape);
         }
-        $headW = new Permute($this->held($this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName()), [1, 0]);
+        $headW = new Permute($this->held($this->headName()), [1, 0]);
         [$d, $rd, $theta] = $this->rope();
         $rope = fn($pos, int $n) => new Reshape($pos, [1]) + new Iota(1, 0, $n);   // n positions from $pos
 
@@ -611,7 +611,7 @@ class Qwen3_5 extends CausalLM
         }
         [$x] = $this->addNorm($x, $pending, 'norm.weight');
         $x = \Skein\tap($x, 'norm');
-        $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
+        $headName = $this->headName();
         $headW = $this->held($headName);
         $logits = \Skein\tap(new Cast(new Reshape(new MatMul($this->act($x, $headName), new Permute($headW, [1, 0])), [$t, $this->vocabSize()]), DType::Float32), 'logits');   // (a GGUF's quantised head: the model's numerics)
         $extra = [];

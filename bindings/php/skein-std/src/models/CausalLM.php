@@ -662,6 +662,21 @@ abstract class CausalLM
 
     abstract protected function embeddingName(): string;
 
+    /**
+     * the head's weight: transformers' rule. Tied (tie_word_embeddings, or its configuration class's default: internal\config()), the embedding,
+     * and an lm_head.weight in the file is not read (Qwen3-0.6B's file carries one: Skein trained it as a second table, 155.6M parameters more
+     * than transformers trains); untied, lm_head.weight, and a file without it is an error (transformers would make a random head). A GGUF
+     * file's configuration says tied where it has no output.weight
+     */
+    protected function headName(): string
+    {
+        $tie = $this->config['tie_word_embeddings'] ?? null;
+        if ($tie === null) throw new \LogicException("The model's configuration does not say whether its head is the embedding (tie_word_embeddings), and its model_type '" . ($this->config['model_type'] ?? '') . "' has no default known to Skein");
+        if ($tie) return $this->embeddingName();
+        if (!$this->weights->has('lm_head.weight')) throw new \RuntimeException("The model's configuration says its head is a weight of its own (tie_word_embeddings false), and the weights have no lm_head.weight");
+        return 'lm_head.weight';
+    }
+
     /** the name of the embedding table in the weights */
     public function embeddingTable(): string
     {

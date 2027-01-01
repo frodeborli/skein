@@ -3,12 +3,22 @@
 
 namespace Skein\models\internal;
 
-/** the text configuration of a model directory: config.json, or its "text_config" for the multimodal wrappers */
+/**
+ * the text configuration of a model directory: config.json, or its "text_config" for the multimodal wrappers. tie_word_embeddings is the model's
+ * (config.json's top level, as transformers' PreTrainedModel reads self.config: a wrapper's, not its text_config's), else the default of the
+ * model_type's configuration class in transformers (5.14), else null
+ */
 function config(string $dir): array
 {
     $c = json_decode(file_get_contents("$dir/config.json"), true, 512, JSON_THROW_ON_ERROR);
-    return ($c['text_config'] ?? []) + $c + ['model_type' => $c['text_config']['model_type'] ?? $c['model_type'] ?? null];
+    $tie = $c['tie_word_embeddings'] ?? $c['tie_embedding'] ?? TIE_DEFAULTS[$c['model_type'] ?? ''] ?? null;   /* (tie_embedding: LFM2's name, which transformers reads) */
+    return ['tie_word_embeddings' => $tie] + ($c['text_config'] ?? []) + $c + ['model_type' => $c['text_config']['model_type'] ?? $c['model_type'] ?? null];
 }
+
+/** transformers' default tie_word_embeddings of a configuration class, by its model_type (transformers 5.14.1) */
+const TIE_DEFAULTS = ['llama' => false, 'mistral' => false, 'qwen2' => false, 'qwen3' => false, 'qwen3_moe' => false, 'smollm3' => true, 'qwen2_5_vl' => false,
+    'qwen3_vl' => false, 'qwen3_5' => false, 'qwen3_5_text' => false, 'qwen3_5_moe' => false, 'gemma' => true, 'gemma2' => true, 'gemma3' => true, 'gemma3_text' => true,
+    'gemma4' => true, 'gpt_oss' => false, 'nemotron_h' => false, 'lfm2' => true];
 
 /**
  * Whether $got is greedy decoding as in $want (two runs: another backend, a placement, speculative decoding), given the gaps between the two highest

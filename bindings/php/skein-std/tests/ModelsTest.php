@@ -78,6 +78,40 @@ t('models: load() dispatches on model_type; unknown types are an error', functio
     array_map('unlink', glob("$d/*")); rmdir($d);
 });
 
+t('models (compiler 4): tie_word_embeddings as transformers reads it: tied, the head is the embedding and a file\'s lm_head.weight is not read (Qwen3-0.6B\'s file carries one: Skein trained it as a second table, 751.6M parameters where transformers trains 596M); untied, the file\'s lm_head.weight, and none in the file an error; the key absent, the default of the model_type\'s configuration class (llama: untied, smollm3: tied)', function () {
+    $src = __DIR__ . '/data/llama-tiny';
+    $w = Skein\safetensors\load("$src/model.safetensors")->outputs;
+    $emb = $w['model.embed_tokens.weight'];
+    $head = (new Skein\Cast(new Skein\Mul(new Skein\Cast($emb, DType::Float32), -0.5), $emb->dtype))->compute();   // (another table: logits of another sign)
+    $base = json_decode(file_get_contents("$src/config.json"), true);
+    $dirs = [];
+    $make = function (?bool $tie, string $type, bool $withHead) use (&$dirs, $w, $head, $base): string {
+        $d = sys_get_temp_dir() . '/tie' . getmypid() . '-' . count($dirs); @mkdir($d); $dirs[] = $d;
+        Skein\safetensors\save($withHead ? $w + ['lm_head.weight' => $head] : $w, "$d/model.safetensors");
+        $c = ['model_type' => $type] + $base; unset($c['tie_word_embeddings']);
+        if ($tie !== null) $c['tie_word_embeddings'] = $tie;
+        file_put_contents("$d/config.json", json_encode($c));
+        return $d;
+    };
+    $logits = function (string $d): array {
+        $g = new Skein\models\Generator(load($d), 16, ['backend' => 'reference']);
+        $g->step(5, true);
+        return flat($g->logits());
+    };
+    $want = $logits($src);   // (the file has no lm_head: the embedding)
+    close($logits($make(true, 'llama', true)), $want, 1e-6, 'tied, a file with lm_head.weight: the embedding\'s logits');
+    check(array_keys(array_filter(load($make(true, 'llama', true))->trainable()->parameters(), fn($k) => str_contains($k, 'lm_head'), ARRAY_FILTER_USE_KEY)) === [], 'tied: no lm_head among the trained parameters');
+    $td = $make(true, 'llama', true); $gf = "$td/tied.gguf";
+    Skein\gguf\export(new Skein\safetensors\Weights($td), $td, $gf, 'f32');
+    check(!isset((new Skein\gguf\GgufFile($gf))->tensors['output.weight']), 'tied: gguf\\export() writes no output.weight (llama.cpp\'s tied layout: token_embd is the head)'); @unlink($gf);
+    $untied = $logits($make(false, 'llama', true));
+    check(abs($untied[0] - $want[0]) > 1e-3, 'untied: the file\'s lm_head.weight');
+    close($logits($make(null, 'llama', true)), $untied, 1e-6, 'llama without the key: untied');
+    close($logits($make(null, 'smollm3', true)), $want, 1e-6, 'smollm3 without the key: tied');
+    try { $logits($make(false, 'llama', false)); check(false, 'untied without lm_head.weight: no error'); } catch (RuntimeException $e) { check(str_contains($e->getMessage(), 'lm_head.weight'), $e->getMessage()); }
+    foreach ($dirs as $d) { array_map('unlink', glob("$d/*")); rmdir($d); }
+});
+
 t('generator: sampling stays deterministic with a seed; top-k 1 is greedy; stop tokens end the stream', function () {
     $backend = isset(Skein\backends()['ggml']) ? 'ggml' : 'reference';
     $m = mload(__DIR__ . '/data/qwen3_5-tiny', $backend);

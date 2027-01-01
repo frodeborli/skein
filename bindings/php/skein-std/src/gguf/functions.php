@@ -121,6 +121,7 @@ function export(SafetensorsWeights $weights, string $dir, string $path, string $
     if ($a === 'llama' && $rs && ($rs['rope_type'] ?? '') === 'llama3') $tensors['rope_freqs.weight'] = llama3_rope_freqs($hd, (float)$c['rope_theta'], $rs);
     $names = array_flip(HF_NAMES);
     foreach ($weights->names() as $hf) {
+        if ($hf === 'lm_head.weight' && ($c['tie_word_embeddings'] ?? false)) continue;   /* (tied: the head is token_embd, as convert_hf_to_gguf.py writes it; the file's lm_head.weight, not read, would be a second head in llama.cpp) */
         if (preg_match('/^model\.layers\.(\d+)\.(.+)\.(weight|bias)$/', $hf, $m)) {
             $g = isset($names[$m[2]]) ? "blk.{$m[1]}.{$names[$m[2]]}.{$m[3]}" : null;
         } else {

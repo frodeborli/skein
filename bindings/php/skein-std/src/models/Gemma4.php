@@ -150,7 +150,7 @@ class Gemma4 extends CausalLM
             $t = $b;
         }
         $x = \Skein\tap($norm($x, 'norm.weight'), 'norm');
-        $headName = $this->weights->has('lm_head.weight') ? 'lm_head.weight' : $this->embeddingName();
+        $headName = $this->headName();
         $headW = $this->held($headName);
         $logits = new Cast(new Reshape(new MatMul($this->act($x, $headName), new Permute($headW, [1, 0])), [$t, $this->vocabSize()]), DType::Float32);
         if (($cap = (float)$this->cfg('final_logit_softcapping', 0.0)) != 0.0) $logits = new Tanh($logits / $cap) * $cap;
