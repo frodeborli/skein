@@ -1959,7 +1959,8 @@ static void typed_note(bool check, Plan *pl)
 		if (typed_kind(tl_translating_at) && tl_translating_step >= 0 && (size_t)tl_translating_step < tl_compute_dts->size()) (*tl_compute_dts)[(size_t)tl_translating_step] = SK_FLOAT32;
 		return;
 	}
-	if (check || !pl) return;   /* (a plan's translation: every conversion it made, by the step's operation) */
+	if (check || !pl || (tl_translating_at && tl_translating_at->kind == SK_STEP_OP && tl_translating_at->op == SKOP_CAST)) return;   /* (a plan's translation:
+	                                                                          * every conversion it made, by the step's operation; a cast step's is the graph's own) */
 	pl->lowering_conversions++;
 	pl->lowering_conv_by[tl_translating_at && tl_translating_at->op_name ? tl_translating_at->op_name : "?"]++;
 }

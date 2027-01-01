@@ -1525,7 +1525,8 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::v
 	/* (compiler round 2) the element-wise and row-wise operations left fused into generated kernels where the stage's backend launches them (those
 	 * it does not claim decomposed again: the operations they were) */
 	int fused = 0;
-	if (fuse && !cur->fused && !cur->typed) {   /* (compiler 4) the conversions the backend computes its steps with, steps before fusion (bound_typed()) */
+	if (fusion_wanted() && !cur->fused && !cur->typed) {   /* (compiler 4) the conversions the backend computes its steps with, steps before fusion
+	                                                        * (bound_typed()), on every device it declares them for, as for_backend() */
 		std::unique_ptr<Bound> &slot = cur->expanded["\x03typed"];
 		if (!slot && (slot.reset(bound_typed(ctx, cur, st->be, &cp_prog->p)), slot)) slot->typed = true;
 		if (slot) {

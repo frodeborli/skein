@@ -3317,8 +3317,9 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 	if (!lowered_declined.empty() && cur->kernels_declined.empty()) cur->kernels_declined = lowered_declined;
 	/* (compiler round 2) the element-wise and row-wise operations left fused into generated kernels, where be launches them (those it does not
 	 * claim decomposed again: the operations they were) */
-	/* (compiler 4) the conversions the backend computes its steps with, steps of the graph before fusion (bound_typed()) */
-	if (fuse && fusion_wanted() && !cur->fused && !cur->typed && backend_runs_kernels(be, pol.device.c_str())) {
+	/* (compiler 4) the conversions the backend computes its steps with, steps of the graph before fusion (bound_typed()): on every device the
+	 * backend declares them for, fused there or not (the graph states what is computed; ggml-cpu's lowering reads the casts as it made them) */
+	if (fuse && fusion_wanted() && !cur->fused && !cur->typed) {
 		std::unique_ptr<Bound> &slot = cur->expanded["\x03typed" + be->name + (sc ? sc->sig : std::string())];
 		if (!slot) {
 			std::vector<int64_t> sdims; std::vector<std::vector<int64_t>> sivs; std::vector<sk_step> ssteps;
