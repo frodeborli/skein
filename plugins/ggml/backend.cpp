@@ -2774,7 +2774,15 @@ struct Tr {
 		bool weight = false, trained_w = false;
 		for (ggml_tensor *t : { wt, x }) {
 			const bool held = param_of.count(t) || (t->view_src && param_of.count(t->view_src));
-			if (bf16) continue;
+			if (bf16) {   /* (compiler 4, (iv)) the BFloat16 copy of a trained weight is libskein's cast now (compute dtypes), not to16's: the copy
+			               * the product reads, of the weight's Float32 bytes (a view of the conversion, or ggml's copy to BFloat16) */
+				const ggml_tensor *c = t;
+				while (c->view_src) c = c->view_src;
+				const bool conv = c->src[0] && c->src[0]->type == GGML_TYPE_F32 && (c->op == GGML_OP_CPY
+					|| (c->op == GGML_OP_CUSTOM && own_op(c) && [&] { for (const VisOp &cv : pl->vis_ops) if ((const void *)&cv == custom_params(c).userdata) return cv.kind == VIS_TO_BF16; return false; }()));
+				if (prec <= SK_PRECISION_MEDIUM && conv && trained_root(c->src[0])) trained_w = true;
+				continue;
+			}
 			if (prec <= SK_PRECISION_MEDIUM && trained_root(t)) trained_w = true;
 			else weight |= held;
 		}
