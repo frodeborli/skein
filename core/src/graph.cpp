@@ -5643,7 +5643,18 @@ SK_API sk_status sk_graph_plan_json(sk_graph *g, char **json_out)
 	for (auto &e : entries) {
 		plans += (plans.size() > 1 ? "," : "") + e.second;
 		skj *d = skj_parse(e.second.c_str());   /* (the fingerprint: every member but the profile, an input of the placement, not what it chose) */
-		if (d) { fp += entry_core(d) + skj_json(skj_get(d, "info"), nullptr) + "\n"; skj_free(d); }
+		if (d) {
+			/* (compiler 4) the plan's info as it was chosen: not what its device holds or took when it was measured, the device's temporaries
+			 * (ggml-cuda's pools, grown by the process's other plans: 50 MiB at the record, 52 at its replay in one process, another
+			 * fingerprint, TuneTest's "autoTune and deterministic"), its fixed part, a time */
+			fp += entry_core(d);
+			const skj *in = skj_get(d, "info");
+			for (const skj *m = in && in->kind == SKJ_OBJ ? in->child : nullptr; m; m = m->next)
+				if (m->key && strcmp(m->key, "temporaries") && strcmp(m->key, "fixed_bytes") && strcmp(m->key, "weights_prefetch_ms")) fp += std::string(m->key) + "=" + skj_json(m, nullptr) + ";";
+			if (in && in->kind != SKJ_OBJ) fp += skj_json(in, nullptr);
+			fp += "\n";
+			skj_free(d);
+		}
 	}
 	plans += "]";
 	std::string s = "{\"fingerprint\":\"" + hex64(fnv64(fp)) + "\",\"deterministic\":" + (pol.det ? "true" : "false") + ",\"skein\":{\"version\":" + json_s(sk_version())
