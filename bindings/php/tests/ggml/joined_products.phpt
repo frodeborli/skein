@@ -1,5 +1,5 @@
 --TEST--
-ggml: products of one activation with constant weights of one dtype are joined (round 83): x @ W1^T, x @ W2^T, x @ W3^T become one product of the weights joined once when the plan is made, each result a view of its rows; whatever the weights are called, for one row and several, Float16 weights widened and Float32 ones, at matmul precision 'high' and 'highest' (the joined product exact where the separate ones would be). Not a product of another activation, not one of another weight dtype, not a weight read elsewhere, not a GLU's gate and up (ggml-cuda fuses them), and not on a device whose memory is the host's (ggml-cpu, Metal: the weights are read where they are, a joined one would be a copy). The plan holds no more than without the join; every result agrees with the reference backend. A joined weight of captured tensors as they are is read from them again after reside('drop'), keeping nothing in host memory (round 83: it was kept, as a weight made on the host)
+ggml: products of one activation with constant weights of one dtype are joined (round 83): x @ W1^T, x @ W2^T, x @ W3^T become one product of the weights joined once when the plan is made, each result a view of its rows; whatever the weights are called, for one row and several, Float16 weights widened and Float32 ones, at matmul precision 'high' and 'highest' (the joined product exact where the separate ones would be). Not a product of another activation, not one of another weight dtype, not a weight read elsewhere, not a GLU's gate and up of one row (ggml-cuda fuses those; at more rows they are joined, the GLU a generated kernel), and not on a device whose memory is the host's (ggml-cpu, Metal: the weights are read where they are, a joined one would be a copy). The plan holds no more than without the join; every result agrees with the reference backend. A joined weight of captured tensors as they are is read from them again after reside('drop'), keeping nothing in host memory (round 83: it was kept, as a weight made on the host)
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !isset(Skein\backends()['ggml'])) die('skip the ggml plugin is not loaded'); ?>
 --FILE--
@@ -27,7 +27,11 @@ foreach (Skein\backends()['ggml'] as $dev) {
             $graphs = [   /* name => [graph, products joined] */
                 'three of x' => [new Graph(['a' => $lin($x, $W[0]), 'b' => $lin($x, $W[1]), 'c' => $lin($x, $W[2])]), 3],
                 'three of x, one of y, one of another dtype' => [new Graph(['a' => $lin($x, $W[0]), 'b' => $lin($x, $W[1]), 'c' => $lin($x, $W[2]), 'd' => $lin($y, $W[5]), 'e' => $lin($x, $other)]), 3],
-                'a gate and up' => [new Graph(['h' => new Silu($lin($x, $W[3])) * $lin($x, $W[4])]), 0],
+                /* (compiler 4) ggml-cuda computes a GLU inside its products' kernel for one row only (ggml_cuda_should_fuse_mul_mat_vec_f(): dst->ne[1]
+                 * == 1): there the gate and up stay apart. At more rows fusion takes silu and mul into a generated kernel and the products are
+                 * joined, which is faster than apart with ggml's GLU (K 1024, N 3072, a run: 5 rows 65 against 72 us, 32 rows 93 against 106,
+                 * 128 rows 103 against 114) */
+                'a gate and up' => [new Graph(['h' => new Silu($lin($x, $W[3])) * $lin($x, $W[4])]), str_starts_with($dev, 'ggml-cuda') && $rows > 1 ? 2 : 0],
                 'a weight read twice' => [new Graph(['a' => $lin($x, $W[5]), 'b' => $lin($x, $W[6]), 'c' => $lin($y, $W[5])]), 0],
                 'a weight also added' => [new Graph(['a' => $lin($x, $W[1]), 'b' => $lin($x, $W[2]), 'c' => new Add($W[2], $W[1])]), 0],
             ];

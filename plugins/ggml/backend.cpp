@@ -1970,7 +1970,9 @@ struct Tr {
 	 * joined weight, not the separate ones), each product a view of its rows. Weights read by nothing else, as the product would read them,
 	 * of one dtype: Float16/BFloat16 ones widened to Float32 narrow where the precision allows it (see the product), else in Float32, and
 	 * Float32 ones; the joined product exact where theirs would be (mul_mat_exact()). Whatever the rows, so that a model's plans (one row, a
-	 * prefill's) hold the same joined weight. Not a GLU's gate and up (ggml-cuda fuses those two products with their GLU in one kernel) */
+	 * prefill's) hold the same joined weight. Not a GLU's gate and up where the program still has the GLU (ggml-cuda fuses those two
+	 * products with their GLU in one kernel, for one row: sk_backend.own_steps keeps it from fusion there); at more rows libskein's fusion takes
+	 * the GLU into a generated kernel and the two products are joined */
 	struct Join { std::vector<uint32_t> steps; std::vector<int32_t> params; std::vector<int64_t> off; int64_t N = 0, K = 0; ggml_type type = GGML_TYPE_F32; int prec = 0; ggml_tensor *r = nullptr; };
 	std::vector<Join> joins;
 	std::map<uint32_t, size_t> join_of;   /* product step -> its join */
