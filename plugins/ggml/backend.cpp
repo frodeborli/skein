@@ -1460,7 +1460,8 @@ struct Plan {
 	int gen_result_nodes = 0;               /* (compiler round 6) the nodes that hold one result each of the generated kernels of several results */
 	int gen_split = 0;                      /* of them, those that spread a row over several groups (elements independent: no reductions) */
 	int gen_fused = 0;                      /* (compiler round 2) of them, those fusion formed from a graph's operations (the rest: a lowered loop's) */
-	uint32_t lowering_conversions = 0;      /* (compiler 4) conversions the translation made itself for steps libskein could have made them for (typed_note()) */
+	uint32_t lowering_conversions = 0;      /* (compiler 4) conversions the translation made itself for its steps' values (typed_note(); not a weight's, made once) */
+	std::map<std::string, uint32_t> lowering_conv_by;   /* the same by the step's operation */
 	int gen_kernels = 0;                    /* (compiler round 1) generated kernels in the graph (own nodes: libskein's "skein.kernel" steps, gen_kernels.cu) */
 	std::deque<TpColl> tp_colls;            /* (tp round 3) the collectives of a tensor-parallel group (skein.tp_collective): each node's userdata */
 	std::unordered_map<const ggml_tensor *, uint32_t> made;   /* the graph's tensors: the place of the step that made them in the order the program was written (sk_step.made) */
@@ -1952,11 +1953,15 @@ static bool typed_kind(const sk_step *s)
 	}
 }
 /* a conversion the translation of the current step makes (to or from Float32): noted (see above) */
-static void typed_note(bool check, uint32_t *count)
+static void typed_note(bool check, Plan *pl)
 {
-	if (!typed_kind(tl_translating_at)) return;
-	if (tl_compute_dts) { if (tl_translating_step >= 0 && (size_t)tl_translating_step < tl_compute_dts->size()) (*tl_compute_dts)[(size_t)tl_translating_step] = SK_FLOAT32; }
-	else if (!check && count) (*count)++;
+	if (tl_compute_dts) {   /* (see-mode: a declaration, for the kinds libskein types) */
+		if (typed_kind(tl_translating_at) && tl_translating_step >= 0 && (size_t)tl_translating_step < tl_compute_dts->size()) (*tl_compute_dts)[(size_t)tl_translating_step] = SK_FLOAT32;
+		return;
+	}
+	if (check || !pl) return;   /* (a plan's translation: every conversion it made, by the step's operation) */
+	pl->lowering_conversions++;
+	pl->lowering_conv_by[tl_translating_at && tl_translating_at->op_name ? tl_translating_at->op_name : "?"]++;
 }
 struct Tr {
 	Plan *pl;
@@ -2332,7 +2337,7 @@ struct Tr {
 	ggml_tensor *f32(ggml_tensor *t)
 	{
 		if (t->type == GGML_TYPE_F32) return t;
-		if ((t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F16) && !param_of.count(t->view_src ? t->view_src : t)) typed_note(check, &pl->lowering_conversions);   /* (a weight's is made once, with the plan) */
+		if ((t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F16) && !param_of.count(t->view_src ? t->view_src : t)) typed_note(check, pl);   /* (a weight's is made once, with the plan) */
 		ggml_tensor *&c = as_f32[t];
 		if (c && twins.count(t)) { ggml_tensor *&tw = twin_view[t]; if (!tw) tw = ggml_view_4d(g, c, c->ne[0], c->ne[1], c->ne[2], c->ne[3], c->nb[1], c->nb[2], c->nb[3], 0); return tw; }
 		if (c) return c;
@@ -2399,7 +2404,7 @@ struct Tr {
 			t = select(nan01(t), qnan(), t, tne);
 		}
 		if (t->type == gt_) return t;
-		if (t->type == GGML_TYPE_F32 && (gt_ == GGML_TYPE_BF16 || gt_ == GGML_TYPE_F16)) typed_note(check, &pl->lowering_conversions);
+		if (t->type == GGML_TYPE_F32 && (gt_ == GGML_TYPE_BF16 || gt_ == GGML_TYPE_F16)) typed_note(check, pl);
 		ggml_tensor *r = own_convert(t, gt_);
 		if (!r) r = ggml_cast(g, t, gt_);
 		/* (compiler 4: only while no reader reads the rounded value's bytes; one that does makes it the rounded value for every reader:
@@ -2679,6 +2684,7 @@ struct Tr {
 	std::vector<int32_t> trained_steps;   /* the steps of the held tensors adamw updates */
 	bool trained_made = false;
 	std::map<std::tuple<const ggml_tensor *, size_t, int64_t, int64_t, size_t>, ggml_tensor *> bf16_copy;   /* (the producer, offset, ne0, ne1, nb1) -> its BFloat16 copy */
+	std::set<const ggml_tensor *> counted16;   /* (compiler 4) the copies counted in lowering_conversions */
 	std::map<std::pair<const ggml_tensor *, int>, ggml_tensor *> convert_made;   /* (own_convert(): a value and the type) -> its conversion */
 	const ggml_tensor *trained_root(const ggml_tensor *t)
 	{
@@ -2835,7 +2841,8 @@ struct Tr {
 					ggml_tensor *a1[1] = { k };
 					c = ggml_custom_4d(g, GGML_TYPE_BF16, k->ne[0], k->ne[1], k->ne[2], k->ne[3], a1, 1, own_op_cpu, 1, &pl->vis_ops.back());
 				}
-				if (!c) c = ggml_cast(g, k, GGML_TYPE_BF16);
+				if (!c) { c = ggml_cast(g, k, GGML_TYPE_BF16); typed_note(check, pl); }
+				else if (c->op == GGML_OP_CUSTOM && !counted16.count(c)) { counted16.insert(c); typed_note(check, pl); }
 				return l == 1 ? c : ggml_transpose(g, c);
 			};
 			wt = to16(wt, la); x = to16(x, lb);
@@ -13186,7 +13193,14 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 		k += b;
 	}
 	k += "}";
+	/* (compiler 4) the translation's own conversions by the step's operation (lowering_conversions: what libskein's compute-dtypes pass has left),
+	 * into buf on its own: the kernels' part is left out whole where it does not fit */
+	std::string lc = "\"lowering_conversions_by\":{";
+	first = true;
+	for (auto &c : pl->lowering_conv_by) { lc += (first ? "\"" : ",\"") + c.first + "\":" + std::to_string(c.second); first = false; }
+	lc += "}}";
 	size_t len = strlen(buf);
+	if (len > 1 && len + lc.size() + 1 < n) { buf[len - 1] = ','; memcpy(buf + len, lc.c_str(), lc.size() + 1); len = strlen(buf); }
 	if (len > 1 && len + k.size() + 1 < n) { buf[len - 1] = ','; memcpy(buf + len, k.c_str(), k.size() + 1); }
 }
 
