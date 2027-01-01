@@ -104,6 +104,9 @@ t('autoTune: the conclusions are a Generator\'s defaults per device (max_batch a
     };
     $prev = getenv('SKEIN_TUNE');
     putenv('SKEIN_TUNE=none');
+    /* (made-up measurements, as in the deterministic test below: the test is of where the defaults are read from, not of the timings. B* from real
+     * timings moved on a busy machine (spot-check >15%), quick77: the second autoTune measured anew and the default cache held its B*) */
+    Tune::$measureWith = fn($m, $n, $t, $b, $k) => 50.0;
     try {
         [$one0, $two0, $c0] = $run(Skein\models\load($file, project: P(), slots: 2));
         $m = Skein\models\load($file, project: P(), slots: 2);
@@ -121,6 +124,7 @@ t('autoTune: the conclusions are a Generator\'s defaults per device (max_batch a
         [, , $c] = $run(Skein\models\load($file, project: P(), slots: 2));
         check(($c['stages'][0]['max_batch'] ?? null) === $r['reference:cpu']['max_batch'], 'the default cache: ' . json_encode($c['stages'] ?? null));
     } finally {
+        Tune::$measureWith = null;
         putenv($prev === false ? 'SKEIN_TUNE' : "SKEIN_TUNE=$prev");
     }
 });
