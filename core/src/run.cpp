@@ -2090,6 +2090,23 @@ static sk_status ready_runs(sk_graph *g, sk_job *j, bool runs)
 	return st;
 }
 
+
+/* prepare(), where the device is short: the plans of graphs that are gone freed and an idle model's weights moved off, a few times at most; then
+ * (compiler 4) once more with fusion's memory rule without its margin (kernel.h FUSE_MEMORY_MARGIN), for the graph from then on: the margin is
+ * the compiler's guess of what it cannot know, and a plan within it that does not fit may fit strict. Either refusal is the caller's
+ * (project_compile_failed()). Without a hint: a plan that does not fit either way is refused as before, and one that fits strict is what the
+ * graph holds (its stats' fusion_peak_bytes say so) */
+static sk_status prepare_fitting(sk_graph *g, const sk_binding *inputs, size_t ninputs, const std::vector<uint32_t> &req, RunPrep &rp)
+{
+	sk_status st;
+	for (int tries = 0; (st = prepare(g, inputs, ninputs, req, rp)) == SK_E_OUT_OF_MEMORY && tries < 4 && project_make_room(g); tries++) rp = RunPrep();
+	if ((st == SK_E_OUT_OF_MEMORY || st == SK_E_DOES_NOT_FIT) && !g->fuse_strict.exchange(true)) {
+		rp = RunPrep();
+		clear_error();
+		st = prepare(g, inputs, ninputs, req, rp);
+	}
+	return st;
+}
 void compile_loop()
 {
 	sk::tl_compile_thread = true;
@@ -2126,9 +2143,8 @@ void compile_loop()
 		tl_hint_sink = &hints;
 		clear_error();
 		sk_status st = SK_OK;
-		/* (as sk_run's: the plans of graphs that are gone freed, an idle model's weights moved off, a few times at most) */
 		if (!t->compiled)
-			for (int tries = 0; (st = prepare(g, t->binds.data(), t->binds.size(), t->req, j->rp)) == SK_E_OUT_OF_MEMORY && tries < 4 && project_make_room(g); tries++) j->rp = RunPrep();
+			st = prepare_fitting(g, t->binds.data(), t->binds.size(), t->req, j->rp);
 		if (st != SK_OK) { st = project_compile_failed(g, st); j->rp = RunPrep(); }
 		else if (t->ready && t->plan_only) st = ready_runs(g, j, false);
 		else if (t->ready) {
@@ -2338,8 +2354,7 @@ SK_API sk_status sk_graph_compile(sk_graph *g, const sk_binding *inputs, size_t 
 	}
 	RunPrep rp;
 	sk_status st;
-	/* (as sk_run's: the plans of graphs that are gone freed, an idle model's weights moved off, a few times at most) */
-	for (int tries = 0; (st = prepare(g, inputs, ninputs, req, rp)) == SK_E_OUT_OF_MEMORY && tries < 4 && project_make_room(g); tries++) rp = RunPrep();
+	st = prepare_fitting(g, inputs, ninputs, req, rp);
 	return st == SK_OK ? SK_OK : project_compile_failed(g, st);
 }
 
@@ -2541,7 +2556,7 @@ SK_API sk_status sk_run(sk_graph *g, const sk_binding *inputs, size_t ninputs, c
 		return SK_OK;
 	}
 	if (!j->rp.c) {
-		for (int tries = 0; (st = prepare(g, inputs, ninputs, req, j->rp)) == SK_E_OUT_OF_MEMORY && tries < 4 && project_make_room(g); tries++) j->rp = RunPrep();
+		st = prepare_fitting(g, inputs, ninputs, req, j->rp);
 		if (st != SK_OK) { st = project_compile_failed(g, st); j->rp = RunPrep(); job_free(j); return st; }
 	}
 	j->rp.defer = min_ns == INT64_MAX && opts && opts->struct_size >= offsetof(sk_run_options, flags) + sizeof(uint32_t) && (opts->flags & SK_RUN_DEFER);

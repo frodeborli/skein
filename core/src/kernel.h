@@ -37,6 +37,13 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 	std::map<const void *, std::vector<const sk_expr *>> *formed = nullptr,   /* formed: per kernel formed (by its node's ext), the graph's nodes it computes */
 	const std::vector<std::vector<const sk_expr *>> *replay = nullptr,   /* replay: the groups of an earlier plan of the same class, formed as they are, none split: fusion's cache */
 	double *peak = nullptr);   /* peak[2]: the most bytes the plan holds at once by fusion's measure (the memory rule's figures), unfused and its groups formed */
+/* (compiler 4) the memory rule without its margin, this thread's fusion (a plan of a graph compiled again after the plan made with the margin did
+ * not fit its device: sk_graph::fuse_strict) */
+extern thread_local bool fuse_strict;
+/* the memory rule's margin: a group is formed while the plan holds at most this much more than unfused, at its peak, by fusion's measure of
+ * everything it holds (its values, weights and inputs). What fusion cannot know in advance: the backend's temporaries and scratch, its allocator's
+ * fragmentation, the measure's error. One figure: placement and residency keep none of their own (they count measured temporaries) */
+constexpr double FUSE_MEMORY_MARGIN = 0.05;
 
 /* a generated kernel step's id: the first 8 hex digits of its source's hash, as SKEIN_FUSE_DEBUG's notes name it ("kernel d315c1ff: ..."); ""
  * for a step without a source */

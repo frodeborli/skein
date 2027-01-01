@@ -26,6 +26,7 @@ extern char **environ;   /* (POSIX: declared by no header on macOS) */
 
 namespace sk {
 namespace bld { extern thread_local std::map<const sk_expr *, std::vector<int64_t>> *tl_dim_hint, *tl_dim_max; }
+extern thread_local const sk_graph *tl_compiling;   /* (below: the graph prepared on this thread) */
 /* a node that substitute() made anew in place of x has x's known sizes (the hint of a decomposition per shape) */
 static void hint_follow(const sk_expr *x, const sk_expr *nv)
 {
@@ -2093,6 +2094,7 @@ Bound *bound_fused(sk_context *ctx, Bound *b, const std::map<const sk_expr *, st
 	}
 	g_fusion_passes++;
 	double peak[2] = { -1, -1 };
+	kgen::fuse_strict = tl_compiling && tl_compiling->fuse_strict;   /* (the plan of a graph whose plan with the margin did not fit) */
 	kgen::fuse(ctx, b->roots, repl, notes, sizes, leave.empty() ? nullptr : &leave, members, groups, peak);
 	b->fusion_peak[0] = peak[0]; b->fusion_peak[1] = peak[1];   /* (the plan's figures whether or not a kernel formed) */
 	if (getenv("SKEIN_FUSE_DEBUG")) for (const std::string &n : notes) fprintf(stderr, "fusion: %s\n", n.c_str());
@@ -3262,7 +3264,9 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 	Policy rp = pol;
 	rp.num = numerics_for(pol.num, pol.prio, be, pol.device);
 	bool strip = b->has_q8_1 && rp.num == SK_NUMERICS_EXACT;
-	std::string rkey = be->name + '\0' + rp.key() + (strip ? "x" : "") + (sc ? sc->sig : std::string()) + '\0' + pol.device + (fuse ? "" : "\x01nofuse");   /* (and the device: compiler round 1) */   /* (claims may depend on the policy: the precision of products, fused kernels; and with sc on the sizes) */
+	std::string rkey = be->name + '\0' + rp.key() + (strip ? "x" : "") + (sc ? sc->sig : std::string()) + '\0' + pol.device + (fuse ? "" : "\x01nofuse");   /* (and the device: compiler round 1) */
+	const bool strict = tl_compiling && tl_compiling->fuse_strict;   /* (compiler 4) fusion's memory rule without its margin: its own bounds and classes */
+	if (strict) rkey += "\x01strict";   /* (claims may depend on the policy: the precision of products, fused kernels; and with sc on the sizes) */
 	auto it = b->resolved.find(rkey);
 	if (it != b->resolved.end()) { rp.apply(it->second->prog->p); return it->second; }
 	Bound *cur = b;
@@ -3394,7 +3398,7 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 		}
 	}
 	if (fuse && fusion_wanted() && !cur->fused && backend_runs_kernels(be, pol.device.c_str())) {
-		std::unique_ptr<Bound> &slot = cur->expanded["\x02fused" + be->name + '\0' + pol.device + (sc ? sc->sig : std::string())];   /* (by device: their declarations differ) */
+		std::unique_ptr<Bound> &slot = cur->expanded[(strict ? "\x02fused\x01strict" : "\x02fused") + be->name + '\0' + pol.device + (sc ? sc->sig : std::string())];   /* (by device: their declarations differ) */
 		std::map<const sk_expr *, std::vector<int64_t>> hint;   /* (at the run's sizes: kernels made for them) */
 		std::vector<int64_t> sdims; std::vector<std::vector<int64_t>> sivs; std::vector<sk_step> ssteps;
 		rp.apply(cur->prog->p);
@@ -3414,7 +3418,7 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 		Bound *const unfused = cur;
 		std::map<const void *, std::vector<const sk_expr *>> members;
 		if (!slot) {
-			ckey = be->name + '\0' + pol.device + '\0' + rp.key() + '\0' + cur->key + '\0';
+			ckey = be->name + '\0' + pol.device + '\0' + rp.key() + '\0' + cur->key + '\0' + (strict ? "strict" : "") + '\0';
 #ifdef _WIN32
 			char **env0 = _environ;
 #else

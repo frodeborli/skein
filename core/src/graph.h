@@ -273,6 +273,7 @@ struct GraphConfig {
 
 struct sk_graph {
 	std::atomic<uint32_t> rc{1};
+	std::atomic<bool> fuse_strict{ false };    /* (compiler 4) a plan of it did not fit its device: fusion's memory rule without its margin from then on (run.cpp prepare_fitting()) */
 	sk_context *ctx = nullptr;
 	std::vector<std::string> out_names;
 	std::vector<sk_expr *> outs;               /* held */

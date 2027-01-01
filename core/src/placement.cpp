@@ -31,6 +31,7 @@
 #include <unistd.h>
 #include <condition_variable>
 namespace sk { namespace bld { extern thread_local std::map<const sk_expr *, std::vector<int64_t>> *tl_dim_hint; } }   /* (ops.cpp: the decompositions' sizes) */
+namespace sk { extern thread_local const sk_graph *tl_compiling; }   /* (graph.cpp: the graph prepared on this thread) */
 
 namespace sk {
 
@@ -1536,7 +1537,7 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::v
 		}
 	}
 	if (fuse && !cur->fused) {
-		std::unique_ptr<Bound> &slot = cur->expanded["\x02fused" + st->be->name + '\0' + st->t->device];   /* (by device, as the typed bound) */
+		std::unique_ptr<Bound> &slot = cur->expanded[(tl_compiling && tl_compiling->fuse_strict ? "\x02fused\x01strict" : "\x02fused") + st->be->name + '\0' + st->t->device];   /* (the memory rule without its margin: graph.cpp for_backend()) */   /* (by device, as the typed bound) */
 		std::map<const sk_expr *, std::vector<int64_t>> sizes;   /* (the stage's nodes at its inputs' sizes: kernels made for them) */
 		for (uint32_t i = 0; i < cp_prog->p.nsteps && i < cur->prog->step_expr.size(); i++) {
 			const sk_step &q = cp_prog->steps[i];

@@ -56,6 +56,7 @@ const char *kernel_label(const sk_step &s)
 }
 
 namespace kgen {
+thread_local bool fuse_strict = false;
 namespace {
 
 bool leaf_op(const sk_expr *x) { return x->op == SKOP_CONSTANT || x->op == SKOP_INPUT || x->op == OP_TENSOR; }
@@ -2437,7 +2438,7 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 	/* (compiler round 6) the bytes alive at each position of that order, unfused, and their peak: what a group may add where the plan
 	 * holds less (the memory rule below). Made at the first group that asks; a formed group's change is added */
 	std::vector<double> alive;
-	double alive_peak = 0;
+	double alive_peak = 0, leaves = 0;   /* (leaves: the weights, inputs and constants the plan reads, held throughout) */
 	auto value_bytes = [&](const sk_expr *x) -> double {
 		return type_bytes(sized(x));
 	};
@@ -2446,7 +2447,8 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 		alive.assign(order.size() + 1, 0.0);
 		for (size_t i = 0; i < order.size(); i++) {
 			const sk_expr *x = order[i];
-			if (leaf_op(x) || x->op == SKOP_RESHAPE) continue;   /* (what is a view counts nothing toward the peak: see the rule) */
+			if (leaf_op(x)) { leaves += value_bytes(x); continue; }
+			if (x->op == SKOP_RESHAPE) continue;   /* (what is a view counts nothing toward the peak: see the rule) */
 			size_t last = rootset.count(x) ? order.size() : i;
 			for (const sk_expr *u : users[x]) last = std::max(last, pos[u]);
 			double b = value_bytes(x);
@@ -2604,7 +2606,12 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 				std::map<size_t, double> at;
 				for (auto &d : delta) at[d.first] += d.second;
 				over = false;
-				for (auto &kv : at) if (kv.second > 0 && kv.first < alive.size() && alive[kv.first] + kv.second > alive_peak) over = true;
+				/* (compiler 4) within the margin of what the plan holds at its peak, weights and inputs counted. Every position of a backward
+				 * pass was at its peak once the tied head's gradient (Qwen3-0.6B: [151936, 1024] Float32, 622 MB) was held from the head's
+				 * product to the embedding's scatter: the 56 groups of the GLU's gradient, 48 to 60 MB each of a 7.3 GB peak, were refused,
+				 * 6 ms a step (tests/ggml/fusion_peak_margin.phpt) */
+				const double limit = (alive_peak + leaves) * (1 + (fuse_strict ? 0.0 : FUSE_MEMORY_MARGIN)) - leaves;
+				for (auto &kv : at) if (kv.second > 0 && kv.first < alive.size() && alive[kv.first] + kv.second > limit) over = true;
 			}
 			if (over && !rule_off) w0 = "it would hold more than the unfused nodes where the plan is at its peak: operands held until the kernel";
 			if (held_to_end && !rule_off) w0 = "a result nothing reads would be made at the kernel's place and held to the end (unfused it is made last)";
