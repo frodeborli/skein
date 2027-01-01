@@ -1507,7 +1507,7 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::v
 		bld::tl_dim_hint = nullptr;
 		tl_attention_impl = nullptr;
 		if (!slot) return last_status();
-		slot->fused = cur->fused;
+		slot->fused = cur->fused; slot->typed = cur->typed;
 		cur = slot.get();
 		cp_prog = at_size(cur);
 	}
@@ -1525,6 +1525,15 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::v
 	/* (compiler round 2) the element-wise and row-wise operations left fused into generated kernels where the stage's backend launches them (those
 	 * it does not claim decomposed again: the operations they were) */
 	int fused = 0;
+	if (fuse && !cur->fused && !cur->typed) {   /* (compiler 4) the conversions the backend computes its steps with, steps before fusion (bound_typed()) */
+		std::unique_ptr<Bound> &slot = cur->expanded["\x03typed"];
+		if (!slot && (slot.reset(bound_typed(ctx, cur, st->be, &cp_prog->p)), slot)) slot->typed = true;
+		if (slot) {
+			cur = slot.get();
+			cp_prog = at_size(cur);
+			if (sk_status r = settle()) return r;
+		}
+	}
 	if (fuse && !cur->fused) {
 		std::unique_ptr<Bound> &slot = cur->expanded["\x02fused"];
 		std::map<const sk_expr *, std::vector<int64_t>> sizes;   /* (the stage's nodes at its inputs' sizes: kernels made for them) */

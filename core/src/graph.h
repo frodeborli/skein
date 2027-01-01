@@ -100,6 +100,7 @@ struct Bound {
 	std::string caps;                         /* a placed graph: the project's budgets `compiled` was placed within (project_caps()) */
 	bool has_named = false;                    /* named operations or decomposable external nodes */
 	bool fused = false;                        /* (compiler round 2) made by fusion, or a decomposition of such a bound: not fused again */
+	bool typed = false;                        /* (compiler 4) made by bound_typed(), or from such a bound: not typed again */
 	bool has_q8_1 = false;                     /* activation quantisations: a cast to Q8_1 read back by casts (the policy's numerics may remove them) */
 	int q8_level = 0;                          /* (cleanup round 1) the activation quantisations libskein inserted when it was bound: quantised_level() */
 	int autocast = 0;                          /* (compiler 4) autocast_level() when it was bound */
@@ -173,6 +174,7 @@ Bound *bound_expand(sk_context *ctx, Bound *b, const std::set<const sk_expr *> &
 extern thread_local int tl_cost_known_only;              /* (compiler round 8) the cost model measures nothing (graph.cpp) */
 extern thread_local bool tl_cost_assumed;
 bool fusion_wanted();                                    /* (compiler round 2) */
+Bound *bound_typed(sk_context *ctx, Bound *b, BackendRec *be, const sk_program *p);   /* (compiler 4) the backend's compute dtypes made steps (graph.cpp) */
 Bound *bound_fused(sk_context *ctx, Bound *b, const std::map<const sk_expr *, std::vector<int64_t>> *sizes = nullptr, BackendRec *be = nullptr, const sk_program *sized = nullptr, const std::vector<std::vector<const sk_expr *>> *groups = nullptr, std::map<const void *, std::vector<const sk_expr *>> *members = nullptr);   /* (be, sized: b's program as be is asked about it; the steps be computes inside operations of its own are left as they are) */     /* b's fusion groups formed into generated kernels (kernel.cpp; sizes: its nodes' at a run's); null: none */
 int fused_kernels_in(const Bound *b);                    /* the generated kernels among b's steps */   /* those nodes replaced by their decompositions (one level) */
 std::shared_ptr<Prog> prog_specialised(const Bound *b, const std::function<int64_t(const sk_step &, int)> &input_dim, const std::function<bool(const sk_step &, std::vector<int64_t> &)> &input_val);   /* (archs round 10) b's program at its inputs' sizes */

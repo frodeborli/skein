@@ -1912,6 +1912,99 @@ thread_local bool tl_cost_assumed = false;
 std::atomic<uint64_t> g_fusion_passes{0};   /* (compiler 4, item 1+4) fusion passes in this process (explain()) */
 bool fusion_wanted() { const char *e = getenv("SKEIN_FUSE"); return !e || !*e || atoi(e) > 0; }
 
+/* roots with nodes replaced (repl: node -> its replacement, borrowed), in an order that follows the replacements' operands (made from the graph's
+ * nodes before any was replaced: they are rewritten too, or a replacement would read the old graph and the plan compute both). The nodes kept
+ * their places among the steps (rebuild_placed()). res: the roots after (held); false after an error */
+static bool rewrite_roots(sk_context *ctx, const std::vector<sk_expr *> &roots, const std::map<const sk_expr *, sk_expr *> &repl, std::vector<sk_expr *> &res)
+{
+	bool ok = true;
+	std::unordered_map<const sk_expr *, sk_expr *> memo;   /* node -> its node in the result (held) */
+	std::unordered_map<const sk_expr *, int> state;        /* 1 on the stack, 2 done */
+	auto kids = [&](const sk_expr *x, std::vector<sk_expr *> &k) {
+		auto it = repl.find(x);
+		if (it != repl.end()) k.assign(1, it->second); else k.assign(x->in, x->in + x->n);
+	};
+	struct Fr { const sk_expr *x; std::vector<sk_expr *> k; size_t i; };
+	for (sk_expr *r : roots) {
+		if (state[r] == 2 || !ok) continue;
+		std::vector<Fr> st;
+		st.push_back({ r, {}, 0 }); kids(r, st.back().k); state[r] = 1;
+		while (!st.empty() && ok) {
+			Fr &f = st.back();
+			if (f.i < f.k.size()) {
+				sk_expr *c = f.k[f.i++];
+				int &cs = state[c];
+				if (cs == 1) { ok = false; break; }   /* (a cycle: not expected) */
+				if (cs == 0) { cs = 1; st.push_back({ c, {}, 0 }); kids(c, st.back().k); }
+				continue;
+			}
+			const sk_expr *x = f.x;
+			sk_expr *y;
+			if (repl.count(x)) y = retain(memo.at(repl.at(x)));
+			else {
+				std::vector<sk_expr *> ops(x->n);
+				bool changed = false;
+				for (uint32_t k = 0; k < x->n; k++) { ops[k] = memo.at(x->in[k]); if (ops[k] != x->in[k]) changed = true; }
+				y = changed ? rebuild_placed(ctx, x, ops) : retain(const_cast<sk_expr *>(x));
+				if (!y) { ok = false; break; }
+			}
+			memo[x] = y; state[x] = 2;
+			st.pop_back();
+		}
+	}
+	if (ok) for (sk_expr *r : roots) res.push_back(retain(memo.at(r)));
+	for (auto &kv : memo) release(kv.second);
+	return ok;
+}
+
+/* (compiler 4) b with the backend's compute dtypes made steps (sk_backend.compute_dtypes): each step the backend computes in another dtype than
+ * its own computed in it, its float operands cast to it (each value once a dtype) and its result cast back to the step's dtype; null where it
+ * has none (or after an error). Fusion and the folds of casts then see the conversions the backend's translation made unseen after them (about
+ * 360 of the 513 of Qwen3-0.6B's BFloat16 training step), as PyTorch Inductor sees autocast's casts. p: b's program as the backend is asked
+ * about it (at the run's sizes) */
+Bound *bound_typed(sk_context *ctx, Bound *b, BackendRec *be, const sk_program *p)
+{
+	if (!be || be->b.struct_size < offsetof(sk_backend, compute_dtypes) + sizeof be->b.compute_dtypes || !be->b.compute_dtypes) return nullptr;
+	std::vector<int32_t> dts(p->nsteps, -1);
+	if (!be->b.compute_dtypes(be->b.state, p, dts.data())) { clear_error(); return nullptr; }
+	clear_error();
+	auto floaty = [](int dt) { return dt == SK_FLOAT32 || dt == SK_BFLOAT16 || dt == SK_FLOAT16; };
+	std::map<const sk_expr *, sk_expr *> repl;
+	std::map<std::pair<const sk_expr *, int>, sk_expr *> casts;   /* (value, dtype) -> its cast (held) */
+	auto cast_to = [&](sk_expr *v, int dt, uint64_t made) -> sk_expr * {
+		sk_expr *&c = casts[{ v, dt }];
+		if (!c) { Operand o[1]; o[0].e = v; if ((c = build(ctx, SKOP_CAST, o, 1, nullptr, 0, 0, dt))) c->made = made; }
+		return c;
+	};
+	for (uint32_t i = 0; i < p->nsteps && i < b->prog->step_expr.size(); i++) {
+		sk_expr *x = b->prog->step_expr[i];
+		const int c = dts[i];
+		if (!x || c < 0 || x->t.dtype == c || x->n == 0 || !floaty(c) || !floaty(x->t.dtype) || repl.count(x)) continue;
+		std::vector<sk_expr *> ops(x->in, x->in + x->n);
+		bool ok = true;
+		for (sk_expr *&o : ops) if (floaty(o->t.dtype) && o->t.dtype != c && !(o = cast_to(o, c, o->made))) ok = false;
+		sk_expr *y = ok ? rebuild(ctx, x, ops) : nullptr;
+		if (!y || y->t.dtype != c) { if (y) release(y); clear_error(); continue; }
+		y->made = x->made;   /* (in the place of the step it computes: the order, and the memory laid out by it, as written) */
+		Operand o[1]; o[0].e = y;
+		sk_expr *z = build(ctx, SKOP_CAST, o, 1, nullptr, 0, 0, x->t.dtype);
+		release(y);
+		if (!z) { clear_error(); continue; }
+		z->made = x->made;
+		repl[x] = z;
+	}
+	std::vector<sk_expr *> res;
+	const bool ok = !repl.empty() && rewrite_roots(ctx, b->roots, repl, res);
+	for (auto &kv : repl) release(kv.second);
+	for (auto &kv : casts) if (kv.second) release(kv.second);
+	if (!ok) { for (sk_expr *r : res) release(r); clear_error(); return nullptr; }
+	Bound *nb = bound_build(res, b->prog->ranges);
+	for (sk_expr *r : res) release(r);
+	if (!nb) clear_error();
+	else nb->decomposed = b->decomposed;
+	return nb;
+}
+
 /* b with its fusion groups formed into generated kernels (kernel.cpp, kgen::fuse); null when none was formed (or after an error) */
 /* groups: the groups another plan of the same shape class kept, formed as they are (fusion's cache); members: per kernel formed, its nodes */
 Bound *bound_fused(sk_context *ctx, Bound *b, const std::map<const sk_expr *, std::vector<int64_t>> *sizes, BackendRec *be, const sk_program *sized, const std::vector<std::vector<const sk_expr *>> *groups,
@@ -1954,48 +2047,9 @@ Bound *bound_fused(sk_context *ctx, Bound *b, const std::map<const sk_expr *, st
 		k->made = m;
 		y->made = std::max(kv.first->made, m);
 	}
-	/* the graph with each group's values read from its kernel: in an order that follows the kernels' operands (made from the graph's nodes before
-	 * any was replaced: they are rewritten too, or a kernel would read the old graph and the plan compute both) */
+	/* the graph with each group's values read from its kernel */
 	std::vector<sk_expr *> res;
-	bool ok = true;
-	{
-		std::unordered_map<const sk_expr *, sk_expr *> memo;   /* node -> its node in the result (held) */
-		std::unordered_map<const sk_expr *, int> state;        /* 1 on the stack, 2 done */
-		auto kids = [&](const sk_expr *x, std::vector<sk_expr *> &k) {
-			auto it = repl.find(x);
-			if (it != repl.end()) k.assign(1, it->second); else k.assign(x->in, x->in + x->n);
-		};
-		struct Fr { const sk_expr *x; std::vector<sk_expr *> k; size_t i; };
-		for (sk_expr *r : b->roots) {
-			if (state[r] == 2 || !ok) continue;
-			std::vector<Fr> st;
-			st.push_back({ r, {}, 0 }); kids(r, st.back().k); state[r] = 1;
-			while (!st.empty() && ok) {
-				Fr &f = st.back();
-				if (f.i < f.k.size()) {
-					sk_expr *c = f.k[f.i++];
-					int &cs = state[c];
-					if (cs == 1) { ok = false; break; }   /* (a cycle: not expected) */
-					if (cs == 0) { cs = 1; st.push_back({ c, {}, 0 }); kids(c, st.back().k); }
-					continue;
-				}
-				const sk_expr *x = f.x;
-				sk_expr *y;
-				if (repl.count(x)) y = retain(memo.at(repl.at(x)));
-				else {
-					std::vector<sk_expr *> ops(x->n);
-					bool changed = false;
-					for (uint32_t k = 0; k < x->n; k++) { ops[k] = memo.at(x->in[k]); if (ops[k] != x->in[k]) changed = true; }
-					y = changed ? rebuild_placed(ctx, x, ops) : retain(const_cast<sk_expr *>(x));
-					if (!y) { ok = false; break; }
-				}
-				memo[x] = y; state[x] = 2;
-				st.pop_back();
-			}
-		}
-		if (ok) for (sk_expr *r : b->roots) res.push_back(retain(memo.at(r)));
-		for (auto &kv : memo) release(kv.second);
-	}
+	bool ok = rewrite_roots(ctx, b->roots, repl, res);
 	for (auto &kv : repl) release(kv.second);
 	if (!ok) {
 		if (getenv("SKEIN_FUSE_DEBUG")) fprintf(stderr, "fusion: the graph with its kernels was not made: %s\n", last_error() && last_error()->message ? last_error()->message : "a cycle");
@@ -3240,7 +3294,7 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 			if (!slot) return nullptr;
 			slot->decomposed = cur->decomposed;
 			slot->decomposed.insert(slot->decomposed.end(), why_all.begin(), why_all.end());
-			slot->fused = cur->fused;
+			slot->fused = cur->fused; slot->typed = cur->typed;
 		}
 		cur = slot.get();
 	}
@@ -3258,6 +3312,23 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 	if (!lowered_declined.empty() && cur->kernels_declined.empty()) cur->kernels_declined = lowered_declined;
 	/* (compiler round 2) the element-wise and row-wise operations left fused into generated kernels, where be launches them (those it does not
 	 * claim decomposed again: the operations they were) */
+	/* (compiler 4) the conversions the backend computes its steps with, steps of the graph before fusion (bound_typed()) */
+	if (fuse && fusion_wanted() && !cur->fused && !cur->typed && backend_runs_kernels(be, pol.device.c_str())) {
+		std::unique_ptr<Bound> &slot = cur->expanded["\x03typed" + be->name + (sc ? sc->sig : std::string())];
+		if (!slot) {
+			std::vector<int64_t> sdims; std::vector<std::vector<int64_t>> sivs; std::vector<sk_step> ssteps;
+			std::map<const sk_expr *, std::vector<int64_t>> hint;
+			rp.apply(cur->prog->p);
+			sk_program sp = cur->prog->p;
+			if (sc) { sized_steps(cur, *sc, sdims, sivs, ssteps, hint); sp.steps = ssteps.data(); }
+			if (slot.reset(bound_typed(ctx, cur, be, &sp)), slot) slot->typed = true;
+		}
+		if (slot) {
+			Bound *t = settle(slot.get());
+			if (!t) return nullptr;
+			cur = t;
+		}
+	}
 	if (fuse && fusion_wanted() && !cur->fused && backend_runs_kernels(be, pol.device.c_str())) {
 		std::unique_ptr<Bound> &slot = cur->expanded["\x02fused" + be->name + (sc ? sc->sig : std::string())];
 		std::map<const sk_expr *, std::vector<int64_t>> hint;   /* (at the run's sizes: kernels made for them) */

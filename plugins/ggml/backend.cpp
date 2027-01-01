@@ -1460,6 +1460,7 @@ struct Plan {
 	int gen_result_nodes = 0;               /* (compiler round 6) the nodes that hold one result each of the generated kernels of several results */
 	int gen_split = 0;                      /* of them, those that spread a row over several groups (elements independent: no reductions) */
 	int gen_fused = 0;                      /* (compiler round 2) of them, those fusion formed from a graph's operations (the rest: a lowered loop's) */
+	uint32_t lowering_conversions = 0;      /* (compiler 4) conversions the translation made itself for steps libskein could have made them for (typed_note()) */
 	int gen_kernels = 0;                    /* (compiler round 1) generated kernels in the graph (own nodes: libskein's "skein.kernel" steps, gen_kernels.cu) */
 	std::deque<TpColl> tp_colls;            /* (tp round 3) the collectives of a tensor-parallel group (skein.tp_collective): each node's userdata */
 	std::unordered_map<const ggml_tensor *, uint32_t> made;   /* the graph's tensors: the place of the step that made them in the order the program was written (sk_step.made) */
@@ -1935,6 +1936,28 @@ bool host_readable(const sk_program *p, int32_t k);
 
 static thread_local std::vector<uint8_t> *tl_own_steps;
 static void own_step(int32_t k);   /* (below: the steps a translation computes inside an operation of its own) */
+/* (compiler 4) sk_backend.compute_dtypes: while set, a translation notes per step the dtype a step of the kinds below is computed in where it
+ * converts its operands or its result (f32(), as_dt()): the one account of it, the translation's own (g_compute_dtypes). Outside it the count
+ * of such conversions a plan's translation still made (Plan::lowering_conversions: 0 where libskein made them steps) */
+static thread_local std::vector<int32_t> *tl_compute_dts = nullptr;
+extern thread_local int32_t tl_translating_step;
+extern thread_local const sk_step *tl_translating_at;
+static bool typed_kind(const sk_step *s)
+{
+	if (!s || s->kind != SK_STEP_OP) return false;
+	switch (s->op) {
+	case SKOP_CAST: return false;
+	SKOP_CASES_UNARY_FLOAT case SKOP_ADD: case SKOP_SUB: case SKOP_MUL: case SKOP_DIV: case SKOP_SILU: case SKOP_GELU: case SKOP_CONCAT: return s->dtype == SK_BFLOAT16 || s->dtype == SK_FLOAT16;
+	default: return false;
+	}
+}
+/* a conversion the translation of the current step makes (to or from Float32): noted (see above) */
+static void typed_note(bool check, uint32_t *count)
+{
+	if (!typed_kind(tl_translating_at)) return;
+	if (tl_compute_dts) { if (tl_translating_step >= 0 && (size_t)tl_translating_step < tl_compute_dts->size()) (*tl_compute_dts)[(size_t)tl_translating_step] = SK_FLOAT32; }
+	else if (!check && count) (*count)++;
+}
 struct Tr {
 	Plan *pl;
 	const sk_program *p;
@@ -2309,6 +2332,7 @@ struct Tr {
 	ggml_tensor *f32(ggml_tensor *t)
 	{
 		if (t->type == GGML_TYPE_F32) return t;
+		if ((t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F16) && !param_of.count(t->view_src ? t->view_src : t)) typed_note(check, &pl->lowering_conversions);   /* (a weight's is made once, with the plan) */
 		ggml_tensor *&c = as_f32[t];
 		if (c && twins.count(t)) { ggml_tensor *&tw = twin_view[t]; if (!tw) tw = ggml_view_4d(g, c, c->ne[0], c->ne[1], c->ne[2], c->ne[3], c->nb[1], c->nb[2], c->nb[3], 0); return tw; }
 		if (c) return c;
@@ -2375,6 +2399,7 @@ struct Tr {
 			t = select(nan01(t), qnan(), t, tne);
 		}
 		if (t->type == gt_) return t;
+		if (t->type == GGML_TYPE_F32 && (gt_ == GGML_TYPE_BF16 || gt_ == GGML_TYPE_F16)) typed_note(check, &pl->lowering_conversions);
 		ggml_tensor *r = own_convert(t, gt_);
 		if (!r) r = ggml_cast(g, t, gt_);
 		/* (compiler 4: only while no reader reads the rounded value's bytes; one that does makes it the rounded value for every reader:
@@ -13121,8 +13146,8 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	/* (compiler 4) the plans of counts made from a bound's (Plan::Bounded), and their CUDA graphs: captured, replayed */
 	long long cplans = 0, ccaps = 0, creps = 0;
 	if (pl->bounded) for (auto &kv : pl->bounded->at) { cplans++; ccaps += kv.second->rg_captures; creps += kv.second->rg_replays; }
-	snprintf(buf, n, "{\"nodes\":%d,\"computing_nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"elementwise_nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"temp_bytes\":%" PRIu64 ",\"temp_fixed_bytes\":%" PRIu64 ",\"temporaries\":%lld,\"fixed_bytes\":%lld,\"held_bytes\":%" PRIu64 ",\"run_graph_exec_bytes\":%" PRIu64 ",\"run_graph_held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_graph_misses\":%lld,\"run_layouts\":%lld,\"run_count_plans\":%lld,\"run_count_graph_captures\":%lld,\"run_count_graph_replays\":%lld,\"run_graph_fails\":%lld,\"run_graph_skips\":%lld,\"run_graph_lets\":%lld,\"run_memory_reads\":%lld,\"run_ggml_graphs_off\":%s,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"weights_refilled\":%" PRIu64 ",\"gen_kernels\":%d,\"gen_fused\":%d,\"gen_split\":%d,\"gen_result_nodes\":%d}", nodes, computing, concats, view_copies, elementwise, own, parts, pl->compute_bytes, vis_scratch(pl), pl->temp_bytes, pl->temp_fixed, plan_temps(pl) == UINT64_MAX ? -1LL : (long long)plan_temps(pl), devs[pl->dev].fixed == UINT64_MAX ? -1LL : (long long)devs[pl->dev].fixed, plan_need(pl) - plan_values(pl), devs[pl->dev].cuda ? graph_bytes(pl) : (uint64_t)0, graph_held(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
-		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->rg_misses, (long long)pl->layouts, cplans, ccaps, creps, (long long)pl->rg_fails, (long long)pl->graph_skips, (long long)pl->graph_lets, (long long)pl->mem_reads, pl->ggml_graphs_off || pl->ggml_short ? "true" : "false", (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->refilled, pl->gen_kernels, pl->gen_fused, pl->gen_split, pl->gen_result_nodes);
+	snprintf(buf, n, "{\"nodes\":%d,\"computing_nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"elementwise_nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"temp_bytes\":%" PRIu64 ",\"temp_fixed_bytes\":%" PRIu64 ",\"temporaries\":%lld,\"fixed_bytes\":%lld,\"held_bytes\":%" PRIu64 ",\"run_graph_exec_bytes\":%" PRIu64 ",\"run_graph_held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_graph_misses\":%lld,\"run_layouts\":%lld,\"run_count_plans\":%lld,\"run_count_graph_captures\":%lld,\"run_count_graph_replays\":%lld,\"run_graph_fails\":%lld,\"run_graph_skips\":%lld,\"run_graph_lets\":%lld,\"run_memory_reads\":%lld,\"run_ggml_graphs_off\":%s,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"weights_refilled\":%" PRIu64 ",\"gen_kernels\":%d,\"lowering_conversions\":%u,\"gen_fused\":%d,\"gen_split\":%d,\"gen_result_nodes\":%d}", nodes, computing, concats, view_copies, elementwise, own, parts, pl->compute_bytes, vis_scratch(pl), pl->temp_bytes, pl->temp_fixed, plan_temps(pl) == UINT64_MAX ? -1LL : (long long)plan_temps(pl), devs[pl->dev].fixed == UINT64_MAX ? -1LL : (long long)devs[pl->dev].fixed, plan_need(pl) - plan_values(pl), devs[pl->dev].cuda ? graph_bytes(pl) : (uint64_t)0, graph_held(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
+		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->rg_misses, (long long)pl->layouts, cplans, ccaps, creps, (long long)pl->rg_fails, (long long)pl->graph_skips, (long long)pl->graph_lets, (long long)pl->mem_reads, pl->ggml_graphs_off || pl->ggml_short ? "true" : "false", (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->refilled, pl->gen_kernels, pl->lowering_conversions, pl->gen_fused, pl->gen_split, pl->gen_result_nodes);
 	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
 	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */
 	std::string k = "\"kernels\":{\"mmq_from\":{";
@@ -13446,6 +13471,25 @@ uint32_t g_own_steps(void *, const sk_program *p, uint8_t *taken)
 	tl_own_steps = nullptr;
 	uint32_t n = 0;
 	for (uint32_t i = 0; i < p->nsteps; i++) if (m[i]) { taken[i] = 1; n++; }
+	return n;
+}
+
+/* (compiler 4) sk_backend.compute_dtypes: the program translated for its device as g_own_steps() does, the conversions its steps' translation
+ * makes noted (typed_note()): the translation is the one account of what its operations compute in */
+uint32_t g_compute_dtypes(void *, const sk_program *p, int32_t *dts)
+{
+	if (devs.empty() || !p->nsteps) return 0;
+	int d = p->device ? dev_by_name(p->device) : -1;
+	if (d < 0) { std::vector<int> o = preferred_devs(); if (o.empty()) return 0; d = o[0]; }
+	std::vector<int32_t> m(p->nsteps, -1);
+	Plan pl;
+	pl.dev = d;
+	char w[400] = "";
+	tl_compute_dts = &m;
+	translate(&pl, p, true, w, sizeof w);
+	tl_compute_dts = nullptr;
+	uint32_t n = 0;
+	for (uint32_t i = 0; i < p->nsteps; i++) if (m[i] >= 0 && m[i] != p->steps[i].dtype) { dts[i] = m[i]; n++; }
 	return n;
 }
 
@@ -14249,7 +14293,7 @@ static sk_status plugin_init(const sk_host_api *h, sk_register_backend_fn reg)
 	b.weight_as_is = g_weight_as_is;
 	b.plan_reside = g_plan_reside;
 	b.tensor_reside = g_tensor_reside;
-	b.claims = g_claims; b.runs_kernels = g_runs_kernels; b.own_steps = g_own_steps;
+	b.claims = g_claims; b.runs_kernels = g_runs_kernels; b.own_steps = g_own_steps; b.compute_dtypes = g_compute_dtypes;
 	b.units = g_units;
 	b.plan_info = g_plan_info;
 	return reg(&b);

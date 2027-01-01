@@ -535,6 +535,13 @@ typedef struct sk_backend {
 	 * the policy do not read) is an error that names the key and the accepted ones, as an unexpected keyword is in PyTorch. NULL, or a struct too
 	 * small to hold it: the backend's options are not checked (a backend that forwards them, as the node's). */
 	const char *const *option_keys;
+	/* Optional (compiler 4): the dtype each step of `program` is computed in by the backend's implementation, where it is another than the step's
+	 * own: dtypes[i] (nsteps entries, -1 on entry) set to it, the operands read and the result written in that dtype and rounded to the step's
+	 * own after (ggml's element-wise operations compute a BFloat16 step in Float32). Returns how many it set. libskein makes those conversions
+	 * steps of the program before fusion (the operands cast to the dtype, the step computed in it, its result cast back), so that fusion and the
+	 * folds of casts see them, as PyTorch Inductor sees autocast's casts; the backend then finds the operands it computes from. A fact about the
+	 * backend's kernels on the program's device: nothing is set where it computes a step as written. Without the function, steps as written */
+	uint32_t (*compute_dtypes)(void *state, const sk_program *program, int32_t *dtypes);
 } sk_backend;
 
 typedef struct sk_plan_memory {
