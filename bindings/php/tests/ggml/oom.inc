@@ -10,6 +10,18 @@ function oom_free(): int
     return (int)trim((string)@shell_exec('nvidia-smi --id=0 --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null')) * (1 << 20);
 }
 
+/* what this process holds on device 0 (nvidia-smi's per-process figure; its CUDA context included): not moved by another process on the card,
+ * as oom_free() is (the gate's memory_over_cap read 4.5 GB of a training run on the same card as held by the test) */
+function oom_held(): int
+{
+    $uuid = trim((string)@shell_exec('nvidia-smi --id=0 --query-gpu=uuid --format=csv,noheader 2>/dev/null'));
+    foreach (explode("\n", (string)@shell_exec('nvidia-smi --query-compute-apps=pid,gpu_uuid,used_memory --format=csv,noheader,nounits 2>/dev/null')) as $l) {
+        $f = array_map('trim', explode(',', $l));
+        if (count($f) === 3 && (int)$f[0] === getmypid() && $f[1] === $uuid) return (int)$f[2] * (1 << 20);
+    }
+    return 0;
+}
+
 /* results held on the device (the returned list) until at most $left bytes are free */
 function oom_hog(int $left): array
 {

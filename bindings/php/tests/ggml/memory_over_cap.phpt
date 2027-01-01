@@ -1,5 +1,5 @@
 --TEST--
-memory limits are guidance: a cap below stable + temporary memory but above what stays (the weights and the backend's own memory) runs, and what the device holds between runs is no more than the cap (the graph buffer ggml keeps is given back after the run); a cap below what stays is refused. Before, the cap was checked against the guess of temporary memory and the run refused
+memory limits are guidance: a cap below stable + temporary memory but above what stays (the weights and the backend's own memory) runs, and what the device holds between runs is no more than the cap (the graph buffer ggml keeps is given back after the run); a cap below what stays is refused. Before, the cap was checked against the guess of temporary memory and the run refused. Measured as what this process holds on the device (oom_held()), not the card's free memory, which another process on a shared card moves
 --SKIPIF--
 <?php require __DIR__ . '/oom.inc'; echo oom_skip(); ?>
 --INI--
@@ -15,23 +15,23 @@ $dev = ['ggml:ggml-cuda:0'];
 (new Project(backend: 'auto', options: ['devices' => $dev]))->compute(...oom_graph(16));   // (the device's own memory taken: a run's start-up is not measured below)
 gc_collect_cycles();
 
-$f0 = oom_free();
+$h0 = oom_held();
 $p = new Project(backend: 'auto', options: ['devices' => $dev]);
 $p->compute($g, $in);
 $st = $p->placement($g, $in)['stages'][0];
-$uncapped = $f0 - oom_free();   // (what the device holds after a run when nothing limits it)
+$uncapped = oom_held() - $h0;   // (what the device holds after a run when nothing limits it)
 unset($p); gc_collect_cycles();
 $stays = $st['workspace'] + $st['stable'];
 $cap = (int)(($stays + $uncapped) / 2);   // over what stays, under what a run holds
 echo "the run holds more than the cap: ", $uncapped > $cap ? "yes" : "no ($uncapped of $cap)", "\n";
 
-$f0 = oom_free();
+$h0 = oom_held();
 $p = new Project(backend: 'auto', options: ['devices' => ['ggml:ggml-cuda:0' => $cap]]);
 $first = $p->placement($g, $in)['stages'][0];
 echo "planned: relaxed ", $first['relaxed'] ? "yes" : "no", "\n";
 foreach ([1, 2] as $run) {
     echo "run $run: ", $p->compute($g, $in)[0]->toArray()[0][0], "\n";
-    $held = $f0 - oom_free();
+    $held = oom_held() - $h0;
     echo "held between runs within the cap: ", $held <= $cap + (16 << 20) ? "yes" : "no ($held of $cap)", "\n";
 }
 $after = $p->placement($g, $in)['stages'][0];
@@ -41,7 +41,7 @@ unset($p); gc_collect_cycles();
 // a project's budget on the device is the same: guidance for what stays
 $p = new Project("ggml:ggml-cuda:0=$cap");
 echo "budget: ", $p->compute($g, $in)[0]->toArray()[0][0], "\n";
-$held = $f0 - oom_free();
+$held = oom_held() - $h0;
 echo "budget: held between runs within it: ", $held <= $cap + (16 << 20) ? "yes" : "no ($held of $cap)", "\n";
 unset($p); gc_collect_cycles();
 $p = new Project("ggml:ggml-cuda:0=" . (int)($st["stable"] / 2));   // (below the weights)
