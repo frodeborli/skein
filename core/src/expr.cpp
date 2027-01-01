@@ -294,6 +294,24 @@ sk_expr *build(sk_context *ctx, int op, const Operand *ops, uint32_t n, const in
 			return same;
 		}
 	}
+	/* (compiler 4) a cast of a permute is the permute of the cast: the same elements, moved the same way (a cast is element by element). A product's permuted operand (a weight's gradient reads x transposed) cast after its permute was laid out transposed in Float32 and
+	 * then converted; cast first, the backend's copy is of the source, read as a view (chess's step under the compute-dtypes pass: 4 transposing
+	 * copies and 5 conversions a step). No rule moves a permute out through a cast, so this does not go round. Not through a reshape: a cast
+	 * of a reshaped value is what ggml fuses into a cache's row write (RMS_NORM_MUL_ROPE_VIEW_SET_ROWS, fusion_order.phpt), and moved, a
+	 * tile loop's f16(x) left its generated kernel (kernel_product_blocks.phpt) */
+	if (op == SKOP_CAST && n == 1 && res[0]->op == SKOP_PERMUTE_DIMS && res[0]->n == 1 && out.dtype >= 0 && !out.weak
+		&& res[0]->in[0]->t.dtype >= 0 && !res[0]->in[0]->t.weak) {
+		const sk_expr *mv = res[0];
+		Operand oc; oc.e = mv->in[0];
+		if (sk_expr *c = build(ctx, SKOP_CAST, &oc, 1, nullptr, 0, 0, out.dtype)) {
+			Operand om; om.e = c;
+			sk_expr *r = build(ctx, mv->op, &om, 1, mv->iv.data(), (uint32_t)mv->iv.size(), 0, -1);
+			release(c);
+			if (r && r->t.dtype == out.dtype) { for (uint32_t i = 0; i < n; i++) release(res[i]); return r; }
+			if (r) release(r);
+		}
+		clear_error();
+	}
 	return expr_new(ctx, op, out, res, n, iv, niv, fv);
 }
 

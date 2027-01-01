@@ -542,6 +542,15 @@ bool infer(int op, const int64_t *iv, uint32_t niv, int adt, const Type *in, uin
 		if (c == -2) return false;
 		if (c >= 0 && kind_of(c) == K_BOOL) { ETYPE(e, "matmul() is not defined for bool tensors; cast() them to a number first (cast($x, DType::Float32))"); return false; }
 		out->dtype = c;
+		/* (compiler 4) iv[1]: the dtype the product accumulates and writes in, when it is not the operands' (StableHLO dot_general's
+		 * preferred_element_type). Internal: only libskein's compute-dtypes pass writes it, for the backend that declared the product
+		 * (BFloat16 copies of Float32 operands, a Float32 result); a float at least as wide as the operands' */
+		if (niv >= 2) {
+			auto rank = [](int d) { return d == SK_FLOAT16 || d == SK_BFLOAT16 ? 1 : d == SK_FLOAT32 ? 2 : d == SK_FLOAT64 ? 3 : 0; };
+			const int r = (int)iv[1];
+			if (c < 0 || !rank(c) || !rank(r) || rank(r) < rank(c)) { ETYPE(e, "matmul(): a result dtype of %s for %s operands (a float at least as wide as the operands)", r >= 0 && r < SK_DTYPE_COUNT ? dtname(r) : "?", c >= 0 ? dtname(c) : "unknown"); return false; }
+			out->dtype = r;
+		}
 		if ((a->ndim == 0) || (b->ndim == 0)) { EVALUE(e, "matmul() does not accept 0-d operands"); return false; }
 		if (a->ndim < 0 || b->ndim < 0) return true;
 		na = a->ndim; nb = b->ndim;

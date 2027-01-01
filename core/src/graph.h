@@ -174,6 +174,7 @@ Bound *bound_expand(sk_context *ctx, Bound *b, const std::set<const sk_expr *> &
 extern thread_local int tl_cost_known_only;              /* (compiler round 8) the cost model measures nothing (graph.cpp) */
 extern thread_local bool tl_cost_assumed;
 bool fusion_wanted();                                    /* (compiler round 2) */
+SK_API bool typed_products_ok(const BackendRec *be, const sk_program *p);   /* (compiler 4) graph.cpp; SK_API: tests/core/typed_product.cpp */
 SK_API std::string plan_info_of(const sk_backend &b, void *plan);   /* (compiler 4) a plan's plan_info(), whole (graph.cpp; SK_API: tests/core/plan_info_whole.cpp) */
 Bound *bound_typed(sk_context *ctx, Bound *b, BackendRec *be, const sk_program *p);   /* (compiler 4) the backend's compute dtypes made steps (graph.cpp) */
 Bound *bound_fused(sk_context *ctx, Bound *b, const std::map<const sk_expr *, std::vector<int64_t>> *sizes = nullptr, BackendRec *be = nullptr, const sk_program *sized = nullptr, const std::vector<std::vector<const sk_expr *>> *groups = nullptr, std::map<const void *, std::vector<const sk_expr *>> *members = nullptr);   /* (be, sized: b's program as be is asked about it; the steps be computes inside operations of its own are left as they are) */     /* b's fusion groups formed into generated kernels (kernel.cpp; sizes: its nodes' at a run's); null: none */

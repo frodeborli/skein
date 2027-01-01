@@ -1484,6 +1484,22 @@ static bool recorded_option(const std::string &o)
 	return true;
 }
 static std::string jtext(const skj *v) { return v && v->kind == SKJ_STR && v->str ? v->str : ""; }
+/* (compiler 4) a program for be holds a product with a result dtype of its own (matmul's iv[1]) only where be declares compute dtypes: only
+ * libskein's compute-dtypes pass writes one, for the backend that declared it. Anywhere else (a fallback, a placement made again, a recorded
+ * plan) the backend would compute it in its operands' dtype without a word: an error naming the step */
+bool typed_products_ok(const BackendRec *be, const sk_program *p)
+{
+	if (be->b.struct_size >= offsetof(sk_backend, compute_dtypes) + sizeof be->b.compute_dtypes && be->b.compute_dtypes) return true;
+	for (uint32_t i = 0; i < p->nsteps; i++) {
+		const sk_step &s = p->steps[i];
+		if (s.kind == SK_STEP_OP && s.op == SKOP_MATMUL && s.niv >= 2) {
+			fail(SK_E_INTERNAL, "step %u: a product with a result dtype of its own (%s, libskein's compute-dtypes pass) reached the %s backend, which does not declare compute dtypes", i, s.iv[1] >= 0 && s.iv[1] < SK_DTYPE_COUNT ? dtname((int)s.iv[1]) : "?", be->name.c_str());
+			return false;
+		}
+	}
+	return true;
+}
+
 /* (compiler 4) the backend's plan_info() of a plan, whole: asked again with more room while it fills the buffer (sk_backend.plan_info: cut
  * there). A fixed 4 KB buffer left a big plan's "kernels" out without a word. "" without the function */
 SK_API std::string plan_info_of(const sk_backend &b, void *plan)
@@ -1760,7 +1776,7 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		}
 		clear_error();
 		auto tc = std::chrono::steady_clock::now();
-		st = be->b.compile(be->b.state, cp, opts.data(), opts.size(), &plan);
+		st = typed_products_ok(be, cp) ? be->b.compile(be->b.state, cp, opts.data(), opts.size(), &plan) : last_status();
 		cp->param_mapped = nullptr;
 		cp->params = nullptr;
 		cp->param_paths = nullptr;
@@ -1987,7 +2003,7 @@ Bound *bound_typed(sk_context *ctx, Bound *b, BackendRec *be, const sk_program *
 	auto floaty = [](int dt) { return dt == SK_FLOAT32 || dt == SK_BFLOAT16 || dt == SK_FLOAT16; };
 	std::map<const sk_expr *, sk_expr *> repl;
 	std::map<std::pair<const sk_expr *, int>, sk_expr *> casts;   /* (value, dtype) -> its cast (held) */
-	auto cast_to = [&](sk_expr *v, int dt, uint64_t made) -> sk_expr * {
+	auto cast_to = [&](sk_expr *v, int dt, uint64_t made) -> sk_expr * {   /* (of a reshape or permute: theirs of the cast, build()'s rule) */
 		sk_expr *&c = casts[{ v, dt }];
 		if (!c) { Operand o[1]; o[0].e = v; if ((c = build(ctx, SKOP_CAST, o, 1, nullptr, 0, 0, dt))) c->made = made; }
 		return c;
@@ -1999,6 +2015,16 @@ Bound *bound_typed(sk_context *ctx, Bound *b, BackendRec *be, const sk_program *
 		std::vector<sk_expr *> ops(x->in, x->in + x->n);
 		bool ok = true;
 		for (sk_expr *&o : ops) if (floaty(o->t.dtype) && o->t.dtype != c && !(o = cast_to(o, c, o->made))) ok = false;
+		if (x->op == SKOP_MATMUL) {   /* (a product: c is its operands' dtype; it accumulates and writes in its own, matmul's iv[1]) */
+			if (!ok || x->n != 2 || x->iv.size() > 1) continue;
+			Operand o2[2]; o2[0].e = ops[0]; o2[1].e = ops[1];
+			const int64_t iv2[2] = { x->iv.empty() ? 0 : x->iv[0], x->t.dtype };
+			sk_expr *y = build(ctx, SKOP_MATMUL, o2, 2, iv2, 2, 0, -1);
+			if (!y || y->t.dtype != x->t.dtype) { if (y) release(y); clear_error(); continue; }
+			y->made = x->made;
+			repl[x] = y;
+			continue;
+		}
 		sk_expr *y = ok ? rebuild(ctx, x, ops) : nullptr;
 		if (!y || y->t.dtype != c) { if (y) release(y); clear_error(); continue; }
 		y->made = x->made;   /* (in the place of the step it computes: the order, and the memory laid out by it, as written) */
@@ -2542,7 +2568,7 @@ static bool time_bounds(BackendRec *be, Policy pol, const std::string &device, B
 		Prog *pg = spec[w] ? spec[w].get() : eb[w]->prog.get();
 		pol.apply(pg->p);
 		if (be->b.flags & SK_BACKEND_CONST_PARAMS) { pg->p.params = pg->params.data(); pg->p.param_paths = pg->param_paths.data(); pg->p.param_offsets = pg->param_offsets.data(); }
-		if (be->b.compile(be->b.state, &pg->p, ov, 1, &plans[w]) != SK_OK || !plans[w]) { ok = false; fail_at = "the plan of program " + std::to_string(w) + ": " + (last_error()->message ? last_error()->message : ""); }
+		if (!typed_products_ok(be, &pg->p) || be->b.compile(be->b.state, &pg->p, ov, 1, &plans[w]) != SK_OK || !plans[w]) { ok = false; fail_at = "the plan of program " + std::to_string(w) + ": " + (last_error()->message ? last_error()->message : ""); }
 		pg->p.params = nullptr; pg->p.param_paths = nullptr; pg->p.param_offsets = nullptr;
 	}
 	/* the inputs, on the device: ones (a time does not depend on the values; ones divide and index without a fault) */

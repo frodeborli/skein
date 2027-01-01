@@ -39,6 +39,10 @@ add_executable(plan_info_whole core/plan_info_whole.cpp)   # (compiler 4) a back
 target_include_directories(plan_info_whole PRIVATE ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_BINARY_DIR}/core)
 target_link_libraries(plan_info_whole skein)
 add_test(NAME plan_info_whole COMMAND plan_info_whole)
+add_executable(typed_product core/typed_product.cpp)   # (compiler 4) a product with a result dtype: built, and refused by a backend that does not declare compute dtypes
+target_include_directories(typed_product PRIVATE ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_BINARY_DIR}/core)
+target_link_libraries(typed_product skein)
+add_test(NAME typed_product COMMAND typed_product)
 add_executable(residency_room core/residency_room.cpp)   # (residency) the room a promoted tensor may take under a project's budget: counted once, refused past the cap
 target_include_directories(residency_room PRIVATE ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_BINARY_DIR}/core)
 target_link_libraries(residency_room skein)

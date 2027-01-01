@@ -1911,7 +1911,7 @@ sk_status build_stages(PPlan *pl)
 		auto tc = std::chrono::steady_clock::now();
 		/* (decision 45) the stage the fit check began (its plan laid out, nothing on the device): finished; else compiled */
 		if (!st->plan) give_mapped(st.get());
-		sk_status cst = st->plan ? st->be->b.compile_finish(st->be->b.state, st->plan) : st->be->b.compile(st->be->b.state, &st->sub.p, ov.data(), ov.size(), &st->plan);
+		sk_status cst = !typed_products_ok(st->be, &st->sub.p) ? last_status() : st->plan ? st->be->b.compile_finish(st->be->b.state, st->plan) : st->be->b.compile(st->be->b.state, &st->sub.p, ov.data(), ov.size(), &st->plan);
 		st->compile_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
 		st->sub.p.params = nullptr; st->sub.p.param_paths = nullptr; st->sub.p.param_offsets = nullptr;
 		if (cst != SK_OK || !st->plan) {
@@ -1996,7 +1996,7 @@ static uint64_t stage_dry_run(PPlan *pl, pl_target *t, const std::vector<int32_t
 		sk_plan_memory k;
 		void *plan = nullptr;
 		give_mapped(st);
-		sk_status r = be->b.compile_begin(be->b.state, &st->sub.p, ov.data(), ov.size(), &plan);
+		sk_status r = typed_products_ok(be, &st->sub.p) ? be->b.compile_begin(be->b.state, &st->sub.p, ov.data(), ov.size(), &plan) : last_status();
 		if (r == SK_OK && plan && !plan_memory_of(be, plan, k)) r = SK_E_UNSUPPORTED;
 		st->sub.p.params = nullptr; st->sub.p.param_paths = nullptr; st->sub.p.param_offsets = nullptr;
 		if (r == SK_OK && plan) {

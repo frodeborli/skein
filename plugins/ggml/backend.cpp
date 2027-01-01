@@ -1952,6 +1952,14 @@ static bool typed_kind(const sk_step *s)
 	default: return false;
 	}
 }
+/* (compiler 4) a Float32 product the translation computes from BFloat16 copies of its operands (own_matmul()'s to16): in see-mode, its
+ * operands declared BFloat16 (libskein writes the casts and the product's Float32 result, matmul's iv[1]) */
+[[maybe_unused]] static void product_note()   /* (own_matmul(): the CUDA kernels' build only) */
+{
+	const sk_step *s = tl_translating_at;
+	if (!tl_compute_dts || !s || s->kind != SK_STEP_OP || s->op != SKOP_MATMUL || s->dtype != SK_FLOAT32 || s->niv >= 2) return;
+	if (tl_translating_step >= 0 && (size_t)tl_translating_step < tl_compute_dts->size()) (*tl_compute_dts)[(size_t)tl_translating_step] = SK_BFLOAT16;
+}
 /* a conversion the translation of the current step makes (to or from Float32): noted (see above) */
 static void typed_note(bool check, Plan *pl)
 {
@@ -2826,6 +2834,7 @@ struct Tr {
 		if (half && (!da || !db) && !(bf16 && batch > 1)) return nullptr;   /* (a batch of BFloat16 operands: rows of any stride, as cuBLAS takes them) */
 		if (half && !bf16) {
 			/* (the bytes in their own order converted, then the operand's view of them again: a contiguous conversion, not a transposing copy) */
+			product_note();   /* (compiler 4: see-mode, the step's operands declared BFloat16, libskein's casts) */
 			auto to16 = [&](ggml_tensor *t, int l) {
 				if (t->type == GGML_TYPE_BF16) return t;   /* (held16: as it is) */
 				ggml_tensor *k = l == 1 ? t : ggml_transpose(g, t);   /* (K contiguous: its rows) */
@@ -5245,6 +5254,11 @@ bool Tr::step(uint32_t i)
 		break;
 	}
 	case SKOP_MATMUL: {
+		/* (compiler 4) a product that accumulates and writes Float32 from BFloat16 operands (iv[1]: libskein's compute-dtypes pass, where this
+		 * translation declared a Float32 step at 'medium' as BFloat16 copies of its operands, own_matmul()'s to16): the BFloat16 product
+		 * writing its Float32 sums, as to16's was. A result dtype other than Float32 is not one this plugin declares */
+		const bool wide32 = s.niv >= 2 && s.iv[1] == SK_FLOAT32 && s.dtype == SK_FLOAT32;
+		if (s.niv >= 2 && !wide32) return no("a product with a result dtype of %d", (int)s.iv[1]);
 		/* (compiler 4, autocast) an operand of BFloat16 dtype held in Float32 (an attention gradient's dq, dk and dv, written as its kernel sums
 		 * them): converted to the BFloat16 it is (own_convert, in its bytes' order: a transposed view stays a view), so that the product is
 		 * of BFloat16 operands, as autocast's; it was a product of mixed operands, each copied and cast on ggml's slow paths */
@@ -5574,10 +5588,10 @@ bool Tr::step(uint32_t i)
 			wt = host_weight(gtype(dst), wne, std::move(f), key);
 		} else {
 #ifdef SKEIN_GGML_CUDA_KERNELS
-			if (!direct && !mmq_pad && !post && a.dtype == SK_BFLOAT16 && bs.dtype == SK_BFLOAT16 && dt == SK_BFLOAT16 && O(0).t && O(0).t->type == GGML_TYPE_BF16
+			if (!direct && !mmq_pad && !post && a.dtype == SK_BFLOAT16 && bs.dtype == SK_BFLOAT16 && (dt == SK_BFLOAT16 || wide32) && O(0).t && O(0).t->type == GGML_TYPE_BF16
 				&& v[s.operands[1]].t && v[s.operands[1]].t->type == GGML_TYPE_BF16) {
 				ggml_tensor *xo = uncopied(O(0).t);
-				if (ggml_tensor *own = own_matmul(ggml_transpose(g, uncopied(v[s.operands[1]].t)), xo, sk_step_precision(p, &s), exact, true, to_f32[i] != 0)) {
+				if (ggml_tensor *own = own_matmul(ggml_transpose(g, uncopied(v[s.operands[1]].t)), xo, sk_step_precision(p, &s), exact, true, to_f32[i] != 0 || wide32)) {
 					const int64_t *xn = xo->ne;
 					r = ggml_is_contiguous(xo) ? ggml_reshape_4d(g, own, own->ne[0], xn[1], xn[2], xn[3]) : own;
 					break;
@@ -5599,10 +5613,10 @@ bool Tr::step(uint32_t i)
 		}
 #ifdef SKEIN_GGML_CUDA_KERNELS
 		/* a BFloat16 weight as it is (b = permute(W): the product x W^T, a BFloat16 step's forward) of BFloat16 values: the product of views (own_matmul's bf16) */
-		if (!direct && !mmq_pad && !post && a.dtype == SK_BFLOAT16 && bs.dtype == SK_BFLOAT16 && dt == SK_BFLOAT16 && wt && wt->type == GGML_TYPE_BF16 && O(0).t && O(0).t->type == GGML_TYPE_BF16
+		if (!direct && !mmq_pad && !post && a.dtype == SK_BFLOAT16 && bs.dtype == SK_BFLOAT16 && (dt == SK_BFLOAT16 || wide32) && wt && wt->type == GGML_TYPE_BF16 && O(0).t && O(0).t->type == GGML_TYPE_BF16
 			&& bs.kind == SK_STEP_OP && bs.op == SKOP_PERMUTE_DIMS && bs.ndim == 2 && bs.iv[0] == 1 && bs.iv[1] == 0) {
 			ggml_tensor *xo = uncopied(O(0).t);
-			if (ggml_tensor *own = own_matmul(uncopied(wt), xo, sk_step_precision(p, &s), exact, true, to_f32[i] != 0)) {
+			if (ggml_tensor *own = own_matmul(uncopied(wt), xo, sk_step_precision(p, &s), exact, true, to_f32[i] != 0 || wide32)) {
 				const int64_t *xn = xo->ne;
 				r = ggml_is_contiguous(xo) ? ggml_reshape_4d(g, own, own->ne[0], xn[1], xn[2], xn[3]) : own;
 				break;
@@ -13132,10 +13146,17 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	for (const Plan::StatePair &sp : pl->state_pairs) if (sp.ok && sp.copy) made_nothing.insert(sp.out);
 	std::unordered_set<const void *> own_copies;
 	for (const VisOp &x : pl->vis_ops) if (x.kind == VIS_VIEW_COPY) own_copies.insert(&x);
+	/* (compiler 4) the nodes that only change a value's dtype, run as a pass of their own: the plugin's conversions no other node writes
+	 * (fuse_bf16_casts()) and ggml's copies between types. A value's BFloat16 copy written by the node that makes it, or by a generated kernel
+	 * of its producer and the cast, is none */
+	std::unordered_set<const void *> own_convs;
+	for (const VisOp &x : pl->vis_ops) if ((x.kind == VIS_TO_BF16 || x.kind == VIS_TO_F32) && !x.filled) own_convs.insert(&x);
+	int conversions = 0;
 	for (int k = 0; k < nodes; k++) {
 		const ggml_tensor *t = ggml_graph_node(pl->gf, k);
 		if (made_nothing.count(t)) continue;
 		bool o = own_op(t);
+		conversions += (o && own_convs.count(custom_params(t).userdata)) || ((t->op == GGML_OP_CPY || t->op == GGML_OP_CONT) && t->src[0] && t->src[0]->type != t->type);
 		concats += t->op == GGML_OP_CONCAT;
 		const bool own_copy = o && own_copies.count(custom_params(t).userdata);   /* (compiler 4) a copy of a view own_view_copies() made the plugin's */
 		const bool vcopy = ((t->op == GGML_OP_CONT || t->op == GGML_OP_CPY) && t->src[0]->view_src && t->src[0]->view_src->op != GGML_OP_NONE && t->src[0]->type == t->type)
@@ -13160,7 +13181,7 @@ void g_plan_info(void *, void *plan, char *buf, size_t n)
 	long long cplans = 0, ccaps = 0, creps = 0;
 	if (pl->bounded) for (auto &kv : pl->bounded->at) { cplans++; ccaps += kv.second->rg_captures; creps += kv.second->rg_replays; }
 	char mb[8192];   /* (the fixed fields: about 1.5 KB) */
-	snprintf(mb, sizeof mb, "{\"nodes\":%d,\"computing_nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"elementwise_nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"temp_bytes\":%" PRIu64 ",\"temp_fixed_bytes\":%" PRIu64 ",\"temporaries\":%lld,\"fixed_bytes\":%lld,\"held_bytes\":%" PRIu64 ",\"run_graph_exec_bytes\":%" PRIu64 ",\"run_graph_held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_graph_misses\":%lld,\"run_layouts\":%lld,\"run_count_plans\":%lld,\"run_count_graph_captures\":%lld,\"run_count_graph_replays\":%lld,\"run_graph_fails\":%lld,\"run_graph_skips\":%lld,\"run_graph_lets\":%lld,\"run_memory_reads\":%lld,\"run_ggml_graphs_off\":%s,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"weights_refilled\":%" PRIu64 ",\"gen_kernels\":%d,\"lowering_conversions\":%u,\"gen_fused\":%d,\"gen_split\":%d,\"gen_result_nodes\":%d}", nodes, computing, concats, view_copies, elementwise, own, parts, pl->compute_bytes, vis_scratch(pl), pl->temp_bytes, pl->temp_fixed, plan_temps(pl) == UINT64_MAX ? -1LL : (long long)plan_temps(pl), devs[pl->dev].fixed == UINT64_MAX ? -1LL : (long long)devs[pl->dev].fixed, plan_need(pl) - plan_values(pl), devs[pl->dev].cuda ? graph_bytes(pl) : (uint64_t)0, graph_held(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
+	snprintf(mb, sizeof mb, "{\"nodes\":%d,\"computing_nodes\":%d,\"concat_nodes\":%d,\"view_copies\":%d,\"elementwise_nodes\":%d,\"conversion_nodes\":%d,\"own_nodes\":%d,\"parts\":%d,\"graph_bytes\":%zu,\"scratch_bytes\":%" PRIu64 ",\"temp_bytes\":%" PRIu64 ",\"temp_fixed_bytes\":%" PRIu64 ",\"temporaries\":%lld,\"fixed_bytes\":%lld,\"held_bytes\":%" PRIu64 ",\"run_graph_exec_bytes\":%" PRIu64 ",\"run_graph_held_bytes\":%" PRIu64 ",\"joined_products\":%d,\"indexed_products\":%d,\"weights_prefetch\":\"%s\",\"weights_prefetch_ms\":%.1f,\"quant_heads\":%d,\"pass_rows\":%lld,\"run_graph_captures\":%lld,\"run_graph_replays\":%lld,\"run_graph_misses\":%lld,\"run_layouts\":%lld,\"run_count_plans\":%lld,\"run_count_graph_captures\":%lld,\"run_count_graph_replays\":%lld,\"run_graph_fails\":%lld,\"run_graph_skips\":%lld,\"run_graph_lets\":%lld,\"run_memory_reads\":%lld,\"run_ggml_graphs_off\":%s,\"run_io_ns\":%lld,\"run_ns\":%lld,\"run_count\":%lld,\"weights_uploaded\":%" PRIu64 ",\"weights_shared\":%" PRIu64 ",\"weights_refilled\":%" PRIu64 ",\"gen_kernels\":%d,\"lowering_conversions\":%u,\"gen_fused\":%d,\"gen_split\":%d,\"gen_result_nodes\":%d}", nodes, computing, concats, view_copies, elementwise, conversions, own, parts, pl->compute_bytes, vis_scratch(pl), pl->temp_bytes, pl->temp_fixed, plan_temps(pl) == UINT64_MAX ? -1LL : (long long)plan_temps(pl), devs[pl->dev].fixed == UINT64_MAX ? -1LL : (long long)devs[pl->dev].fixed, plan_need(pl) - plan_values(pl), devs[pl->dev].cuda ? graph_bytes(pl) : (uint64_t)0, graph_held(pl), pl->joined, pl->indexed, pl->prefetch == 1 ? (!pl->pf_started ? "read ahead after the first run" : !pl->pf->done ? "reading ahead" : "read ahead") : pl->prefetch == 2 ? "not read ahead: more than the process may take" : "none", pl->pf ? pl->pf->us / 1000.0 : 0.0, pl->quant_heads, (long long)pl->pass_rows,
 		(long long)pl->rg_captures, (long long)pl->rg_replays, (long long)pl->rg_misses, (long long)pl->layouts, cplans, ccaps, creps, (long long)pl->rg_fails, (long long)pl->graph_skips, (long long)pl->graph_lets, (long long)pl->mem_reads, pl->ggml_graphs_off || pl->ggml_short ? "true" : "false", (long long)pl->io_ns, (long long)pl->all_ns, (long long)pl->nruns, pl->w_uploaded, pl->w_shared, pl->refilled, pl->gen_kernels, pl->lowering_conversions, pl->gen_fused, pl->gen_split, pl->gen_result_nodes);
 	/* (round 99) the kernel choices in effect, the options resolved (a recorded plan, sk_graph_plan_json, holds them: a plugin whose defaults
 	 * changed, or other autoTune conclusions, give another record). Counters start with run_ (left out of the record) */

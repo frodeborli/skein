@@ -180,7 +180,7 @@ void release(sk_expr *e);
 bool type_of_tensor(const DLManagedTensorVersioned *t, Type *out);
 /* builds an operation node (scalars among ops get their dtype); ops are borrowed, scalars are given by kinds[] (0: a node) */
 struct Operand { sk_expr *e = nullptr; int kind = 0; int64_t i = 0; double d = 0; };
-sk_expr *build(sk_context *ctx, int op, const Operand *ops, uint32_t n, const int64_t *iv, uint32_t niv, double fv, int attr_dtype);   /* NULL after fail() */
+SK_API sk_expr *build(sk_context *ctx, int op, const Operand *ops, uint32_t n, const int64_t *iv, uint32_t niv, double fv, int attr_dtype);   /* NULL after fail() */
 /* (compiler round 4) set while specialize.cpp's result_types() builds an operation again over the sizes of a run: build() then infers a reshape's or a
  * broadcast's size read from an integer constant operand (the run's shape values, given as constants). Only there: in a model's graph as written such
  * a size stays the operand's, and the fusion of a bounded plan was decided with it unknown (inferred everywhere, Qwen4-35B-A3B's bounded prefill plan
@@ -306,7 +306,7 @@ typedef struct sk_graph_program {
 sk_status graph_program(const sk_graph *g, sk_graph_program *out);
 sk_status graph_program_primitives(const sk_graph *g, sk_graph_program *out);   /* the same with the named operations as their decompositions */
 void graph_program_release(sk_graph_program *p);
-extern const sk_backend reference_backend;
+extern SK_API const sk_backend reference_backend;   /* (SK_API: tests/core/typed_product.cpp) */
 
 /* ---- copies between tensors (graph.cpp) ---- */
 sk_status copy_host(DLManagedTensorVersioned *dst, const DLManagedTensorVersioned *src, const char *what);

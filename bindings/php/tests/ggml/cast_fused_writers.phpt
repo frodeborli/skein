@@ -1,5 +1,5 @@
 --TEST--
-ggml-cuda (compiler 4): a product's BFloat16 copy of a value is written by the node that passes over the value anyway: the column sum of the same value (a bias's gradient: the gradient that is summed is also cast for the products), or the layer_norm that makes it and that only products read (then only the copy). The results are the reference backend's within BFloat16's products. Before, each copy was a cast of its own (vis_to_bf16): 100 of a chess encoder's 150 casts a training step
+ggml-cuda (compiler 4): a product's BFloat16 copy of a value costs no pass of its own: it is written by a node that passes over the value anyway. The column sum of the same value (a bias's gradient: the gradient that is summed is also cast for the products), or the layer_norm that makes it and that only products read. Either mechanism satisfies this: the plugin's node writing the copy (casts_fused), or a generated kernel of the producer and the cast (libskein's fusion, once the copy is a cast step: compute dtypes). What is checked is that no conversion runs as a node of its own over the value (backend_info conversion_nodes: only the copy of the product's other operand, an input nothing else passes over), and the reference backend's results within BFloat16's products. Before, each copy was a cast of its own (vis_to_bf16): 100 of a chess encoder's 150 casts a training step
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) die('skip needs ggml-cuda:0'); ?>
 --INI--
@@ -29,12 +29,11 @@ foreach ($cases as $name => $g) {
         $scale = max(array_map('abs', $wv));
         foreach ($wv as $i => $v) $worst = max($worst, abs($got[$k][$i] - $v) / $scale);
     }
-    $fused = 0;
-    $plan = $p->plan($g);
-    array_walk_recursive($plan, function ($v, $k) use (&$fused) { if ($k === 'casts_fused') $fused += $v; });
-    printf("%s: %s, casts written by another node %d\n", $name, $worst <= 1e-2 ? "the reference's values" : sprintf('DIFFERENT (%.3g of the largest%s)', $worst, vis_seed()), $fused);
+    $conv = 0;
+    foreach ($p->stats($g)['plans'] as $pl) $conv += $pl['backend_info']['conversion_nodes'] ?? 99;
+    printf("%s: %s, conversions run as nodes of their own: %d\n", $name, $worst <= 1e-2 ? "the reference's values" : sprintf('DIFFERENT (%.3g of the largest%s)', $worst, vis_seed()), $conv);
 }
 ?>
 --EXPECT--
-a column sum and a product of one value: the reference's values, casts written by another node 1
-a layer_norm read by a product only: the reference's values, casts written by another node 1
+a column sum and a product of one value: the reference's values, conversions run as nodes of their own: 1
+a layer_norm read by a product only: the reference's values, conversions run as nodes of their own: 1

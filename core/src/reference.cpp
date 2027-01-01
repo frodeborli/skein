@@ -1389,6 +1389,11 @@ rv *eval_step(const sk_step *s, rv **ops, const sk_scalar *scalars)
 
 sk_status ref_compile(void *, const sk_program *p, const char *const *, size_t, void **plan_out)
 {
+	/* (compiler 4) a product with a result dtype of its own (matmul's iv[1]) is another backend's, as its compute-dtypes pass wrote it: refused,
+	 * not computed in the operands' dtype (a constant part folded here, a plan made again on this backend) */
+	for (uint32_t i = 0; i < p->nsteps; i++)
+		if (p->steps[i].kind == SK_STEP_OP && p->steps[i].op == SKOP_MATMUL && p->steps[i].niv >= 2)
+			return fail(SK_E_INTERNAL, "step %u: a product with a result dtype of its own (libskein's compute-dtypes pass) reached the reference backend, which does not declare compute dtypes", i);
 	RefPlan *pl = new RefPlan;
 
 	pl->p = p;
