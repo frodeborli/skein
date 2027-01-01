@@ -222,6 +222,26 @@ function project_tokens(Skein\models\Generator $g, array $prompt, int $n): array
     return iterator_to_array($g->generate($prompt, $n), false);
 }
 
+/* (compiler 4) why two generations of one model differ: at the first differing token, each side's top-2 logits and their margin, with the
+ * prompt and the common tokens before it fed again (greedy tokens of BFloat16 on two devices agree only away from near-ties) */
+function project_token_diff(Skein\models\Generator $a, Skein\models\Generator $b, array $prompt, array $ta, array $tb): string
+{
+    $k = 0;
+    while ($k < min(count($ta), count($tb)) && $ta[$k] === $tb[$k]) $k++;
+    $top2 = function (Skein\models\Generator $g) use ($prompt, $ta, $k): string {
+        $g->reset();
+        $feed = array_merge($prompt, array_slice($ta, 0, $k));
+        foreach (array_slice($feed, 0, -1) as $t) $g->step($t);
+        $g->step(end($feed), true);
+        $l = $g->logits()->jsonSerialize()[0];
+        arsort($l);
+        $best = array_slice($l, 0, 2, true);
+        [$i1, $i2] = array_keys($best);
+        return sprintf('%d (%.4f) over %d (%.4f), margin %.4f', $i1, $best[$i1], $i2, $best[$i2], $best[$i1] - $best[$i2]);
+    };
+    return sprintf("tokens %s against %s alone; at token %d: %s; alone: %s", json_encode($ta), json_encode($tb), $k, $top2($a), $top2($b));
+}
+
 /* The tests of real language models about a project's budgets, eviction and arrangement (marked project_speed) run at prefer 'speed': they were
  * fitted to the models' memory at products of 'medium'. At 'accuracy' a Float32 model's products on ggml-cuda are 'highest', emulated since
  * round 59 (3xTF32: before, TF32), and a 0.6B model's tied head alone splits into 1.8 GB of temporaries: a model no longer fits these budgets. */
@@ -701,7 +721,8 @@ t('project: models made for one device are arranged when the user allows it (loa
     $prompt = [9707, 11, 1879];
     $opts = ['backend' => 'ggml', 'device' => $gpu[0]];
     $alone = [];
-    foreach ($dirs as $n => $d) $alone[$n] = project_tokens(new Skein\models\Generator(load($d, project: project_speed()), 512, $opts), $prompt, 6);
+    $aloneGen = [];
+    foreach ($dirs as $n => $d) $alone[$n] = project_tokens($aloneGen[$n] = new Skein\models\Generator(load($d, project: project_speed()), 512, $opts), $prompt, 6);
     // the budget from what each model holds on the card when placed over the card and the CPU with no budget, measured here: the pair is over it by 10%
     // however the arrangement splits a model between the card and the CPU (a constant 3200M left the swap to about 0.5 GB of that split, which moves with
     // the measured run costs)
@@ -723,7 +744,13 @@ t('project: models made for one device are arranged when the user allows it (loa
         $any = $how === 'project-wide' ? null : 'any';
         $g = ['chat' => new Skein\models\Generator($p->load($dirs['chat'], 'chat', 'interactive', devices: $any), 512, $opts),
               'batch' => new Skein\models\Generator($p->load($dirs['batch'], 'batch', 'background', devices: $any), 512, $opts)];
-        for ($round = 0; $round < 3; $round++) foreach ($g as $n => $x) check(project_tokens($x, $prompt, 6) === $alone[$n], "$how, round $round: $n gave other tokens");
+        $where = [];   /* (compiler 4) per round, where explain() says each model is: given with a mismatch */
+        for ($round = 0; $round < 3; $round++) foreach ($g as $n => $x) {
+            $got = project_tokens($x, $prompt, 6);
+            preg_match("/'$n' \\([^\\n]*/", $p->explain(), $m);
+            $where[$n][] = "round $round: " . ($m[0] ?? '?');
+            if ($got !== $alone[$n]) check(false, "$how, round $round: $n gave other tokens: " . project_token_diff($x, $aloneGen[$n], $prompt, $got, $alone[$n]) . "\n" . implode("\n", $where[$n]));
+        }
         $x = $p->explain();
         explain_consistent($p, $x, __LINE__ . '');
         check(str_contains($x, 'weights moved off a device 0 times') && preg_match("/'batch' \\(background, [^\\n]*ggml-cpu:0/", $x) === 1, "$how: not arranged:\n$x");
