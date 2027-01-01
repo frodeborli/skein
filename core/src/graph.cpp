@@ -1966,8 +1966,11 @@ Bound *bound_typed(sk_context *ctx, Bound *b, BackendRec *be, const sk_program *
 {
 	if (!be || be->b.struct_size < offsetof(sk_backend, compute_dtypes) + sizeof be->b.compute_dtypes || !be->b.compute_dtypes) return nullptr;
 	std::vector<int32_t> dts(p->nsteps, -1);
-	if (!be->b.compute_dtypes(be->b.state, p, dts.data())) { clear_error(); return nullptr; }
+	auto t0 = std::chrono::steady_clock::now();
+	const uint32_t ntyped = be->b.compute_dtypes(be->b.state, p, dts.data());
+	auto t1 = std::chrono::steady_clock::now();
 	clear_error();
+	if (!ntyped) return nullptr;
 	auto floaty = [](int dt) { return dt == SK_FLOAT32 || dt == SK_BFLOAT16 || dt == SK_FLOAT16; };
 	std::map<const sk_expr *, sk_expr *> repl;
 	std::map<std::pair<const sk_expr *, int>, sk_expr *> casts;   /* (value, dtype) -> its cast (held) */
@@ -2002,6 +2005,8 @@ Bound *bound_typed(sk_context *ctx, Bound *b, BackendRec *be, const sk_program *
 	for (sk_expr *r : res) release(r);
 	if (!nb) clear_error();
 	else nb->decomposed = b->decomposed;
+	if (getenv("SKEIN_TIMING")) fprintf(stderr, "[timing] libskein: compute dtypes of %u steps for %s: asked in %.1f ms, %u steps typed in %.1f ms\n", (unsigned)p->nsteps, be->name.c_str(),
+		std::chrono::duration<double, std::milli>(t1 - t0).count(), ntyped, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count());
 	return nb;
 }
 
