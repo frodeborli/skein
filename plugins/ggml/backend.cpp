@@ -7569,7 +7569,9 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		const sk_step &qs = st(0), &ks = st(1), &vs = st(2);
 		const int64_t B = qs.dims[0], Hq = qs.dims[1], T = qs.dims[2], D = qs.dims[3], Hk = ks.dims[1], S = ks.dims[2], Dv = vs.dims[3], G = Hq / Hk;
 		const float scale = (float)attr_f(s, "scale", 1.0 / std::sqrt((double)D));
-		ggml_tensor *q = f32(cont(O(0).t)), *k = f32(cont(O(1).t)), *vv = f32(cont(O(2).t)), *dy = f32(cont(O(3).t)), *vinv = nullptr;   /* ggml: [D, T, Hq, B] ... */
+		ggml_tensor *q = nullptr, *k = nullptr, *vv = nullptr, *dy = nullptr, *vinv = nullptr;   /* ggml: [D, T, Hq, B] ... (compiler 4: the Float32 copies
+		                                                                                 * made where they are read, the decomposition's; the kernel reads
+		                                                                                 * BFloat16 q, k, v and dy as they are) */
 		int64_t vlay[3];
 		const bool v_view = cuda && pl->vis_attn_grad && getenv("SKEIN_GGML_NO_ATTN_GRAD_VIEWS") == nullptr && attn_view(O(2).t, vlay);
 #ifdef SKEIN_GGML_CUDA_KERNELS
@@ -7577,8 +7579,11 @@ bool Tr::named(uint32_t i, const sk_step &s)
 #else
 		const bool vis_path = false;
 #endif
-		if (vis_path) vv = v_view ? attn_view(O(2).t, vlay) : vv;   /* (compiler 4: the kernel scales v itself, VisOp::v_scale) */
-		else vv = attention_v_scaled(v_view ? attn_view(O(2).t, vlay) : vv, sk_step_precision(p, &s), &vinv);   /* (dq and dk are scaled back below) */
+		if (vis_path) vv = v_view ? attn_view(O(2).t, vlay) : O(2).t->type == GGML_TYPE_BF16 ? O(2).t : f32(cont(O(2).t));   /* (compiler 4: the kernel scales v itself, VisOp::v_scale) */
+		else {
+			q = f32(cont(O(0).t)); k = f32(cont(O(1).t)); dy = f32(cont(O(3).t));
+			vv = attention_v_scaled(v_view ? attn_view(O(2).t, vlay) : f32(cont(O(2).t)), sk_step_precision(p, &s), &vinv);   /* (dq and dk are scaled back below) */
+		}
 #ifdef SKEIN_GGML_CUDA_KERNELS
 		/* (widen round 7) the plugin's fused backward (vision.cu: FlashAttention-2's, the probabilities never in memory), causal or no mask; the
 		 * decomposition below is its reference (option attention_grad_kernel=off) and what runs elsewhere */
@@ -8078,7 +8083,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 		int64_t B = qs.dims[0], H = qs.dims[1], T = qs.dims[2], Dv = vs.dims[3];
 		int dt = qs.dtype;
 		float scale = (float)attr_f(s, "scale", 1.0 / std::sqrt((double)qs.dims[3]));
-		ggml_tensor *q = f32(cont(O(0).t)), *k = cont(O(1).t), *vv = cont(O(2).t), *vinv = nullptr;
+		ggml_tensor *q = nullptr, *k = cont(O(1).t), *vv = cont(O(2).t), *vinv = nullptr;   /* (compiler 4: q's Float32 copy where it is read, below) */
 #ifdef SKEIN_GGML_CUDA_KERNELS
 		/* many queries without a mask (a UNet's or a DiT's attention over an image's positions; compiler 4: causal too, a training step's, keys at least
 		 * the queries): the plugin's fused kernel (vision.cu), from a block of queries (64) on; fewer, or a mask: ggml's flash attention as before.
@@ -8133,7 +8138,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			pl->vis_ops.push_back(op);
 			pl->own_ops = true;
 			if (out16) pl->vis_ops.back().io16 |= 4;
-			ggml_tensor *args[3] = { q2 ? q2 : q, k2 ? k2 : f32(k), v2 ? v2 : f32(vv) };
+			ggml_tensor *args[3] = { q2 ? q2 : f32(cont(O(0).t)), k2 ? k2 : f32(k), v2 ? v2 : f32(vv) };
 			/* (compiler 4) a gradient of this attention in the plan (attention_grad of the same q, k and v): the rows' lse kept after the result
 			 * for it (VisOp::attn_lse), as FlashAttention-2's forward saves it */
 			bool lse = false;
@@ -8155,6 +8160,7 @@ bool Tr::named(uint32_t i, const sk_step &s)
 			return true;
 		}
 #endif
+		q = f32(cont(O(0).t));
 		/* (round 86) the mask, additive Float16 [S, Tq, H or 1, B or 1]: causal (query i sees the keys j <= i + S - Tq), a leaf made once per plan and
 		 * shape; a boolean mask operand log(1 - m) (0 or -inf) in the graph; both: their sum */
 		const int64_t S = st(1).dims[2];
