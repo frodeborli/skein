@@ -14196,15 +14196,18 @@ uint64_t proc_used(int d)
 /* (cleanup 4) what is free on device d now: NVML's count for a card it has (about 7 us), else ggml's (ggml-cuda: cudaMemGetInfo, about 1 ms once the
  * context has run work: it waits for the device; 7 us idle, RTX 3090). The room of every run's plan reads it: grad_fd.phpt's 12919 plans took
  * 14 s longer through cudaMemGetInfo. 0: not known (a unified device: its memory is the host's) */
-/* (compiler 4) a card's memory by NVML (h: nvml_dev()): false where NVML does not say */
+/* (compiler 4) a card's memory by NVML (h: nvml_dev()): false where NVML does not say. The total is what a CUDA context can use, cudaMemGetInfo's:
+ * NVML's total less what the driver reserves (nvmlDeviceGetMemoryInfo_v2; the first version's total has it: 24576 MiB on the 3090 for CUDA's
+ * 24116, another device profile key). Without the second version, false (ggml's figures, through the context) */
 bool nvml_memory(void *h, size_t *free, size_t *total)
 {
-	struct Mem { unsigned long long total, free, used; };   /* (nvmlMemory_t) */
-	typedef int (*mem_fn)(void *, Mem *);
-	static mem_fn mem = [] { void *nvml = nvml_lib(); return nvml ? (mem_fn)dlsym(nvml, "nvmlDeviceGetMemoryInfo") : nullptr; }();
-	Mem m;
-	if (!mem || !h || mem(h, &m) != 0) return false;
-	*free = (size_t)m.free; *total = (size_t)m.total;
+	struct Mem2 { unsigned int version; unsigned long long total, reserved, free, used; };   /* (nvmlMemory_v2_t) */
+	typedef int (*mem_fn)(void *, Mem2 *);
+	static mem_fn mem = [] { void *nvml = nvml_lib(); return nvml ? (mem_fn)dlsym(nvml, "nvmlDeviceGetMemoryInfo_v2") : nullptr; }();
+	Mem2 m = {};
+	m.version = (unsigned int)sizeof(Mem2) | (2u << 24);   /* (nvmlMemory_v2: NVML_STRUCT_VERSION(Memory, 2)) */
+	if (!mem || !h || mem(h, &m) != 0 || m.reserved > m.total) return false;
+	*free = (size_t)m.free; *total = (size_t)(m.total - m.reserved);
 	return true;
 }
 
