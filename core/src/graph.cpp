@@ -2003,10 +2003,29 @@ Bound *bound_typed(sk_context *ctx, Bound *b, BackendRec *be, const sk_program *
 	auto floaty = [](int dt) { return dt == SK_FLOAT32 || dt == SK_BFLOAT16 || dt == SK_FLOAT16; };
 	std::map<const sk_expr *, sk_expr *> repl;
 	std::map<std::pair<const sk_expr *, int>, sk_expr *> casts;   /* (value, dtype) -> its cast (held) */
-	auto cast_to = [&](sk_expr *v, int dt, uint64_t made) -> sk_expr * {   /* (of a reshape or permute: theirs of the cast, build()'s rule) */
+	auto cast_to = [&](sk_expr *v, int dt, uint64_t made) -> sk_expr * {   /* (of a permute: the permute of the cast, build()'s rule) */
 		sk_expr *&c = casts[{ v, dt }];
 		if (!c) { Operand o[1]; o[0].e = v; if ((c = build(ctx, SKOP_CAST, o, 1, nullptr, 0, 0, dt))) c->made = made; }
 		return c;
+	};
+	/* a product's operand: its copy is of the bytes its reshapes and permutes read, those taken again of the copy. A product reads a value through
+	 * a reshape of its own (a gradient's dy as [rows, classes] for dW, [rows, boards, classes] for dx): cast after them, one value had two
+	 * copies (chess's step: the policy gradient, 4168 x 8192, converted twice), and a cast after a reshape stayed out of its producer's kernel
+	 * (the rows differ: the tiles' bias, the concat of the board features and the copy, three kernels where to16 had kept one). Only here:
+	 * in build() a cast of a reshape stays one (ggml fuses it into a cache's row write; a tile loop's f16(x) keeps its kernel) */
+	std::function<sk_expr *(sk_expr *, int, uint64_t)> operand_cast = [&](sk_expr *v, int dt, uint64_t made) -> sk_expr * {
+		if ((v->op == SKOP_RESHAPE || v->op == SKOP_PERMUTE_DIMS) && v->n == 1 && floaty(v->in[0]->t.dtype) && !v->in[0]->t.weak) {
+			sk_expr *&c = casts[{ v, dt }];
+			if (c) return c;
+			if (sk_expr *s = operand_cast(v->in[0], dt, v->in[0]->made)) {
+				std::vector<sk_expr *> o1{ s };
+				sk_expr *m = rebuild(ctx, v, o1);
+				if (m && m->t.dtype == dt) { m->made = made; return c = m; }
+				if (m) release(m);
+				clear_error();
+			}
+		}
+		return cast_to(v, dt, made);
 	};
 	for (uint32_t i = 0; i < p->nsteps && i < b->prog->step_expr.size(); i++) {
 		sk_expr *x = b->prog->step_expr[i];
@@ -2014,7 +2033,7 @@ Bound *bound_typed(sk_context *ctx, Bound *b, BackendRec *be, const sk_program *
 		if (!x || c < 0 || x->t.dtype == c || x->n == 0 || !floaty(c) || !floaty(x->t.dtype) || repl.count(x)) continue;
 		std::vector<sk_expr *> ops(x->in, x->in + x->n);
 		bool ok = true;
-		for (sk_expr *&o : ops) if (floaty(o->t.dtype) && o->t.dtype != c && !(o = cast_to(o, c, o->made))) ok = false;
+		for (sk_expr *&o : ops) if (floaty(o->t.dtype) && o->t.dtype != c && !(o = x->op == SKOP_MATMUL ? operand_cast(o, c, o->made) : cast_to(o, c, o->made))) ok = false;
 		if (x->op == SKOP_MATMUL) {   /* (a product: c is its operands' dtype; it accumulates and writes in its own, matmul's iv[1]) */
 			if (!ok || x->n != 2 || x->iv.size() > 1) continue;
 			Operand o2[2]; o2[0].e = ops[0]; o2[1].e = ops[1];
