@@ -144,6 +144,34 @@ int scalar_info(const Operand &o, int64_t *i, double *d)
 
 thread_local bool tl_constant_sizes = false;
 
+/* (compiler 4) a cast from `from` to `to` that keeps every value exactly: Float16 and BFloat16 to Float32 or Float64, Float32 to Float64 */
+static bool cast_widens_exactly(int from, int to)
+{
+	if (from == SK_FLOAT16 || from == SK_BFLOAT16) return to == SK_FLOAT32 || to == SK_FLOAT64;
+	return from == SK_FLOAT32 && to == SK_FLOAT64;
+}
+
+/* whether each value of x is one of dtype dt's: x an exact widening from dt, or movement of such values (reshape, permute, slice, concat,
+ * an update of a slice or of rows: their float operands each such), at most depth deep */
+static bool cast_exact_in(const sk_expr *x, int dt, int depth)
+{
+	if (depth <= 0 || x->t.weak) return false;
+	if (x->op == SKOP_CAST) return x->n == 1 && x->in[0]->t.dtype == dt && !x->in[0]->t.weak && cast_widens_exactly(dt, x->t.dtype);
+	switch (x->op) {
+	case SKOP_RESHAPE: case SKOP_PERMUTE_DIMS: case SKOP_SLICE: case SKOP_CONCAT: case SKOP_UPDATE_SLICE: case SKOP_SET_ROWS: {
+		bool any = false;
+		for (uint32_t i = 0; i < x->n; i++) {
+			const sk_expr *o = x->in[i];
+			if (o->t.dtype != x->t.dtype) continue;   /* (an index, a start) */
+			if (!cast_exact_in(o, dt, depth - 1)) return false;
+			any = true;
+		}
+		return any;
+	}
+	default: return false;
+	}
+}
+
 sk_expr *build(sk_context *ctx, int op, const Operand *ops, uint32_t n, const int64_t *iv, uint32_t niv, double fv, int adt)
 {
 	Type tsbuf[4], out;
@@ -249,6 +277,21 @@ sk_expr *build(sk_context *ctx, int op, const Operand *ops, uint32_t n, const in
 				}
 				clear_error();
 			}
+		}
+	}
+	/* (compiler 4) casts that give the value back: a narrowing of an exact widening (BFloat16 -> Float32 -> BFloat16) is the value, and a
+	 * widening of a narrowing is the value where it is exact in the narrow dtype (cast_exact_in()). libskein's compute-dtypes pass and
+	 * autocast write such pairs (an operation computed in Float32 between two BFloat16 ones), each a conversion kernel. Not where an
+	 * operation came between (x * 3 rounds): the value is another */
+	if (op == SKOP_CAST && n == 1 && res[0]->op == SKOP_CAST && out.dtype >= 0 && !out.weak) {
+		const sk_expr *inner = res[0], *v = inner->in[0];
+		sk_expr *same = nullptr;
+		if (v->t.dtype == out.dtype && !v->t.weak && cast_widens_exactly(v->t.dtype, inner->t.dtype)) same = inner->in[0];
+		else if (v->t.dtype == out.dtype && !v->t.weak && cast_exact_in(v, inner->t.dtype, 8)) same = inner->in[0];
+		if (same) {
+			retain(same);
+			for (uint32_t i = 0; i < n; i++) release(res[i]);
+			return same;
 		}
 	}
 	return expr_new(ctx, op, out, res, n, iv, niv, fv);
