@@ -3333,7 +3333,7 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 	/* (compiler 4) the conversions the backend computes its steps with, steps of the graph before fusion (bound_typed()): on every device the
 	 * backend declares them for, fused there or not (the graph states what is computed; ggml-cpu's lowering reads the casts as it made them) */
 	if (fuse && fusion_wanted() && !cur->fused && !cur->typed) {
-		std::unique_ptr<Bound> &slot = cur->expanded["\x03typed" + be->name + (sc ? sc->sig : std::string())];
+		std::unique_ptr<Bound> &slot = cur->expanded["\x03typed" + be->name + '\0' + pol.device + (sc ? sc->sig : std::string())];   /* (by device: their declarations differ) */
 		if (!slot) {
 			std::vector<int64_t> sdims; std::vector<std::vector<int64_t>> sivs; std::vector<sk_step> ssteps;
 			std::map<const sk_expr *, std::vector<int64_t>> hint;
@@ -3349,7 +3349,7 @@ static Bound *for_backend(sk_context *ctx, Bound *b, BackendRec *be, bool requir
 		}
 	}
 	if (fuse && fusion_wanted() && !cur->fused && backend_runs_kernels(be, pol.device.c_str())) {
-		std::unique_ptr<Bound> &slot = cur->expanded["\x02fused" + be->name + (sc ? sc->sig : std::string())];
+		std::unique_ptr<Bound> &slot = cur->expanded["\x02fused" + be->name + '\0' + pol.device + (sc ? sc->sig : std::string())];   /* (by device: their declarations differ) */
 		std::map<const sk_expr *, std::vector<int64_t>> hint;   /* (at the run's sizes: kernels made for them) */
 		std::vector<int64_t> sdims; std::vector<std::vector<int64_t>> sivs; std::vector<sk_step> ssteps;
 		rp.apply(cur->prog->p);

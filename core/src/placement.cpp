@@ -1527,7 +1527,7 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::v
 	int fused = 0;
 	if (fusion_wanted() && !cur->fused && !cur->typed) {   /* (compiler 4) the conversions the backend computes its steps with, steps before fusion
 	                                                        * (bound_typed()), on every device it declares them for, as for_backend() */
-		std::unique_ptr<Bound> &slot = cur->expanded["\x03typed"];
+		std::unique_ptr<Bound> &slot = cur->expanded["\x03typed" + st->be->name + '\0' + st->t->device];   /* (by device: their declarations differ) */
 		if (!slot && (slot.reset(bound_typed(ctx, cur, st->be, &cp_prog->p)), slot)) slot->typed = true;
 		if (slot) {
 			cur = slot.get();
@@ -1536,7 +1536,7 @@ static sk_status decompose_stage(PPlan *pl, Stage *st, uint32_t si, const std::v
 		}
 	}
 	if (fuse && !cur->fused) {
-		std::unique_ptr<Bound> &slot = cur->expanded["\x02fused"];
+		std::unique_ptr<Bound> &slot = cur->expanded["\x02fused" + st->be->name + '\0' + st->t->device];   /* (by device, as the typed bound) */
 		std::map<const sk_expr *, std::vector<int64_t>> sizes;   /* (the stage's nodes at its inputs' sizes: kernels made for them) */
 		for (uint32_t i = 0; i < cp_prog->p.nsteps && i < cur->prog->step_expr.size(); i++) {
 			const sk_step &q = cp_prog->steps[i];
