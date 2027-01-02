@@ -90,6 +90,9 @@ target_include_directories(lookup_reads PRIVATE ${PROJECT_SOURCE_DIR}/core/src $
 target_link_libraries(lookup_reads skein)
 add_test(NAME lookup_reads COMMAND lookup_reads)
 set_tests_properties(lookup_reads PROPERTIES SKIP_RETURN_CODE 77)
+add_executable(shared_plan_params core/shared_plan_params.c)   # (compiler 4) a plan two graphs share reads the running graph's captured tensors, not those of the graph that made it (freed)
+target_link_libraries(shared_plan_params skein)
+add_test(NAME shared_plan_params COMMAND shared_plan_params)
 add_test(NAME asan_count COMMAND sh ${PROJECT_SOURCE_DIR}/tests/asan_count.sh)   # (round 84) the ASan gate's count of report lines naming skein code
 # SkeinLang: the reference interpreter's CLI (tools/skl) and the conformance suite (skeinlang/conformance)
 add_executable(skl ${PROJECT_SOURCE_DIR}/tools/skl/skl.cpp)

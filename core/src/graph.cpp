@@ -1586,11 +1586,12 @@ static std::vector<std::string> front_names(const Compiled *c, const std::vector
  * working memory: 1 MiB is a few hundred times a tiny init or loss graph's, and a model's plan holds its weights, orders of magnitude more) */
 static const uint64_t KEEP_CAPTURED = 64u << 10, KEEP_DEVICE = 1u << 20;
 
-/* the bytes of the tensors a plan captured (its program's params): a recipe's own constants are a few bytes, a model's weights are not */
-static uint64_t captured_bytes(const Compiled &c)
+/* the bytes of the tensors a plan captured (a run's params: the plan's program's are those of the graph that made it, freed with that graph where the
+ * plan is shared without holding them: see rows_of()): a recipe's own constants are a few bytes, a model's weights are not */
+static uint64_t captured_bytes(const std::vector<const DLManagedTensorVersioned *> &params)
 {
 	uint64_t bytes = 0;
-	for (const DLManagedTensorVersioned *t : c.prog->params) {
+	for (const DLManagedTensorVersioned *t : params) {
 		if (!t) continue;
 		uint64_t n = 1;
 		for (int d = 0; d < t->dl_tensor.ndim; d++) n *= (uint64_t)t->dl_tensor.shape[d];
@@ -1860,7 +1861,7 @@ static std::shared_ptr<Compiled> plan_for(sk_context *ctx, Bound *b, BackendRec 
 		/* (a plan that holds next to nothing, see KEEP_CAPTURED and KEEP_DEVICE, and no tables kept in host memory is held: see PlanCache::keep) */
 		uint64_t dev_bytes = 0;
 		const bool has_mem = be->b.struct_size >= offsetof(sk_backend, plan_memory) + sizeof be->b.plan_memory && be->b.plan_memory;
-		const uint64_t cap = captured_bytes(*c);
+		const uint64_t cap = captured_bytes(prog->params);
 		const sk_backend_device *kd = be != &placer_rec && be->b.run != reference_backend.run ? backend_device(be, options) : nullptr;
 		const bool in_host = be->b.run == reference_backend.run || (kd && kd->host_accessible);
 		if (be != &placer_rec && in_host && !c->front && cap <= KEEP_CAPTURED && !(has_mem && be->b.plan_memory(be->b.state, c->plan, &dev_bytes) == SK_OK && dev_bytes > KEEP_DEVICE))
@@ -4767,9 +4768,10 @@ sk_status run_sync(RunPrep &rp, DLManagedTensorVersioned **dst, DLManagedTensorV
 	if (st == SK_OK && c->be == &placer_rec && !c->keep_checked.exchange(true) && !c->front && placement_holds_nothing(c->plan)) {
 		/* (a placed plan is made at its first run: only now is known whether it holds device memory. One that holds none, and only a recipe's own
 		 * small constants of captured tensors (a scalar), is kept like an unplaced one) */
-		if (captured_bytes(*c) <= KEEP_CAPTURED) {
+		const uint64_t cap = captured_bytes(rp.params);
+		if (cap <= KEEP_CAPTURED) {
 			std::lock_guard<std::mutex> g(rp.ctx->plans->mu);
-			rp.ctx->plans->hold(rp.c, captured_bytes(*c));
+			rp.ctx->plans->hold(rp.c, cap);
 		}
 	}
 	if (st == SK_OK && !builtin && c->dev_type >= 0) {
@@ -5693,10 +5695,11 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 	std::lock_guard<std::recursive_mutex> lock(g->mu);
 	std::vector<std::pair<std::string, Compiled *>> seen;   /* (outputs, plan) */
 	std::set<Compiled *> done;
+	std::map<Compiled *, Bound *> of;   /* (each plan's bound in this graph: its captured tensors, not the plan's program's, another graph's once shared) */
 	std::function<void(Bound *, const std::string &)> walk = [&](Bound *b, const std::string &outs) {
 		if (!b) return;
-		if (b->compiled && done.insert(b->compiled.get()).second) seen.push_back({ outs, b->compiled.get() });
-		for (auto &e : b->spec) if (e.second && done.insert(e.second.get()).second) seen.push_back({ outs, e.second.get() });
+		if (b->compiled && done.insert(b->compiled.get()).second) { seen.push_back({ outs, b->compiled.get() }); of[b->compiled.get()] = b; }
+		for (auto &e : b->spec) if (e.second && done.insert(e.second.get()).second) { seen.push_back({ outs, e.second.get() }); of[e.second.get()] = b; }
 		for (auto &e : b->expanded) walk(e.second.get(), outs);
 	};
 	for (auto &e : g->cache) {
@@ -5751,9 +5754,9 @@ SK_API sk_status sk_graph_stats(sk_graph *g, char **json_out)
 			runs ? (double)c->run_ns.load() / (double)runs / 1e6 : 0.0);
 		s += buf;
 		if (c->bounded) s += ",\"bounded\":true";   /* (compiler 4, item 1+4) one plan for every count of its free dimension */
-		if (c->prog) {   /* (ternary round 5) its captured tensors that libskein folded */
+		if (of[c]->prog) {   /* (ternary round 5) its captured tensors that libskein folded */
 			uint32_t nf = 0;
-			for (const DLManagedTensorVersioned *t : c->prog->params) if (fold_recipe_of(t)) nf++;
+			for (const DLManagedTensorVersioned *t : of[c]->prog->params) if (fold_recipe_of(t)) nf++;
 			s += ",\"folded\":" + std::to_string(nf);
 		}
 		if (c->prog) {   /* (compiler 4, autocast) the dtypes the program's values are stored in: its operations' and its products', by dtype name */
@@ -5941,7 +5944,7 @@ SK_API sk_status sk_graph_placement_into(sk_graph *g, const sk_binding *inputs, 
 	if (c->front) {
 		const std::vector<int32_t> &map = lookup_front_inputs(c->front);
 		const bool all = n && std::find(ins.begin(), ins.end(), nullptr) == ins.end();
-		if (all && lookup_front_prepare(c->front, c->prog->params.data(), ins.data(), b->scalars.data(), fr, false) == SK_OK) fins = fr->ins;
+		if (all && lookup_front_prepare(c->front, b->prog->params.data(), ins.data(), b->scalars.data(), fr, false) == SK_OK) fins = fr->ins;   /* (b's: c may be another graph's plan) */
 		else { clear_error(); for (int32_t k : map) fins.push_back(k >= 0 && (size_t)k < ins.size() ? ins[k] : nullptr); }
 		fat = at_front(ip_at);
 	}

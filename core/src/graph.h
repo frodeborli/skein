@@ -361,6 +361,7 @@ struct sk_graph {
 	std::mutex last_mu;
 	std::weak_ptr<sk::Compiled> last_c;        /* the plan of its last run, and the tensors bound to it (sk_graph_memory()) */
 	std::vector<sk::StateRef> last_state;
+	std::vector<const void *> last_params;     /* the data of the captured tensors of its last run (not the plan's program's: project.cpp rows_of()) */
 	void views();
 };
 

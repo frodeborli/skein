@@ -54,6 +54,7 @@ struct Holder {
 	std::weak_ptr<Compiled> c;
 	std::weak_ptr<Compiled> ckey;              /* the plan its rows were made from (compared by its control block, which no other plan can reuse while this holds it: a raw address was reused by a later plan) */
 	std::vector<StateRef> st;
+	std::vector<const void *> params;          /* the data of the captured tensors its last run read (its own graph's: rows_of()) */
 	Rows rows;
 };
 
@@ -185,7 +186,18 @@ bool is_on(const Row &r, const DLDevice &d)
 
 /* the memory of a graph's plan per target: its weights and working memory from the backend, its state from the tensors bound to its run (a
  * placed graph: its stages; those not compiled yet by the placement's estimate) */
-Rows rows_of(const std::shared_ptr<Compiled> &c, const std::vector<StateRef> &st, bool try_only = false)
+/* the data of a run's captured tensors, read while its graph holds them */
+static std::vector<const void *> param_data(const std::vector<const DLManagedTensorVersioned *> &params)
+{
+	std::vector<const void *> v;
+	for (const DLManagedTensorVersioned *t : params) if (t) v.push_back((const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset);
+	return v;
+}
+
+/* params: the data of the captured tensors of the graph whose rows these are (param_data()): never c->prog->params, which are the tensors of the
+ * graph that made the plan, and a plan is shared by the graphs of its structure (a backend without SK_BACKEND_CONST_PARAMS: the plan holds none of
+ * them), so they were freed once that graph was (a read of freed memory in the first run of another graph; ASan, the split tests) */
+Rows rows_of(const std::shared_ptr<Compiled> &c, const std::vector<StateRef> &st, const std::vector<const void *> &params, bool try_only = false)
 {
 	Rows rows;
 	if (!c || !c->plan) return rows;
@@ -204,8 +216,7 @@ Rows rows_of(const std::shared_ptr<Compiled> &c, const std::vector<StateRef> &st
 		}
 	} else {
 		plan_rows(c->be, c->plan, nullptr, rows);
-		if (c->prog && rows.size() == 1)
-			for (const DLManagedTensorVersioned *t : c->prog->params) if (t) rows.begin()->second.params.insert((const uint8_t *)t->dl_tensor.data + t->dl_tensor.byte_offset);
+		if (rows.size() == 1) rows.begin()->second.params.insert(params.begin(), params.end());
 		for (auto &e : rows)
 			for (const StateRef &x : st)
 				if (is_on(e.second, x.device) && !e.second.st.count(x.data)) { e.second.st[x.data] = x.bytes; e.second.state += x.bytes; }
@@ -535,19 +546,20 @@ void wake_all(sk_project *p)
  * gives leases back under its own locks */
 void refresh(sk_project *p)
 {
-	std::vector<std::pair<const sk_graph *, std::pair<std::shared_ptr<Compiled>, std::vector<StateRef>>>> todo;
+	struct Todo { const sk_graph *g; std::shared_ptr<Compiled> c; std::vector<StateRef> st; std::vector<const void *> params; };
+	std::vector<Todo> todo;
 	{
 		std::lock_guard<std::mutex> l(p->mu);
-		for (auto &h : p->holders) todo.push_back({ h.first, { h.second.c.lock(), h.second.st } });
+		for (auto &h : p->holders) todo.push_back({ h.first, h.second.c.lock(), h.second.st, h.second.params });
 	}
 	std::vector<Rows> made;
-	for (auto &t : todo) made.push_back(rows_of(t.second.first, t.second.second));
+	for (auto &t : todo) made.push_back(rows_of(t.c, t.st, t.params));
 	std::lock_guard<std::mutex> l(p->mu);
 	for (size_t i = 0; i < todo.size(); i++) {
-		auto it = p->holders.find(todo[i].first);
-		if (it == p->holders.end() || it->second.c.lock() != todo[i].second.first) continue;
+		auto it = p->holders.find(todo[i].g);
+		if (it == p->holders.end() || it->second.c.lock() != todo[i].c) continue;
 		it->second.rows = std::move(made[i]);
-		it->second.ckey = todo[i].second.first;
+		it->second.ckey = todo[i].c;
 	}
 }
 
@@ -876,15 +888,17 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 		for (int i = 0; i < d.ndim; i++) n *= (uint64_t)d.shape[i];
 		st.push_back({ (const char *)d.data + d.byte_offset, (n * d.dtype.bits * std::max<uint16_t>(d.dtype.lanes, 1) + 7) / 8, d.device, residency_identity(t) });
 	}
+	std::vector<const void *> pd = param_data(rp.params);   /* (this graph's: rp.params) */
 	{
 		std::lock_guard<std::mutex> l(g->last_mu);
 		g->last_c = rp.c;
 		g->last_state = st;
+		g->last_params = pd;
 	}
 	sk_project *p = project_of(g);
 	bool check = p->budgets.load(), sched = p->scheduled();
 	Rows mine;
-	if (check || sched) mine = rows_of(rp.c, st);   /* (without the project's lock: see refresh()) */
+	if (check || sched) mine = rows_of(rp.c, st, pd);   /* (without the project's lock: see refresh()) */
 	std::vector<std::string> D, T;                 /* its physical devices (memory), and what it takes turns on */
 	for (auto &e : mine) if (std::find(D.begin(), D.end(), e.second.phys) == D.end()) D.push_back(e.second.phys);
 	/* (round 103) turns per physical device, except host memory: there per device. A GPU of unified memory and the CPU are one physical device
@@ -1036,6 +1050,7 @@ sk_status lease_begin(sk_graph *g, RunPrep &rp, Lease &lease, void *job, std::sh
 		const bool new_plan = !same_plan_as(h.ckey, rp.c);
 		h.c = rp.c;
 		h.st = st;
+		h.params = pd;
 		h.used = Clock::now();
 		if (h.ended) {   /* its usual gap between runs (gaps of a second or more: it paused) */
 			double gp = std::chrono::duration<double>(requested - *h.ended).count();
@@ -1626,30 +1641,31 @@ std::map<std::string, std::set<const void *>> project_resident(const sk_graph *g
 	std::map<std::string, std::set<const void *>> out;
 	if (!g) return out;
 	sk_project *p = project_of(g);
-	std::vector<std::pair<std::shared_ptr<Compiled>, std::vector<StateRef>>> todo;
+	struct Todo { std::shared_ptr<Compiled> c; std::vector<StateRef> st; std::vector<const void *> params; };
+	std::vector<Todo> todo;
 	{
 		std::lock_guard<std::mutex> l(p->mu);
-		for (auto &h : p->holders) if (h.first != g) if (auto c = h.second.c.lock()) if (c->be != &placer_rec || !same_placement(c->plan)) todo.push_back({ c, h.second.st });
-		for (auto &h : p->placed) if (h.first != g && !p->holders.count(h.first)) if (auto c = h.second.lock()) if (c->be != &placer_rec || !same_placement(c->plan)) todo.push_back({ c, {} });
+		for (auto &h : p->holders) if (h.first != g) if (auto c = h.second.c.lock()) if (c->be != &placer_rec || !same_placement(c->plan)) todo.push_back({ c, h.second.st, h.second.params });
+		for (auto &h : p->placed) if (h.first != g && !p->holders.count(h.first)) if (auto c = h.second.lock()) if (c->be != &placer_rec || !same_placement(c->plan)) todo.push_back({ c, {}, {} });   /* (its captured tensors not known here: a placed plan's stages name theirs) */
 	}
 	{   /* g's own plans of other programs (another shape of the same graph: a model's prefill and its decode step); not those of the program being
 		 * placed (same_placement(): its own stages are freed before the new ones are made) */
 		sk_graph *gg = const_cast<sk_graph *>(g);
 		std::unique_lock<std::recursive_mutex> gl(gg->mu, std::defer_lock);
 		if (!tl_report && gl.try_lock()) {
-			std::set<std::shared_ptr<Compiled>> mine;
+			std::map<std::shared_ptr<Compiled>, Bound *> mine;   /* (each with its bound: the captured tensors of g that the plan reads) */
 			std::function<void(Bound *)> walk = [&](Bound *b) {
-				if (b->compiled) mine.insert(b->compiled);
-				for (auto &e : b->spec) if (e.second) mine.insert(e.second);
+				if (b->compiled) mine.emplace(b->compiled, b);
+				for (auto &e : b->spec) if (e.second) mine.emplace(e.second, b);
 				for (auto &e : b->expanded) if (e.second) walk(e.second.get());
 			};
 			for (auto &e : gg->cache) if (e.second) walk(e.second.get());
-			for (auto &c : mine) if (c->be != &placer_rec || !same_placement(c->plan)) todo.push_back({ c, {} });
+			for (auto &c : mine) if (c.first->be != &placer_rec || !same_placement(c.first->plan)) todo.push_back({ c.first, {}, c.second->prog ? param_data(c.second->prog->params) : std::vector<const void *>() });
 		}
 	}
 	/* (the rows as refresh() makes them, without the project's lock; a placed plan another thread is placing now is left out: try_only) */
 	for (auto &t : todo)
-		for (auto &e : rows_of(t.first, t.second, true))
+		for (auto &e : rows_of(t.c, t.st, t.params, true))
 			if (e.second.resident) out[e.first].insert(e.second.params.begin(), e.second.params.end());
 	return out;
 }
@@ -2518,12 +2534,14 @@ SK_API sk_status sk_graph_memory(sk_graph *g, char **json_out)
 	if (!g || !json_out) return fail(SK_E_INVALID_ARGUMENT, "sk_graph_memory(): NULL argument");
 	std::shared_ptr<Compiled> c;
 	std::vector<StateRef> st;
+	std::vector<const void *> params;
 	{
 		std::lock_guard<std::mutex> l(g->last_mu);
 		c = g->last_c.lock();
 		st = g->last_state;
+		params = g->last_params;
 	}
-	Rows rows = rows_of(c, st);
+	Rows rows = rows_of(c, st, params);
 	std::string s = "{";
 	bool first = true;
 	for (auto &e : rows) { s += (first ? "\"" : ",\"") + esc(e.first) + "\":" + row_json(e.second); first = false; }
