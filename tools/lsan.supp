@@ -1,0 +1,7 @@
+# LeakSanitizer suppressions for tools/asan.sh: allocations outside Skein that live until the process exits, each with its reason
+# dbus: libdbus's bus connection, registered by a system library a device library loads (no Skein frame on its stack), kept for the process
+leak:_dbus_message_loader_queue_messages
+# ggml-cuda: the backend's context for a device, made once per device by the plugin and kept for the process (ggml has no teardown at exit)
+leak:ggml_backend_cuda_init
+# ggml-vulkan: the same for a Vulkan device
+leak:ggml_backend_vk_init
