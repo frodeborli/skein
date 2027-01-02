@@ -353,13 +353,13 @@ static bool run_wait(sk_graph *g, const sk_binding *b, size_t n, sk_run_options 
  * aliasing: an output that is a Tensor, or an Input, is returned as that very object). into: destinations (computeInto) or NULL.
  * single: return the one result instead of a list. */
 /* (residency) the tensors a finished run was bound to (inputs, and destinations) that libskein asks to make resident on a device: each is made so, on this thread */
-static void residency_promote(const DLManagedTensorVersioned **ts, zend_object **os, size_t n)
+static bool residency_promote(const DLManagedTensorVersioned **ts, zend_object **os, size_t n)
 {
-	if (!n) return;
+	if (!n) return false;
 	sk_residency *ds = emalloc(n * sizeof *ds);
-	if (sk_residency_take(ps_ctx(), ts, n, ds))
-		ps_tensors_promote(os, ds, n);
+	const bool made = sk_residency_take(ps_ctx(), ts, n, ds) && ps_tensors_promote(os, ds, n) > 0;
 	efree(ds);
+	return made;   /* (a tensor made resident has a new buffer: its host buffer may be gone) */
 }
 
 static void run_graph_once(sk_graph *g, HashTable *bindings, const char **names, zval *values, uint32_t nreq, zend_object **into, bool single, zval *return_value)
@@ -946,7 +946,11 @@ PHP_METHOD(Skein_Call, run)
 	o.noutputs = c->nreq;
 	o.into = c->dlp;
 	o.ninto = c->nreq;
-	if (run_wait(rt, c->ri.b, c->ri.n, &o, &job) && !EG(exception)) {   /* (residency: a training step is a Call: its parameters and state cross every time) */
+	const bool ran = run_wait(rt, c->ri.b, c->ri.n, &o, &job) && !EG(exception);
+	/* (the run wrote them, after a failure too: a host copy PHP read before is stale; the inputs too, a state updated in place. Before a promotion:
+	 * a tensor made resident gets a new buffer and its host buffer, which c->bufs names without holding it, is freed) */
+	if (ps_b4.invalidate) for (uint32_t i = 0; i < c->nbufs; i++) ps_b4.invalidate(c->bufs[i]);
+	if (ran) {   /* (residency: a training step is a Call: its parameters and state cross every time) */
 		const size_t cap = zend_hash_num_elements(c->bindings) + zend_hash_num_elements(c->into) + 1;
 		const DLManagedTensorVersioned **ts = emalloc(cap * sizeof *ts);
 		zend_object **os = emalloc(cap * sizeof *os);
@@ -965,11 +969,9 @@ PHP_METHOD(Skein_Call, run)
 			if (i < c->nreq && n < cap && Z_TYPE_P(iv) == IS_OBJECT) { ts[n] = c->dlp[i]; os[n++] = Z_OBJ_P(iv); }
 			i++;
 		} ZEND_HASH_FOREACH_END();
-		residency_promote(ts, os, n);
+		if (residency_promote(ts, os, n)) c->stale = true;   /* (its buffers and DLPack tensors made again at the next run: the new buffers) */
 		efree(ts); efree(os);
 	}
-	/* (the run wrote them, after a failure too: a host copy PHP read before is stale; the inputs too, a state updated in place) */
-	if (ps_b4.invalidate) for (uint32_t i = 0; i < c->nbufs; i++) ps_b4.invalidate(c->bufs[i]);
 out:
 	if (job) sk_job_release(job);
 	sk_graph_release(rt);

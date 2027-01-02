@@ -176,7 +176,7 @@ void ps_tensor_written(zend_object *tensor);
 void ps_residency_rshutdown(void);
 bool ps_residency_giveback(void);
 void ps_residency_register(void);   /* (ext-buffers API 6) eager operations on a resident Tensor take it back to the host */   /* (residency) promoted tensors a failed compile asked for back, put back on the host: the run is worth making again */
-void ps_tensors_promote(zend_object **os, const sk_residency *ds, size_t n);   /* (residency) host Tensors a plan on a device crosses with in every run: made the device's together, when what they cost the run is a share of it */
+size_t ps_tensors_promote(zend_object **os, const sk_residency *ds, size_t n);   /* (residency) host Tensors a plan on a device crosses with in every run: made the device's together, when what they cost the run is a share of it */
 /* the host copies made and the uploads of PHP writes (this process): for explain() */
 typedef struct { uint64_t downloads, download_bytes, uploads, upload_bytes; } ps_host_counts;
 ps_host_counts ps_host_counts_get(void);

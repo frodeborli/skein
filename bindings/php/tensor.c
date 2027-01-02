@@ -541,17 +541,17 @@ static zend_object *res_shown_device(zend_object *tensor)
 }
 
 /* the tensor takes the device copy as its memory; the project counts it on that device until the storage is freed, whoever frees it */
-static void res_commit(zend_object *tensor, zend_object *there, const sk_residency *res)
+static bool res_commit(zend_object *tensor, zend_object *there, const sk_residency *res)
 {
 	zend_object *shown = res_shown_device(tensor);   /* (the device its owner put it on: PHP keeps being told it) */
 	if (buffers_tensor_rehome(tensor, there) != SUCCESS) {
 		if (getenv("SKEIN_PLACE_DEBUG")) fprintf(stderr, "residency: not made resident: its buffer is held elsewhere or it is not the whole of it\n");
 		zend_clear_exception();
 		if (shown) OBJ_RELEASE(shown);
-		return;
+		return false;
 	}
 	buffers_tensor_info ti;
-	if (buffers_tensor_get_info(tensor, &ti) == FAILURE) { zend_clear_exception(); if (shown) OBJ_RELEASE(shown); return; }
+	if (buffers_tensor_get_info(tensor, &ti) == FAILURE) { zend_clear_exception(); if (shown) OBJ_RELEASE(shown); return true; }   /* (rehomed: its old buffer is gone) */
 	if (shown) {
 		if (ps_show_as(ti.buffer, shown) != SUCCESS) zend_clear_exception();
 		OBJ_RELEASE(shown);
@@ -563,6 +563,7 @@ static void res_commit(zend_object *tensor, zend_object *there, const sk_residen
 		zend_clear_exception();
 		sk_residency_release(charge);
 	}
+	return true;
 }
 
 /* (residency) libskein found these host Tensors read or written by a plan on a device in run after run: made resident on it where the project's budget has
@@ -570,12 +571,12 @@ static void res_commit(zend_object *tensor, zend_object *there, const sk_residen
  * is crossed in every run, and a copy that stays is crossed once. (A timing rule, the crossing against the run's own time, flipped with the card's load: a
  * run another process slowed made the same weights stay on the host.) Where the budget cannot hold them all, the biggest crossing per run (bytes times
  * directions) goes first. One that does not fit is offered again after 2, 4, 8 ... runs (libskein backs it off) */
-void ps_tensors_promote(zend_object **os, const sk_residency *ds, size_t n)
+size_t ps_tensors_promote(zend_object **os, const sk_residency *ds, size_t n)
 {
 	size_t *order = emalloc(n * sizeof *order);
 	zend_object **there = ecalloc(n, sizeof *there);
 	uint64_t taken = 0;
-	size_t m = 0;
+	size_t m = 0, made = 0;
 
 	for (size_t q = 0; q < n; q++) if (ds[q].device.device_type) order[m++] = q;
 	for (size_t i = 1; i < m; i++) {   /* (insertion sort: a few hundred at most, mostly in order) */
@@ -592,12 +593,13 @@ void ps_tensors_promote(zend_object **os, const sk_residency *ds, size_t n)
 		}
 		if ((there[q] = res_prepare(os[q], &ds[q]))) {
 			taken += ds[q].bytes;
-			res_commit(os[q], there[q], &ds[q]);
+			made += res_commit(os[q], there[q], &ds[q]);
 			OBJ_RELEASE(there[q]);
 		}
 	}
 	efree(there);
 	efree(order);
+	return made;
 }
 
 typedef struct { DLManagedTensorVersioned m; int64_t shape[SK_MAX_NDIM], strides[SK_MAX_NDIM]; sk_expr *e; } leaf_view;
