@@ -3262,10 +3262,12 @@ sk_status p_compile(void *, const sk_program *p, const char *const *options, siz
 		if (k == "require_kernels") { pl->require_kernels = v == "true" || v == "1"; continue; }
 		if (!is_place_key(k)) { pl->rest.push_back(o); continue; }
 		skj *x = skj_parse(v.c_str());
-		if (k == "project_caps") { pl->project_caps = x; continue; }
+		/* (a key given twice, the spec's devices and its options (sk_graph_with_backend()): the later counts, the earlier freed; it leaked at every compile, LSan) */
+		auto keep = [x](skj *&slot) { skj_free(slot); slot = x; };
+		if (k == "project_caps") { keep(pl->project_caps); continue; }
 		if (k == "project_cache") { pl->cache_dir = x->kind == SKJ_STR ? x->str : ""; skj_free(x); continue; }
-		if (k == "devices") pl->devices = x;
-		else if (k == "pins") pl->pins = x;
+		if (k == "devices") keep(pl->devices);
+		else if (k == "pins") keep(pl->pins);
 		else if (k == "stage_options") {
 			for (skj *b = x->kind == SKJ_OBJ ? x->child : nullptr; b; b = b->next)
 				for (skj *e = b->kind == SKJ_OBJ ? b->child : nullptr; e; e = e->next) {
@@ -3276,13 +3278,13 @@ sk_status p_compile(void *, const sk_program *p, const char *const *options, siz
 				}
 			skj_free(x);
 		}
-		else if (k == "profile") pl->profile_opt = x;
-		else if (k == "workload") pl->workload = x;
-		else if (k == "simulate") pl->simulate = x;
+		else if (k == "profile") keep(pl->profile_opt);
+		else if (k == "workload") keep(pl->workload);
+		else if (k == "simulate") keep(pl->simulate);
 		else if (k == "keep_apart") { pl->keep_apart = skj_true(x); skj_free(x); }
 		else if (k == "dimensions") {
 			if (x->kind != SKJ_OBJ) { skj_free(x); return pfail(SK_E_VALUE, "The option 'dimensions' maps names to [min, opt, max]"); }
-			pl->dims_doc = x;
+			keep(pl->dims_doc);
 			for (skj *e = x->child; e; e = e->next) {
 				int64_t r[3] = { 0, 0, 0 };
 				int q = 0;

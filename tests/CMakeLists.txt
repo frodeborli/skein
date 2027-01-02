@@ -97,6 +97,9 @@ add_executable(compile_leaks core/compile_leaks.cpp)   # (compiler 4) fusion at 
 target_include_directories(compile_leaks PRIVATE ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_BINARY_DIR}/core)
 target_link_libraries(compile_leaks skein)
 add_test(NAME compile_leaks COMMAND compile_leaks)
+add_executable(placement_options_twice core/placement_options_twice.c)   # (compiler 4) a placement option given twice: the earlier parsed value freed (an ASan build's ctest: LeakSanitizer)
+target_link_libraries(placement_options_twice skein)
+add_test(NAME placement_options_twice COMMAND placement_options_twice)
 add_test(NAME asan_count COMMAND sh ${PROJECT_SOURCE_DIR}/tests/asan_count.sh)   # (round 84) the ASan gate's count of report lines naming skein code
 # SkeinLang: the reference interpreter's CLI (tools/skl) and the conformance suite (skeinlang/conformance)
 add_executable(skl ${PROJECT_SOURCE_DIR}/tools/skl/skl.cpp)
