@@ -9049,10 +9049,9 @@ static void fuse_matmul_adds(Plan *pl);
 static void own_view_copies(Plan *pl);
 static void group_adamw(Plan *pl);
 #endif
-bool translate_impl(Plan *pl, const sk_program *p0, bool check, char *why, size_t whylen)
+bool translate_impl(Plan *pl, const sk_program *p0, Squeezed &sq, bool check, char *why, size_t whylen)
 {
 	const auto t_start = std::chrono::steady_clock::now();
-	Squeezed sq;
 	squeeze(p0, sq);
 	const sk_program *p = &sq.p;
 	Tr tr;
@@ -9429,8 +9428,9 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 {
 	tl_bake_srcs.clear();
 	tl_translating = true; tl_translating_step = -1; tl_translating_at = nullptr;
+	Squeezed sq;   /* (here: the step a refusal names is one of its steps, read below after translate_impl() has returned; ASan) */
 	try {
-		bool ok = translate_impl(pl, p0, check, why, whylen);
+		bool ok = translate_impl(pl, p0, sq, check, why, whylen);
 		tl_translating = false;
 		return ok;
 	} catch (const GgmlRefused &e) {
@@ -9439,7 +9439,7 @@ bool translate(Plan *pl, const sk_program *p0, bool check, char *why, size_t why
 		std::string dims;
 		for (int d = 0; s && d < s->ndim && d < SK_MAX_NDIM; d++) dims += (d ? "," : "") + std::to_string(s->dims ? s->dims[d] : -1);
 		for (int k = 0; s && k < (int)s->noperands; k++) {   /* (and its operands': what ggml was handed) */
-			const sk_step &o = p0->steps[s->operands[k]];
+			const sk_step &o = sq.p.steps[s->operands[k]];   /* (the program translated: s is its step) */
 			dims += k ? "; " : "] from [";
 			for (int d = 0; d < o.ndim && d < SK_MAX_NDIM; d++) dims += (d ? "," : "") + std::to_string(o.dims ? o.dims[d] : -1);
 			if (k + 1 == (int)s->noperands) dims += "]";
