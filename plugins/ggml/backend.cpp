@@ -1855,6 +1855,7 @@ char argmax_own_op;
 char quant_head_own[2];
 static_assert(sizeof(ggml_custom_op_params) <= 56 && GGML_MAX_OP_PARAMS >= 60, "add_norm_own's eps after ggml's custom parameters");
 char scatter_rows_own;   /* (widen round 5) srcs m [R, M], u [R, N], indices [N] (I32) as scatter_add_own's, on ggml-cuda: atomicAdd (gdn_slots.cu, skein_scatter_add_rows) */
+char scatter_rows_zero_own;   /* (compiler 4) the same into zeros (a gradient of take(): scatter_add into zeros): src 0 one value, not read; the result is set to 0 first */
 char select_own;   /* (round 96) srcs c, a, b (Float32, each n values or one): [n], c != 0 ? a : b (where() on ggml-cuda, from 65536 values) */
 char select_gt_own;   /* (widen round 14) srcs x, y, a, b (Float32, each n values or one): [n], x - y > 0 ? a : b (select of step(x - y): ReLU, its gradient) */
 char tanh_own;       /* (ternary round 4) srcs x (Float32, contiguous): tanh to Float32's accuracy (exact_math.cu), where ggml's is an approximation */
@@ -5950,9 +5951,17 @@ bool Tr::step(uint32_t i)
 #ifdef SKEIN_GGML_CUDA_KERNELS
 		else if (cuda && p->deterministic <= 0) {   /* (widen round 5) the plugin's kernel: ggml-cuda's GET_ROWS_BACK runs a thread per column over every
 			                                          * index (an embedding table's gradient, 4096 rows into 49152: 93 ms of a 0.8 s training step) */
-			ggml_tensor *args[3] = { cont(m), cont(um), cont(ri) };
+			/* (compiler 4) into zeros (take()'s gradient, an embedding table's: scatter_add into zeros): the result set to 0, not the zeros made,
+			 * converted to x's dtype and back, laid out and copied in (Qwen3-0.6B's 151936 x 1024 table: an arange, a scale, two conversions, a
+			 * copy and the kernel's own copy, 7 ms of a step; torch's embedding_dense_backward zeroes its result) */
+			int32_t z = s.operands[0];
+			while (p->steps[z].kind == SK_STEP_OP && (p->steps[z].op == SKOP_CAST || p->steps[z].op == SKOP_RESHAPE || p->steps[z].op == SKOP_CONTIGUOUS
+			       || p->steps[z].op == SKOP_PERMUTE_DIMS || p->steps[z].op == SKOP_BROADCAST_TO)) z = p->steps[z].operands[0];
+			const bool zero = p->steps[z].kind == SK_STEP_OP && p->steps[z].op == SKOP_FULL && is_floatish(p->steps[z].dtype) && p->steps[z].fv == 0.0 && !std::signbit(p->steps[z].fv);
+			const int64_t one[4] = { 1, 1, 1, 1 };
+			ggml_tensor *args[3] = { zero ? filled(one, 0.0f) : cont(m), cont(um), cont(ri) };
 			pl->own_ops = true;
-			sum = ggml_custom_4d(g, GGML_TYPE_F32, m->ne[0], m->ne[1], 1, 1, args, 3, own_op_cpu, 1, &scatter_rows_own);
+			sum = ggml_custom_4d(g, GGML_TYPE_F32, m->ne[0], m->ne[1], 1, 1, args, 3, own_op_cpu, 1, zero ? &scatter_rows_zero_own : &scatter_rows_own);
 		}
 #endif
 		else if (ggml_tensor *gb = runs(ggml_get_rows_back(g, um, ri, m))) sum = ggml_add(g, m, gb);
@@ -10505,9 +10514,9 @@ ggml_status compute_own_ops(Plan *pl, bool capturing = false)   /* (capturing: i
 			return GGML_STATUS_FAILED;
 #endif
 		}
-		if (custom_params(t).userdata == &scatter_rows_own) {
+		if (custom_params(t).userdata == &scatter_rows_own || custom_params(t).userdata == &scatter_rows_zero_own) {
 #ifdef SKEIN_GGML_CUDA_KERNELS
-			if (skein_scatter_add_rows(pl->be, (const float *)x->data, (const float *)t->src[1]->data, (const int32_t *)t->src[2]->data, (float *)t->data, x->ne[0], x->ne[1], t->src[2]->ne[0]) != 0) return GGML_STATUS_FAILED;
+			if (skein_scatter_add_rows(pl->be, custom_params(t).userdata == &scatter_rows_zero_own ? nullptr : (const float *)x->data, (const float *)t->src[1]->data, (const int32_t *)t->src[2]->data, (float *)t->data, t->ne[0], t->ne[1], t->src[2]->ne[0]) != 0) return GGML_STATUS_FAILED;   /* (the result's shape: m's) */
 			continue;
 #else
 			return GGML_STATUS_FAILED;

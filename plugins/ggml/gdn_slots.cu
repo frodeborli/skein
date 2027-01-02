@@ -413,7 +413,7 @@ extern "C" int skein_select_gt(ggml_backend_t be, const float *x, const float *y
 	return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }
 
-/* (widen round 5) dst = m, then the rows of u added into rows idx[i] of dst (scatter_add along the outer axis: an embedding table's gradient), one
+/* (widen round 5) dst = m (m nullptr: 0), then the rows of u added into rows idx[i] of dst (scatter_add along the outer axis: an embedding table's gradient), one
  * thread an element with atomicAdd (sums in no fixed order: deterministic plans keep ggml's GET_ROWS_BACK, whose kernel takes 93 ms for 4096 rows
  * of 576 into a 49152-row table, a thread per column over every index) */
 static __global__ void skein_scatter_add_rows_kernel(const float *u, const int32_t *idx, float *dst, const int64_t R, const int64_t M, const int64_t n)
@@ -430,7 +430,8 @@ extern "C" int skein_scatter_add_rows(ggml_backend_t be, const float *m, const f
 {
 	ggml_backend_cuda_context *ctx = (ggml_backend_cuda_context *)be->context;
 	ggml_cuda_set_device(ctx->device);
-	if (dst != m && R * M > 0 && cudaMemcpyAsync(dst, m, (size_t)(R * M) * sizeof(float), cudaMemcpyDeviceToDevice, ctx->stream()) != cudaSuccess) return 1;
+	if (!m && R * M > 0 && cudaMemsetAsync(dst, 0, (size_t)(R * M) * sizeof(float), ctx->stream()) != cudaSuccess) return 1;   /* (compiler 4: m none, into zeros) */
+	if (m && dst != m && R * M > 0 && cudaMemcpyAsync(dst, m, (size_t)(R * M) * sizeof(float), cudaMemcpyDeviceToDevice, ctx->stream()) != cudaSuccess) return 1;
 	const int64_t n = R * N;
 	if (n > 0) skein_launch(skein_scatter_add_rows_kernel, (unsigned)((n + 255) / 256), 256, 0, ctx->stream(), u, idx, dst, R, M, n);
 	return cudaGetLastError() == cudaSuccess ? 0 : 1;
