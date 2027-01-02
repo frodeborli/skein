@@ -9047,6 +9047,7 @@ static void fuse_gelu_colsum(Plan *pl);
 static void group_casts(Plan *pl);
 static void fuse_matmul_adds(Plan *pl);
 static void own_view_copies(Plan *pl);
+static void own_ropes(Plan *pl);
 static void group_adamw(Plan *pl);
 #endif
 bool translate_impl(Plan *pl, const sk_program *p0, Squeezed &sq, bool check, char *why, size_t whylen)
@@ -9292,6 +9293,7 @@ bool translate_impl(Plan *pl, const sk_program *p0, Squeezed &sq, bool check, ch
 	}
 	tr.twins_stored();
 #ifdef SKEIN_GGML_CUDA_KERNELS
+	if (tr.cuda && !check) own_ropes(pl);
 	if (tr.cuda && pl->own_ops && !check) { fuse_matmul_adds(pl); fuse_bf16_casts(pl); fuse_gelu_colsum(pl); group_adamw(pl); group_casts(pl); }
 
 	if (tr.cuda && !check) own_view_copies(pl);
@@ -9905,6 +9907,71 @@ static void group_casts(Plan *pl)
 }
 
 
+/* (compiler 4) ggml's ROPE and ROPE_BACK between Float32 and BFloat16 (autocast: a Float32 q, the norm's scale, rope, then BFloat16 for attention;
+ * attention_grad's BFloat16 dq widened for ROPE_BACK) made the plugin's rope (VIS_ROPE: gdn_slots.cu, ggml's arithmetic) in place of ggml's node:
+ * ggml's API gives rope the dtype of its input, so a conversion of its own ran after the forward and before the gradient (Qwen3-0.6B: 112 launches
+ * a training step; torch.compile's Inductor writes the BFloat16 in the rope's kernel). The forward then writes the BFloat16 copy its readers
+ * read (fuse_bf16_casts(), y16_src); the gradient reads dy's BFloat16 where the widening's only reader is it (the widening filled: not run).
+ * Only ROPE of what the plugin's translation makes: no rotary offset, freq_scale 1, no extrapolation, the halves or pairs; anything else, and
+ * a rope with no conversion next to it, stays ggml's */
+static void own_ropes(Plan *pl)
+{
+#ifdef SKEIN_GGML_CUDA_KERNELS
+	ggml_cgraph *gf = pl->gf;
+	const int n = gf ? ggml_graph_n_nodes(gf) : 0;
+	std::unordered_map<const void *, VisOp *> vo;
+	for (VisOp &x : pl->vis_ops) vo[&x] = &x;
+	auto vis = [&](const ggml_tensor *t) -> VisOp * { if (!own_op(t)) return nullptr; auto it = vo.find(custom_params(t).userdata); return it == vo.end() ? nullptr : it->second; };
+	auto is_view = [](const ggml_tensor *t) { return t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE; };
+	auto base = [&](ggml_tensor *t) { while (t && is_view(t) && t->src[0]) t = t->src[0]; return t; };
+	std::unordered_map<const ggml_tensor *, std::vector<ggml_tensor *>> rd;   /* the nodes (not views) that read each node's bytes, through views */
+	for (int k = 0; k < n; k++) {
+		ggml_tensor *t = ggml_graph_node(gf, k);
+		if (is_view(t)) continue;
+		for (int j = 0; j < GGML_MAX_SRC; j++) if (t->src[j]) { auto &v = rd[base(t->src[j])]; if (v.empty() || v.back() != t) v.push_back(t); }
+	}
+	for (int k = 0; k < n; k++) {
+		ggml_tensor *t = ggml_graph_node(gf, k);
+		if ((t->op != GGML_OP_ROPE && t->op != GGML_OP_ROPE_BACK) || t->type != GGML_TYPE_F32 || !t->src[0] || t->src[0]->type != GGML_TYPE_F32 || !t->src[1]
+			|| t->src[1]->type != GGML_TYPE_I32 || (t->src[2] && t->src[2]->type != GGML_TYPE_F32) || t->src[3] || !ggml_is_contiguous(t) || t->src[0]->nb[0] != 4) continue;
+		const int32_t *ip = (const int32_t *)t->op_params;
+		float fp[6];
+		memcpy(fp, ip + 5, sizeof fp);   /* (freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow) */
+		const int mode = ip[2];
+		if ((mode != 0 && mode != GGML_ROPE_TYPE_NEOX) || ip[15] != 0 || fp[1] != 1.0f || fp[2] != 0.0f || t->ne[0] % 2 || ip[1] <= 0 || ip[1] > t->ne[0]) continue;
+		const bool fwd = t->op == GGML_OP_ROPE;
+		ggml_tensor *x = t->src[0], *w = base(x), *x16 = nullptr;
+		bool cast_reader = false;
+		if (fwd) for (ggml_tensor *r : rd[t]) { VisOp *ro = vis(r); cast_reader = cast_reader || (ro && ro->kind == VIS_TO_BF16 && !ro->filled && ro->group.empty() && r->src[0] == t); }
+		else if (VisOp *wo = vis(w); wo && wo->kind == VIS_TO_F32 && !wo->filled && !(w->flags & GGML_TENSOR_FLAG_OUTPUT) && w->src[0] && w->src[0]->type == GGML_TYPE_BF16
+		         && ggml_is_contiguous(w->src[0]) && ggml_nelements(w->src[0]) == ggml_nelements(w) && ggml_is_contiguous(w) && rd[w].size() == 1 && rd[w][0] == t
+		         && (x == w || x->view_src == w)) {
+			x16 = w->src[0];   /* (dy's BFloat16, read through x's view of the widening: the same elements) */
+			wo->filled = true;
+		}
+		if (!cast_reader && !x16) continue;
+		VisOp op;
+		op.kind = VIS_ROPE; op.N = ggml_nrows(t);
+		op.rope_dims = ip[1]; op.rope_neox = mode == GGML_ROPE_TYPE_NEOX; op.rope_fwd = fwd; op.rope_base = fp[0]; op.rope_attn = fp[3];
+		op.rope_io16 = x16 ? 1 : 0;
+		op.rope_ff = t->src[2] != nullptr;
+		for (int d = 1; d < 4; d++) op.rope_sx[d - 1] = (int64_t)(x->nb[d] / 4);
+		op.rope_xoff = x16 && x != w ? (int64_t)(x->view_offs / 4) : 0;
+		pl->vis_ops.push_back(op);
+		ggml_custom_op_params cp;
+		cp.fun = own_op_cpu; cp.n_tasks = 1; cp.userdata = &pl->vis_ops.back();
+		ggml_tensor *pos = t->src[1], *ff = t->src[2];
+		t->op = GGML_OP_CUSTOM;
+		memset(t->op_params, 0, sizeof t->op_params);
+		memcpy(t->op_params, &cp, sizeof cp);
+		for (int j = 0; j < GGML_MAX_SRC; j++) t->src[j] = nullptr;
+		t->src[0] = x16 ? x16 : x; t->src[1] = pos; t->src[2] = ff;
+		pl->own_ops = true;
+	}
+#else
+	(void)pl;
+#endif
+}
 /* (compiler 4) the copies of views left in the graph (ggml_cont's, that no reader took as a view: a permute of a model's heads, [D, heads,
  * rows] of [D, rows, heads]) whose rows are contiguous, Float32 or 16-bit, made the plugin's (vis_view_copy: 16 bytes a load) in place of
  * ggml's element-by-element copy (84 a step of the chess model's at 12 heads, 5.2 ms). After the translation: the passes that read a copy as
@@ -9938,8 +10005,15 @@ static void own_view_copies(Plan *pl)
 		t->op = GGML_OP_CUSTOM;
 		memset(t->op_params, 0, sizeof t->op_params);
 		memcpy(t->op_params, &cp, sizeof cp);
+		/* (the sources that only order it are kept: fuse_bf16_casts() orders a reader of a copy another node writes after that node; without it
+		 * a copy of a view of rope's BFloat16 ran before the rope wrote it, BFloat16 rms_norm then rope: narrow_grad_kernels.phpt) */
+		std::vector<ggml_tensor *> ord;
+		auto oi = pl->order_src.find(t);
+		for (int j = 0; j < GGML_MAX_SRC; j++) if (t->src[j] && oi != pl->order_src.end() && (oi->second >> j & 1u)) ord.push_back(t->src[j]);
 		for (int j = 0; j < GGML_MAX_SRC; j++) t->src[j] = nullptr;
 		t->src[0] = x;
+		if (oi != pl->order_src.end()) oi->second = 0;
+		for (size_t i = 0; i < ord.size() && i + 1 < GGML_MAX_SRC; i++) { t->src[i + 1] = ord[i]; pl->order_src[t] |= 1u << (i + 1); }
 		pl->own_ops = true;
 		pl->view_copies_own++;
 	}
@@ -10043,7 +10117,7 @@ static void fuse_bf16_casts(Plan *pl)
 			VisOp *po = vis(p);
 			/* (compiler 4) cross_entropy's gradient: its N V values, the start of its result (dy / the count follows) */
 			const bool ce = po && po->kind == VIS_CROSS_ENTROPY_GRAD && ggml_is_contiguous(kv) && kv->view_src == p && kv->view_offs == 0 && ggml_nelements(kv) == po->N * po->ce_V;
-			if (!po || !((po->kind == VIS_LAYER_NORM && po->D <= 1280) || (po->kind == VIS_SOFTMAX && !(po->io16 & 4)) || ce) || po->y16_src || !(ce || whole(kv, p))) continue;   /* (softmax: compiler 4) */
+			if (!po || !((po->kind == VIS_LAYER_NORM && po->D <= 1280) || (po->kind == VIS_SOFTMAX && !(po->io16 & 4)) || ce || po->kind == VIS_ROPE) || po->y16_src || !(ce || whole(kv, p))) continue;   /* (softmax, rope: compiler 4) */
 			w = p; wo = po;
 			only = !(p->flags & GGML_TENSOR_FLAG_OUTPUT);
 			for (ggml_tensor *r : rd[p]) only = only && r == c;

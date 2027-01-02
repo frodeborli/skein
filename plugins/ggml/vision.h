@@ -10,7 +10,7 @@
 struct ggml_backend;
 struct ggml_tensor;
 
-enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6, VIS_GEGLU = 7, VIS_ATTENTION_GRAD = 8, VIS_CROSS_ENTROPY = 9, VIS_CROSS_ENTROPY_GRAD = 10, VIS_CONV2D_GRAD = 11, VIS_BATCH_NORM = 12, VIS_BATCH_NORM_GRAD = 13, VIS_ERF = 14, VIS_LAYER_NORM_GRAD = 15, VIS_GELU_GRAD = 16, VIS_MATMUL = 17, VIS_COLSUM = 18, VIS_TO_BF16 = 19, VIS_TO_F32 = 20, VIS_ADAMW = 21, VIS_WIDEN = 22, VIS_GELU = 23, VIS_SUMSQ = 24, VIS_SOFTMAX = 25, VIS_SOFTMAX_GRAD = 26, VIS_VIEW_COPY = 27, VIS_RMS_DW = 28 };
+enum { VIS_CONV2D = 1, VIS_GROUP_NORM = 2, VIS_UPSAMPLE = 3, VIS_ATTENTION = 4, VIS_LAYER_NORM = 5, VIS_LINEAR = 6, VIS_GEGLU = 7, VIS_ATTENTION_GRAD = 8, VIS_CROSS_ENTROPY = 9, VIS_CROSS_ENTROPY_GRAD = 10, VIS_CONV2D_GRAD = 11, VIS_BATCH_NORM = 12, VIS_BATCH_NORM_GRAD = 13, VIS_ERF = 14, VIS_LAYER_NORM_GRAD = 15, VIS_GELU_GRAD = 16, VIS_MATMUL = 17, VIS_COLSUM = 18, VIS_TO_BF16 = 19, VIS_TO_F32 = 20, VIS_ADAMW = 21, VIS_WIDEN = 22, VIS_GELU = 23, VIS_SUMSQ = 24, VIS_SOFTMAX = 25, VIS_SOFTMAX_GRAD = 26, VIS_VIEW_COPY = 27, VIS_RMS_DW = 28, VIS_ROPE = 29 };
 /* VIS_WIDEN's source kinds (VisOp::C): an input's bytes as the host has them, widened on the device to the dtype ggml holds (Int32; Bool: Float32) */
 enum { VIS_SRC_U8 = 0, VIS_SRC_I8 = 1, VIS_SRC_U16 = 2, VIS_SRC_I16 = 3, VIS_SRC_BOOL = 4 };
 enum { VIS_W_F16 = 0, VIS_W_BF16 = 1, VIS_W_F32 = 2 };   /* (VIS_W_F32, widen round 11: a Float32 weight as it is, conv2d's staged path; exact: Float32 products, else TF32) */
@@ -108,6 +108,14 @@ struct VisOp {
 	 * not count); the mean over the rows that count, or the sum (ce_sum). The layouts of the results: vision.cu, cross_entropy() */
 	int64_t ce_V = 0;
 	bool ce_sum = false;
+	/* (compiler 4) ggml's ROPE or ROPE_BACK as the plugin's (own_ropes(); gdn_slots.cu, skein_rope: ggml's arithmetic): srcs x, positions (Int32),
+	 * freq_factors (Float32, or none); rope_io16 1: x BFloat16, read at element rope_xoff with the element strides rope_sx (of dimensions 1 to 3);
+	 * the result Float32, and its BFloat16 copy into src[y16_src] (y16_only: that copy alone); rope_dims the rotated part, rope_neox (the halves;
+	 * else pairs), rope_fwd (else the gradient) */
+	int rope_io16 = 0, rope_dims = 0;
+	int64_t rope_sx[3] = {}, rope_xoff = 0;
+	bool rope_neox = false, rope_fwd = true, rope_ff = false;   /* (rope_ff: src[2] the freq_factors; the slots after the operands are fuse_bf16_casts()'s) */
+	float rope_base = 10000.0f, rope_attn = 1.0f;
 	/* conv2d_grad (widen round 11): srcs dy [N, O, Ho, Wo], x [N, C, H, W], w [O, C, KH, KW] (Float32, contiguous; conv2d's geometry fields); the result one
 	 * buffer [dx | dw] (Float32). exact: Float32 products (else TF32, as ggml-cuda's Float32 products) */
 	bool exact = false;

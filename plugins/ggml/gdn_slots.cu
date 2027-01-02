@@ -8,6 +8,7 @@
 #include "pdl.cuh"
 #include "ggml-backend-impl.h"
 #include "unary.cuh"
+#include "convert.cuh"   /* (ggml_cuda_cast: skein_rope) */
 
 static __device__ __forceinline__ float gdn_ld(const float *p) { return *p; }
 static __device__ __forceinline__ float gdn_ld(const half *p) { return __half2float(*p); }
@@ -459,5 +460,108 @@ extern "C" int skein_add_rms_norm(ggml_backend_t be, const float *a, const float
 	if (ncols < 1024) skein_launch(skein_add_rms_norm_reg<256, 4>, (unsigned)rows, 256, sh, st, a, b, w, sum, dst, (int)ncols, eps);   /* (ncols < 1024: at most 4 a thread) */
 	else if (ncols <= 8 * 1024) skein_launch(skein_add_rms_norm_reg<1024, 8>, (unsigned)rows, 1024, sh, st, a, b, w, sum, dst, (int)ncols, eps);
 	else skein_launch(skein_add_rms_norm_kernel<1024>, (unsigned)rows, 1024, sh, st, a, b, w, sum, dst, (int)ncols, eps);
+	return cudaGetLastError() == cudaSuccess ? 0 : 1;
+}
+
+/* (compiler 4) RoPE from one dtype to another (Float32 or BFloat16 in; Float32 out, a BFloat16 copy, or both: own_ropes()): ggml's API gives rope the dtype of its input,
+ * so autocast's rope of a Float32 q (the norm's scale) read by BFloat16 attention was ggml's rope and a conversion of its own after it, and the
+ * gradient a conversion before ggml's ROPE_BACK (Qwen3-0.6B: 112 launches a training step; torch.compile's Inductor writes the BFloat16 in the
+ * kernel of the rope). The arithmetic of ggml-cuda's rope_norm and rope_neox (ggml/src/ggml-cuda/rope.cu of llama.cpp 29b52d398b29, MIT License,
+ * Copyright (c) 2023-2026 The ggml authors), compiled with ggml's flags (-use_fast_math, as this file): the same values to the bit, rounded once
+ * where they are stored. Only what the plugin's rope uses: no rotary offset, freq_scale 1 and no YaRN extrapolation (ext_factor 0: rope_yarn's
+ * theta and mscale as they are), freq_factors or none, attn_factor; forward or backward (the sine negated, as ROPE_BACK) */
+struct skein_rope_corr_dims { float v[2]; };
+static __device__ float skein_rope_yarn_ramp(const float low, const float high, const int i0)
+{
+	const float y = (i0 / 2 - low) / max(0.001f, high - low);
+	return 1.0f - min(1.0f, max(0.0f, y));
+}
+/* (ggml's rope_yarn as it is: its code, so that the compiler contracts it as ggml's; the plugin passes ext_factor 0) */
+template <bool forward>
+static __device__ void skein_rope_yarn(const float theta_extrap, const float freq_scale, const skein_rope_corr_dims corr_dims, const int64_t i0, const float ext_factor,
+                                       float mscale, float &cos_theta, float &sin_theta)
+{
+	float theta_interp = freq_scale * theta_extrap;
+	float theta = theta_interp;
+	if (ext_factor != 0.0f) {
+		float ramp_mix = skein_rope_yarn_ramp(corr_dims.v[0], corr_dims.v[1], i0) * ext_factor;
+		theta = theta_interp * (1 - ramp_mix) + theta_extrap * ramp_mix;
+		mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
+	}
+	cos_theta = cosf(theta) * mscale;
+	sin_theta = sinf(theta) * mscale;
+	if (!forward) sin_theta *= -1.0f;
+}
+
+/* (ggml's rope_norm and rope_neox, n_offs 0 and no set_rows; the store: Float32 into dst and its BFloat16 copy into dst16, either may be none) */
+template <bool forward, bool has_ff, bool neox, typename T>
+static __global__ void skein_rope_kernel(const T *x, float *dst, nv_bfloat16 *dst16, const int ne00, const int ne01, const int ne02, const int s01, const int s02, const int s03,
+                                         const int s1, const int s2, const int s3, const int n_dims, const int32_t *pos, const float freq_scale, const float ext_factor,
+                                         const float attn_factor, const skein_rope_corr_dims corr_dims, const float theta_scale, const float *freq_factors)
+{
+	const int i0 = 2 * (blockDim.y * blockIdx.y + threadIdx.y);
+	if (i0 >= ne00) return;
+	const int row_dst = blockDim.x * blockIdx.x + threadIdx.x;
+	const uint32_t i3 = row_dst / (ne01 * ne02);
+	const uint32_t i2 = (row_dst - i3 * ne01 * ne02) / ne01;
+	const uint32_t i1 = row_dst - i3 * ne01 * ne02 - i2 * ne01;
+	const int idst = (neox ? i0 / 2 : i0) + i1 * s1 + i2 * s2 + i3 * s3;
+	const int ix = (neox ? i0 / 2 : i0) + i1 * s01 + i2 * s02 + i3 * s03;
+	ggml_cuda_pdl_sync();
+	const auto put = [&](int at, float v) { if (dst) dst[at] = v; if (dst16) dst16[at] = ggml_cuda_cast<nv_bfloat16>(v); };   /* (the copy rounded as vis_to_bf16) */
+	if (i0 >= n_dims) {   /* (past the rotated part: as it is) */
+		const int o = neox ? i0 / 2 : 0;
+		put(idst + o + 0, ggml_cuda_cast<float>(x[ix + o + 0]));
+		put(idst + o + 1, ggml_cuda_cast<float>(x[ix + o + 1]));
+		return;
+	}
+	const int iw = i0;
+	const float theta_base = pos[i2] * powf(theta_scale, iw / 2.0f);
+	const float freq_factor = has_ff ? freq_factors[iw / 2] : 1.0f;
+	float cos_theta;
+	float sin_theta;
+	skein_rope_yarn<forward>(theta_base / freq_factor, freq_scale, corr_dims, iw, ext_factor, attn_factor, cos_theta, sin_theta);
+	const int h = neox ? n_dims / 2 : 1;   /* (the pair: half the rotated part apart, or adjacent) */
+	const float x0 = ggml_cuda_cast<float>(x[ix + 0]);
+	const float x1 = ggml_cuda_cast<float>(x[ix + h]);
+	/* (the contraction ggml's kernels compile to (their SASS, every variant): x0 cos - x1 sin with x1 sin rounded; the second, x0 sin + x1 cos
+	 * with x1 cos rounded forward and x1 cos + x0 sin with x0 sin rounded backward (the sine negated there). Left to itself the compiler
+	 * contracted these otherwise, a bit apart from ggml's rope in about one value in seven) */
+	put(idst + 0, __fmaf_rn(x0, cos_theta, -__fmul_rn(x1, sin_theta)));
+	put(idst + h, forward ? __fmaf_rn(x0, sin_theta, __fmul_rn(x1, cos_theta)) : __fmaf_rn(x1, cos_theta, __fmul_rn(x0, sin_theta)));
+}
+
+template <bool forward, bool neox, typename T>
+static void skein_rope_launch(const void *x, float *dst, nv_bfloat16 *dst16, const int64_t ne[3], const int64_t sx[3], const int64_t sd[3], int n_dims, int64_t nr,
+                              const int32_t *pos, float freq_base, float attn_factor, const float *ff, cudaStream_t st)
+{
+	const dim3 block(1, 256, 1);   /* (CUDA_ROPE_BLOCK_SIZE) */
+	const dim3 grid((unsigned)nr, (unsigned)((ne[0] + 2 * 256 - 1) / (2 * 256)), 1);
+	const float theta_scale = powf(freq_base, -2.0f / n_dims);
+	if (ff) skein_launch(skein_rope_kernel<forward, true, neox, T>, grid, block, 0, st, (const T *)x, dst, dst16, (int)ne[0], (int)ne[1], (int)ne[2], (int)sx[0], (int)sx[1], (int)sx[2],
+	                     (int)sd[0], (int)sd[1], (int)sd[2], n_dims, pos, 1.0f, 0.0f, attn_factor, skein_rope_corr_dims{ { 0.0f, 0.0f } }, theta_scale, ff);
+	else skein_launch(skein_rope_kernel<forward, false, neox, T>, grid, block, 0, st, (const T *)x, dst, dst16, (int)ne[0], (int)ne[1], (int)ne[2], (int)sx[0], (int)sx[1], (int)sx[2],
+	                  (int)sd[0], (int)sd[1], (int)sd[2], n_dims, pos, 1.0f, 0.0f, attn_factor, skein_rope_corr_dims{ { 0.0f, 0.0f } }, theta_scale, ff);
+}
+
+/* x [ne0 (the head dimension), ne1, ne2 (the positions' axis), rows...] with element strides sx (of dimensions 1, 2, 3), BFloat16 (x16) or Float32;
+ * the result Float32 into dst and its BFloat16 copy into dst16 (each may be none), element strides sd; nr the rows (ne1 ne2 ne3) */
+extern "C" int skein_rope(ggml_backend_t be, const void *x, int x16, float *dst, void *dst16, const int64_t ne[3], const int64_t sx[3], const int64_t sd[3], int n_dims,
+                          int64_t nr, const int32_t *pos, float freq_base, float attn_factor, const float *ff, int neox, int forward)
+{
+	ggml_backend_cuda_context *ctx = (ggml_backend_cuda_context *)be->context;
+	ggml_cuda_set_device(ctx->device);
+	cudaStream_t st = ctx->stream();
+	if (nr <= 0) return 0;
+	if (ne[0] % 2) return 1;
+	nv_bfloat16 *d16 = (nv_bfloat16 *)dst16;
+#define SKEIN_ROPE_T(F, N) \
+	if (x16) skein_rope_launch<F, N, nv_bfloat16>(x, dst, d16, ne, sx, sd, n_dims, nr, pos, freq_base, attn_factor, ff, st); \
+	else skein_rope_launch<F, N, float>(x, dst, d16, ne, sx, sd, n_dims, nr, pos, freq_base, attn_factor, ff, st);
+	if (forward && neox) { SKEIN_ROPE_T(true, true) }
+	else if (forward) { SKEIN_ROPE_T(true, false) }
+	else if (neox) { SKEIN_ROPE_T(false, true) }
+	else { SKEIN_ROPE_T(false, false) }
+#undef SKEIN_ROPE_T
 	return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }

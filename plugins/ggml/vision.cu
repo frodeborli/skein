@@ -2457,6 +2457,10 @@ int matmul_views(ggml_backend_cuda_context *ctx, const VisOp &o, const ggml_tens
 extern "C" int64_t skein_vision_colsum_parts(int64_t n, int64_t c) { return colsum_parts(n, c); }   /* (Tr::sumsq(): VIS_SUMSQ in its order) */
 extern "C" size_t skein_vision_scratch_need(const VisOp *op) { size_t need[SCRATCH_SLOTS]; scratch_need(*op, need); return scratch_total(need); }
 
+/* (compiler 4) gdn_slots.cu: rope of ggml's arithmetic, built with ggml's flags */
+extern "C" int skein_rope(ggml_backend_t be, const void *x, int x16, float *dst, void *dst16, const int64_t ne[3], const int64_t sx[3], const int64_t sd[3], int n_dims,
+                          int64_t nr, const int32_t *pos, float freq_base, float attn_factor, const float *ff, int neox, int forward);
+
 extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_tensor *t)
 {
 	ggml_backend_cuda_context *ctx = (ggml_backend_cuda_context *)be->context;
@@ -2552,6 +2556,15 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 	case VIS_CROSS_ENTROPY: case VIS_CROSS_ENTROPY_GRAD:
 		rc = cross_entropy(ctx, *op, t);
 		break;
+	case VIS_ROPE: {
+		const bool x16 = op->rope_io16 & 1;
+		const char *x = (const char *)t->src[0]->data + op->rope_xoff * (x16 ? 2 : 4);
+		const int64_t ne[3] = { t->ne[0], t->ne[1], t->ne[2] };
+		const int64_t sd[3] = { (int64_t)(t->nb[1] / 4), (int64_t)(t->nb[2] / 4), (int64_t)(t->nb[3] / 4) };   /* (the result: Float32, contiguous) */
+		rc = skein_rope(be, x, x16, op->y16_only ? nullptr : (float *)t->data, op->y16_src ? t->src[op->y16_src]->data : nullptr, ne, op->rope_sx, sd, op->rope_dims, ggml_nrows(t),
+		                (const int32_t *)t->src[1]->data, op->rope_base, op->rope_attn, op->rope_ff ? (const float *)t->src[2]->data : nullptr, op->rope_neox, op->rope_fwd);
+		break;
+	}
 	case VIS_BATCH_NORM: case VIS_BATCH_NORM_GRAD:
 		rc = batch_norm(ctx, *op, t);
 		break;
@@ -2669,6 +2682,7 @@ extern "C" int skein_vision_run(ggml_backend_t be, const VisOp *op, const ggml_t
 		break;
 	}
 	case VIS_TO_F32: {
+		if (op->filled) { rc = 0; break; }   /* (compiler 4: its only reader reads its source: own_ropes()) */
 		const nv_bfloat16 *x = (const nv_bfloat16 *)t->src[0]->data;
 		const int vec = (uintptr_t)x % 8 == 0 && (uintptr_t)t->data % 16 == 0;
 		const int64_t n = op->N, threads = vec ? (n + 3) / 4 : n;
