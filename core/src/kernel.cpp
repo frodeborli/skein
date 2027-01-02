@@ -2751,7 +2751,7 @@ void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const s
 					 * more at the plan's peak was the end of the group: the chess-like layers' cast and add a kernel no more, their Float32 sums
 					 * held to the backward, saved_activations_bf16.phpt) */
 					for (sk_expr *o : outs) release(o);
-					if (try_group(rest, depth + 1)) return true;
+					if (try_group(rest, depth + 1)) { for (sk_expr *r : res) release(r); return true; }   /* (res too: with a run's sizes they are clones; LSan) */
 					for (sk_expr *o : outs) retain(o);
 				}
 			}

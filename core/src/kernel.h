@@ -31,7 +31,7 @@ bool form_joined(sk_context *ctx, const std::vector<JoinPart> &parts, uint64_t s
 /* (compiler round 2) fusion: the element-wise and row-wise operations among the trees of roots in groups (no cycle through a node outside a
  * group), each group of two or more operations that would be kernels of their own formed into one generated kernel. replace: per value a group
  * computes that is read outside it (or a root), the kernel's result (a reference the caller releases). notes: per group, what was formed or why not */
-void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const sk_expr *, sk_expr *> &replace, std::vector<std::string> &notes,
+SK_API void fuse(sk_context *ctx, const std::vector<sk_expr *> &roots, std::map<const sk_expr *, sk_expr *> &replace, std::vector<std::string> &notes,   /* (SK_API: tests/core/compile_leaks.cpp) */
 	const std::map<const sk_expr *, std::vector<int64_t>> *sizes = nullptr,   /* sizes: per node its dimensions at a run's sizes (kernels made for them) */
 	const std::set<const sk_expr *> *leave = nullptr,   /* leave: nodes no group takes (what the backend computes inside operations of its own: sk_backend.own_steps) */
 	std::map<const void *, std::vector<const sk_expr *>> *formed = nullptr,   /* formed: per kernel formed (by its node's ext), the graph's nodes it computes */
