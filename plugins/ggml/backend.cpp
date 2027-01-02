@@ -3059,7 +3059,13 @@ struct Tr {
 	{
 		int pa[4];
 		for (int j = 0; j < 4; j++) pa[j] = j < k ? j : j == k ? 3 : j - 1;
-		ggml_tensor *y = copy(ggml_permute(g, x, pa[0], pa[1], pa[2], pa[3]));
+		/* (compiler 4) k outermost already but for dimensions of one element (an embedding table's rows: [D, V, 1, 1]): the same order of the
+		 * elements, a reshape (the copy was a pass over the table, 1.5 ms of Qwen3-0.6B's step each way) */
+		bool moved = false;
+		for (int j = k + 1; j < 4; j++) moved = moved || x->ne[j] != 1;
+		ggml_tensor *y;
+		if (!moved && ggml_is_contiguous(x)) { int64_t ne[4]; for (int j = 0; j < 4; j++) ne[pa[j]] = x->ne[j]; y = ggml_reshape_4d(g, x, ne[0], ne[1], ne[2], ne[3]); }
+		else y = copy(ggml_permute(g, x, pa[0], pa[1], pa[2], pa[3]));
 		for (int j = 0; j < 4; j++) nek[j] = y->ne[j];
 		return ggml_reshape_2d(g, y, nek[0] * nek[1] * nek[2], nek[3]);
 	}
@@ -3068,6 +3074,9 @@ struct Tr {
 		ggml_tensor *y = ggml_reshape_4d(g, cont(m), nek[0], nek[1], nek[2], m->ne[1]);
 		int pa[4];
 		for (int j = 0; j < 4; j++) pa[j] = j < k ? j : j == 3 ? k : j + 1;
+		bool moved = false;   /* (compiler 4: as outer()'s, the dimensions after k of one element: a reshape) */
+		for (int j = k; j < 3; j++) moved = moved || y->ne[j] != 1;
+		if (!moved) { int64_t ne[4]; for (int j = 0; j < 4; j++) ne[pa[j]] = y->ne[j]; return ggml_reshape_4d(g, y, ne[0], ne[1], ne[2], ne[3]); }
 		return copy(ggml_permute(g, y, pa[0], pa[1], pa[2], pa[3]));
 	}
 	/* t, or a contiguous copy where its elements are not adjacent (ggml-cpu's REPEAT asserts adjacent source elements) */

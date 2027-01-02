@@ -1,5 +1,5 @@
 --TEST--
-ggml-cuda (compiler 4): take()'s gradient (an embedding table's: scatter_add into zeros) sets its result to 0 and adds the rows: the zeros are not made, converted to the table's dtype and back, and copied in (Qwen3-0.6B's BFloat16 table of 151936 x 1024: an arange, a scale, two conversions, a copy and the kernel's own copy of the zeros, about 5 ms of a training step; torch's embedding_dense_backward zeroes its result). The gradient is the reference's
+ggml-cuda (compiler 4): take()'s gradient (an embedding table's: scatter_add into zeros) sets its result to 0 and adds the rows: the zeros are not made, converted to the table's dtype and back, and copied in (Qwen3-0.6B's BFloat16 table of 151936 x 1024: an arange, a scale, two conversions, a copy and the kernel's own copy of the zeros, 7 ms of a training step; torch's embedding_dense_backward zeroes its result). The updates and the result go into and out of the matrix of rows as reshapes where only dimensions of one element move (no copy each way: 1.5 ms of Qwen3-0.6B's step each); the gradient is the reference's
 --SKIPIF--
 <?php if (!extension_loaded('skein') || !in_array('ggml-cuda:0', Skein\backends()['ggml'] ?? [], true)) die('skip needs ggml-cuda:0'); ?>
 --INI--
@@ -32,10 +32,11 @@ foreach ($want as $k => $wv) {
 }
 $bi = $p->stats($g)['plans'][0]['backend_info'];
 echo $bad ? implode(', ', $bad) : "the reference's gradient", "\n";
-/* (before: 20 nodes, 3 copies: an arange and a scale for the zeros, their conversions to BFloat16 and back, their copy into the matrix of rows; the
- * rounding of the gradient to the table's BFloat16 and back stays, as torch's embedding backward in BFloat16) */
+/* (before: 20 nodes, 3 copies: an arange and a scale for the zeros, their conversions to BFloat16 and back, their copy into the matrix of rows; then
+ * 19 and 2: the updates' and the result's copies. The rounding of the gradient to the table's BFloat16 and back stays, as torch's embedding backward
+ * in BFloat16) */
 printf("computing nodes %d, copies of views %d\n", $bi['computing_nodes'] ?? -1, $bi['view_copies'] ?? -1);
 ?>
 --EXPECT--
 the reference's gradient
-computing nodes 19, copies of views 2
+computing nodes 17, copies of views 0
